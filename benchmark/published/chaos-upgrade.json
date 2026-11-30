@@ -1,9 +1,9 @@
 {
   "meta": {
-    "timestamp": "2026-11-29T13:04:20Z",
+    "timestamp": "2026-11-30T14:53:43Z",
     "command": "scripts/docker-upgrade-chaos.sh",
-    "git_ref": "e9cffcb",
-    "git_ref_date": "2026-11-28T12:51:54Z",
+    "git_ref": "97b21d5",
+    "git_ref_date": "2026-11-29T13:04:41Z",
     "malachi_version": "0.28.4",
     "hardware": {
       "cpu": "x86_64",
@@ -12,7 +12,7 @@
     }
   },
   "certification": "UPGRADE AND ROLLBACK CERTIFICATION",
-  "verdict": "passed",
+  "verdict": "failed",
   "replication_factor": 3,
   "events": [
     "p1: rolling every node from OLD to NEW (pin 11)",
@@ -25,11 +25,13 @@
     "p3: node 3 started on OLD after the flip must refuse its data directory"
   ],
   "invariants": {
-    "acked_writes": 72431,
-    "post_chaos_records_per_s": 16137
+    "acked_writes": 77253,
+    "post_chaos_records_per_s": 20587
   },
-  "failures": [],
-  "evidence_dir": null,
+  "failures": [
+    "a process crashed during the upgrade (see the logs above)"
+  ],
+  "evidence_dir": "/home/runner/work/_temp/chaos/evidence/20261130T141936Z-97b21d5",
   "details": {
     "old_ref": "v0.28.4",
     "old_rule": "the newest release, whose code this tree changes",
@@ -45,9 +47,9 @@
     "new_patch": null,
     "negative_control": false,
     "acked_writes_by_phase": {
-      "phase1": 21257,
-      "phase2": 14962,
-      "phase3": 36212
+      "phase1": 22118,
+      "phase2": 16163,
+      "phase3": 38972
     },
     "vnodes": 4,
     "vnode_rule": "sharded: v0.28.4 resumes its vnode members after a restart",
