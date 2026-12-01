@@ -296,7 +296,7 @@ defmodule DependencyUpdatesSkillTest do
     prepare = File.read!(Path.join(@root, ".claude/skills/prepare-commits/SKILL.md"))
 
     assert prepare =~ "dependency-updates"
-    assert prepare =~ ~S[/usr/bin/git diff --quiet "$(/usr/bin/git merge-base origin/main HEAD)" -- mix.lock]
+    assert prepare =~ ~S[/usr/bin/git diff --quiet "$(scripts/branch-base.sh | cut -d' ' -f2)" -- mix.lock]
 
     # A later session has no box of its own: it builds a new one from the tree as it is now, fetches
     # with the network, and runs the checks without it.

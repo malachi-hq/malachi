@@ -56,8 +56,10 @@ mine". Three outcomes, and they need different words:
   is pre-existing, which is the next case and a different thing. A pre-existing failure is often
   perfectly deterministic. Calling it a flake without the rerun is a guess that happens to be
   convenient, and it is how a real defect gets waved through twice.
-- **Pre-existing, failing on main too.** Check before blaming the branch: `gh run list --branch main
-  --limit 5`, or rerun the drill on an unchanged main. Not this PR's defect, and not automatically a
+- **Pre-existing, failing on the base too.** Check before blaming the branch, on the branch the PR
+  targets (`gh pr view <N> --repo malachi-hq/malachi --json baseRefName --jq .baseRefName`: its release
+  branch, or main for a release, a hotfix or Dependabot): `gh run list --repo malachi-hq/malachi --branch
+  <base> --limit 5`, or rerun the drill on an unchanged base. Not this PR's defect, and not automatically a
   flake either: report it as its own problem and, if there is no issue for it, say that there should
   be. A storage drill failing identically on an untouched main is what became issue #152.
 

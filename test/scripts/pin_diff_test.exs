@@ -55,6 +55,18 @@ defmodule PinDiffTest do
       assert patch =~ "+++ b/untracked.ex\n@@ -0,0 +1 @@\n+u\n"
     end
 
+    test "a branch cut from a release branch pins only what it added to that release (#405)", ctx do
+      File.write!(Path.join(ctx.repo, "r.ex"), "r\n")
+      commit!(ctx.repo, "an issue already in the release")
+      git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])
+      File.write!(Path.join(ctx.repo, "committed.ex"), "c\n")
+      commit!(ctx.repo, "feature work")
+
+      assert {_, 0} = pin(ctx)
+      assert files(ctx) == ["committed.ex"]
+      assert base(ctx) == rev!(ctx.repo, "origin/release/v0.2.0")
+    end
+
     test "a staged change counts like any other", ctx do
       File.write!(Path.join(ctx.repo, "a.ex"), "staged\n")
       git!(ctx.repo, ["add", "a.ex"])

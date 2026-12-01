@@ -42,6 +42,22 @@ defmodule AutoReviewHookTest do
       refute message =~ "\""
     end
 
+    test "a branch cut from a release branch is told it is ahead of that release (#405)", ctx do
+      File.write!(Path.join(ctx.repo, "r.ex"), "r\n")
+      commit!(ctx.repo, "an issue already in the release")
+      git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])
+      commit_feature!(ctx)
+
+      assert %{"systemMessage" => message} = spoken(run(ctx))
+      assert message =~ "commits ahead of origin/release/v0.2.0 and no adversarial review"
+    end
+
+    test "a branch with no commits past its release branch is not reminded (#405)", ctx do
+      commit_feature!(ctx)
+      git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])
+      assert run(ctx) == {"", 0}
+    end
+
     test "over four turns that each change content, it speaks once and then stays silent", ctx do
       # Each turn here is a fix to the work after the reminder. The hook that blocked on every change
       # would answer each of these turns with a request for another review.

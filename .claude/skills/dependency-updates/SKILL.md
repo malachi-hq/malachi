@@ -13,6 +13,11 @@ treats the queue as a few units of work instead: grouped by risk, applied to the
 latest version the constraints allow, checked against the registry before anything runs them, and
 verified with the gates that particular kind of dependency needs.
 
+Under the release flow (#405) this skill still reads and compares against `main`, never a release branch,
+and the review scripts' base resolver (`scripts/branch-base.sh`) is deliberately not used here: Dependabot
+keeps targeting `main`, its updates reach users when a release branch merges `main` before it opens, so
+`main` is where the queue is and where an update is measured.
+
 It has two modes. **Triage** reads and proposes; it changes nothing anywhere. **Apply** works on one
 group, inside the worktree `start-issue-work` made for that group's issue, and ends with commits
 prepared for the contributor. Everything outward (an issue, a comment, a closed pull request, a

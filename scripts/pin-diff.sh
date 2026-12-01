@@ -6,13 +6,15 @@
 #   ".../scripts/pin-diff.sh" render <diff.patch>
 #   ".../scripts/pin-diff.sh" split <rendered> <outdir> [max-bytes] [max-groups]
 #
-# pin    Everything the branch changes: its commits since it left origin/main (or since --base), what is
+# pin    Everything the branch changes: its commits since it left its base (or since --base), what is
 #        modified, and what is untracked, apart from the files the prepare-commits skill generates at the
 #        root (commit_message.sh, commit_<n>.patch, commit_message.txt, commit_message_<n>.txt), dropped
 #        by exact name and only while untracked: a file of that name the project committed is its own.
 #        Writes <outdir>/diff.patch, <outdir>/files.txt (one path per line), <outdir>/base.txt and
 #        <outdir>/tree.txt, the tree this pin read, which review-state.sh begin checks before it counts a round.
-#        Without a merge base with origin/main it pins only what is uncommitted and says so on stderr.
+#        The base is what scripts/branch-base.sh says the branch was cut from: origin/main, or the release
+#        branch origin/release/vX.Y.Z of its milestone (#405). Without one it pins only what is uncommitted
+#        and says so on stderr.
 #        With --since <tree> it pins the delta instead: what the working tree holds now against that tree
 #        (a tree review-state.sh reviewed before), with the same untracked, deleted, mode and generated
 #        handling. Its base.txt holds that tree. The tree is built in the repository's object store, which
@@ -46,6 +48,9 @@ usage() {
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=review_lib.sh
 . "$(dirname "$0")/review_lib.sh"
+
+# Where branch-base.sh is, taken before pin moves to the top of the work tree.
+PIN_DIFF_DIR=$(cd "$(dirname "$0")" && pwd) || exit 2
 
 # The delta: what the working tree holds now, against the tree a complete round reviewed. Built the way
 # the whole tree is, so the untracked, deleted, mode and generated handling is the full pin's. Exit 1 when
@@ -119,7 +124,7 @@ pin() {
   done
   [ -n "$outdir" ] || usage
   # An empty --base is what a caller passes when the merge-base it computed failed. Taking it as no
-  # --base would review against origin/main instead, quietly, so it is refused.
+  # --base would review against the branch's own base instead, quietly, so it is refused.
   if [ "$base_given" = 1 ] && [ -z "$base" ]; then
     echo "pin-diff: --base is empty" >&2
     exit 2
@@ -154,13 +159,16 @@ pin() {
       exit 2
     }
   elif git rev-parse --verify --quiet HEAD > /dev/null; then
-    # Without a merge base (no origin/main, or a shallow clone that never fetched the fork point) only
-    # what is uncommitted is pinned; the branch's commits are then left out,
+    # Without a merge base (no origin/main nor release branch, or a shallow clone that never fetched the
+    # fork point) only what is uncommitted is pinned; the branch's commits are then left out,
     # so the caller is told rather than left to read a small diff, or none, as the whole branch.
-    base=$(git merge-base HEAD origin/main 2> /dev/null) || {
+    local found
+    if found=$("$PIN_DIFF_DIR/branch-base.sh" 2> /dev/null); then
+      base=${found#* }
+    else
       base=$(git rev-parse HEAD)
-      echo "pin-diff: warning: no merge base with origin/main, so only uncommitted changes are pinned; fetch origin/main or pass --base" >&2
-    }
+      echo "pin-diff: warning: no merge base with origin/main or a release branch, so only uncommitted changes are pinned; fetch origin or pass --base" >&2
+    fi
   else
     # No commit yet: everything is new, compared against the empty tree.
     base=$(git hash-object -t tree /dev/null)
