@@ -354,7 +354,7 @@ defmodule Malachi.Cluster.RetentionTest do
     end
   end
 
-  describe "record count (#199)" do
+  describe "record count" do
     defp count_policy(max_records), do: %{"p" => %{retention: %{max_records: max_records}}}
 
     # Topic "t", bound to policy "p", with no segment yet.

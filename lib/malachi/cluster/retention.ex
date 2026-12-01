@@ -27,7 +27,7 @@ defmodule Malachi.Cluster.Retention do
   It counts **offsets**, from each segment's sealed `length`, and only those at or above the range's
   logical start, so a purge does not inflate the count. An offset is a record unless a produce that failed
   burned it, so a range can hold fewer readable records than the offsets counted; once log compaction
-  (#206) separates a segment's span from what survives in it, `records/2` is the one place to change.
+  separates a segment's span from what survives in it, `records/2` is the one place to change.
 
   A topic that split or merged keeps its retired ranges, and a reader of a range is served their history
   before its own, filtered to the reader's key slice (`Malachi.Metadata` seals a parent before it creates
@@ -80,7 +80,7 @@ defmodule Malachi.Cluster.Retention do
         }
 
   # The retention bounds a policy can set, read from the one table of policy fields, so a bound added
-  # there (#199) is reported and applied without a second list to keep in step.
+  # there is reported and applied without a second list to keep in step.
   @retention_keys for %{path: [:retention, key]} <- Policy.fields(), do: key
 
   @typedoc "Where an effective bound came from."
@@ -474,7 +474,7 @@ defmodule Malachi.Cluster.Retention do
   defp bytes(segment), do: Malachi.Metadata.stored_bytes(segment)
 
   # The offsets of `segment` at or above its range's logical start `start`. A sealed segment's `length` is its
-  # offset span, which is its record count while nothing removes records from inside a segment (#206).
+  # offset span, which is its record count while nothing removes records from inside a segment.
   defp records(segment, start),
     do: max(0, segment.start_offset + segment.length - max(segment.start_offset, start))
 end

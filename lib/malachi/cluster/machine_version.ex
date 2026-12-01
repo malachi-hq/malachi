@@ -46,7 +46,7 @@ defmodule Malachi.Cluster.MachineVersion do
   `{:open_group, group, topic}`), and version 9 is where `Malachi.Metadata` introduced the manual purge
   (`{:set_range_starts, topic, starts}`), and version 10 is where it introduced the batch storage format, and
   version 11 is where it introduced the legal hold (`{:set_topic_hold, topic, request}`), and version 12 is
-  where `Malachi.Cluster.Policy` introduced the `retention.max_records` field (#199), so each time the others
+  where `Malachi.Cluster.Policy` introduced the `retention.max_records` field, so each time the others
   moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
@@ -110,7 +110,7 @@ defmodule Malachi.Cluster.MachineVersion do
   # replicas, start, format}` and `{:seal_segment, id, length, byte_size, stored_bytes, at}`.
   # 11 introduces the legal hold in `Malachi.Metadata` (#307): `{:set_topic_hold, topic, request}`, and the
   # topic export format that carries a topic's hold.
-  # 12 introduces the `retention.max_records` policy field in `Malachi.Cluster.Policy` (#199), which
+  # 12 introduces the `retention.max_records` policy field in `Malachi.Cluster.Policy`, which
   # `{:define_policy, name, policy}` validates against the effective version, at the next version since 11 is
   # released.
   @code_version 12

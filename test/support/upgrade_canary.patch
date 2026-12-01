@@ -99,7 +99,7 @@ index 25f0f782..cea78a6e 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -113,7 +113,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # 12 introduces the `retention.max_records` policy field in `Malachi.Cluster.Policy` (#199), which
+   # 12 introduces the `retention.max_records` policy field in `Malachi.Cluster.Policy`, which
    # `{:define_policy, name, policy}` validates against the effective version, at the next version since 11 is
    # released.
 -  @code_version 12

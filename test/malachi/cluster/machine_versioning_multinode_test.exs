@@ -80,7 +80,7 @@ defmodule Malachi.Cluster.MachineVersioningMultinodeTest do
 
   defp setting(%{path: path, type: :attribute}), do: put_in(%{}, Enum.map(path, &Access.key(&1, %{})), "rack")
 
-  # Every policy field this release introduces (#199 onwards), against a group caught mid rolling upgrade:
+  # Every policy field this release introduces, against a group caught mid rolling upgrade:
   # one member pinned a version below plays the member still on older code. A pinned member runs this
   # code, so this proves what every member decides from the replicated version, which is all an older
   # binary decides from too (`Malachi.Cluster.MachineVersion`).
