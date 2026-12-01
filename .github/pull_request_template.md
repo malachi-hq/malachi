@@ -22,14 +22,16 @@ Only a pull request whose author has write access to the repository contributes 
 ## 🔖 Type of Change
 
 <!--
-The title decides it, in Conventional Commits form (type(scope)!: summary); see the note at the end.
+The title, in Conventional Commits form (type(scope)!: summary), says what the release this change ships in
+needs at least. The release branch's name (release/vX.Y.Z) is the version published when it merges into
+main, and it is checked against every change it holds. A hotfix (labelled bug, into main) publishes a patch.
 Mark with [x] what the title says.
 -->
 
-- [ ] 🐛 **Patch** - fix, perf, revert, or a dependency or base image update (increments 0.0.X)
-- [ ] ✨ **Minor** - feat (increments 0.X.0)
-- [ ] 💥 **Major** - breaking change, `!` in the title or the `major` label (increments X.0.0)
-- [ ] 📄 **No release** - docs, chore, ci, test, refactor, style or build (listed in the next release)
+- [ ] 🐛 **Patch** - fix, perf, revert, or a dependency or base image update (at least 0.0.X)
+- [ ] ✨ **Minor** - feat (at least 0.X.0)
+- [ ] 💥 **Major** - breaking change, `!` in the title or the `major` label (X.0.0)
+- [ ] 📄 **None** - docs, chore, ci, test, refactor, style or build (listed in the release's notes)
 
 ## ✅ Checklist
 
@@ -51,11 +53,3 @@ Mark with [x] what the title says.
 ## 🔗 Related Issues
 
 <!-- Ex: Closes #123 -->
-
----
-
-**Note about versioning:**
-- The merged title decides the release: `feat` a minor, `fix`, `perf`, `revert`, `chore(deps)` and `chore(docker)` a patch, `!` after the type (`feat!:`) a major
-- docs, chore, ci, test, refactor, style and build publish no release; they appear in the next one's notes
-- The `major` label forces a major; the `release` label releases a patch for a type that would publish none
-- See the [Versioning section in the README](https://github.com/malachi-hq/malachi#-versioning) for details
