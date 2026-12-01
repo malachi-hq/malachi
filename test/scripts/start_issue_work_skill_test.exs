@@ -91,6 +91,43 @@ defmodule StartIssueWorkSkillTest do
     assert skill =~ "/usr/bin/git"
   end
 
+  describe "the base is the issue's release branch, or main for a hotfix" do
+    test "resolves the base from a vX.Y.Z milestone, a bug label, or stops", %{skill: skill} do
+      assert skill =~ ~S[base="origin/release/$milestone"]
+      assert skill =~ ~S[base=origin/main; echo "ok: hotfix from $base"]
+      assert skill =~ "stop: no release milestone and no bug label"
+      assert skill =~ ~S<grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'>
+      assert skill =~ "`/release start vX.Y.Z`"
+    end
+
+    test "every branch and worktree command uses the resolved base, never origin/main by name", %{skill: skill} do
+      refute skill =~ ~r/git (worktree add|rev-list|merge)[^\n]*origin\/main/
+      assert skill =~ ~S[git worktree add -b "<branch>" ~/malachi-<N> "$base"]
+      assert skill =~ ~S[git -C ~/malachi-<N> merge --ff-only "$base"]
+      assert skill =~ ~S[git rev-list --count "$base..<branch>"]
+    end
+
+    test "a branch cut from another base moves only with no commits of its own, else waits for a yes",
+         %{skill: skill} do
+      assert skill =~ ~S[scripts/branch-base.sh "<branch>"]
+      assert skill =~ ~S[git -C ~/malachi-<N> reset --keep "$base"]
+      assert skill =~ ~S[git -C ~/malachi-<N> rebase --onto "$base" "<merge base>" "<branch>"]
+      assert skill =~ "only on the user's yes"
+      assert skill =~ "a release branch never is"
+    end
+
+    test "the planning prompt states the base", %{skill: skill} do
+      assert skill =~ "its base: cut from `$base`"
+    end
+
+    test "the work command names the base and its stops" do
+      command = File.read!(@command)
+      assert command =~ "`origin/release/vX.Y.Z` of its milestone"
+      assert command =~ "neither a `vX.Y.Z` milestone nor the `bug` label"
+      refute command =~ "from `origin/main`, add"
+    end
+  end
+
   test "the work command still points at the skill and the stop rules it relies on" do
     command = File.read!(@command)
     assert command =~ "`start-issue-work` skill"
