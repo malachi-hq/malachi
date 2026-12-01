@@ -141,8 +141,8 @@ resolve_old_ref() {
       usage_error "no release tag is reachable from HEAD; fetch the tags (fetch-depth: 0) or set OLD_REF"
     if same_code_as "$newest"; then
       # Back through the releases until one whose code differs: a release may change only the docs (every
-      # merge was released before #366, and the `release` label still can), and the one before it holds this
-      # very code.
+      # merge was released once, and a release branch may hold nothing but docs), and the one before it holds
+      # this very code.
       OLD_REF=""
       for tag in $(git tag --list 'v*' --merged "$newest" --sort=-v:refname); do
         same_code_as "$tag" || { OLD_REF=$tag; break; }

@@ -5,8 +5,9 @@ title: Release vX.Y.Z communication
 ---
 
 The routine of [the release communication playbook](https://malachi-hq.github.io/malachi/release-communication.html)
-for vX.Y.Z. Tick each step as it is done; the maintainer writes every public text and approves every post
-before it is published.
+for vX.Y.Z. The article covers every issue of the milestone vX.Y.Z, one entry each in the changelog section
+it is written from. Tick each step as it is done; the maintainer writes every public text and approves every
+post before it is published.
 
 ## Routine per release
 

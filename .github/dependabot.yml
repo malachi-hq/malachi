@@ -13,9 +13,9 @@ updates:
     # schedule rather than from a person, which is exactly how a PR ends up with nobody looking at it.
     assignees:
       - "HectorIFC"
-    # Development and test packages (credo, ex_doc, ...) take their own scope: chore(deps) publishes a release
-    # (scripts/release_lib.sh), and nothing they change reaches the image. A group with one runtime package in
-    # it keeps chore(deps).
+    # Development and test packages (credo, ex_doc, ...) take their own scope: chore(deps) needs a patch
+    # of the release it ships in (scripts/release_lib.sh), and nothing they change reaches the image. A
+    # group with one runtime package in it keeps chore(deps).
     commit-message:
       prefix: "chore(deps):"
       prefix-development: "chore(dev-deps):"

@@ -1144,7 +1144,8 @@ We welcome contributions! Please follow these guidelines:
 ### Development Process
 
 1. **Fork** the repository
-2. **Create** a feature branch (`git checkout -b feat/amazing-feature`)
+2. **Create** a feature branch from the release branch of the issue's milestone
+   (`git checkout -b feat/amazing-feature origin/release/vX.Y.Z`), or from `main` for a hotfix
 3. **Make** your changes with tests
 4. **Run** quality checks:
    ```bash
@@ -1157,7 +1158,8 @@ We welcome contributions! Please follow these guidelines:
    git commit -m "feat: add amazing feature"
    ```
 6. **Push** to your fork (`git push origin feat/amazing-feature`)
-7. **Open** a Pull Request
+7. **Open** a Pull Request into that release branch (or `main` for a hotfix); see
+   [Releases](https://github.com/malachi-hq/malachi/blob/main/CONTRIBUTING.md#releases)
 
 ### PR Requirements
 
@@ -1220,15 +1222,18 @@ lockout, audit logging, is covered above and in [SECURITY.md](SECURITY.md).
 
 This project uses [SEMVER](https://semver.org/) with automated releases.
 
-A release is published only for a merge users act on, decided by the pull request's title
-(see [What publishes a release](https://github.com/malachi-hq/malachi/blob/main/CONTRIBUTING.md#what-publishes-a-release)):
+A release gathers the issues of a milestone `vX.Y.Z` on the branch `release/vX.Y.Z`, and its merge into
+`main` publishes exactly `X.Y.Z`; a hotfix (labelled `bug`) publishes a patch, and no other merge publishes
+anything (see [Releases](https://github.com/malachi-hq/malachi/blob/main/CONTRIBUTING.md#releases)). The
+version must be at least what the changes it holds need, from each pull request's title:
 
-- **Patch**: `fix:`, `perf:`, `revert:`, `chore(deps):`, `chore(docker):`, or the `release` label
+- **Patch**: `fix:`, `perf:`, `revert:`, `chore(deps):`, `chore(docker):`
 - **Minor**: `feat:`
 - **Major**: `!` after the type (`feat!:`) or the `major` label
 
-Documentation, CI, test and refactoring merges publish nothing on their own and are listed in the next
-release's notes, grouped by type. The `main` and `sha-<commit>` image tags follow every merge.
+Documentation, CI, test and refactoring changes need no version of their own and are listed in the
+release's notes, grouped by type, one entry per issue. The `main` and `sha-<commit>` image tags follow every
+merge into `main`.
 
 See [CHANGELOG.md](CHANGELOG.md) or the [GitHub Releases](https://github.com/malachi-hq/malachi/releases) for
 the per-version change history, with upgrade notes where a release needs them.

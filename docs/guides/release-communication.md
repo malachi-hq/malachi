@@ -2,11 +2,15 @@
 
 Every release of Malachi opens its own announcement and a checklist issue, and its data becomes a blog post
 whose text the maintainer writes. This guide is the routine that turns one release into its communication,
-and the tools each step uses (issue #373).
+and the tools each step uses.
+
+A release is the milestone `vX.Y.Z` merged into `main` as the branch `release/vX.Y.Z`, so it holds every
+issue of that milestone, and the article covers every one of them: the changelog section it is written from
+has one entry per issue, with each one's highlights and upgrade notes.
 
 ## What the release does by itself
 
-When `release.yml` publishes vX.Y.Z:
+When `release.yml` publishes vX.Y.Z, on the merge of `release/vX.Y.Z` into `main`:
 
 - the GitHub release opens a discussion in the **Announcements** category;
 - `CHANGELOG.md` gains the release's section in the version bump commit: the highlights, the upgrade notes
