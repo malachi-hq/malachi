@@ -278,7 +278,8 @@ release branch the group's branch was cut from, and the branch is still at its t
 
 ```
 /usr/bin/git fetch origin
-read -r base _ < <(scripts/branch-base.sh)    # origin/release/vX.Y.Z
+milestone=$(gh issue view <N> --repo malachi-hq/malachi --json milestone --jq '.milestone.title // empty')
+read -r base _ < <(scripts/branch-base.sh --prefer "origin/release/$milestone")    # origin/release/vX.Y.Z
 [ "$(/usr/bin/git rev-parse HEAD)" = "$(/usr/bin/git rev-parse "$base")" ] && echo "at the base" || echo "stop"
 ```
 

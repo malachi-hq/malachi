@@ -18,6 +18,7 @@ defmodule PrTargetCheckTest do
     "PR_AUTHOR" => "someone",
     "PR_LABELS" => "[]",
     "PR_MILESTONE" => "",
+    "PR_TITLE" => "fix: close the segment",
     "FLOW" => "on"
   }
 
@@ -36,7 +37,9 @@ defmodule PrTargetCheckTest do
       {"a hotfix among other labels", %{"PR_LABELS" => ~s(["security", "bug", "P0"])}},
       {"a hotfix whose milestone is a theme, not a release",
        %{"PR_LABELS" => ~s(["bug"]), "PR_MILESTONE" => "Correctness and durability"}},
-      {"a hotfix whose milestone only looks like a release", %{"PR_LABELS" => ~s(["bug"]), "PR_MILESTONE" => "v0.29"}}
+      {"a hotfix whose milestone only looks like a release", %{"PR_LABELS" => ~s(["bug"]), "PR_MILESTONE" => "v0.29"}},
+      {"a hotfix whose title needs no version", %{"PR_LABELS" => ~s(["bug"]), "PR_TITLE" => "docs: fix the guide"}},
+      {"a hotfix whose title has no recognised type", %{"PR_LABELS" => ~s(["bug"]), "PR_TITLE" => "Fix it"}}
     ]
 
     for {name, env} <- @passes do
@@ -56,7 +59,12 @@ defmodule PrTargetCheckTest do
        "target release/v0.29.0, not main"},
       {"an issue of a release", %{"PR_MILESTONE" => "v0.29.0"}, "target release/v0.29.0, not main"},
       {"a label that only contains bug", %{"PR_LABELS" => ~s(["bugfix", "not-a-bug"])}, "label it bug"},
-      {"labels that are not JSON", %{"PR_LABELS" => "bug"}, "label it bug"}
+      {"labels that are not JSON", %{"PR_LABELS" => "bug"}, "label it bug"},
+      {"a bug labelled feat", %{"PR_LABELS" => ~s(["bug"]), "PR_TITLE" => "feat: retry on timeout"},
+       "this pull request needs a minor"},
+      {"a bug labelled breaking fix", %{"PR_LABELS" => ~s(["bug"]), "PR_TITLE" => "fix!: drop the field"},
+       "this pull request needs a major"},
+      {"a bug also labelled major", %{"PR_LABELS" => ~s(["bug", "major"])}, "this pull request needs a major"}
     ]
 
     for {name, env, message} <- @refusals do
@@ -116,6 +124,7 @@ defmodule PrTargetCheckTest do
                "PR_AUTHOR" => "${{ github.event.pull_request.user.login }}",
                "PR_LABELS" => "${{ toJSON(github.event.pull_request.labels.*.name) }}",
                "PR_MILESTONE" => "${{ github.event.pull_request.milestone.title }}",
+               "PR_TITLE" => "${{ github.event.pull_request.title }}",
                "FLOW" => "${{ vars.RELEASE_BRANCH_FLOW }}"
              }
     end

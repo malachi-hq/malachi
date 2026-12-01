@@ -43,14 +43,17 @@ fi
 
 On `stop`, go no further. From here `v$version` is the milestone, `release/v$version` the branch.
 
-Then the version against what is released, from `origin/main` after a fetch, never the local `main`:
+Then the version against what is released, from `origin/main` after a fetch, never the local `main`. The
+release rule's functions are bash (`scripts/release_lib.sh`), and this session's shell may be zsh, where
+they give wrong answers: they always run under `bash -c`, the values passed as arguments, never sourced
+into the session's own shell.
 
 ```
 S=$(mktemp -d)                                   # or $CLAUDE_JOB_DIR/tmp/release in a background job
 /usr/bin/git fetch --prune origin
 current=$(/usr/bin/git show origin/main:mix.exs | sed -n 's/^ *@version "\([0-9.]*\)".*/\1/p' | head -1)
-( . scripts/release_lib.sh
-  [ "$(version_cmp "$version" "$current")" -gt 0 ] && echo "ok: v$version > v$current" || echo "stop: v$version is not above v$current" )
+bash -c '. scripts/release_lib.sh
+  [ "$(version_cmp "$1" "$2")" -gt 0 ] && echo "ok: v$1 > v$2" || echo "stop: v$1 is not above v$2"' _ "$version" "$current"
 /usr/bin/git rev-parse --verify --quiet "refs/tags/v$version" > /dev/null && echo "stop: v$version is already tagged"
 ```
 
@@ -83,10 +86,10 @@ it cannot be started either. The release needs the largest, and its version must
 above the current one:
 
 ```
-( . scripts/release_lib.sh
-  required=$(next_version "$current" "$need")
-  [ "$(version_cmp "$version" "$required")" -ge 0 ] && echo "ok: v$version holds a $need" \
-    || echo "stop: a $need needs at least v$required" )
+bash -c '. scripts/release_lib.sh
+  required=$(next_version "$2" "$3")
+  [ "$(version_cmp "$1" "$required")" -ge 0 ] && echo "ok: v$1 holds a $3" \
+    || echo "stop: a $3 needs at least v$required"' _ "$version" "$current" "$need"
 ```
 
 `release.yml` checks the same rule again on the merge, from the pull requests the branch really holds, so a
@@ -179,7 +182,10 @@ Then the merge:
   ```
 
   CI runs on that push (`ci.yml` runs on pushes to `release/**`), and the release pull request needs its
-  `CI Summary` green.
+  `CI Summary` green. The ruleset on `release/**` requires a pull request, so this push lands only for an
+  actor on its bypass list, the maintainer (CONTRIBUTING, Maintainer setup). Refused for lack of the
+  bypass: report it and stop. Never route the merge through a pull request from `main` instead, since the
+  ruleset squashes it and the release branch would lose `main`'s history.
 
 ### The release pull request
 
@@ -191,7 +197,8 @@ string:
 ```
 {
   echo "Merges the release v$version into main. The merge publishes v$version: its tag, GitHub release,"
-  echo "image and changelog section, with one entry per issue below."
+  echo "image and changelog section, with one entry per pull request: the issues below, plus Dependabot's"
+  echo "updates and the hotfixes merged into main since the previous release."
   echo
   echo "## Issues"
   echo

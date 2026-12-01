@@ -92,7 +92,7 @@ Then the preconditions, each one a stop with a report, never a fix the skill mak
 | This checkout is on the issue's branch | `/usr/bin/git branch --show-current` | differs from `$branch` |
 | The branch is pushed and current | `/usr/bin/git fetch origin "$branch"` then compare `rev-parse HEAD` with `rev-parse "origin/$branch"` | the remote ref is missing or differs: say which, and give the user the push command |
 | It has commits of its own | `/usr/bin/git rev-list --count "origin/$base..origin/$branch"` | `0` |
-| It was cut from that base | `"$(/usr/bin/git rev-parse --show-toplevel)/scripts/branch-base.sh" "origin/$branch"` | the first field is not `origin/$base`: the issue changed milestone after the branch was cut, and `start-issue-work` says how it moves |
+| It was cut from that base | `"$(/usr/bin/git rev-parse --show-toplevel)/scripts/branch-base.sh" --prefer "origin/$base" "origin/$branch"` (the hint settles a tie, as a hotfix has with a release branch cut from the same commit) | the first field is not `origin/$base`: the issue changed milestone after the branch was cut, and `start-issue-work` says how it moves |
 | No PR exists for it yet | `gh pr list --head "$branch" --state open --json number,url` | any result: report its URL |
 | Nothing is left uncommitted | `/usr/bin/git status --porcelain` | output: name the files, since the PR would not contain them |
 

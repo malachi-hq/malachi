@@ -27,7 +27,7 @@ defmodule OpenIssuePrSkillTest do
   test "counts the branch's commits against its base, and stops on a branch cut from another one" do
     assert @skill =~ ~S[/usr/bin/git rev-list --count "origin/$base..origin/$branch"]
     refute @skill =~ "origin/main..origin/$branch"
-    assert @skill =~ ~S[scripts/branch-base.sh" "origin/$branch"]
+    assert @skill =~ ~S[scripts/branch-base.sh" --prefer "origin/$base" "origin/$branch"]
   end
 
   test "no longer says the merged title decides a release, nor that the release label publishes" do

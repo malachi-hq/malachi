@@ -24,14 +24,15 @@ defmodule StartReleaseSkillTest do
   test "checks the version as a whole value before any command uses it" do
     assert @skill =~ ~S<grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'>
     assert @skill =~ ~S<[ "$(printf '%s' "$version" | wc -l)" -eq 0 ]>
-    assert @skill =~ ~S[version_cmp "$version" "$current"]
+    assert @skill =~ ~S<[ "$(version_cmp "$1" "$2")" -gt 0 ]>
+    assert @skill =~ ~S[' _ "$version" "$current"]
     assert @skill =~ ~S[refs/tags/v$version]
   end
 
   test "checks the version against what the milestone's issues need, with the release rule's own functions" do
     assert @skill =~ "scripts/issue-section.sh branch"
-    assert @skill =~ ~S[required=$(next_version "$current" "$need")]
-    assert @skill =~ ". scripts/release_lib.sh"
+    assert @skill =~ ~S[required=$(next_version "$2" "$3")]
+    assert @skill =~ ~S[' _ "$version" "$current" "$need"]
   end
 
   test "creates the release branch from the remote main with no upstream" do
@@ -62,6 +63,12 @@ defmodule StartReleaseSkillTest do
     assert @skill =~ "mix malachi.release.post v$version"
   end
 
+  test "the sync push needs the maintainer's bypass, and never goes through a pull request from main" do
+    assert @skill =~ "lands only for an\n  actor on its bypass list, the maintainer"
+    assert @skill =~ "Never route the merge through a pull request from `main` instead"
+    refute @skill =~ "entry per issue"
+  end
+
   test "every gh command names the repository" do
     for line <- command_lines(@skill, ~r/(^|[\s(\$])gh (issue|pr|api) /) do
       assert line =~ "--repo malachi-hq/malachi" or line =~ "repos/malachi-hq/malachi",
@@ -72,6 +79,11 @@ defmodule StartReleaseSkillTest do
   test "every outward write waits for its own yes" do
     assert @skill =~ "**Every outward write waits for its own yes:**"
     assert length(Regex.scan(~r/only on the yes:/, @skill)) == 3
+  end
+
+  test "runs the release rule's bash functions under bash, never sourced into a zsh session" do
+    assert length(Regex.scan(~r/bash -c '\. scripts\/release_lib\.sh/, @skill)) == 2
+    refute @skill =~ "( . scripts/release_lib.sh"
   end
 
   test "has no em dash, a repository rule" do

@@ -345,7 +345,10 @@ defmodule DependencyUpdatesSkillTest do
     assert File.read!(@skill) =~ "stop when none is"
     assert File.read!(@skill) =~ "the `release` label no longer means anything"
     refute File.read!(@skill) =~ "plus `release` for a group"
-    assert File.read!(@skill) =~ ~S[read -r base _ < <(scripts/branch-base.sh)    # origin/release/vX.Y.Z]
+
+    assert File.read!(@skill) =~
+             ~S[read -r base _ < <(scripts/branch-base.sh --prefer "origin/release/$milestone")    # origin/release/vX.Y.Z]
+
     assert File.read!(@skill) =~ ~S[/usr/bin/git merge-base --is-ancestor "$release" "$head"]
     refute File.read!(@skill) =~ ~S[/usr/bin/git fetch origin main "$branch"]
   end

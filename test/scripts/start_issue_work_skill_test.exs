@@ -109,7 +109,7 @@ defmodule StartIssueWorkSkillTest do
 
     test "a branch cut from another base moves only with no commits of its own, else waits for a yes",
          %{skill: skill} do
-      assert skill =~ ~S[scripts/branch-base.sh "<branch>"]
+      assert skill =~ ~S[scripts/branch-base.sh --prefer "$base" "<branch>"]
       assert skill =~ ~S[git -C ~/malachi-<N> reset --keep "$base"]
       assert skill =~ ~S[git -C ~/malachi-<N> rebase --onto "$base" "<merge base>" "<branch>"]
       assert skill =~ "only on the user's yes"

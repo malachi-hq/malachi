@@ -73,7 +73,8 @@ instead of shipping one pull request at a time.
 4. **The merge into `main` publishes it.** When every issue of the milestone is closed, `main` is merged into
    the release branch (never a rebase) and the pull request `release: vX.Y.Z` opens into `main`
    (`/release open vX.Y.Z`). It merges with **Create a merge commit**, never a squash, and that merge
-   publishes exactly `X.Y.Z`: the tag, the GitHub release, the image and one `CHANGELOG.md` entry per issue,
+   publishes exactly `X.Y.Z`: the tag, the GitHub release, the image and one `CHANGELOG.md` entry per pull
+   request (each issue's, plus Dependabot's and the hotfixes merged into `main` since the previous release),
    from which the article is written (`mix malachi.release.post vX.Y.Z`).
 
 Two kinds of pull request still go straight to `main`:
@@ -85,7 +86,10 @@ Two kinds of pull request still go straight to `main`:
   is cut from `main`, and its merge publishes a patch. An open release then takes it when `main` is merged
   into it.
 
-`pr-checks` refuses any other pull request into `main`, and tells it which release branch to target.
+`pr-checks` refuses any other pull request into `main` once the repository variable `RELEASE_BRANCH_FLOW` is
+`on` (before that it only warns), and names the release branch to target when the pull request has a
+`vX.Y.Z` milestone. A hotfix whose title needs more than a patch (`feat`, `!`, or the `major` label) is
+refused too: it ships in a release.
 
 ## What publishes a release
 
@@ -108,7 +112,7 @@ publishes anything.
 
 A release deserves more than a line in a list. Write two or three sentences in the issue's `## PR`
 section under `**Release highlights**` (or in the pull request's `## Release highlights` section) and they
-open the release notes, one entry per issue. Only a pull request whose author has write access to the
+open the release notes, one entry per pull request. Only a pull request whose author has write access to the
 repository contributes highlights, since a description can be edited after the merge.
 
 A change an operator has to act on when upgrading (a setting to add, a step before a rolling restart, a
@@ -122,7 +126,10 @@ The flow relies on repository settings no file holds:
 - **Merge commits allowed.** The repository must allow merge commits as well as squash merges: a release
   merges into `main` with one. A ruleset on `release/**` requires a pull request and `CI Summary`, allows only
   squash merges, and has no rule against deletion, so the repository's setting that deletes a merged branch
-  removes the release branch after its merge.
+  removes the release branch after its merge. Its bypass list holds the maintainer (the repository admin
+  role): `/release open` pushes the merge of `main` into the release branch directly, which the
+  pull request rule would otherwise refuse, and a pull request from `main` would be squashed and lose
+  `main`'s history.
 - **`main`'s ruleset** requires `CI Summary` on the release pull request like any other.
 - **The first milestone** `vX.Y.Z` exists before the first release starts.
 - **`RELEASE_BRANCH_FLOW=on`.** The repository variable turns the target branch check of `pr-checks` from a

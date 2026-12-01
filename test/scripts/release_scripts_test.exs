@@ -362,6 +362,25 @@ defmodule ReleaseScriptsTest do
       prs!(ctx)
       assert {"0.2.0", 0, _} = bump(ctx)
       assert Enum.count(calls(ctx), &(&1 == pr_call(3))) == 1
+
+      # The merge of main is no change of its own: the notes list the hotfix once, and never the merge.
+      {notes, 0, _} = run(ctx, "release-notes.sh", ["--changes-only", "v0.1.0", "HEAD", "0.2.0", ctx.prs])
+      refute notes =~ "Merge branch"
+      refute notes =~ "### Other"
+      assert notes =~ "### Fixes\n\n- hot (#3)\n- b (#4)\n"
+    end
+
+    test "versions compare by number, part by part, never as text", ctx do
+      commit!(ctx.repo, "chore: bump version to 0.9.0")
+      tag!(ctx.repo, "v0.9.0")
+      release_merge!(ctx, "0.10.0", [{"feat: a (#2)", []}], pr: 90)
+      prs!(ctx, "v0.9.0")
+      assert {"0.10.0", 0, _} = bump(ctx, [], "v0.9.0")
+
+      tag!(ctx.repo, "v0.28.9")
+      release_merge!(ctx, "0.28.10", [{"fix: b (#3)", []}], pr: 91)
+      prs!(ctx, "v0.28.9")
+      assert {"0.28.10", 0, _} = bump(ctx, [], "v0.28.9")
     end
 
     for {version, why} <- [{"0.1.0", "not greater"}, {"0.0.9", "not greater"}] do

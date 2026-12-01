@@ -21,6 +21,15 @@ defmodule ReleaseFlowDocsTest do
     assert text =~ "has no rule against deletion"
     refute text =~ "`release` turns a title that publishes nothing into a"
     refute text =~ "A rebase onto a newer `origin/main` starts the count again"
+    assert text =~ "Its bypass list holds the maintainer"
+    assert text =~ "once the repository variable `RELEASE_BRANCH_FLOW` is\n`on` (before that it only warns)"
+  end
+
+  test "the changelog is described as one entry per pull request, never per issue" do
+    for path <- ["CONTRIBUTING.md", "README.md", "docs/guides/release-communication.md"] do
+      refute read(path) =~ "entry per issue", path
+      assert read(path) =~ "entry per pull request", path
+    end
   end
 
   test "the README points branches and pull requests at the release branch" do

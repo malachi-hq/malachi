@@ -104,9 +104,12 @@ missed one release and moved to the next, or became a hotfix). Ask the resolver 
 cut from:
 
 ```
-scripts/branch-base.sh "<branch>"           # local, when it exists: prints <old base> <merge base>
-scripts/branch-base.sh "origin/<branch>"    # remote, when it exists
+scripts/branch-base.sh --prefer "$base" "<branch>"           # local, when it exists: <old base> <merge base>
+scripts/branch-base.sh --prefer "$base" "origin/<branch>"    # remote, when it exists
 ```
+
+`--prefer` settles a tie in favour of `$base`: a hotfix cut from main ties with a release branch cut from
+the same commit, and an issue of a release ties with a higher release started from the same main.
 
 When it names `$base`, go on below. When it names another base, the branch has to move, and what it
 holds decides how:

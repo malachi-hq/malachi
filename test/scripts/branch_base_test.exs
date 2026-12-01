@@ -108,6 +108,46 @@ defmodule BranchBaseTest do
     assert base(ctx.repo) == {0, "origin/release/v0.2.0 #{ctx.root}"}
   end
 
+  describe "--prefer, for a caller that knows the expected base" do
+    test "a hotfix cut from main when a release branch sits on the same commit is main's", ctx do
+      remote!(ctx.repo, "release/v0.2.0", ctx.root)
+      work_on!(ctx.repo, ctx.root, 1)
+      assert base(ctx.repo, ["--prefer", "origin/main"]) == {0, "origin/main #{ctx.root}"}
+    end
+
+    test "an issue of the lower of two releases cut from the same main is that release's", ctx do
+      remote!(ctx.repo, "release/v0.2.0", ctx.root)
+      remote!(ctx.repo, "release/v0.3.0", ctx.root)
+      work_on!(ctx.repo, ctx.root, 1)
+      assert base(ctx.repo) == {0, "origin/release/v0.3.0 #{ctx.root}"}
+      assert base(ctx.repo, ["--prefer", "origin/release/v0.2.0"]) == {0, "origin/release/v0.2.0 #{ctx.root}"}
+    end
+
+    test "only wins a tie: a closer base still wins, as a branch cut from another base", ctx do
+      release = remote_branch!(ctx.repo, "release/v0.2.0", ctx.root, 1)
+      work_on!(ctx.repo, release, 1)
+      assert base(ctx.repo, ["--prefer", "origin/main"]) == {0, "origin/release/v0.2.0 #{release}"}
+    end
+
+    test "takes a revision after it", ctx do
+      remote!(ctx.repo, "release/v0.2.0", ctx.root)
+      work_on!(ctx.repo, ctx.root, 1)
+      git!(ctx.repo, ["checkout", "-q", "main"])
+      assert base(ctx.repo, ["--prefer", "origin/main", "work"]) == {0, "origin/main #{ctx.root}"}
+    end
+
+    test "refuses a ref that is no base, or no ref at all", ctx do
+      for bad <- [
+            ["--prefer", "origin/feat/x"],
+            ["--prefer", "release/v0.2.0"],
+            ["--prefer", "origin/release/v0.2"],
+            ["--prefer"]
+          ] do
+        assert {2, _} = base(ctx.repo, bad), inspect(bad)
+      end
+    end
+  end
+
   test "a tie between releases goes to the highest version, warning when the merge bases differ", ctx do
     a = remote_branch!(ctx.repo, "release/v0.9.0", ctx.root, 1)
     git!(ctx.repo, ["checkout", "-q", "--detach", a])

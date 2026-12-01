@@ -1232,7 +1232,7 @@ version must be at least what the changes it holds need, from each pull request'
 - **Major**: `!` after the type (`feat!:`) or the `major` label
 
 Documentation, CI, test and refactoring changes need no version of their own and are listed in the
-release's notes, grouped by type, one entry per issue. The `main` and `sha-<commit>` image tags follow every
+release's notes, grouped by type, one entry per pull request. The `main` and `sha-<commit>` image tags follow every
 merge into `main`.
 
 See [CHANGELOG.md](CHANGELOG.md) or the [GitHub Releases](https://github.com/malachi-hq/malachi/releases) for

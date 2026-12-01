@@ -1,7 +1,8 @@
 # shellcheck shell=bash
-# The release rule, in one place. Sourced by scripts/release-prs.sh, release-bump.sh
-# and release-notes.sh, so the pull request title check, the release gate and the grouped notes read the
-# history the same way.
+# The release rule, in one place. Sourced by scripts/release-prs.sh, release-bump.sh and release-notes.sh,
+# so the pull request title check, the release gate and the grouped notes read the history the same way; by
+# branch-base.sh and pr-target-check.sh for the release branch name and the bump a title needs; and by the
+# start-release skill, under bash -c, for the version checks (version_cmp, next_version).
 #
 # A release is a branch `release/vX.Y.Z`: the issue pull requests are squash merged into it, and it is merged
 # into main with a merge commit, which publishes exactly X.Y.Z. Two other kinds of pull request reach main

@@ -6,7 +6,8 @@ and the tools each step uses.
 
 A release is the milestone `vX.Y.Z` merged into `main` as the branch `release/vX.Y.Z`, so it holds every
 issue of that milestone, and the article covers every one of them: the changelog section it is written from
-has one entry per issue, with each one's highlights and upgrade notes.
+has one entry per pull request, each issue's with its highlights and upgrade notes, plus the Dependabot
+updates and hotfixes merged into `main` since the previous release.
 
 ## What the release does by itself
 
