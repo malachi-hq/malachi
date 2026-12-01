@@ -123,7 +123,7 @@ defmodule DependencyUpdatesSkillTest do
   test "the verdict takes the group's own tiers from the plan, never a fixed one" do
     skill = File.read!(@skill)
 
-    assert skill =~ ~s(elixir scripts/deps_check.exs verdict "$tiers" "$S/results.json" "$head" "$main" "$tree")
+    assert skill =~ ~s(elixir scripts/deps_check.exs verdict "$tiers" "$S/results.json" "$head" "$release" "$tree")
     assert skill =~ "`verdict tiers:`"
     # The two groups with no plan line, named where the rule forbids any tier the plan did not print.
     assert String.replace(skill, ~r/\s+/, " ") =~
@@ -265,8 +265,8 @@ defmodule DependencyUpdatesSkillTest do
 
     # The group and main run in the same image, from copies, so a finding main already had is not new.
     assert skill =~ ~S[cp -R .github/workflows "$A/group/.github/"]
-    assert skill =~ ~S[/usr/bin/git archive origin/main .github/workflows | tar -x -C "$A/main"]
-    assert skill =~ ~S[comm -23 "$S/al-group" "$S/al-main"]
+    assert skill =~ ~S[/usr/bin/git archive "$base" .github/workflows | tar -x -C "$A/base"]
+    assert skill =~ ~S[comm -23 "$S/al-group" "$S/al-base"]
   end
 
   test "the box helpers live in one block, and every call of them stops the run on a failure" do
@@ -338,6 +338,16 @@ defmodule DependencyUpdatesSkillTest do
     refute skill =~ "releases/latest"
     assert skill =~ ~s(gh api "repos/$owner_repo/git/matching-refs/tags/v" --paginate)
     assert skill =~ ~s(/usr/bin/git archive origin/main .github/workflows | tar -x -C "$S/main")
+  end
+
+  test "a group's issue ships in a release: its milestone, its release branch, and no release label" do
+    assert File.read!(@skill) =~ "the milestone `vX.Y.Z` of the release it ships in"
+    assert File.read!(@skill) =~ "stop when none is"
+    assert File.read!(@skill) =~ "the `release` label no longer means anything"
+    refute File.read!(@skill) =~ "plus `release` for a group"
+    assert File.read!(@skill) =~ ~S[read -r base _ < <(scripts/branch-base.sh)    # origin/release/vX.Y.Z]
+    assert File.read!(@skill) =~ ~S[/usr/bin/git merge-base --is-ancestor "$release" "$head"]
+    refute File.read!(@skill) =~ ~S[/usr/bin/git fetch origin main "$branch"]
   end
 
   test "the group issue follows the issue template, in the shape start-issue-work reads" do

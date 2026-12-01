@@ -13,10 +13,11 @@ treats the queue as a few units of work instead: grouped by risk, applied to the
 latest version the constraints allow, checked against the registry before anything runs them, and
 verified with the gates that particular kind of dependency needs.
 
-Under the release flow (#405) this skill still reads and compares against `main`, never a release branch,
-and the review scripts' base resolver (`scripts/branch-base.sh`) is deliberately not used here: Dependabot
-keeps targeting `main`, its updates reach users when a release branch merges `main` before it opens, so
-`main` is where the queue is and where an update is measured.
+Under the release flow, triage still reads and compares against `main`, never a release branch:
+Dependabot keeps targeting `main`, its updates reach users when a release branch merges `main` before it
+opens, so `main` is where the queue is. A group's issue, though, is an issue like any other: it joins the
+milestone `vX.Y.Z` of a release, its branch is cut from `release/vX.Y.Z`, and apply measures against that
+release branch, the base `scripts/branch-base.sh` resolves.
 
 It has two modes. **Triage** reads and proposes; it changes nothing anywhere. **Apply** works on one
 group, inside the worktree `start-issue-work` made for that group's issue, and ends with commits
@@ -262,23 +263,31 @@ defines:
   blocks, and stop when they are missing.
 
 Show the title and the body, and create the issue only on an explicit yes for that issue, with the
-labels `dependencies` and `tooling`, plus `release` for a group whose packages ship in the image (Hex, ra,
-the Docker base images): the branch's title is `chore: deps ...`, which publishes no release on its own
-(`scripts/release_lib.sh`), and the label is how such an update still reaches users as a patch.
-`open-issue-pr` copies it onto the pull request. Actions and Terraform groups get no `release`. Then the contributor starts it with `start-issue-work`, which makes
-the branch from `origin/main`, the worktree and its environment. This skill never creates a branch or a
-worktree of its own.
+labels `dependencies` and `tooling` and the milestone `vX.Y.Z` of the release it ships in. Ask which
+release when more than one milestone `vX.Y.Z` is open, and stop when none is: a group reaches users with a
+release, never on its own (`scripts/release_lib.sh`), and `start-issue-work` starts no issue without one.
+No label publishes it; the `release` label no longer means anything. `open-issue-pr` copies the labels and
+the milestone onto the pull request. Then the contributor starts it with `start-issue-work`, which makes
+the branch from `origin/release/vX.Y.Z`, the worktree and its environment. This skill never creates a
+branch or a worktree of its own.
 
 ## 5. Apply, inside the group worktree
 
-Confirm the worktree is where it should be before changing anything: `/usr/bin/git rev-parse HEAD`
-equals `/usr/bin/git rev-parse origin/main` after a fetch, and `/usr/bin/git status --porcelain` is
-empty. Groups are applied one after another, each on a fresh `origin/main`, so two groups never fight
-over `mix.lock`.
+Confirm the worktree is where it should be before changing anything. After a fetch, the base is the
+release branch the group's branch was cut from, and the branch is still at its tip:
+
+```
+/usr/bin/git fetch origin
+read -r base _ < <(scripts/branch-base.sh)    # origin/release/vX.Y.Z
+[ "$(/usr/bin/git rev-parse HEAD)" = "$(/usr/bin/git rev-parse "$base")" ] && echo "at the base" || echo "stop"
+```
+
+Stop when `base` is not `origin/release/vX.Y.Z` of the issue's milestone, when the branch is not at its
+tip, or when `/usr/bin/git status --porcelain` is not empty. Groups are applied one after another, each on
+a fresh tip of their release branch, so two groups never fight over `mix.lock`.
 
 Then record the base every check in this step compares with, from the clean tree, before anything is
-edited. Triage ran in another checkout and possibly against an older main, so nothing it wrote is the
-base here:
+edited. Triage ran in another checkout and against main, so nothing it wrote is the base here:
 
 ```
 /usr/bin/git show HEAD:mix.lock > "$S/base.lock"
@@ -404,26 +413,26 @@ The floor names any body it is missing, as the `gh api` command that fetches it.
 left behind: a `grep -rnE` over `.github/workflows` for each old ref of the group's actions finds
 nothing. Lines the group does not touch keep their tags; pinning those is a separate issue.
 
-The `actionlint` gate is **no new finding**, not a clean run: main already carries shellcheck findings
-of its own. Compare the two runs and record the gate as passed only when the group adds none. Both run
+The `actionlint` gate is **no new finding**, not a clean run: the base already carries shellcheck
+findings of its own. Compare the two runs and record the gate as passed only when the group adds none. Both run
 in the same pinned Linux image, with no network and nothing mounted but a copy of the workflows, so the
 two runs use one actionlint and one shellcheck, and the log is a Linux run like every other gate's (the
 verdict refuses a run on this Mac). The workflows are passed by name: with no `.git` in the copy,
 actionlint finds no project on its own.
 
 ```
-A="$S/actionlint"; rm -rf "$A"; mkdir -p "$A/group/.github" "$A/main"
+A="$S/actionlint"; rm -rf "$A"; mkdir -p "$A/group/.github" "$A/base"
 cp -R .github/workflows "$A/group/.github/"
-/usr/bin/git archive origin/main .github/workflows | tar -x -C "$A/main"
-for side in group main; do
+/usr/bin/git archive "$base" .github/workflows | tar -x -C "$A/base"
+for side in group base; do
   W="$A/$side"
   docker run --rm --network none -v "$W":/w -w /w --entrypoint sh \
     rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
     -c "actionlint -no-color -format '{{json .}}' .github/workflows/*.yml" > "$S/actionlint-$side.json"
 done
 jq -r '.[] | "\(.kind) \(.filepath) \(.message)"' "$S/actionlint-group.json" | sort > "$S/al-group"
-jq -r '.[] | "\(.kind) \(.filepath) \(.message)"' "$S/actionlint-main.json" | sort > "$S/al-main"
-comm -23 "$S/al-group" "$S/al-main"    # empty means no new finding
+jq -r '.[] | "\(.kind) \(.filepath) \(.message)"' "$S/actionlint-base.json" | sort > "$S/al-base"
+comm -23 "$S/al-group" "$S/al-base"    # empty means no new finding
 ```
 
 ## 6. Local gates, cheapest first
@@ -526,18 +535,20 @@ run in the box, and `mix test` is the pull request's CI, never a run on the host
 
 ## 8. CI evidence and the verdict, after the pull request is open
 
-Wait for the draft pull request, not only the push. `ci.yml` runs only for a pull request (or on
-main), `security.yml` (sobelow, deps.audit) on a pull request to main and `results.yml` (the node drill)
-on a pull request: before one exists none of those gates has a run, and the verdict reports them as not
-run. Once the contributor has pushed the group branch and `open-issue-pr` has opened its draft, read
-the branch head and main's, and take the CI gates from the runs of that head only:
+Wait for the draft pull request, not only the push. `ci.yml` runs only for a pull request (or on main
+and release branches), `security.yml` (sobelow, deps.audit) on a pull request to main or to a release
+branch and `results.yml` (the node drill) on a pull request: before one exists none of those gates has a
+run, and the verdict reports them as not run. Once the contributor has pushed the group branch and
+`open-issue-pr` has opened its draft into the release branch, read the branch head and the release
+branch's (`$base` from step 5, `origin/release/vX.Y.Z`), and take the CI gates from the runs of that head
+only:
 
 ```
-/usr/bin/git fetch origin main "$branch"
+/usr/bin/git fetch origin "${base#origin/}" "$branch"
 head=$(/usr/bin/git rev-parse "origin/$branch")
-main=$(/usr/bin/git rev-parse origin/main)
+release=$(/usr/bin/git rev-parse "$base")
 tree=$(/usr/bin/git rev-parse "origin/$branch^{tree}")    # what the local gates ran on, if unchanged
-/usr/bin/git merge-base --is-ancestor "$main" "$head" && echo "branch holds main" || echo "stop: main moved"
+/usr/bin/git merge-base --is-ancestor "$release" "$head" && echo "branch holds its release" || echo "stop: the release moved"
 gh run list --branch "$branch" --json databaseId,headSha,conclusion,workflowName
 gh run view "$run" --json headSha,conclusion
 gh api "repos/{owner}/{repo}/actions/runs/$run" --jq '.path | sub("@.*$"; "")'    # .github/workflows/ci.yml
@@ -549,12 +560,13 @@ that `.path`, without any `@ref` the API may append (`ci.yml`; `workflowName` is
 and `"sha"` set to the run's `headSha`. Every value read here passes `check_number` or `check_sha`
 first. A run whose `headSha` is not `$head`, or whose `conclusion` is not `success`, proves nothing.
 
-Read no run unless the branch holds main as it is now (`branch holds main` above). A pull request run
-tests the branch merged with main as main was when it ran, while its `headSha` is the branch head; when
-the branch already holds main, that merge has the branch's own tree, so the run tested `$tree`. On
-`stop: main moved` (another group merged, say), no run of `$head` is evidence. A rerun does not help, as
-it reuses the run's original commit, the old merge, and neither does closing and reopening the pull
-request, which keeps `$head`. Ask the contributor to merge main into the group branch and push; this
+Read no run unless the branch holds its release branch as it is now (`branch holds its release` above). A
+pull request run tests the branch merged with its base as the base was when it ran, while its `headSha` is
+the branch head; when the branch already holds the base, that merge has the branch's own tree, so the run
+tested `$tree`. On `stop: the release moved` (another issue of the release merged, say), no run of `$head`
+is evidence. A rerun does not help, as it reuses the run's original commit, the old merge, and neither
+does closing and reopening the pull request, which keeps `$head`. Ask the contributor to merge the release
+branch into the group branch and push; this
 skill never updates the branch itself, not with `git push` and not with `gh pr update-branch`. The new
 `$head` gets its own runs, and the merge changes the tree, so the local gates run again on it before
 their logs count.
@@ -565,14 +577,14 @@ Its tiers are the group's `verdict tiers:` line in the plan's output, passed exa
 and so no plan line, `docker`:
 
 ```
-elixir scripts/deps_check.exs verdict "$tiers" "$S/results.json" "$head" "$main" "$tree"
+elixir scripts/deps_check.exs verdict "$tiers" "$S/results.json" "$head" "$release" "$tree"
 ```
 
 Never pass a tier the plan did not print for that group (the actions and docker groups take the fixed
 tier named above, and nothing else): the verdict checks only the gates of the tiers
 it is given, so a wrong one verifies the group against another group's checks. A `$head` equal to
-`$main` is refused: it means nothing was pushed, and every run of main would count as a run of the
-update. The pushed branch's tree is the tree the local gates recorded only when the commits hold
+`$release` is refused: it means nothing was pushed, and every run of the release branch would count as a
+run of the update. The pushed branch's tree is the tree the local gates recorded only when the commits hold
 exactly what was tested; anything changed after the local gates makes their logs stop counting.
 
 
