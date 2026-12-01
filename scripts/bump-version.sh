@@ -2,7 +2,8 @@
 set -e
 
 # Script to bump version in mix.exs
-# Usage: ./scripts/bump-version.sh [major|minor|patch]
+# Usage: ./scripts/bump-version.sh [major|minor|patch|X.Y.Z]
+# X.Y.Z sets that version as it is: the release workflow passes the one release-bump.sh decided (issue #405).
 
 BUMP_TYPE=${1:-patch}
 
@@ -32,9 +33,15 @@ case $BUMP_TYPE in
     PATCH=$((PATCH + 1))
     ;;
   *)
-    echo "Invalid bump type: $BUMP_TYPE"
-    echo "Usage: $0 [major|minor|patch]"
-    exit 1
+    if [[ $BUMP_TYPE =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+      MAJOR=${BASH_REMATCH[1]}
+      MINOR=${BASH_REMATCH[2]}
+      PATCH=${BASH_REMATCH[3]}
+    else
+      echo "Invalid bump type: $BUMP_TYPE"
+      echo "Usage: $0 [major|minor|patch|X.Y.Z]"
+      exit 1
+    fi
     ;;
 esac
 
