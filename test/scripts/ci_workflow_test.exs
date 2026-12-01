@@ -320,4 +320,36 @@ defmodule Malachi.CiWorkflowTest do
       assert ci_followers() == []
     end
   end
+
+  describe "release branches (#405)" do
+    # The branches an event of a workflow runs for, as yamerl reads its `on`.
+    defp branches(file, event) do
+      [document] = :yamerl_constr.file(String.to_charlist(WorkflowText.path(file)), [:str_node_as_binary])
+      {"on", on} = List.keyfind(document, "on", 0)
+      {^event, settings} = List.keyfind(on, event, 0)
+      Map.new(settings)["branches"]
+    end
+
+    test "a merge into a release branch runs CI, so its head carries the CI Summary release.yml requires" do
+      assert branches("ci.yml", "push") == ["main", "release/**"]
+      assert branches("ci.yml", "pull_request") == ["**"]
+    end
+
+    test "a pull request into a release branch gets the security audit and the image build main's get" do
+      assert branches("security.yml", "pull_request") == ["main", "release/**"]
+      assert branches("docker-build.yml", "pull_request") == ["main", "release/**"]
+      # Pushes stay main's: only main's image is published from here.
+      assert branches("security.yml", "push") == ["main"]
+      assert branches("docker-build.yml", "push") == ["main"]
+    end
+
+    test "the benchmark A/B baseline is an input defaulting to main, never main by name" do
+      text = File.read!(WorkflowText.path("benchmark.yml"))
+      refute text =~ ~r/^\s+ref: main$/m
+      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 2
+
+      assert text =~
+               ~r/^      baseline_ref:\n        description: [^\n]+\n        type: string\n        default: 'main'$/m
+    end
+  end
 end

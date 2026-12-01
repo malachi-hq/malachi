@@ -1,11 +1,13 @@
 name: CI
 
 # Only for an open pull request, draft or ready for review (the default pull_request types cover both), plus
-# main after a merge, which keeps the cache pull requests restore and the Codecov base current. A branch with
-# no pull request runs nothing: a push to it would have run every job twice once a pull request existed.
+# main after a merge, which keeps the cache pull requests restore and the Codecov base current, and a release
+# branch after each merge into it (#405), so its head carries the CI Summary release.yml requires. Any other
+# branch with no pull request runs nothing: a push to it would have run every job twice once a pull request
+# existed.
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
     branches: ['**']
 

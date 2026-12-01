@@ -35,6 +35,10 @@ on:
         description: 'Measure what proving a preallocated tail is unwritten costs (issue #149). Seconds, not minutes.'
         type: boolean
         default: false
+      baseline_ref:
+        description: 'The A/B baseline the dispatched branch is compared with: main, or the release branch it targets (#405)'
+        type: string
+        default: 'main'
       store_error_path_ab:
         description: 'Paired A/B of the storage error path against main (issue #147). Tens of minutes.'
         type: boolean
@@ -181,14 +185,15 @@ jobs:
           if-no-files-found: error
 
       # The measurement behind issue #147: does handing storage errors back cost the produce hot path
-      # anything? It compares this checkout against main, so main is checked out beside it, outside the
-      # workspace, and both are built from their own sources. The runner's temp dir is ext4 on a real disk,
-      # the platform the answer is about; the script refuses to call a run too short to judge a pass.
+      # anything? It compares this checkout against main (or the baseline_ref input, such as the release branch
+      # it targets), so the baseline is checked out beside it, outside the workspace, and both are built from
+      # their own sources. The runner's temp dir is ext4 on a real disk, the platform the answer is about; the
+      # script refuses to call a run too short to judge a pass.
       - name: Check out main as the A/B baseline
         if: ${{ inputs.store_error_path_ab }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ inputs.baseline_ref }}
           path: store-error-path-baseline
           persist-credentials: false
 
@@ -421,7 +426,7 @@ jobs:
       - name: Check out main as the A/B baseline
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ inputs.baseline_ref }}
           path: rate-limit-baseline
           persist-credentials: false
 
