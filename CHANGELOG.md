@@ -3,6 +3,48 @@
 Every release of Malachi, newest first. The release workflow writes each section from
 `scripts/release-notes.sh --changes-only` in the commit that bumps the version.
 
+## v0.28.5 (2026-12-01)
+
+### Upgrading
+
+- A clustered node (one with `MALACHI_CLUSTER_STRATEGY` set, or more than one `MALACHI_LOG_NODES`) now refuses to start unless two conditions hold:
+  - `RELEASE_COOKIE` is a random secret of the deployment: at least 20 bytes, not a value committed to the repository, and not the release's baked cookie. Set the same value on every node, for example `openssl rand -hex 32`.
+  - Erlang distribution runs over mutual TLS: `MALACHI_DIST_TLS=true` with `MALACHI_DIST_TLS_OPTFILE` pointing at an options file that verifies the peers both ways (`{verify, verify_peer}` on each side and `{fail_if_no_peer_cert, true}` on the server). See `rel/dist_tls.conf.example` and `scripts/generate-dist-certs.sh`. The certificate must name each host a node is dialled by, one by one: OTP checks host names exactly, so the script refuses wildcard names.
+
+  `MALACHI_DIST_TLS=false` keeps plaintext distribution explicitly, with a warning on every boot.
+- A refused node exits with status 78, from the release before its VM starts and from the VM itself. Under systemd, `RestartPreventExitStatus=78` stops it from restarting in a loop; under Docker Compose, bound the restarts and alert on 78.
+- Moving a plaintext cluster to TLS takes a full stop and start, because TLS and plaintext nodes cannot talk to each other:
+  1. Set the cookie, `MALACHI_DIST_TLS=true` and the options file on every node.
+  2. Stop every node.
+  3. Start them all again.
+- A cluster running on a cookie this release refuses (a committed placeholder, a short one, or the baked one) moves the same way, since nodes with different cookies cannot connect: set the new cookie on every node, stop them all, then start them all.
+- The image no longer ships `releases/COOKIE`. A single node without `RELEASE_COOKIE` draws a random cookie on its first start and keeps it for `bin/malachi rpc`, `remote` and `stop`, in `COOKIE-<node name>` under `MALACHI_COOKIE_DIR` (default `${TMPDIR:-/tmp}/malachi-cookie-<uid>`). Delete that file to draw a new one; in the image `/tmp` is a tmpfs, so a recreated container draws a new one anyway. If the file is gone while the node runs, `rpc`, `remote` and `stop` refuse and name it: pass the node's cookie in `RELEASE_COOKIE`.
+- Operator tasks (`mix malachi.user`, `acl`, `ring`, `reshard`, ...) against a TLS node run with `MALACHI_DIST_TLS=true` and `ELIXIR_ERL_OPTIONS="-proto_dist inet_tls -ssl_dist_optfile <options file>"`.
+- `docker-compose.cluster.yml` and `docker-compose.cluster-durable.yml` hold no cookie anymore. The harnesses set the cookie and the certificates up per run. To run the durable cluster by hand, first run `. scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"`; Compose reads a relative path there as a named volume.
+- `MALACHI_DIST_INTERFACE` (an IPv4 address) binds epmd and the distribution port to one interface. The Kubernetes example sets it to the pod IP and adds a NetworkPolicy for ports 4369 and 9100.
+- The Node.js client and its CLIs take `MALACHI_CLIENT_TLS`, `MALACHI_CLIENT_TLS_CACERT`, `MALACHI_CLIENT_TLS_CERT`, `MALACHI_CLIENT_TLS_KEY` and `MALACHI_CLIENT_TLS_INSECURE`; flags win over the variables.
+
+(#393)
+
+### Fixes
+
+- security alerts and advisories (#393)
+
+### Documentation
+
+- **site:** set the default hashtags of the linkedin templates (#386)
+- describe malachi as an independent implementation inspired by northguard (#388)
+- **blog:** introduce malachi (#389)
+
+### Other
+
+- release communication (#375)
+- **site:** add the LinkedIn Page kit and link the Page (#381)
+- **site:** stage the social preview as the og:image (#382)
+- **site:** add a tracking free newsletter form (#383)
+- **site:** show blog charts as images in the feed, and publish to dev.to from its import (#392)
+- faster test suite (#396)
+
 ## v0.28.4 (2026-11-17)
 
 ### Performance
