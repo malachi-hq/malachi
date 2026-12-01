@@ -1,11 +1,11 @@
 name: Release & Publish
 
-# Publishes a release when the commits merged since the previous release include something a user acts on
-# (issue #366): a feat, fix or perf pull request, a dependency or base image update, a breaking change, or one
-# labelled `release`. docs, chore, ci, test, refactor, style and build merges publish nothing on their own and
-# are listed in the next release's notes. scripts/release_lib.sh holds the rule; a release bumps the version in
-# mix.exs, commits the bump to main, tags it and builds the image from the tag. The image of main itself is
-# docker-build.yml's, tagged `main` and `sha-<sha>`, never a version.
+# Publishes a release when main takes one (issues #366 and #405): the merge of a branch `release/vX.Y.Z`
+# publishes exactly X.Y.Z, checked against the pull requests merged into that branch, and a hotfix (a pull
+# request labelled `bug`, merged straight into main) publishes a patch. Every other merge into main (Dependabot,
+# the published results) publishes nothing and is listed in the next release's notes. scripts/release_lib.sh
+# holds the rule; a release sets the version in mix.exs, commits the bump to main, tags it and builds the image
+# from the tag. The image of main itself is docker-build.yml's, tagged `main` and `sha-<sha>`, never a version.
 #
 # main takes changes only through a reviewed pull request, and the daily OCI run executes whatever main holds, so
 # no workflow token may write to it. The bump is the one exception, and it is pushed with a short-lived token of
@@ -40,7 +40,7 @@ jobs:
       pull-requests: read
     outputs:
       release: ${{ steps.gate.outputs.release || steps.pr.outputs.release }}
-      bump: ${{ steps.gate.outputs.bump }}
+      version: ${{ steps.gate.outputs.version }}
 
     steps:
       - name: 🛡️ Harden the runner
@@ -77,6 +77,13 @@ jobs:
             }
             console.log(`Commit ${context.sha} is the merge of #${pr.number}.`);
 
+            // A fork can name its branch release/vX.Y.Z too; only this repository's release branches publish.
+            const repo = `${context.repo.owner}/${context.repo.repo}`;
+            if (pr.head.ref.startsWith('release/') && pr.head.repo?.full_name !== repo) {
+              core.setFailed(`❌ #${pr.number} merged ${pr.head.ref} from ${pr.head.repo?.full_name}, not ${repo}.`);
+              return;
+            }
+
             const { data: checkRuns } = await github.rest.checks.listForRef({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -102,26 +109,26 @@ jobs:
 
             core.setOutput('pr', String(pr.number));
 
-      # The decision is the largest bump among the commits since the previous release, not this merge's alone:
-      # releases run one at a time and a newer push replaces a queued run, so a feat whose own run was cancelled
-      # is released by the next run, a merge's or a direct push's (the published results follow most merges).
-      # The merge this run is for fails here when its subject has no recognised type, with what to do
-      # (scripts/release-bump.sh); a direct push names no such merge.
+      # The decision reads every change since the previous release, not this merge's alone: releases run one at a
+      # time and a newer push replaces a queued run, so a release merge or a hotfix whose own run was cancelled is
+      # released by the next run, a merge's or a direct push's (the published results follow most merges).
+      # It fails here on a release branch whose name is not a version above the previous one and at least what
+      # its changes need, and on a merge with no recognised type, with what to do (scripts/release-bump.sh).
       - name: Decide whether the merged commits publish a release
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ steps.pr.outputs.pr }}
         run: |
-          PREV=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          PREV=$(git describe --first-parent --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
           PRS="$RUNNER_TEMP/release-prs"
           scripts/release-prs.sh "$PREV" HEAD "$PRS"
           TRIGGER=()
           if [ -n "$PR" ]; then TRIGGER=(--trigger "$GITHUB_SHA"); fi
-          BUMP=$(scripts/release-bump.sh --range "$PREV" HEAD "$PRS" "${TRIGGER[@]}")
-          echo "Since ${PREV:-the first commit}: $BUMP"
-          echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
-          if [ "$BUMP" = none ]; then echo "release=false"; else echo "release=true"; fi >> "$GITHUB_OUTPUT"
+          VERSION=$(scripts/release-bump.sh --range "$PREV" HEAD "$PRS" "${TRIGGER[@]}")
+          echo "Since ${PREV:-the first commit}: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$VERSION" = none ]; then echo "release=false"; else echo "release=true"; fi >> "$GITHUB_OUTPUT"
 
   release:
     needs: verify-ci
@@ -189,7 +196,7 @@ jobs:
       - name: Find the previous release
         if: steps.released.outputs.SKIP == 'false'
         id: prev
-        run: echo "TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+        run: echo "TAG=$(git describe --first-parent --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
 
       # Read again here, not passed from verify-ci: the tip of main may hold merges that run never saw.
       - name: Read the merged pull requests
@@ -199,25 +206,25 @@ jobs:
           PREV: ${{ steps.prev.outputs.TAG }}
         run: scripts/release-prs.sh "$PREV" HEAD "$RUNNER_TEMP/release-prs"
 
-      - name: Determine version bump type
+      - name: Decide the version
         if: steps.released.outputs.SKIP == 'false'
-        id: bump_type
+        id: decide
         env:
           PREV: ${{ steps.prev.outputs.TAG }}
         run: |
-          BUMP=$(scripts/release-bump.sh --range "$PREV" HEAD "$RUNNER_TEMP/release-prs")
-          echo "Since ${PREV:-the first commit}: $BUMP"
-          echo "BUMP_TYPE=$BUMP" >> "$GITHUB_OUTPUT"
+          VERSION=$(scripts/release-bump.sh --range "$PREV" HEAD "$RUNNER_TEMP/release-prs")
+          echo "Since ${PREV:-the first commit}: $VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Bump version
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         id: bump
         env:
-          BUMP_TYPE: ${{ steps.bump_type.outputs.BUMP_TYPE }}
-        run: scripts/bump-version.sh "$BUMP_TYPE"
+          VERSION: ${{ steps.decide.outputs.VERSION }}
+        run: scripts/bump-version.sh "$VERSION"
 
       - name: Get new version
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         id: version
         run: |
           NEW_VERSION=$(grep '@version' mix.exs | head -1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
@@ -227,7 +234,7 @@ jobs:
       # Before anything is pushed: notes that cannot be written leave no bump and no tag behind, and the next
       # run releases the same commits.
       - name: Write the release notes
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         env:
           PREV: ${{ steps.prev.outputs.TAG }}
           NEW_VERSION: ${{ steps.version.outputs.NEW_VERSION }}
@@ -237,14 +244,14 @@ jobs:
       # (#373): the release post generator reads a version's changes from there. Written before anything is
       # pushed, like the notes.
       - name: Prepend the release to the changelog
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         env:
           PREV: ${{ steps.prev.outputs.TAG }}
           NEW_VERSION: ${{ steps.version.outputs.NEW_VERSION }}
         run: scripts/changelog-prepend.sh "$PREV" HEAD "$NEW_VERSION" "$RUNNER_TEMP/release-prs" CHANGELOG.md
 
       - name: Commit version bump
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         run: |
           git add mix.exs CHANGELOG.md
           git commit -m "chore: bump version to ${{ steps.version.outputs.NEW_VERSION }}"
@@ -252,13 +259,13 @@ jobs:
           git push origin HEAD:main
 
       - name: Create Git tag
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         run: |
           git tag -a "v${{ steps.version.outputs.NEW_VERSION }}" -m "Release v${{ steps.version.outputs.NEW_VERSION }}"
           git push origin "v${{ steps.version.outputs.NEW_VERSION }}"
 
       - name: Create GitHub Release
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: v${{ steps.version.outputs.NEW_VERSION }}
@@ -276,7 +283,7 @@ jobs:
       # touches site/blog/, never on this version bump's push.
       # Dispatch it here so it checks out main (now bumped) and republishes the site with the new version.
       - name: Rebuild the documentation site for the new version
-        if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'
+        if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run pages.yml --ref main

@@ -94,6 +94,27 @@ defmodule Malachi.Release.PostTest do
                Measurements.find(repo, "loadtest-node.json", "v0.1.1")
     end
 
+    test "finds the run of a release merge (#405): tag^ is the merge commit of release/vX.Y.Z into main",
+         %{repo: repo} do
+      git!(repo, ["checkout", "-q", "-b", "release/v0.2.0"])
+      write(repo, "lib.txt", "v1\nissue one\n")
+      commit!(repo, "feat: issue one (#2)")
+      write(repo, "lib.txt", "v1\nissue one\nissue two\n")
+      commit!(repo, "fix: issue two (#3)")
+      git!(repo, ["checkout", "-q", "main"])
+      write(repo, "hotfix.txt", "hot\n")
+      commit!(repo, "fix: a hotfix on main meanwhile (#4)")
+      git!(repo, ["merge", "-q", "--no-ff", "-m", "release: v0.2.0 (#5)", "release/v0.2.0"])
+      merge = git!(repo, ["rev-parse", "--short=7", "HEAD"])
+      write(repo, "mix.exs", mix_exs("0.2.0", "~> 1.0"))
+      commit!(repo, "chore: bump version to 0.2.0")
+      git!(repo, ["tag", "-a", "v0.2.0", "-m", "v0.2.0"])
+      publish!(repo, "loadtest-node.json", merge, rate(100))
+
+      assert git!(repo, ["rev-parse", "--short=7", "v0.2.0^{commit}^"]) == merge
+      assert {:ok, %{git_ref: ^merge}} = Measurements.find(repo, "loadtest-node.json", "v0.2.0")
+    end
+
     test "finds it when it lands after the next release's tag, as two releases close together do",
          %{repo: repo} do
       first = release!(repo, "0.1.1")
