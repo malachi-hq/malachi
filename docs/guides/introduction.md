@@ -1,7 +1,7 @@
 # Introduction
 
-Malachi is a **distributed log storage system** written in Elixir: an open-source reimplementation of the
-architecture behind LinkedIn's NorthGuard, running on the BEAM.
+Malachi is a **distributed log storage system** written in Elixir: an independent, open-source implementation
+inspired by the public design of LinkedIn's NorthGuard, running on the BEAM. Malachi is not affiliated with or endorsed by LinkedIn.
 
 It is a **log, not a queue**. Producers append records to a named, ordered, replicated log; consumers read
 from a position they carry themselves. Nothing is destroyed on read, several consumers can read the same
@@ -20,7 +20,7 @@ data independently, and a consumer can rewind.
 ## What you get
 
 - **An append-only log per topic**, durable on disk (segments with CRC-checked records, fsync before ack)
-  and replicated across nodes by **quorum**.
+  and replicated across nodes: a write is acknowledged once a **majority** of its replicas has fsynced it.
 - **A client that never chooses partitions.** You produce by *key*, and every record you consume comes with
   its **position in its range's history**, which a split only extends. That is the point: the broker can
   split, merge and restripe the underlying ranges while the cluster runs, without breaking any client.

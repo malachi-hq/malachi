@@ -1,6 +1,7 @@
 # Contributing to Malachi
 
-Malachi is an OSS reimplementation of LinkedIn's NorthGuard: a CP log broker on the BEAM, where a
+Malachi is an independent OSS implementation inspired by the public design of LinkedIn's NorthGuard (not
+affiliated with LinkedIn): a CP log broker on the BEAM, where a
 record belongs to a segment, a segment is the unit of replication, and an acknowledged write is durable
 on a majority before the client hears about it.
 
@@ -34,6 +35,13 @@ engaging with the recorded reason wastes your time first.
 explains what the log guarantees and, just as importantly, what it deliberately does not.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the shorter map.
 
+**Install Git LFS before touching the blog or the kit.** Two folders keep their PNG images in Git LFS
+(`.gitattributes`): the blog's charts, `site/blog/**/*.png`, and the social and LinkedIn kit,
+`site/kit/**/*.png`. Run `git lfs install` once after installing [git-lfs](https://git-lfs.com); without it a
+new image there is committed as a plain file, and CI refuses it. `scripts/site-images-pull.sh` fetches them,
+after checking each one against its size budget (150 KB for a chart, 300 KB for a kit image). A PNG anywhere
+else under `site/` is neither stored in LFS nor checked by it.
+
 ## How an issue is shaped here
 
 Every issue uses the same five sections, whatever its label:
@@ -50,6 +58,31 @@ missing name stops the automation.
 
 A `bug` label always means Priority P0 on the board.
 
+## What publishes a release
+
+Not every merge does. The pull request's title, in Conventional Commits form (`type(scope)!: summary`),
+decides it when the pull request is merged; `pr-checks` refuses a title the release would not understand.
+
+| Title | Release |
+| --- | --- |
+| `feat` | minor |
+| `fix`, `perf`, `revert`, `chore(deps)`, `chore(docker)` | patch |
+| `!` after the type or scope (`feat!:`, `fix(api)!:`) | major |
+| `docs`, `chore`, `ci`, `test`, `refactor`, `style`, `build` | none: listed in the next release's notes |
+| `chore(dev-deps)`, `chore(ci)`, `chore(terraform)` (Dependabot's development packages, actions, providers) | none |
+
+Two labels change it: `major` forces a major, and `release` turns a title that publishes nothing into a
+patch, for a change users need now. No other label has an effect.
+
+A milestone deserves more than a line in a list. Write two or three sentences in the issue's `## PR`
+section under `**Release highlights**` (or in the pull request's `## Release highlights` section) and they
+open the release notes. Only a pull request whose author has write access to the repository contributes
+highlights, since a description can be edited after the merge.
+
+A change an operator has to act on when upgrading (a setting to add, a step before a rolling restart, a
+behaviour that changes) goes in the pull request's `## Upgrading` section. It is printed under Upgrading
+in the release notes and in `CHANGELOG.md`, under the same write access rule as the highlights.
+
 ## What "done" means
 
 Passing CI is the floor, not the bar. Before a change is ready:
@@ -63,7 +96,34 @@ mix docs --warnings-as-errors
 mix coveralls
 ```
 
-Coverage aims at 100% on the files a change touches, and 80% is the floor.
+Coverage aims at 100% on the files a change touches, and 80% is the floor. CI fails below 85% on the
+whole suite (`minimum_coverage` in `coveralls.json`, the only place the threshold is set).
+
+### How CI runs the suite
+
+CI runs the suite once, split across `TEST_PARTITIONS` jobs (8) that run at the same time: `mix test
+--partitions` gives each test module to one partition, so together they run every test once. Each one
+exports its coverage, and the Coverage job merges the exports, applies the threshold and uploads the one
+report Codecov receives. Code Quality runs the checks that read the source rather than run it (warnings,
+formatting, design tokens, credo, unused dependencies, Hex advisories) and the docs build, and none of them
+hides a failure behind `continue-on-error` (#390). One partition runs locally as CI runs it:
+
+```bash
+MIX_TEST_PARTITION=3 mix test --partitions 8
+```
+
+A module runs whole inside one partition, so the slowest module sets the floor of the partition that gets
+it: a module of a few minutes is better split, and one that shares nothing with the running application is
+better async. Measured on the Linux runners for #390: before, the five green runs on main of the old
+single job suite (runs 45717082251, 45745739980, 45831056103, 45862513551 and 45865484130); after, four
+attempts of one commit of its pull request (run 45912431193). Each range is the spread between those runs,
+the noise of the runners:
+
+| | Before (5 runs) | After (4 runs) |
+|---|---|---|
+| CI run, first job start to CI Summary | 23 min 51 s to 25 min 37 s | 6 min 3 s to 7 min 6 s |
+| The suite | one job of 21 min 47 s to 23 min 33 s (in the first run, 1275 s of tests: 72 s async, 1203 s sync) | 8 partitions, the slowest 268 s to 291 s, then Coverage 66 s to 82 s |
+| Code Quality | 20 min 42 s to 24 min 5 s, running the suite and Dialyzer a second time | 48 s to 67 s |
 
 Changes to durability, replication, storage or failover also run the chaos drills, which inject real
 faults into a 3-node cluster and certify that every acknowledged write survives:

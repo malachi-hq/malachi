@@ -1,10 +1,16 @@
 defmodule Malachi.Site do
+  alias Malachi.Site.Blog
+  alias Malachi.Site.Comments
+  alias Malachi.Site.Newsletter
+  alias Malachi.Site.Theme
+
   @moduledoc """
   Stages the landing page at the root of the published documentation site, and the files that go with it.
 
   `mix docs` writes ExDoc's output to `doc/`, where `index.html` is only a redirect to the introduction. This
   module replaces that redirect with the landing page, and writes `robots.txt` and `sitemap.xml` beside the
-  pages it covers. It also merges the landing page's `llms.txt` summary with the one ExDoc already writes.
+  pages it covers. It also merges the landing page's `llms.txt` summary with the one ExDoc already writes, and
+  follows it with the blog's newest posts (`Malachi.Site.Blog.llms_section/2`) in a block it rewrites every time.
 
   The `docs` alias runs `mix malachi.docs.site` after the ExDoc build, so `mix docs` stages the landing page. CI
   runs `--check` after the docs build, and the browser checks in `site/checks` run on the staged tree.
@@ -17,12 +23,23 @@ defmodule Malachi.Site do
   `verify/2` checks a staged tree and returns the problems among these checks: the landing page is in place, fully
   filled, references no font on this site that the site does not ship, every font the source ships is staged,
   `robots.txt`, `sitemap.xml` and `llms.txt` are present, and every URL in `sitemap.xml` and every Markdown link to this site
-  in `llms.txt` resolves to a file in `doc/`. A link to a directory resolves when that directory has an `index.html`.
+  in `llms.txt` resolves to a file in `doc/`, and so does every `<a href>` on the landing page that links to this
+  site (the docs and the blog among them). A link to a directory resolves when that directory has an `index.html`.
   It does not compare the page with `mix.exs`, so run stage again after the version or the licence changes.
-  Not checked: the landing page's own links other than fonts, fonts on other hosts, bare URLs in `llms.txt`,
+  Not checked: fonts on other hosts, bare URLs in `llms.txt`,
   code examples, HTML links in `llms.txt`, and links to other sites, including other paths on this host, which belong to
   other sites. Fonts
   under `/fonts/` on this host are checked, and so is every font this site serves, whichever folder holds it.
+
+  The social preview (`site/kit/social-preview.png`, #373) is staged at `doc/kit/social-preview.png`, where the
+  landing page's `og:image` names it, and `verify/3` checks that it is the image itself (not its Git LFS pointer,
+  unless `lfs_pointers: true`), 1280x640 and within 300 KB, and that every `og:image` and `twitter:image` on the
+  landing page resolves in `doc/`.
+
+  The blog (#373) is staged with the rest, and `verify/3` adds its checks, which `Malachi.Site.Blog` lists: every
+  post finished and readable, its images in place and within budget, the index and the Atom feed staged, and the
+  links of its pages resolving on this site. With a `newsletter:` in `mix.exs`, the blog's pages carry its form
+  and `blog/privacy.html` its privacy note (`Malachi.Site.Newsletter`).
   """
 
   @source "site"
@@ -37,6 +54,8 @@ defmodule Malachi.Site do
     "ui_kits/website/site.js",
     "ui_kits/website/scenes.js",
     "ui_kits/website/model.js",
+    # The blog's own styles (#373); its pages also load site.css for the header and footer.
+    "ui_kits/website/blog.css",
     "styles.css",
     "tokens/base.css",
     "tokens/colors.css",
@@ -47,9 +66,20 @@ defmodule Malachi.Site do
     "assets/logo-mark.svg",
     "assets/logo.svg"
   ]
+  # The image a link to the site previews with (#373): drawn in site/kit by render.sh, stored in Git LFS, and staged
+  # where the landing page's og:image names it. Its size is the one render.sh draws, its budget the kit's.
+  @social_preview "kit/social-preview.png"
+  @social_preview_size {1280, 640}
+  @social_preview_max_bytes 300 * 1024
+  # The landing page's image tags: each names a file this site must serve, or another site's.
+  @image_meta ~r{<meta\s+(?:property="og:image"|name="twitter:image")\s+content="([^"]*)"}
   @landing_marker ~s(<meta name="malachi:landing" content="1">)
   @summary_begin "<!-- malachi:summary begin -->"
   @summary_end "<!-- malachi:summary end -->"
+  # The blog's posts in llms.txt change with every post, not with the version, so they sit in a block of their own
+  # right after the summary, and staging replaces it whole every time.
+  @blog_begin "<!-- malachi:blog begin -->"
+  @blog_end "<!-- malachi:blog end -->"
   # Any `{{...}}` is a placeholder, so a misspelt or differently cased name is an error rather than text.
   @placeholder ~r/\{\{([^{}]+)\}\}/
   # A reference the landing page makes to a file: an `src`, `href` or `data` attribute, quoted or not, with spaces
@@ -81,6 +111,10 @@ defmodule Malachi.Site do
   # compares this with LICENSE fails until the two agree.
   @licenses %{"MIT" => "MIT License", "Apache-2.0" => "Apache License 2.0"}
 
+  @doc "The page files of the kit staged beside the landing page, as paths under `site/`."
+  @spec page_sources() :: [String.t()]
+  def page_sources, do: @page_sources
+
   @doc "The project settings the landing page is built from, read from `Mix.Project.config/0`."
   @spec from_project(keyword()) :: map()
   def from_project(project) do
@@ -88,7 +122,9 @@ defmodule Malachi.Site do
       version: project[:version],
       licenses: get_in(project, [:package, :licenses]),
       site_url: project[:site_url],
-      main: get_in(project, [:docs, :main])
+      main: get_in(project, [:docs, :main]),
+      newsletter: project[:newsletter],
+      blog_comments: project[:blog_comments]
     }
   end
 
@@ -140,18 +176,21 @@ defmodule Malachi.Site do
   end
 
   @doc """
-  Writes the landing page, the fonts, `llms.txt`, `robots.txt` and `sitemap.xml` into `root/doc`.
+  Writes the landing page, the fonts, the social preview, `llms.txt`, `robots.txt` and `sitemap.xml` into `root/doc`.
 
   The checks run before anything is written. Each file is written to a temporary name and then renamed into
   place, so no file is left half-written; a run interrupted between two renames can leave `doc/` partly
   staged. Running `stage` again completes such a run, unless `doc/llms.txt` already holds a summary from
   another version, which needs `mix docs` first. Raises when `doc/<main>.html` is missing, because the landing
   page links to it; when `site/fonts` holds no font, or two fonts share a name ignoring case, or a font or the
-  fonts folder cannot be read or listed; when `index.html`, `llms.txt` or the licence in `mix.exs` cannot be used.
+  fonts folder cannot be read or listed; when `site/kit/social-preview.png` is missing; when `index.html`,
+  `llms.txt` or the licence in `mix.exs` cannot be used.
   """
   @spec stage(Path.t(), map()) :: :ok
   def stage(root, config) do
     meta = metadata(config)
+    newsletter = Newsletter.from_config!(config)
+    comments = Comments.from_config!(config)
     doc = Path.join(root, "doc")
     main = config.main <> ".html"
 
@@ -159,10 +198,31 @@ defmodule Malachi.Site do
       Mix.raise("doc/#{main} is missing, so the landing page would link to nothing. Run mix docs first.")
     end
 
-    landing = root |> read!(@landing_source) |> fill(meta) |> stage_paths() |> with_marker()
-    llms = merge_llms(summary_block(fill(read!(root, @llms_source), meta)), Path.join(doc, "llms.txt"))
+    preview = Path.join([root, @source, @social_preview])
+
+    unless File.regular?(preview) do
+      Mix.raise(
+        "#{@source}/#{@social_preview} is missing, so links to the site would preview no image. Run site/kit/render.sh."
+      )
+    end
+
+    # The theme switch is the blog's too (Malachi.Site.Theme), so the landing page takes it from the same source.
+    theme = Theme.placeholders(Theme.script!(root))
+    landing = root |> read!(@landing_source) |> fill(Map.merge(meta, theme)) |> stage_paths() |> with_marker()
+
+    llms =
+      root
+      |> read!(@llms_source)
+      |> fill(meta)
+      |> summary_block()
+      |> merge_llms(Path.join(doc, "llms.txt"))
+      |> put_blog_block(Blog.llms_section(root, meta))
+
     pages = for rel <- @page_sources, do: {dest_of(rel), stage_asset(dest_of(rel), read!(root, rel))}
     fonts = font_files!(root)
+    # Before the sitemap, which lists every page in doc/, the blog's among them. The blog refuses a post it
+    # cannot read before it writes anything.
+    :ok = Blog.stage(root, doc, meta, &write!(doc, &1, &2), newsletter, comments)
     sitemap_xml = sitemap(doc, meta)
 
     File.mkdir_p!(Path.join(doc, "fonts"))
@@ -172,6 +232,8 @@ defmodule Malachi.Site do
     end
 
     remove_stale_fonts(doc, fonts)
+    File.mkdir_p!(Path.join(doc, Path.dirname(@social_preview)))
+    replace!(Path.join(doc, @social_preview), &File.cp!(preview, &1))
     write!(doc, "index.html", landing)
     write!(doc, "llms.txt", llms)
     for {dest, text} <- pages, do: write!(doc, dest, text)
@@ -211,19 +273,102 @@ defmodule Malachi.Site do
   @doc """
   Returns every problem in a staged `root/doc`, or `[]` when it is correct. See the moduledoc for what is checked.
   A fonts folder that cannot be listed raises instead: a list that left that folder out would not be complete.
+  `opts` go to `Malachi.Site.Blog.errors/4` (`lfs_pointers: true` on a fork's pull request).
   """
-  @spec verify(Path.t(), map()) :: [String.t()]
-  def verify(root, config) do
+  @spec verify(Path.t(), map(), keyword()) :: [String.t()]
+  def verify(root, config, opts \\ []) do
     meta = metadata(config)
     doc = Path.join(root, "doc")
 
     index_errors(doc, meta) ++
+      landing_link_errors(doc, meta) ++
+      image_meta_errors(doc, meta) ++
+      social_preview_errors(doc, Keyword.get(opts, :lfs_pointers, false)) ++
       page_errors(doc) ++
       css_url_errors(doc, site_path(meta)) ++
       ensure_file(doc, "robots.txt") ++
       staged_font_errors(root, doc) ++
       sitemap_errors(doc, meta) ++
-      llms_errors(doc, meta)
+      llms_errors(doc, meta) ++
+      Blog.errors(
+        root,
+        doc,
+        meta,
+        opts
+        |> Keyword.put(:newsletter, Newsletter.from_config!(config))
+        |> Keyword.put(:comments, Comments.from_config!(config))
+      )
+  end
+
+  @doc false
+  # For Malachi.Site.Blog: the problem with one absolute URL a staged page links to, or none when it resolves
+  # in doc/ or names another site. The same reading of a URL as the sitemap and llms.txt checks.
+  @spec link_errors(Path.t(), map(), String.t(), String.t()) :: [String.t()]
+  def link_errors(doc, meta, url, where), do: unresolved(doc, meta, url, where)
+
+  @anchor_href ~r/<a\b[^>]*?\bhref\s*=\s*"([^"]*)"/i
+
+  # Every link on the landing page to this site resolves in doc/ (a directory through its index.html), so a link to
+  # the docs or the blog cannot point at a page the build never wrote. Fragments and other sites are passed over, as
+  # unresolved/4 reads them.
+  defp landing_link_errors(doc, meta) do
+    case File.read(Path.join(doc, "index.html")) do
+      {:ok, html} ->
+        @anchor_href
+        |> Regex.scan(html, capture: :all_but_first)
+        |> List.flatten()
+        |> Enum.uniq()
+        |> Enum.flat_map(&unresolved(doc, meta, &1, "doc/index.html"))
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  # Every og:image and twitter:image on the landing page names a file staged in doc/, or another site's.
+  defp image_meta_errors(doc, meta) do
+    case File.read(Path.join(doc, "index.html")) do
+      {:ok, html} ->
+        for [_, url] <- Regex.scan(@image_meta, html),
+            error <- unresolved(doc, meta, url, "doc/index.html (image)"),
+            do: error
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  # The staged preview is the image itself, at the size render.sh draws and within the kit's budget. A fork's pull
+  # request never fetches LFS images (`lfs_pointers: true`), and site-images-pull.sh --check-only has checked the
+  # pointer's declared size instead.
+  defp social_preview_errors(doc, pointers?) do
+    shown = "doc/#{@social_preview}"
+    path = Path.join(doc, @social_preview)
+    {w, h} = @social_preview_size
+
+    case File.stat(path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size > @social_preview_max_bytes ->
+        ["#{shown} is #{div(size, 1024)} KB; the social preview is at most #{div(@social_preview_max_bytes, 1024)} KB"]
+
+      {:ok, %File.Stat{type: :regular}} ->
+        cond do
+          Blog.lfs_pointer?(path) and pointers? -> []
+          Blog.lfs_pointer?(path) -> ["#{shown} is a Git LFS pointer, not the image: run git lfs pull"]
+          png_size(path) == {w, h} -> []
+          true -> ["#{shown} is not a #{w}x#{h} PNG: run site/kit/render.sh"]
+        end
+
+      _ ->
+        ["#{shown} is missing"]
+    end
+  end
+
+  # The width and height a PNG's header declares, or nil for a file that is not a PNG.
+  defp png_size(path) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, 24)) do
+      {:ok, <<137, "PNG", 13, 10, 26, 10, _len::32, "IHDR", w::32, h::32>>} -> {w, h}
+      _ -> nil
+    end
   end
 
   @css_url ~r/url\(\s*["']?([^"')\s]+)["']?\s*\)/
@@ -318,7 +463,7 @@ defmodule Malachi.Site do
   # A font is a reference with a font extension that resolves to this site, whichever folder holds it, and every file
   # under fonts/ must be staged. A font outside fonts/ that is missing is reported, as is a font this check cannot
   # place, or one that names a font outside this site's path under /fonts/. Any other reference, outside fonts/, is
-  # passed over, and the page's own links are not checked by any other function.
+  # passed over here; the page's `<a href>` links are landing_link_errors/2's.
   defp font_errors(doc, html, meta) do
     @reference
     |> Regex.scan(html, capture: :all_but_first)
@@ -703,6 +848,22 @@ defmodule Malachi.Site do
   # A file with a summary from another version cannot be merged safely: ExDoc has to rewrite it first.
   defp summary_block(summary) do
     @summary_begin <> "\n" <> String.trim_trailing(summary) <> "\n" <> @summary_end <> "\n"
+  end
+
+  # The llms.txt with its blog block, after the summary, holding `section` (none when it is empty): any block an
+  # earlier staging wrote is taken out first.
+  defp put_blog_block(llms, section) do
+    without =
+      Regex.replace(~r/\n?#{Regex.escape(@blog_begin)}.*?#{Regex.escape(@blog_end)}\n/s, llms, "")
+
+    case String.trim(section) do
+      "" ->
+        without
+
+      text ->
+        block = "\n" <> @blog_begin <> "\n" <> text <> "\n" <> @blog_end <> "\n"
+        String.replace(without, @summary_end <> "\n", @summary_end <> "\n" <> block, global: false)
+    end
   end
 
   defp merge_llms(block, existing_path) do

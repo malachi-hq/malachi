@@ -2,8 +2,8 @@
 
 ## Project overview
 
-Malachi is an open-source, 100% Elixir reimplementation of LinkedIn's **NorthGuard** log-storage
-architecture: a CP (consistent, partition-tolerant), horizontally-scalable **log broker**. Clients speak
+Malachi is an open-source, 100% Elixir independent implementation inspired by the public design of LinkedIn's
+**NorthGuard** log storage, not affiliated with LinkedIn: a CP (consistent, partition-tolerant), horizontally-scalable **log broker**. Clients speak
 **topics, keys, and opaque cursors**, never partitions or offsets, so the broker can split, merge, and
 restripe its storage underneath without breaking clients. The control plane is replicated by quorum (Raft
 via `ra`); cluster membership uses SWIM.
@@ -227,10 +227,13 @@ make docker-build | docker-buildx | compose-up | compose-logs | clean
   mix deps.audit
   mix test
   ```
-- **PRs:** tests green, formatted, Credo clean, audit clean; conventional-commit title. Release bump: a
-  `feat:` title or a `[minor]`/`minor` label → minor; `[major]` in the title or a `major` label → major;
-  anything else → patch. `release.yml` reads the title and the labels, not the PR body, so `BREAKING
-  CHANGE:` in the body does not bump the version.
+- **PRs:** tests green, formatted, Credo clean, audit clean; conventional-commit title (`type(scope)!: summary`,
+  checked by `scripts/release-bump.sh --check`). The merged title decides the release (`scripts/release_lib.sh`):
+  `feat` → minor; `fix`, `perf`, `revert`, `chore(deps)`, `chore(docker)` → patch; `!` after the type or the
+  `major` label → major; `docs`, `chore`, `ci`, `test`, `refactor`, `style`, `build` → no release (listed in
+  the next one's notes), unless the `release` label asks for a patch. No other label counts, and `BREAKING
+  CHANGE:` in the body does not bump the version. A `## Release highlights` section in the PR description
+  opens the release notes when its author has write access.
 
 ## Adding features
 

@@ -6,7 +6,10 @@ defmodule StorageChaosTest do
   # The drill runs for real in a throwaway tree with stubs first on the PATH: `docker` logs every call and
   # answers from STUB_* variables, and `sleep` returns at once. Portable on purpose (bash, awk, sed, jq), since
   # the drill is run by hand on macOS as well as on the Linux hosts it certifies.
-  use ExUnit.Case, async: false
+  #
+  # Async: every test has its own tree, stubs, log and result under its tmp_dir, the drill gets its environment
+  # per call, and nothing here touches the running application (#390).
+  use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
   @moduletag timeout: 120_000
@@ -15,7 +18,7 @@ defmodule StorageChaosTest do
 
   setup_all do
     # Missing tools fail loudly instead of skipping: a skipped harness test reads as a passing one.
-    for tool <- ~w(bash jq awk sed uptime) do
+    for tool <- ~w(bash jq awk sed uptime openssl) do
       System.find_executable(tool) || flunk("#{tool} is required to test scripts/docker-storage-chaos.sh")
     end
 
@@ -26,7 +29,7 @@ defmodule StorageChaosTest do
     root = Path.join(dir, "tree")
     File.mkdir_p!(Path.join(root, "scripts"))
 
-    for name <- ~w(docker-storage-chaos.sh chaos_lib.sh) do
+    for name <- ~w(docker-storage-chaos.sh chaos_lib.sh cluster_dist_lib.sh generate-dist-certs.sh) do
       File.cp!(Path.join(@scripts, name), Path.join([root, "scripts", name]))
     end
 

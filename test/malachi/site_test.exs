@@ -4,6 +4,9 @@ defmodule Malachi.SiteTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Site
+  alias Malachi.Site.Theme
+
+  import Malachi.Test.SiteFixture, only: [write: 3, write_page_kit: 1, write_social_preview: 1, png: 2]
 
   @moduletag :tmp_dir
 
@@ -35,6 +38,7 @@ defmodule Malachi.SiteTest do
     write(root, "site/assets/fonts/bricolage.woff2", "font-bytes")
     write(root, "site/assets/fonts/OFL.txt", "SIL Open Font License")
     write_page_kit(root)
+    write_social_preview(root)
 
     write(root, "doc/index.html", @redirect)
     write(root, "doc/introduction.html", "<h1>Introduction</h1>")
@@ -43,21 +47,6 @@ defmodule Malachi.SiteTest do
     write(root, "doc/llms.txt", "# Malachi API\n\n- [Module](api.html)\n")
 
     %{root: root}
-  end
-
-  # The page files the kit ships beside the landing page. Their content is not checked here, only that they are staged.
-  defp write_page_kit(root) do
-    for rel <- ~w(ui_kits/website/site.css ui_kits/website/site.js ui_kits/website/scenes.js ui_kits/website/model.js
-                  styles.css tokens/base.css tokens/colors.css tokens/effects.css tokens/marketing.css
-                  tokens/spacing.css tokens/typography.css assets/logo-mark.svg assets/logo.svg) do
-      write(root, "site/" <> rel, "/* #{rel} */")
-    end
-  end
-
-  defp write(root, path, content) do
-    full = Path.join(root, path)
-    File.mkdir_p!(Path.dirname(full))
-    File.write!(full, content)
   end
 
   defp read(root, path), do: File.read!(Path.join(root, path))
@@ -181,6 +170,7 @@ defmodule Malachi.SiteTest do
                "https://example.test/malachi/",
                "https://example.test/malachi/api.html",
                "https://example.test/malachi/benchmarks/",
+               "https://example.test/malachi/blog/",
                "https://example.test/malachi/introduction.html"
              ]
     end
@@ -254,10 +244,89 @@ defmodule Malachi.SiteTest do
       assert snapshot(root) == first
     end
 
+    test "stages the kit's social preview, byte for byte, where the landing page's og:image names it", %{root: root} do
+      stage!(root)
+
+      assert read(root, "doc/kit/social-preview.png") == read(root, "site/kit/social-preview.png")
+    end
+
+    test "refuses when the social preview is missing, and leaves doc/ as it was", %{root: root} do
+      File.rm!(Path.join(root, "site/kit/social-preview.png"))
+      before = snapshot(root)
+
+      error = assert_raise Mix.Error, fn -> stage!(root) end
+      assert error.message =~ "site/kit/social-preview.png is missing"
+      assert error.message =~ "site/kit/render.sh"
+      assert snapshot(root) == before
+    end
+
     defp snapshot(root) do
       Path.wildcard(Path.join(root, "doc/**/*"))
       |> Enum.filter(&File.regular?/1)
       |> Map.new(&{&1, File.read!(&1)})
+    end
+  end
+
+  describe "verify/2, the social preview" do
+    @preview "doc/kit/social-preview.png"
+    @pointer "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 14000\n"
+
+    test "reports the staged preview when it is missing", %{root: root} do
+      stage!(root)
+      File.rm!(Path.join(root, @preview))
+
+      assert "#{@preview} is missing" in Site.verify(root, @config)
+    end
+
+    test "reports a Git LFS pointer, and accepts it with lfs_pointers: true", %{root: root} do
+      stage!(root)
+      write(root, @preview, @pointer)
+
+      assert "#{@preview} is a Git LFS pointer, not the image: run git lfs pull" in Site.verify(root, @config)
+      assert Site.verify(root, @config, lfs_pointers: true) == []
+    end
+
+    test "reports a PNG of another size, and a file that is not a PNG", %{root: root} do
+      stage!(root)
+
+      for content <- [png(1200, 630), png(640, 1280), "GIF89a not a png at all"] do
+        write(root, @preview, content)
+
+        assert "#{@preview} is not a 1280x640 PNG: run site/kit/render.sh" in Site.verify(root, @config),
+               inspect(content)
+      end
+    end
+
+    test "reports a preview over the 300 KB budget, at the budget it passes", %{root: root} do
+      stage!(root)
+      header = png(1280, 640)
+
+      write(root, @preview, header <> :binary.copy(<<0>>, 300 * 1024 - byte_size(header)))
+      assert Site.verify(root, @config) == []
+
+      write(root, @preview, header <> :binary.copy(<<0>>, 300 * 1024 + 1 - byte_size(header)))
+      assert "#{@preview} is 300 KB; the social preview is at most 300 KB" in Site.verify(root, @config)
+    end
+
+    test "reports an og:image or twitter:image on this site that is not staged, and passes another site's", %{
+      root: root
+    } do
+      stage!(root)
+      html = read(root, "doc/index.html")
+
+      write(
+        root,
+        "doc/index.html",
+        html <>
+          ~s(<meta property="og:image" content="https://example.test/malachi/kit/missing.png">) <>
+          ~s(<meta name="twitter:image" content="https://example.test/malachi/kit/gone.png">) <>
+          ~s(<meta property="og:image" content="https://cdn.example.org/x.png">)
+      )
+
+      assert Site.verify(root, @config) == [
+               "doc/index.html (image) links to https://example.test/malachi/kit/missing.png, which is not in doc/",
+               "doc/index.html (image) links to https://example.test/malachi/kit/gone.png, which is not in doc/"
+             ]
     end
   end
 
@@ -286,11 +355,51 @@ defmodule Malachi.SiteTest do
       stage!(root)
       File.rm!(Path.join(root, "doc/index.html"))
 
-      # The sitemap still lists the root URL, so it is reported too: a removed landing page is a dead entry.
+      # The sitemap still lists the root URL, and the blog links home to it, so both are reported too: a removed
+      # landing page is a dead entry and a dead link.
       assert Site.verify(root, @config) == [
                "doc/index.html is missing",
-               "doc/sitemap.xml links to https://example.test/malachi/, which is not in doc/"
+               "doc/sitemap.xml links to https://example.test/malachi/, which is not in doc/",
+               "doc/blog/index.html (../index.html) links to https://example.test/malachi/index.html, which is not in doc/"
              ]
+    end
+
+    test "reports a link on the landing page to a page of this site that was never written", %{root: root} do
+      stage!(root)
+      write(root, "doc/index.html", read(root, "doc/index.html") <> ~s(<a class="x" href="nope.html">Nope</a>))
+
+      assert Site.verify(root, @config) == ["doc/index.html links to nope.html, which is not in doc/"]
+    end
+
+    test "a link to a folder resolves through its index.html, and is reported without one", %{root: root} do
+      stage!(root)
+      html = read(root, "doc/index.html")
+
+      write(root, "doc/index.html", html <> ~s(<a href="benchmarks/">Benchmarks</a><a href="blog/">Blog</a>))
+      assert Site.verify(root, @config) == []
+
+      File.mkdir_p!(Path.join(root, "doc/empty"))
+      write(root, "doc/index.html", html <> ~s(<A HREF="empty/">Empty</A>))
+      assert Site.verify(root, @config) == ["doc/index.html links to empty/, which is not in doc/"]
+    end
+
+    test "passes over fragments and links to other sites on the landing page", %{root: root} do
+      stage!(root)
+
+      links =
+        ~s(<a href="#main">Skip</a><a href="https://github.com/malachi-hq/malachi">GitHub</a>) <>
+          ~s(<a href="mailto:someone@example.test">Mail</a><a href="https://example.test/other/">Other</a>)
+
+      write(root, "doc/index.html", read(root, "doc/index.html") <> links)
+
+      assert Site.verify(root, @config) == []
+    end
+
+    test "reports a relative link on the landing page that climbs out of the site", %{root: root} do
+      stage!(root)
+      write(root, "doc/index.html", read(root, "doc/index.html") <> ~s(<a href="../elsewhere.html">Out</a>))
+
+      assert Site.verify(root, @config) == ["doc/index.html links to ../elsewhere.html, which leaves this site"]
     end
 
     test "reports a font the landing page references and the staged tree does not ship", %{root: root} do
@@ -963,11 +1072,11 @@ defmodule Malachi.SiteTest do
       assert Enum.any?(Site.verify(root, @config), &(&1 =~ "fonts/missing.woff2, which is not in doc/"))
     end
 
-    test "a link that is not a font is not reported, even when this check cannot read it", %{root: root} do
+    test "a link this check cannot read is reported once, as a link and not as a font", %{root: root} do
       stage!(root)
       write(root, "doc/index.html", read(root, "doc/index.html") <> ~s(<a href="https:about">x</a>))
 
-      assert Site.verify(root, @config) == []
+      assert Site.verify(root, @config) == ["doc/index.html links to https:about, which this check cannot read"]
     end
 
     test "a backslash in a root-relative link in llms.txt is another site's path, as the forward slash is", %{
@@ -1190,11 +1299,11 @@ defmodule Malachi.SiteTest do
       assert Enum.any?(Site.verify(root, @config), &(&1 =~ "dist/gone.woff2, which is not in doc/"))
     end
 
-    test "a link to a page outside fonts/ that is not a font is not reported", %{root: root} do
+    test "a missing page outside fonts/ is reported once, as a link and not as a font", %{root: root} do
       stage!(root)
       write(root, "doc/index.html", read(root, "doc/index.html") <> ~s[<a href="dist/notes.html">x</a>])
 
-      assert Site.verify(root, @config) == []
+      assert Site.verify(root, @config) == ["doc/index.html links to dist/notes.html, which is not in doc/"]
     end
 
     test "a list-item reference definition in llms.txt is read as a link, and its target checked", %{root: root} do
@@ -1438,6 +1547,19 @@ defmodule Malachi.SiteTest do
       assert html =~ ~s(<meta property="og:title")
     end
 
+    test "previews with the kit's social preview, which it stages, on Open Graph and on X", %{root: root} do
+      stage!(root)
+      html = read(root, "doc/index.html")
+      url = "https://example.test/malachi/kit/social-preview.png"
+
+      assert html =~ ~s(<meta property="og:image" content="#{url}">)
+      assert html =~ ~s(<meta property="og:image:width" content="1280">)
+      assert html =~ ~s(<meta property="og:image:height" content="640">)
+      assert html =~ ~s(<meta name="twitter:card" content="summary_large_image">)
+      assert html =~ ~s(<meta name="twitter:image" content="#{url}">)
+      assert File.regular?(Path.join(root, "doc/kit/social-preview.png"))
+    end
+
     test "its JSON-LD block parses and carries the version and licence from the config", %{root: root} do
       stage!(root)
 
@@ -1484,6 +1606,30 @@ defmodule Malachi.SiteTest do
       stage!(root)
 
       assert read(root, "doc/index.html") =~ ~s(href="introduction.html")
+    end
+
+    test "carries the shared theme switch once, from theme.js, before its stylesheets", %{root: root} do
+      stage!(root)
+      html = read(root, "doc/index.html")
+      script = Theme.script!(root)
+
+      assert [_] = Regex.scan(~r/#{Regex.escape("<script>" <> script <> "</script>")}/, html)
+      assert [_] = Regex.scan(~r/#{Regex.escape(Theme.toggle())}/, html)
+      refute html =~ "{{theme_"
+      [head | _] = String.split(html, ~s(<link rel="stylesheet"), parts: 2)
+      assert head =~ script
+    end
+
+    test "links the blog from its top navigation and its footer, and the link resolves", %{root: root} do
+      stage!(root)
+      html = read(root, "doc/index.html")
+
+      for nav <- [~r{<nav class="top-nav".*?</nav>}s, ~r{<nav class="foot-nav".*?</nav>}s] do
+        [block] = Regex.run(nav, html)
+        assert block =~ ~r{<a[^>]*href="blog/"[^>]*>Blog</a>}, "no Blog link in #{inspect(nav)}"
+      end
+
+      refute Enum.any?(Site.verify(root, @config), &(&1 =~ "doc/index.html links to"))
     end
 
     test "the staged marketing stylesheet reaches the font in doc/fonts/, not a path that is not staged", %{root: root} do
