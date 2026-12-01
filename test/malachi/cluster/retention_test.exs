@@ -455,11 +455,18 @@ defmodule Malachi.Cluster.RetentionTest do
     end
 
     test "unions with the age and size rules, each id once" do
-      metadata = counted([{"s0", 10}, {"s1", 10}, {"s2", 10}])
-      policies = %{"p" => %{retention: %{max_records: 15, max_age_ms: 5_000, max_bytes: 150}}}
-      ids = Retention.expired(metadata, 10_000, %{}, policies)
+      # Only s0 is old enough for age and 300 bytes is reached by dropping s0 alone, so s1 can only come from
+      # the count: s2 and s3 still hold 20 records, at least 15. All three rules pick s0.
+      metadata = counted([{"s0", 10}, {"s1", 10, 9_999}, {"s2", 10, 9_999}, {"s3", 10, 9_999}])
+      policies = %{"p" => %{retention: %{max_records: 15, max_age_ms: 5_000, max_bytes: 300}}}
+      only = fn retention -> Retention.expired(metadata, 10_000, %{}, %{"p" => %{retention: retention}}) end
 
-      assert Enum.sort(ids) == ["s0", "s1", "s2"]
+      assert only.(%{max_age_ms: 5_000}) == ["s0"]
+      assert only.(%{max_bytes: 300}) == ["s0"]
+      assert Enum.sort(only.(%{max_records: 15})) == ["s0", "s1"]
+
+      ids = Retention.expired(metadata, 10_000, %{}, policies)
+      assert Enum.sort(ids) == ["s0", "s1"]
       assert ids == Enum.uniq(ids)
     end
 

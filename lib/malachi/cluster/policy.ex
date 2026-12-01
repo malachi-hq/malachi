@@ -46,7 +46,8 @@ defmodule Malachi.Cluster.Policy do
 
   @typedoc """
   A named storage policy: per-topic retention overrides and a placement spread attribute. Both keys are
-  optional; a policy applies only the ones it sets, falling back to the global defaults otherwise.
+  optional; a policy applies only the ones it sets, falling back to the global defaults otherwise, except
+  `max_records`, which has no global value and is off when a policy leaves it out.
   """
   @type t :: %{
           optional(:retention) => %{
