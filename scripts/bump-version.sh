@@ -3,7 +3,7 @@ set -e
 
 # Script to bump version in mix.exs
 # Usage: ./scripts/bump-version.sh [major|minor|patch|X.Y.Z]
-# X.Y.Z sets that version as it is: the release workflow passes the one release-bump.sh decided (issue #405).
+# X.Y.Z sets that version as it is: the release workflow passes the one release-bump.sh decided.
 
 BUMP_TYPE=${1:-patch}
 

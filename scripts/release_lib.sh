@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# The release rule, in one place (issues #366 and #405). Sourced by scripts/release-prs.sh, release-bump.sh
+# The release rule, in one place. Sourced by scripts/release-prs.sh, release-bump.sh
 # and release-notes.sh, so the pull request title check, the release gate and the grouped notes read the
 # history the same way.
 #

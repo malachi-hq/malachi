@@ -13,7 +13,7 @@
 #        Writes <outdir>/diff.patch, <outdir>/files.txt (one path per line), <outdir>/base.txt and
 #        <outdir>/tree.txt, the tree this pin read, which review-state.sh begin checks before it counts a round.
 #        The base is what scripts/branch-base.sh says the branch was cut from: origin/main, or the release
-#        branch origin/release/vX.Y.Z of its milestone (#405). Without one it pins only what is uncommitted
+#        branch origin/release/vX.Y.Z of its milestone. Without one it pins only what is uncommitted
 #        and says so on stderr.
 #        With --since <tree> it pins the delta instead: what the working tree holds now against that tree
 #        (a tree review-state.sh reviewed before), with the same untracked, deleted, mode and generated

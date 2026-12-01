@@ -1,5 +1,5 @@
 defmodule PrTargetCheckTest do
-  # The target branch check of #405: main takes a release branch, Dependabot or a hotfix, and every other pull
+  # The target branch check: main takes a release branch, Dependabot or a hotfix, and every other pull
   # request targets its milestone's release branch. The script runs for real with the environment pr-checks.yml
   # gives it, and the workflow is checked to give it exactly that, through env and never inlined.
   use ExUnit.Case, async: true

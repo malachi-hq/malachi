@@ -94,7 +94,7 @@ defmodule Malachi.Release.PostTest do
                Measurements.find(repo, "loadtest-node.json", "v0.1.1")
     end
 
-    test "finds the run of a release merge (#405): tag^ is the merge commit of release/vX.Y.Z into main",
+    test "finds the run of a release merge: tag^ is the merge commit of release/vX.Y.Z into main",
          %{repo: repo} do
       git!(repo, ["checkout", "-q", "-b", "release/v0.2.0"])
       write(repo, "lib.txt", "v1\nissue one\n")

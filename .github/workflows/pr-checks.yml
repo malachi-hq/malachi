@@ -35,7 +35,7 @@ jobs:
 
       - name: 🎯 Check the target branch
         # main takes a release branch, Dependabot or a hotfix; every other pull request targets its milestone's
-        # release branch (#405). Every value is untrusted input: through env, never into the shell source.
+        # release branch. Every value is untrusted input: through env, never into the shell source.
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}

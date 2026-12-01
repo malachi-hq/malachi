@@ -321,7 +321,7 @@ defmodule Malachi.CiWorkflowTest do
     end
   end
 
-  describe "release branches (#405)" do
+  describe "release branches" do
     # The branches an event of a workflow runs for, as yamerl reads its `on`.
     defp branches(file, event) do
       [document] = :yamerl_constr.file(String.to_charlist(WorkflowText.path(file)), [:str_node_as_binary])

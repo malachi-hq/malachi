@@ -220,7 +220,7 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "release-bump.sh --check, a release pull request (#405)" do
+  describe "release-bump.sh --check, a release pull request" do
     test "takes exactly `release: vX.Y.Z` from release/vX.Y.Z", ctx do
       assert {out, 0, _} =
                run(ctx, "release-bump.sh", ["--check"], [
@@ -274,7 +274,7 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "release-bump.sh --range, a release merge publishes the version its branch names (#405)" do
+  describe "release-bump.sh --range, a release merge publishes the version its branch names" do
     @needs [
       {"feat: x (#2)", [], "minor"},
       {"fix: x (#2)", [], "patch"},
@@ -423,7 +423,7 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "release-bump.sh --range, on main with no release merge (#405)" do
+  describe "release-bump.sh --range, on main with no release merge" do
     @main [
       {"fix: x (#2)", ["bug"], "0.1.1"},
       {"docs: x (#2)", ["bug"], "0.1.1"},
@@ -657,7 +657,7 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "release-prs.sh, a release merge (#405)" do
+  describe "release-prs.sh, a release merge" do
     test "fetches the release pull request and each issue squashed into its branch, once", ctx do
       release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}, {"fix: b (#3)", []}])
       commit!(ctx.repo, "chore(deps): bump ra (#4)")
@@ -693,7 +693,7 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "release-notes.sh, a release merge (#405)" do
+  describe "release-notes.sh, a release merge" do
     setup ctx do
       release_merge!(ctx, "0.2.0", [{"feat(storage): range reads (#2)", []}, {"fix: close the segment (#3)", []}])
       pr!(ctx, 2, body: "## Release highlights\nRange reads.\n\n## Upgrading\nSet the flag.\n")
@@ -726,7 +726,7 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "bump-version.sh (#405)" do
+  describe "bump-version.sh" do
     setup ctx do
       File.write!(Path.join(ctx.repo, "mix.exs"), ~s|  @version "0.28.4"\n|)
       :ok

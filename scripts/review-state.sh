@@ -3,7 +3,7 @@
 # current base, the tree the last complete round reviewed, and the findings already decided. The
 # adversarial-review skill drives it; the Stop hook asks once, through remind, whether a branch with
 # commits ahead of its base has been reviewed at all. The base is what scripts/branch-base.sh says the
-# branch was cut from: origin/main, or the release branch origin/release/vX.Y.Z of its milestone (#405).
+# branch was cut from: origin/main, or the release branch origin/release/vX.Y.Z of its milestone.
 #
 #   review-state.sh status            base, rounds, the cap, the reviewed tree, whether the reminder was given
 #   review-state.sh begin [--extra] [--pinned <tree>]

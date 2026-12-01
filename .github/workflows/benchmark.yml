@@ -36,7 +36,7 @@ on:
         type: boolean
         default: false
       baseline_ref:
-        description: 'The A/B baseline the dispatched branch is compared with: main, or the release branch it targets (#405)'
+        description: 'The A/B baseline the dispatched branch is compared with: main, or the release branch it targets'
         type: string
         default: 'main'
       store_error_path_ab:

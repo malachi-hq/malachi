@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The release gate (issues #366 and #405): which version, if any, the changes since the previous release publish.
+# The release gate: which version, if any, the changes since the previous release publish.
 #
 #   scripts/release-bump.sh --check | --range <prev_tag|""> <head> <prs_dir> [--trigger <sha>]
 #

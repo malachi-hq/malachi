@@ -1,6 +1,6 @@
 name: Release & Publish
 
-# Publishes a release when main takes one (issues #366 and #405): the merge of a branch `release/vX.Y.Z`
+# Publishes a release when main takes one: the merge of a branch `release/vX.Y.Z`
 # publishes exactly X.Y.Z, checked against the pull requests merged into that branch, and a hotfix (a pull
 # request labelled `bug`, merged straight into main) publishes a patch. Every other merge into main (Dependabot,
 # the published results) publishes nothing and is listed in the next release's notes. scripts/release_lib.sh

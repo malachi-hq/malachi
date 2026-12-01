@@ -42,7 +42,7 @@ defmodule AutoReviewHookTest do
       refute message =~ "\""
     end
 
-    test "a branch cut from a release branch is told it is ahead of that release (#405)", ctx do
+    test "a branch cut from a release branch is told it is ahead of that release", ctx do
       File.write!(Path.join(ctx.repo, "r.ex"), "r\n")
       commit!(ctx.repo, "an issue already in the release")
       git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])
@@ -52,7 +52,7 @@ defmodule AutoReviewHookTest do
       assert message =~ "commits ahead of origin/release/v0.2.0 and no adversarial review"
     end
 
-    test "a branch with no commits past its release branch is not reminded (#405)", ctx do
+    test "a branch with no commits past its release branch is not reminded", ctx do
       commit_feature!(ctx)
       git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])
       assert run(ctx) == {"", 0}

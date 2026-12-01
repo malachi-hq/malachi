@@ -1,5 +1,5 @@
 defmodule BranchBaseTest do
-  # scripts/branch-base.sh is the one place the review tooling learns what a branch was cut from (#405):
+  # scripts/branch-base.sh is the one place the review tooling learns what a branch was cut from:
   # origin/main for a hotfix, origin/release/vX.Y.Z for an issue of that release. review-state.sh, the Stop hook
   # and pin-diff.sh all ask it, so a wrong answer reviews the wrong diff everywhere at once. It runs for real
   # here, against throwaway repositories whose remote branches are refs, as a clone's are.

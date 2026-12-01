@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the branch a pull request targets (issue #405), from pr-checks.yml:
+# Checks the branch a pull request targets, from pr-checks.yml:
 #
 #   scripts/pr-target-check.sh
 #

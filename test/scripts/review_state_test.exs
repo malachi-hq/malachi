@@ -136,7 +136,7 @@ defmodule ReviewStateTest do
       assert rows == "1\tdeclined\ta.ex\tthe old line\ta title\n"
     end
 
-    test "a branch cut from a release branch counts its rounds against that release (#405)", ctx do
+    test "a branch cut from a release branch counts its rounds against that release", ctx do
       write(ctx, "r.ex", "r\n")
       commit!(ctx.repo, "an issue already in the release")
       git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])

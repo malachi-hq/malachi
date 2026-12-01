@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The base a branch was cut from (issue #405), for the review tooling that compares a branch with it:
+# The base a branch was cut from, for the review tooling that compares a branch with it:
 #
 #   scripts/branch-base.sh [<rev>]
 #

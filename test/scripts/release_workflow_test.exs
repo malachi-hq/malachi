@@ -268,7 +268,7 @@ defmodule ReleaseWorkflowTest do
     end
   end
 
-  describe "a release branch publishes the version it names (#405)" do
+  describe "a release branch publishes the version it names" do
     test "the version decided is set as it is, passed through the environment", %{jobs: jobs} do
       bump = step(jobs["release"], "Bump version")
       assert bump =~ "VERSION: ${{ steps.decide.outputs.VERSION }}"

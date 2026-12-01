@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Records what a release needs from each pull request merged since the previous release (issues #366, #405):
+# Records what a release needs from each pull request merged since the previous release:
 #
 #   scripts/release-prs.sh <prev_tag|""> <head> <out_dir>
 #

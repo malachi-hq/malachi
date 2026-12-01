@@ -4,7 +4,7 @@
 #   scripts/release-notes.sh [--changes-only] <prev_tag|""> <head> <version> <prs_dir>
 #
 # 1. A title line with the version.
-# The pull requests are the changes release_lib.sh's release_entries lists in <prev_tag>..<head> (issue #405):
+# The pull requests are the changes release_lib.sh's release_entries lists in <prev_tag>..<head>:
 # each one squashed into a merged release branch, and each one merged straight into main. A merge itself is
 # left out: its branch's pull requests stand for it, and a release pull request's description lists issues,
 # not changes.
