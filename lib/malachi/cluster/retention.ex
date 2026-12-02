@@ -37,8 +37,9 @@ defmodule Malachi.Cluster.Retention do
     * a range nothing descends from (a live range, or the last of a sealed topic) keeps at least
       `max_records` of its own offsets, whatever its ancestors keep;
     * a range something descends from expires whole once every range descending from it with nothing
-      below it holds `max_records` on its own, since all of its history is then older than the last
-      `max_records` of every reader of those ranges; until then it is kept whole.
+      below it holds `max_records` on its own, counting only what the other rules leave of it in the same
+      sweep, since all of its history is then older than the last `max_records` of every reader of those
+      ranges; until then it is kept whole.
 
   Every reader of the ranges as they stand at the sweep therefore keeps at least its last `max_records`. A
   later split hands each child only its key slice of what its parent kept, so a reader of a range split
@@ -380,10 +381,10 @@ defmodule Malachi.Cluster.Retention do
         metadata.ranges |> Map.values() |> Enum.filter(&Map.has_key?(counted, &1.topic)) |> Enum.group_by(& &1.topic)
 
       sealed_by_range =
-        for {{topic, _seq} = range_id, _retention, oldest_first, _ids} <- judged,
+        for {{topic, _seq} = range_id, _retention, oldest_first, ids} <- judged,
             Map.has_key?(counted, topic),
             into: %{},
-            do: {range_id, oldest_first}
+            do: {range_id, {oldest_first, surviving(oldest_first, ids)}}
 
       sealed_ids_by_topic = sealed_by_range |> Map.keys() |> Enum.group_by(&elem(&1, 0))
 
@@ -420,12 +421,27 @@ defmodule Malachi.Cluster.Retention do
         index -> Map.update(index, parent, [leaf.id], &[leaf.id | &1])
       end
 
-    readable = Map.new(leaves, &{&1.id, readable_offsets(Map.get(sealed_by_range, &1.id, []), &1)})
+    # What each of those ranges still holds after this sweep: a segment another rule expires in it now is not
+    # counted toward covering its ancestors, or the two rules together would expire history that neither
+    # would on its own (a size cut on a child plus its whole parent).
+    readable =
+      Map.new(leaves, fn leaf ->
+        {_sealed, surviving} = Map.get(sealed_by_range, leaf.id, {[], []})
+        {leaf.id, readable_offsets(surviving, leaf)}
+      end)
 
     Map.new(ranges, fn range ->
-      sealed = Map.get(sealed_by_range, range.id, [])
+      {sealed, _surviving} = Map.get(sealed_by_range, range.id, {[], []})
       {range.id, count_pick(range, sealed, Map.get(leaves_under, range.id, []), readable, max_records)}
     end)
+  end
+
+  # `sealed` without the ids the rules that judge a range alone expire from it in this sweep.
+  defp surviving(sealed, []), do: sealed
+
+  defp surviving(sealed, expired) do
+    expired = MapSet.new(expired)
+    Enum.reject(sealed, &MapSet.member?(expired, &1.id))
   end
 
   # A range nothing descends from keeps at least `max_records` of its own offsets.
@@ -435,8 +451,9 @@ defmodule Malachi.Cluster.Retention do
   end
 
   # A range something descends from goes whole once every range at the bottom of its lines holds
-  # `max_records` on its own: all of its history is then older than the last `max_records` of every reader
-  # of those ranges as they stand now (a later split hands each child only its slice of what they keep).
+  # `max_records` on its own after this sweep's other rules (`readable`): all of its history is then older
+  # than the last `max_records` of every reader of those ranges as they stand now (a later split hands each
+  # child only its slice of what they keep).
   # Never in part, since its segments mix every child's key slice and no count of them is any one reader's.
   defp count_pick(_range, sealed, leaves, readable, max_records) do
     if Enum.all?(leaves, &(Map.fetch!(readable, &1) >= max_records)), do: Enum.map(sealed, & &1.id), else: []

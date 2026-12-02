@@ -564,6 +564,18 @@ defmodule Malachi.Cluster.RetentionTest do
       assert by_count(sealed, 15) == live
     end
 
+    test "a retired range is judged on what its live ranges keep after the other rules in the same sweep" do
+      # The size rule drops l0, leaving L with 10 records of its own. P is all a reader of L has beyond l1,
+      # so it must stay, as it does under either rule alone.
+      {metadata, left, right} = [{"p0", 10}] |> counted() |> split(@range)
+      metadata = metadata |> seal_in(left, [{"l0", 10}, {"l1", 10}]) |> seal_in(right, [{"r0", 20}])
+      only = fn retention -> expired(metadata, 10_000, %{}, %{"p" => %{retention: retention}}) end
+
+      assert only.(%{max_bytes: 150}) == ["l0"]
+      assert only.(%{max_records: 15}) == ["p0"]
+      assert only.(%{max_records: 15, max_bytes: 150}) == ["l0"]
+    end
+
     test "with an age bound too, age expires the parent while the count trims a child on its own" do
       # p0 is old, every child segment fresh. r is under the bound, so the count keeps p for r's readers,
       # and age expires it anyway; l trims its own oldest by count.
@@ -619,31 +631,12 @@ defmodule Malachi.Cluster.RetentionTest do
 
     property "along any line of splits, every reader keeps its own last records and a retired range goes whole or stays" do
       check all(
-              steps <- list_of({integer(0..7), list_of(integer(0..12), max_length: 3)}, max_length: 4),
+              steps <- lineage_steps(),
               tail <- list_of(integer(0..12), max_length: 3),
               max_records <- integer(0..40),
               max_runs: 200
             ) do
-        {metadata, _next} =
-          Enum.reduce(steps, {counted_topic(), 0}, fn {pick, lengths}, {metadata, next} ->
-            live = live_ranges(metadata)
-            range = Enum.at(live, rem(pick, length(live)))
-            specs = for {length, i} <- Enum.with_index(lengths), do: {"#{next}-#{i}", length}
-            metadata = seal_in(metadata, range, specs, sealed_end(metadata, range))
-
-            case Metadata.apply(metadata, {:split_range, range}) do
-              {metadata, {:ok, _left, _right}} -> {metadata, next + 1}
-              {_unchanged, {:error, :cannot_split}} -> {metadata, next + 1}
-            end
-          end)
-
-        metadata =
-          for range <- live_ranges(metadata), reduce: metadata do
-            metadata ->
-              specs = for {length, i} <- Enum.with_index(tail), do: {"#{inspect(range)}-#{i}", length}
-              seal_in(metadata, range, specs, sealed_end(metadata, range))
-          end
-
+        metadata = grown(steps, tail)
         expired = metadata |> by_count(max_records) |> MapSet.new()
 
         own = fn range ->
@@ -671,6 +664,65 @@ defmodule Malachi.Cluster.RetentionTest do
                 do: assert(kept_total.(live) >= max_records)
           end
         end
+      end
+    end
+
+    property "with a size bound too, a retired range goes only when every range below it keeps the bound after the sweep" do
+      check all(
+              steps <- lineage_steps(),
+              tail <- list_of(integer(0..12), max_length: 3),
+              max_records <- integer(0..40),
+              max_bytes <- integer(0..600),
+              max_runs: 200
+            ) do
+        metadata = grown(steps, tail)
+        policy = fn retention -> %{"p" => %{retention: retention}} end
+        by_size = metadata |> expired(10_000, %{}, policy.(%{max_bytes: max_bytes})) |> MapSet.new()
+
+        both =
+          metadata |> expired(10_000, %{}, policy.(%{max_records: max_records, max_bytes: max_bytes})) |> MapSet.new()
+
+        assert MapSet.subset?(by_size, both)
+
+        kept = fn range ->
+          for segment <- sealed_of(metadata, range), not MapSet.member?(both, segment.id), reduce: 0 do
+            sum -> sum + segment.length
+          end
+        end
+
+        for {retired, %{topic: "t", state: :sealed}} <- metadata.ranges,
+            segment <- sealed_of(metadata, retired),
+            MapSet.member?(both, segment.id) and not MapSet.member?(by_size, segment.id),
+            live <- live_ranges(metadata),
+            retired in metadata.ranges[live].parents do
+          assert kept.(live) >= max_records,
+                 "#{segment.id} of #{inspect(retired)} went while #{inspect(live)} keeps #{kept.(live)}"
+        end
+      end
+    end
+
+    # Up to four rounds of sealing segments of the given lengths into one live range and splitting it.
+    defp lineage_steps, do: list_of({integer(0..7), list_of(integer(0..12), max_length: 3)}, max_length: 4)
+
+    # The counted topic grown by `steps`, then `tail` sealed into every range still live.
+    defp grown(steps, tail) do
+      {metadata, _next} =
+        Enum.reduce(steps, {counted_topic(), 0}, fn {pick, lengths}, {metadata, next} ->
+          live = live_ranges(metadata)
+          range = Enum.at(live, rem(pick, length(live)))
+          specs = for {length, i} <- Enum.with_index(lengths), do: {"#{next}-#{i}", length}
+          metadata = seal_in(metadata, range, specs, sealed_end(metadata, range))
+
+          case Metadata.apply(metadata, {:split_range, range}) do
+            {metadata, {:ok, _left, _right}} -> {metadata, next + 1}
+            {_unchanged, {:error, :cannot_split}} -> {metadata, next + 1}
+          end
+        end)
+
+      for range <- live_ranges(metadata), reduce: metadata do
+        metadata ->
+          specs = for {length, i} <- Enum.with_index(tail), do: {"#{inspect(range)}-#{i}", length}
+          seal_in(metadata, range, specs, sealed_end(metadata, range))
       end
     end
 

@@ -152,8 +152,9 @@ What it guarantees, precisely:
   before its own, filtered to its key slice, so a retired range's segments mix every child's keys and no
   count of them is any one reader's. A live range keeps at least the bound of its own records, whatever
   its ancestors keep. A retired range is never cut in part: it expires whole once every live range
-  descending from it holds the bound on its own, since all of its history is then older than the last N
-  of every reader of those ranges, and until then it is kept whole. So a quiet sibling never makes a busy
+  descending from it holds the bound on its own, counting only what the other rules leave of it in the
+  same sweep, since all of its history is then older than the last N of every reader of those ranges,
+  and until then it is kept whole. So a quiet sibling never makes a busy
   range grow, and a retired range waits only for the ranges below it. The bound holds for the ranges as
   they stand at the sweep: a later split hands each child only its key slice of what its parent kept, so
   a reader of a range split after the sweep can hold fewer than N until the child fills.
@@ -163,7 +164,9 @@ What it guarantees, precisely:
   over such a hole as over one the size rule or a purge leaves, and after a frontend restart, reading
   from offset 0, it can pass one without a skip being reported.
 - **Unioned with the other rules.** A segment any rule picks expires, so a policy with `max_records` and
-  `max_age_ms` expires by whichever is reached first. A [legal hold](legal-hold.md) wins over all of them.
+  `max_age_ms` expires by whichever is reached first. `max_bytes` can still leave a range under N, as it
+  would alone, but `max_records` never adds to that: a retired range it expires was already covered by
+  what the other rules leave below it. A [legal hold](legal-hold.md) wins over all of them.
 
 ```bash
 mix malachi.policy define last-thousand --set retention.max_records=1000 --off retention.max_age_ms
