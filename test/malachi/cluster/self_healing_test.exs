@@ -3,6 +3,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
   alias Malachi.Test.SegmentFilesHelper
 
+  alias Malachi.Cluster.Placement
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.SelfHealing
   alias Malachi.Log.Record
@@ -212,7 +213,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
     assert read_values(b, segment_id) == ["x", "y", "z"]
   end
 
-  test "re-replication is rack-aware when :spread is forwarded" do
+  test "re-replication is rack-aware under the cluster-wide :spread_by" do
     [a1, a2, b1, b2] = [start_broker(), start_broker(), start_broker(), start_broker()]
     dead = start_broker()
     attrs = %{a1 => %{"rack" => "a"}, a2 => %{"rack" => "a"}, b1 => %{"rack" => "b"}, b2 => %{"rack" => "b"}}
@@ -220,7 +221,8 @@ defmodule Malachi.Cluster.SelfHealingTest do
     # segment on [a1, dead]; dead has left, so it is under-replicated for rf 2
     {metadata, segment_id} = sealed_segment([a1, dead], a1, ["x", "y"])
 
-    result = SelfHealing.heal_sealed(metadata, [a1, a2, b1, b2], 2, spread: {"rack", attrs})
+    result =
+      SelfHealing.heal_sealed(metadata, [a1, a2, b1, b2], 2, spread_by: "rack", broker_attributes: fn -> attrs end)
 
     assert [{:set_segment_replicas, ^segment_id, new_set}] = result.applied
     # with spread over two racks and rf 2, the healed set must span both racks (not concentrate in one)
@@ -294,13 +296,13 @@ defmodule Malachi.Cluster.SelfHealingTest do
     result = SelfHealing.heal_sealed(metadata, [a, b, c], 3)
 
     # no metadata change (the replica set is intact); the lost copy is rebuilt in place
-    assert result == %{applied: [], failed: [], repaired: [{segment_id, c}], unsettled: []}
+    assert result == %{below_min_domains: [], applied: [], failed: [], repaired: [{segment_id, c}], unsettled: []}
     assert ReplicationServer.stored_bytes(c, segment_id) == byte_size
     assert read_values(c, segment_id) == ["x", "y", "z"]
 
     # a second pass finds nothing to do
     assert SelfHealing.heal_sealed(metadata, [a, b, c], 3) ==
-             %{applied: [], failed: [], repaired: [], unsettled: []}
+             %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
   end
 
   test "repairs a truncated sealed copy from its truncation point, not by recopying" do
@@ -325,7 +327,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
     result = SelfHealing.heal_sealed(metadata, [a, b, c], 3)
 
-    assert result == %{applied: [], failed: [], repaired: [{segment_id, c}], unsettled: []}
+    assert result == %{below_min_domains: [], applied: [], failed: [], repaired: [{segment_id, c}], unsettled: []}
     assert ReplicationServer.stored_bytes(c, segment_id) == byte_size
     assert read_values(c, segment_id) == ["x", "y", "z"]
   end
@@ -354,7 +356,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
     # the caller believes all three are live; the dead pid does not answer the probe and is skipped
     assert SelfHealing.heal_sealed(metadata, [a, b, dead], 3) ==
-             %{applied: [], failed: [], repaired: [], unsettled: []}
+             %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
   end
 
   # Replaces the sealed segment's replica set so the restarted replica's NEW ref takes the dead
@@ -388,7 +390,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
     ExUnit.CaptureLog.capture_log(fn ->
       assert SelfHealing.heal_sealed(metadata, [a, b, c], 3) ==
-               %{applied: [], failed: [], repaired: [], unsettled: []}
+               %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
     end)
   end
 
@@ -527,7 +529,13 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
       result = SelfHealing.heal_sealed(metadata, [:a], 1, failed: MapSet.new([{segment_id, :a}]))
 
-      assert result == %{applied: [], failed: [{segment_id, :no_live_source}], repaired: [], unsettled: []}
+      assert result == %{
+               below_min_domains: [],
+               applied: [],
+               failed: [{segment_id, :no_live_source}],
+               repaired: [],
+               unsettled: []
+             }
     end
 
     # A latched copy must not hide a short copy on another replica from the integrity pass, and the latched
@@ -648,7 +656,13 @@ defmodule Malachi.Cluster.SelfHealingTest do
     {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, segment_id, [a, b, c], 0})
     {:ok, _last} = ReplicationServer.replicate(a, segment_id, [a], 0, records(["x"]))
 
-    assert SelfHealing.heal_sealed(metadata, [a, b, d], 3) == %{applied: [], failed: [], repaired: [], unsettled: []}
+    assert SelfHealing.heal_sealed(metadata, [a, b, d], 3) == %{
+             below_min_domains: [],
+             applied: [],
+             failed: [],
+             repaired: [],
+             unsettled: []
+           }
   end
 
   describe "the batched integrity probe" do
@@ -749,7 +763,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
       {result, calls} = traced_calls(replicas, fn -> SelfHealing.heal_sealed(metadata, replicas, 3, probe_chunk: 2) end)
 
-      assert result == %{applied: [], failed: [], repaired: [], unsettled: []}
+      assert result == %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
       # 5 segments in chunks of 2 is 3 calls per replica, where the per-segment probe made 5.
       for replica <- [a, b, c] do
         assert count(calls, replica, :stored_bytes_of) == 3
@@ -794,7 +808,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
       elapsed = System.monotonic_time(:millisecond) - started
 
       # The silent replica is skipped, never repaired, and its two other chunks are never sent.
-      assert result == %{applied: [], failed: [], repaired: [], unsettled: []}
+      assert result == %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
       assert count(calls, silent, :stored_bytes_of) == 1
       assert elapsed < 4_000, "the pass took #{elapsed} ms: more than one probe timeout for the silent replica"
     end
@@ -829,7 +843,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
         {metadata, _segment_ids} = sealed_segments(replicas, [a, b], 2)
 
         assert SelfHealing.heal_sealed(metadata, replicas, 3) ==
-                 %{applied: [], failed: [], repaired: [], unsettled: []}
+                 %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
       end
     end
 
@@ -850,7 +864,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
       result = SelfHealing.heal_sealed(metadata, replicas, 3, probe_chunk: 1, stored_bytes_of: probe)
 
       # c holds nothing, so a measurement would repair it; an unknown answer never does.
-      assert result == %{applied: [], failed: [], repaired: [], unsettled: []}
+      assert result == %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
       assert [{^c, [_one]}] = asked()
       for segment_id <- segment_ids, do: assert(read_values(c, segment_id) == [])
     end
@@ -953,7 +967,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
         end
 
         assert SelfHealing.heal_sealed(metadata, replicas, 3, stored_bytes_of: probe) ==
-                 %{applied: [], failed: [], repaired: [], unsettled: []}
+                 %{below_min_domains: [], applied: [], failed: [], repaired: [], unsettled: []}
 
         assert read_values(c, segment_id) == []
       end
@@ -1055,6 +1069,316 @@ defmodule Malachi.Cluster.SelfHealingTest do
       position = replicas |> Enum.with_index() |> Map.new()
       rename = fn {segment_id, replica} -> {segment_id, Map.get(position, replica, replica)} end
       %{result | repaired: Enum.sort(Enum.map(result.repaired, rename)), unsettled: Enum.map(result.unsettled, rename)}
+    end
+  end
+
+  describe "placement under the topic's storage policy" do
+    # One sealed segment of a new `topic` over `replica_set`, the topic bound to the policy NAMED `policy`
+    # (nil: none), its first replica seeded with the segment's records.
+    defp sealed_in(metadata, topic, policy, replica_set) do
+      {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, topic, 4})
+      metadata = bind(metadata, topic, policy)
+      segment_id = {root, 0}
+      {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, segment_id, replica_set, 0})
+      {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, segment_id, 2, 0, 0})
+      source = hd(replica_set)
+      {:ok, _last} = ReplicationServer.replicate(source, segment_id, [source], 0, records(["x", "y"]))
+      {metadata, segment_id}
+    end
+
+    defp bind(metadata, _topic, nil), do: metadata
+
+    defp bind(metadata, topic, name) do
+      {metadata, _reply} = Metadata.apply(metadata, {:bind_topic_policy, topic, name})
+      assert Metadata.topic_policy_name(metadata, topic) == name
+      metadata
+    end
+
+    # The policy store, as `name => definition`; a name it does not hold is undefined.
+    defp policies(definitions), do: fn name -> {:ok, Map.get(definitions, name)} end
+
+    # Attributes that tell the test, by message, each time they are read.
+    defp counted(attrs) do
+      test = self()
+
+      fn ->
+        send(test, :attributes_read)
+        attrs
+      end
+    end
+
+    defp brokers(count), do: for(_ <- 1..count, do: start_broker())
+
+    # The id of the first segment of a new topic named "events": its root range, sequence 0.
+    @first_segment {{"events", 0}, 0}
+
+    # `brokers` in the rendezvous order placement ranks them in for `segment_id`, best first. A test that
+    # gives brokers their roles by rank fails the same way on every run, whatever pids it was handed.
+    defp by_rank(segment_id, brokers) do
+      {:ok, ranked} = Placement.place(segment_id, brokers, length(brokers))
+      ranked
+    end
+
+    defp applied_set(result, segment_id) do
+      assert [{:set_segment_replicas, ^segment_id, set}] =
+               Enum.filter(result.applied, &match?({:set_segment_replicas, ^segment_id, _set}, &1))
+
+      set
+    end
+
+    # s and c1 share a zone and differ in rack; s and c2 share a rack and differ in zone.
+    defp zone_and_rack(s, c1, c2) do
+      %{
+        s => %{"zone" => "z1", "rack" => "r1"},
+        c1 => %{"zone" => "z1", "rack" => "r2"},
+        c2 => %{"zone" => "z2", "rack" => "r1"}
+      }
+    end
+
+    test "a replacement spreads over the policy's attribute, not the cluster-wide one" do
+      [s, c1, c2] = brokers(3)
+      attrs = zone_and_rack(s, c1, c2)
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", "p", [s, :dead])
+      opts = [spread_by: "rack", broker_attributes: fn -> attrs end]
+
+      bound =
+        SelfHealing.heal_sealed(
+          metadata,
+          [s, c1, c2],
+          2,
+          [policy_fun: policies(%{"p" => %{spread_by: "zone"}})] ++ opts
+        )
+
+      assert applied_set(bound, segment_id) == [s, c2]
+      assert read_values(c2, segment_id) == ["x", "y"]
+
+      # The same segment with its policy undefined spreads over the cluster-wide rack instead.
+      unbound = SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, [policy_fun: policies(%{})] ++ opts)
+      assert applied_set(unbound, segment_id) == [s, c1]
+    end
+
+    test "a policy spreads a topic even when the cluster-wide spread is off" do
+      # s ranks first and c3, the only broker of the other rack, last: plain ranking never picks c3, so only
+      # the policy's spread can.
+      [s, c1, c2, c3] = by_rank(@first_segment, brokers(4))
+      attrs = %{s => %{"rack" => "r1"}, c1 => %{"rack" => "r1"}, c2 => %{"rack" => "r1"}, c3 => %{"rack" => "r2"}}
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", "p", [s, :dead])
+      assert segment_id == @first_segment
+
+      result =
+        SelfHealing.heal_sealed(metadata, [s, c1, c2, c3], 2,
+          policy_fun: policies(%{"p" => %{spread_by: "rack"}}),
+          broker_attributes: fn -> attrs end
+        )
+
+      assert applied_set(result, segment_id) == [s, c3]
+    end
+
+    test "a topic that opted out heals by ranking alone, and never reads the attributes" do
+      [s, c1, c2, c3] = brokers(4)
+      attrs = %{s => %{"rack" => "r1"}, c1 => %{"rack" => "r1"}, c2 => %{"rack" => "r1"}, c3 => %{"rack" => "r2"}}
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", "p", [s, :dead])
+
+      result =
+        SelfHealing.heal_sealed(metadata, [s, c1, c2, c3], 2,
+          spread_by: "rack",
+          policy_fun: policies(%{"p" => %{spread_by: nil}}),
+          broker_attributes: counted(attrs)
+        )
+
+      assert {:ok, applied_set(result, segment_id)} == Placement.replenish(segment_id, [s, :dead], [s, c1, c2, c3], 2)
+      refute_received :attributes_read
+    end
+
+    test "a policy name that does not resolve, and a topic the metadata no longer has, fall back to the cluster-wide spread" do
+      [s, c1, c2] = brokers(3)
+      opts = [spread_by: "rack", broker_attributes: fn -> zone_and_rack(s, c1, c2) end]
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", "gone", [s, :dead])
+
+      undefined = SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, [policy_fun: policies(%{})] ++ opts)
+      assert applied_set(undefined, segment_id) == [s, c1]
+
+      no_topic = %{metadata | topics: %{}}
+
+      orphan =
+        SelfHealing.heal_sealed(
+          no_topic,
+          [s, c1, c2],
+          2,
+          [policy_fun: policies(%{"gone" => %{spread_by: "zone"}})] ++ opts
+        )
+
+      assert applied_set(orphan, segment_id) == [s, c1]
+    end
+
+    test "each policy name is read once per pass, and a store that fails is not asked again in that pass" do
+      [s, spare] = brokers(2)
+      {metadata, one} = sealed_in(Metadata.new(), "one", "p", [s, :dead])
+      {metadata, two} = sealed_in(metadata, "two", "p", [s, :dead])
+      {metadata, three} = sealed_in(metadata, "three", "q", [s, :dead])
+      test = self()
+
+      reading = fn name ->
+        send(test, {:policy_read, name})
+        {:ok, nil}
+      end
+
+      result = SelfHealing.heal_sealed(metadata, [s, spare], 2, policy_fun: reading)
+      assert Enum.map([one, two, three], &applied_set(result, &1)) == [[s, spare], [s, spare], [s, spare]]
+      assert_received {:policy_read, "p"}
+      assert_received {:policy_read, "q"}
+      refute_received {:policy_read, _name}
+
+      failing = fn name ->
+        send(test, {:policy_read, name})
+        {:error, :timeout}
+      end
+
+      result = SelfHealing.heal_sealed(metadata, [s, spare], 2, policy_fun: failing)
+      # "p" sorts first and fails, so "q" is never asked; every segment still heals, under the cluster-wide rule
+      assert length(result.applied) == 3
+      assert_received {:policy_read, "p"}
+      refute_received {:policy_read, _name}
+
+      exiting = fn _name -> exit(:noproc) end
+      assert length(SelfHealing.heal_sealed(metadata, [s, spare], 2, policy_fun: exiting).applied) == 3
+    end
+
+    test "the attributes are read once per pass, and only when a segment to heal spreads" do
+      [s, c1, c2] = brokers(3)
+      attrs = zone_and_rack(s, c1, c2)
+      {metadata, one} = sealed_in(Metadata.new(), "one", nil, [s, :dead])
+      {metadata, two} = sealed_in(metadata, "two", nil, [s, :dead])
+
+      # nothing to heal: every replica is live
+      {healthy, _segment_id} = sealed_in(Metadata.new(), "healthy", nil, [s, c1])
+      SelfHealing.heal_sealed(healthy, [s, c1, c2], 2, spread_by: "rack", broker_attributes: counted(attrs))
+      refute_received :attributes_read
+
+      # something to heal, but no spread anywhere
+      result = SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, broker_attributes: counted(attrs))
+      assert length(result.applied) == 2
+      refute_received :attributes_read
+
+      # two segments to heal under a spread: one read
+      result = SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, spread_by: "rack", broker_attributes: counted(attrs))
+      assert applied_set(result, one) == [s, c1]
+      assert applied_set(result, two) == [s, c1]
+      assert_received :attributes_read
+      refute_received :attributes_read
+    end
+
+    test "attributes that cannot be read hold back the segments that spread, and only those" do
+      [s, spare] = brokers(2)
+      {metadata, spreading} = sealed_in(Metadata.new(), "spreading", nil, [s, :dead])
+      {metadata, flat} = sealed_in(metadata, "flat", "off", [s, :dead])
+
+      result =
+        SelfHealing.heal_sealed(metadata, [s, spare], 2,
+          spread_by: "rack",
+          policy_fun: policies(%{"off" => %{spread_by: nil}}),
+          broker_attributes: fn -> exit(:timeout) end
+        )
+
+      assert applied_set(result, flat) == [s, spare]
+      assert {spreading, {:spread_attributes_unavailable, :timeout}} in result.failed
+      refute Enum.any?(result.applied, &match?({:set_segment_replicas, ^spreading, _set}, &1))
+    end
+
+    test "a copy that failed in storage is replaced under the policy" do
+      [s, f, c1, c2] = brokers(4)
+      attrs = Map.merge(zone_and_rack(s, c1, c2), %{f => %{"zone" => "z2", "rack" => "r3"}})
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", "p", [s, f])
+
+      result =
+        SelfHealing.heal_sealed(metadata, [s, f, c1, c2], 2,
+          failed: MapSet.new([{segment_id, f}]),
+          spread_by: "rack",
+          policy_fun: policies(%{"p" => %{spread_by: "zone"}}),
+          broker_attributes: fn -> attrs end
+        )
+
+      assert applied_set(result, segment_id) == [s, c2]
+    end
+
+    test "a failed copy leaves a set whose healthy replicas already reach the factor" do
+      [a, b, c, spare] = brokers(4)
+      # placed when the factor was 3; it is 2 now, and c's copy failed in storage
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", nil, [a, b, c])
+
+      result = SelfHealing.heal_sealed(metadata, [a, b, c, spare], 2, failed: MapSet.new([{segment_id, c}]))
+
+      assert applied_set(result, segment_id) == [a, b]
+      refute Enum.any?(result.failed, &match?({^segment_id, {:no_spare_broker, _copies}}, &1))
+      # still kept when the factor needs it and no broker can take its place
+      kept = SelfHealing.heal_sealed(metadata, [a, b, c], 3, failed: MapSet.new([{segment_id, c}]))
+      assert kept.applied == []
+      assert {segment_id, {:no_spare_broker, [c]}} in kept.failed
+    end
+
+    test "a set placed under another rule keeps its live replicas: only the lost one is replaced" do
+      [s1, s2, c1, c2] = brokers(4)
+      attrs = %{s1 => %{"zone" => "z1"}, s2 => %{"zone" => "z1"}, c1 => %{"zone" => "z1"}, c2 => %{"zone" => "z2"}}
+      # both survivors sit in z1, as a placement under another attribute could have left them
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", "p", [s1, s2, :dead])
+
+      result =
+        SelfHealing.heal_sealed(metadata, [s1, s2, c1, c2], 3,
+          policy_fun: policies(%{"p" => %{spread_by: "zone"}}),
+          broker_attributes: fn -> attrs end
+        )
+
+      assert applied_set(result, segment_id) == [s1, s2, c2]
+    end
+
+    test "the order of the surviving replicas is kept, so a head the scrubber moved back stays back" do
+      # a outranks b, so any ordering by rank puts a first: b is the head only because a was demoted
+      [a, b] = by_rank(@first_segment, brokers(2))
+      spare = start_broker()
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", nil, [b, a, :dead])
+      assert segment_id == @first_segment
+
+      result = SelfHealing.heal_sealed(metadata, [a, b, spare], 3)
+      assert applied_set(result, segment_id) == [b, a, spare]
+    end
+  end
+
+  describe "a healed set below :min_domains" do
+    defp racks(pairs), do: Map.new(pairs, fn {broker, rack} -> {broker, %{"rack" => rack}} end)
+
+    test "is applied, and reported, only when it spans fewer domains than required" do
+      [s, c1, c2] = brokers(3)
+      attrs = racks([{s, "r1"}, {c1, "r1"}, {c2, "r2"}])
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", nil, [s, :dead])
+      opts = [spread_by: "rack", broker_attributes: fn -> attrs end]
+
+      below = SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, [min_domains: 3] ++ opts)
+      assert applied_set(below, segment_id) == [s, c2]
+      assert below.below_min_domains == [segment_id]
+
+      assert SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, [min_domains: 2] ++ opts).below_min_domains == []
+      assert SelfHealing.heal_sealed(metadata, [s, c1, c2], 2, opts).below_min_domains == []
+    end
+
+    test "is counted without the failed copies, and not reported again while the pass changes nothing" do
+      [s, f] = brokers(2)
+      attrs = racks([{s, "r1"}, {f, "r2"}])
+      opts = [spread_by: "rack", broker_attributes: fn -> attrs end, min_domains: 2]
+
+      # f failed and there is no spare: it moves behind s, which is a change, and only s is healthy
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", nil, [f, s])
+      failed = MapSet.new([{segment_id, f}])
+      moved = SelfHealing.heal_sealed(metadata, [s, f], 2, [failed: failed] ++ opts)
+      assert applied_set(moved, segment_id) == [s, f]
+      assert moved.below_min_domains == [segment_id]
+
+      # already in that order: no command, so nothing to report again
+      {metadata, segment_id} = sealed_in(Metadata.new(), "events", nil, [s, f])
+      failed = MapSet.new([{segment_id, f}])
+      kept = SelfHealing.heal_sealed(metadata, [s, f], 2, [failed: failed] ++ opts)
+      assert kept.applied == []
+      assert {segment_id, {:no_spare_broker, [f]}} in kept.failed
+      assert kept.below_min_domains == []
     end
   end
 end

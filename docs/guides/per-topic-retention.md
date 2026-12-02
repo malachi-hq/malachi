@@ -14,7 +14,7 @@ A policy is a named, cluster-wide definition. It can set:
 | `retention.max_bytes` | non-negative integer | per range, the oldest sealed segments expire until the range fits |
 | `retention.segment_max_age_ms` | integer, at least 60000 | an active segment older than this is sealed, so age retention can see it |
 | `retention.max_records` | non-negative integer | per range, the oldest sealed segments expire while the newer ones still hold this many records (see [Keeping the last N records](#keeping-the-last-n-records)) |
-| `spread_by` | broker attribute key | the failure domain new segments of the topic are spread across |
+| `spread_by` | broker attribute key | the failure domain the topic's new segments, and the replicas healing puts in place of lost ones, are spread across |
 
 A topic is **bound** to a policy by name. One policy can serve any number of topics, and changing it
 changes all of them at once. Definitions live in their own `ra` cluster; which policy a topic uses is the

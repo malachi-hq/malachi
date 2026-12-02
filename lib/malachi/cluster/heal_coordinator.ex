@@ -20,7 +20,10 @@ defmodule Malachi.Cluster.HealCoordinator do
     * `:leader?` - `(-> boolean())`, whether this node should heal this pass (default always). Only the
       cluster's membership leader heals, so N nodes do not redo the same work (1C); a non-leader still
       ticks but skips the pass. `heal_now/1` is a manual trigger and always runs;
-    * `:heal_opts` - forwarded to `Malachi.Cluster.SelfHealing.heal_sealed/4` (e.g. `:batch_size`).
+    * `:heal_opts` - forwarded to `Malachi.Cluster.SelfHealing.heal_sealed/4` (e.g. `:batch_size`, and the
+      placement options `:spread_by`, `:broker_attributes` and `:min_domains`). A heal command the pass plans
+      for a set below `:min_domains` is reported in one warning per pass, whether or not it then lands, as
+      `heal_now/2`'s `applied` is.
 
   Each pass **reconciles** against the live set: it runs `Malachi.Cluster.SelfHealing.heal_sealed/4`
   (re-replicating under-replicated sealed segments, backfilling via `Malachi.Cluster.Catchup`) and
@@ -192,9 +195,6 @@ defmodule Malachi.Cluster.HealCoordinator do
         replication_factor: Keyword.fetch!(opts, :replication_factor),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
         heal_opts: Keyword.get(opts, :heal_opts, []),
-        # `(-> {attribute_key, attributes} | nil)`: the current spread for rack/DC-aware re-replication,
-        # resolved per pass so it tracks live membership. Default: no spread.
-        spread: Keyword.get(opts, :spread, fn -> nil end),
         # Two seams, not one, because the two calls differ in consequence: `:probe` measures and leaves
         # the replica writable, `:fence` closes it. Injectable separately so a test can watch a pass
         # measure without fencing, which is exactly the case that must hold below the seal quorum.
@@ -261,7 +261,8 @@ defmodule Malachi.Cluster.HealCoordinator do
         run(state, metadata)
 
       {:error, reason} ->
-        {%{applied: [], failed: [], repaired: []}, PeriodicWorker.skip(state, :heal_metadata_unavailable, reason)}
+        {%{applied: [], below_min_domains: [], failed: [], repaired: []},
+         PeriodicWorker.skip(state, :heal_metadata_unavailable, reason)}
     end
   end
 
@@ -275,7 +276,6 @@ defmodule Malachi.Cluster.HealCoordinator do
 
     heal_opts =
       state.heal_opts
-      |> put_spread(state.spread.())
       |> Keyword.put(:failed, failed)
       |> Keyword.put(:unknown_replicas, unknown_replicas)
       |> Keyword.put(:settled_confirmed, state.settled_confirmed)
@@ -304,7 +304,10 @@ defmodule Malachi.Cluster.HealCoordinator do
       Logger.warning(I18n.t(:heal_repair_failed, count: length(healed.failed), failures: inspect(healed.failed)))
     end
 
-    {%{applied: applied, failed: healed.failed, repaired: healed.repaired}, state}
+    report_below_min_domains(healed.below_min_domains)
+
+    {%{applied: applied, below_min_domains: healed.below_min_domains, failed: healed.failed, repaired: healed.repaired},
+     state}
   end
 
   # Handed to the broker one at a time, and stopped at the first that does not answer: a broker busy past the
@@ -368,9 +371,23 @@ defmodule Malachi.Cluster.HealCoordinator do
     end
   end
 
-  # Adds the resolved spread to the heal opts for this pass (nil = leave them unchanged).
-  defp put_spread(opts, nil), do: opts
-  defp put_spread(opts, spread), do: Keyword.put(opts, :spread, spread)
+  # The most segment ids one below-min-domains warning names. Losing a whole zone puts every segment it held
+  # below the target at once, and one line per segment would flood the log with the same fact.
+  @below_min_domains_sample 10
+
+  # One line per pass for every heal command this pass planned for a set below `:min_domains` (healing never
+  # refuses a set for domain diversity, see `Malachi.Cluster.SelfHealing`): the count and the first few ids.
+  # Planned, not landed: a command the control plane did not take is planned, and reported, again next pass.
+  defp report_below_min_domains([]), do: :ok
+
+  defp report_below_min_domains(segment_ids) do
+    Logger.warning(
+      I18n.t(:heal_below_min_domains,
+        count: length(segment_ids),
+        sample: inspect(Enum.take(segment_ids, @below_min_domains_sample))
+      )
+    )
+  end
 
   # Asks each live primary which of its active segments are already fenced. The impure half of the
   # orphaned-fence decision, and the mirror of `probe_candidates/4` for failover: one batched call per
