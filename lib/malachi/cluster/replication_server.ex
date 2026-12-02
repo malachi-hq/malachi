@@ -74,11 +74,12 @@ defmodule Malachi.Cluster.ReplicationServer do
   failed fsync the cache can claim bytes are written that never reached the device, so a retry could
   report success over lost data.
 
-  Under group commit that error can be indeterminate. A batch is answered only once the primary's own
-  flush tick makes it durable here, and the followers may have flushed and acked it before that tick. If
-  the primary's flush then fails, the batch is answered with the storage error while its records may
-  already be durable on a majority of followers, where the heal pass's seal can keep them. A producer
-  that retries it may store the records twice, as with a retried `:no_quorum`.
+  The error a parked batch gets from a failed segment can be indeterminate, in either mode. The batch was
+  already pushed to the followers, which may have stored it durably before the failure, and the heal pass's
+  seal keeps whatever a majority holds. In durable mode that happens when a LATER write to the segment fails
+  while earlier batches still wait for follower acks; under group commit it also happens when the primary's
+  own flush tick fails, since a batch is answered only after that tick. A producer that retries such a batch
+  may store its records twice, as with a retried `:no_quorum`.
 
   One failure does not latch on the first answer, and for it the open IS repeated on each later request: a
   directory or seal marker that a read cannot list or stat is refused and never latched, since it may come back.

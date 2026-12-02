@@ -255,8 +255,11 @@ disk; the third keeps up through the next pushes or through catch-up.
   acknowledged once a majority holds it durably AND the primary's own flush tick has made it durable there,
   so the primary has on disk everything it acknowledged. The followers can still flush first; their acks
   then wait for that tick. If the primary's flush fails, the batches it has not answered get the storage
-  error, and its copy is taken out of service. That error is indeterminate: the followers may already hold
-  the records, and the heal pass's seal can keep them, so a producer that retries may store them twice.
+  error, and its copy is taken out of service.
+- **A storage error on a parked batch is indeterminate**, in either mode. When a primary's copy fails (a
+  later write fails in durable mode, or the flush tick under group commit), every batch still waiting for
+  its quorum gets the storage error, but the followers may already hold those records and the heal pass's
+  seal can keep them, so a producer that retries may store them twice.
 
 NorthGuard waits for every replica's fsync before it acknowledges; Malachi acknowledges on a majority, and
 its seal rule is built on that quorum. Acknowledging on every replica is tracked in #360.
