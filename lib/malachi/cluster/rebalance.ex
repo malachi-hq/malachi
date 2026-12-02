@@ -2,7 +2,8 @@ defmodule Malachi.Cluster.Rebalance do
   @moduledoc """
   Executes a rebalancing plan (from `Malachi.Application.rebalance_plan/2`) against the vnodes' ra
   clusters. For each change it **adds the joining members before removing the leaving ones**
-  (add-before-remove, so a vnode never drops below quorum mid-move) through injected `add_member` /
+  (add-before-remove, so a vnode never drops below its replication factor mid-move; how an add keeps a
+  vnode with a dead member at quorum is on `ra_add_member/4`) through injected `add_member` /
   `remove_member` seams, so the executor is testable without ra, and R3-b supplies the real ra ops.
 
   It is **idempotent**: the seams must treat an already-present add / already-gone remove as `:ok`, so an
@@ -16,6 +17,7 @@ defmodule Malachi.Cluster.Rebalance do
 
   @system :default
   @machine {:module, MetadataMachine, %{}}
+  @start_timeout_ms 10_000
 
   @type change :: %{vnode_id: atom(), add: [node()], remove: [node()]}
   @type member_op :: (atom(), node() -> :ok | {:error, term()})
@@ -73,19 +75,44 @@ defmodule Malachi.Cluster.Rebalance do
 
   @doc """
   Adds `new_node` to vnode `vnode_id`'s ra cluster (the real `add_member` seam `apply_plan/4` uses in
-  production): starts the ra server on `new_node` (via `:erpc`, as a member of the existing cluster) then
-  adds it to the consensus, routing the change through `current_members` (any of them reaches the
-  leader). **Idempotent**. An already-running server or already-present member counts as `:ok`. On
+  production): starts the ra server on `new_node` (via `:erpc`, as a member of the existing cluster) and
+  only then adds it to the consensus, routing the change through `current_members` (any of them reaches
+  the leader). **Idempotent**. An already-running server or already-present member counts as `:ok`. On
   success ra replicates the vnode's state (log/snapshot) to the new member automatically.
-  """
-  @spec ra_add_member(atom(), node(), [node()]) :: :ok | {:error, term()}
-  def ra_add_member(vnode_id, new_node, current_members) do
-    server_ids = Enum.map(current_members, &{vnode_id, &1})
 
-    # announce the member to the cluster first (it need not be running yet), then start its server, which
-    # the leader then replicates the vnode's log/snapshot to (the order ra's add_member doc prescribes)
-    with :ok <- join_consensus(server_ids, {vnode_id, new_node}) do
-      start_member(vnode_id, new_node, server_ids)
+  Started before it is announced, never the reverse. ra counts an announced member as a voter at once,
+  running or not, so announcing first raises the group's quorum before the member can vote. When the
+  member being replaced is on a dead node, `{A, B, C}` with C dead becomes `{A, B, C, D}`: quorum 3, with
+  two members alive. A `D` that then fails to start leaves the group unable to commit anything, including
+  the change that would take `D` or `C` back out, since ra accepts a membership change only once the one
+  before it has committed. Starting `D` first means a start that fails announces nothing and leaves the
+  quorum alone.
+
+  A start that fails answers its error and announces nothing. A server that started late (the call timed
+  out but the start went through on `new_node`) runs outside the group, which never counts it, and the
+  next add reuses it as already started. A join that fails answers its error and leaves the started
+  server running: the join may still commit, and deleting the server then would leave the group a voter
+  with no server.
+
+  One window stays open: from the join's append until `D` acknowledges it, every commit waits on `D`, for
+  as long as `D` takes to catch up on the vnode's snapshot and log. A `D` that dies inside that window
+  leaves the group in the state above until `D`'s or `C`'s node comes back. A later rebalance does not
+  repair it, since the planner already counts `D` as a member and never adds it again.
+
+  Seams, defaulting to live `ra`: `:erpc` (`(node, module, function, args, timeout) -> term`, how the
+  server is started on `new_node`), `:join` (`(server_ids, new_server_id) -> ra answer`) and
+  `:start_timeout_ms` (default 10 seconds), the bound on the remote start.
+  """
+  @spec ra_add_member(atom(), node(), [node()], keyword()) :: :ok | {:error, term()}
+  def ra_add_member(vnode_id, new_node, current_members, opts \\ []) do
+    erpc = Keyword.get(opts, :erpc, &:erpc.call/5)
+    join = Keyword.get(opts, :join, &:ra.add_member/2)
+    timeout = Keyword.get(opts, :start_timeout_ms, @start_timeout_ms)
+    server_ids = Enum.map(current_members, &{vnode_id, &1})
+    new_server = {vnode_id, new_node}
+
+    with :ok <- start_member(erpc, new_server, server_ids, timeout) do
+      change_membership(fn -> join.(server_ids, new_server) end)
     end
   end
 
@@ -157,8 +184,10 @@ defmodule Malachi.Cluster.Rebalance do
   defp after_committed_leave({:error, reason}) when reason in [:system_not_started, :not_found], do: :ok
   defp after_committed_leave(other), do: other
 
-  defp start_member(vnode_id, new_node, server_ids) do
-    case safe_erpc(new_node, :ra, :start_server, [@system, vnode_id, {vnode_id, new_node}, @machine, server_ids]) do
+  defp start_member(erpc, {vnode_id, new_node} = new_server, server_ids, timeout) do
+    args = [@system, vnode_id, new_server, @machine, server_ids]
+
+    case safe_erpc(erpc, new_node, :ra, :start_server, args, timeout) do
       :ok -> :ok
       {:error, reason} -> if already_started?(reason), do: :ok, else: {:error, reason}
     end
@@ -169,10 +198,6 @@ defmodule Malachi.Cluster.Rebalance do
   defp already_started?({:already_started, _pid}), do: true
   defp already_started?({:shutdown, {:failed_to_start_child, _id, reason}}), do: already_started?(reason)
   defp already_started?(_other), do: false
-
-  defp join_consensus(server_ids, new_server) do
-    change_membership(fn -> :ra.add_member(server_ids, new_server) end)
-  end
 
   # Runs a membership change (add/remove), treating already-done as :ok (idempotent) and retrying while
   # a prior change is still settling (ra allows one membership change at a time, so add-then-remove on the
@@ -205,9 +230,11 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  # :erpc.call raises on rpc/node errors; normalize to {:error, _} so callers see a uniform result.
-  defp safe_erpc(node, module, fun, args) do
-    :erpc.call(node, module, fun, args)
+  # :erpc.call raises on rpc/node errors and on its timeout; normalize to {:error, _} so callers see a
+  # uniform result. A timeout abandons the call but not the start on the remote node, which may still
+  # finish: that server runs outside the group until the next add reuses it.
+  defp safe_erpc(erpc, node, module, fun, args, timeout) do
+    erpc.(node, module, fun, args, timeout)
   catch
     kind, reason -> {:error, {kind, reason}}
   end

@@ -113,6 +113,105 @@ defmodule Malachi.Cluster.RebalanceTest do
     end
   end
 
+  describe "ra_add_member/4 (start before join)" do
+    # Records every seam call in order, so a test can tell the start ran before the join, and that a failed
+    # start never reached the join.
+    defp adding(start_answer, join_answer, opts \\ []) do
+      test_pid = self()
+
+      erpc = fn node, module, fun, args, timeout ->
+        send(test_pid, {:erpc, node, module, fun, args, timeout})
+        start_answer.()
+      end
+
+      join = fn server_ids, new_server ->
+        send(test_pid, {:join, server_ids, new_server})
+        join_answer.()
+      end
+
+      Rebalance.ra_add_member(:vn_0, :d@h, [:a@h, :b@h], [erpc: erpc, join: join] ++ opts)
+    end
+
+    test "starts the member's server on its node, then announces it to the group" do
+      assert adding(fn -> :ok end, fn -> {:ok, :joined, {:vn_0, :a@h}} end) == :ok
+
+      # In this order, and once each: the start, then the join.
+      assert {:messages, [start, join]} = Process.info(self(), :messages)
+
+      assert start ==
+               {:erpc, :d@h, :ra, :start_server,
+                [
+                  :default,
+                  :vn_0,
+                  {:vn_0, :d@h},
+                  {:module, Malachi.Cluster.MetadataMachine, %{}},
+                  [{:vn_0, :a@h}, {:vn_0, :b@h}]
+                ], 10_000}
+
+      assert join == {:join, [{:vn_0, :a@h}, {:vn_0, :b@h}], {:vn_0, :d@h}}
+    end
+
+    test "a start that fails announces nothing, so the group's quorum is untouched" do
+      assert adding(fn -> {:error, :system_not_started} end, fn -> flunk("must not join") end) ==
+               {:error, :system_not_started}
+
+      refute_received {:join, _server_ids, _new_server}
+    end
+
+    test "a start whose node cannot be reached, or that times out, is an error and announces nothing" do
+      unreachable = fn -> :erlang.error({:erpc, :noconnection}) end
+      timed_out = fn -> :erlang.error({:erpc, :timeout}) end
+      exited = fn -> exit(:boom) end
+      never = fn -> flunk("must not join") end
+
+      assert adding(unreachable, never) == {:error, {:error, {:erpc, :noconnection}}}
+      assert adding(timed_out, never) == {:error, {:error, {:erpc, :timeout}}}
+      assert adding(exited, never) == {:error, {:exit, :boom}}
+    end
+
+    test "an already running server, bare or inside a supervisor start failure, goes on to the join" do
+      pid = self()
+      bare = {:error, {:already_started, pid}}
+      nested = {:error, {:shutdown, {:failed_to_start_child, :vn_0, {:already_started, pid}}}}
+
+      assert adding(fn -> bare end, fn -> {:ok, :joined, {:vn_0, :a@h}} end) == :ok
+      assert_received {:join, _server_ids, {:vn_0, :d@h}}
+
+      assert adding(fn -> nested end, fn -> {:ok, :joined, {:vn_0, :a@h}} end) == :ok
+      assert_received {:join, _server_ids, {:vn_0, :d@h}}
+    end
+
+    test "a member the group already has counts as added" do
+      assert adding(fn -> :ok end, fn -> {:error, :already_member} end) == :ok
+    end
+
+    test "a join that fails is an error, and the started server is left alone" do
+      # The join may still commit; deleting the server then would leave the group a voter with no server.
+      # The seams are the only way out of this call, so no stop or delete can have run.
+      assert adding(fn -> :ok end, fn -> {:error, :noproc} end) == {:error, :noproc}
+      assert adding(fn -> :ok end, fn -> {:timeout, {:vn_0, :a@h}} end) == {:error, :timeout}
+    end
+
+    test "a join refused while an earlier membership change settles is retried until it is let through" do
+      {:ok, refusals} = Agent.start_link(fn -> 2 end)
+
+      join = fn ->
+        case Agent.get_and_update(refusals, &{&1, &1 - 1}) do
+          0 -> {:ok, :joined, {:vn_0, :a@h}}
+          _left -> {:error, :cluster_change_not_permitted}
+        end
+      end
+
+      assert adding(fn -> :ok end, join) == :ok
+      assert Agent.get(refusals, & &1) == -1
+    end
+
+    test "the bound on the remote start reaches the erpc" do
+      assert adding(fn -> :ok end, fn -> {:ok, :joined, {:vn_0, :a@h}} end, start_timeout_ms: 250) == :ok
+      assert_received {:erpc, :d@h, :ra, :start_server, _args, 250}
+    end
+  end
+
   describe "ra_remove_member/4 (what the leave-and-delete answers)" do
     # ra deletes a member only once its leave has committed, through rpcs to the member's node; the leave
     # itself never answers a badrpc nor exits. So everything below that can come only from the delete means
