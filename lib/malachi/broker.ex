@@ -2428,14 +2428,15 @@ defmodule Malachi.Broker do
   defp known_end(broker, range_id), do: max(next_offset(broker, range_id), range_sealed_end(broker, range_id))
   defp topic_of_segment(segment_id), do: topic_of_range(elem(segment_id, 0))
 
-  # Placement options for a new segment of `range_id`: spread it over the effective attribute using
-  # the current broker attributes, else none (plain rendezvous ranking).
+  # Placement options for a new segment of `range_id`: spread it over the effective attribute
+  # (`Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
+  # (plain rendezvous ranking), plus the failure-domain guarantee when one is configured.
   defp place_opts(broker, range_id) do
     spread_opts =
-      case effective_spread_by(broker, range_id) do
-        nil -> []
-        key -> [spread: {key, broker.broker_attributes}]
-      end
+      broker
+      |> topic_policy(range_id)
+      |> Policy.spread_key(broker.spread_by)
+      |> Placement.spread_opts(broker.broker_attributes)
 
     case broker.min_domains do
       nil -> spread_opts
@@ -2443,19 +2444,16 @@ defmodule Malachi.Broker do
     end
   end
 
-  # The spread attribute for `range_id`: its topic policy's `spread_by` when the policy sets that key
-  # (an explicit nil opts the topic out of spreading), overriding the global; otherwise the broker's
-  # global `spread_by`. Mirrors the per-topic retention resolution (a set key wins, nil included).
+  # The storage policy `range_id`'s topic is bound to, or `nil`. Its `spread_by`, when the policy sets that
+  # key (an explicit nil opts the topic out of spreading), overrides the broker's global `spread_by`.
   #
   # Two steps, because the two halves live in different places on purpose: which policy a topic points
   # at is that topic's own state, in its vnode's metadata, and travels with it across a vnode split;
   # what the policy SAYS is one administrative definition for the cluster.
-  defp effective_spread_by(broker, range_id) do
+  defp topic_policy(broker, range_id) do
     broker.dsrsm
     |> DSRSM.topic_policy_name(topic_of_range(range_id))
     |> broker.policy_fun.()
-    |> Policy.effective_spread_by(broker.spread_by)
-    |> elem(0)
   end
 
   defp next_offset(broker, range_id), do: Map.get(broker.offsets, range_id, 0)

@@ -242,6 +242,30 @@ defmodule Malachi.Cluster.Policy do
   def effective_spread_by(_no_spread_by, global), do: {global, :global}
 
   @doc """
+  The attribute a segment of a topic bound to `policy` spreads over: `effective_spread_by/2` without
+  saying where it came from. The one rule both initial placement (`Malachi.Broker`) and healing
+  (`Malachi.Cluster.SelfHealing`) apply, so a healed replica set spreads over the same attribute as the
+  set it belongs to.
+
+  ## Examples
+
+      iex> Malachi.Cluster.Policy.spread_key(%{spread_by: "zone"}, "rack")
+      "zone"
+
+      iex> Malachi.Cluster.Policy.spread_key(%{spread_by: nil}, "rack")
+      nil
+
+      iex> Malachi.Cluster.Policy.spread_key(nil, "rack")
+      "rack"
+
+      iex> Malachi.Cluster.Policy.spread_key(%{retention: %{}}, nil)
+      nil
+
+  """
+  @spec spread_key(t() | nil, String.t() | nil) :: String.t() | nil
+  def spread_key(policy, global), do: policy |> effective_spread_by(global) |> elem(0)
+
+  @doc """
   Builds a policy from flat `{name, value}` pairs, the form the wire, the CLI and the dashboard carry.
 
   A field absent from `pairs` is absent from the policy (it inherits the global value), `nil` turns its

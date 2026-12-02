@@ -80,7 +80,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert Metadata.get_segment(source.(), segment_id).replica_set == new_set
 
     # the loop is closed: a second pass has nothing to do
-    assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+    assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
   end
 
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
@@ -969,7 +969,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       # Deleted on b, which is also what clears the latch there.
       assert ReplicationServer.failed_segments(b, [segment_id]) == {:ok, MapSet.new()}
-      assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+      assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
     end
 
     test "a replaced copy is not deleted while the control plane still lists it" do
@@ -1251,7 +1251,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       )
 
     UnknownMessages.assert_survives_unknown(coordinator, :heal, fn ->
-      assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+      assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
     end)
   end
 
@@ -1269,7 +1269,12 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       log =
         capture_log(fn ->
-          assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+          assert HealCoordinator.heal_now(coordinator) == %{
+                   below_min_domains: [],
+                   applied: [],
+                   failed: [],
+                   repaired: []
+                 }
         end)
 
       assert log =~ "heal pass skipped: the metadata could not be read"
@@ -1462,6 +1467,57 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
         0 -> source.()
         _later -> exit({:timeout, {GenServer, :call, [Malachi.LogBroker, :metadata, 5000]}})
       end
+    end
+  end
+
+  describe "healed sets below :min_domains" do
+    # `count` topics with one sealed segment each over `[source, :gone]`, all seeded on `source`.
+    defp segments_to_heal(source, count) do
+      Enum.reduce(1..count, {Metadata.new(), []}, fn n, {metadata, ids} ->
+        {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, "t#{n}", 4})
+        segment_id = {root, 0}
+        {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, segment_id, [source, :gone], 0})
+        {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, segment_id, 1, 0, 0})
+        {:ok, _last} = ReplicationServer.replicate(source, segment_id, [source], 0, records(["x"]))
+        {metadata, [segment_id | ids]}
+      end)
+      |> then(fn {metadata, ids} -> {metadata, Enum.sort(ids)} end)
+    end
+
+    test "one warning per pass names how many and at most ten of them, and heal_now hands them back" do
+      source = start_broker()
+      spare = start_broker()
+      {metadata, segment_ids} = segments_to_heal(source, 11)
+      {metadata_source, apply} = metadata_store(metadata)
+
+      # two brokers can never span three domains, so every healed set is below the target, and still applied
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [source, spare] end,
+          metadata_source: metadata_source,
+          apply_command: apply,
+          replication_factor: 2,
+          heal_opts: [min_domains: 3]
+        )
+
+      {result, log} = ExUnit.CaptureLog.with_log(fn -> HealCoordinator.heal_now(coordinator) end)
+
+      assert Enum.sort(result.below_min_domains) == segment_ids
+      assert length(result.applied) == 11
+
+      [line] = log |> String.split("\n") |> Enum.filter(&(&1 =~ "fewer than the minimum failure domains"))
+
+      assert line =~
+               "the healing pass planned 11 heal command(s) whose replica set spans fewer than the minimum failure domains"
+
+      sample = Enum.take(result.below_min_domains, 10)
+      assert line =~ "(first: #{inspect(sample)})"
+      refute line =~ inspect(List.last(result.below_min_domains))
+
+      # healed, so the next pass has nothing to report
+      {again, log} = ExUnit.CaptureLog.with_log(fn -> HealCoordinator.heal_now(coordinator) end)
+      assert again.below_min_domains == []
+      refute log =~ "fewer than the minimum failure domains"
     end
   end
 end

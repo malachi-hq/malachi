@@ -10,7 +10,10 @@ defmodule Malachi.Cluster.PolicyStore do
 
   `get/1` answers `nil` when the store cannot be read, which is the same answer a topic with no policy
   gets, so placement falls back to the cluster-wide spread. A segment placed without its operator's rack
-  rule is a worse placement, and healing can move it later.
+  rule is a worse placement, and nothing moves it later: healing replenishes a set around the replicas it
+  still has (`Malachi.Cluster.Placement.replenish/5`), so the same holds for a replica healed while the
+  store could not be read. Healing reads through `fetch/1`, which hands the error back, only so that a pass
+  stops asking a store that does not answer: it still places such a segment under the cluster-wide spread.
 
   `fetch_all/0` hands the read error back instead, and `Malachi.Cluster.RetentionCoordinator` skips the
   whole sweep on it. Falling back there would expire under the cluster-wide limits exactly the data a
@@ -41,14 +44,22 @@ defmodule Malachi.Cluster.PolicyStore do
 
   @doc "The policy named `name`, or `nil` when it is undefined or the store cannot be read."
   @spec get(Policy.name() | nil) :: Policy.t() | nil
-  def get(nil), do: nil
-
   def get(name) do
-    case PolicyServer.get(server_id(), name) do
+    case fetch(name) do
       {:ok, policy} -> policy
       {:error, _reason} -> nil
     end
   end
+
+  @doc """
+  The policy named `name` (`nil` when it is undefined, or when `name` is `nil`), or the read error.
+
+  `get/1` folds the error into `nil`. This is for a caller that resolves many names in a row and must not
+  wait on a store that does not answer once per name.
+  """
+  @spec fetch(Policy.name() | nil) :: {:ok, Policy.t() | nil} | {:error, term()}
+  def fetch(nil), do: {:ok, nil}
+  def fetch(name), do: PolicyServer.get(server_id(), name)
 
   @doc """
   Every definition as a map from name to policy, or the read error.
