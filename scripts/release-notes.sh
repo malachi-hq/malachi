@@ -4,17 +4,21 @@
 #   scripts/release-notes.sh [--changes-only] <prev_tag|""> <head> <version> <prs_dir>
 #
 # 1. A title line with the version.
+# The pull requests are the changes release_lib.sh's release_entries lists in <prev_tag>..<head>:
+# each one squashed into a merged release branch, and each one merged straight into main. A merge itself is
+# left out: its branch's pull requests stand for it, and a release pull request's description lists issues,
+# not changes.
+#
 # 2. Highlights: the `## Release highlights` section of each pull request in the release, in merge order, read
 #    from <prs_dir> (release-prs.sh). Only from an author with write access to the repository (permission
 #    admin, maintain or write): a description can be edited after the merge, and what a release publishes
 #    must come from someone who could have merged it.
 # 3. Upgrading (issue #373): the `## Upgrading` section of each pull request, read the same way and under the
 #    same rule, for what an operator must do when moving to this release.
-# 4. The first-parent commits of <prev_tag>..<head> grouped as Features, Fixes, Performance, Dependencies,
-#    Documentation and Other, in that order and in merge order within each, an empty group left out. A line
-#    is the subject without its type, with its scope in bold and breaking changes marked. A subject with no
-#    recognised type, such as a merge commit, is listed whole under Other. The version bump and the published
-#    results are left out: nobody acts on them.
+# 4. The pull requests grouped as Features, Fixes, Performance, Dependencies, Documentation and Other, in that
+#    order and in merge order within each, an empty group left out. A line is the subject without its type,
+#    with its scope in bold and breaking changes marked. A subject with no recognised type is listed whole
+#    under Other. The version bump and the published results are left out: nobody acts on them.
 # 5. How to pull the image and check out the tag.
 #
 # --changes-only prints the release's section of CHANGELOG.md instead: the title is `## vX.Y.Z (YYYY-MM-DD)`,
@@ -92,9 +96,9 @@ collect() {
 : > "$work/highlights"
 : > "$work/upgrading"
 range=$(release_range "$prev" "$head")
-git log --reverse --first-parent --format=%s "$range" > "$work/subjects"
-while IFS= read -r subject; do
-  is_release_noise "$subject" && continue
+release_entries "$range" > "$work/entries"
+while IFS=' ' read -r _ kind subject; do
+  [ "$kind" = merge ] && continue
 
   if parse_subject "$subject"; then
     case "$CT_TYPE" in
@@ -122,7 +126,7 @@ while IFS= read -r subject; do
   jq -r '.body // ""' "$pr" > "$work/body"
   collect release-highlights "$work/highlights" "$n"
   collect upgrading "$work/upgrading" "$n"
-done < "$work/subjects"
+done < "$work/entries"
 
 if [ "$changes_only" -eq 1 ]; then
   echo "## v$version ($(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%d --format=%cd "$head"))"

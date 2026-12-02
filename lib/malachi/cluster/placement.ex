@@ -13,9 +13,9 @@ defmodule Malachi.Cluster.Placement do
     * **Deterministic**: the same inputs yield the same replica set on every replica, so a
       placement decision can be derived inside (or fed through) the `Malachi.Metadata` machine
       without diverging across nodes.
-    * **Minimum reshuffle**: removing a broker only moves the segments that broker hosted; the
-      surviving replicas keep their ranks, so `heal/3` preserves live members and only fills the
-      vacated slots.
+    * **Minimum reshuffle**: removing a broker only moves the segments that broker hosted, and
+      `replenish/5` (which `heal/3` and `Malachi.Cluster.SelfHealing` use) keeps every live member of a
+      set and only fills the vacated slots, whatever attribute the set was spread over.
 
   The policy *decides*; `Malachi.Metadata` *records*. `heal/3` returns a list of
   `{:set_segment_replicas, ...}` commands to apply through the RSM (and, later, Raft), it does
@@ -72,11 +72,75 @@ defmodule Malachi.Cluster.Placement do
   end
 
   def place(segment_id, available_brokers, replication_factor, opts) do
-    case Enum.uniq(available_brokers) do
-      [] -> {:error, :no_brokers}
-      brokers -> ranked(segment_id, brokers) |> select(replication_factor, opts) |> enforce_min_domains(opts)
+    with {:ok, replica_set} <- replenish(segment_id, [], available_brokers, replication_factor, opts) do
+      enforce_min_domains(replica_set, opts)
     end
   end
+
+  @doc """
+  Fills the vacated slots of a replica set around the replicas that are still there: `place/4` for a set
+  that already has members. Every survivor that is in `available_brokers` is kept, in its current order
+  (reads go to the head of a sealed segment's set, and the scrubber moves a corrupt head to the back, so
+  the order is information), and only `min(replication_factor, available) - survivors` new brokers are
+  added after them. A survivor that is not available is dropped; duplicates count once. More survivors
+  than the target are all kept: replenishing never shrinks a set.
+
+  The new brokers are taken in rendezvous order. With `:spread`, each one comes from the attribute value
+  the set covers least so far (survivors included), ties going to the value whose best broker ranks
+  highest. A value no survivor covers is therefore filled first. A broker with no value for the attribute
+  falls in the single `nil` value, as in `place/4`. With no survivors this is exactly `place/4` before its
+  `:min_domains` check, which `replenish/5` never applies: healing does not refuse a set for diversity.
+
+  Returns `{:error, :no_brokers}` when no broker is available and `{:error, :invalid_replication_factor}`
+  when `replication_factor < 1`.
+
+  ## Examples
+
+      iex> attrs = %{a1: %{"rack" => "a"}, a2: %{"rack" => "a"}, b1: %{"rack" => "b"}}
+      iex> Malachi.Cluster.Placement.replenish("seg", [:a1], [:a1, :a2, :b1], 2, spread: {"rack", attrs})
+      {:ok, [:a1, :b1]}
+
+  """
+  @spec replenish(Metadata.segment_id(), [Metadata.broker()], [Metadata.broker()], pos_integer(), keyword()) ::
+          {:ok, [Metadata.broker()]} | {:error, :no_brokers | :invalid_replication_factor}
+  def replenish(segment_id, survivors, available_brokers, replication_factor, opts \\ [])
+
+  def replenish(_segment_id, _survivors, _available_brokers, replication_factor, _opts) when replication_factor < 1 do
+    {:error, :invalid_replication_factor}
+  end
+
+  def replenish(segment_id, survivors, available_brokers, replication_factor, opts) do
+    case Enum.uniq(available_brokers) do
+      [] ->
+        {:error, :no_brokers}
+
+      brokers ->
+        available = MapSet.new(brokers)
+        kept = survivors |> Enum.uniq() |> Enum.filter(&MapSet.member?(available, &1))
+        slots = max(0, min(replication_factor, length(brokers)) - length(kept))
+        candidates = ranked(segment_id, Enum.reject(brokers, &(&1 in kept)))
+
+        {:ok, kept ++ fill(candidates, kept, slots, Keyword.get(opts, :spread))}
+    end
+  end
+
+  @doc """
+  The placement options that spread a replica set over the attribute `key`, given the brokers'
+  `attributes`: `[]` when `key` is `nil` (plain rendezvous ranking). The key a topic uses is
+  `Malachi.Cluster.Policy.spread_key/2`.
+
+  ## Examples
+
+      iex> Malachi.Cluster.Placement.spread_opts(nil, %{})
+      []
+
+      iex> Malachi.Cluster.Placement.spread_opts("rack", %{a: %{"rack" => "r1"}})
+      [spread: {"rack", %{a: %{"rack" => "r1"}}}]
+
+  """
+  @spec spread_opts(String.t() | nil, %{Metadata.broker() => map()}) :: keyword()
+  def spread_opts(nil, _attributes), do: []
+  def spread_opts(key, attributes), do: [spread: {key, attributes}]
 
   @doc """
   Places a **whole set** of `items` across `available_brokers` with **best-effort load balancing** (A2:
@@ -141,8 +205,8 @@ defmodule Malachi.Cluster.Placement do
   @doc """
   A self-healing plan: a list of `{:set_segment_replicas, segment_id, replica_set}` commands
   that restore every under-replicated segment to a full replica set, to be applied through
-  `Malachi.Metadata`. Re-placing over the live broker set preserves the surviving replicas (HRW
-  retention) and only fills the vacated slots, so one pass reaches a fully-replicated fixpoint.
+  `Malachi.Metadata`. Each set is replenished (`replenish/5`): the surviving live replicas stay, in
+  their order, and only the vacated slots are filled, so one pass reaches a fully-replicated fixpoint.
   Returns `[]` when nothing needs healing.
   """
   @spec heal(Metadata.t(), [Metadata.broker()], pos_integer()) :: [Metadata.command()]
@@ -151,8 +215,9 @@ defmodule Malachi.Cluster.Placement do
     |> under_replicated(available_brokers, replication_factor)
     |> Enum.map(fn segment_id ->
       # under_replicated only yields ids when target > 0, which requires a non-empty broker
-      # set, so place/3 cannot fail here.
-      {:ok, replica_set} = place(segment_id, available_brokers, replication_factor)
+      # set, so replenish/5 cannot fail here.
+      survivors = Map.fetch!(metadata.segments, segment_id).replica_set
+      {:ok, replica_set} = replenish(segment_id, survivors, available_brokers, replication_factor)
       {:set_segment_replicas, segment_id, replica_set}
     end)
   end
@@ -200,10 +265,23 @@ defmodule Malachi.Cluster.Placement do
     end
   end
 
-  # Distinct failure domains a replica set covers: distinct :spread attribute values, or distinct brokers
-  # when there is no :spread. A broker with no attribute value falls in the single `nil` domain, so
-  # unlabeled brokers conservatively do not count as extra domains.
-  defp domains_covered(replica_set, opts) do
+  @doc """
+  The distinct failure domains `replica_set` covers under `opts`: distinct values of the `:spread`
+  attribute, or distinct brokers when there is no `:spread`. A broker with no value for the attribute falls
+  in the single `nil` domain, so unlabeled brokers together count as one domain, never as one each.
+
+  ## Examples
+
+      iex> attrs = %{a1: %{"rack" => "a"}, a2: %{"rack" => "a"}, b1: %{"rack" => "b"}}
+      iex> Malachi.Cluster.Placement.domains_covered([:a1, :a2, :b1], spread: {"rack", attrs})
+      2
+
+      iex> Malachi.Cluster.Placement.domains_covered([:a1, :a2, :a1], [])
+      2
+
+  """
+  @spec domains_covered([Metadata.broker()], keyword()) :: non_neg_integer()
+  def domains_covered(replica_set, opts) do
     case Keyword.get(opts, :spread) do
       {attribute_key, attributes} -> distinct_domains(replica_set, attribute_key, attributes)
       nil -> replica_set |> Enum.uniq() |> length()
@@ -247,32 +325,35 @@ defmodule Malachi.Cluster.Placement do
 
   defp bump(counts, chosen), do: Enum.reduce(chosen, counts, &Map.update!(&2, &1, fn n -> n + 1 end))
 
-  # Picks the replica set from the rank-ordered brokers: plain top-`rf`, or spread across an
-  # attribute's values when `:spread` is set.
-  defp select(ranked, replication_factor, opts) do
-    case Keyword.get(opts, :spread) do
-      nil -> Enum.take(ranked, replication_factor)
-      {attribute_key, attributes} -> spread(ranked, replication_factor, attribute_key, attributes)
-    end
+  # The `slots` brokers to add after `kept`, from the rank-ordered `candidates`: the first ones in rank
+  # order, or, with `:spread`, one at a time from the attribute value covered least so far (counting the
+  # brokers already kept), ties going to the value whose best candidate ranks highest. With nothing kept
+  # this is a round robin over the values in order of their best rank: the best of each, then the next of
+  # each, which is what spreads a new set across racks/DCs. Deterministic: rendezvous ranking and stable
+  # grouping.
+  defp fill(candidates, _kept, slots, nil), do: Enum.take(candidates, slots)
+
+  defp fill(candidates, kept, slots, {attribute_key, attributes}) do
+    domain = &domain_of(&1, attribute_key, attributes)
+
+    groups =
+      candidates
+      |> Enum.with_index()
+      |> Enum.group_by(fn {broker, _rank} -> domain.(broker) end)
+      |> Enum.sort_by(fn {_value, [{_best, rank} | _rest]} -> rank end)
+      |> Enum.map(fn {value, ranked} -> {value, Enum.map(ranked, &elem(&1, 0))} end)
+
+    take_least_covered(groups, Enum.frequencies_by(kept, domain), slots, [])
   end
 
-  # Round-robin across the distinct values of `attribute_key`, taking the best-ranked broker of each
-  # value first, then the next of each. Groups keep rank order internally and are visited by their
-  # best rank, so the result is deterministic and spreads replicas across values (rack/DC aware).
-  defp spread(ranked, replication_factor, attribute_key, attributes) do
-    ranked
-    |> Enum.group_by(fn broker -> attributes |> Map.get(broker, %{}) |> Map.get(attribute_key) end)
-    |> Enum.sort_by(fn {_value, [best | _]} -> Enum.find_index(ranked, &(&1 == best)) end)
-    |> Enum.map(fn {_value, brokers} -> brokers end)
-    |> round_robin()
-    |> Enum.take(replication_factor)
-  end
+  defp take_least_covered(groups, _counts, slots, acc) when groups == [] or slots == 0, do: Enum.reverse(acc)
 
-  defp round_robin(groups) do
-    case Enum.reject(groups, &(&1 == [])) do
-      [] -> []
-      non_empty -> Enum.map(non_empty, &hd/1) ++ round_robin(Enum.map(non_empty, &tl/1))
-    end
+  defp take_least_covered(groups, counts, slots, acc) do
+    # Enum.min_by/2 keeps the first of equal values, which is the group whose best candidate ranks highest.
+    {value, [broker | rest]} = Enum.min_by(groups, fn {value, _brokers} -> Map.get(counts, value, 0) end)
+    groups = if rest == [], do: List.keydelete(groups, value, 0), else: List.keyreplace(groups, value, 0, {value, rest})
+
+    take_least_covered(groups, Map.update(counts, value, 1, &(&1 + 1)), slots - 1, [broker | acc])
   end
 
   # Count *distinct* live replicas: a replica set that happens to list a broker twice still

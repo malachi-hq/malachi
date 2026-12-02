@@ -228,12 +228,14 @@ make docker-build | docker-buildx | compose-up | compose-logs | clean
   mix test
   ```
 - **PRs:** tests green, formatted, Credo clean, audit clean; conventional-commit title (`type(scope)!: summary`,
-  checked by `scripts/release-bump.sh --check`). The merged title decides the release (`scripts/release_lib.sh`):
-  `feat` → minor; `fix`, `perf`, `revert`, `chore(deps)`, `chore(docker)` → patch; `!` after the type or the
-  `major` label → major; `docs`, `chore`, `ci`, `test`, `refactor`, `style`, `build` → no release (listed in
-  the next one's notes), unless the `release` label asks for a patch. No other label counts, and `BREAKING
-  CHANGE:` in the body does not bump the version. A `## Release highlights` section in the PR description
-  opens the release notes when its author has write access.
+  checked by `scripts/release-bump.sh --check`). An issue's PR targets `release/vX.Y.Z`, the branch of its
+  milestone; only Dependabot, a hotfix (label `bug`, no `vX.Y.Z` milestone) and the release PR itself
+  (`release: vX.Y.Z`) target `main`. The merge of `release/vX.Y.Z` into `main` publishes `X.Y.Z`, which
+  must be at least what its changes need (`scripts/release_lib.sh`): `feat` → minor; `fix`, `perf`,
+  `revert`, `chore(deps)`, `chore(docker)` → patch; `!` after the type or the `major` label → major; `docs`,
+  `chore`, `ci`, `test`, `refactor`, `style`, `build` → nothing more. A hotfix publishes a patch. No other
+  label counts, and `BREAKING CHANGE:` in the body does not bump the version. A `## Release highlights`
+  section in the PR description opens the release notes when its author has write access.
 
 ## Adding features
 

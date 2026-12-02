@@ -46,13 +46,15 @@ defmodule Malachi.Cluster.Policy do
 
   @typedoc """
   A named storage policy: per-topic retention overrides and a placement spread attribute. Both keys are
-  optional; a policy applies only the ones it sets, falling back to the global defaults otherwise.
+  optional; a policy applies only the ones it sets, falling back to the global defaults otherwise, except
+  `max_records`, which has no global value and is off when a policy leaves it out.
   """
   @type t :: %{
           optional(:retention) => %{
             optional(:max_age_ms) => non_neg_integer() | nil,
             optional(:max_bytes) => non_neg_integer() | nil,
-            optional(:segment_max_age_ms) => pos_integer() | nil
+            optional(:segment_max_age_ms) => pos_integer() | nil,
+            optional(:max_records) => non_neg_integer() | nil
           },
           optional(:spread_by) => String.t() | nil
         }
@@ -78,9 +80,9 @@ defmodule Malachi.Cluster.Policy do
 
   # Every field a policy can set, and the machine version that introduced each one.
   #
-  # This table is the only thing that grows when a field is added (#199 `max_records`, #200's pin caps
-  # and backlog quota, #201's default TTL, #206's cleanup mode), and every surface reads it: validation
-  # here, the wire codec, the mix task and the dashboard. A new field goes in at the release's new
+  # This table is the only thing that grows when a field is added (as `max_records` was; pin caps, a
+  # backlog quota, a default TTL and a cleanup mode are next), and every surface reads
+  # it: validation here, the wire codec, the mix task and the dashboard. A new field goes in at the release's new
   # `Malachi.Cluster.MachineVersion.code_version/0`, raised in the same change. That is what keeps a
   # replay deterministic: `{:define_policy, name, policy}` is validated against the group's EFFECTIVE
   # version, so while any member still runs older code, every member refuses the new field alike,
@@ -100,6 +102,11 @@ defmodule Malachi.Cluster.Policy do
       since: 6,
       min: 60_000
     },
+    # How many records' offsets a range keeps at least: the oldest sealed segment expires only while the
+    # sealed segments newer than it still hold this many. Its floor is 0, which keeps nothing sealed,
+    # like `max_bytes: 0`. A policy is the only place it is set: there is no global value, so a policy written
+    # before this field existed never inherits a rule that deletes (see `Malachi.Cluster.Retention`).
+    %{name: "retention.max_records", path: [:retention, :max_records], type: :bound, since: 12},
     %{name: "spread_by", path: [:spread_by], type: :attribute, since: 3}
   ]
 
@@ -240,6 +247,30 @@ defmodule Malachi.Cluster.Policy do
   @spec effective_spread_by(t() | nil, String.t() | nil) :: {String.t() | nil, :policy | :global}
   def effective_spread_by(%{spread_by: spread_by}, _global), do: {spread_by, :policy}
   def effective_spread_by(_no_spread_by, global), do: {global, :global}
+
+  @doc """
+  The attribute a segment of a topic bound to `policy` spreads over: `effective_spread_by/2` without
+  saying where it came from. The one rule both initial placement (`Malachi.Broker`) and healing
+  (`Malachi.Cluster.SelfHealing`) apply, so a healed replica set spreads over the same attribute as the
+  set it belongs to.
+
+  ## Examples
+
+      iex> Malachi.Cluster.Policy.spread_key(%{spread_by: "zone"}, "rack")
+      "zone"
+
+      iex> Malachi.Cluster.Policy.spread_key(%{spread_by: nil}, "rack")
+      nil
+
+      iex> Malachi.Cluster.Policy.spread_key(nil, "rack")
+      "rack"
+
+      iex> Malachi.Cluster.Policy.spread_key(%{retention: %{}}, nil)
+      nil
+
+  """
+  @spec spread_key(t() | nil, String.t() | nil) :: String.t() | nil
+  def spread_key(policy, global), do: policy |> effective_spread_by(global) |> elem(0)
 
   @doc """
   Builds a policy from flat `{name, value}` pairs, the form the wire, the CLI and the dashboard carry.
