@@ -2,7 +2,8 @@
 # The adversarial review's memory for the branch in this worktree: how many rounds have run against its
 # current base, the tree the last complete round reviewed, and the findings already decided. The
 # adversarial-review skill drives it; the Stop hook asks once, through remind, whether a branch with
-# commits ahead of origin/main has been reviewed at all.
+# commits ahead of its base has been reviewed at all. The base is what scripts/branch-base.sh says the
+# branch was cut from: origin/main, or the release branch origin/release/vX.Y.Z of its milestone.
 #
 #   review-state.sh status            base, rounds, the cap, the reviewed tree, whether the reminder was given
 #   review-state.sh begin [--extra] [--pinned <tree>]
@@ -17,9 +18,10 @@
 #   review-state.sh decisions         print the decided findings, tab separated, oldest first
 #   review-state.sh remind            exit 0 once, when no round has run yet for this base; 1 otherwise
 #
-# The round count and the reviewed tree restart when the base changes: a rebase onto a newer origin/main
-# is a new branch as far as review goes, so its first round is a full one. Without origin/main the base
-# is the constant no-base, which changes once origin/main exists. Decisions survive a base change.
+# The round count and the reviewed tree restart when the base changes: a rebase onto a newer base (or onto
+# another release branch) is a new branch as far as review goes, so its first round is a full one. Without a
+# base (no origin/main nor release branch fetched) it is the constant no-base, which changes once one exists.
+# Decisions survive a base change.
 #
 # Where it lives: the two trees are kept alive by refs in this worktree's own namespace
 # (refs/worktree/malachi-pending while a round runs, refs/worktree/malachi-reviewed after it). The counters
@@ -38,6 +40,9 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=review_lib.sh
 . "$(dirname "$0")/review_lib.sh"
+
+# Where branch-base.sh is, taken before the script moves to the top of the work tree.
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 
 # The cap on rounds for one base. The one place it is written down; REVIEW.md and the skill refer to it
 # by name and never repeat the number.
@@ -83,7 +88,12 @@ state_set() {
 }
 
 current_base() {
-  git merge-base HEAD origin/main 2> /dev/null || echo no-base
+  local base
+  base=$("$HERE/branch-base.sh" 2> /dev/null) || {
+    echo no-base
+    return
+  }
+  echo "${base#* }"
 }
 
 # Brings the counters up to date with the base. A base that differs from the recorded one starts over:

@@ -20,6 +20,10 @@ Delete these comments as you fill the sections in. An issue that cannot fill the
 to be worked on, and saying that is more useful than filing it half-formed.
 
 Labels carry the triage: a `bug` label always means Priority P0 on the board.
+
+The milestone sets the release. An issue ships in the release of its milestone `vX.Y.Z`: its branch is cut
+from `release/vX.Y.Z` and its pull request targets it. Only a hotfix, labelled `bug` with no `vX.Y.Z`
+milestone, is cut from `main` and publishes a patch on its own.
 -->
 
 ## Context

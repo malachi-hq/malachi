@@ -1,6 +1,6 @@
 ---
 name: open-issue-pr
-description: Open the pull request for the Malachi issue a branch implements. Use when the user asks to open, create, or raise a PR, in any wording and in any language, including right after they report having pushed. Opens it as a draft against main, titled from the branch in Conventional Commits form, with the issue's own PR description, the repository's PR template filled in, and the issue's assignees, labels, milestone and project fields copied onto it. Never commits or pushes.
+description: Open the pull request for the Malachi issue a branch implements. Use when the user asks to open, create, or raise a PR, in any wording and in any language, including right after they report having pushed. Opens it as a draft against the issue's release branch (release/vX.Y.Z of its milestone, or main for a hotfix), titled from the branch in Conventional Commits form, with the issue's own PR description, the repository's PR template filled in, and the issue's assignees, labels, milestone and project fields copied onto it. Never commits or pushes.
 ---
 
 # Opening the pull request for an issue
@@ -65,6 +65,25 @@ git accepts it as a branch name; that character check is the control, for the re
 gives: `check-ref-format` accepts `$(id)` and backticks. On `stop`, show the `## PR` section and go no
 further.
 
+Then the base the PR targets, from the issue's milestone and labels, read into variables and checked like
+the branch name. A release is the branch `release/vX.Y.Z` of the milestone `vX.Y.Z`; only a hotfix, an
+issue labelled `bug` with no milestone of a release (none, or a theme), targets `main`:
+
+```
+milestone=$(gh issue view "$N" --json milestone --jq '.milestone.title // empty')
+if printf '%s\n' "$milestone" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+  base="release/$milestone"
+elif gh issue view "$N" --json labels --jq '.labels[].name' | grep -qx bug; then
+  base=main
+else
+  echo "stop: no release milestone and no bug label"; base=""
+fi
+[ -n "$base" ] && { /usr/bin/git fetch origin "$base" && echo "ok: $base" || echo "stop: no origin/$base"; }
+```
+
+On `stop`, report what the issue lacks (the milestone of its release, or the `bug` label of a hotfix) or
+that the release branch is gone, and go no further. `pr-checks.yml` checks the same rule on the PR.
+
 Then the preconditions, each one a stop with a report, never a fix the skill makes on its own:
 
 | Check | Command | Stop when |
@@ -72,15 +91,16 @@ Then the preconditions, each one a stop with a report, never a fix the skill mak
 | The issue is open | `gh issue view <N> --json state --jq .state` | not `OPEN` |
 | This checkout is on the issue's branch | `/usr/bin/git branch --show-current` | differs from `$branch` |
 | The branch is pushed and current | `/usr/bin/git fetch origin "$branch"` then compare `rev-parse HEAD` with `rev-parse "origin/$branch"` | the remote ref is missing or differs: say which, and give the user the push command |
-| It has commits of its own | `/usr/bin/git rev-list --count "origin/main..origin/$branch"` | `0` |
+| It has commits of its own | `/usr/bin/git rev-list --count "origin/$base..origin/$branch"` | `0` |
+| It was cut from that base | `"$(/usr/bin/git rev-parse --show-toplevel)/scripts/branch-base.sh" --prefer "origin/$base" "origin/$branch"` (the hint settles a tie, as a hotfix has with a release branch cut from the same commit) | the first field is not `origin/$base`: the issue changed milestone after the branch was cut, and `start-issue-work` says how it moves |
 | No PR exists for it yet | `gh pr list --head "$branch" --state open --json number,url` | any result: report its URL |
 | Nothing is left uncommitted | `/usr/bin/git status --porcelain` | output: name the files, since the PR would not contain them |
 
 ## 2. The title: the branch, in Conventional Commits form
 
-`pr-checks.yml` fails any PR whose title is not `type(scope)!: summary`, and the merged title is what
-`release.yml` decides the release from (`scripts/release_lib.sh`). So the branch name is the source and the
-title is its conventional form:
+`pr-checks.yml` fails any PR whose title is not `type(scope)!: summary`, and the merged title's type is
+what the release it ships in has to hold at least (`scripts/release_lib.sh`). So the branch name is the
+source and the title is its conventional form:
 the prefix becomes the type and the slug becomes the summary, hyphens turned into spaces.
 
 | Branch prefix | Title |
@@ -96,24 +116,26 @@ check before using it, the script the workflow runs:
 PR_TITLE="$title" "$(/usr/bin/git rev-parse --show-toplevel)/scripts/release-bump.sh" --check
 ```
 
-## 3. The type of change and the release labels
+## 3. The type of change and the major label
 
-The title's type decides the release (`scripts/release_lib.sh`), so the checkbox in the template follows it:
+The PR publishes nothing when it merges into its release branch: the release publishes the version its
+branch names when it merges into main, and that version must be at least what every change in it needs
+(`scripts/release_lib.sh`). A hotfix into main publishes a patch. The checkbox in the template says what
+this change needs:
 
 - **Major** when the issue carries a `major` or `breaking` label. The PR then also gets the `major` label,
   the one way a branch prefix can ask for a major.
 - **Minor** for `feat/`.
 - **Patch** for `fix/`, `perf/` and `revert/`.
-- **No release** for every other prefix, unless the issue carries the `release` label, which the PR
-  inherits with the issue's other labels: then **Patch**.
+- **None** for every other prefix.
 
-No `patch` or `minor` label is added: the release does not read them. If the issue carries one of them
-anyway, say so in the report, since it has no effect.
+No `patch`, `minor` or `release` label is added: the release reads none of them. If the issue carries one
+of them anyway, say so in the report, since it has no effect.
 
 ## 4. The body: the repository's template, filled in
 
-Build it from `.github/pull_request_template.md`, keeping its headings, emojis and closing versioning
-note exactly, and filling each section:
+Build it from `.github/pull_request_template.md`, keeping its headings and emojis exactly, and filling
+each section:
 
 - **📝 Description:** the `**Description**` block of the issue's `## PR` section, verbatim. That block
   is written to be the PR description. Missing: stop, the issue is incomplete.
@@ -203,7 +225,7 @@ gh issue view <N> --json labels --jq '.labels[].name' > "$S/labels"
 printf '%s\n' <major, when step 3 says so> >> "$S/labels"
 gh issue view <N> --json milestone --jq '.milestone.title // empty' > "$S/milestone"
 
-args=(--draft --base main --head "$branch" --title "$title" --body-file "$S/body.md")
+args=(--draft --base "$base" --head "$branch" --title "$title" --body-file "$S/body.md")
 while IFS= read -r a; do [ -n "$a" ] && args+=(--assignee "$a"); done < "$S/assignees"
 while IFS= read -r l; do [ -n "$l" ] && args+=(--label "$l"); done < <(sort -u "$S/labels")
 m=$(cat "$S/milestone"); [ -n "$m" ] && args+=(--milestone "$m")
@@ -255,7 +277,7 @@ PR that does not match its issue.
 Read the PR back and compare it with the issue, field by field:
 
 ```
-gh pr view "$branch" --json url,title,isDraft,assignees,labels,milestone,body
+gh pr view "$branch" --json url,title,isDraft,baseRefName,assignees,labels,milestone,body
 pr=$(gh pr view "$branch" --json number --jq .number)
 gh api graphql -f owner="$owner" -f name="$name" -F n="$pr" -f query='query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){projectItems(first:20){nodes{project{id} fieldValues(first:50){nodes{__typename ... on ProjectV2ItemFieldSingleSelectValue{optionId field{... on ProjectV2SingleSelectField{id}}} ... on ProjectV2ItemFieldNumberValue{number field{... on ProjectV2Field{id}}} ... on ProjectV2ItemFieldTextValue{text field{... on ProjectV2Field{id dataType}}} ... on ProjectV2ItemFieldDateValue{date field{... on ProjectV2Field{id}}} ... on ProjectV2ItemFieldIterationValue{iterationId field{... on ProjectV2IterationField{id}}}}}}}}}}' \
   --jq '.data.repository.pullRequest.projectItems.nodes[] | .project.id as $p | .fieldValues.nodes[]
@@ -270,15 +292,15 @@ diff "$S/projects" "$S/pr_projects" && echo "project membership matches"
 diff <(sort "$S/fields.tsv") <(sort "$S/pr_fields.tsv") && echo "project fields match"
 ```
 
-Check that it is a draft, that the assignees and milestone are the issue's, that the labels include the
+Check that it is a draft, that its `baseRefName` is `$base`, that the assignees and milestone are the issue's, that the labels include the
 issue's, and `major` when step 3 added it (the repository's labeler adds more on its own, from the files changed;
-those are expected), that the Related Issues section of the body holds `Closes #<N>` (the template's
-versioning note follows it, so it is not the last line), that the PR is on the same boards as the issue
+those are expected), that the Related Issues section of the body holds `Closes #<N>`, that the PR is on the same boards as the issue
 and that the fields match. The boards are compared on their own: a board where the issue has no field
 value set produces no field row, so the field comparison alone would pass while the PR sits on one board
 fewer. Report any difference instead of calling it done.
 
-Report the title, the type and whether the merge will publish a release, and the fields copied. Then one line on the adversarial
+Report the title, the type, the base (the release it ships in, or `main` for a hotfix, whose merge
+publishes a patch), and the fields copied. Then one line on the adversarial
 review: the rounds that ran (`"$(/usr/bin/git rev-parse --show-toplevel)/scripts/review-state.sh" status`),
 and whether the pushed tree is the one the last round reviewed. Compare `git rev-parse "origin/$branch^{tree}"`
 with `review-state.sh reviewed`. Equal means reviewed as pushed. Different, or no round at all, means the

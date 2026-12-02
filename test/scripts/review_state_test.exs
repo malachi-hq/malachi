@@ -136,6 +136,18 @@ defmodule ReviewStateTest do
       assert rows == "1\tdeclined\ta.ex\tthe old line\ta title\n"
     end
 
+    test "a branch cut from a release branch counts its rounds against that release", ctx do
+      write(ctx, "r.ex", "r\n")
+      commit!(ctx.repo, "an issue already in the release")
+      git!(ctx.repo, ["update-ref", "refs/remotes/origin/release/v0.2.0", "HEAD"])
+      release = git_rev!(ctx.repo, "origin/release/v0.2.0")
+      write(ctx, "a.ex", "one\n")
+      commit!(ctx.repo, "feature work")
+
+      assert {status, 0} = state(ctx, ["status"])
+      assert status =~ "base: #{release}"
+    end
+
     test "without origin/main the base is no-base, and the count starts again once it exists", ctx do
       git!(ctx.repo, ["update-ref", "-d", "refs/remotes/origin/main"])
       assert {"round 1 of 3\n", 0} = begin_round(ctx)
@@ -614,5 +626,10 @@ defmodule ReviewStateTest do
   defp git!(cd, args) do
     {_out, 0} = System.cmd("git", args, cd: cd, env: @env, stderr_to_stdout: true)
     :ok
+  end
+
+  defp git_rev!(cd, rev) do
+    {out, 0} = System.cmd("git", ["rev-parse", rev], cd: cd, env: @env)
+    String.trim(out)
   end
 end
