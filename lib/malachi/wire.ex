@@ -451,8 +451,9 @@ defmodule Malachi.Wire do
   #     <<1::8, integer::64>>             a non-negative integer bound
   #     <<2::8, len::32, bytes::binary>>  a string
   #
-  # A field left out of the list is absent from the policy: it inherits the global value. So "inherit",
-  # "off" and `0` stay three different things. Self-describing values mean a decoder never needs the field
+  # A field left out of the list is absent from the policy: it inherits the global value, except
+  # `retention.max_records`, which has no global value and is off when left out. So "inherit", "off" and `0`
+  # stay three different things. Self-describing values mean a decoder never needs the field
   # table: an older client still parses a response carrying a field it has never heard of, and the server
   # refuses an unknown field BY NAME (`Malachi.Cluster.Policy.from_pairs/2`) instead of failing to parse.
 

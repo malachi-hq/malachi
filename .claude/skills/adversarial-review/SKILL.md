@@ -49,8 +49,9 @@ fi
 - `rc` 2 is a usage error: report it and stop.
 - With no reviewed tree, the pin is the whole branch even in a later round. Say that the delta is
   unavailable and why: the git directory is read only, or the last round did not finish.
-- A warning on stderr that there is no merge base with `origin/main` means only uncommitted changes were
-  pinned. Repeat it in the report.
+- A warning on stderr that there is no merge base with `origin/main` or a release branch means only
+  uncommitted changes were pinned. Repeat it in the report. The base is the one `scripts/branch-base.sh`
+  resolves: `origin/release/vX.Y.Z` for an issue of that release, `origin/main` for a hotfix.
 
 `pin-diff.sh` writes `$S/diff.patch` (the diff, untracked files included as new files), `$S/files.txt`
 and `$S/base.txt`. Every subagent reads `$S/diff.patch`, so they all read the same bytes.

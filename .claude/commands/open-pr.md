@@ -7,8 +7,9 @@ Open the pull request for the Malachi issue named by $ARGUMENTS. With no argumen
 from the worktree directory (`~/malachi-<N>`), and ask if there is none.
 
 Follow the `open-issue-pr` skill exactly: prove the checked-out branch is the one the issue's `## PR`
-section names and that it is pushed, derive the Conventional Commits title from the branch, choose the
-type of change and whether the merge publishes a release (adding `major` only when the issue asks for one),
+section names and that it is pushed, target the issue's release branch (`release/vX.Y.Z` of its
+milestone, or `main` for a hotfix labelled `bug`), derive the Conventional Commits title from the branch,
+choose the type of change (adding `major` only when the issue asks for one),
 copy the issue's release highlights when it has them, fill `.github/pull_request_template.md` with the issue's PR
 description, its Verification section and `Closes #<N>`, and open the PR as a draft with the issue's
 assignees, labels, milestone and project fields.
@@ -17,4 +18,5 @@ Show the title, the type and the body before creating the PR. Finish by printing
 line.
 
 Stop and report instead of proceeding if the branch is not pushed, already has an open PR, carries
-uncommitted changes, or does not match the issue. Never commit or push to get past one of those.
+uncommitted changes, does not match the issue, or the issue has neither a release milestone nor the `bug`
+label. Never commit or push to get past one of those.

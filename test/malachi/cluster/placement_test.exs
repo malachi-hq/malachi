@@ -2,6 +2,8 @@ defmodule Malachi.Cluster.PlacementTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  doctest Malachi.Cluster.Placement
+
   alias Malachi.Cluster.Placement
   alias Malachi.Metadata
 
@@ -133,6 +135,23 @@ defmodule Malachi.Cluster.PlacementTest do
         # HRW only lets the new broker bump an existing replica out; it never reshuffles the survivors
         assert after_add -- before == [] or after_add -- before == [new]
         assert length(before -- after_add) <= 1
+      end
+    end
+
+    property "heal/3 keeps every live replica of a set, in its order, ahead of the replacements" do
+      check all(
+              all_brokers <- uniq_list_of(broker(), min_length: 1, max_length: 6),
+              rf <- integer(1..5),
+              specs <- segment_specs(all_brokers),
+              live <- live_subset(all_brokers)
+            ) do
+        metadata = with_segments(specs, rf: rf)
+
+        for {:set_segment_replicas, segment_id, healed} <- Placement.heal(metadata, live, rf) do
+          survivors = metadata.segments |> Map.fetch!(segment_id) |> Map.fetch!(:replica_set) |> Enum.uniq()
+          live_survivors = Enum.filter(survivors, &(&1 in live))
+          assert Enum.take(healed, length(live_survivors)) == live_survivors
+        end
       end
     end
 
@@ -386,5 +405,137 @@ defmodule Malachi.Cluster.PlacementTest do
     {next, reply} = Metadata.apply(metadata, command)
     assert reply == :ok or match?({:ok, _}, reply), "command #{inspect(command)} failed: #{inspect(reply)}"
     next
+  end
+
+  describe "replenish/5" do
+    @zones %{
+      a1: %{"zone" => "a"},
+      a2: %{"zone" => "a"},
+      b1: %{"zone" => "b"},
+      b2: %{"zone" => "b"},
+      c1: %{"zone" => "c"}
+    }
+
+    test "keeps every available survivor, in its order, and fills only the vacated slots" do
+      assert {:ok, [:b1, :a1, added]} = Placement.replenish("seg", [:b1, :a1, :gone], [:a1, :a2, :b1, :c1], 3)
+      assert added in [:a2, :c1]
+    end
+
+    test "with :spread, a slot goes to the domain the survivors cover least" do
+      opts = [spread: {"zone", @zones}]
+      # a and b are covered by the survivors; c is the only uncovered zone, whatever its broker's rank
+      assert Placement.replenish("seg", [:a1, :b1], [:a1, :a2, :b1, :b2, :c1], 3, opts) == {:ok, [:a1, :b1, :c1]}
+      # two survivors in a: the slot goes to b or c, never to the zone that already has two
+      assert {:ok, [:a1, :a2, added]} = Placement.replenish("seg", [:a1, :a2], [:a1, :a2, :b1, :c1], 3, opts)
+      assert added in [:b1, :c1]
+    end
+
+    test "without :spread, slots follow the rendezvous ranking of the brokers that are not survivors" do
+      available = [:a1, :a2, :b1, :b2, :c1]
+      {:ok, ranked} = Placement.place("seg", available -- [:a1], 4)
+      assert Placement.replenish("seg", [:a1], available, 3) == {:ok, [:a1 | Enum.take(ranked, 2)]}
+    end
+
+    test "survivors beyond the target are all kept: replenishing never shrinks a set" do
+      assert Placement.replenish("seg", [:a1, :a2, :b1], [:a1, :a2, :b1, :c1], 2) == {:ok, [:a1, :a2, :b1]}
+    end
+
+    test "a duplicate survivor counts once and an unavailable one is dropped" do
+      assert {:ok, [:a1, added]} = Placement.replenish("seg", [:a1, :a1, :gone], [:a1, :b1], 2)
+      assert added == :b1
+    end
+
+    test "refuses an invalid replication factor and an empty broker set" do
+      assert Placement.replenish("seg", [:a1], [:a1], 0) == {:error, :invalid_replication_factor}
+      assert Placement.replenish("seg", [:a1], [], 3) == {:error, :no_brokers}
+    end
+
+    test "a broker with no value for the attribute falls in the single nil domain, as in place/4" do
+      attrs = %{a1: %{"zone" => "a"}, n1: %{}, n2: %{}}
+      opts = [spread: {"zone", attrs}]
+      # the survivor covers nil, so the slot goes to the zone nobody covers yet
+      assert Placement.replenish("seg", [:n1], [:a1, :n1, :n2], 2, opts) == {:ok, [:n1, :a1]}
+      assert Placement.domains_covered([:n1, :n2], opts) == 1
+    end
+  end
+
+  describe "spread_opts/2 and domains_covered/2" do
+    test "a nil key places by ranking alone; a key spreads over the attributes" do
+      assert Placement.spread_opts(nil, %{a: %{"rack" => "r"}}) == []
+      assert Placement.spread_opts("rack", %{a: %{"rack" => "r"}}) == [spread: {"rack", %{a: %{"rack" => "r"}}}]
+    end
+
+    test "counts distinct attribute values with :spread and distinct brokers without it" do
+      attrs = %{a: %{"rack" => "r1"}, b: %{"rack" => "r1"}, c: %{"rack" => "r2"}}
+      assert Placement.domains_covered([:a, :b, :c], spread: {"rack", attrs}) == 2
+      assert Placement.domains_covered([:a, :b, :c], []) == 3
+      assert Placement.domains_covered([], []) == 0
+    end
+  end
+
+  describe "replenish/5, properties" do
+    defp zone_of(broker, zones), do: zones |> Map.get(broker, %{}) |> Map.get("zone")
+
+    # A broker with no zone (the nil domain) now and then, so the properties cover unlabeled brokers too.
+    defp zone_attributes(zone_count),
+      do: one_of([constant(%{}), map(integer(1..zone_count), fn zone -> %{"zone" => zone} end)])
+
+    defp replenish_input do
+      gen all(
+            available <- uniq_list_of(broker(), min_length: 1, max_length: 8),
+            outsiders <- list_of(integer(101..110), max_length: 2),
+            survivors <- list_of(one_of([member_of(available) | Enum.map(outsiders, &constant/1)]), max_length: 5),
+            rf <- integer(1..6),
+            zone_count <- integer(1..4),
+            zones <-
+              fixed_map(Map.new(available, fn broker -> {broker, zone_attributes(zone_count)} end)),
+            spread? <- boolean(),
+            segment_id <- segment_id()
+          ) do
+        opts = if spread?, do: [spread: {"zone", zones}], else: []
+        {segment_id, survivors, available, rf, opts}
+      end
+    end
+
+    property "keeps the available survivors as a prefix, adds only available brokers, never twice" do
+      check all({segment_id, survivors, available, rf, opts} <- replenish_input()) do
+        {:ok, set} = Placement.replenish(segment_id, survivors, available, rf, opts)
+        kept = survivors |> Enum.uniq() |> Enum.filter(&(&1 in available))
+
+        assert Enum.take(set, length(kept)) == kept
+        assert Enum.all?(set, &(&1 in available))
+        assert Enum.uniq(set) == set
+        assert length(set) == max(length(kept), min(rf, length(available)))
+      end
+    end
+
+    property "with no survivors it is place/4" do
+      check all({segment_id, _survivors, available, rf, opts} <- replenish_input()) do
+        assert Placement.replenish(segment_id, [], available, rf, opts) ==
+                 Placement.place(segment_id, available, rf, opts)
+      end
+    end
+
+    property "each slot goes to a domain covered least at that point, among the domains with a broker left" do
+      check all({segment_id, survivors, available, rf, opts} <- replenish_input(), opts != []) do
+        [spread: {"zone", zones}] = opts
+        {:ok, set} = Placement.replenish(segment_id, survivors, available, rf, opts)
+        kept = survivors |> Enum.uniq() |> Enum.filter(&(&1 in available))
+        counts = Enum.frequencies_by(kept, &zone_of(&1, zones))
+
+        Enum.reduce(set -- kept, {counts, available -- kept}, fn added, {counts, left} ->
+          least = left |> Enum.map(&Map.get(counts, zone_of(&1, zones), 0)) |> Enum.min()
+          assert Map.get(counts, zone_of(added, zones), 0) == least
+          {Map.update(counts, zone_of(added, zones), 1, &(&1 + 1)), left -- [added]}
+        end)
+      end
+    end
+
+    property "is deterministic whatever the order of the available brokers" do
+      check all({segment_id, survivors, available, rf, opts} <- replenish_input()) do
+        assert Placement.replenish(segment_id, survivors, available, rf, opts) ==
+                 Placement.replenish(segment_id, survivors, Enum.shuffle(available), rf, opts)
+      end
+    end
   end
 end

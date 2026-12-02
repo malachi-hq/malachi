@@ -4,8 +4,9 @@ defmodule Malachi.Cluster.SelfHealing do
   `Malachi.Cluster.Placement` and the execution from `Malachi.Cluster.Catchup`.
 
   Given the current `Malachi.Metadata`, the set of **live** brokers, and the replication factor,
-  `heal_sealed/4` finds the sealed segments that are under-replicated (a replica left), picks the
-  healed replica set with `Placement.place/3`, and **backfills** each newly added replica with the
+  `heal_sealed/4` finds the sealed segments that are under-replicated (a replica left), refills the
+  vacated slots around the replicas still there with `Placement.replenish/5`, under the topic's own
+  placement policy (see "Placement" below), and **backfills** each newly added replica with the
   segment's records (copied from a surviving replica via `Catchup.run/6`). It returns the
   `:set_segment_replicas` commands whose backfill succeeded, for the caller to apply through the
   control plane (`Malachi.Metadata` / the replicated DS-RSM), plus any segments it could not heal.
@@ -55,6 +56,33 @@ defmodule Malachi.Cluster.SelfHealing do
   confirmed, round-robin and bounded by the settle batch. On a copy whose log is not yet sealed, its first
   settle also costs the seal marker write, and, when the log has an active segment, a data sync and a roll.
 
+  ## Placement
+
+  A healed set is spread over the attribute its topic's placement uses: the topic's storage policy
+  `spread_by` when the policy sets that key (an explicit `nil` opts the topic out), otherwise the
+  cluster-wide `:spread_by` (`Malachi.Cluster.Policy.spread_key/2`, the rule `Malachi.Broker` applies to a
+  new segment). The policy NAME comes from the metadata this pass already holds; each distinct name is
+  resolved once per pass, and a name that does not resolve (undefined, or a store that does not answer)
+  falls back to the cluster-wide attribute. Once the store fails to answer, the pass stops asking it.
+
+  Healing never refuses a set for failure-domain diversity: a lost replica costs durability, and a
+  replica on the "wrong" rack still holds the data. The replacement goes to the domain the surviving
+  replicas cover least, which is all a placement can prefer, and a healed set that still spans fewer than
+  `:min_domains` domains is reported in `below_min_domains`. The surviving replicas never move, so a set
+  placed under another attribute (its topic's policy changed since) keeps them where they are and only the
+  replacement follows the current rule.
+
+  The broker attributes are read at most once per pass, and only when some segment to heal spreads. When
+  they cannot be read, the segments that spread wait for a later pass (`{:spread_attributes_unavailable,
+  reason}` in `failed`) rather than take a replica placed without their rule, which nothing would move
+  afterwards; the others are healed.
+
+  A policy store that cannot be read is treated the other way on purpose. Without it the pass cannot tell
+  which topics spread at all, so holding back would hold back every segment of every topic bound to a
+  policy, on the one occasion (a lost replica) where waiting costs durability. It fails open instead, as
+  `Malachi.Broker` does when it places a new segment (`Malachi.Cluster.PolicyStore`): the replacement
+  follows the cluster-wide attribute and stays where it lands.
+
   ## A copy that failed in storage
 
   A sealed copy its replication server has latched as failed (see "Storage failures" in
@@ -63,16 +91,22 @@ defmodule Malachi.Cluster.SelfHealing do
   the segment is healed as if that broker had left it. The healed set leaves the copy out, and the caller
   deletes it once the new set is recorded (`Malachi.Cluster.HealCoordinator`).
 
-  A failed copy is REPLACED, never merely dropped. With no spare broker to take its place it stays in the
-  set, moved behind the healthy replicas so reads avoid it, and the segment is reported as failed with
-  `{:no_spare_broker, copies}` on every pass. Dropping it would give up the one chance it has left: the
-  latch lives in memory, and after a restart a copy whose sealed bytes were intact serves again.
+  A failed copy is REPLACED, never merely dropped while the set needs it. With no spare broker to take its
+  place it stays in the set, moved behind the healthy replicas so reads avoid it, and the segment is reported
+  as failed with `{:no_spare_broker, copies}` on every pass. Dropping it would give up the one chance it has
+  left: the latch lives in memory, and after a restart a copy whose sealed bytes were intact serves again.
+  The one exception is a set whose healthy replicas already reach the replication factor on their own (the
+  factor was lowered since the set was placed): the failed copy is then left out of the healed set, which
+  loses no replica the factor asks for, and the caller deletes it as it does a replaced one.
   """
 
   require Logger
 
   alias Malachi.Cluster.Catchup
+  alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.Placement
+  alias Malachi.Cluster.Policy
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.I18n
   alias Malachi.Metadata
@@ -93,6 +127,7 @@ defmodule Malachi.Cluster.SelfHealing do
 
   @type result :: %{
           applied: [Metadata.command()],
+          below_min_domains: [Metadata.segment_id()],
           failed: [{Metadata.segment_id(), term()}],
           repaired: [{Metadata.segment_id(), Metadata.broker()}],
           unsettled: [{Metadata.segment_id(), Metadata.broker()}]
@@ -101,16 +136,22 @@ defmodule Malachi.Cluster.SelfHealing do
   @doc """
   Backfills and heals every under-replicated **sealed** segment. Returns `%{applied: commands,
   failed: [{segment_id, reason}]}`, `applied` are `:set_segment_replicas` commands to apply
-  through the control plane; `failed` segments could not be backfilled (e.g. `:no_live_source`,
+  through the control plane; `below_min_domains` are the segments of `applied` whose healthy replicas span
+  fewer than `:min_domains` failure domains; `failed` segments could not be backfilled (e.g. `:no_live_source`,
   `{:unread_latch_source, replicas}` when the only live source's latch was not read, or
   `{:unreachable_sources, replicas}` when the replicas that are not latched did not answer the probe, `:no_intact_copy`
   when every probed replica answered; latched replicas are not probed and are not counted).
 
   ## Options
     * `:batch_size` - forwarded to `Malachi.Cluster.Catchup.run/6`.
-    * `:spread` - `{attribute_key, attributes}` forwarded to `Placement.place/4` so re-replication stays
-      rack/DC-aware. Best-effort only: any `:min_domains`/`:policy` is intentionally *not* forwarded:
-      healing prioritises durability and never fails a re-replication for domain diversity.
+    * `:spread_by` - the cluster-wide attribute key a set spreads over when its topic's policy does not
+      say (default `nil`: no spread). See "Placement" above.
+    * `:broker_attributes` - `(-> %{broker => attributes})`, the brokers' attributes, read at most once
+      per pass (default: none).
+    * `:policy_fun` - `(policy_name -> {:ok, policy | nil} | {:error, reason})` (default
+      `Malachi.Cluster.PolicyStore.fetch/1`).
+    * `:min_domains` - the failure domains a healed set should span; a set below it is still applied and
+      is reported in `below_min_domains` (default `nil`: no target).
     * `:failed` - a `MapSet` of `{segment_id, replica}` whose copy failed in storage there (default
       empty). See "A copy that failed in storage" above.
     * `:unknown_replicas` - a `MapSet` of `{segment_id, replica}` pairs whose latch state could not be read. Those
@@ -133,15 +174,20 @@ defmodule Malachi.Cluster.SelfHealing do
 
     unknown_failed = MapSet.new(unknown_replicas, fn {segment_id, _replica} -> segment_id end)
 
-    healed =
+    sealed =
       to_heal
       |> Enum.map(&Metadata.get_segment(metadata, &1))
       |> Enum.filter(&(&1.state == :sealed))
-      |> Enum.reduce(%{applied: [], failed: []}, fn segment, acc ->
+
+    placement = placement_opts(sealed, metadata, opts)
+
+    healed =
+      Enum.reduce(sealed, %{applied: [], failed: [], below_min_domains: []}, fn segment, acc ->
         heal_segment(
           segment,
           live_brokers,
           replication_factor,
+          {Map.fetch!(placement, segment.id), Keyword.get(opts, :min_domains)},
           opts,
           failed_copies(failed, segment),
           unreadable_copies(unknown_replicas, segment),
@@ -164,6 +210,7 @@ defmodule Malachi.Cluster.SelfHealing do
 
     finalize(%{
       applied: healed.applied,
+      below_min_domains: healed.below_min_domains,
       failed: healed.failed ++ integrity.failed,
       repaired: integrity.repaired,
       unsettled: integrity.unsettled
@@ -188,30 +235,99 @@ defmodule Malachi.Cluster.SelfHealing do
     for {segment_id, replica} <- unknown_replicas, segment_id == segment.id, replica in segment.replica_set, do: replica
   end
 
+  # The placement options of every segment to heal, `%{segment_id => {:ok, opts} | {:error, reason}}`: its
+  # topic's spread (see "Placement" in the moduledoc), resolved with one policy read per distinct name and
+  # one attribute read per pass at most.
+  defp placement_opts(segments, metadata, opts) do
+    names = Map.new(segments, &{&1.id, Metadata.topic_policy_name(metadata, topic_of(&1))})
+    policies = resolve_policies(names |> Map.values() |> Enum.uniq() |> Enum.sort(), opts)
+    global = Keyword.get(opts, :spread_by)
+    keys = Map.new(names, fn {segment_id, name} -> {segment_id, Policy.spread_key(policies[name], global)} end)
+
+    attributes =
+      if Enum.all?(keys, fn {_segment_id, key} -> key == nil end),
+        do: {:ok, %{}},
+        else: PeriodicWorker.ask(Keyword.get(opts, :broker_attributes, fn -> %{} end))
+
+    Map.new(keys, fn {segment_id, key} -> {segment_id, spread_opts(key, attributes)} end)
+  end
+
+  defp topic_of(segment), do: elem(segment.range_id, 0)
+
+  defp spread_opts(nil, _attributes), do: {:ok, []}
+  defp spread_opts(key, {:ok, attributes}), do: {:ok, Placement.spread_opts(key, attributes)}
+  defp spread_opts(_key, {:error, reason}), do: {:error, {:spread_attributes_unavailable, reason}}
+
+  # `%{name => policy | nil}` for `names`, asking the store once per name. The first read that fails stops the
+  # asking, so a store that does not answer costs the pass one timeout rather than one per name: every name
+  # left then resolves to nil, which is the cluster-wide spread, as an undefined name does.
+  defp resolve_policies(names, opts) do
+    fetch = Keyword.get(opts, :policy_fun, &PolicyStore.fetch/1)
+
+    names
+    |> Enum.reduce({%{}, :reading}, fn
+      nil, state -> state
+      _name, {policies, :stopped} -> {policies, :stopped}
+      name, {policies, :reading} -> read_policy(policies, name, PeriodicWorker.ask(fn -> fetch.(name) end))
+    end)
+    |> elem(0)
+  end
+
+  defp read_policy(policies, name, {:ok, {:ok, policy}}), do: {Map.put(policies, name, policy), :reading}
+  defp read_policy(policies, _name, _error_or_exit), do: {policies, :stopped}
+
   # `lost` are this segment's failed copies: a broker holding one is live, but not for this segment.
-  defp heal_segment(segment, live_brokers, replication_factor, opts, lost, unreadable, acc) do
+  # `placement` is `{place_opts_result, min_domains}`.
+  defp heal_segment(segment, live_brokers, replication_factor, placement, opts, lost, unreadable, acc) do
     available = live_brokers -- lost
     sources = Enum.filter(segment.replica_set, &(&1 in available and &1 not in unreadable))
 
-    # Only :spread is forwarded: heal is durability-first and must never fail on a domain guarantee, so
-    # :min_domains/:policy are deliberately stripped, which leaves an empty broker list as the only error.
-    case Placement.place(segment.id, available, replication_factor, Keyword.take(opts, [:spread])) do
-      {:ok, new_set} -> heal_to(acc, segment, new_set, sources, lost, unreadable, opts)
-      # Every live broker holds a failed copy of it, so there is no broker left to hold it.
-      {:error, :no_brokers} -> record_failed(acc, segment.id, :no_live_source)
+    case placement do
+      {{:error, reason}, _min_domains} ->
+        record_failed(acc, segment.id, reason)
+
+      {{:ok, place_opts}, min_domains} ->
+        # The surviving replicas stay where they are, in their order; only the vacated slots are placed. Heal is
+        # durability-first, so :min_domains is never handed to placement: an empty broker list is the only error.
+        case Placement.replenish(segment.id, segment.replica_set, available, replication_factor, place_opts) do
+          {:ok, new_set} ->
+            heal_to(
+              acc,
+              segment,
+              {new_set, replication_factor},
+              {sources, lost, unreadable},
+              {place_opts, min_domains},
+              opts
+            )
+
+          # Every live broker holds a failed copy of it, so there is no broker left to hold it.
+          {:error, :no_brokers} ->
+            record_failed(acc, segment.id, :no_live_source)
+        end
     end
   end
 
-  defp heal_to(acc, segment, new_set, sources, lost, unreadable, opts) do
+  defp heal_to(acc, segment, {new_set, replication_factor}, {sources, lost, unreadable}, domains, opts) do
     to_add = new_set -- segment.replica_set
 
     cond do
+      # The healthy replicas reach the factor without the failed copies, so they leave the set (see the moduledoc).
+      to_add == [] and lost != [] and length(new_set) >= replication_factor ->
+        record_healed(acc, segment.id, new_set, new_set, domains)
+
       # Nothing to put in a failed copy's place: it stays, behind the healthy replicas (see the moduledoc).
-      to_add == [] and lost != [] -> keep_failed_copies(acc, segment, new_set, lost)
-      # The healed set drops/reorders replicas but adds none, so no data has to move.
-      to_add == [] -> record_applied(acc, segment.id, new_set)
-      sources == [] -> record_failed(acc, segment.id, membership_no_source(segment, unreadable))
-      true -> backfill_and_record(acc, segment, new_set, to_add, hd(sources), opts)
+      to_add == [] and lost != [] ->
+        keep_failed_copies(acc, segment, new_set, lost, domains)
+
+      # The healed set drops replicas but adds none, so no data has to move.
+      to_add == [] ->
+        record_healed(acc, segment.id, new_set, new_set, domains)
+
+      sources == [] ->
+        record_failed(acc, segment.id, membership_no_source(segment, unreadable))
+
+      true ->
+        backfill_and_record(acc, segment, new_set, to_add, hd(sources), domains, opts)
     end
   end
 
@@ -223,18 +339,30 @@ defmodule Malachi.Cluster.SelfHealing do
     end
   end
 
-  defp keep_failed_copies(acc, segment, new_set, lost) do
+  defp keep_failed_copies(acc, segment, new_set, lost, domains) do
     kept = new_set ++ lost
     acc = record_failed(acc, segment.id, {:no_spare_broker, lost})
 
-    if kept == segment.replica_set, do: acc, else: record_applied(acc, segment.id, kept)
+    # Its domains are counted without the failed copies: they hold the data nowhere a read can reach.
+    if kept == segment.replica_set, do: acc, else: record_healed(acc, segment.id, kept, new_set, domains)
   end
 
-  defp backfill_and_record(acc, segment, new_set, to_add, source, opts) do
+  defp backfill_and_record(acc, segment, new_set, to_add, source, domains, opts) do
     case backfill(to_add, source, segment, opts) do
-      :ok -> record_applied(acc, segment.id, new_set)
+      :ok -> record_healed(acc, segment.id, new_set, new_set, domains)
       {:error, reason} -> record_failed(acc, segment.id, reason)
     end
+  end
+
+  # Records the command that sets `replica_set`, and the segment in `below_min_domains` when its `healthy`
+  # replicas span fewer failure domains than required. Only where a command is emitted: a segment the pass
+  # leaves as it is would otherwise be reported again on every pass.
+  defp record_healed(acc, segment_id, replica_set, healthy, {place_opts, min_domains}) do
+    acc = record_applied(acc, segment_id, replica_set)
+
+    if is_integer(min_domains) and Placement.domains_covered(healthy, place_opts) < min_domains,
+      do: %{acc | below_min_domains: [segment_id | acc.below_min_domains]},
+      else: acc
   end
 
   defp backfill(to_add, source, segment, opts) do
@@ -472,6 +600,7 @@ defmodule Malachi.Cluster.SelfHealing do
   defp finalize(acc) do
     %{
       applied: Enum.reverse(acc.applied),
+      below_min_domains: Enum.reverse(acc.below_min_domains),
       failed: Enum.reverse(acc.failed),
       repaired: Enum.reverse(acc.repaired),
       unsettled: Enum.reverse(acc.unsettled)

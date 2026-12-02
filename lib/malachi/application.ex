@@ -983,27 +983,28 @@ defmodule Malachi.Application do
     ]
   end
 
+  @doc false
   # The heal coordinator opts shared by the node-wide (1C-a) and per-vnode (1C-b) coordinators; only the
-  # metadata source and the leader gate differ.
-  defp heal_opts(metadata_source, leader?) do
+  # metadata source and the leader gate differ. Public (and documented false) only so the placement settings
+  # it hands healing can be tested against the configuration, as `retention_opts/2` is.
+  @spec heal_opts((-> Metadata.t()), (-> boolean())) :: keyword()
+  def heal_opts(metadata_source, leader?) do
     [
       live_brokers: &live_brokers/0,
       metadata_source: metadata_source,
       apply_command: fn command -> BrokerServer.apply_heal(Malachi.LogBroker, [command]) end,
       replication_factor: replication_factor(),
       leader?: leader?,
-      # Keep re-replication rack/DC-aware: a healed replica set spreads over the same attribute as initial
-      # placement (best-effort: heal never fails for durability, so no min_domains here).
-      spread: &heal_spread/0
+      # A healed replica set spreads over the attribute its topic's placement uses, the same settings the
+      # broker places a new segment with (`data_plane_opts/2`). The attributes are read only by a pass that
+      # has a segment to heal under a spread. :min_domains is never a refusal here: healing prioritises
+      # durability, and a set below it is reported instead.
+      heal_opts: [
+        spread_by: Application.get_env(:malachi, :log_spread_by),
+        broker_attributes: &broker_attributes/0,
+        min_domains: Application.get_env(:malachi, :log_min_domains)
+      ]
     ]
-  end
-
-  # The current spread tuple for healing (attribute key + live attributes), or nil when spread is off.
-  defp heal_spread do
-    case Application.get_env(:malachi, :log_spread_by) do
-      nil -> nil
-      key -> {key, broker_attributes()}
-    end
   end
 
   # The leader gate for a cluster coordinator: only the membership leader acts (1C). A single node (no

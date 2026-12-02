@@ -2,8 +2,9 @@ name: PR Checks
 
 on:
   pull_request:
-    # `edited` so the title/description checks re-run when the PR body or title is updated, not only on a push.
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    # `edited` so the title/description checks re-run when the PR body, title or base is updated, not only on a
+    # push; the label and milestone events so the target branch check re-runs when a hotfix is labelled.
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled, milestoned, demilestoned]
 
 permissions:
   contents: read
@@ -29,7 +30,23 @@ jobs:
         # passes here is one the release understands.
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_HEAD_REF: ${{ github.head_ref }}
         run: scripts/release-bump.sh --check
+
+      - name: 🎯 Check the target branch
+        # main takes a release branch, Dependabot or a hotfix; every other pull request targets its milestone's
+        # release branch. Every value is untrusted input: through env, never into the shell source.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_MILESTONE: ${{ github.event.pull_request.milestone.title }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          FLOW: ${{ vars.RELEASE_BRANCH_FLOW }}
+        run: scripts/pr-target-check.sh
 
       - name: 🔍 Check PR has description
         # PR body is untrusted input: pass it through env, never interpolate it into the shell source.
@@ -65,9 +82,11 @@ jobs:
           fi
       
       - name: 📏 Check diff size
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           # Get number of changed lines
-          CHANGED_LINES=$(git diff origin/main...HEAD | wc -l)
+          CHANGED_LINES=$(git diff "origin/$BASE_REF...HEAD" | wc -l)
           echo "Total changed lines: $CHANGED_LINES"
           
           if [ $CHANGED_LINES -gt 1000 ]; then
@@ -80,13 +99,15 @@ jobs:
           fi
       
       - name: 🔍 Check for test files
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           # Check if non-test files were changed
-          if git diff --name-only origin/main...HEAD | grep -qE '^lib/.*\.ex$'; then
+          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qE '^lib/.*\.ex$'; then
             echo "📝 Source files were modified"
             
             # Check if test files were also changed/added
-            if git diff --name-only origin/main...HEAD | grep -qE '^test/.*\.exs?$'; then
+            if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qE '^test/.*\.exs?$'; then
               echo "✅ Test files were updated"
             else
               echo "⚠️  Source files modified but no test files changed"
@@ -131,25 +152,29 @@ jobs:
           fetch-depth: 0
       
       - name: 📊 Analyze changed files
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           echo "📂 Files changed in this PR:"
-          git diff --name-only origin/main...HEAD
+          git diff --name-only "origin/$BASE_REF...HEAD"
           
           echo ""
           echo "📊 Statistics:"
-          echo "Total files changed: $(git diff --name-only origin/main...HEAD | wc -l)"
-          echo "Elixir files: $(git diff --name-only origin/main...HEAD | grep -c '\.ex$' || echo 0)"
-          echo "Test files: $(git diff --name-only origin/main...HEAD | grep -c '_test\.exs$' || echo 0)"
-          echo "Config files: $(git diff --name-only origin/main...HEAD | grep -c 'config/' || echo 0)"
-          echo "Documentation: $(git diff --name-only origin/main...HEAD | grep -cE '\.(md|markdown)$' || echo 0)"
+          echo "Total files changed: $(git diff --name-only "origin/$BASE_REF...HEAD" | wc -l)"
+          echo "Elixir files: $(git diff --name-only "origin/$BASE_REF...HEAD" | grep -c '\.ex$' || echo 0)"
+          echo "Test files: $(git diff --name-only "origin/$BASE_REF...HEAD" | grep -c '_test\.exs$' || echo 0)"
+          echo "Config files: $(git diff --name-only "origin/$BASE_REF...HEAD" | grep -c 'config/' || echo 0)"
+          echo "Documentation: $(git diff --name-only "origin/$BASE_REF...HEAD" | grep -cE '\.(md|markdown)$' || echo 0)"
       
       - name: 🔍 Check for sensitive files
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           SENSITIVE_PATTERNS=".env|secret|password|token|key|credential|private"
           
-          if git diff --name-only origin/main...HEAD | grep -iE "$SENSITIVE_PATTERNS"; then
+          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -iE "$SENSITIVE_PATTERNS"; then
             echo "⚠️  Files with potentially sensitive names detected:"
-            git diff --name-only origin/main...HEAD | grep -iE "$SENSITIVE_PATTERNS"
+            git diff --name-only "origin/$BASE_REF...HEAD" | grep -iE "$SENSITIVE_PATTERNS"
             echo ""
             echo "Please ensure no sensitive data is committed"
             # Don't fail, just warn
