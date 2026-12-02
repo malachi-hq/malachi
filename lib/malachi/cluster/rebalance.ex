@@ -89,8 +89,9 @@ defmodule Malachi.Cluster.Rebalance do
   quorum alone.
 
   A start that fails answers its error and announces nothing. A server that started late (the call timed
-  out but the start went through on `new_node`) runs outside the group, which never counts it, and the
-  next add reuses it as already started. A join that fails answers its error and leaves the started
+  out but the start went through on `new_node`) runs outside the group, which never counts it. A later add
+  of the same node reuses it as already started; if the planner places the member elsewhere instead, it
+  stays running and registered on `new_node`. A join that fails answers its error and leaves the started
   server running: the join may still commit, and deleting the server then would leave the group a voter
   with no server.
 
@@ -232,7 +233,7 @@ defmodule Malachi.Cluster.Rebalance do
 
   # :erpc.call raises on rpc/node errors and on its timeout; normalize to {:error, _} so callers see a
   # uniform result. A timeout abandons the call but not the start on the remote node, which may still
-  # finish: that server runs outside the group until the next add reuses it.
+  # finish: that server runs outside the group, reused only by a later add of the same node.
   defp safe_erpc(erpc, node, module, fun, args, timeout) do
     erpc.(node, module, fun, args, timeout)
   catch

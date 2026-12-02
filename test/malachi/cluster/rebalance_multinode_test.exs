@@ -6,6 +6,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
   @moduletag :multinode
 
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Rebalance
   alias Malachi.Metadata
   alias Malachi.Test.Distribution
@@ -94,6 +95,21 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     {vnode, node_a, node_b, node_c}
   end
 
+  # The topic as `node`'s own replica holds it. A local query, never a consistent one: a consistent query is
+  # redirected to the leader and answers the leader's state, which says nothing about what `node` applied.
+  defp local_topic(vnode, node, name) do
+    case RaCluster.local_query({vnode, node}, &Function.identity/1) do
+      {:ok, state} ->
+        case Metadata.get_topic(Metadata.normalize(state), name) do
+          nil -> {:error, :not_applied_yet}
+          topic -> {:ok, topic}
+        end
+
+      error ->
+        error
+    end
+  end
+
   defp members(vnode, node) do
     {:ok, members} =
       retry(fn ->
@@ -128,8 +144,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b, node_c]) == :ok
     assert {vnode, node_d} in members(vnode, node_a)
 
-    {:ok, state} = retry(fn -> MetadataServer.query({vnode, node_d}, &Function.identity/1) end)
-    assert Metadata.get_topic(state, "t").name == "t"
+    assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
 
     assert Rebalance.ra_remove_member(vnode, node_c, [node_a, node_b, node_c, node_d]) == :ok
     assert Enum.sort(members(vnode, node_a)) == Enum.sort([{vnode, node_a}, {vnode, node_b}, {vnode, node_d}])
@@ -155,8 +170,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
 
     assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b]) == :ok
 
-    {:ok, state} = retry(fn -> MetadataServer.query({vnode, node_d}, &Function.identity/1) end)
-    assert Metadata.get_topic(state, "t").name == "t"
+    assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
   end
 
   test "ra_remove_member takes a dead node's member out of the group, which is how a lost replica is replaced" do

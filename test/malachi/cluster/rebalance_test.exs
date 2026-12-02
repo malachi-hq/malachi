@@ -132,6 +132,15 @@ defmodule Malachi.Cluster.RebalanceTest do
       Rebalance.ra_add_member(:vn_0, :d@h, [:a@h, :b@h], [erpc: erpc, join: join] ++ opts)
     end
 
+    defp flush_seam_calls do
+      receive do
+        {:join, _, _} -> flush_seam_calls()
+        {:erpc, _, _, _, _, _} -> flush_seam_calls()
+      after
+        0 -> :ok
+      end
+    end
+
     test "starts the member's server on its node, then announces it to the group" do
       assert adding(fn -> :ok end, fn -> {:ok, :joined, {:vn_0, :a@h}} end) == :ok
 
@@ -185,11 +194,16 @@ defmodule Malachi.Cluster.RebalanceTest do
       assert adding(fn -> :ok end, fn -> {:error, :already_member} end) == :ok
     end
 
-    test "a join that fails is an error, and the started server is left alone" do
-      # The join may still commit; deleting the server then would leave the group a voter with no server.
-      # The seams are the only way out of this call, so no stop or delete can have run.
+    test "a join that fails answers its error, with no seam called after the join" do
+      # What is checked: the error comes back, and the start and the join are the only seam calls. That no
+      # other cleanup runs on the started server rests on ra_add_member/4 having no such call, which this
+      # test cannot see.
       assert adding(fn -> :ok end, fn -> {:error, :noproc} end) == {:error, :noproc}
+      assert {:messages, [{:erpc, :d@h, :ra, :start_server, _, _}, {:join, _, _}]} = Process.info(self(), :messages)
+      flush_seam_calls()
+
       assert adding(fn -> :ok end, fn -> {:timeout, {:vn_0, :a@h}} end) == {:error, :timeout}
+      assert {:messages, [{:erpc, :d@h, :ra, :start_server, _, _}, {:join, _, _}]} = Process.info(self(), :messages)
     end
 
     test "a join refused while an earlier membership change settles is retried until it is let through" do
