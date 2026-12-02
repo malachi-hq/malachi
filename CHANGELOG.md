@@ -3,6 +3,12 @@
 Every release of Malachi, newest first. The release workflow writes each section from
 `scripts/release-notes.sh --changes-only` in the commit that bumps the version.
 
+## v0.29.0 (2026-12-02)
+
+### Features
+
+- retention by record count (#374)
+
 ## v0.28.5 (2026-12-01)
 
 ### Upgrading

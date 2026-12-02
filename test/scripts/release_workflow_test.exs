@@ -133,7 +133,7 @@ defmodule ReleaseWorkflowTest do
 
       fully_guarded =
         Regex.scan(
-          ~r/if: steps\.released\.outputs\.SKIP == 'false' && steps\.bump_type\.outputs\.BUMP_TYPE != 'none'\n/,
+          ~r/if: steps\.released\.outputs\.SKIP == 'false' && steps\.decide\.outputs\.VERSION != 'none'\n/,
           from_bump
         )
         |> length()
@@ -174,15 +174,15 @@ defmodule ReleaseWorkflowTest do
                ~r/^    permissions:\n      checks: read\n      contents: read\n      pull-requests: read\n    outputs:/m
     end
 
-    test "the gate decides from every commit since the previous release, failing on an untyped trigger",
+    test "the gate decides the version from every change since the previous release, failing on an untyped trigger",
          %{jobs: jobs} do
       gate = step(jobs["verify-ci"], "Decide whether the merged commits publish a release")
       assert gate =~ "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}"
       assert gate =~ "PR: ${{ steps.pr.outputs.pr }}"
       assert gate =~ ~s[scripts/release-prs.sh "$PREV" HEAD "$PRS"]
       assert gate =~ ~S|if [ -n "$PR" ]; then TRIGGER=(--trigger "$GITHUB_SHA"); fi|
-      assert gate =~ ~S|scripts/release-bump.sh --range "$PREV" HEAD "$PRS" "${TRIGGER[@]}"|
-      assert gate =~ ~S|if [ "$BUMP" = none ]; then echo "release=false"; else echo "release=true"; fi|
+      assert gate =~ ~S|VERSION=$(scripts/release-bump.sh --range "$PREV" HEAD "$PRS" "${TRIGGER[@]}")|
+      assert gate =~ ~S|if [ "$VERSION" = none ]; then echo "release=false"; else echo "release=true"; fi|
 
       assert jobs["verify-ci"] =~ "release: ${{ steps.gate.outputs.release || steps.pr.outputs.release }}"
     end
@@ -203,9 +203,9 @@ defmodule ReleaseWorkflowTest do
       assert read =~ "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}"
       refute read =~ "app-token"
 
-      bump = step(jobs["release"], "Determine version bump type")
-      assert bump =~ ~s[scripts/release-bump.sh --range "$PREV" HEAD "$RUNNER_TEMP/release-prs"]
-      refute bump =~ "--trigger"
+      decide = step(jobs["release"], "Decide the version")
+      assert decide =~ ~s[VERSION=$(scripts/release-bump.sh --range "$PREV" HEAD "$RUNNER_TEMP/release-prs")]
+      refute decide =~ "--trigger"
     end
 
     test "nothing is pushed when the tip of main holds nothing to release", %{jobs: jobs} do
@@ -220,7 +220,7 @@ defmodule ReleaseWorkflowTest do
             "Rebuild the documentation site"
           ] do
         assert step(jobs["release"], name) =~
-                 "if: steps.released.outputs.SKIP == 'false' && steps.bump_type.outputs.BUMP_TYPE != 'none'",
+                 "if: steps.released.outputs.SKIP == 'false' && steps.decide.outputs.VERSION != 'none'",
                name
       end
     end
@@ -265,6 +265,30 @@ defmodule ReleaseWorkflowTest do
       assert position.("scripts/changelog-prepend.sh") < position.("git push origin HEAD:main")
 
       assert step(job, "Commit version bump") =~ "git add mix.exs CHANGELOG.md\n"
+    end
+  end
+
+  describe "a release branch publishes the version it names" do
+    test "the version decided is set as it is, passed through the environment", %{jobs: jobs} do
+      bump = step(jobs["release"], "Bump version")
+      assert bump =~ "VERSION: ${{ steps.decide.outputs.VERSION }}"
+      assert bump =~ ~s[run: scripts/bump-version.sh "$VERSION"\n]
+      assert jobs["verify-ci"] =~ "version: ${{ steps.gate.outputs.version }}"
+    end
+
+    test "a fork's branch named release/... fails verify-ci before anything is decided", %{jobs: jobs} do
+      pr = step(jobs["verify-ci"], "🔍 Find the merged pull request")
+      assert pr =~ "pr.head.ref.startsWith('release/') && pr.head.repo?.full_name !== repo"
+      {check, _} = :binary.match(pr, "pr.head.repo?.full_name !== repo")
+      {ci, _} = :binary.match(pr, "checks.listForRef")
+      assert check < ci
+    end
+
+    test "the previous release is found along main's first parents, in both jobs", %{jobs: jobs} do
+      for name <- ["verify-ci", "release"] do
+        assert jobs[name] =~ "git describe --first-parent --tags --abbrev=0 --match 'v*' HEAD", name
+        refute jobs[name] =~ "git describe --tags", name
+      end
     end
   end
 

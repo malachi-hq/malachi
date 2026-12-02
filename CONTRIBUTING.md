@@ -58,30 +58,83 @@ missing name stops the automation.
 
 A `bug` label always means Priority P0 on the board.
 
+## Releases
+
+Every release is announced by a technical article, so a release gathers issues worth announcing together
+instead of shipping one pull request at a time.
+
+1. **The scope is a milestone.** The issues of a release are decided first, as the GitHub milestone
+   `vX.Y.Z`: the version it will publish, in SemVer, greater than the current `@version` in `mix.exs`.
+2. **The release has a branch.** `release/vX.Y.Z` is cut from `main` (the `start-release` skill, `/release
+   start vX.Y.Z`, checks the milestone and the version first).
+3. **Each issue branches from it.** An issue of the milestone is cut from `release/vX.Y.Z` (`start-issue-work`,
+   `/work <N>`), and its pull request targets that branch (`open-issue-pr`, `/open-pr`), where it is squash
+   merged. An issue that misses the release leaves the milestone, and its branch moves to the next release's.
+4. **The merge into `main` publishes it.** When every issue of the milestone is closed, `main` is merged into
+   the release branch (never a rebase) and the pull request `release: vX.Y.Z` opens into `main`
+   (`/release open vX.Y.Z`). It merges with **Create a merge commit**, never a squash, and that merge
+   publishes exactly `X.Y.Z`: the tag, the GitHub release, the image and one `CHANGELOG.md` entry per pull
+   request (each issue's, plus Dependabot's and the hotfixes merged into `main` since the previous release),
+   from which the article is written (`mix malachi.release.post vX.Y.Z`).
+
+Two kinds of pull request still go straight to `main`:
+
+- **Dependabot's.** Dependabot cannot target a branch that changes every release. Its updates publish nothing
+  on their own and reach users with the next release, when `main` is merged into the release branch. A group
+  of updates the `dependency-updates` skill prepares is an issue like any other, in a release's milestone.
+- **A hotfix:** an issue labelled `bug` with no release milestone (none, or a theme rather than `vX.Y.Z`). It
+  is cut from `main`, and its merge publishes a patch. An open release then takes it when `main` is merged
+  into it.
+
+`pr-checks` refuses any other pull request into `main` once the repository variable `RELEASE_BRANCH_FLOW` is
+`on` (before that it only warns), and names the release branch to target when the pull request has a
+`vX.Y.Z` milestone. A hotfix whose title needs more than a patch (`feat`, `!`, or the `major` label) is
+refused too: it ships in a release.
+
 ## What publishes a release
 
-Not every merge does. The pull request's title, in Conventional Commits form (`type(scope)!: summary`),
-decides it when the pull request is merged; `pr-checks` refuses a title the release would not understand.
+The merge of `release/vX.Y.Z` into `main` publishes `X.Y.Z`, and a hotfix publishes a patch; no other merge
+publishes anything. The release workflow refuses a release branch whose name is not greater than the previous
+release, or is lower than what the changes it holds need. Each change needs what its pull request's title
+says, in Conventional Commits form (`type(scope)!: summary`); `pr-checks` refuses a title the release would
+not understand.
 
-| Title | Release |
+| Title | The release needs at least |
 | --- | --- |
-| `feat` | minor |
-| `fix`, `perf`, `revert`, `chore(deps)`, `chore(docker)` | patch |
-| `!` after the type or scope (`feat!:`, `fix(api)!:`) | major |
-| `docs`, `chore`, `ci`, `test`, `refactor`, `style`, `build` | none: listed in the next release's notes |
-| `chore(dev-deps)`, `chore(ci)`, `chore(terraform)` (Dependabot's development packages, actions, providers) | none |
+| `feat` | a minor |
+| `fix`, `perf`, `revert`, `chore(deps)`, `chore(docker)` | a patch |
+| `!` after the type or scope (`feat!:`, `fix(api)!:`), or the `major` label | a major |
+| `docs`, `chore`, `ci`, `test`, `refactor`, `style`, `build` | nothing more: listed in the release's notes |
 
-Two labels change it: `major` forces a major, and `release` turns a title that publishes nothing into a
-patch, for a change users need now. No other label has an effect.
+A release pull request is titled exactly `release: vX.Y.Z` after its branch, and no other pull request may
+be. No label other than `major` and `bug` (a hotfix) has an effect; the old `release` label no longer
+publishes anything.
 
-A milestone deserves more than a line in a list. Write two or three sentences in the issue's `## PR`
+A release deserves more than a line in a list. Write two or three sentences in the issue's `## PR`
 section under `**Release highlights**` (or in the pull request's `## Release highlights` section) and they
-open the release notes. Only a pull request whose author has write access to the repository contributes
-highlights, since a description can be edited after the merge.
+open the release notes, one entry per pull request. Only a pull request whose author has write access to the
+repository contributes highlights, since a description can be edited after the merge.
 
 A change an operator has to act on when upgrading (a setting to add, a step before a rolling restart, a
 behaviour that changes) goes in the pull request's `## Upgrading` section. It is printed under Upgrading
 in the release notes and in `CHANGELOG.md`, under the same write access rule as the highlights.
+
+### Maintainer setup
+
+The flow relies on repository settings no file holds:
+
+- **Merge commits allowed.** The repository must allow merge commits as well as squash merges: a release
+  merges into `main` with one. A ruleset on `release/**` requires a pull request and `CI Summary`, allows only
+  squash merges, and has no rule against deletion, so the repository's setting that deletes a merged branch
+  removes the release branch after its merge. Its bypass list holds the maintainer (the repository admin
+  role): `/release open` pushes the merge of `main` into the release branch directly, which the
+  pull request rule would otherwise refuse, and a pull request from `main` would be squashed and lose
+  `main`'s history.
+- **`main`'s ruleset** requires `CI Summary` on the release pull request like any other.
+- **The first milestone** `vX.Y.Z` exists before the first release starts.
+- **`RELEASE_BRANCH_FLOW=on`.** The repository variable turns the target branch check of `pr-checks` from a
+  warning into a failure. Set it once the pull requests opened into `main` before the flow have merged or
+  moved to a release branch.
 
 ## What "done" means
 
@@ -191,11 +244,12 @@ The review runs once when the work is ready: when you ask for it by name ("revie
 rounds are deltas: each reviews only what changed since the last complete round, and is told what was
 already fixed or declined, so a finding is not raised twice. A base allows three rounds. After the third,
 what is still open goes to the pull request review or to a follow-up issue, not to another round, unless
-you ask for one extra round by name. A rebase onto a newer `origin/main` starts the count again, since it
-is a new branch as far as review goes.
+you ask for one extra round by name. A rebase onto a newer base (the release branch the branch was cut
+from, or `origin/main` for a hotfix, as `scripts/branch-base.sh` resolves it) starts the count again, since
+it is a new branch as far as review goes.
 
 A Stop hook (`scripts/auto-review-hook.sh`, registered in `.claude/settings.json`) does not run the review.
-It says once, when a branch has commits ahead of `origin/main` and no round has run for it yet, and it
+It says once, when a branch has commits ahead of its base and no round has run for it yet, and it
 never blocks a turn. To turn that reminder off for a session, start Claude Code with
 `MALACHI_SKIP_AUTO_REVIEW=1`. Sessions already open when this changed keep the old behaviour until they
 restart, or until they start with that variable set.

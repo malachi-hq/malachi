@@ -238,10 +238,13 @@ that they passed.
 
 One exception: when the branch carries a dependency update, its new packages have been checked but must
 never run on this machine. The branch carries one when its `mix.lock` differs from the one it started
-from, whether the change is still in the working tree or already in an earlier commit of the branch:
+from, whether the change is still in the working tree or already in an earlier commit of the branch. It
+started from the merge base `scripts/branch-base.sh` prints second: with its release branch for an issue,
+with `origin/main` for a hotfix. When there is no base, the diff fails and the branch is taken as carrying
+an update, the safe side:
 
 ```
-/usr/bin/git diff --quiet "$(/usr/bin/git merge-base origin/main HEAD)" -- mix.lock || echo "dependency update"
+/usr/bin/git diff --quiet "$(scripts/branch-base.sh | cut -d' ' -f2)" -- mix.lock || echo "dependency update"
 ```
 
 Then no check runs on the host. Build a new box from the working tree as it is now, exactly as step 6 of

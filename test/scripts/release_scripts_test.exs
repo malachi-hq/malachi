@@ -10,10 +10,11 @@ defmodule ReleaseScriptsTest do
 
   @scripts Path.expand("../../scripts", __DIR__)
 
-  # Answers `gh api repos/<repo>/pulls/<N> --jq <filter>` from <stub>/<N>.json and
-  # `gh api repos/<repo>/collaborators/<login>/permission --jq <filter>` from <stub>/perm-<login>.json through
-  # the real jq, and records every call. HTTP 404 for <N>.404 or a login with no file, HTTP 502 for <N>.502
-  # or perm-<login>.502.
+  # Answers `gh api repos/<repo>/pulls/<N> --jq <filter>` from <stub>/<N>.json,
+  # `gh api repos/<repo>/collaborators/<login>/permission --jq <filter>` from <stub>/perm-<login>.json and
+  # `gh api repos/<repo>/commits/<sha>/pulls --jq <filter>` from <stub>/pulls-of-<sha>.json through the real
+  # jq, and records every call. HTTP 404 for <N>.404 or a file that is missing, HTTP 502 for <N>.502 or
+  # perm-<login>.502.
   @gh_stub ~S"""
   #!/usr/bin/env bash
   set -u
@@ -25,6 +26,10 @@ defmodule ReleaseScriptsTest do
     */collaborators/*/permission)
       login=${path%/permission}
       f="$GH_STUB_DIR/perm-${login##*/}"
+      ;;
+    */commits/*/pulls)
+      sha=${path%/pulls}
+      f="$GH_STUB_DIR/pulls-of-${sha##*/}"
       ;;
     */pulls/*)
       f="$GH_STUB_DIR/${path##*/}"
@@ -73,14 +78,20 @@ defmodule ReleaseScriptsTest do
   defp tag!(repo, tag), do: git!(repo, ["tag", "-a", tag, "-m", tag])
 
   # A pull request as the API returns it, and its author's permission on the repository (`permission: nil`
-  # leaves the author unknown to the permission endpoint, which then answers 404).
+  # leaves the author unknown to the permission endpoint, which then answers 404). Its head is an issue
+  # branch of this repository unless given.
   defp pr!(ctx, n, fields) do
-    fields = Keyword.merge([labels: [], login: "maint", permission: "admin", body: nil], fields)
+    fields =
+      Keyword.merge(
+        [labels: [], login: "maint", permission: "admin", body: nil, head_ref: "feat/x", head_repo: "owner/repo"],
+        fields
+      )
 
     pr = %{
       "labels" => Enum.map(fields[:labels], &%{"name" => &1}),
       "user" => %{"login" => fields[:login]},
-      "body" => fields[:body]
+      "body" => fields[:body],
+      "head" => %{"ref" => fields[:head_ref], "repo" => %{"full_name" => fields[:head_repo]}}
     }
 
     File.write!(Path.join(ctx.stub, "#{n}.json"), JSON.encode!(pr))
@@ -91,6 +102,40 @@ defmodule ReleaseScriptsTest do
         JSON.encode!(%{"permission" => fields[:permission]})
       )
     end
+  end
+
+  # Merges a branch into main with a merge commit, the way GitHub merges a release pull request: its subject is
+  # the pull request's title with the number appended.
+  defp merge!(ctx, branch, n, subject \\ nil) do
+    subject = subject || "release: #{String.replace_prefix(branch, "release/", "")} (##{n})"
+    git!(ctx.repo, ["checkout", "-q", "main"])
+    git!(ctx.repo, ["merge", "-q", "--no-ff", "-m", subject, branch])
+    git!(ctx.repo, ["rev-parse", "HEAD"])
+  end
+
+  # A release: `release/v<version>` cut from main, the issue pull requests squashed into it ({subject, labels},
+  # numbered by their subjects), then merged into main as pull request `pr:` (90 by default), whose head is
+  # `head_ref:` in `head_repo:`. Returns the merge's sha.
+  defp release_merge!(ctx, version, issues, opts \\ []) do
+    n = Keyword.get(opts, :pr, 90)
+    branch = "release/v#{version}"
+    git!(ctx.repo, ["checkout", "-q", "-b", branch])
+
+    for {subject, labels} <- issues do
+      commit!(ctx.repo, subject)
+      [_, number] = Regex.run(~r/\(#(\d+)\)$/, subject)
+      pr!(ctx, number, labels: labels)
+    end
+
+    merge = merge!(ctx, branch, n, opts[:subject])
+
+    pr!(ctx, n,
+      labels: Keyword.get(opts, :labels, []),
+      head_ref: Keyword.get(opts, :head_ref, branch),
+      head_repo: Keyword.get(opts, :head_repo, "owner/repo")
+    )
+
+    merge
   end
 
   defp pr_call(n), do: "api repos/owner/repo/pulls/#{n} --jq " <> jq_filter()
@@ -175,8 +220,62 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  describe "release-bump.sh --range, one merge" do
-    @table [
+  describe "release-bump.sh --check, a release pull request" do
+    test "takes exactly `release: vX.Y.Z` from release/vX.Y.Z", ctx do
+      assert {out, 0, _} =
+               run(ctx, "release-bump.sh", ["--check"], [
+                 {"PR_TITLE", "release: v0.29.0"},
+                 {"PR_HEAD_REF", "release/v0.29.0"}
+               ])
+
+      assert out =~ "v0.29.0"
+    end
+
+    for title <- ["release: v0.29.1", "feat: add range reads", "release: 0.29.0", "release: v0.29.0 "] do
+      test "refuses #{inspect(title)} from release/v0.29.0, naming the title it takes", ctx do
+        assert {_, 3, err} =
+                 run(ctx, "release-bump.sh", ["--check"], [
+                   {"PR_TITLE", unquote(title)},
+                   {"PR_HEAD_REF", "release/v0.29.0"}
+                 ])
+
+        assert err =~ "titled exactly: release: v0.29.0"
+      end
+    end
+
+    test "refuses `release: vX.Y.Z` from any other branch", ctx do
+      for head <- ["", "feat/x", "release/0.29.0"] do
+        assert {_, 3, err} =
+                 run(ctx, "release-bump.sh", ["--check"], [
+                   {"PR_TITLE", "release: v0.29.0"},
+                   {"PR_HEAD_REF", head}
+                 ])
+
+        assert err =~ "Only a pull request from release/v0.29.0", inspect(head)
+      end
+    end
+
+    test "another release branch is told the title it takes", ctx do
+      assert {_, 3, err} =
+               run(ctx, "release-bump.sh", ["--check"], [
+                 {"PR_TITLE", "release: v0.29.0"},
+                 {"PR_HEAD_REF", "release/v0.29.1"}
+               ])
+
+      assert err =~ "titled exactly: release: v0.29.1"
+    end
+
+    test "a branch that only looks like a release one takes a Conventional Commits title", ctx do
+      for head <- ["release/v0.29", "release/v01.2.3", "release/v0.29.0-rc1", "xrelease/v0.29.0"] do
+        assert {_, 0, _} =
+                 run(ctx, "release-bump.sh", ["--check"], [{"PR_TITLE", "ci: x"}, {"PR_HEAD_REF", head}]),
+               inspect(head)
+      end
+    end
+  end
+
+  describe "release-bump.sh --range, a release merge publishes the version its branch names" do
+    @needs [
       {"feat: x (#2)", [], "minor"},
       {"fix: x (#2)", [], "patch"},
       {"perf: x (#2)", [], "patch"},
@@ -184,7 +283,6 @@ defmodule ReleaseScriptsTest do
       {"chore(deps): bump ra (#2)", [], "patch"},
       {"chore(docker): bump the base image (#2)", [], "patch"},
       {"chore(ci): bump actions (#2)", [], "none"},
-      {"chore(terraform): bump the provider (#2)", [], "none"},
       {"chore: tidy (#2)", [], "none"},
       {"docs: x (#2)", [], "none"},
       {"ci: x (#2)", [], "none"},
@@ -194,16 +292,172 @@ defmodule ReleaseScriptsTest do
       {"build: x (#2)", [], "none"},
       {"feat!: x (#2)", [], "major"},
       {"docs(api)!: x (#2)", [], "major"},
-      {"feat: x (#2)", ["major"], "major"},
-      {"docs: x (#2)", ["release"], "patch"},
-      {"feat: x (#2)", ["release"], "minor"},
-      {"docs: x (#2)", ["majority", "pre-release", "patch", "minor"], "none"},
-      {"chore(deps-dev): x (#2)", [], "none"},
-      {"chore(dev-deps): bump credo (#2)", [], "none"}
+      {"docs: x (#2)", ["major"], "major"},
+      {"docs: x (#2)", ["release", "majority", "minor", "patch"], "none"},
+      {"Add range reads (#2)", [], "none"}
     ]
 
-    for {subject, labels, expected} <- @table do
-      test "#{inspect(subject)} with labels #{inspect(labels)} is #{expected}", ctx do
+    @lowest %{"none" => "0.1.1", "patch" => "0.1.1", "minor" => "0.2.0", "major" => "1.0.0"}
+    @below %{"minor" => "0.1.1", "major" => "0.2.0"}
+
+    for {subject, labels, need} <- @needs do
+      test "#{inspect(subject)} with labels #{inspect(labels)} needs a #{need}: v#{@lowest[need]} is published",
+           ctx do
+        release_merge!(ctx, unquote(@lowest[need]), [{unquote(subject), unquote(labels)}])
+        prs!(ctx)
+        assert {unquote(@lowest[need]), 0, _} = bump(ctx)
+      end
+
+      if below = @below[need] do
+        test "#{inspect(subject)} with labels #{inspect(labels)} refuses v#{below}, naming what it needs", ctx do
+          release_merge!(ctx, unquote(below), [{unquote(subject), unquote(labels)}])
+          prs!(ctx)
+          assert {"", 3, err} = bump(ctx)
+          assert err =~ "release/v#{unquote(below)} is lower than v#{unquote(@lowest[need])}"
+          assert err =~ "needs a #{unquote(need)} since v0.1.0"
+        end
+      end
+    end
+
+    test "the largest need among the issues decides, and a version above it is fine", ctx do
+      release_merge!(ctx, "0.3.0", [{"fix: a (#2)", []}, {"feat: b (#3)", []}, {"docs: c (#4)", []}])
+      prs!(ctx)
+      assert {"0.3.0", 0, _} = bump(ctx)
+    end
+
+    test "the major label on the release pull request itself counts", ctx do
+      release_merge!(ctx, "0.2.0", [{"fix: a (#2)", []}], labels: ["major"])
+      prs!(ctx)
+      assert {"", 3, err} = bump(ctx)
+      assert err =~ "is lower than v1.0.0"
+    end
+
+    test "a hotfix merged on main before the release merge counts toward what the release needs", ctx do
+      git!(ctx.repo, ["checkout", "-q", "-b", "release/v0.1.1"])
+      commit!(ctx.repo, "docs: a (#2)")
+      pr!(ctx, 2, [])
+      git!(ctx.repo, ["checkout", "-q", "main"])
+      commit!(ctx.repo, "feat: b (#3)")
+      pr!(ctx, 3, labels: ["bug"])
+      merge!(ctx, "release/v0.1.1", 90)
+      pr!(ctx, 90, head_ref: "release/v0.1.1")
+      prs!(ctx)
+      assert {"", 3, err} = bump(ctx)
+      assert err =~ "is lower than v0.2.0"
+    end
+
+    test "main merged into the release branch is not counted twice nor taken for a release", ctx do
+      git!(ctx.repo, ["checkout", "-q", "-b", "release/v0.2.0"])
+      commit!(ctx.repo, "feat: a (#2)")
+      git!(ctx.repo, ["checkout", "-q", "main"])
+      commit!(ctx.repo, "fix: hot (#3)")
+      git!(ctx.repo, ["checkout", "-q", "release/v0.2.0"])
+      git!(ctx.repo, ["merge", "-q", "--no-ff", "-m", "Merge branch 'main' into release/v0.2.0", "main"])
+      commit!(ctx.repo, "fix: b (#4)")
+      git!(ctx.repo, ["checkout", "-q", "main"])
+      merge!(ctx, "release/v0.2.0", 90)
+      pr!(ctx, 90, head_ref: "release/v0.2.0")
+      for n <- [2, 4], do: pr!(ctx, n, [])
+      pr!(ctx, 3, labels: ["bug"])
+      prs!(ctx)
+      assert {"0.2.0", 0, _} = bump(ctx)
+      assert Enum.count(calls(ctx), &(&1 == pr_call(3))) == 1
+
+      # The merge of main is no change of its own: the notes list the hotfix once, and never the merge.
+      {notes, 0, _} = run(ctx, "release-notes.sh", ["--changes-only", "v0.1.0", "HEAD", "0.2.0", ctx.prs])
+      refute notes =~ "Merge branch"
+      refute notes =~ "### Other"
+      assert notes =~ "### Fixes\n\n- hot (#3)\n- b (#4)\n"
+    end
+
+    test "versions compare by number, part by part, never as text", ctx do
+      commit!(ctx.repo, "chore: bump version to 0.9.0")
+      tag!(ctx.repo, "v0.9.0")
+      release_merge!(ctx, "0.10.0", [{"feat: a (#2)", []}], pr: 90)
+      prs!(ctx, "v0.9.0")
+      assert {"0.10.0", 0, _} = bump(ctx, [], "v0.9.0")
+
+      tag!(ctx.repo, "v0.28.9")
+      release_merge!(ctx, "0.28.10", [{"fix: b (#3)", []}], pr: 91)
+      prs!(ctx, "v0.28.9")
+      assert {"0.28.10", 0, _} = bump(ctx, [], "v0.28.9")
+    end
+
+    for {version, why} <- [{"0.1.0", "not greater"}, {"0.0.9", "not greater"}] do
+      test "release/v#{version} is refused: #{why} than the previous release", ctx do
+        release_merge!(ctx, unquote(version), [{"docs: a (#2)", []}])
+        prs!(ctx)
+        assert {"", 3, err} = bump(ctx)
+        assert err =~ "release/v#{unquote(version)} is not greater than the previous release, v0.1.0"
+      end
+    end
+
+    for head <- ["release/vfoo", "release/v0.2", "release/v0.2.0-rc1", "release/v01.2.0", "feat/x"] do
+      test "a merge of #{head} is no release: nothing is published from it", ctx do
+        release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], head_ref: unquote(head))
+        prs!(ctx)
+        assert {"none", 0, _} = bump(ctx)
+      end
+    end
+
+    test "a fork's branch named release/vX.Y.Z is no release", ctx do
+      release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], head_repo: "someone/repo")
+      prs!(ctx)
+      assert {"none", 0, _} = bump(ctx)
+    end
+
+    test "two release merges since the previous release fail, naming both", ctx do
+      first = release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], pr: 90)
+      second = release_merge!(ctx, "0.3.0", [{"feat: b (#3)", []}], pr: 91)
+      prs!(ctx)
+      assert {"", 3, err} = bump(ctx)
+      assert err =~ "2 release branches were merged since v0.1.0: #{first} #{second}"
+    end
+
+    test "a release merge started the run: it is published even though its title has no type", ctx do
+      merge = release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}])
+      prs!(ctx)
+      assert {"0.2.0", 0, _} = bump(ctx, ["--trigger", merge])
+    end
+
+    test "a merge whose subject names no pull request is found by its commit", ctx do
+      merge = release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], subject: "Merge the release")
+
+      File.write!(
+        Path.join(ctx.stub, "pulls-of-#{merge}.json"),
+        JSON.encode!([%{"merge_commit_sha" => merge, "number" => 90}])
+      )
+
+      prs!(ctx)
+      assert File.read!(Path.join(ctx.prs, "merge-#{merge}")) == "90\n"
+      assert {"0.2.0", 0, _} = bump(ctx)
+    end
+
+    test "a later release starts from its own tag", ctx do
+      release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], pr: 90)
+      tag!(ctx.repo, "v0.2.0")
+      release_merge!(ctx, "0.2.1", [{"fix: b (#3)", []}], pr: 91)
+      prs!(ctx, "v0.2.0")
+      assert {"0.2.1", 0, _} = bump(ctx, [], "v0.2.0")
+    end
+  end
+
+  describe "release-bump.sh --range, on main with no release merge" do
+    @main [
+      {"fix: x (#2)", ["bug"], "0.1.1"},
+      {"docs: x (#2)", ["bug"], "0.1.1"},
+      {"Fix the segment (#2)", ["bug"], "0.1.1"},
+      {"fix: x (#2)", [], "none"},
+      {"fix: x (#2)", ["bugfix"], "none"},
+      {"feat: x (#2)", [], "none"},
+      {"chore(deps): bump ra (#2)", [], "none"},
+      {"chore(deps): bump ra (#2)", ["release"], "none"},
+      {"chore(docker): bump the base image (#2)", [], "none"},
+      {"docs: x (#2)", [], "none"}
+    ]
+
+    for {subject, labels, expected} <- @main do
+      test "#{inspect(subject)} with labels #{inspect(labels)} publishes #{expected}", ctx do
         commit!(ctx.repo, unquote(subject))
         pr!(ctx, 2, labels: unquote(labels))
         prs!(ctx)
@@ -211,47 +465,49 @@ defmodule ReleaseScriptsTest do
       end
     end
 
+    for {subject, labels} <- [{"feat: x (#2)", ["bug"]}, {"fix!: x (#2)", ["bug"]}, {"fix: x (#2)", ["bug", "major"]}] do
+      test "a hotfix #{inspect(subject)} with #{inspect(labels)} needs more than a patch and fails", ctx do
+        commit!(ctx.repo, unquote(subject))
+        pr!(ctx, 2, labels: unquote(labels))
+        prs!(ctx)
+        assert {"", 3, err} = bump(ctx)
+        assert err =~ "A hotfix publishes a patch, and these need more"
+        assert err =~ "#2 "
+      end
+    end
+
+    test "a change that needs a version outside a release branch is said, and waits for the next release", ctx do
+      commit!(ctx.repo, "feat: x (#2)")
+      pr!(ctx, 2, [])
+      prs!(ctx)
+      assert {"none", 0, err} = bump(ctx)
+      assert err =~ "needs a minor but reached main outside a release branch"
+    end
+
+    test "a hotfix whose own run was cancelled is published by a later run", ctx do
+      commit!(ctx.repo, "fix: x (#2)")
+      trigger = commit!(ctx.repo, "chore(deps): bump ra (#3)")
+      pr!(ctx, 2, labels: ["bug"])
+      pr!(ctx, 3, [])
+      prs!(ctx)
+      assert {"0.1.1", 0, _} = bump(ctx, ["--trigger", trigger])
+    end
+
+    test "changes of an earlier release do not count", ctx do
+      commit!(ctx.repo, "fix: x (#2)")
+      pr!(ctx, 2, labels: ["bug"])
+      tag!(ctx.repo, "v0.1.1")
+      commit!(ctx.repo, "docs: y (#3)")
+      pr!(ctx, 3, [])
+      prs!(ctx, "v0.1.1")
+      assert {"none", 0, _} = bump(ctx, [], "v0.1.1")
+      assert calls(ctx) == [pr_call(3), permission_call("maint")]
+    end
+
     test "nothing since the previous release is none, and nothing is fetched", ctx do
       prs!(ctx)
       assert {"none", 0, _} = bump(ctx)
       assert calls(ctx) == []
-    end
-  end
-
-  describe "release-bump.sh --range, the largest bump since the previous release" do
-    test "a feat merged before a docs merge is still a minor: its own run may have been cancelled", ctx do
-      commit!(ctx.repo, "feat: x (#2)")
-      commit!(ctx.repo, "docs: y (#3)")
-      for n <- [2, 3], do: pr!(ctx, n, [])
-      prs!(ctx)
-      assert {"minor", 0, _} = bump(ctx)
-    end
-
-    test "a feat merged after the fix that started the run makes the release a minor", ctx do
-      fix = commit!(ctx.repo, "fix: x (#2)")
-      commit!(ctx.repo, "feat: y (#3)")
-      for n <- [2, 3], do: pr!(ctx, n, [])
-      prs!(ctx)
-      assert {"minor", 0, _} = bump(ctx, ["--trigger", fix])
-    end
-
-    test "the major label of an earlier merge still counts", ctx do
-      commit!(ctx.repo, "docs: x (#2)")
-      commit!(ctx.repo, "fix: y (#3)")
-      pr!(ctx, 2, labels: ["major"])
-      pr!(ctx, 3, [])
-      prs!(ctx)
-      assert {"major", 0, _} = bump(ctx)
-    end
-
-    test "commits of an earlier release do not count", ctx do
-      commit!(ctx.repo, "feat: x (#2)")
-      tag!(ctx.repo, "v0.2.0")
-      commit!(ctx.repo, "docs: y (#3)")
-      pr!(ctx, 3, [])
-      prs!(ctx, "v0.2.0")
-      assert {"none", 0, _} = bump(ctx, [], "v0.2.0")
-      assert calls(ctx) == [pr_call(3), permission_call("maint")]
     end
 
     test "the version bump and the published results never count, nor are fetched", ctx do
@@ -262,10 +518,10 @@ defmodule ReleaseScriptsTest do
       assert calls(ctx) == []
     end
 
-    test "with no previous release the whole history counts and nothing is fetched", ctx do
+    test "with no previous release nothing is fetched, so nothing is a hotfix", ctx do
       commit!(ctx.repo, "fix: x (#2)")
       prs!(ctx, "")
-      assert {"patch", 0, _} = bump(ctx, [], "")
+      assert {"none", 0, _} = bump(ctx, [], "")
       assert calls(ctx) == []
     end
   end
@@ -285,46 +541,32 @@ defmodule ReleaseScriptsTest do
       pr!(ctx, 2, [])
       prs!(ctx)
       assert {"", 3, err} = bump(ctx, ["--trigger", trigger])
-      assert err =~ "Apply the label `release` (a patch) or `major` to pull request #2"
+      assert err =~ "apply the label `bug` to pull request #2"
       assert err =~ "listed under Other in the next release"
     end
 
-    test "the merge that started the run is released when a label decides", ctx do
-      trigger = commit!(ctx.repo, "Add range reads (#2)")
-      pr!(ctx, 2, labels: ["release"])
-      prs!(ctx)
-      assert {"patch", 0, _} = bump(ctx, ["--trigger", trigger])
-    end
-
-    test "a merge commit names its pull request, so a label on it decides", ctx do
+    test "the merge that started the run is a hotfix when labelled bug", ctx do
       trigger = commit!(ctx.repo, "Merge pull request #2 from someone/branch")
-      pr!(ctx, 2, labels: ["release"])
+      pr!(ctx, 2, labels: ["bug"])
       prs!(ctx)
       assert pr_call(2) in calls(ctx)
-      assert {"patch", 0, _} = bump(ctx, ["--trigger", trigger])
-    end
-
-    test "a merge commit without a label fails as its own run, naming its pull request", ctx do
-      trigger = commit!(ctx.repo, "Merge pull request #2 from someone/branch")
-      pr!(ctx, 2, [])
-      prs!(ctx)
-      assert {"", 3, err} = bump(ctx, ["--trigger", trigger])
-      assert err =~ "or `major` to pull request #2 and re-run"
+      assert {"0.1.1", 0, _} = bump(ctx, ["--trigger", trigger])
     end
 
     test "a subject that names no pull request says so instead of a number", ctx do
       trigger = commit!(ctx.repo, "Add range reads")
       prs!(ctx)
       assert {"", 3, err} = bump(ctx, ["--trigger", trigger])
-      assert err =~ "or `major` to its pull request and re-run"
+      assert err =~ "apply the label `bug` to its pull request"
     end
 
-    test "without --trigger it never fails: the release job only takes the largest", ctx do
+    test "without --trigger it never fails: the release job reads every change", ctx do
       commit!(ctx.repo, "Add range reads (#2)")
       commit!(ctx.repo, "fix: y (#3)")
-      for n <- [2, 3], do: pr!(ctx, n, [])
+      pr!(ctx, 2, [])
+      pr!(ctx, 3, labels: ["bug"])
       prs!(ctx)
-      assert {"patch", 0, _} = bump(ctx)
+      assert {"0.1.1", 0, _} = bump(ctx)
     end
   end
 
@@ -337,6 +579,14 @@ defmodule ReleaseScriptsTest do
       assert {_, 2, _} = run(ctx, "release-bump.sh", ["--range", "v0.1.0", "HEAD", ctx.prs, "--trigger", "nope"])
       assert {_, 2, _} = run(ctx, "release-bump.sh", ["--range", "v0.1.0", "HEAD", ctx.prs, "--other", "x"])
       assert {_, 2, _} = run(ctx, "release-bump.sh", ["--check", "extra"])
+
+      assert {_, 2, _} =
+               run(ctx, "release-bump.sh", ["--range", "v0.1.0", "HEAD", ctx.prs], [{"GITHUB_REPOSITORY", ""}])
+
+      git!(ctx.repo, ["tag", "nightly"])
+      assert {_, 2, err} = run(ctx, "release-bump.sh", ["--range", "nightly", "HEAD", ctx.prs])
+      assert err =~ "nightly is not a release tag"
+
       assert {_, 2, _} = run(ctx, "release-bump.sh", [])
     end
   end
@@ -354,7 +604,9 @@ defmodule ReleaseScriptsTest do
                "labels" => ["release"],
                "author" => "maint",
                "permission" => "admin",
-               "body" => nil
+               "body" => nil,
+               "head_ref" => "feat/x",
+               "head_repo" => "owner/repo"
              }
     end
 
@@ -399,7 +651,7 @@ defmodule ReleaseScriptsTest do
                JSON.decode!(File.read!(Path.join(ctx.prs, "2.json")))
 
       assert calls(ctx) == [pr_call(2)]
-      assert {"minor", 0, _} = bump(ctx)
+      assert {"none", 0, _} = bump(ctx)
     end
 
     test "any other failure is retried, then fails the run and leaves no partial file", ctx do
@@ -421,6 +673,101 @@ defmodule ReleaseScriptsTest do
     test "an unknown previous release fails instead of fetching nothing", ctx do
       assert {_, code, _} = run(ctx, "release-prs.sh", ["v9.9.9", "HEAD", ctx.prs])
       assert code != 0
+    end
+  end
+
+  describe "release-prs.sh, a release merge" do
+    test "fetches the release pull request and each issue squashed into its branch, once", ctx do
+      release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}, {"fix: b (#3)", []}])
+      commit!(ctx.repo, "chore(deps): bump ra (#4)")
+      pr!(ctx, 4, [])
+      prs!(ctx)
+
+      assert Enum.filter(calls(ctx), &String.contains?(&1, "/pulls/")) ==
+               [pr_call(90), pr_call(2), pr_call(3), pr_call(4)]
+
+      assert %{"head_ref" => "release/v0.2.0", "head_repo" => "owner/repo"} =
+               JSON.decode!(File.read!(Path.join(ctx.prs, "90.json")))
+    end
+
+    test "a merge whose pull request GitHub does not know records nothing for it", ctx do
+      merge = release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], subject: "Merge the release")
+      File.write!(Path.join(ctx.stub, "pulls-of-#{merge}.json"), "[]")
+      prs!(ctx)
+      refute File.exists?(Path.join(ctx.prs, "merge-#{merge}"))
+      assert {"none", 0, _} = bump(ctx)
+    end
+
+    test "a merge looked up by its commit is not found when GitHub answers 404", ctx do
+      merge = release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], subject: "Merge the release")
+      prs!(ctx)
+      refute File.exists?(Path.join(ctx.prs, "merge-#{merge}"))
+    end
+
+    test "a merge that cannot be looked up fails the run", ctx do
+      merge = release_merge!(ctx, "0.2.0", [{"feat: a (#2)", []}], subject: "Merge the release")
+      File.write!(Path.join(ctx.stub, "pulls-of-#{merge}.502"), "")
+      assert {_, 1, err} = run(ctx, "release-prs.sh", ["v0.1.0", "HEAD", ctx.prs])
+      assert err =~ "could not find the pull request of the merge #{merge}"
+    end
+  end
+
+  describe "release-notes.sh, a release merge" do
+    setup ctx do
+      release_merge!(ctx, "0.2.0", [{"feat(storage): range reads (#2)", []}, {"fix: close the segment (#3)", []}])
+      pr!(ctx, 2, body: "## Release highlights\nRange reads.\n\n## Upgrading\nSet the flag.\n")
+      pr!(ctx, 3, body: "## Release highlights\nA fix.\n")
+      pr!(ctx, 90, head_ref: "release/v0.2.0", body: "## Release highlights\nThe release's own text.\n")
+      prs!(ctx)
+      :ok
+    end
+
+    test "list one entry per issue, with each one's highlights and upgrade notes, and not the merge", ctx do
+      {out, 0, _} = run(ctx, "release-notes.sh", ["--changes-only", "v0.1.0", "HEAD", "0.2.0", ctx.prs])
+
+      assert out =~
+               "### Highlights\n\nRange reads.\n\n(#2)\n\nA fix.\n\n(#3)\n\n" <>
+                 "### Upgrading\n\nSet the flag.\n\n(#2)\n\n" <>
+                 "### Features\n\n- **storage:** range reads (#2)\n\n### Fixes\n\n- close the segment (#3)\n"
+
+      refute out =~ "release: v0.2.0"
+      refute out =~ "The release's own text"
+      refute out =~ "### Other"
+    end
+
+    test "the changelog gets the same two entries", ctx do
+      changelog = Path.join(ctx.root, "CHANGELOG.md")
+      assert {_, 0, _} = run(ctx, "changelog-prepend.sh", ["v0.1.0", "HEAD", "0.2.0", ctx.prs, changelog])
+      text = File.read!(changelog)
+      assert text =~ "## v0.2.0 ("
+      assert text =~ "- **storage:** range reads (#2)"
+      assert text =~ "- close the segment (#3)"
+    end
+  end
+
+  describe "bump-version.sh" do
+    setup ctx do
+      File.write!(Path.join(ctx.repo, "mix.exs"), ~s|  @version "0.28.4"\n|)
+      :ok
+    end
+
+    defp version_after(ctx, arg) do
+      {_, code, _} = run(ctx, "bump-version.sh", [arg], [{"GITHUB_OUTPUT", "/dev/null"}])
+      {File.read!(Path.join(ctx.repo, "mix.exs")), code}
+    end
+
+    test "sets an explicit version as it is", ctx do
+      assert {~s|  @version "0.29.0"\n|, 0} = version_after(ctx, "0.29.0")
+    end
+
+    test "still bumps by type", ctx do
+      assert {~s|  @version "0.28.5"\n|, 0} = version_after(ctx, "patch")
+    end
+
+    for arg <- ["0.29", "v0.29.0", "01.2.3", "0.29.0; id", "foo"] do
+      test "refuses #{inspect(arg)} and leaves mix.exs as it was", ctx do
+        assert {~s|  @version "0.28.4"\n|, 1} = version_after(ctx, unquote(arg))
+      end
     end
   end
 
@@ -827,5 +1174,8 @@ defmodule ReleaseScriptsTest do
     end
   end
 
-  defp jq_filter, do: ~s|{labels: [.labels[]?.name], author: (.user.login // ""), body: .body}|
+  defp jq_filter,
+    do:
+      ~s|{labels: [.labels[]?.name], author: (.user.login // ""), body: .body, | <>
+        ~s|head_ref: (.head.ref // ""), head_repo: (.head.repo.full_name // "")}|
 end
