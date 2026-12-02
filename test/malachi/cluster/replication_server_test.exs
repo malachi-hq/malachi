@@ -954,6 +954,29 @@ defmodule Malachi.Cluster.ReplicationServerTest do
     end
   end
 
+  # A group-commit primary whose own flush tick and no-quorum timer never fire on their own during a test
+  # (both are longer than ExUnit's 60s test timeout), with two followers that are never-registered names:
+  # the pushes to them vanish, and the test plays their part by casting their durable acks itself. The
+  # primary's flush happens only when the test sends `:gc_flush`, which leaves the real 600s timer armed;
+  # that timer dies with the server.
+  defp parked_grouped_primary(opts \\ []) do
+    {primary, directory} =
+      start_broker_at([group_commit: true, group_commit_interval_ms: 600_000, follow_timeout: 600_000] ++ opts)
+
+    followers = for _ <- 1..2, do: :"dead_#{System.unique_integer([:positive])}"
+    {primary, directory, followers}
+  end
+
+  # A follower acks under its canonical `{name, node}` ref, which is what the replica set holds.
+  defp follower_ack(primary, segment, follower, offset),
+    do: GenServer.cast(primary, {:replica_ack, segment, {follower, node()}, {:ok, offset}})
+
+  # Every message above was sent by this process, so the primary handles them in order and answers this
+  # system call last. A reply it sent while handling one of them is already in this mailbox when the call
+  # returns (the primary to this process is one ordered channel), so `refute_received` right after it is
+  # exact, with no wait.
+  defp barrier(primary), do: :sys.get_state(Process.whereis(primary))
+
   describe "group commit under replication" do
     test "grouped replicate commits durably on every replica and coalesces fsyncs" do
       gc = [group_commit: true, group_commit_interval_ms: 40, store: FaultySegmentStore]
@@ -1000,6 +1023,108 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
       assert elapsed >= 50, "replied in #{elapsed}ms, before the ~100ms flush tick could have fsynced"
       assert read_values(primary, @segment) == ["solo"]
+    end
+
+    test "a follower majority does not answer before the primary's own flush makes the batch durable" do
+      {primary, _directory, [f1, f2] = followers} = parked_grouped_primary()
+      :ok = ReplicationServer.replicate_async(primary, @segment, [primary | followers], 0, records(["x"]), self(), :x)
+
+      follower_ack(primary, @segment, f1, 0)
+      follower_ack(primary, @segment, f2, 0)
+      state = barrier(primary)
+
+      # Not vacuous: both acks were taken, so the batch has its quorum and only the primary is missing.
+      tracker = state.trackers[@segment]
+      assert tracker.match[{f1, node()}] == 0 and tracker.match[{f2, node()}] == 0
+      refute Map.has_key?(tracker.match, state.ref)
+      assert [%{last: 0}] = state.inflight[@segment]
+      refute_received {:replicate_result, :x, _early}
+      # This is what an early answer would have acknowledged: nothing the primary can serve yet.
+      assert read_values(primary, @segment) == []
+
+      send(primary, :gc_flush)
+      assert_receive {:replicate_result, :x, {:ok, 0}}, 5_000
+      assert read_values(primary, @segment) == ["x"]
+    end
+
+    test "a batch whose primary flush fails is answered with the storage error, never acknowledged" do
+      {primary, directory, [f1, f2] = followers} = parked_grouped_primary(store: FaultySegmentStore)
+      :ok = ReplicationServer.replicate_async(primary, @segment, [primary | followers], 0, records(["x"]), self(), :x)
+
+      follower_ack(primary, @segment, f1, 0)
+      follower_ack(primary, @segment, f2, 0)
+      assert [%{last: 0}] = barrier(primary).inflight[@segment]
+      refute_received {:replicate_result, :x, _early}
+
+      FaultySegmentStore.fail(storage_dir(directory, @segment), :sync, {:error, :eio})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(primary, :gc_flush)
+        # Indeterminate by design: the followers acked the records, so they may outlive this error on the
+        # majority that holds them. What must never happen is an acknowledgement the primary cannot back.
+        assert_receive {:replicate_result, :x, {:error, {:storage, :eio}}}, 5_000
+      end)
+
+      _ = barrier(primary)
+      refute_received {:replicate_result, :x, _second}
+      assert ReplicationServer.failed_segments(primary, [@segment]) == {:ok, MapSet.new([@segment])}
+    end
+
+    test "a primary that flushed first is answered by the follower ack that completes the quorum" do
+      {primary, _directory, [f1, _f2] = followers} = parked_grouped_primary()
+      :ok = ReplicationServer.replicate_async(primary, @segment, [primary | followers], 0, records(["x"]), self(), :x)
+
+      send(primary, :gc_flush)
+      state = barrier(primary)
+      assert state.trackers[@segment].match[state.ref] == 0
+      # Durable on the primary alone is 1 of 3: still parked.
+      assert [%{last: 0}] = state.inflight[@segment]
+      refute_received {:replicate_result, :x, _early}
+
+      follower_ack(primary, @segment, f1, 0)
+      assert_receive {:replicate_result, :x, {:ok, 0}}, 5_000
+    end
+
+    test "only the batches the primary has flushed are answered, in offset order" do
+      {primary, _directory, [f1, f2] = followers} = parked_grouped_primary()
+      replica_set = [primary | followers]
+
+      :ok = ReplicationServer.replicate_async(primary, @segment, replica_set, 0, records(["a"]), self(), :first)
+      send(primary, :gc_flush)
+      :ok = ReplicationServer.replicate_async(primary, @segment, replica_set, 0, records(["b"]), self(), :second)
+
+      # The followers hold both batches; the primary has flushed only the first.
+      follower_ack(primary, @segment, f1, 1)
+      follower_ack(primary, @segment, f2, 1)
+      state = barrier(primary)
+
+      assert_received {:replicate_result, :first, {:ok, 0}}
+      refute_received {:replicate_result, :second, _early}
+      assert [%{last: 1}] = state.inflight[@segment]
+
+      send(primary, :gc_flush)
+      assert_receive {:replicate_result, :second, {:ok, 1}}, 5_000
+      assert read_values(primary, @segment) == ["a", "b"]
+    end
+
+    test "a batch parked on a segment deleted under it is never acknowledged by the followers alone" do
+      {primary, _directory, [f1, f2] = followers} = parked_grouped_primary()
+      :ok = ReplicationServer.replicate_async(primary, @segment, [primary | followers], 0, records(["x"]), self(), :x)
+
+      assert ReplicationServer.delete(primary, @segment) == :ok
+      follower_ack(primary, @segment, f1, 0)
+      follower_ack(primary, @segment, f2, 0)
+      # No log is left to flush, so this tick self-acks nothing for the segment.
+      send(primary, :gc_flush)
+      assert [%{ref: ref}] = barrier(primary).inflight[@segment]
+      refute_received {:replicate_result, :x, _early}
+
+      # The batch ends on its no-quorum timer, fired here by hand. Answering it with an error as soon as the
+      # segment is deleted would be just as correct; the contract is only that it is never an `{:ok, _}`.
+      send(primary, {:replicate_timeout, @segment, ref})
+      assert_receive {:replicate_result, :x, {:error, _reason}}, 5_000
+      _ = barrier(primary)
+      refute_received {:replicate_result, :x, _second}
     end
 
     test "no_quorum still fails fast under group commit when a majority is dead" do

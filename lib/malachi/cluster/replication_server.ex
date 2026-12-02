@@ -74,6 +74,12 @@ defmodule Malachi.Cluster.ReplicationServer do
   failed fsync the cache can claim bytes are written that never reached the device, so a retry could
   report success over lost data.
 
+  Under group commit that error can be indeterminate. A batch is answered only once the primary's own
+  flush tick makes it durable here, and the followers may have flushed and acked it before that tick. If
+  the primary's flush then fails, the batch is answered with the storage error while its records may
+  already be durable on a majority of followers, where the heal pass's seal can keep them. A producer
+  that retries it may store the records twice, as with a retried `:no_quorum`.
+
   One failure does not latch on the first answer, and for it the open IS repeated on each later request: a
   directory or seal marker that a read cannot list or stat is refused and never latched, since it may come back.
   A seal marker whose directory fsync fails latches at once, and is never fsynced again: the failed fsync is the one the
@@ -1413,13 +1419,13 @@ defmodule Malachi.Cluster.ReplicationServer do
   # order and pipelining needs no per-batch synchronization.
   defp do_push({followers, message}), do: Enum.each(followers, &GenServer.cast(&1, message))
 
-  # Replies (in offset order) every inflight batch whose last offset the quorum now covers, then
-  # refills the window from the pending queue. committed?/2 is monotone in the offset, so the walk can
-  # stop at the first uncovered batch.
+  # Replies (in offset order) every inflight batch that `answerable?/3` clears, then refills the window
+  # from the pending queue. Both of its checks are monotone in the offset, so the walk can stop at the
+  # first batch it does not clear.
   defp resolve_batches(state, segment_id) do
     tracker = Map.fetch!(state.trackers, segment_id)
     inflight = Map.get(state.inflight, segment_id, [])
-    {done, still} = Enum.split_while(inflight, &ReplicaTracker.committed?(tracker, &1.last))
+    {done, still} = Enum.split_while(inflight, &answerable?(tracker, state.ref, &1))
 
     state =
       Enum.reduce(done, state, fn batch, acc ->
@@ -1431,6 +1437,16 @@ defmodule Malachi.Cluster.ReplicationServer do
 
     state = put_in(state.inflight[segment_id], still)
     drain_pending(state, segment_id)
+  end
+
+  # A batch is answered once a quorum holds it AND the primary itself has it durably. The quorum alone is
+  # not enough under group commit: the primary acks itself only on its flush tick, so the followers can
+  # form the majority first, and answering then would acknowledge records the primary cannot serve yet.
+  # In durable mode the primary acks before it parks the batch, so the second check always holds there.
+  # A segment whose log is gone here (deleted) gets no more self-acks, so its parked batches end with the
+  # no_quorum timeout rather than being acknowledged by the followers alone.
+  defp answerable?(tracker, primary, %{last: last}) do
+    ReplicaTracker.committed?(tracker, last) and ReplicaTracker.acked?(tracker, primary, last)
   end
 
   # Pushes queued batches while the window has room.
