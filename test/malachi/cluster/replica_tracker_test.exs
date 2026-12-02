@@ -149,6 +149,7 @@ defmodule Malachi.Cluster.ReplicaTrackerTest do
         assert ReplicaTracker.committed?(tracker, probe) == holders >= quorum
       end
     end
+
     property "acked?/3 holds right after a broker's ack, and an acked offset stays acked" do
       check all(
               replicas <- uniq_list_of(broker(), min_length: 1, max_length: 7),
