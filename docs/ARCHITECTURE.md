@@ -251,10 +251,17 @@ disk; the third keeps up through the next pushes or through catch-up.
   three replicas any one node. When a primary fails, its segment is sealed at the highest durable end among
   `n - q + 1` answering replicas, and that set always includes one holding every acknowledged record (the
   argument is in the [log model guide](guides/log-model.md#what-the-guarantee-does-not-cover)).
-- **Under replication group commit** (`MALACHI_REPLICATION_GROUP_COMMIT`, off by default), the followers can
-  form the majority before the primary's own flush tick. The records are durable on that majority, and the
-  primary serves them once its own next flush succeeds. If that flush fails, the primary's copy is taken out
-  of service and the records are served from a follower once the heal pass seals the segment (#177).
+- **Under replication group commit** (`MALACHI_REPLICATION_GROUP_COMMIT`, off by default), a batch is
+  acknowledged once a majority holds it durably AND the primary's own flush tick has made it durable there,
+  so the primary has on disk everything it acknowledged. The followers can still flush first; their acks
+  then wait for that tick. If the primary's flush fails, the batches it has not answered get the storage
+  error, and its copy is taken out of service.
+- **A storage error on a parked batch is indeterminate**, in either mode. When a primary's copy fails for
+  any reason (for example a later write in durable mode, or the flush tick under group commit), every batch
+  still waiting for its quorum gets the storage error. A batch already pushed may be on a follower, and the
+  heal pass's seal, at the furthest end a surviving replica reports, keeps it even when only one replica
+  holds it, so a producer that retries may store it twice. A batch still queued behind the replication
+  window was never pushed, and its error is definite.
 
 NorthGuard waits for every replica's fsync before it acknowledges; Malachi acknowledges on a majority, and
 its seal rule is built on that quorum. Acknowledging on every replica is tracked in #360.

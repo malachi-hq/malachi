@@ -178,7 +178,9 @@ them are covered by the guarantee:
 - **A retried produce lands at its retry position.** The primary appends a batch to its local log before
   waiting for the quorum, so a produce that came back `no_quorum` and was retried appears twice, with
   the second copy at the later position. Delivery is at-least-once, and the failed attempt does not hold
-  its place in the order.
+  its place in the order. A storage error from the primary is the same kind of answer, with or without
+  replication group commit: the followers may already hold the batch, and the segment can keep it once it
+  is sealed, so a retry of it can appear twice too.
 - **A primary that dies seals its segment rather than handing it over.** Writing rolls to a fresh
   segment, which is what NorthGuard does, and it is what keeps an offset from being issued twice: a
   batch is acknowledged once a majority holds it, so a replica outside that majority can be behind, and
