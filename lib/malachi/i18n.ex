@@ -900,6 +900,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "passada de heal pulada: não foi possível ler a metadata (%{reason})",
       "en_US" => "heal pass skipped: the metadata could not be read (%{reason})"
     },
+    heal_membership_unavailable: %{
+      "pt_BR" => "passada de heal pulada: o servidor de membership não respondeu com os brokers vivos (%{reason})",
+      "en_US" => "heal pass skipped: the membership server did not answer with the live brokers (%{reason})"
+    },
     heal_commands_refused: %{
       "pt_BR" =>
         "passada de heal: o plano de controle recusou um comando de heal (%{reason}); os comandos depois dele foram enviados, salvo se um ficou sem resposta (registrado à parte), e o recusado é planejado de novo pela próxima passada enquanto o motivo durar (#269)",

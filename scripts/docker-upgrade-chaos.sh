@@ -584,6 +584,11 @@ OLD_KNOWN_CRASHES=(
   'GenServer\.call\(Malachi\.LogBroker, :metadata'
   # The same coordinator dying on the call that hands the broker its heal commands, met with v0.18.0. The same fix.
   'GenServer\.call\(Malachi\.LogBroker, \{:apply_heal'
+  # A heal coordinator dying on the membership server's :alive_members call timing out while a peer leaves or
+  # rejoins, met with v0.28.4. The entry matches any OLD process that dies on that call, not only the healer;
+  # only OLD logs are filtered, so a build of this tree is still failed on it.
+  # Fixed by fix(cluster): heal tick skips a pass the membership server cannot answer.
+  'GenServer\.call\(Malachi\.LogMembership, :alive_members'
 )
 
 # $1 with every crash report of an OLD_KNOWN_CRASHES kind removed: the "GenServer ... terminating" line and
