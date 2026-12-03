@@ -836,13 +836,14 @@ defmodule Malachi.Application do
     opts = [
       name: @log_rebalance_coordinator,
       plan_fun: fn -> live_rebalance_plan(current_vnode_configs(), members_of, alive_nodes(), rf, place_opts) end,
-      add_member: fn vnode_id, node ->
-        rebalance_op(members_of, vnode_id, &Rebalance.ra_add_member(vnode_id, node, &1))
+      # the budget is read again inside each op, after the membership read, right before ra is asked
+      add_member: fn vnode_id, node, budget ->
+        rebalance_op(members_of, vnode_id, &Rebalance.ra_add_member(vnode_id, node, &1, budget: budget))
       end,
-      remove_member: fn vnode_id, node ->
-        rebalance_op(members_of, vnode_id, &Rebalance.ra_remove_member(vnode_id, node, &1))
+      remove_member: fn vnode_id, node, budget ->
+        rebalance_op(members_of, vnode_id, &Rebalance.ra_remove_member(vnode_id, node, &1, budget: budget))
       end,
-      leader?: fn -> LeaseHolder.leader?(@log_lease_holder) end
+      lease: fn -> LeaseHolder.lease_deadline(@log_lease_holder) end
     ]
 
     %{id: @log_rebalance_coordinator, start: {RebalanceCoordinator, :start_link, [opts]}}

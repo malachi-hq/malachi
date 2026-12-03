@@ -9,13 +9,15 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
     * `:plan_fun` - `(-> plan)`, the current rebalancing plan (wired to `Malachi.Application.live_rebalance_plan/5`);
     * `:add_member` / `:remove_member` - the `Malachi.Cluster.Rebalance` member ops (wired to `ra_*`);
-    * `:leader?` - `(-> boolean())`, whether this node currently holds the lease (wired to the
-      `LeaseHolder`); `commit/1` refuses unless it holds the lease, and passes this same check to
-      `Rebalance.apply_plan/4` so a lease lost mid-commit stops the run.
+    * `:lease` - `Rebalance.lease()`, the lease with its fencing token and how long it still counts as
+      held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` passes it to `Rebalance.apply_plan/4`,
+      which refuses unless this node holds the lease and stops the run at the first step it no longer
+      does, under the token it started with.
     * `:name` - optional registered name.
 
-  `commit/1` returns `Rebalance.apply_plan/4`'s result (`{:ok, applied}` / `{:error, {applied, failure}}`)
-  or `{:error, :not_leader}` when this node does not hold the lease.
+  `commit/1` returns `Rebalance.apply_plan/4`'s result: `{:ok, applied}`, `{:error, {applied, failure}}`
+  (with `{:lost_lease, step}` as the failure when the lease ran out mid-commit), or `{:error, :not_leader}`
+  when this node does not hold the lease.
   """
 
   use GenServer
@@ -47,7 +49,7 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
       plan_fun: Keyword.fetch!(opts, :plan_fun),
       add_member: Keyword.fetch!(opts, :add_member),
       remove_member: Keyword.fetch!(opts, :remove_member),
-      leader?: Keyword.fetch!(opts, :leader?)
+      lease: Keyword.fetch!(opts, :lease)
     }
 
     {:ok, state}
@@ -61,10 +63,13 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   @impl true
   def handle_call(:commit, _from, state) do
     reply =
-      if state.leader?.() do
-        Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.leader?)
-      else
-        {:error, :not_leader}
+      case state.lease.() do
+        {:ok, _fence, _remaining_ms} ->
+          Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.lease)
+
+        # not computing a plan this node may not apply
+        :error ->
+          {:error, :not_leader}
       end
 
     {:reply, reply, state}

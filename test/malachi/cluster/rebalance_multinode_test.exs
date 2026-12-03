@@ -5,6 +5,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
 
   @moduletag :multinode
 
+  alias Malachi.Cluster.LeaseHolder
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Rebalance
@@ -188,5 +189,80 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     assert Rebalance.ra_remove_member(vnode, node_c, [node_a, node_b, node_c]) == :ok
     assert {:ok, members, _leader} = :ra.members({vnode, node_a})
     refute {vnode, node_c} in members
+  end
+
+  # A real holder whose renewals answer whatever `renew` holds; its timer never fires, so only tick_now/1
+  # moves it. Its clock is the real one: the run is cut by losing the lease, not by its deadline.
+  defp start_holder(renew) do
+    name = :"rebal_lease_holder_#{System.unique_integer([:positive])}"
+
+    {:ok, _pid} =
+      LeaseHolder.start_link(name: name, renew: fn -> Agent.get(renew, & &1) end, retry_period_ms: 600_000)
+
+    name
+  end
+
+  test "a holder that loses the lease while a replacement member starts announces nothing, and the next holder completes the move" do
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {_peer_c, node_c} = start_peer()
+    {_peer_d, node_d} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b, node_c]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+
+    {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+    holder = start_holder(renew)
+    assert LeaseHolder.tick_now(holder) == {:leader, 1}
+    lease = fn -> LeaseHolder.lease_deadline(holder) end
+
+    # The replacement's start takes a while (a large snapshot to open, a slow disk): it waits for the test
+    # to let it go, and the test takes the lease away from this holder in the meantime.
+    test_pid = self()
+
+    slow_start = fn node, module, fun, args, timeout ->
+      send(test_pid, {:starting, self()})
+
+      receive do
+        :go -> :erpc.call(node, module, fun, args, timeout)
+      end
+    end
+
+    add = fn vnode_id, node, budget ->
+      Rebalance.ra_add_member(vnode_id, node, [node_a, node_b, node_c], erpc: slow_start, budget: budget)
+    end
+
+    remove = fn vnode_id, node, budget ->
+      Rebalance.ra_remove_member(vnode_id, node, [node_a, node_b, node_c, node_d], budget: budget)
+    end
+
+    plan = [%{vnode_id: vnode, add: [node_d], remove: [node_c]}]
+    commit = Task.async(fn -> Rebalance.apply_plan(plan, add, remove, lease) end)
+
+    assert_receive {:starting, starter}, 5_000
+    # another node holds the lease now, and this holder's next renewal hears it
+    Agent.update(renew, fn _ -> {:error, :held} end)
+    assert LeaseHolder.tick_now(holder) == {:follower, nil}
+    send(starter, :go)
+
+    assert Task.await(commit, 30_000) == {:error, {[], {:lost_lease, {:add, vnode, node_d}}}}
+
+    # The start went through, but node_d was never announced: the group is still the three it had, and the
+    # remove that would have followed was never attempted.
+    assert Enum.sort(members(vnode, node_a)) == Enum.sort([{vnode, node_a}, {vnode, node_b}, {vnode, node_c}])
+
+    # The lease comes back (to this node, under a new fence), and the same plan, re-run, resumes the move:
+    # the server already started is reused, joined, and node_c leaves.
+    Agent.update(renew, fn _ -> {:ok, 2} end)
+    assert LeaseHolder.tick_now(holder) == {:leader, 2}
+
+    add_now = fn vnode_id, node, budget ->
+      Rebalance.ra_add_member(vnode_id, node, [node_a, node_b, node_c], budget: budget)
+    end
+
+    assert Rebalance.apply_plan(plan, add_now, remove, lease) == {:ok, [vnode]}
+    assert Enum.sort(members(vnode, node_a)) == Enum.sort([{vnode, node_a}, {vnode, node_b}, {vnode, node_d}])
+    assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
   end
 end

@@ -10,9 +10,9 @@ defmodule Malachi.Cluster.RebalanceCoordinatorTest do
 
     defaults = [
       plan_fun: fn -> @plan end,
-      add_member: fn vnode_id, node -> send(test_pid, {:add, vnode_id, node}) && :ok end,
-      remove_member: fn vnode_id, node -> send(test_pid, {:remove, vnode_id, node}) && :ok end,
-      leader?: fn -> true end
+      add_member: fn vnode_id, node, _budget -> send(test_pid, {:add, vnode_id, node}) && :ok end,
+      remove_member: fn vnode_id, node, _budget -> send(test_pid, {:remove, vnode_id, node}) && :ok end,
+      lease: fn -> {:ok, 1, 8_000} end
     ]
 
     {:ok, coordinator} = Coordinator.start_link(Keyword.merge(defaults, opts))
@@ -34,14 +34,36 @@ defmodule Malachi.Cluster.RebalanceCoordinatorTest do
   end
 
   test "commit/1 refuses and moves nothing when this node does not hold the lease" do
-    coordinator = start(leader?: fn -> false end)
+    test_pid = self()
+    plan_fun = fn -> send(test_pid, :planned) && @plan end
+    coordinator = start(lease: fn -> :error end, plan_fun: plan_fun)
     assert Coordinator.commit(coordinator) == {:error, :not_leader}
     refute_received {:add, _, _}
+    refute_received {:remove, _, _}
+    # nor does it compute a plan it may not apply
+    refute_received :planned
+  end
+
+  test "commit/1 stops where the lease ran out, before the remove, without undoing the add" do
+    {:ok, held?} = Agent.start_link(fn -> true end)
+    test_pid = self()
+
+    add_member = fn vnode_id, node, _budget ->
+      send(test_pid, {:add, vnode_id, node})
+      Agent.update(held?, fn _ -> false end)
+      :ok
+    end
+
+    lease = fn -> if Agent.get(held?, & &1), do: {:ok, 1, 8_000}, else: :error end
+    coordinator = start(add_member: add_member, lease: lease)
+
+    assert Coordinator.commit(coordinator) == {:error, {[], {:lost_lease, {:remove, :vn_0, :a@h}}}}
+    assert_received {:add, :vn_0, :d@h}
     refute_received {:remove, _, _}
   end
 
   test "commit/1 surfaces a failed change fail-fast" do
-    coordinator = start(add_member: fn _vnode_id, _node -> {:error, :boom} end)
+    coordinator = start(add_member: fn _vnode_id, _node, _budget -> {:error, :boom} end)
     assert Coordinator.commit(coordinator) == {:error, {[], {:add, :vn_0, :d@h, :boom}}}
   end
 end
