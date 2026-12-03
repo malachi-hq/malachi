@@ -5,7 +5,8 @@ defmodule Malachi.Cluster.LeaseHolderTest do
 
   # Drives the holder deterministically: `renew` returns whatever the renew_agent currently holds, the
   # clock reads the clock_agent, and the callbacks report to the test. retry_period is long so the timer
-  # never fires mid-test; tick_now/1 drives each election tick.
+  # never fires mid-test; tick_now/1 drives each election tick. Answers the holder's registered name,
+  # which is also the table its lease is read from.
   defp start_holder(renew_agent, clock_agent, opts \\ []) do
     test_pid = self()
 
@@ -19,8 +20,9 @@ defmodule Malachi.Cluster.LeaseHolderTest do
       renew_deadline_ms: 10_000
     ]
 
-    {:ok, holder} = LeaseHolder.start_link(Keyword.merge(base, opts))
-    holder
+    name = Keyword.get_lazy(opts, :name, fn -> :"lease_holder_#{System.unique_integer([:positive])}" end)
+    {:ok, _pid} = LeaseHolder.start_link(Keyword.merge([name: name] ++ base, opts))
+    name
   end
 
   test "a follower that acquires the lease becomes leader and calls on_acquired with the fence" do
@@ -169,6 +171,21 @@ defmodule Malachi.Cluster.LeaseHolderTest do
     assert_received {:released, 1}
   end
 
+  test "on shutdown a leader stops answering as leader before it releases the lease" do
+    {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+    test_pid = self()
+    name = :"lease_holder_#{System.unique_integer([:positive])}"
+
+    # once released, another node may acquire at once: by then no reader may still see this lease
+    release = fn fence -> send(test_pid, {:released, fence, LeaseHolder.lease(name)}) end
+    holder = start_holder(renew, clock, name: name, release: release)
+    assert LeaseHolder.tick_now(holder) == {:leader, 1}
+
+    :ok = GenServer.stop(holder)
+    assert_received {:released, 1, :error}
+  end
+
   test "a follower does not release anything on shutdown" do
     {:ok, renew} = Agent.start_link(fn -> {:error, :held} end)
     {:ok, clock} = Agent.start_link(fn -> 0 end)
@@ -177,5 +194,174 @@ defmodule Malachi.Cluster.LeaseHolderTest do
 
     :ok = GenServer.stop(holder)
     refute_received {:released, _}
+  end
+
+  describe "lease_deadline/1" do
+    test "answers the fence and the time left before the renew deadline, on the holder's clock" do
+      {:ok, renew} = Agent.start_link(fn -> {:ok, 4} end)
+      {:ok, clock} = Agent.start_link(fn -> 1_000 end)
+      holder = start_holder(renew, clock)
+
+      assert LeaseHolder.lease_deadline(holder) == :error
+      assert LeaseHolder.tick_now(holder) == {:leader, 4}
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 4, 10_000}
+
+      Agent.update(clock, fn _ -> 7_500 end)
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 4, 3_500}
+    end
+
+    test "a lease is dated from when its renewal was sent, not from when the reply came back" do
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+
+      # a renewal that takes four seconds to answer: the store dated it somewhere in between
+      slow_renew = fn ->
+        Agent.update(clock, &(&1 + 4_000))
+        {:ok, 2}
+      end
+
+      holder = start_holder(nil, clock, renew: slow_renew)
+
+      # acquired: sent at 0, answered at 4_000
+      assert LeaseHolder.tick_now(holder) == {:leader, 2}
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 2, 6_000}
+
+      # renewed: sent at 4_000, answered at 8_000
+      assert LeaseHolder.tick_now(holder) == {:leader, 2}
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 2, 6_000}
+    end
+
+    test "stops answering at the renew deadline even when no tick has run to notice it" do
+      {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+      holder = start_holder(renew, clock)
+      assert LeaseHolder.tick_now(holder) == {:leader, 1}
+
+      Agent.update(clock, fn _ -> 9_999 end)
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 1, 1}
+      assert LeaseHolder.leader?(holder)
+
+      Agent.update(clock, fn _ -> 10_000 end)
+      assert LeaseHolder.lease_deadline(holder) == :error
+      assert LeaseHolder.lease(holder) == :error
+      refute LeaseHolder.leader?(holder)
+    end
+
+    test "answers at once while a renewal is in flight" do
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+      {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+      test_pid = self()
+
+      # the first renewal answers; the second hangs until the test lets it go
+      hanging_renew = fn ->
+        case Agent.get_and_update(renew, &{&1, :hang}) do
+          :hang ->
+            send(test_pid, {:renewing, self()})
+
+            receive do
+              :answer -> {:ok, 1}
+            end
+
+          answer ->
+            answer
+        end
+      end
+
+      holder = start_holder(nil, clock, renew: hanging_renew)
+      assert LeaseHolder.tick_now(holder) == {:leader, 1}
+
+      tick = Task.async(fn -> LeaseHolder.tick_now(holder) end)
+      assert_receive {:renewing, holder_pid}
+
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 1, 10_000}
+      assert LeaseHolder.leader?(holder)
+
+      send(holder_pid, :answer)
+      assert Task.await(tick) == {:leader, 1}
+    end
+
+    test "a new fence replaces the lease, dated from the renewal that brought it" do
+      {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+      holder = start_holder(renew, clock)
+      assert LeaseHolder.tick_now(holder) == {:leader, 1}
+
+      Agent.update(renew, fn _ -> {:ok, 5} end)
+      Agent.update(clock, fn _ -> 2_000 end)
+      assert LeaseHolder.tick_now(holder) == {:leader, 5}
+      assert LeaseHolder.lease_deadline(holder) == {:ok, 5, 10_000}
+    end
+
+    test "a lost lease is gone at once, whether taken by another or given up at the deadline" do
+      {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+      holder = start_holder(renew, clock)
+      assert LeaseHolder.tick_now(holder) == {:leader, 1}
+
+      Agent.update(renew, fn _ -> {:error, :held} end)
+      assert LeaseHolder.tick_now(holder) == {:follower, nil}
+      assert LeaseHolder.lease_deadline(holder) == :error
+
+      Agent.update(renew, fn _ -> {:ok, 2} end)
+      assert LeaseHolder.tick_now(holder) == {:leader, 2}
+      Agent.update(renew, fn _ -> {:error, :unavailable} end)
+      Agent.update(clock, fn _ -> 10_000 end)
+      assert LeaseHolder.tick_now(holder) == {:follower, nil}
+
+      # back inside what would be the deadline: the lease was dropped, not merely expired
+      Agent.update(clock, fn _ -> 0 end)
+      assert LeaseHolder.lease_deadline(holder) == :error
+    end
+
+    test "a holder that is not running, or that was killed while leading, answers no lease" do
+      assert LeaseHolder.lease_deadline(:"lease_holder_never_started_#{System.unique_integer([:positive])}") == :error
+
+      {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+      holder = start_holder(renew, clock)
+      assert LeaseHolder.tick_now(holder) == {:leader, 1}
+
+      pid = Process.whereis(holder)
+      Process.unlink(pid)
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+
+      assert LeaseHolder.lease_deadline(holder) == :error
+      refute LeaseHolder.leader?(holder)
+    end
+  end
+
+  test "the holder ticks on its own every retry period" do
+    test_pid = self()
+
+    renew = fn ->
+      send(test_pid, :renewing)
+      {:ok, 1}
+    end
+
+    name = :"lease_holder_#{System.unique_integer([:positive])}"
+    {:ok, _pid} = LeaseHolder.start_link(name: name, renew: renew, retry_period_ms: 10)
+
+    assert_receive :renewing
+    assert_receive :renewing
+    assert {:ok, 1, _remaining_ms} = LeaseHolder.lease_deadline(name)
+  end
+
+  test "with only a renew seam it leads, loses and shuts down on the real clock" do
+    {:ok, renew} = Agent.start_link(fn -> {:ok, 9} end)
+    name = :"lease_holder_#{System.unique_integer([:positive])}"
+    {:ok, pid} = LeaseHolder.start_link(name: name, renew: fn -> Agent.get(renew, & &1) end, retry_period_ms: 600_000)
+
+    assert LeaseHolder.tick_now(name) == {:leader, 9}
+    assert {:ok, 9, remaining_ms} = LeaseHolder.lease_deadline(name)
+    assert remaining_ms in 1..10_000
+
+    Agent.update(renew, fn _ -> {:error, :held} end)
+    assert LeaseHolder.tick_now(name) == {:follower, nil}
+
+    Agent.update(renew, fn _ -> {:ok, 10} end)
+    assert LeaseHolder.tick_now(name) == {:leader, 10}
+    :ok = GenServer.stop(pid)
+    assert LeaseHolder.lease_deadline(name) == :error
   end
 end
