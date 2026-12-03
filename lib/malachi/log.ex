@@ -170,6 +170,14 @@ defmodule Malachi.Log do
   @doc """
   Buffers `records`, assigning each a globally monotonic offset. Records are not durable
   until `sync/1`. Returns the updated log and the first/last offsets assigned.
+
+  When the segment file the log is about to create is already on disk, it is taken over in place if it is zero
+  bytes long and has no manifest, or one that counts no record: its sidecars are removed, the file is reopened, and
+  the reopened handle is used only if it is empty, intact and unsealed. Any other file there answers
+  `{:error, {:segment_file_exists, %{base_offset: n, bytes: b, sealed?: s}}}`, where `bytes` is the file's size
+  (`:unknown` when it cannot be read) and `sealed?` whether it carries a seal marker, so an empty leftover is told
+  apart from a populated file. A failure while taking a file over (removing a sidecar, syncing the directory,
+  reopening the file) answers that failure's own error, as the store or the filesystem gave it.
   """
   @spec append(t(), [Malachi.Log.Record.t()]) ::
           {:ok, t(), non_neg_integer(), non_neg_integer()} | {:error, term()}
@@ -201,14 +209,20 @@ defmodule Malachi.Log do
     end
   end
 
-  @doc "Forces the active segment to seal (no-op if there is no active segment)."
+  @doc """
+  Forces the active segment to seal (no-op if there is no active segment). An active segment that holds no record
+  and can still be written is closed without a seal and cut to zero bytes instead: sealing it would keep its name
+  taken while the next append needs it, and that append takes the empty file over. A cut that fails is the error.
+  """
   @spec roll(t()) :: {:ok, t()} | {:error, term()}
   def roll(%__MODULE__{active: nil} = log), do: {:ok, log}
   def roll(%__MODULE__{} = log), do: do_roll(log)
 
   @doc """
   Seals the whole log: flushes and fsyncs, seals and closes whatever segment file is still open, and
-  records the seal on disk so a reopened log comes back sealed. Idempotent.
+  records the seal on disk so a reopened log comes back sealed. Idempotent. An open file that holds no record is
+  closed without a seal marker of its own (see `roll/1`), and a file a repair writes after the seal carries none
+  until it rolls: the log's marker is the fence, not the marker of any one file.
 
   The flag is the durable RECORD of the seal, not its enforcement. `Malachi.Cluster.ReplicationServer`
   is what refuses a write to a sealed segment, because repair must still be able to write into one:
@@ -667,14 +681,19 @@ defmodule Malachi.Log do
       # first and then failing on a sidecar takes the segment out of every later pass's view while its
       # leftovers stay on disk. While the `.log` is still there, a retried truncation finds the segment
       # again and finishes the job. `SegmentFiles.removal_order/0` is that order.
-      SegmentFiles.removal_order()
-      |> Enum.map(&SegmentFiles.path(log.directory, id, &1))
-      |> Enum.find_value(&removal_error/1)
-      |> case do
-        nil -> {:cont, :ok}
+      case remove_files(log.directory, id, SegmentFiles.removal_order()) do
+        :ok -> {:cont, :ok}
         {:error, _reason} = error -> {:halt, error}
       end
     end)
+  end
+
+  # Removes `kinds` of segment `id`'s files in the order given, stopping at the first that cannot be removed.
+  # A file that is already gone is not an error.
+  defp remove_files(directory, id, kinds) do
+    kinds
+    |> Enum.map(&SegmentFiles.path(directory, id, &1))
+    |> Enum.find_value(:ok, &removal_error/1)
   end
 
   defp removal_error(path) do
@@ -775,14 +794,78 @@ defmodule Malachi.Log do
 
   defp ensure_active(%__MODULE__{active: nil} = log) do
     base_offset = log.next_offset
+    opts = [base_offset: base_offset] ++ log.segment_opts
 
-    with {:ok, active} <-
-           log.store.open(log.directory, segment_id_for(base_offset), [base_offset: base_offset] ++ log.segment_opts) do
-      {:ok, %{log | active: active, active_base_offset: base_offset}}
+    case log.store.open(log.directory, segment_id_for(base_offset), opts) do
+      {:ok, active} -> {:ok, %{log | active: active, active_base_offset: base_offset}}
+      {:error, :already_exists} -> adopt_existing(log, base_offset, opts)
+      {:error, _reason} = error -> error
     end
   end
 
   defp ensure_active(%__MODULE__{} = log), do: {:ok, log}
+
+  # The file this log is about to create is already on disk. One that holds no record is taken over where it
+  # is: a crash between creating a file and flushing into it leaves one, so does an open that failed after
+  # creating it, and so did a binary that sealed an empty file. Its sidecars go (a seal marker on a file with
+  # nothing to make immutable, and a manifest or index describing nothing), the `.log` itself never does, and
+  # the reopened handle is used only if it really is empty and writable.
+  #
+  # A file that holds anything, or whose manifest says it held something or cannot be read, is a disagreement
+  # between this log and the disk. It is refused with what the disk holds, so the copy fails with a reason that
+  # tells an empty leftover from a populated file.
+  defp adopt_existing(log, base_offset, opts) do
+    id = segment_id_for(base_offset)
+    found = existing_file(log.directory, id, base_offset)
+
+    with true <- found.bytes == 0 and manifest_counts_nothing?(log.directory, id),
+         :ok <- remove_files(log.directory, id, SegmentFiles.removal_order() -- [:log]),
+         :ok <- Directory.sync(log.directory),
+         {:ok, handle} <- log.store.recover(log.directory, id, opts) do
+      adopt(log, handle, base_offset, found)
+    else
+      false -> {:error, {:segment_file_exists, found}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp existing_file(directory, id, base_offset) do
+    bytes =
+      case File.stat(SegmentFiles.path(directory, id, :log)) do
+        {:ok, %File.Stat{size: size}} -> size
+        {:error, _reason} -> :unknown
+      end
+
+    %{base_offset: base_offset, bytes: bytes, sealed?: File.exists?(SegmentFiles.path(directory, id, :seal_marker))}
+  end
+
+  # Read, not `Manifest.trusted/2`: that answers `:untrusted` precisely for an empty file whose manifest says it
+  # held records, which must refuse rather than pass as a file with no manifest.
+  defp manifest_counts_nothing?(directory, id) do
+    case Manifest.read(SegmentFiles.path(directory, id, :manifest)) do
+      {:error, :enoent} -> true
+      {:ok, %Manifest{record_count: 0}} -> true
+      _counted_or_unreadable -> false
+    end
+  end
+
+  defp adopt(log, handle, base_offset, found) do
+    if log.store.next_offset(handle) == base_offset and log.store.integrity(handle) == :ok and
+         not log.store.sealed?(handle) do
+      {:ok,
+       %{
+         log
+         | active: handle,
+           active_base_offset: base_offset,
+           # A sealed file is listed there by recovery; adopted, it is the active one, and listing it twice would
+           # give the same base offset two entries.
+           sealed_base_offsets: log.sealed_base_offsets -- [base_offset]
+       }}
+    else
+      _ = log.store.close(handle)
+      {:error, {:segment_file_exists, found}}
+    end
+  end
 
   defp maybe_roll(%__MODULE__{} = log) do
     now_ms = System.system_time(:millisecond)
@@ -795,6 +878,52 @@ defmodule Malachi.Log do
   end
 
   defp do_roll(%__MODULE__{} = log) do
+    if holds_nothing?(log), do: close_unsealed(log), else: seal_active(log)
+  end
+
+  # Sealing a file that holds no record makes nothing immutable and keeps its name taken while `next_offset`
+  # still points at it, so the next append would try to create that same file. Such a file is closed without a
+  # seal and cut to zero bytes instead, and the next append takes the empty file over (`adopt_existing/3`). It is
+  # not listed as sealed, because it is not.
+  #
+  # Asked of the HANDLE, never of `log.integrity`, which recovery set and a roll leaves stale. A clean file, or one
+  # whose torn tail recovery dropped (`:incomplete`), is writable and stays. Anything else, rot above all, is a
+  # tail the store kept and refuses to write past, and goes on to `seal/1` of the store, which refuses it too, so
+  # the copy fails instead of vouching for an end below records it may hold. A torn SEALED file reports
+  # `:incomplete` too, but recovery never makes a sealed file the active one.
+  defp holds_nothing?(%__MODULE__{} = log) do
+    log.store.next_offset(log.active) == log.active_base_offset and writable_verdict?(log.store.integrity(log.active))
+  end
+
+  defp writable_verdict?(:ok), do: true
+  defp writable_verdict?(%{reason: :incomplete}), do: true
+  defp writable_verdict?(_kept_tail), do: false
+
+  defp close_unsealed(%__MODULE__{} = log) do
+    _ = log.store.close(log.active)
+
+    with :ok <- cut_to_empty(SegmentFiles.path(log.directory, segment_id_for(log.active_base_offset), :log)) do
+      {:ok, %{log | active: nil, active_base_offset: nil}}
+    end
+  end
+
+  # The store's close gives room back only when it allocated that room, and as a best effort. The file holds no
+  # record, so whatever bytes remain are blank room or a torn tail recovery dropped: they are cut here and fsynced,
+  # and a cut that fails is the answer, as it was when a file like this went through the store's seal. A file left
+  # with bytes in it would be measured by its size and could not be taken over by the next append.
+  defp cut_to_empty(path) do
+    with {:ok, file_descriptor} <- :file.open(path, [:read, :write, :raw, :binary]) do
+      result =
+        with :ok <- :file.truncate(file_descriptor) do
+          :file.sync(file_descriptor)
+        end
+
+      _ = :file.close(file_descriptor)
+      result
+    end
+  end
+
+  defp seal_active(%__MODULE__{} = log) do
     with {:ok, sealed} <- log.store.seal(log.active) do
       _ = log.store.close(sealed)
 
