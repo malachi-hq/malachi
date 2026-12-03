@@ -6,6 +6,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
   @moduletag :multinode
 
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Rebalance
   alias Malachi.Metadata
   alias Malachi.Test.Distribution
@@ -70,6 +71,106 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
 
     # idempotent: removing node_b again is a no-op
     assert Rebalance.ra_remove_member(vnode, node_b, [node_a]) == :ok
+  end
+
+  # A peer that is up but cannot host a ra server: ra is loaded but its system was never started, so
+  # `:ra.start_server` fails there, as it would on a node whose data directory cannot be opened.
+  defp start_peer_without_ra_system do
+    {peer, node, _name} = Distribution.start_peer("rebal")
+    {peer, node}
+  end
+
+  # A vnode on node_a, node_b and node_c, populated with a topic, whose node_c is then stopped: the dead
+  # member a rebalance exists to replace.
+  defp vnode_with_dead_member do
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {peer_c, node_c} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b, node_c]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+
+    :peer.stop(peer_c)
+    {vnode, node_a, node_b, node_c}
+  end
+
+  # The topic as `node`'s own replica holds it. A local query, never a consistent one: a consistent query is
+  # redirected to the leader and answers the leader's state, which says nothing about what `node` applied.
+  defp local_topic(vnode, node, name) do
+    case RaCluster.local_query({vnode, node}, &Function.identity/1) do
+      {:ok, state} ->
+        case Metadata.get_topic(Metadata.normalize(state), name) do
+          nil -> {:error, :not_applied_yet}
+          topic -> {:ok, topic}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp members(vnode, node) do
+    {:ok, members} =
+      retry(fn ->
+        case :ra.members({vnode, node}) do
+          {:ok, members, _leader} -> {:ok, members}
+          other -> other
+        end
+      end)
+
+    members
+  end
+
+  test "a replacement member that fails to start leaves the vnode with a dead member committing" do
+    {vnode, node_a, node_b, node_c} = vnode_with_dead_member()
+    {_peer_d, node_d} = start_peer_without_ra_system()
+
+    assert {:error, _reason} = Rebalance.ra_add_member(vnode, node_d, [node_a, node_b, node_c])
+
+    # Nothing was announced: the group is still the three members it had, so its quorum is two, and the
+    # two that are alive commit. Announcing node_d first would have made it four, quorum three, with two
+    # alive, and this command could never commit.
+    refute {vnode, node_d} in members(vnode, node_a)
+
+    assert {:ok, {:ok, _root}} =
+             retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "after", 4}) end)
+  end
+
+  test "a dead node's member is replaced: the new one starts, joins, takes the state, and the dead one leaves" do
+    {vnode, node_a, node_b, node_c} = vnode_with_dead_member()
+    {_peer_d, node_d} = start_peer()
+
+    assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b, node_c]) == :ok
+    assert {vnode, node_d} in members(vnode, node_a)
+
+    assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
+
+    assert Rebalance.ra_remove_member(vnode, node_c, [node_a, node_b, node_c, node_d]) == :ok
+    assert Enum.sort(members(vnode, node_a)) == Enum.sort([{vnode, node_a}, {vnode, node_b}, {vnode, node_d}])
+
+    assert {:ok, {:ok, _root}} =
+             retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "after", 4}) end)
+  end
+
+  test "adding a member the group already counts but that has no server starts it, and it takes the state" do
+    # Idempotency, called directly: a planner that already counts the member never asks for this add.
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {_peer_d, node_d} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+
+    # Announced without a server, the order this module used to follow. With node_a and node_b alive the
+    # group of three still has its quorum.
+    {:ok, _reply, _leader} = :ra.add_member([{vnode, node_a}, {vnode, node_b}], {vnode, node_d})
+    assert :erpc.call(node_d, Process, :whereis, [vnode]) == nil
+
+    assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b]) == :ok
+
+    assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
   end
 
   test "ra_remove_member takes a dead node's member out of the group, which is how a lost replica is replaced" do
