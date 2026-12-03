@@ -670,6 +670,27 @@ defmodule Malachi.LogTest do
       :ok = ElixirStore.close(sealed)
     end
 
+    # Two records, the FIRST one's payload flipped: a bad frame followed by a good one is rot, not a torn write,
+    # and recovery keeps it, reads nothing before it, and refuses to write past it.
+    defp rotted_first_frame!(directory) do
+      {:ok, log} = Log.open(directory)
+      log = append_sync(log, rec(String.duplicate("x", 200)))
+      log = append_sync(log, rec("second"))
+      :ok = Log.close(log)
+      path = log_path(directory, 0)
+      <<head::binary-size(12), byte, tail::binary>> = File.read!(path)
+      File.write!(path, <<head::binary, Bitwise.bxor(byte, 0xFF), tail::binary>>)
+    end
+
+    # A collision at base 0 whose reopen answers `handle`, standing in for a file that changed between the size
+    # check and the reopen.
+    defp collision_reopening_as(directory, handle) do
+      touch_segment!(directory, 0)
+      {:ok, log} = faulty_log(directory)
+      FaultySegmentStore.fail(directory, :recover, {:ok, handle})
+      log
+    end
+
     defp values_from(log, offset) do
       {:ok, records} = Log.read(log, offset, 100)
       Enum.map(records, & &1.value)
@@ -702,6 +723,9 @@ defmodule Malachi.LogTest do
       assert %{reason: :incomplete} = log.integrity
       assert log.next_offset == 0
       {:ok, log} = Log.seal(log)
+      # Closed unsealed by the roll, not sealed and taken over later: the file never carried a marker.
+      refute File.exists?(sidecar_path(directory, 0, :seal_marker))
+      assert log.sealed_base_offsets == []
 
       assert {:ok, log, 0, 0} = Log.append(log, [rec("a")])
       {:ok, log} = Log.sync(log)
@@ -723,6 +747,31 @@ defmodule Malachi.LogTest do
       assert {:ok, %Log{active_base_offset: 0, next_offset: 0}} = Log.recover(directory)
     end
 
+    test "blank room the store did not allocate is cut too, so the next append takes the file over",
+         %{tmp_dir: directory} do
+      # A file preallocated before a restart that turned preallocation off: the store's close leaves room it did
+      # not allocate, and a file with bytes in it is not taken over.
+      File.mkdir_p!(directory)
+      File.write!(log_path(directory, 0), :binary.copy(<<0>>, 4096))
+      {:ok, log} = Log.recover(directory)
+      {:ok, log} = Log.seal(log)
+      assert File.stat!(log_path(directory, 0)).size == 0
+
+      assert {:ok, log, 0, 0} = Log.append(log, [rec("a")])
+      {:ok, log} = Log.sync(log)
+      assert values_from(log, 0) == ["a"]
+      :ok = Log.close(log)
+    end
+
+    test "a cut that fails fails the roll, as a seal that cannot trim does", %{tmp_dir: directory} do
+      File.mkdir_p!(directory)
+      File.write!(log_path(directory, 0), :binary.copy(<<0>>, 4096))
+      {:ok, log} = Log.recover(directory)
+      StorageFaults.make_unreadable!(log_path(directory, 0))
+
+      assert Log.roll(log) == {:error, :eacces}
+    end
+
     test "an empty active file past its age does not seal on sync", %{tmp_dir: directory} do
       touch_segment!(directory, 0)
       {:ok, log} = Log.recover(directory, max_age_ms: 1, created_at: 0)
@@ -736,15 +785,7 @@ defmodule Malachi.LogTest do
     end
 
     test "an empty active file whose damaged tail was kept still refuses to roll", %{tmp_dir: directory} do
-      # Two records, the FIRST one's payload flipped: a bad frame followed by a good one is rot, not a torn
-      # write, and recovery keeps it and refuses to write past it.
-      {:ok, log} = Log.open(directory)
-      log = append_sync(log, rec(String.duplicate("x", 200)))
-      log = append_sync(log, rec("second"))
-      :ok = Log.close(log)
-      path = log_path(directory, 0)
-      <<head::binary-size(12), byte, tail::binary>> = File.read!(path)
-      File.write!(path, <<head::binary, Bitwise.bxor(byte, 0xFF), tail::binary>>)
+      rotted_first_frame!(directory)
 
       {:ok, log} = Log.recover(directory)
       assert log.next_offset == 0
@@ -858,10 +899,31 @@ defmodule Malachi.LogTest do
       writer = append_sync(writer, rec("x"))
       :ok = Log.close(writer)
       {:ok, populated} = ElixirStore.recover(other, SegmentFiles.id(0), base_offset: 0)
+      log = collision_reopening_as(directory, populated)
 
-      touch_segment!(directory, 0)
-      {:ok, log} = faulty_log(directory)
-      FaultySegmentStore.fail(directory, :recover, {:ok, populated})
+      assert Log.append(log, [rec("a")]) ==
+               {:error, {:segment_file_exists, %{base_offset: 0, bytes: 0, sealed?: false}}}
+    end
+
+    test "a reopened file the store reports damaged is closed and refused", %{tmp_dir: directory} do
+      other = Path.join(directory, "other")
+      rotted_first_frame!(other)
+      {:ok, rotted} = ElixirStore.recover(other, SegmentFiles.id(0), base_offset: 0)
+      assert ElixirStore.next_offset(rotted) == 0
+      assert ElixirStore.integrity(rotted) != :ok
+      log = collision_reopening_as(directory, rotted)
+
+      assert Log.append(log, [rec("a")]) ==
+               {:error, {:segment_file_exists, %{base_offset: 0, bytes: 0, sealed?: false}}}
+    end
+
+    test "a reopened file the store reports sealed is closed and refused", %{tmp_dir: directory} do
+      other = Path.join(directory, "other")
+      sealed_empty_segment!(other, 0)
+      {:ok, sealed} = ElixirStore.recover(other, SegmentFiles.id(0), base_offset: 0)
+      assert ElixirStore.sealed?(sealed)
+      assert ElixirStore.integrity(sealed) == :ok
+      log = collision_reopening_as(directory, sealed)
 
       assert Log.append(log, [rec("a")]) ==
                {:error, {:segment_file_exists, %{base_offset: 0, bytes: 0, sealed?: false}}}

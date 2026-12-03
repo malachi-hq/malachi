@@ -171,10 +171,13 @@ defmodule Malachi.Log do
   Buffers `records`, assigning each a globally monotonic offset. Records are not durable
   until `sync/1`. Returns the updated log and the first/last offsets assigned.
 
-  When the segment file the log is about to create is already on disk and holds no record, it is taken over in
-  place. Any other file there answers `{:error, {:segment_file_exists, %{base_offset: n, bytes: b, sealed?: s}}}`,
-  where `bytes` is the file's size (`:unknown` when it cannot be read) and `sealed?` whether it carries a seal
-  marker, so an empty leftover is told apart from a populated file.
+  When the segment file the log is about to create is already on disk, it is taken over in place if it is zero
+  bytes long and has no manifest, or one that counts no record: its sidecars are removed, the file is reopened, and
+  the reopened handle is used only if it is empty, intact and unsealed. Any other file there answers
+  `{:error, {:segment_file_exists, %{base_offset: n, bytes: b, sealed?: s}}}`, where `bytes` is the file's size
+  (`:unknown` when it cannot be read) and `sealed?` whether it carries a seal marker, so an empty leftover is told
+  apart from a populated file. A failure while taking a file over (removing a sidecar, syncing the directory,
+  reopening the file) answers that failure's own error, as the store or the filesystem gave it.
   """
   @spec append(t(), [Malachi.Log.Record.t()]) ::
           {:ok, t(), non_neg_integer(), non_neg_integer()} | {:error, term()}
@@ -208,8 +211,8 @@ defmodule Malachi.Log do
 
   @doc """
   Forces the active segment to seal (no-op if there is no active segment). An active segment that holds no record
-  and can still be written is closed without a seal instead: sealing it would keep its name taken while the next
-  append needs it, and that append takes the empty file over.
+  and can still be written is closed without a seal and cut to zero bytes instead: sealing it would keep its name
+  taken while the next append needs it, and that append takes the empty file over. A cut that fails is the error.
   """
   @spec roll(t()) :: {:ok, t()} | {:error, term()}
   def roll(%__MODULE__{active: nil} = log), do: {:ok, log}
@@ -219,7 +222,7 @@ defmodule Malachi.Log do
   Seals the whole log: flushes and fsyncs, seals and closes whatever segment file is still open, and
   records the seal on disk so a reopened log comes back sealed. Idempotent. An open file that holds no record is
   closed without a seal marker of its own (see `roll/1`), and a file a repair writes after the seal carries none
-  either: the log's marker is the fence, not the marker of any one file.
+  until it rolls: the log's marker is the fence, not the marker of any one file.
 
   The flag is the durable RECORD of the seal, not its enforcement. `Malachi.Cluster.ReplicationServer`
   is what refuses a write to a sealed segment, because repair must still be able to write into one:
@@ -880,8 +883,8 @@ defmodule Malachi.Log do
 
   # Sealing a file that holds no record makes nothing immutable and keeps its name taken while `next_offset`
   # still points at it, so the next append would try to create that same file. Such a file is closed without a
-  # seal instead: closing gives back any room preallocated for it, and the next append takes the empty file over
-  # (`adopt_existing/3`). It is not listed as sealed, because it is not.
+  # seal and cut to zero bytes instead, and the next append takes the empty file over (`adopt_existing/3`). It is
+  # not listed as sealed, because it is not.
   #
   # Asked of the HANDLE, never of `log.integrity`, which recovery set and a roll leaves stale. A clean file, or one
   # whose torn tail recovery dropped (`:incomplete`), is writable and stays. Anything else, rot above all, is a
@@ -898,7 +901,26 @@ defmodule Malachi.Log do
 
   defp close_unsealed(%__MODULE__{} = log) do
     _ = log.store.close(log.active)
-    {:ok, %{log | active: nil, active_base_offset: nil}}
+
+    with :ok <- cut_to_empty(SegmentFiles.path(log.directory, segment_id_for(log.active_base_offset), :log)) do
+      {:ok, %{log | active: nil, active_base_offset: nil}}
+    end
+  end
+
+  # The store's close gives room back only when it allocated that room, and as a best effort. The file holds no
+  # record, so whatever bytes remain are blank room or a torn tail recovery dropped: they are cut here and fsynced,
+  # and a cut that fails is the answer, as it was when a file like this went through the store's seal. A file left
+  # with bytes in it would be measured by its size and could not be taken over by the next append.
+  defp cut_to_empty(path) do
+    with {:ok, file_descriptor} <- :file.open(path, [:read, :write, :raw, :binary]) do
+      result =
+        with :ok <- :file.truncate(file_descriptor) do
+          :file.sync(file_descriptor)
+        end
+
+      _ = :file.close(file_descriptor)
+      result
+    end
   end
 
   defp seal_active(%__MODULE__{} = log) do
