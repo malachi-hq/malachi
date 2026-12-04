@@ -99,7 +99,7 @@ defmodule Mix.Tasks.Malachi.Release.PostTest do
     post = Path.join(repo, "site/blog/2026-11-16-v0-2-0.md")
     text = File.read!(post)
     assert text =~ "author: Git Name"
-    assert text =~ "### Features\n\n- x (#1)"
+    assert text =~ "### Features\n\n- x ([#1](https://github.com/malachi-hq/malachi/pull/1))"
 
     [call] = node_calls(root)
     assert call =~ ~r{^#{Regex.escape(repo)}/site/checks/render.mjs 1200x630 }

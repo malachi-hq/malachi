@@ -30,7 +30,7 @@ defmodule Malachi.Site.Blog do
     * a `<!-- narrative -->` placeholder left in it (its title and summary included) or a `malachi-seed` block;
     * a file name that is not `YYYY-MM-DD-<slug>.md`, or a date that differs from the file name's;
     * a version covered by two posts;
-    * more than 3 charts or 5 illustrations; a chart or an illustration whose PNG is missing, is a Git LFS
+    * more than 3 charts or 6 illustrations (the cover counts as one); a chart or an illustration whose PNG is missing, is a Git LFS
       pointer (the image was not fetched) or exceeds 150 KB; a chart PNG not named for the chart's current data;
       an image shown from the post's folder that is not a lowercase `<name>.png`; a file beside a post that is
       neither one of its images nor an illustration's SVG source;
@@ -53,7 +53,7 @@ defmodule Malachi.Site.Blog do
 
   @dir "site/blog"
   @max_charts 3
-  @max_illustrations 5
+  @max_illustrations 6
   @illustration_size {1200, 675}
   @illustration_name ~r/\A[a-z0-9][a-z0-9-]*\.png\z/
   @max_png_bytes 150 * 1024

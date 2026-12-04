@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="A rebalance member change stops when its holder loses the lease">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="38" font-weight="600" fill="#ffffff" text-anchor="start">A member change ends with its lease</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">Only the lease holder applies a rebalancing plan. Every step now checks the lease and has a deadline.</text>
+<rect x="60" y="165" width="1080" height="225" rx="14" fill="#121a3d" stroke="#ff6b81" stroke-width="2"/>
+<text x="90" y="207" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.0</text>
+<text x="90" y="266" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node A</text>
+<text x="90" y="336" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node B</text>
+<rect x="200" y="240" width="562" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="238" y="232" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">A holds the lease</text>
+<rect x="762" y="310" width="338" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="772" y="302" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">B takes the lease and applies its plan</text>
+<line x1="762" y1="220" x2="762" y2="370" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="762" y="383" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">lease expires (15 s)</text>
+<line x1="575" y1="220" x2="575" y2="370" stroke="#8b96c4" stroke-width="1.5" stroke-dasharray="3 6"/>
+<text x="575" y="383" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">renew deadline (10 s)</text>
+<rect x="525" y="247" width="26" height="26" rx="5" fill="#3ddc97" fill-opacity="0.9"/>
+<rect x="637" y="247" width="26" height="26" rx="5" fill="#ffb454" fill-opacity="0.9"/>
+<rect x="787" y="247" width="26" height="26" rx="5" fill="#ff6b81" fill-opacity="0.9"/>
+<rect x="899" y="247" width="26" height="26" rx="5" fill="#ff6b81" fill-opacity="0.9"/>
+<text x="1110" y="207" font-size="20" font-weight="600" fill="#ff6b81" text-anchor="end">A keeps changing members after it lost the lease</text>
+<rect x="60" y="420" width="1080" height="225" rx="14" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="90" y="462" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.1</text>
+<text x="90" y="521" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node A</text>
+<text x="90" y="591" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node B</text>
+<rect x="200" y="495" width="562" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="238" y="487" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">A holds the lease</text>
+<rect x="762" y="565" width="338" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="772" y="557" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">B takes the lease and applies its plan</text>
+<line x1="762" y1="475" x2="762" y2="625" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="762" y="638" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">lease expires (15 s)</text>
+<line x1="575" y1="475" x2="575" y2="625" stroke="#8b96c4" stroke-width="1.5" stroke-dasharray="3 6"/>
+<text x="575" y="638" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">renew deadline (10 s)</text>
+<rect x="525" y="502" width="26" height="26" rx="5" fill="#3ddc97" fill-opacity="0.9"/>
+<rect x="637" y="502" width="26" height="26" rx="5" fill="none" stroke="#8b96c4" stroke-width="2" stroke-dasharray="4 4"/>
+<rect x="787" y="502" width="26" height="26" rx="5" fill="none" stroke="#8b96c4" stroke-width="2" stroke-dasharray="4 4"/>
+<rect x="899" y="502" width="26" height="26" rx="5" fill="none" stroke="#8b96c4" stroke-width="2" stroke-dasharray="4 4"/>
+<text x="1110" y="462" font-size="20" font-weight="600" fill="#3ddc97" text-anchor="end">A stops once it no longer holds the lease</text>
+</g>
+</svg>

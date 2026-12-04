@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="How an empty segment file made the next write crash, and what happens now">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="38" font-weight="600" fill="#ffffff" text-anchor="start">A segment that already exists</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">Three steps turned a crash at the wrong moment into a replication server crash on another write.</text>
+<rect x="60" y="165" width="340" height="250" rx="14" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<circle cx="102" cy="207" r="20" fill="#00d9ff" fill-opacity="0.15" stroke="#00d9ff" stroke-width="2"/>
+<text x="102" y="214" font-size="20" font-weight="700" fill="#00d9ff" text-anchor="middle">1</text>
+<text x="136" y="215" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">Crash after create</text>
+<text x="90" y="262" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">The node creates 00100.log and</text>
+<text x="90" y="290" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">dies before writing into it.</text>
+<rect x="90" y="318" width="280" height="64" rx="10" fill="#0a0e27" stroke="#8b96c4" stroke-width="2"/>
+<text x="110" y="357" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">00100.log</text>
+<text x="352" y="357" font-size="18" font-weight="600" fill="#8b96c4" text-anchor="end">empty</text>
+<line x1="405" y1="290" x2="435" y2="290" stroke="#8b96c4" stroke-width="3" marker-end="url(#m)"/>
+<rect x="440" y="165" width="340" height="250" rx="14" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<circle cx="482" cy="207" r="20" fill="#00d9ff" fill-opacity="0.15" stroke="#00d9ff" stroke-width="2"/>
+<text x="482" y="214" font-size="20" font-weight="700" fill="#00d9ff" text-anchor="middle">2</text>
+<text x="516" y="215" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">Restart and seal</text>
+<text x="470" y="262" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">Recovery makes the empty file active.</text>
+<text x="470" y="290" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">A seal rolls it: the name stays taken.</text>
+<rect x="470" y="318" width="280" height="64" rx="10" fill="#0a0e27" stroke="#ffb454" stroke-width="2"/>
+<text x="490" y="357" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">00100.log</text>
+<text x="732" y="357" font-size="18" font-weight="600" fill="#ffb454" text-anchor="end">sealed, empty</text>
+<line x1="785" y1="290" x2="815" y2="290" stroke="#8b96c4" stroke-width="3" marker-end="url(#m)"/>
+<rect x="820" y="165" width="340" height="250" rx="14" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<circle cx="862" cy="207" r="20" fill="#00d9ff" fill-opacity="0.15" stroke="#00d9ff" stroke-width="2"/>
+<text x="862" y="214" font-size="20" font-weight="700" fill="#00d9ff" text-anchor="middle">3</text>
+<text x="896" y="215" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">Next write</text>
+<text x="850" y="262" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">The log still expects 00100.log</text>
+<text x="850" y="290" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">next, and tries to create it again.</text>
+<rect x="850" y="318" width="280" height="64" rx="10" fill="#0a0e27" stroke="#ff6b81" stroke-width="2"/>
+<text x="870" y="357" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">00100.log</text>
+<text x="1112" y="357" font-size="18" font-weight="600" fill="#ff6b81" text-anchor="end">:already_exists</text>
+<rect x="60" y="450" width="1080" height="170" rx="14" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="90" y="492" font-size="24" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.1</text>
+<text x="90" y="532" font-size="20" font-weight="400" fill="#ffffff" text-anchor="start">An empty segment is cut to zero bytes instead of sealed, and the next write takes the file over.</text>
+<text x="90" y="566" font-size="20" font-weight="400" fill="#ffffff" text-anchor="start">A file that does hold records is refused with what the disk holds, so the copy fails with a reason.</text>
+<text x="90" y="600" font-size="19" font-weight="600" fill="#3ddc97" text-anchor="start">Found by the chaos certification; the tests reproduce it without the drill.</text>
+</g>
+</svg>

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="Malachi v0.29.1">
+<rect width="1200" height="675" fill="#0a0e27"/>
+<rect x="0" y="20" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="40" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="60" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="80" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="100" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="120" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="140" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="160" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="180" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="200" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="220" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="240" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="260" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="280" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="300" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="320" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="340" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="360" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="380" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="400" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="420" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="440" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="460" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="480" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="500" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="520" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="540" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="560" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="580" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="600" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="620" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="640" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/><rect x="0" y="660" width="1200" height="2" fill="#00d9ff" fill-opacity="0.06"/>
+<g transform="translate(90 150) scale(1.4)"><path d="M17 46 V18 L32 38 L47 18 V46" fill="none" stroke="#00d9ff" stroke-width="8"/><g fill="#0a0e27"><rect x="10" y="21.4" width="44" height="2.6"/><rect x="10" y="27.9" width="44" height="2.6"/><rect x="10" y="34.4" width="44" height="2.6"/><rect x="10" y="40.9" width="44" height="2.6"/></g></g>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="190" y="215" font-size="44" font-weight="600" fill="#ffffff" text-anchor="start">malachi</text>
+<text x="90" y="360" font-size="64" font-weight="700" fill="#ffffff" text-anchor="start">Malachi v0.29.1</text>
+<text x="90" y="430" font-size="28" font-weight="400" fill="#8b96c4" text-anchor="start">Six fixes to acknowledgements,</text>
+<text x="90" y="470" font-size="28" font-weight="400" fill="#8b96c4" text-anchor="start">rebalancing, healing and segment recovery.</text>
+</g>
+<rect x="760" y="230" width="170" height="80" rx="12" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<path d="M782 270 l10 10 l20 -22" fill="none" stroke="#3ddc97" stroke-width="4"/>
+<text x="822" y="278" font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif" font-size="20" font-weight="600" fill="#ffffff">ack</text>
+<rect x="950" y="230" width="170" height="80" rx="12" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<path d="M972 270 l10 10 l20 -22" fill="none" stroke="#3ddc97" stroke-width="4"/>
+<text x="1012" y="278" font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif" font-size="20" font-weight="600" fill="#ffffff">quorum</text>
+<rect x="760" y="340" width="170" height="80" rx="12" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<path d="M782 380 l10 10 l20 -22" fill="none" stroke="#3ddc97" stroke-width="4"/>
+<text x="822" y="388" font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif" font-size="20" font-weight="600" fill="#ffffff">lease</text>
+<rect x="950" y="340" width="170" height="80" rx="12" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<path d="M972 380 l10 10 l20 -22" fill="none" stroke="#3ddc97" stroke-width="4"/>
+<text x="1012" y="388" font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif" font-size="20" font-weight="600" fill="#ffffff">placement</text>
+<rect x="760" y="450" width="170" height="80" rx="12" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<path d="M782 490 l10 10 l20 -22" fill="none" stroke="#3ddc97" stroke-width="4"/>
+<text x="822" y="498" font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif" font-size="20" font-weight="600" fill="#ffffff">heal tick</text>
+<rect x="950" y="450" width="170" height="80" rx="12" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<path d="M972 490 l10 10 l20 -22" fill="none" stroke="#3ddc97" stroke-width="4"/>
+<text x="1012" y="498" font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif" font-size="20" font-weight="600" fill="#ffffff">segment</text>
+</svg>

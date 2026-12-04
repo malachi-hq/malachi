@@ -377,7 +377,7 @@ defmodule Malachi.Release.PostTest do
       assert md =~ "summary: <!-- narrative: one sentence for the index and the link previews -->"
       assert length(Regex.scan(~r/<!-- narrative/, md)) == 2
       refute md =~ "malachi-chart"
-      assert md =~ "## Changes\n\n### Fixes\n\n- a fix (#1)\n"
+      assert md =~ "## Changes\n\n### Fixes\n\n- a fix ([#1](https://github.com/malachi-hq/malachi/pull/1))\n"
     end
 
     test "a minor release adds a placeholder for the numbers and charts of the last 8 releases",
@@ -407,8 +407,8 @@ defmodule Malachi.Release.PostTest do
 
       md = build!(repo, "v0.1.1").markdown
       assert md =~ "```malachi-seed\nRange reads.\n\n(#1)\n```\n"
-      assert md =~ "## Upgrading\n\nSet X.\n\n(#1)\n"
-      assert md =~ "## Changes\n\n### Features\n\n- reads (#1)\n"
+      assert md =~ "## Upgrading\n\nSet X.\n\n([#1](https://github.com/malachi-hq/malachi/pull/1))\n"
+      assert md =~ "## Changes\n\n### Features\n\n- reads ([#1](https://github.com/malachi-hq/malachi/pull/1))\n"
       refute md =~ "### Highlights"
     end
 
@@ -426,9 +426,39 @@ defmodule Malachi.Release.PostTest do
 
       md = build!(repo, "v0.1.1").markdown
       assert md =~ "```malachi-seed\n### Range reads\n\nReplay any window.\n\n(#1)\n```\n"
-      assert md =~ "## Upgrading\n\n### Before the rolling restart\n\nSet X on every node.\n\n(#1)\n"
-      assert md =~ "## Changes\n\n### Fixes\n\n- a fix (#2)\n"
+
+      assert md =~
+               "## Upgrading\n\n### Before the rolling restart\n\nSet X on every node.\n\n([#1](https://github.com/malachi-hq/malachi/pull/1))\n"
+
+      assert md =~ "## Changes\n\n### Fixes\n\n- a fix ([#2](https://github.com/malachi-hq/malachi/pull/2))\n"
       refute md =~ "## Changes\n\n### Range reads"
+    end
+
+    test "every pull request number in the changes and the upgrade notes links to its pull request",
+         %{repo: repo} do
+      release!(repo, "0.1.1")
+
+      changelog!(repo, [
+        {"0.1.1",
+         [
+           {"Highlights", "Range reads. (#7)"},
+           {"Upgrading", "Set X. (#7)"},
+           {"Fixes", "- a fix (#12)\n- a title that kept its number (#123) (#400)\n- an issue #9 named in passing"},
+           {"Other", "- already linked ([#5](https://github.com/malachi-hq/malachi/pull/5))"}
+         ]}
+      ])
+
+      md = build!(repo, "v0.1.1").markdown
+      assert md =~ "```malachi-seed\nRange reads. (#7)\n```\n"
+      assert md =~ "## Upgrading\n\nSet X. ([#7](https://github.com/malachi-hq/malachi/pull/7))\n"
+      assert md =~ "- a fix ([#12](https://github.com/malachi-hq/malachi/pull/12))\n"
+
+      assert md =~
+               "- a title that kept its number ([#123](https://github.com/malachi-hq/malachi/pull/123)) ([#400](https://github.com/malachi-hq/malachi/pull/400))\n"
+
+      assert md =~ "- an issue #9 named in passing\n"
+      assert md =~ "- already linked ([#5](https://github.com/malachi-hq/malachi/pull/5))\n"
+      refute md =~ "([#5](https://github.com/malachi-hq/malachi/pull/5)))"
     end
 
     test "a code example in the highlights stays inside the seed block", %{repo: repo} do
@@ -461,7 +491,10 @@ defmodule Malachi.Release.PostTest do
       md = draft.markdown
       assert md =~ "title: Malachi v0.1.1 to v0.1.2"
       assert md =~ "## Upgrading\n\n### v0.1.2\n\nSecond.\n\n### v0.1.1\n\nFirst.\n"
-      assert md =~ "### v0.1.2\n\n#### Fixes\n\n- two (#2)\n\n### v0.1.1\n\nNo user-facing changes.\n"
+
+      assert md =~
+               "### v0.1.2\n\n#### Fixes\n\n- two ([#2](https://github.com/malachi-hq/malachi/pull/2))\n\n### v0.1.1\n\nNo user-facing changes.\n"
+
       assert md =~ "| Measurement | v0.1.0 | v0.1.2 | Change |"
     end
 
