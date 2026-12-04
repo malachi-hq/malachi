@@ -484,13 +484,37 @@ defmodule Malachi.Site.BlogTest do
       refute File.exists?(Path.join(root, "doc/blog/2026-11-16-v1-2-3/orphan.svg"))
     end
 
-    test "more than five illustrations; one shown twice counts once", %{root: root} do
-      names = for i <- 1..6, do: "d#{i}.png"
+    test "more than six illustrations; one shown twice counts once", %{root: root} do
+      names = for i <- 1..7, do: "d#{i}.png"
       body = Enum.map_join(names ++ ["d1.png"], "\n\n", &"![x](2026-11-16-v1-2-3/#{&1})") <> "\n"
       post(root, "2026-11-16-v1-2-3.md", body: body)
       for name <- names, do: write(root, "site/blog/2026-11-16-v1-2-3/#{name}", <<137, "PNG", 0::size(64)>>)
       stage!(root)
-      assert "site/blog/2026-11-16-v1-2-3.md has 6 illustrations; a post has at most 5" in verify(root)
+      assert "site/blog/2026-11-16-v1-2-3.md has 7 illustrations; a post has at most 6" in verify(root)
+    end
+
+    test "a cover and five illustrations are six, the most a post has", %{root: root} do
+      names = for i <- 1..5, do: "d#{i}.png"
+      body = Enum.map_join(names, "\n\n", &"![x](2026-11-16-v1-2-3/#{&1})") <> "\n"
+      post(root, "2026-11-16-v1-2-3.md", fields: [cover: "cover.png"], body: body)
+
+      for name <- ["cover.png" | names],
+          do: write(root, "site/blog/2026-11-16-v1-2-3/#{name}", <<137, "PNG", 0::size(64)>>)
+
+      stage!(root)
+      refute Enum.any?(verify(root), &String.contains?(&1, "illustrations; a post has at most"))
+    end
+
+    test "a cover and six illustrations are one too many", %{root: root} do
+      names = for i <- 1..6, do: "d#{i}.png"
+      body = Enum.map_join(names, "\n\n", &"![x](2026-11-16-v1-2-3/#{&1})") <> "\n"
+      post(root, "2026-11-16-v1-2-3.md", fields: [cover: "cover.png"], body: body)
+
+      for name <- ["cover.png" | names],
+          do: write(root, "site/blog/2026-11-16-v1-2-3/#{name}", <<137, "PNG", 0::size(64)>>)
+
+      stage!(root)
+      assert "site/blog/2026-11-16-v1-2-3.md has 7 illustrations; a post has at most 6" in verify(root)
     end
 
     test "more than three charts", %{root: root} do
