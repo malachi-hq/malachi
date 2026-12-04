@@ -166,6 +166,8 @@ defmodule Malachi.Release.Post do
 
   # The headings release-notes.sh writes in a release's section. Only these split it: a `### ` line inside a
   # pull request's highlights or upgrade notes is part of that text.
+  @pulls "https://github.com/malachi-hq/malachi/pull/"
+
   @changelog_parts ~w(Highlights Upgrading Features Fixes Performance Dependencies Documentation Other)
 
   # The release's section of the changelog, split into its parts: {heading, text}.
@@ -238,7 +240,7 @@ defmodule Malachi.Release.Post do
   end
 
   defp upgrading(sections) do
-    case for({tag, parts} <- sections, {"Upgrading", text} <- parts, do: {tag, text}) do
+    case for({tag, parts} <- sections, {"Upgrading", text} <- parts, do: {tag, link_pulls(text)}) do
       [] -> ""
       [{_tag, text}] -> "## Upgrading\n\n#{text}\n"
       many -> "## Upgrading\n\n" <> Enum.map_join(many, "\n", fn {tag, text} -> "### #{tag}\n\n#{text}\n" end)
@@ -253,11 +255,19 @@ defmodule Malachi.Release.Post do
   end
 
   defp change_parts(parts, level) do
-    case for {name, text} <- parts, name not in ["Highlights", "Upgrading"], do: "#{level} #{name}\n\n#{text}\n" do
+    case for {name, text} <- parts,
+             name not in ["Highlights", "Upgrading"],
+             do: "#{level} #{name}\n\n#{link_pulls(text)}\n" do
       [] -> "No user-facing changes.\n"
       listed -> Enum.join(listed, "\n")
     end
   end
+
+  # The changelog names a pull request as `(#N)`, which GitHub links and a post does not: the post, its feed and
+  # the copies made from them (dev.to, Medium) would show a bare number. Each one becomes a link to the pull
+  # request. A number already linked, `([#N](...))`, does not match, so a second pass changes nothing.
+  # The highlights are left as they are: they go to the seed block, which the author folds into the narrative.
+  defp link_pulls(text), do: Regex.replace(~r/\(#(\d+)\)/, text, "([#\\1](#{@pulls}\\1))")
 
   defp measurements(repo, newest, previous, short?) do
     found =
