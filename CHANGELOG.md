@@ -3,6 +3,25 @@
 Every release of Malachi, newest first. The release workflow writes each section from
 `scripts/release-notes.sh --changes-only` in the commit that bumps the version.
 
+## v0.29.1 (2026-12-04)
+
+### Fixes
+
+- heal honors topic placement policy (#414)
+- **cluster:** start a rebalanced vnode member before announcing it (#412)
+- grouped reply waits for primary durability (#411)
+- segment already exists on ensure active (#416)
+- fence rebalance member changes (#419)
+- heal tick survives membership timeout (#418)
+
+### Dependencies
+
+- **deps:** bump yaml_elixir to 2.13.0
+
+### Other
+
+- release branch flow (#408)
+
 ## v0.29.0 (2026-12-02)
 
 ### Features
