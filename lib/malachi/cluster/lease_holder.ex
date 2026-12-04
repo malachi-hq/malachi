@@ -39,9 +39,12 @@ defmodule Malachi.Cluster.LeaseHolder do
 
   Every read also checks the clock. A lease counts as held only until `:renew_deadline_ms` after the
   last successful renewal was **sent**, not after its reply came back: the lease store dates the renewal
-  when it receives it, which is after it was sent, so the send time is a bound the store's own expiry
-  can never precede. Dating it from the reply instead would let a renewal that took five seconds to
-  answer eat five seconds of the margin between the renew deadline and the lease's expiry. The holder
+  when it receives it, which is after it was sent, so with the lease cluster's clocks in step (the NTP
+  assumption above) the send time is a bound the store's own expiry never precedes. The store dates it on
+  the wall clock of whichever node leads the lease cluster, so a leader whose clock runs ahead of the
+  others by more than the margin between the renew deadline and the lease's duration can expire the lease
+  while this holder still counts it as held. Dating it from the reply instead would let a renewal that
+  took five seconds to answer eat five seconds of that margin. The holder
   itself still notices a lapse only on its next tick, but a read never answers past that bound.
   """
 

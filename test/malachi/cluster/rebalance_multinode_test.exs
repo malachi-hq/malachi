@@ -238,7 +238,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     end
 
     plan = [%{vnode_id: vnode, add: [node_d], remove: [node_c]}]
-    commit = Task.async(fn -> Rebalance.apply_plan(plan, add, remove, lease) end)
+    commit = Task.async(fn -> Rebalance.apply_plan(plan, add, remove, lease, 1) end)
 
     assert_receive {:starting, starter}, 5_000
     # another node holds the lease now, and this holder's next renewal hears it
@@ -261,7 +261,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
       Rebalance.ra_add_member(vnode_id, node, [node_a, node_b, node_c], budget: budget)
     end
 
-    assert Rebalance.apply_plan(plan, add_now, remove, lease) == {:ok, [vnode]}
+    assert Rebalance.apply_plan(plan, add_now, remove, lease, 2) == {:ok, [vnode]}
     assert Enum.sort(members(vnode, node_a)) == Enum.sort([{vnode, node_a}, {vnode, node_b}, {vnode, node_d}])
     assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
   end

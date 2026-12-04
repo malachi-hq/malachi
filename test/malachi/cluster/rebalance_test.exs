@@ -84,7 +84,7 @@ defmodule Malachi.Cluster.RebalanceTest do
         %{vnode_id: :vn_1, add: [:e@h], remove: [:b@h]}
       ]
 
-      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), held()) ==
+      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), held(), 1) ==
                {:ok, [:vn_0, :vn_1]}
     end
 
@@ -99,7 +99,7 @@ defmodule Malachi.Cluster.RebalanceTest do
 
       add = recorder(log, :add, %{e@h: {:error, :boom}})
 
-      assert Rebalance.apply_plan(plan, add, recorder(log, :remove), held()) ==
+      assert Rebalance.apply_plan(plan, add, recorder(log, :remove), held(), 1) ==
                {:error, {[:vn_0], {:add, :vn_1, :e@h, :boom}}}
 
       # vn_2 was never touched
@@ -111,9 +111,23 @@ defmodule Malachi.Cluster.RebalanceTest do
       plan = [%{vnode_id: :vn_0, add: [:d@h], remove: [:a@h]}]
 
       for not_held <- [fn -> :error end, fn -> {:ok, 1, 0} end] do
-        assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), not_held) ==
+        assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), not_held, 1) ==
                  {:error, :not_leader}
       end
+
+      assert calls(log) == []
+    end
+
+    test "refuses a plan computed under another token than the lease is held at now" do
+      {:ok, log} = Agent.start_link(fn -> [] end)
+      plan = [%{vnode_id: :vn_0, add: [:d@h], remove: [:a@h]}]
+
+      # computed at fence 1; the lease was lost and taken back since, so another holder may have moved
+      # members in between and the plan's removes would act on a membership that is gone
+      reacquired = fn -> {:ok, 2, 8_000} end
+
+      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), reacquired, 1) ==
+               {:error, :not_leader}
 
       assert calls(log) == []
     end
@@ -128,7 +142,7 @@ defmodule Malachi.Cluster.RebalanceTest do
         %{vnode_id: :vn_1, add: [:e@h], remove: [:b@h]}
       ]
 
-      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), lease) ==
+      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), lease, 1) ==
                {:error, {[:vn_0], {:lost_lease, {:add, :vn_1, :e@h}}}}
 
       # vn_1 was never touched once the lease was lost
@@ -149,7 +163,7 @@ defmodule Malachi.Cluster.RebalanceTest do
 
       plan = [%{vnode_id: :vn_0, add: [:d@h], remove: [:a@h]}]
 
-      assert Rebalance.apply_plan(plan, add, recorder(log, :remove), lease) ==
+      assert Rebalance.apply_plan(plan, add, recorder(log, :remove), lease, 1) ==
                {:error, {[], {:lost_lease, {:remove, :vn_0, :a@h}}}}
 
       # nothing is undone: the vnode keeps the member it gained, and the remove waits for the next holder
@@ -162,7 +176,7 @@ defmodule Malachi.Cluster.RebalanceTest do
       lease = lease_answering([{:ok, 1, 8_000}, {:ok, 2, 8_000}])
       plan = [%{vnode_id: :vn_0, add: [:d@h], remove: []}]
 
-      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), lease) ==
+      assert Rebalance.apply_plan(plan, recorder(log, :add), recorder(log, :remove), lease, 1) ==
                {:error, {[], {:lost_lease, {:add, :vn_0, :d@h}}}}
 
       assert calls(log) == []
@@ -172,7 +186,7 @@ defmodule Malachi.Cluster.RebalanceTest do
       plan = [%{vnode_id: :vn_0, add: [:d@h], remove: [:a@h]}]
       add = fn _vnode_id, _node, _budget -> {:error, :lease_expired} end
 
-      assert Rebalance.apply_plan(plan, add, fn _, _, _ -> flunk("must not remove") end, held()) ==
+      assert Rebalance.apply_plan(plan, add, fn _, _, _ -> flunk("must not remove") end, held(), 1) ==
                {:error, {[], {:lost_lease, {:add, :vn_0, :d@h}}}}
     end
 
@@ -186,7 +200,7 @@ defmodule Malachi.Cluster.RebalanceTest do
       end
 
       plan = [%{vnode_id: :vn_0, add: [:d@h], remove: []}]
-      assert Rebalance.apply_plan(plan, add, fn _, _, _ -> :ok end, lease) == {:ok, [:vn_0]}
+      assert Rebalance.apply_plan(plan, add, fn _, _, _ -> :ok end, lease, 3) == {:ok, [:vn_0]}
       assert_received {:budget_reads, {:ok, 6_000}, :expired}
     end
   end
@@ -384,12 +398,16 @@ defmodule Malachi.Cluster.RebalanceTest do
     end
 
     test "a join refused while an earlier change settles is retried for at most five seconds" do
-      started = System.monotonic_time(:millisecond)
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
 
-      assert adding(fn -> :ok end, fn -> {:error, :cluster_change_not_permitted} end) ==
-               {:error, :cluster_change_not_permitted}
+      refused = fn ->
+        Agent.update(attempts, &(&1 + 1))
+        {:error, :cluster_change_not_permitted}
+      end
 
-      assert (System.monotonic_time(:millisecond) - started) in 5_000..7_000
+      assert adding(fn -> :ok end, refused) == {:error, :cluster_change_not_permitted}
+      # the first send, then one retry every 100 ms over the five seconds
+      assert Agent.get(attempts, & &1) == 51
     end
 
     test "a vnode with no members to ask answers an error rather than crashing" do

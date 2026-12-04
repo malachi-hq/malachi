@@ -836,13 +836,8 @@ defmodule Malachi.Application do
     opts = [
       name: @log_rebalance_coordinator,
       plan_fun: fn -> live_rebalance_plan(current_vnode_configs(), members_of, alive_nodes(), rf, place_opts) end,
-      # the budget is read again inside each op, after the membership read, right before ra is asked
-      add_member: fn vnode_id, node, budget ->
-        rebalance_op(members_of, vnode_id, &Rebalance.ra_add_member(vnode_id, node, &1, budget: budget))
-      end,
-      remove_member: fn vnode_id, node, budget ->
-        rebalance_op(members_of, vnode_id, &Rebalance.ra_remove_member(vnode_id, node, &1, budget: budget))
-      end,
+      add_member: rebalance_member_op(nodes, &Rebalance.ra_add_member/4),
+      remove_member: rebalance_member_op(nodes, &Rebalance.ra_remove_member/4),
       lease: fn -> LeaseHolder.lease_deadline(@log_lease_holder) end
     ]
 
@@ -865,22 +860,61 @@ defmodule Malachi.Application do
     end
   end
 
-  defp rebalance_op(members_of, vnode_id, op) do
-    with {:ok, members} <- members_of.(vnode_id), do: op.(members)
+  # How long a rebalance step waits on one entry node for its vnode's membership, ra's own default, before
+  # what remains of the step's budget shortens it.
+  @rebalance_members_timeout_ms 5_000
+
+  @doc """
+  A rebalance member op (`t:Malachi.Cluster.Rebalance.member_op/0`) for `op`, `Rebalance.ra_add_member/4`
+  or `Rebalance.ra_remove_member/4`: it reads the vnode's current members through `nodes`, then runs `op`
+  over them with the step's budget, which bounds every request `op` sends.
+
+  The membership read is bounded by the same budget: each entry node is asked with what remains of it as
+  the timeout, and no node is asked once it has expired, which answers `{:error, :lease_expired}` as `op`
+  itself would. `member_nodes` (`(server_id, timeout) -> {:ok, nodes} | :error`, default `:ra.members/2`)
+  is the read.
+  """
+  @spec rebalance_member_op(
+          [node()],
+          (atom(), node(), [node()], keyword() -> :ok | {:error, term()}),
+          (RaCluster.server_id(), timeout() -> {:ok, [node()]} | :error)
+        ) :: Rebalance.member_op()
+  def rebalance_member_op(nodes, op, member_nodes \\ &ra_member_nodes/2) do
+    fn vnode_id, node, budget ->
+      members_fun = fn entry ->
+        with {:ok, timeout} <- Rebalance.request_timeout(budget, @rebalance_members_timeout_ms) do
+          member_nodes.({vnode_id, entry}, timeout)
+        end
+      end
+
+      case try_members(nodes, members_fun) do
+        {:ok, members} -> op.(vnode_id, node, members, budget: budget)
+        {:error, :unreachable} -> unreachable_or_expired(budget)
+      end
+    end
+  end
+
+  # No entry node answered: because the budget ran out before every one could be asked, or because none
+  # could be reached in time.
+  defp unreachable_or_expired(budget) do
+    case Rebalance.request_timeout(budget, @rebalance_members_timeout_ms) do
+      {:ok, _timeout} -> {:error, :unreachable}
+      {:error, :lease_expired} = expired -> expired
+    end
   end
 
   @doc """
   Tries each node in `nodes` as an entry point, returning the first `{:ok, members}` from `members_fun`
-  (`node -> {:ok, members} | :error`), or `{:error, :unreachable}` if none answers, how the rebalancing
+  (`node -> {:ok, members} | :error | {:error, reason}`), or `{:error, :unreachable}` if none answers, how the rebalancing
   coordinator finds a live member of a vnode it may not host locally. Pure given `members_fun`.
   """
-  @spec try_members([node()], (node() -> {:ok, [node()]} | :error)) ::
+  @spec try_members([node()], (node() -> {:ok, [node()]} | :error | {:error, term()})) ::
           {:ok, [node()]} | {:error, :unreachable}
   def try_members(nodes, members_fun) do
     Enum.find_value(nodes, {:error, :unreachable}, fn node ->
       case members_fun.(node) do
         {:ok, _members} = ok -> ok
-        :error -> false
+        _unreadable -> false
       end
     end)
   end
@@ -1896,7 +1930,7 @@ defmodule Malachi.Application do
   over `alive_nodes` (the live members), for the **readable** vnodes only, so an unreachable vnode is
   neither planned for nor recomputed. `rf`/`place_opts` are the replication factor and spread options.
   Reads the world through the `members_of` seam (real: `:ra.members`); pure otherwise. The result feeds
-  `Malachi.Cluster.Rebalance.apply_plan/4` (the commit), run under the lease.
+  `Malachi.Cluster.Rebalance.apply_plan/5` (the commit), run under the lease.
   """
   @spec live_rebalance_plan(
           [{atom(), non_neg_integer()}],

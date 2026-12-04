@@ -15,16 +15,20 @@ defmodule Malachi.Cluster.Rebalance do
 
   Only the lease holder commits a plan, and a member change cannot be refused by a store the way a ring
   write is (`Malachi.Cluster.Ring`): ra orders two holders' membership changes but refuses neither. So the
-  run is bounded in time instead. `apply_plan/4` takes the lease's fencing token when it starts, and
-  hands every step a `t:budget/0` that answers how long the run may still act: `:expired` once the lease
-  is no longer held at that same token, or its renew deadline has passed
+  run is bounded in time instead. `apply_plan/5` runs a plan under the fencing token it was computed
+  under, and hands every step a `t:budget/0` that answers how long the run may still act: `:expired` once
+  the lease is no longer held at that same token, or its renew deadline has passed
   (`Malachi.Cluster.LeaseHolder.lease_deadline/1`). The budget is read before every step and before every
-  ra request inside one (the start, each join or leave sent, each retry), and every request is bounded
-  by what remains of it, never by more than the request's own default.
+  request a step sends to ra (the start, each join or leave, each retry), and each of those requests is
+  given what remains of it as its timeout, never more than the request's own default.
 
-  What stays open is the tail of the last request sent: one join or leave appended before the deadline
-  may still commit after it. The renew deadline sits five seconds before the lease's expiry for that
-  margin. Closing it entirely would take a fenced admission of the change itself.
+  What stays open is the tail of the last request sent. A timeout bounds each call to ra, not the request:
+  ra follows a redirect to the leader with a fresh timeout of the same length, and a request that timed
+  out may already sit with the leader, which appends it anyway. So one join or leave sent before the
+  deadline can be appended, and commit, after it, while the lease runs out. The margin for that tail is
+  the gap between the lease's duration and its renew deadline, five seconds with the default settings,
+  and nothing guarantees the tail fits in it. Closing it would take a fenced admission of the change
+  itself.
 
   A holder that runs out stops where it is and undoes nothing, since undoing is itself a member change
   made without the lease. Adds come before removes, so a change cut short leaves its vnode with an extra
@@ -32,6 +36,7 @@ defmodule Malachi.Cluster.Rebalance do
   """
 
   alias Malachi.Cluster.MetadataMachine
+  alias Malachi.Cluster.RaCluster
 
   @system :default
   @machine {:module, MetadataMachine, %{}}
@@ -41,12 +46,6 @@ defmodule Malachi.Cluster.Rebalance do
   @membership_timeout_ms 5_000
   @change_retry_ms 5_000
   @change_retry_sleep_ms 100
-  # The errors ra moves on to the next member for. A leave does not move on for `:system_not_started`:
-  # the leave-and-delete also answers it when the leave committed and only the delete found no ra system on
-  # the member's node (`after_committed_leave/1`), and sending that leave again elsewhere would be heard
-  # as `not_member`.
-  @join_moves_on [:noproc, :nodedown, :shutdown, :system_not_started]
-  @leave_moves_on [:noproc, :nodedown, :shutdown]
 
   @type change :: %{vnode_id: atom(), add: [node()], remove: [node()]}
   @type step :: :add | :remove
@@ -80,20 +79,20 @@ defmodule Malachi.Cluster.Rebalance do
   end
 
   @doc """
-  Applies a whole plan one change at a time, fail-fast, fenced by `lease` (see "Fenced by the lease").
-  Returns `{:ok, applied_vnode_ids}`, `{:error, {applied_vnode_ids, failure}}`, or
-  `{:error, :not_leader}` when this node does not hold the lease to begin with; idempotent, so re-running
-  resumes.
+  Applies a whole plan one change at a time, fail-fast, fenced by `lease` at `fence`, the token the plan
+  was computed under (see "Fenced by the lease"). Returns `{:ok, applied_vnode_ids}`,
+  `{:error, {applied_vnode_ids, failure}}`, or `{:error, :not_leader}` when this node does not hold the
+  lease at that token to begin with: a plan computed before a gap in which another holder may have moved
+  members describes a membership that may no longer exist. Idempotent, so re-running resumes.
   """
-  @spec apply_plan([change()], member_op(), member_op(), lease()) ::
+  @spec apply_plan([change()], member_op(), member_op(), lease(), non_neg_integer()) ::
           {:ok, [atom()]} | {:error, {[atom()], failure()}} | {:error, :not_leader}
-  def apply_plan(plan, add_member, remove_member, lease) do
-    case lease.() do
-      {:ok, fence, remaining_ms} when remaining_ms > 0 ->
-        do_apply_plan(plan, add_member, remove_member, fenced_budget(lease, fence), [])
+  def apply_plan(plan, add_member, remove_member, lease, fence) do
+    budget = fenced_budget(lease, fence)
 
-      _not_held ->
-        {:error, :not_leader}
+    case budget.() do
+      {:ok, _remaining_ms} -> do_apply_plan(plan, add_member, remove_member, budget, [])
+      :expired -> {:error, :not_leader}
     end
   end
 
@@ -138,8 +137,13 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  # A request's bound: its own default, or what remains of the budget when that is shorter.
-  defp request_timeout(budget, default_ms) do
+  @doc """
+  The timeout for one request a step sends: `default_ms`, or what remains of `budget` when that is
+  shorter, or `{:error, :lease_expired}` once it has expired. For a step's seams that read before they
+  act, so the read is bounded like the act.
+  """
+  @spec request_timeout(budget(), pos_integer()) :: {:ok, pos_integer()} | {:error, :lease_expired}
+  def request_timeout(budget, default_ms) do
     case budget.() do
       {:ok, :infinity} -> {:ok, default_ms}
       {:ok, remaining_ms} -> {:ok, min(default_ms, remaining_ms)}
@@ -150,7 +154,7 @@ defmodule Malachi.Cluster.Rebalance do
   defp unbounded, do: {:ok, :infinity}
 
   @doc """
-  Adds `new_node` to vnode `vnode_id`'s ra cluster (the real `add_member` seam `apply_plan/4` uses in
+  Adds `new_node` to vnode `vnode_id`'s ra cluster (the real `add_member` seam `apply_plan/5` uses in
   production): starts the ra server on `new_node` (via `:erpc`, as a member of the existing cluster) and
   only then adds it to the consensus, routing the change through `current_members` (any of them reaches
   the leader). **Idempotent**. An already-running server or already-present member counts as `:ok`. On
@@ -195,7 +199,7 @@ defmodule Malachi.Cluster.Rebalance do
     with {:ok, timeout} <- request_timeout(budget, start_timeout_ms),
          :ok <- start_member(erpc, new_server, server_ids, timeout) do
       change_membership(budget, fn ->
-        one_member_at_a_time(server_ids, budget, &join.(&1, new_server, &2), @join_moves_on)
+        one_member_at_a_time(server_ids, budget, &join.(&1, new_server, &2), join_moves_on())
       end)
     end
   end
@@ -231,7 +235,7 @@ defmodule Malachi.Cluster.Rebalance do
     target = {vnode_id, leaving_node}
 
     change_membership(budget, fn ->
-      one_member_at_a_time(server_ids, budget, &leave_then_delete(leave, stop, &1, target, &2), @leave_moves_on)
+      one_member_at_a_time(server_ids, budget, &leave_then_delete(leave, stop, &1, target, &2), leave_moves_on())
     end)
   end
 
@@ -327,6 +331,17 @@ defmodule Malachi.Cluster.Rebalance do
   # the same given the whole list, but with its full timeout for every member it tries: with three members
   # a join could then be sent twice more after the budget had run out. Here the budget is read before
   # each one, so nothing is sent once it has expired.
+  #
+  # The errors that move on are `Malachi.Cluster.RaCluster`'s, the answers of a member that could not take
+  # the request. Unlike `RaCluster`, a timeout moves on here too, as it does in ra: a membership change sent
+  # twice is refused or heard as already done (`change_membership/3`), never applied twice.
+  defp join_moves_on, do: RaCluster.unreached_errors()
+
+  # A leave does not move on for `:system_not_started`: the leave-and-delete also answers it when the leave
+  # committed and only the delete found no ra system on the member's node (`after_committed_leave/1`), and
+  # sending that leave again elsewhere would be heard as `not_member`.
+  defp leave_moves_on, do: RaCluster.unreached_errors() -- [:system_not_started]
+
   defp one_member_at_a_time([], _budget, _request, _move_on), do: {:error, :no_members}
 
   defp one_member_at_a_time([server_id | rest], budget, request, move_on) do

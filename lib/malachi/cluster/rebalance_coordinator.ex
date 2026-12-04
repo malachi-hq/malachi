@@ -10,12 +10,12 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
     * `:plan_fun` - `(-> plan)`, the current rebalancing plan (wired to `Malachi.Application.live_rebalance_plan/5`);
     * `:add_member` / `:remove_member` - the `Malachi.Cluster.Rebalance` member ops (wired to `ra_*`);
     * `:lease` - `Rebalance.lease()`, the lease with its fencing token and how long it still counts as
-      held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` passes it to `Rebalance.apply_plan/4`,
-      which refuses unless this node holds the lease and stops the run at the first step it no longer
-      does, under the token it started with.
+      held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` takes the token before it computes the
+      plan, and `Rebalance.apply_plan/5` runs that plan only under that same token, stopping at the first
+      step where this node no longer holds it.
     * `:name` - optional registered name.
 
-  `commit/1` returns `Rebalance.apply_plan/4`'s result: `{:ok, applied}`, `{:error, {applied, failure}}`
+  `commit/1` returns `Rebalance.apply_plan/5`'s result: `{:ok, applied}`, `{:error, {applied, failure}}`
   (with `{:lost_lease, step}` as the failure when the lease ran out mid-commit), or `{:error, :not_leader}`
   when this node does not hold the lease.
   """
@@ -36,7 +36,7 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
   @doc """
   Commits the current plan under the lease: refuses with `{:error, :not_leader}` unless this node holds
-  the lease, otherwise runs `Rebalance.apply_plan/4` fail-fast. May take a while (it moves vnodes), so it
+  the lease, otherwise runs `Rebalance.apply_plan/5` fail-fast. May take a while (it moves vnodes), so it
   uses an infinite call timeout and serializes with other commits.
   """
   @spec commit(GenServer.server()) ::
@@ -64,8 +64,9 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   def handle_call(:commit, _from, state) do
     reply =
       case state.lease.() do
-        {:ok, _fence, _remaining_ms} ->
-          Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.lease)
+        # the plan is fenced by the token it was computed under, read before it is computed
+        {:ok, fence, _remaining_ms} ->
+          Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.lease, fence)
 
         # not computing a plan this node may not apply
         :error ->

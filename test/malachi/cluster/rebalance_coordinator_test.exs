@@ -62,6 +62,24 @@ defmodule Malachi.Cluster.RebalanceCoordinatorTest do
     refute_received {:remove, _, _}
   end
 
+  test "commit/1 refuses a plan once the lease has changed token since the plan was computed" do
+    # the lease is read at fence 1 before the plan; by the time the plan is computed it is held at fence 2,
+    # after a gap in which another holder may have moved members
+    {:ok, reads} = Agent.start_link(fn -> [{:ok, 1, 8_000}, {:ok, 2, 8_000}] end)
+
+    lease = fn ->
+      Agent.get_and_update(reads, fn
+        [last] -> {last, [last]}
+        [next | rest] -> {next, rest}
+      end)
+    end
+
+    coordinator = start(lease: lease)
+    assert Coordinator.commit(coordinator) == {:error, :not_leader}
+    refute_received {:add, _, _}
+    refute_received {:remove, _, _}
+  end
+
   test "commit/1 surfaces a failed change fail-fast" do
     coordinator = start(add_member: fn _vnode_id, _node, _budget -> {:error, :boom} end)
     assert Coordinator.commit(coordinator) == {:error, {[], {:add, :vn_0, :d@h, :boom}}}

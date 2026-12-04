@@ -34,6 +34,20 @@ defmodule Malachi.Cluster.LeaseHolderTest do
     assert_received {:acquired, 1}
   end
 
+  test "the lease is published before on_acquired runs, so work it starts finds the lease held" do
+    {:ok, renew} = Agent.start_link(fn -> {:ok, 6} end)
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+    test_pid = self()
+    name = :"lease_holder_#{System.unique_integer([:positive])}"
+
+    # in production on_acquired casts the split coordinator, which reads the lease to reconcile a split
+    on_acquired = fn fence -> send(test_pid, {:acquired_sees, fence, LeaseHolder.lease(name)}) end
+    holder = start_holder(renew, clock, name: name, on_acquired: on_acquired)
+
+    assert LeaseHolder.tick_now(holder) == {:leader, 6}
+    assert_received {:acquired_sees, 6, {:ok, 6}}
+  end
+
   test "a follower that cannot acquire the lease stays a follower" do
     {:ok, renew} = Agent.start_link(fn -> {:error, :held} end)
     {:ok, clock} = Agent.start_link(fn -> 0 end)
