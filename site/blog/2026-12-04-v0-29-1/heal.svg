@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="Healing refills the lost replica under the topic's placement policy">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="38" font-weight="600" fill="#ffffff" text-anchor="start">Healing follows the topic's placement</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">A topic spreads each segment's replicas across zones. The node holding the zone c replica is lost.</text>
+<rect x="60" y="165" width="520" height="440" rx="14" fill="#121a3d" stroke="#ff6b81" stroke-width="2"/>
+<text x="90" y="209" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.0</text>
+<rect x="90" y="235" width="145" height="250" rx="12" fill="#0a0e27" stroke="#2a3566" stroke-width="2"/>
+<text x="162" y="265" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">zone a</text>
+<rect x="105" y="290" width="115" height="80" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="162" y="324" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">a1</text>
+<text x="162" y="352" font-size="16" font-weight="600" fill="#3ddc97" text-anchor="middle">replica</text>
+<rect x="105" y="385" width="115" height="80" rx="10" fill="#121a3d" stroke="#ffb454" stroke-width="2"/>
+<text x="162" y="419" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">a2</text>
+<text x="162" y="447" font-size="16" font-weight="600" fill="#ffb454" text-anchor="middle">new replica</text>
+<rect x="250" y="235" width="145" height="250" rx="12" fill="#0a0e27" stroke="#2a3566" stroke-width="2"/>
+<text x="322" y="265" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">zone b</text>
+<rect x="265" y="290" width="115" height="80" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="322" y="324" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">b1</text>
+<text x="322" y="352" font-size="16" font-weight="600" fill="#3ddc97" text-anchor="middle">replica</text>
+<rect x="265" y="385" width="115" height="80" rx="10" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<text x="322" y="419" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">b2</text>
+<rect x="410" y="235" width="145" height="250" rx="12" fill="#0a0e27" stroke="#2a3566" stroke-width="2"/>
+<text x="482" y="265" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">zone c</text>
+<rect x="425" y="290" width="115" height="80" rx="10" fill="#121a3d" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="482" y="324" font-size="22" font-weight="600" fill="#8b96c4" text-anchor="middle">c1</text>
+<text x="482" y="352" font-size="16" font-weight="600" fill="#8b96c4" text-anchor="middle">lost</text>
+<rect x="425" y="385" width="115" height="80" rx="10" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<text x="482" y="419" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">c2</text>
+<text x="90" y="530" font-size="20" font-weight="600" fill="#ffffff" text-anchor="start">Placed by the cluster-wide spread rule only:</text>
+<text x="90" y="565" font-size="20" font-weight="600" fill="#ffb454" text-anchor="start">the topic's zone policy is not applied</text>
+<rect x="620" y="165" width="520" height="440" rx="14" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="650" y="209" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.1</text>
+<rect x="650" y="235" width="145" height="250" rx="12" fill="#0a0e27" stroke="#2a3566" stroke-width="2"/>
+<text x="722" y="265" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">zone a</text>
+<rect x="665" y="290" width="115" height="80" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="722" y="324" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">a1</text>
+<text x="722" y="352" font-size="16" font-weight="600" fill="#3ddc97" text-anchor="middle">replica</text>
+<rect x="665" y="385" width="115" height="80" rx="10" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<text x="722" y="419" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">a2</text>
+<rect x="810" y="235" width="145" height="250" rx="12" fill="#0a0e27" stroke="#2a3566" stroke-width="2"/>
+<text x="882" y="265" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">zone b</text>
+<rect x="825" y="290" width="115" height="80" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="882" y="324" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">b1</text>
+<text x="882" y="352" font-size="16" font-weight="600" fill="#3ddc97" text-anchor="middle">replica</text>
+<rect x="825" y="385" width="115" height="80" rx="10" fill="#121a3d" stroke="#2a3566" stroke-width="2"/>
+<text x="882" y="419" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">b2</text>
+<rect x="970" y="235" width="145" height="250" rx="12" fill="#0a0e27" stroke="#2a3566" stroke-width="2"/>
+<text x="1042" y="265" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">zone c</text>
+<rect x="985" y="290" width="115" height="80" rx="10" fill="#121a3d" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="1042" y="324" font-size="22" font-weight="600" fill="#8b96c4" text-anchor="middle">c1</text>
+<text x="1042" y="352" font-size="16" font-weight="600" fill="#8b96c4" text-anchor="middle">lost</text>
+<rect x="985" y="385" width="115" height="80" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="1042" y="419" font-size="22" font-weight="600" fill="#ffffff" text-anchor="middle">c2</text>
+<text x="1042" y="447" font-size="16" font-weight="600" fill="#3ddc97" text-anchor="middle">new replica</text>
+<text x="650" y="530" font-size="20" font-weight="600" fill="#ffffff" text-anchor="start">The live replicas stay, only the lost slot is refilled,</text>
+<text x="650" y="565" font-size="20" font-weight="600" fill="#3ddc97" text-anchor="start">from the zone the set covers least</text>
+<text x="60" y="650" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">Example: the topic spreads by zone, and the brokers' zone is one of their attributes.</text>
+</g>
+</svg>
