@@ -238,7 +238,9 @@ defmodule Malachi.Test.UpgradeChaosCase do
   #                       build carries the heal coordinator's :metadata call timing out; old_keyerror: node 2's
   #                       first OLD log carries a KeyError, a known tag in a shape it cannot read;
   #                       old_apply_heal_timeout: node 2's first OLD log carries the heal coordinator's
-  #                       {:apply_heal, ...} call timing out
+  #                       {:apply_heal, ...} call timing out; old_membership_timeout / new_membership_timeout:
+  #                       node 2's first log from that build carries the heal coordinator's :alive_members
+  #                       call to the membership server timing out
   #   STUB_CACHE_NOTE     what node 3's broker cache holds as the canary note (default nil)
   #   STUB_BUILD_FAILS    old or new: that image does not build
   #   STUB_SPLIT          refused: the reshard is refused
@@ -398,6 +400,13 @@ defmodule Malachi.Test.UpgradeChaosCase do
               touch "$STUB_LOG.crashed"
               echo "12:00:00.000 [error] GenServer Malachi.LogHealer terminating"
               echo "** (stop) exited in: GenServer.call(Malachi.LogBroker, {:apply_heal, [{:set_segment_replicas, {{\"t\", 0}, 0}, []}]}, 5000)"
+              echo "    ** (EXIT) time out"
+            fi ;;
+          old_membership_timeout | new_membership_timeout)
+            if [ "$2" = malachi-cluster-2 ] && [ "${running##*:}" = "${STUB_CRASH%_membership_timeout}" ] && [ ! -f "$STUB_LOG.crashed" ]; then
+              touch "$STUB_LOG.crashed"
+              echo "12:00:00.000 [error] GenServer #PID<0.2896.0> terminating"
+              echo "** (stop) exited in: GenServer.call(Malachi.LogMembership, :alive_members, 5000)"
               echo "    ** (EXIT) time out"
             fi ;;
         esac ;;

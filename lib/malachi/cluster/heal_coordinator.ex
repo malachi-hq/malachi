@@ -9,7 +9,8 @@ defmodule Malachi.Cluster.HealCoordinator do
   later without change:
 
     * `:live_brokers` - `(-> [broker])`, the currently alive broker set (e.g. from
-      `Malachi.Cluster.MembershipServer.alive_members/1`);
+      `Malachi.Cluster.MembershipServer.alive_members/1`). A read that exits (the server did not answer in
+      time) skips the pass, as a `:metadata_source` that exits does, and is logged once per cause;
     * `:metadata_source` - `(-> Malachi.Metadata.t())`, the current metadata;
     * `:apply_command` - `(Malachi.Metadata.command() -> any)`, applies a `:set_segment_replicas`
       command to the control plane;
@@ -255,19 +256,30 @@ defmodule Malachi.Cluster.HealCoordinator do
   # nothing an operator could act on. Only the node-wide coordinator's source can exit (a call to the
   # broker): a vnode's answers an empty metadata when its group cannot be read
   # (`Malachi.Application.vnode_metadata_source/1`), and that pass finds nothing to do.
+  #
+  # The live broker set is read the same way, for the same reason. It comes from the membership server, which
+  # can stay silent past its call's timeout while a peer leaves or rejoins (met in the rolling upgrade drill,
+  # on a node that was neither restarting nor partitioned). A pass with no live set does not act, as one with
+  # no metadata does not: the liveness every probe, fence and seal below is judged against is exactly what it
+  # could not read. Only the node-wide coordinator's `leader?` gate reads the membership server (and takes a
+  # silent one as "not the leader"), so there this read meets silence only when it starts between the gate and
+  # the read. A vnode's coordinator is gated on leading its ra group, which never asks the membership server,
+  # so for it this is the only membership read of the pass, and every tick of a silence is skipped here.
   defp run(state) do
-    case PeriodicWorker.ask(state.metadata_source) do
-      {:ok, metadata} ->
-        run(state, metadata)
-
-      {:error, reason} ->
-        {%{applied: [], below_min_domains: [], failed: [], repaired: []},
-         PeriodicWorker.skip(state, :heal_metadata_unavailable, reason)}
+    with {:metadata, {:ok, metadata}} <- {:metadata, PeriodicWorker.ask(state.metadata_source)},
+         {:membership, {:ok, live}} <- {:membership, PeriodicWorker.ask(state.live_brokers)} do
+      run(state, metadata, live)
+    else
+      {:metadata, {:error, reason}} -> skipped(state, :heal_metadata_unavailable, reason)
+      {:membership, {:error, reason}} -> skipped(state, :heal_membership_unavailable, reason)
     end
   end
 
-  defp run(state, metadata) do
-    live = state.live_brokers.()
+  defp skipped(state, message, reason) do
+    {%{applied: [], below_min_domains: [], failed: [], repaired: []}, PeriodicWorker.skip(state, message, reason)}
+  end
+
+  defp run(state, metadata, live) do
     now_ms = System.system_time(:millisecond)
 
     # Asked first, because both halves below act on it: a failed copy of an active segment is a failover
@@ -315,7 +327,7 @@ defmodule Malachi.Cluster.HealCoordinator do
   # broker. A command that timed out may still have landed, which is why what follows re-reads the control
   # plane rather than trusting this list.
   #
-  # Seals are handed over first (`run/2`), because this pass has already fenced their replicas. A heal command
+  # Seals are handed over first (`run/3`), because this pass has already fenced their replicas. A heal command
   # or an orphan seal that did not land is planned again by the next pass, but a failover seal is planned only
   # while its reason lasts: its primary dead, a copy latched as failed in storage, or its live replicas below
   # the acknowledgement quorum. One that did not land, whose reason is gone by the next pass (the primary
