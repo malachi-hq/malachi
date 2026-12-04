@@ -61,6 +61,42 @@ defmodule Malachi.Cluster.ReplicaTrackerTest do
     end
   end
 
+  describe "acked?/3" do
+    setup do
+      {:ok, tracker} = ReplicaTracker.ack(ReplicaTracker.new([:a, :b, :c]), :a, 5)
+      %{tracker: tracker}
+    end
+
+    test "is true at and below the broker's acked offset, false above it", %{tracker: tracker} do
+      assert ReplicaTracker.acked?(tracker, :a, 0)
+      assert ReplicaTracker.acked?(tracker, :a, 4)
+      assert ReplicaTracker.acked?(tracker, :a, 5)
+      refute ReplicaTracker.acked?(tracker, :a, 6)
+    end
+
+    test "is false for a replica that has acked nothing, even at offset 0", %{tracker: tracker} do
+      refute ReplicaTracker.acked?(tracker, :b, 0)
+    end
+
+    test "is false for a broker outside the replica set", %{tracker: tracker} do
+      refute ReplicaTracker.acked?(tracker, :z, 0)
+    end
+
+    test "ignores the quorum: a lone ack is acked but not committed", %{tracker: tracker} do
+      assert ReplicaTracker.acked?(tracker, :a, 5)
+      refute ReplicaTracker.committed?(tracker, 5)
+    end
+
+    test "a stale ack does not take an acked offset back", %{tracker: tracker} do
+      {:ok, tracker} = ReplicaTracker.ack(tracker, :a, 2)
+      assert ReplicaTracker.acked?(tracker, :a, 5)
+    end
+
+    test "rejects a negative offset", %{tracker: tracker} do
+      assert_raise FunctionClauseError, fn -> ReplicaTracker.acked?(tracker, :a, -1) end
+    end
+  end
+
   describe "properties" do
     property "commit offset is the highest offset held by a quorum of replicas" do
       check all(
@@ -111,6 +147,29 @@ defmodule Malachi.Cluster.ReplicaTrackerTest do
         holders = Enum.count(replicas, fn broker -> Map.get(assignment, broker, -1) >= probe end)
 
         assert ReplicaTracker.committed?(tracker, probe) == holders >= quorum
+      end
+    end
+
+    property "acked?/3 holds right after a broker's ack, and an acked offset stays acked" do
+      check all(
+              replicas <- uniq_list_of(broker(), min_length: 1, max_length: 7),
+              acks <- list_of({member_of(replicas), offset()}, max_length: 40),
+              probe <- offset()
+            ) do
+        Enum.reduce(acks, ReplicaTracker.new(replicas), fn {broker, offset}, before ->
+          {:ok, tracker} = ReplicaTracker.ack(before, broker, offset)
+
+          # The ack just applied is reflected, and so is every offset at or below it.
+          assert ReplicaTracker.acked?(tracker, broker, offset)
+          assert ReplicaTracker.acked?(tracker, broker, min(probe, offset))
+
+          # Nothing acked before this ack is lost by it, whatever its offset.
+          for replica <- replicas, ReplicaTracker.acked?(before, replica, probe) do
+            assert ReplicaTracker.acked?(tracker, replica, probe)
+          end
+
+          tracker
+        end)
       end
     end
   end

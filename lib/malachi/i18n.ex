@@ -789,6 +789,14 @@ defmodule Malachi.I18n do
       "pt_BR" => "passagem de cura não conseguiu reparar %{count}: %{failures}",
       "en_US" => "healing pass could not repair %{count}: %{failures}"
     },
+    heal_below_min_domains: %{
+      "pt_BR" =>
+        "a passagem de cura planejou %{count} comando(s) de cura cujo conjunto fica abaixo do mínimo de " <>
+          "domínios de falha: as réplicas que sobraram e os brokers livres não o alcançam (primeiros: %{sample})",
+      "en_US" =>
+        "the healing pass planned %{count} heal command(s) whose replica set spans fewer than the minimum " <>
+          "failure domains: the surviving replicas and the free brokers do not reach it (first: %{sample})"
+    },
     heal_failed_copy_replaced: %{
       "pt_BR" =>
         "%{count} cópia(s) que falharam no armazenamento foram repostas em outro broker e apagadas de onde " <>
@@ -891,6 +899,10 @@ defmodule Malachi.I18n do
     heal_metadata_unavailable: %{
       "pt_BR" => "passada de heal pulada: não foi possível ler a metadata (%{reason})",
       "en_US" => "heal pass skipped: the metadata could not be read (%{reason})"
+    },
+    heal_membership_unavailable: %{
+      "pt_BR" => "passada de heal pulada: o servidor de membership não respondeu com os brokers vivos (%{reason})",
+      "en_US" => "heal pass skipped: the membership server did not answer with the live brokers (%{reason})"
     },
     heal_commands_refused: %{
       "pt_BR" =>

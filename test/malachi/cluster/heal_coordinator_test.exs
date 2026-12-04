@@ -80,7 +80,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert Metadata.get_segment(source.(), segment_id).replica_set == new_set
 
     # the loop is closed: a second pass has nothing to do
-    assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+    assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
   end
 
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
@@ -969,7 +969,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       # Deleted on b, which is also what clears the latch there.
       assert ReplicationServer.failed_segments(b, [segment_id]) == {:ok, MapSet.new()}
-      assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+      assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
     end
 
     test "a replaced copy is not deleted while the control plane still lists it" do
@@ -1251,7 +1251,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       )
 
     UnknownMessages.assert_survives_unknown(coordinator, :heal, fn ->
-      assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+      assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
     end)
   end
 
@@ -1269,7 +1269,12 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       log =
         capture_log(fn ->
-          assert HealCoordinator.heal_now(coordinator) == %{applied: [], failed: [], repaired: []}
+          assert HealCoordinator.heal_now(coordinator) == %{
+                   below_min_domains: [],
+                   applied: [],
+                   failed: [],
+                   repaired: []
+                 }
         end)
 
       assert log =~ "heal pass skipped: the metadata could not be read"
@@ -1462,6 +1467,228 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
         0 -> source.()
         _later -> exit({:timeout, {GenServer, :call, [Malachi.LogBroker, :metadata, 5000]}})
       end
+    end
+  end
+
+  describe "healed sets below :min_domains" do
+    # `count` topics with one sealed segment each over `[source, :gone]`, all seeded on `source`.
+    defp segments_to_heal(source, count) do
+      Enum.reduce(1..count, {Metadata.new(), []}, fn n, {metadata, ids} ->
+        {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, "t#{n}", 4})
+        segment_id = {root, 0}
+        {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, segment_id, [source, :gone], 0})
+        {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, segment_id, 1, 0, 0})
+        {:ok, _last} = ReplicationServer.replicate(source, segment_id, [source], 0, records(["x"]))
+        {metadata, [segment_id | ids]}
+      end)
+      |> then(fn {metadata, ids} -> {metadata, Enum.sort(ids)} end)
+    end
+
+    test "one warning per pass names how many and at most ten of them, and heal_now hands them back" do
+      source = start_broker()
+      spare = start_broker()
+      {metadata, segment_ids} = segments_to_heal(source, 11)
+      {metadata_source, apply} = metadata_store(metadata)
+
+      # two brokers can never span three domains, so every healed set is below the target, and still applied
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [source, spare] end,
+          metadata_source: metadata_source,
+          apply_command: apply,
+          replication_factor: 2,
+          heal_opts: [min_domains: 3]
+        )
+
+      {result, log} = ExUnit.CaptureLog.with_log(fn -> HealCoordinator.heal_now(coordinator) end)
+
+      assert Enum.sort(result.below_min_domains) == segment_ids
+      assert length(result.applied) == 11
+
+      [line] = log |> String.split("\n") |> Enum.filter(&(&1 =~ "fewer than the minimum failure domains"))
+
+      assert line =~
+               "the healing pass planned 11 heal command(s) whose replica set spans fewer than the minimum failure domains"
+
+      sample = Enum.take(result.below_min_domains, 10)
+      assert line =~ "(first: #{inspect(sample)})"
+      refute line =~ inspect(List.last(result.below_min_domains))
+
+      # healed, so the next pass has nothing to report
+      {again, log} = ExUnit.CaptureLog.with_log(fn -> HealCoordinator.heal_now(coordinator) end)
+      assert again.below_min_domains == []
+      refute log =~ "fewer than the minimum failure domains"
+    end
+  end
+
+  describe "a membership server that does not answer in time" do
+    import ExUnit.CaptureLog
+
+    @membership_skip "heal pass skipped: the membership server did not answer with the live brokers"
+
+    # What the rolling upgrade drill showed, on an OLD build and on a build of this tree alike: the membership
+    # server's :alive_members call outlasted its timeout while a peer left or rejoined, and the exit took the
+    # coordinator down. A real call to a process that never answers, so the exit has the shape production sees.
+    defp silent_membership do
+      pid = spawn(fn -> receive do: (:stop -> :ok) end)
+      on_exit(fn -> send(pid, :stop) end)
+      pid
+    end
+
+    defp asking(membership, test_pid) do
+      fn ->
+        send(test_pid, :asked_membership)
+        GenServer.call(membership, :alive_members, 50)
+      end
+    end
+
+    defp count(log, fragment), do: length(String.split(log, fragment)) - 1
+
+    test "the periodic tick skips its pass and the coordinator stays up across ticks" do
+      test_pid = self()
+
+      log =
+        capture_log(fn ->
+          coordinator =
+            start_coordinator(
+              interval: 20,
+              live_brokers: asking(silent_membership(), test_pid),
+              metadata_source: fn -> Metadata.new() end,
+              apply_command: fn _ -> :ok end
+            )
+
+          ref = Process.monitor(coordinator)
+
+          for _tick <- 1..3, do: assert_receive(:asked_membership, 1_000)
+
+          refute_receive {:DOWN, ^ref, :process, _pid, _reason}, 100
+          assert Process.alive?(coordinator)
+        end)
+
+      assert count(log, @membership_skip) == 1
+    end
+
+    test "a skipped pass probes, fences, applies and settles nothing" do
+      a = start_broker()
+      # Under-replicated: a pass that read the live set would plan a heal command for it.
+      {metadata, _segment_id} = sealed_segment([a, :b, :c], a, ["x", "y", "z"])
+      test_pid = self()
+      # Reports the call to the test, then answers as the seam would.
+      told = fn message, answer ->
+        send(test_pid, message)
+        answer
+      end
+
+      coordinator =
+        start_coordinator(
+          live_brokers: asking(silent_membership(), test_pid),
+          metadata_source: fn -> metadata end,
+          apply_command: fn _command -> told.(:applied, :ok) end,
+          probe: fn _replica, _segment_id, _base -> told.(:probed, :error) end,
+          fence: fn _replica, _segment_id, _base -> told.(:fenced, :error) end,
+          seal_state: fn _replica, _segments -> told.(:seal_state, %{}) end,
+          failed_state: fn _replica, _segment_ids -> told.(:failed_state, MapSet.new()) end,
+          settle_copy: fn _replica, _segment_id, _base, _end -> told.(:settled, :error) end
+        )
+
+      capture_log(fn ->
+        assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
+      end)
+
+      assert_received :asked_membership
+
+      for seam <- [:applied, :probed, :fenced, :seal_state, :failed_state, :settled] do
+        refute_received ^seam, "the #{seam} seam was called by a pass that could not read the live brokers"
+      end
+    end
+
+    test "says so once while the server stays silent, runs again once it answers, and says so again after" do
+      a = start_broker()
+      d = start_broker()
+      {metadata, segment_id} = sealed_segment([a, :b, :c], a, ["x", "y", "z"])
+      {source, apply} = metadata_store(metadata)
+      silent = silent_membership()
+      {:ok, answering} = start_supervised({Agent, fn -> false end}, id: :membership_answers)
+
+      live = fn ->
+        if Agent.get(answering, & &1), do: [a, :b, d], else: GenServer.call(silent, :alive_members, 50)
+      end
+
+      coordinator = start_coordinator(live_brokers: live, metadata_source: source, apply_command: apply)
+      pass = fn -> capture_log(fn -> HealCoordinator.heal_now(coordinator) end) end
+
+      assert pass.() =~ @membership_skip
+      refute pass.() =~ @membership_skip
+
+      Agent.update(answering, fn _ -> true end)
+      refute pass.() =~ @membership_skip
+      assert Metadata.get_segment(source.(), segment_id).replica_set |> Enum.sort() == Enum.sort([a, :b, d])
+      assert read_values(d, segment_id) == ["x", "y", "z"]
+
+      # The pass that got through cleared the recorded cause (`apply_commands/2` resumes even when it has
+      # nothing to hand over), so the next silence is reported again rather than taken as already said.
+      Agent.update(answering, fn _ -> false end)
+      assert pass.() =~ @membership_skip
+      assert Process.alive?(coordinator)
+    end
+
+    test "a metadata read and a membership read that fail one after the other are each reported" do
+      busy_broker = fn -> exit({:timeout, {GenServer, :call, [Malachi.LogBroker, :metadata, 5000]}}) end
+      {:ok, broker_busy} = start_supervised({Agent, fn -> true end}, id: :broker_busy)
+
+      source = fn ->
+        if Agent.get(broker_busy, & &1), do: busy_broker.(), else: Metadata.new()
+      end
+
+      coordinator =
+        start_coordinator(
+          live_brokers: asking(silent_membership(), self()),
+          metadata_source: source,
+          apply_command: fn _ -> :ok end
+        )
+
+      log =
+        capture_log(fn ->
+          HealCoordinator.heal_now(coordinator)
+          Agent.update(broker_busy, fn _ -> false end)
+          HealCoordinator.heal_now(coordinator)
+        end)
+
+      assert count(log, "heal pass skipped: the metadata could not be read") == 1
+      assert count(log, @membership_skip) == 1
+      assert Process.alive?(coordinator)
+    end
+
+    test "the OTP guarantee the skip rests on: an answer after the timeout never reaches the coordinator" do
+      # Not a guard of the skip itself: any change that catches the exit passes this. It records what catching
+      # the exit relies on, that GenServer.call drops a reply arriving after its timeout (a call is made through
+      # an alias, deactivated on timeout), so a skipped pass leaves no stray reply for the coordinator to log
+      # as an unknown message. Answers every call, but only after the caller's 50 ms are up.
+      late =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", from, :alive_members} ->
+              Process.sleep(100)
+              GenServer.reply(from, [])
+              receive do: (:stop -> :ok)
+          end
+        end)
+
+      on_exit(fn -> send(late, :stop) end)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> GenServer.call(late, :alive_members, 50) end,
+          metadata_source: fn -> Metadata.new() end,
+          apply_command: fn _ -> :ok end
+        )
+
+      capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+
+      # Past the late answer, then synchronised with the coordinator's mailbox.
+      {drops, _log} = UnknownMessages.drops(coordinator, fn -> Process.sleep(150) end)
+      assert drops == []
+      assert Process.alive?(coordinator)
     end
   end
 end

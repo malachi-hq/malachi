@@ -89,6 +89,23 @@ defmodule UpgradeChaos.CrashFilterTest do
       refute output =~ "FAIL: a process crashed"
     end
 
+    test "an OLD build's heal coordinator dying on the membership server's alive_members call is known too", ctx do
+      # What the drill met on Linux with v0.28.4: the membership server did not answer the heal tick in time
+      # while a peer left or rejoined.
+      assert {output, 0} = run_drill(ctx, [{"STUB_CRASH", "old_membership_timeout"}])
+      assert output =~ "(OLD, a crash it is known to have, listed in OLD_KNOWN_CRASHES; not failed)"
+      assert output =~ "GenServer.call(Malachi.LogMembership, :alive_members, 5000)"
+      refute output =~ "FAIL: a process crashed"
+    end
+
+    test "the same alive_members crash in a NEW build's log fails: only a release's own is excused", ctx do
+      # Met on Linux in a build of this tree as well, which is why the heal tick now skips the pass instead.
+      assert {output, 1} = run_drill(ctx, [{"STUB_CRASH", "new_membership_timeout"}])
+      assert output =~ "repo-upgrade:new)"
+      assert output =~ "GenServer.call(Malachi.LogMembership, :alive_members, 5000)"
+      assert output =~ "FAIL: a process crashed during the upgrade"
+    end
+
     # The list is the drill's own, so these edit the copy of the drill this test runs.
     defp known_crashes!(ctx, entry) do
       drill = Path.join([ctx.root, "scripts", "docker-upgrade-chaos.sh"])

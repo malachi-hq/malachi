@@ -251,10 +251,17 @@ disk; the third keeps up through the next pushes or through catch-up.
   three replicas any one node. When a primary fails, its segment is sealed at the highest durable end among
   `n - q + 1` answering replicas, and that set always includes one holding every acknowledged record (the
   argument is in the [log model guide](guides/log-model.md#what-the-guarantee-does-not-cover)).
-- **Under replication group commit** (`MALACHI_REPLICATION_GROUP_COMMIT`, off by default), the followers can
-  form the majority before the primary's own flush tick. The records are durable on that majority, and the
-  primary serves them once its own next flush succeeds. If that flush fails, the primary's copy is taken out
-  of service and the records are served from a follower once the heal pass seals the segment (#177).
+- **Under replication group commit** (`MALACHI_REPLICATION_GROUP_COMMIT`, off by default), a batch is
+  acknowledged once a majority holds it durably AND the primary's own flush tick has made it durable there,
+  so the primary has on disk everything it acknowledged. The followers can still flush first; their acks
+  then wait for that tick. If the primary's flush fails, the batches it has not answered get the storage
+  error, and its copy is taken out of service.
+- **A storage error on a parked batch is indeterminate**, in either mode. When a primary's copy fails for
+  any reason (for example a later write in durable mode, or the flush tick under group commit), every batch
+  still waiting for its quorum gets the storage error. A batch already pushed may be on a follower, and the
+  heal pass's seal, at the furthest end a surviving replica reports, keeps it even when only one replica
+  holds it, so a producer that retries may store it twice. A batch still queued behind the replication
+  window was never pushed, and its error is definite.
 
 NorthGuard waits for every replica's fsync before it acknowledges; Malachi acknowledges on a majority, and
 its seal rule is built on that quorum. Acknowledging on every replica is tracked in #360.
@@ -326,8 +333,7 @@ churn low.
 
 In NorthGuard, replenishing a replication factor needs no external balancer: the vnode coordinators choose
 the replacement replica themselves, under the placement policies. Malachi does the same for **segment
-replicas**, without yet applying the topic's policy to the choice, and does it differently for the
-**members of a vnode's own Raft group**. Everything below describes a sharded control plane
+replicas**, and does it differently for the **members of a vnode's own Raft group**. Everything below describes a sharded control plane
 (`MALACHI_LOG_VNODES` above 1, in a cluster); with a single metadata group there is no lease and no
 rebalancing, and one healing and one retention coordinator run for the whole cluster on the membership
 leader.
@@ -335,10 +341,14 @@ leader.
 Segment replicas are replenished where NorthGuard replenishes them. The leader of the vnode that owns a
 segment re-replicates it when a replica is lost (`Malachi.Cluster.HealCoordinator`, one per vnode this node
 leads, running `Malachi.Cluster.SelfHealing`), choosing the replacement with `Malachi.Cluster.Placement`.
-The choice spreads only over the cluster-wide attribute (`MALACHI_LOG_SPREAD_BY`), best effort: a topic
-whose policy sets its own `spread_by` or a minimum number of domains has its new segments placed by that
-policy, and its healed replicas placed without it, so a replacement can land in a domain that already holds
-a replica (#362). Every new segment picks its replica set over the brokers alive at that moment, so
+The choice follows the same rule as a new segment's: the attribute the topic's policy spreads over, or the
+cluster-wide one (`MALACHI_LOG_SPREAD_BY`) when the policy does not say. The surviving replicas stay where
+they are and only the lost ones are replaced, each in the domain the survivors cover least, so a segment
+placed before its topic's policy changed keeps its old replicas and only its replacements follow the new
+rule; nothing else moves a placed segment. The choice is best effort: healing never refuses a replacement
+for domain diversity (a lost replica costs durability), and a healed set that spans fewer domains than
+`MALACHI_LOG_MIN_DOMAINS` is reported in a warning. Every new segment picks its replica set over the
+brokers alive at that moment, so
 a broker that joins can be chosen for new segments from the next roll on, without any existing data
 moving.
 
@@ -352,17 +362,21 @@ NorthGuard talk says only that vnode replicas are chosen in a balanced way, not 
 them, so this half is recorded as a decision rather than as a measured gap.
 
 What the single coordinator gives: only the lease holder commits, and its commit applies one change at a
-time, fail-fast, adding a vnode's new members before removing the leaving ones and re-checking the lease
-before each change (`Malachi.Cluster.Rebalance`). Any node can compute a plan; only the commit is gated.
-Three limits apply, each tracked:
+time, fail-fast, adding a vnode's new members before removing the leaving ones (`Malachi.Cluster.Rebalance`).
+Any node can compute a plan; only the commit is gated. Three limits apply, each tracked:
 
-- **The lease does not fence a change in flight.** Unlike the ring writes of a split, the member changes do
-  not carry the lease's fencing token. The lease timing triangle (see [Prior art](#prior-art)) bounds when
-  a holder stops starting new changes, not how long the change it already started takes: starting the new
-  member's server has no timeout, and each membership step retries for up to five seconds on top of its
-  call. A holder whose lease expired meanwhile can still apply that change after another node has taken
-  the lease and committed its own plan. `ra` orders the two holders' changes, one per group at a time, but
-  refuses neither (#363).
+- **The lease bounds a change in flight in time, without fencing it in the store.** Unlike the ring writes
+  of a split, a member change cannot carry the lease's fencing token into a store that refuses a stale one:
+  `ra` orders two holders' membership changes, one per group at a time, but refuses neither. So a commit
+  runs its plan under the token it was computed under, and before every step, and every request a step
+  sends (the start, each join or leave, each retry, the membership read), it reads the lease again and
+  gives the request what remains until the renew deadline as its timeout. A holder whose lease was lost,
+  taken back under a new token, or past its renew deadline stops at the next step with `{:lost_lease, step}`
+  and undoes nothing, so a change cut short leaves its vnode with an extra member that the next holder's
+  plan removes. What stays open is the tail of the last request sent: `ra` follows a redirect to the leader
+  with a fresh timeout and appends a request whose caller already timed out, so one join or leave sent
+  before the deadline can still commit after it. The margin for that tail is the gap between the lease's
+  duration and its renew deadline (five seconds by default), and both are settings nothing compares.
 - **Add-before-remove keeps quorum only while the current members are alive.** The new member joins as a
   voter before its server starts. Replacing a member on a dead node, a vnode of three with one dead becomes
   four voters with two alive, below the quorum of three, until the new member runs and catches up; if it

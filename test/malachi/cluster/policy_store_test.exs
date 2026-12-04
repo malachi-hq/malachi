@@ -22,6 +22,13 @@ defmodule Malachi.Cluster.PolicyStoreTest do
     assert PolicyStore.get(name) == nil
     # What a topic that points at no policy hands in: the caller does not have to special-case it.
     assert PolicyStore.get(nil) == nil
+    assert PolicyStore.fetch(name) == {:ok, nil}
+    assert PolicyStore.fetch(nil) == {:ok, nil}
+  end
+
+  test "fetch/1 reads a definition as get/1 does", %{name: name} do
+    :ok = PolicyStore.define(name, %{spread_by: "rack"})
+    assert PolicyStore.fetch(name) == {:ok, %{spread_by: "rack"}}
   end
 
   test "a definition the cluster could not act on is refused", %{name: name} do
@@ -50,8 +57,13 @@ defmodule Malachi.Cluster.PolicyStoreTest do
       :ok
     end
 
-    test "placement falls open to the cluster defaults, because a worse placement is recoverable", %{name: name} do
+    test "placement falls open to the cluster defaults, because a worse placement still holds the data", %{name: name} do
       assert PolicyStore.get(name) == nil
+    end
+
+    test "fetch/1 hands the failure back, so a caller reading many names stops asking", %{name: name} do
+      assert {:error, _reason} = PolicyStore.fetch(name)
+      assert PolicyStore.fetch(nil) == {:ok, nil}
     end
 
     test "retention gets the failure back, because its fallback deletes", %{name: name} do

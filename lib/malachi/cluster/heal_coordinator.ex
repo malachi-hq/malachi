@@ -9,7 +9,8 @@ defmodule Malachi.Cluster.HealCoordinator do
   later without change:
 
     * `:live_brokers` - `(-> [broker])`, the currently alive broker set (e.g. from
-      `Malachi.Cluster.MembershipServer.alive_members/1`);
+      `Malachi.Cluster.MembershipServer.alive_members/1`). A read that exits (the server did not answer in
+      time) skips the pass, as a `:metadata_source` that exits does, and is logged once per cause;
     * `:metadata_source` - `(-> Malachi.Metadata.t())`, the current metadata;
     * `:apply_command` - `(Malachi.Metadata.command() -> any)`, applies a `:set_segment_replicas`
       command to the control plane;
@@ -20,7 +21,10 @@ defmodule Malachi.Cluster.HealCoordinator do
     * `:leader?` - `(-> boolean())`, whether this node should heal this pass (default always). Only the
       cluster's membership leader heals, so N nodes do not redo the same work (1C); a non-leader still
       ticks but skips the pass. `heal_now/1` is a manual trigger and always runs;
-    * `:heal_opts` - forwarded to `Malachi.Cluster.SelfHealing.heal_sealed/4` (e.g. `:batch_size`).
+    * `:heal_opts` - forwarded to `Malachi.Cluster.SelfHealing.heal_sealed/4` (e.g. `:batch_size`, and the
+      placement options `:spread_by`, `:broker_attributes` and `:min_domains`). A heal command the pass plans
+      for a set below `:min_domains` is reported in one warning per pass, whether or not it then lands, as
+      `heal_now/2`'s `applied` is.
 
   Each pass **reconciles** against the live set: it runs `Malachi.Cluster.SelfHealing.heal_sealed/4`
   (re-replicating under-replicated sealed segments, backfilling via `Malachi.Cluster.Catchup`) and
@@ -192,9 +196,6 @@ defmodule Malachi.Cluster.HealCoordinator do
         replication_factor: Keyword.fetch!(opts, :replication_factor),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
         heal_opts: Keyword.get(opts, :heal_opts, []),
-        # `(-> {attribute_key, attributes} | nil)`: the current spread for rack/DC-aware re-replication,
-        # resolved per pass so it tracks live membership. Default: no spread.
-        spread: Keyword.get(opts, :spread, fn -> nil end),
         # Two seams, not one, because the two calls differ in consequence: `:probe` measures and leaves
         # the replica writable, `:fence` closes it. Injectable separately so a test can watch a pass
         # measure without fencing, which is exactly the case that must hold below the seal quorum.
@@ -255,18 +256,30 @@ defmodule Malachi.Cluster.HealCoordinator do
   # nothing an operator could act on. Only the node-wide coordinator's source can exit (a call to the
   # broker): a vnode's answers an empty metadata when its group cannot be read
   # (`Malachi.Application.vnode_metadata_source/1`), and that pass finds nothing to do.
+  #
+  # The live broker set is read the same way, for the same reason. It comes from the membership server, which
+  # can stay silent past its call's timeout while a peer leaves or rejoins (met in the rolling upgrade drill,
+  # on a node that was neither restarting nor partitioned). A pass with no live set does not act, as one with
+  # no metadata does not: the liveness every probe, fence and seal below is judged against is exactly what it
+  # could not read. Only the node-wide coordinator's `leader?` gate reads the membership server (and takes a
+  # silent one as "not the leader"), so there this read meets silence only when it starts between the gate and
+  # the read. A vnode's coordinator is gated on leading its ra group, which never asks the membership server,
+  # so for it this is the only membership read of the pass, and every tick of a silence is skipped here.
   defp run(state) do
-    case PeriodicWorker.ask(state.metadata_source) do
-      {:ok, metadata} ->
-        run(state, metadata)
-
-      {:error, reason} ->
-        {%{applied: [], failed: [], repaired: []}, PeriodicWorker.skip(state, :heal_metadata_unavailable, reason)}
+    with {:metadata, {:ok, metadata}} <- {:metadata, PeriodicWorker.ask(state.metadata_source)},
+         {:membership, {:ok, live}} <- {:membership, PeriodicWorker.ask(state.live_brokers)} do
+      run(state, metadata, live)
+    else
+      {:metadata, {:error, reason}} -> skipped(state, :heal_metadata_unavailable, reason)
+      {:membership, {:error, reason}} -> skipped(state, :heal_membership_unavailable, reason)
     end
   end
 
-  defp run(state, metadata) do
-    live = state.live_brokers.()
+  defp skipped(state, message, reason) do
+    {%{applied: [], below_min_domains: [], failed: [], repaired: []}, PeriodicWorker.skip(state, message, reason)}
+  end
+
+  defp run(state, metadata, live) do
     now_ms = System.system_time(:millisecond)
 
     # Asked first, because both halves below act on it: a failed copy of an active segment is a failover
@@ -275,7 +288,6 @@ defmodule Malachi.Cluster.HealCoordinator do
 
     heal_opts =
       state.heal_opts
-      |> put_spread(state.spread.())
       |> Keyword.put(:failed, failed)
       |> Keyword.put(:unknown_replicas, unknown_replicas)
       |> Keyword.put(:settled_confirmed, state.settled_confirmed)
@@ -304,7 +316,10 @@ defmodule Malachi.Cluster.HealCoordinator do
       Logger.warning(I18n.t(:heal_repair_failed, count: length(healed.failed), failures: inspect(healed.failed)))
     end
 
-    {%{applied: applied, failed: healed.failed, repaired: healed.repaired}, state}
+    report_below_min_domains(healed.below_min_domains)
+
+    {%{applied: applied, below_min_domains: healed.below_min_domains, failed: healed.failed, repaired: healed.repaired},
+     state}
   end
 
   # Handed to the broker one at a time, and stopped at the first that does not answer: a broker busy past the
@@ -312,7 +327,7 @@ defmodule Malachi.Cluster.HealCoordinator do
   # broker. A command that timed out may still have landed, which is why what follows re-reads the control
   # plane rather than trusting this list.
   #
-  # Seals are handed over first (`run/2`), because this pass has already fenced their replicas. A heal command
+  # Seals are handed over first (`run/3`), because this pass has already fenced their replicas. A heal command
   # or an orphan seal that did not land is planned again by the next pass, but a failover seal is planned only
   # while its reason lasts: its primary dead, a copy latched as failed in storage, or its live replicas below
   # the acknowledgement quorum. One that did not land, whose reason is gone by the next pass (the primary
@@ -368,9 +383,23 @@ defmodule Malachi.Cluster.HealCoordinator do
     end
   end
 
-  # Adds the resolved spread to the heal opts for this pass (nil = leave them unchanged).
-  defp put_spread(opts, nil), do: opts
-  defp put_spread(opts, spread), do: Keyword.put(opts, :spread, spread)
+  # The most segment ids one below-min-domains warning names. Losing a whole zone puts every segment it held
+  # below the target at once, and one line per segment would flood the log with the same fact.
+  @below_min_domains_sample 10
+
+  # One line per pass for every heal command this pass planned for a set below `:min_domains` (healing never
+  # refuses a set for domain diversity, see `Malachi.Cluster.SelfHealing`): the count and the first few ids.
+  # Planned, not landed: a command the control plane did not take is planned, and reported, again next pass.
+  defp report_below_min_domains([]), do: :ok
+
+  defp report_below_min_domains(segment_ids) do
+    Logger.warning(
+      I18n.t(:heal_below_min_domains,
+        count: length(segment_ids),
+        sample: inspect(Enum.take(segment_ids, @below_min_domains_sample))
+      )
+    )
+  end
 
   # Asks each live primary which of its active segments are already fenced. The impure half of the
   # orphaned-fence decision, and the mirror of `probe_candidates/4` for failover: one batched call per

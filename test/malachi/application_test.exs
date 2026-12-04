@@ -5,6 +5,7 @@ defmodule Malachi.ApplicationTest do
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.MemberIncarnation
+  alias Malachi.Cluster.Rebalance
 
   describe "metadata_cluster_opts/2" do
     test "no cluster configured yields no metadata options (single-node in-memory default)" do
@@ -220,6 +221,108 @@ defmodule Malachi.ApplicationTest do
       # vn_1 is unreachable, so it is left out of the current placement
       assert App.readable_placement(configs, members_of) ==
                [{:vn_0, 0, [:a@h, :b@h]}, {:vn_2, 2, [:b@h, :c@h]}]
+    end
+  end
+
+  describe "rebalance_member_op/3" do
+    # A member read that reports each ask to the test and answers from `answers` (entry node => answer).
+    defp member_read(answers) do
+      test_pid = self()
+
+      fn {vnode_id, entry}, timeout ->
+        send(test_pid, {:members_asked, vnode_id, entry, timeout})
+        Map.get(answers, entry, :error)
+      end
+    end
+
+    defp recording_op do
+      test_pid = self()
+
+      fn vnode_id, node, members, opts ->
+        send(test_pid, {:op, vnode_id, node, members, opts})
+        :ok
+      end
+    end
+
+    test "reads the members through the first entry node that answers, then runs the op with the step's budget" do
+      budget = fn -> {:ok, 8_000} end
+      read = member_read(%{b@h: {:ok, [:a@h, :b@h, :c@h]}})
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read)
+
+      assert op.(:vn_0, :d@h, budget) == :ok
+      assert_received {:members_asked, :vn_0, :a@h, 5_000}
+      assert_received {:members_asked, :vn_0, :b@h, 5_000}
+      assert_received {:op, :vn_0, :d@h, [:a@h, :b@h, :c@h], [budget: ^budget]}
+    end
+
+    test "bounds each membership read by what remains of the budget" do
+      op = App.rebalance_member_op([:a@h], recording_op(), member_read(%{a@h: {:ok, [:a@h]}}))
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 1_300} end) == :ok
+      assert_received {:members_asked, :vn_0, :a@h, 1_300}
+    end
+
+    test "a spent budget reads nothing and runs nothing" do
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), member_read(%{a@h: {:ok, [:a@h]}}))
+
+      assert op.(:vn_0, :d@h, fn -> :expired end) == {:error, :lease_expired}
+      refute_received {:members_asked, _, _, _}
+      refute_received {:op, _, _, _, _}
+    end
+
+    test "a budget that runs out during the reads stops asking and answers it as the lease lost" do
+      {:ok, budget_left} = Agent.start_link(fn -> {:ok, 5_000} end)
+      test_pid = self()
+
+      # the first entry node takes the rest of the lease and does not answer
+      read = fn {_vnode_id, entry}, _timeout ->
+        send(test_pid, {:members_asked, entry})
+        Agent.update(budget_left, fn _ -> :expired end)
+        :error
+      end
+
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read)
+
+      assert op.(:vn_0, :d@h, fn -> Agent.get(budget_left, & &1) end) == {:error, :lease_expired}
+      assert_received {:members_asked, :a@h}
+      refute_received {:members_asked, :b@h}
+      refute_received {:op, _, _, _, _}
+    end
+
+    test "no entry node answering within the budget is unreachable, not the lease lost" do
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), member_read(%{}))
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == {:error, :unreachable}
+      refute_received {:op, _, _, _, _}
+    end
+
+    test "the budget reaches the real ra ops, which send nothing once it has expired" do
+      read = member_read(%{a@h: {:ok, [:a@h, :b@h]}})
+
+      # a budget that holds for the membership read and is spent by the time the op reads it
+      {:ok, reads} = Agent.start_link(fn -> [{:ok, 8_000}, :expired] end)
+
+      budget = fn ->
+        Agent.get_and_update(reads, fn
+          [last] -> {last, [last]}
+          [next | rest] -> {next, rest}
+        end)
+      end
+
+      add = App.rebalance_member_op([:a@h], &Rebalance.ra_add_member/4, read)
+      assert add.(:vn_0, :d@h, budget) == {:error, :lease_expired}
+
+      {:ok, reads} = Agent.start_link(fn -> [{:ok, 8_000}, :expired] end)
+
+      budget = fn ->
+        Agent.get_and_update(reads, fn
+          [last] -> {last, [last]}
+          [next | rest] -> {next, rest}
+        end)
+      end
+
+      remove = App.rebalance_member_op([:a@h], &Rebalance.ra_remove_member/4, read)
+      assert remove.(:vn_0, :b@h, budget) == {:error, :lease_expired}
     end
   end
 

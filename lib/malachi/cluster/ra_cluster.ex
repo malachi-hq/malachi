@@ -125,6 +125,14 @@ defmodule Malachi.Cluster.RaCluster do
     end)
   end
 
+  @doc """
+  The errors with which a member says it could not take a request at all (not running, its node down,
+  stopping, no ra system), so the next member of a location is asked. A timeout is not among them: the
+  request may have reached the member.
+  """
+  @spec unreached_errors() :: [atom()]
+  def unreached_errors, do: @unreached
+
   defp in_order({_cluster_name, _node} = server_id, call), do: call.(server_id)
   defp in_order([server_id], call), do: call.(server_id)
 

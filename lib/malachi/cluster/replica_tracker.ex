@@ -11,8 +11,10 @@ defmodule Malachi.Cluster.ReplicaTracker do
   acknowledged to producers.
 
   Quorum (rather than all-replicas) means a write commits once ⌊N/2⌋+1 replicas hold it,
-  tolerating ⌊(N-1)/2⌋ failures without blocking on the slowest replica. The primary is just a
-  replica that is always ahead, so it needs no special-casing in the commit math.
+  tolerating ⌊(N-1)/2⌋ failures without blocking on the slowest replica. The commit math does not
+  single out the primary, but the primary is not always ahead: under group commit it reports its own
+  durable end only on its flush tick, so followers can form the quorum first. A reply to the producer
+  therefore also needs the primary's own durable ack, which `acked?/3` answers.
 
   This is the counterpart, for segment *data*, of the deterministic `Malachi.Metadata` machine for
   *metadata*: the subtle "what is committed" logic lives here, pure and property-tested, before any
@@ -108,5 +110,19 @@ defmodule Malachi.Cluster.ReplicaTracker do
       :none -> false
       committed -> committed >= offset
     end
+  end
+
+  @doc """
+  Whether `broker` has reported `offset` as durably stored. False for a broker that has acked nothing
+  and for one outside the replica set. Monotonic across `ack/3`s, like `committed?/2`.
+
+      iex> alias Malachi.Cluster.ReplicaTracker
+      iex> {:ok, tracker} = ReplicaTracker.ack(ReplicaTracker.new([:a, :b, :c]), :b, 4)
+      iex> {ReplicaTracker.acked?(tracker, :b, 4), ReplicaTracker.acked?(tracker, :b, 5), ReplicaTracker.acked?(tracker, :a, 0)}
+      {true, false, false}
+  """
+  @spec acked?(t(), Metadata.broker(), offset()) :: boolean()
+  def acked?(%__MODULE__{} = tracker, broker, offset) when is_integer(offset) and offset >= 0 do
+    Map.get(tracker.match, broker, @none) >= offset
   end
 end

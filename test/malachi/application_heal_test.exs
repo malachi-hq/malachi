@@ -1,0 +1,46 @@
+defmodule Malachi.ApplicationHealTest do
+  @moduledoc """
+  The placement settings the application hands the heal coordinators. Healing places a replacement under
+  the same settings the broker places a new segment with, so these must come from the same configuration.
+  """
+  # Changes the application environment, which every test reads.
+  use ExUnit.Case, async: false
+
+  alias Malachi.Metadata
+
+  setup do
+    previous = Map.new([:log_spread_by, :log_min_domains], &{&1, Application.get_env(:malachi, &1)})
+
+    on_exit(fn ->
+      Enum.each(previous, fn
+        {key, nil} -> Application.delete_env(:malachi, key)
+        {key, value} -> Application.put_env(:malachi, key, value)
+      end)
+    end)
+  end
+
+  defp heal_opts, do: Malachi.Application.heal_opts(fn -> Metadata.new() end, fn -> true end)[:heal_opts]
+
+  test "healing spreads over the configured attribute and reports sets below the configured domains" do
+    Application.put_env(:malachi, :log_spread_by, "zone")
+    Application.put_env(:malachi, :log_min_domains, 2)
+
+    opts = heal_opts()
+
+    assert opts[:spread_by] == "zone"
+    assert opts[:min_domains] == 2
+    # The attributes are a function, read by a pass only when it has a segment to heal under a spread.
+    assert is_function(opts[:broker_attributes], 0)
+  end
+
+  test "with nothing configured, healing has no cluster-wide spread and no domain target" do
+    Application.delete_env(:malachi, :log_spread_by)
+    Application.delete_env(:malachi, :log_min_domains)
+
+    opts = heal_opts()
+
+    assert opts[:spread_by] == nil
+    assert opts[:min_domains] == nil
+    assert is_function(opts[:broker_attributes], 0)
+  end
+end

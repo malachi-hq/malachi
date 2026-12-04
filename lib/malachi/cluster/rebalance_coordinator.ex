@@ -9,13 +9,15 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
     * `:plan_fun` - `(-> plan)`, the current rebalancing plan (wired to `Malachi.Application.live_rebalance_plan/5`);
     * `:add_member` / `:remove_member` - the `Malachi.Cluster.Rebalance` member ops (wired to `ra_*`);
-    * `:leader?` - `(-> boolean())`, whether this node currently holds the lease (wired to the
-      `LeaseHolder`); `commit/1` refuses unless it holds the lease, and passes this same check to
-      `Rebalance.apply_plan/4` so a lease lost mid-commit stops the run.
+    * `:lease` - `Rebalance.lease()`, the lease with its fencing token and how long it still counts as
+      held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` takes the token before it computes the
+      plan, and `Rebalance.apply_plan/5` runs that plan only under that same token, stopping at the first
+      step where this node no longer holds it.
     * `:name` - optional registered name.
 
-  `commit/1` returns `Rebalance.apply_plan/4`'s result (`{:ok, applied}` / `{:error, {applied, failure}}`)
-  or `{:error, :not_leader}` when this node does not hold the lease.
+  `commit/1` returns `Rebalance.apply_plan/5`'s result: `{:ok, applied}`, `{:error, {applied, failure}}`
+  (with `{:lost_lease, step}` as the failure when the lease ran out mid-commit), or `{:error, :not_leader}`
+  when this node does not hold the lease.
   """
 
   use GenServer
@@ -34,7 +36,7 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
   @doc """
   Commits the current plan under the lease: refuses with `{:error, :not_leader}` unless this node holds
-  the lease, otherwise runs `Rebalance.apply_plan/4` fail-fast. May take a while (it moves vnodes), so it
+  the lease, otherwise runs `Rebalance.apply_plan/5` fail-fast. May take a while (it moves vnodes), so it
   uses an infinite call timeout and serializes with other commits.
   """
   @spec commit(GenServer.server()) ::
@@ -47,7 +49,7 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
       plan_fun: Keyword.fetch!(opts, :plan_fun),
       add_member: Keyword.fetch!(opts, :add_member),
       remove_member: Keyword.fetch!(opts, :remove_member),
-      leader?: Keyword.fetch!(opts, :leader?)
+      lease: Keyword.fetch!(opts, :lease)
     }
 
     {:ok, state}
@@ -61,10 +63,14 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   @impl true
   def handle_call(:commit, _from, state) do
     reply =
-      if state.leader?.() do
-        Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.leader?)
-      else
-        {:error, :not_leader}
+      case state.lease.() do
+        # the plan is fenced by the token it was computed under, read before it is computed
+        {:ok, fence, _remaining_ms} ->
+          Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.lease, fence)
+
+        # not computing a plan this node may not apply
+        :error ->
+          {:error, :not_leader}
       end
 
     {:reply, reply, state}
