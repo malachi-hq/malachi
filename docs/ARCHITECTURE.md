@@ -362,17 +362,21 @@ NorthGuard talk says only that vnode replicas are chosen in a balanced way, not 
 them, so this half is recorded as a decision rather than as a measured gap.
 
 What the single coordinator gives: only the lease holder commits, and its commit applies one change at a
-time, fail-fast, adding a vnode's new members before removing the leaving ones and re-checking the lease
-before each change (`Malachi.Cluster.Rebalance`). Any node can compute a plan; only the commit is gated.
-Three limits apply, each tracked:
+time, fail-fast, adding a vnode's new members before removing the leaving ones (`Malachi.Cluster.Rebalance`).
+Any node can compute a plan; only the commit is gated. Three limits apply, each tracked:
 
-- **The lease does not fence a change in flight.** Unlike the ring writes of a split, the member changes do
-  not carry the lease's fencing token. The lease timing triangle (see [Prior art](#prior-art)) bounds when
-  a holder stops starting new changes, not how long the change it already started takes: starting the new
-  member's server has no timeout, and each membership step retries for up to five seconds on top of its
-  call. A holder whose lease expired meanwhile can still apply that change after another node has taken
-  the lease and committed its own plan. `ra` orders the two holders' changes, one per group at a time, but
-  refuses neither (#363).
+- **The lease bounds a change in flight in time, without fencing it in the store.** Unlike the ring writes
+  of a split, a member change cannot carry the lease's fencing token into a store that refuses a stale one:
+  `ra` orders two holders' membership changes, one per group at a time, but refuses neither. So a commit
+  runs its plan under the token it was computed under, and before every step, and every request a step
+  sends (the start, each join or leave, each retry, the membership read), it reads the lease again and
+  gives the request what remains until the renew deadline as its timeout. A holder whose lease was lost,
+  taken back under a new token, or past its renew deadline stops at the next step with `{:lost_lease, step}`
+  and undoes nothing, so a change cut short leaves its vnode with an extra member that the next holder's
+  plan removes. What stays open is the tail of the last request sent: `ra` follows a redirect to the leader
+  with a fresh timeout and appends a request whose caller already timed out, so one join or leave sent
+  before the deadline can still commit after it. The margin for that tail is the gap between the lease's
+  duration and its renew deadline (five seconds by default), and both are settings nothing compares.
 - **Add-before-remove keeps quorum only while the current members are alive.** The new member joins as a
   voter before its server starts. Replacing a member on a dead node, a vnode of three with one dead becomes
   four voters with two alive, below the quorum of three, until the new member runs and catches up; if it
