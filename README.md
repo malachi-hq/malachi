@@ -141,7 +141,7 @@ or more than one `MALACHI_LOG_NODES`, needs its own `RELEASE_COOKIE` and TLS dis
   `MALACHI_CLUSTER_KUBERNETES_MODE` (`hostname`/`ip`/`dns`).
 - `epmd`: a static host list, reusing `MALACHI_LOG_NODES`, that libcluster keeps connected.
 
-#### Gossip trust model
+### Gossip trust model
 
 The `gossip` strategy discovers peers from UDP datagrams, so whoever can send to its port takes part in
 discovery. What it does and does not protect:
@@ -154,7 +154,10 @@ discovery. What it does and does not protect:
   new names, after which names the node has not seen before are ignored until discovery restarts.
 - `MALACHI_CLUSTER_GOSSIP_SECRET` encrypts heartbeats but does not authenticate them: AES-256-CBC with no MAC and a
   key that is one unsalted SHA-256 of the secret. One captured packet is enough to test guesses offline, so use a
-  long random secret, and recorded heartbeats can be replayed (a replay only announces a real node again).
+  long random secret. Recorded heartbeats can be replayed, which only announces a real node again, but a captured
+  heartbeat can also be altered without the key: some altered copies decode to new node names, so a secret makes
+  forging harder without preventing it, and anyone who reaches the port can still spend the 10,000 allowance and
+  make the node dial hosts that do not exist.
 - What refuses a node that should not join is the Erlang cookie, and mutual TLS when `MALACHI_DIST_TLS=true`.
   With `MALACHI_DIST_TLS=false` only the cookie does, and dialing an announced host hands that host a response
   to the cookie challenge.
