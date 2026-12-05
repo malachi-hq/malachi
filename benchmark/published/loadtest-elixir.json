@@ -2,7 +2,7 @@
   "regime_label": "batch 10 x 256B (2.5KB of values per request, group commit off, segment preallocation 64MB)",
   "redirects": 0,
   "error_reasons": {},
-  "ops": 76433,
+  "ops": 57030,
   "curve": [
     {
       "batch": 10,
@@ -12,30 +12,30 @@
       "payload": "constant",
       "payload_seed": null,
       "peak": {
-        "connections": 64,
+        "connections": 128,
         "errors": 0,
         "flush_latency_error": null,
         "flush_latency_seconds": {
-          "bytes": 227622760,
-          "flushes": 76171,
-          "mean": 1.7829792178125533e-4,
-          "p50": 1.4512810797328028e-4,
-          "p99": 3.44313302415731e-4,
-          "p999": 0.0015911650321626157,
-          "records": 761710
+          "bytes": 169800988,
+          "flushes": 56822,
+          "mean": 2.360072507127521e-4,
+          "p50": 1.9105125814835046e-4,
+          "p99": 4.390464366517696e-4,
+          "p999": 0.001455122146207385,
+          "records": 568220
         },
-        "generator_cpu_cores": 0.29,
+        "generator_cpu_cores": 0.23,
         "latency_ms": {
-          "p50": 11.59,
-          "p99": 28.77,
-          "p99_9": 38.97,
-          "p99_99": 55.11
+          "p50": 31.38,
+          "p99": 52.77,
+          "p99_9": 68.44,
+          "p99_99": 74.63
         },
-        "records_per_s": 50955,
-        "records_per_s_max": 50955,
-        "records_per_s_min": 50955,
+        "records_per_s": 38020,
+        "records_per_s_max": 38020,
+        "records_per_s_min": 38020,
         "repetitions_completed": 1,
-        "server_cpu_cores": 0.77
+        "server_cpu_cores": 0.7
       },
       "peak_at_ladder_limit": false,
       "record_size": 256,
@@ -46,27 +46,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 191478507,
-            "flushes": 64112,
-            "mean": 2.1649725480409288e-4,
-            "p50": 1.462702468755911e-4,
-            "p99": 4.2637654245589337e-4,
-            "p999": 0.017634091352761495,
-            "records": 641120
+            "bytes": 128598081,
+            "flushes": 43057,
+            "mean": 3.1917736953340927e-4,
+            "p50": 1.963570066386932e-4,
+            "p99": 5.275837535123377e-4,
+            "p999": 0.021575534675676387,
+            "records": 430580
           },
-          "generator_cpu_cores": 0.24,
+          "generator_cpu_cores": 0.18,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 5.79,
-            "p99": 35.73,
-            "p99_9": 88.75,
-            "p99_99": 404.28
+            "p50": 8.19,
+            "p99": 46.34,
+            "p99_9": 404.28,
+            "p99_99": 774.28
           },
-          "records_per_s": 42899,
-          "records_per_s_max": 42899,
-          "records_per_s_min": 42899,
+          "records_per_s": 28839,
+          "records_per_s_max": 28839,
+          "records_per_s_min": 28839,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.64,
+          "server_cpu_cores": 0.55,
           "status": "clean"
         },
         {
@@ -74,27 +74,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 227622760,
-            "flushes": 76171,
-            "mean": 1.7829792178125533e-4,
-            "p50": 1.4512810797328028e-4,
-            "p99": 3.44313302415731e-4,
-            "p999": 0.0015911650321626157,
-            "records": 761710
+            "bytes": 168986097,
+            "flushes": 56549,
+            "mean": 2.3650418221365544e-4,
+            "p50": 1.89507987928604e-4,
+            "p99": 4.293402094886601e-4,
+            "p999": 0.0011102372729730342,
+            "records": 565490
           },
-          "generator_cpu_cores": 0.29,
+          "generator_cpu_cores": 0.22,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 11.59,
-            "p99": 28.77,
-            "p99_9": 38.97,
-            "p99_99": 55.11
+            "p50": 15.69,
+            "p99": 42.49,
+            "p99_9": 62.76,
+            "p99_99": 62.76
           },
-          "records_per_s": 50955,
-          "records_per_s_max": 50955,
-          "records_per_s_min": 50955,
+          "records_per_s": 37902,
+          "records_per_s_max": 37902,
+          "records_per_s_min": 37902,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.77,
+          "server_cpu_cores": 0.71,
           "status": "clean"
         },
         {
@@ -102,27 +102,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 194173515,
-            "flushes": 64978,
-            "mean": 2.0920730093262338e-4,
-            "p50": 1.5330055864302053e-4,
-            "p99": 3.8631374299411653e-4,
-            "p999": 0.015136125552537398,
-            "records": 649780
+            "bytes": 169800988,
+            "flushes": 56822,
+            "mean": 2.360072507127521e-4,
+            "p50": 1.9105125814835046e-4,
+            "p99": 4.390464366517696e-4,
+            "p999": 0.001455122146207385,
+            "records": 568220
           },
-          "generator_cpu_cores": 0.28,
+          "generator_cpu_cores": 0.23,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 25.27,
-            "p99": 110.22,
-            "p99_9": 251.03,
-            "p99_99": 273.75
+            "p50": 31.38,
+            "p99": 52.77,
+            "p99_9": 68.44,
+            "p99_99": 74.63
           },
-          "records_per_s": 43500,
-          "records_per_s_max": 43500,
-          "records_per_s_min": 43500,
+          "records_per_s": 38020,
+          "records_per_s_max": 38020,
+          "records_per_s_min": 38020,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.76,
+          "server_cpu_cores": 0.7,
           "status": "clean"
         },
         {
@@ -130,27 +130,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 201116855,
-            "flushes": 67291,
-            "mean": 2.0349097204678187e-4,
-            "p50": 1.5324299293105093e-4,
-            "p99": 5.943063802065852e-4,
-            "p999": 0.009691868514585424,
-            "records": 672920
+            "bytes": 163055507,
+            "flushes": 54557,
+            "mean": 2.465072492988984e-4,
+            "p50": 1.9659031878141878e-4,
+            "p99": 4.965301799857039e-4,
+            "p999": 0.002069457600498195,
+            "records": 545570
           },
-          "generator_cpu_cores": 0.29,
+          "generator_cpu_cores": 0.24,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 50.54,
-            "p99": 115.1,
-            "p99_9": 325.55,
-            "p99_99": 325.55
+            "p50": 65.54,
+            "p99": 101.07,
+            "p99_9": 120.19,
+            "p99_99": 120.19
           },
-          "records_per_s": 45014,
-          "records_per_s_max": 45014,
-          "records_per_s_min": 45014,
+          "records_per_s": 36597,
+          "records_per_s_max": 36597,
+          "records_per_s_min": 36597,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.78,
+          "server_cpu_cores": 0.72,
           "status": "clean"
         },
         {
@@ -158,27 +158,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 142474979,
-            "flushes": 47671,
-            "mean": 2.4529193849510186e-4,
-            "p50": 1.8356268397230348e-4,
-            "p99": 5.9872233105045e-4,
-            "p999": 0.005745048649937288,
-            "records": 476710
+            "bytes": 143996309,
+            "flushes": 48179,
+            "mean": 2.4532808900143215e-4,
+            "p50": 1.9253959095291871e-4,
+            "p99": 4.787268698174806e-4,
+            "p999": 0.0032773644154228893,
+            "records": 481800
           },
-          "generator_cpu_cores": 0.28,
+          "generator_cpu_cores": null,
           "generator_saturated": false,
           "latency_ms": {
             "p50": 136.88,
-            "p99": 2097.15,
-            "p99_9": 4987.9,
-            "p99_99": 4987.9
+            "p99": 4776.43,
+            "p99_9": 4776.43,
+            "p99_99": 4776.43
           },
-          "records_per_s": 31787,
-          "records_per_s_max": 31787,
-          "records_per_s_min": 31787,
+          "records_per_s": 32157,
+          "records_per_s_max": 32157,
+          "records_per_s_min": 32157,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.16,
+          "server_cpu_cores": 0.77,
           "status": "clean"
         }
       ],
@@ -197,24 +197,24 @@
         "errors": 0,
         "flush_latency_error": null,
         "flush_latency_seconds": {
-          "bytes": 892106454,
-          "flushes": 29850,
-          "mean": 3.869772529313233e-4,
-          "p50": 1.881879712602853e-4,
-          "p99": 0.0012160778436441416,
-          "p999": 0.026660075628246002,
-          "records": 2985000
+          "bytes": 715896864,
+          "flushes": 23954,
+          "mean": 4.840083493362278e-4,
+          "p50": 2.728903551704e-4,
+          "p99": 0.0018348979314194748,
+          "p999": 0.030904054789984918,
+          "records": 2395400
         },
-        "generator_cpu_cores": 0.32,
+        "generator_cpu_cores": 0.25,
         "latency_ms": {
-          "p50": 10.62,
-          "p99": 38.97,
+          "p50": 13.78,
+          "p99": 44.38,
           "p99_9": 50.54,
-          "p99_99": 55.11
+          "p99_99": 50.54
         },
-        "records_per_s": 200033,
-        "records_per_s_max": 200033,
-        "records_per_s_min": 200033,
+        "records_per_s": 160647,
+        "records_per_s_max": 160647,
+        "records_per_s_min": 160647,
         "repetitions_completed": 1,
         "server_cpu_cores": 0.84
       },
@@ -227,27 +227,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 873279824,
-            "flushes": 29220,
-            "mean": 4.1408323066392886e-4,
-            "p50": 1.7761831687142978e-4,
-            "p99": 0.0048193261868475475,
-            "p999": 0.026865900448443693,
-            "records": 2922000
+            "bytes": 661803888,
+            "flushes": 22144,
+            "mean": 5.389820718930636e-4,
+            "p50": 2.75841994924986e-4,
+            "p99": 0.0022494980091934667,
+            "p999": 0.04334927695996813,
+            "records": 2214400
           },
-          "generator_cpu_cores": 0.27,
+          "generator_cpu_cores": 0.23,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 4.66,
-            "p99": 34.22,
-            "p99_9": 50.54,
-            "p99_99": 50.54
+            "p50": 6.89,
+            "p99": 52.77,
+            "p99_9": 57.55,
+            "p99_99": 60.1
           },
-          "records_per_s": 195647,
-          "records_per_s_max": 195647,
-          "records_per_s_min": 195647,
+          "records_per_s": 148133,
+          "records_per_s_max": 148133,
+          "records_per_s_min": 148133,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.74,
+          "server_cpu_cores": 0.76,
           "status": "clean"
         },
         {
@@ -255,25 +255,25 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 892106454,
-            "flushes": 29850,
-            "mean": 3.869772529313233e-4,
-            "p50": 1.881879712602853e-4,
-            "p99": 0.0012160778436441416,
-            "p999": 0.026660075628246002,
-            "records": 2985000
+            "bytes": 715896864,
+            "flushes": 23954,
+            "mean": 4.840083493362278e-4,
+            "p50": 2.728903551704e-4,
+            "p99": 0.0018348979314194748,
+            "p999": 0.030904054789984918,
+            "records": 2395400
           },
-          "generator_cpu_cores": 0.32,
+          "generator_cpu_cores": 0.25,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 10.62,
-            "p99": 38.97,
+            "p50": 13.78,
+            "p99": 44.38,
             "p99_9": 50.54,
-            "p99_99": 55.11
+            "p99_99": 50.54
           },
-          "records_per_s": 200033,
-          "records_per_s_max": 200033,
-          "records_per_s_min": 200033,
+          "records_per_s": 160647,
+          "records_per_s_max": 160647,
+          "records_per_s_min": 160647,
           "repetitions_completed": 1,
           "server_cpu_cores": 0.84,
           "status": "clean"
@@ -283,27 +283,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 865436828,
-            "flushes": 28956,
-            "mean": 3.8842005111203203e-4,
-            "p50": 1.9658218429480893e-4,
-            "p99": 0.0019627374496250217,
-            "p999": 0.025986978023472197,
-            "records": 2895600
+            "bytes": 695165204,
+            "flushes": 23259,
+            "mean": 4.906699772131217e-4,
+            "p50": 2.859085173990989e-4,
+            "p99": 0.0022199303665399323,
+            "p999": 0.02920150169950411,
+            "records": 2325900
           },
-          "generator_cpu_cores": 0.28,
+          "generator_cpu_cores": 0.25,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 25.27,
-            "p99": 57.55,
-            "p99_9": 77.94,
-            "p99_99": 81.39
+            "p50": 31.38,
+            "p99": 65.54,
+            "p99_9": 74.63,
+            "p99_99": 77.94
           },
-          "records_per_s": 193560,
-          "records_per_s_max": 193560,
-          "records_per_s_min": 193560,
+          "records_per_s": 155973,
+          "records_per_s_max": 155973,
+          "records_per_s_min": 155973,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.84,
+          "server_cpu_cores": 0.89,
           "status": "clean"
         },
         {
@@ -311,27 +311,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 886742126,
-            "flushes": 29668,
-            "mean": 3.8537491573412434e-4,
-            "p50": 1.9224879418259144e-4,
-            "p99": 0.002750231590004091,
-            "p999": 0.026231535325284078,
-            "records": 2966800
+            "bytes": 669540000,
+            "flushes": 22401,
+            "mean": 4.987854113655641e-4,
+            "p50": 2.9242325776755344e-4,
+            "p99": 0.004362161432816666,
+            "p999": 0.029386962194649938,
+            "records": 2240100
           },
-          "generator_cpu_cores": 0.29,
+          "generator_cpu_cores": 0.26,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 65.54,
-            "p99": 81.39,
-            "p99_9": 101.07,
-            "p99_99": 105.55
+            "p50": 84.99,
+            "p99": 110.22,
+            "p99_9": 125.52,
+            "p99_99": 125.52
           },
-          "records_per_s": 198367,
-          "records_per_s_max": 198367,
-          "records_per_s_min": 198367,
+          "records_per_s": 150340,
+          "records_per_s_max": 150340,
+          "records_per_s_min": 150340,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.84,
+          "server_cpu_cores": 0.88,
           "status": "clean"
         },
         {
@@ -339,27 +339,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 662725044,
-            "flushes": 22172,
-            "mean": 5.06043162547357e-4,
-            "p50": 2.343595451552033e-4,
-            "p99": 0.009479896366452184,
-            "p999": 0.025919485486902597,
-            "records": 2217300
+            "bytes": 641354568,
+            "flushes": 21458,
+            "mean": 5.037402833442073e-4,
+            "p50": 3.010600386763608e-4,
+            "p99": 0.007085759139402324,
+            "p999": 0.027695779754814638,
+            "records": 2145800
           },
-          "generator_cpu_cores": 0.29,
+          "generator_cpu_cores": 0.25,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 155.87,
-            "p99": 387.14,
-            "p99_9": 404.28,
-            "p99_99": 404.28
+            "p50": 177.5,
+            "p99": 230.2,
+            "p99_9": 240.39,
+            "p99_99": 251.03
           },
-          "records_per_s": 147967,
-          "records_per_s_max": 147967,
-          "records_per_s_min": 147967,
+          "records_per_s": 143993,
+          "records_per_s_max": 143993,
+          "records_per_s_min": 143993,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.96,
+          "server_cpu_cores": 0.94,
           "status": "clean"
         }
       ],
@@ -374,30 +374,30 @@
       "payload": "constant",
       "payload_seed": null,
       "peak": {
-        "connections": 16,
+        "connections": 8,
         "errors": 0,
         "flush_latency_error": null,
         "flush_latency_seconds": {
-          "bytes": 1369584977,
-          "flushes": 8950,
-          "mean": 0.0012091993296089387,
-          "p50": 3.452275526865869e-4,
-          "p99": 0.02570796410728235,
-          "p999": 0.029000056835774023,
-          "records": 4582400
+          "bytes": 1177334860,
+          "flushes": 7694,
+          "mean": 0.001354271510267741,
+          "p50": 4.892379773241023e-4,
+          "p99": 0.026869202386324953,
+          "p999": 0.03233777239604753,
+          "records": 3939328
         },
-        "generator_cpu_cores": 0.29,
+        "generator_cpu_cores": 0.28,
         "latency_ms": {
-          "p50": 31.38,
-          "p99": 46.34,
-          "p99_9": 62.76,
-          "p99_99": 65.54
+          "p50": 8.55,
+          "p99": 37.32,
+          "p99_9": 52.77,
+          "p99_99": 57.55
         },
-        "records_per_s": 306176,
-        "records_per_s_max": 306176,
-        "records_per_s_min": 306176,
+        "records_per_s": 264738,
+        "records_per_s_max": 264738,
+        "records_per_s_min": 264738,
         "repetitions_completed": 1,
-        "server_cpu_cores": 0.86
+        "server_cpu_cores": 0.92
       },
       "peak_at_ladder_limit": false,
       "record_size": 256,
@@ -408,27 +408,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1206561735,
-            "flushes": 7885,
-            "mean": 0.0014307537095751429,
-            "p50": 3.595336938558422e-4,
-            "p99": 0.02665593722452468,
-            "p999": 0.04975500459713803,
-            "records": 4037120
+            "bytes": 1177334860,
+            "flushes": 7694,
+            "mean": 0.001354271510267741,
+            "p50": 4.892379773241023e-4,
+            "p99": 0.026869202386324953,
+            "p999": 0.03233777239604753,
+            "records": 3939328
           },
-          "generator_cpu_cores": 0.27,
+          "generator_cpu_cores": 0.28,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 6.32,
-            "p99": 52.77,
-            "p99_9": 92.68,
-            "p99_99": 96.79
+            "p50": 8.55,
+            "p99": 37.32,
+            "p99_9": 52.77,
+            "p99_99": 57.55
           },
-          "records_per_s": 270097,
-          "records_per_s_max": 270097,
-          "records_per_s_min": 270097,
+          "records_per_s": 264738,
+          "records_per_s_max": 264738,
+          "records_per_s_min": 264738,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.75,
+          "server_cpu_cores": 0.92,
           "status": "clean"
         },
         {
@@ -436,27 +436,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1369584977,
-            "flushes": 8950,
-            "mean": 0.0012091993296089387,
-            "p50": 3.452275526865869e-4,
-            "p99": 0.02570796410728235,
-            "p999": 0.029000056835774023,
-            "records": 4582400
+            "bytes": 1179832406,
+            "flushes": 7710,
+            "mean": 0.001368099870298314,
+            "p50": 4.93042524113399e-4,
+            "p99": 0.02636454579427447,
+            "p999": 0.03225473929701797,
+            "records": 3947520
           },
-          "generator_cpu_cores": 0.29,
+          "generator_cpu_cores": 0.28,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 31.38,
-            "p99": 46.34,
-            "p99_9": 62.76,
-            "p99_99": 65.54
+            "p50": 35.73,
+            "p99": 48.39,
+            "p99_9": 131.07,
+            "p99_99": 131.07
           },
-          "records_per_s": 306176,
-          "records_per_s_max": 306176,
-          "records_per_s_min": 306176,
+          "records_per_s": 264226,
+          "records_per_s_max": 264226,
+          "records_per_s_min": 264226,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.86,
+          "server_cpu_cores": 0.93,
           "status": "clean"
         },
         {
@@ -464,27 +464,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1275349102,
-            "flushes": 8334,
-            "mean": 0.0012321322294216463,
-            "p50": 3.483155793573405e-4,
-            "p99": 0.02580230044297858,
-            "p999": 0.027988518131591675,
-            "records": 4267008
+            "bytes": 1107475468,
+            "flushes": 7237,
+            "mean": 0.0013840845654276633,
+            "p50": 4.99202798788184e-4,
+            "p99": 0.027289974852164774,
+            "p999": 0.03220486350985729,
+            "records": 3705344
           },
-          "generator_cpu_cores": 0.27,
+          "generator_cpu_cores": 0.28,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 52.77,
-            "p99": 84.99,
-            "p99_9": 105.55,
-            "p99_99": 131.07
+            "p50": 62.76,
+            "p99": 92.68,
+            "p99_9": 101.07,
+            "p99_99": 105.55
           },
-          "records_per_s": 285901,
-          "records_per_s_max": 285901,
-          "records_per_s_min": 285901,
+          "records_per_s": 248354,
+          "records_per_s_max": 248354,
+          "records_per_s_min": 248354,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.88,
+          "server_cpu_cores": 0.96,
           "status": "clean"
         },
         {
@@ -492,27 +492,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1273679537,
-            "flushes": 8323,
-            "mean": 0.0012048792502703351,
-            "p50": 3.5305371196147045e-4,
-            "p99": 0.025370121048263465,
-            "p999": 0.027488790022080614,
-            "records": 4261376
+            "bytes": 1084532828,
+            "flushes": 7087,
+            "mean": 0.0013425387328912092,
+            "p50": 5.427849217872576e-4,
+            "p99": 0.0257808237847977,
+            "p999": 0.03198186981064216,
+            "records": 3628544
           },
-          "generator_cpu_cores": 0.27,
+          "generator_cpu_cores": 0.3,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 110.22,
-            "p99": 149.26,
-            "p99_9": 162.77,
-            "p99_99": 162.77
+            "p50": 131.07,
+            "p99": 177.5,
+            "p99_9": 185.36,
+            "p99_99": 193.57
           },
-          "records_per_s": 286140,
-          "records_per_s_max": 286140,
-          "records_per_s_min": 286140,
+          "records_per_s": 242244,
+          "records_per_s_max": 242244,
+          "records_per_s_min": 242244,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.91,
+          "server_cpu_cores": 1.05,
           "status": "clean"
         },
         {
@@ -520,27 +520,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1073974036,
-            "flushes": 7018,
-            "mean": 0.0014230850669706468,
-            "p50": 3.963122933718608e-4,
-            "p99": 0.026015453664114226,
-            "p999": 0.038951996044780654,
-            "records": 3593216
+            "bytes": 1021024980,
+            "flushes": 6672,
+            "mean": 0.0013602793764988007,
+            "p50": 5.357277694793031e-4,
+            "p99": 0.026148028950918282,
+            "p999": 0.032270908137348564,
+            "records": 3416064
           },
-          "generator_cpu_cores": 0.27,
+          "generator_cpu_cores": 0.32,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 251.03,
-            "p99": 547.5,
-            "p99_9": 623.49,
-            "p99_99": 623.49
+            "p50": 285.87,
+            "p99": 355.01,
+            "p99_9": 370.73,
+            "p99_99": 370.73
           },
-          "records_per_s": 240538,
-          "records_per_s_max": 240538,
-          "records_per_s_min": 240538,
+          "records_per_s": 228352,
+          "records_per_s_max": 228352,
+          "records_per_s_min": 228352,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.95,
+          "server_cpu_cores": 1.12,
           "status": "clean"
         }
       ],
@@ -555,30 +555,30 @@
       "payload": "constant",
       "payload_seed": null,
       "peak": {
-        "connections": 16,
+        "connections": 8,
         "errors": 0,
         "flush_latency_error": null,
         "flush_latency_seconds": {
-          "bytes": 1424399736,
-          "flushes": 4654,
-          "mean": 0.002098398796733992,
-          "p50": 4.805744046716921e-4,
-          "p99": 0.02636569398965593,
-          "p999": 0.03130260370060083,
-          "records": 4765696
+          "bytes": 1283278146,
+          "flushes": 4193,
+          "mean": 0.002360517529215359,
+          "p50": 6.426912862639824e-4,
+          "p99": 0.027032555584846286,
+          "p999": 0.03155354267949974,
+          "records": 4293632
         },
-        "generator_cpu_cores": 0.33,
+        "generator_cpu_cores": 0.32,
         "latency_ms": {
-          "p50": 46.34,
-          "p99": 77.94,
-          "p99_9": 96.79,
-          "p99_99": 131.07
+          "p50": 34.22,
+          "p99": 46.34,
+          "p99_9": 48.39,
+          "p99_99": 48.39
         },
-        "records_per_s": 320034,
-        "records_per_s_max": 320034,
-        "records_per_s_min": 320034,
+        "records_per_s": 286242,
+        "records_per_s_max": 286242,
+        "records_per_s_min": 286242,
         "repetitions_completed": 1,
-        "server_cpu_cores": 1.06
+        "server_cpu_cores": 1.11
       },
       "peak_at_ladder_limit": false,
       "record_size": 256,
@@ -589,27 +589,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1261548438,
-            "flushes": 4122,
-            "mean": 0.0025312008733624452,
-            "p50": 5.108931924539389e-4,
-            "p99": 0.03065710924116251,
-            "p999": 0.046280982853532986,
-            "records": 4220928
+            "bytes": 1283278146,
+            "flushes": 4193,
+            "mean": 0.002360517529215359,
+            "p50": 6.426912862639824e-4,
+            "p99": 0.027032555584846286,
+            "p999": 0.03155354267949974,
+            "records": 4293632
           },
-          "generator_cpu_cores": 0.31,
+          "generator_cpu_cores": 0.32,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 31.38,
-            "p99": 60.1,
-            "p99_9": 88.75,
-            "p99_99": 88.75
+            "p50": 34.22,
+            "p99": 46.34,
+            "p99_9": 48.39,
+            "p99_99": 48.39
           },
-          "records_per_s": 281395,
-          "records_per_s_max": 281395,
-          "records_per_s_min": 281395,
+          "records_per_s": 286242,
+          "records_per_s_max": 286242,
+          "records_per_s_min": 286242,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.96,
+          "server_cpu_cores": 1.11,
           "status": "clean"
         },
         {
@@ -617,27 +617,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1424399736,
-            "flushes": 4654,
-            "mean": 0.002098398796733992,
-            "p50": 4.805744046716921e-4,
-            "p99": 0.02636569398965593,
-            "p999": 0.03130260370060083,
-            "records": 4765696
+            "bytes": 1217197626,
+            "flushes": 3977,
+            "mean": 0.0024006693487553434,
+            "p50": 6.52658826909293e-4,
+            "p99": 0.029130436067408613,
+            "p999": 0.03240424360674087,
+            "records": 4072448
           },
           "generator_cpu_cores": 0.33,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 46.34,
-            "p99": 77.94,
-            "p99_9": 96.79,
-            "p99_99": 131.07
+            "p50": 55.11,
+            "p99": 88.75,
+            "p99_9": 92.68,
+            "p99_99": 101.07
           },
-          "records_per_s": 320034,
-          "records_per_s_max": 320034,
-          "records_per_s_min": 320034,
+          "records_per_s": 272657,
+          "records_per_s_max": 272657,
+          "records_per_s_min": 272657,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.06,
+          "server_cpu_cores": 1.11,
           "status": "clean"
         },
         {
@@ -645,27 +645,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1249347645,
-            "flushes": 4082,
-            "mean": 0.002308299118079373,
-            "p50": 5.160322182260726e-4,
-            "p99": 0.027452378176831205,
-            "p999": 0.032755045226856766,
-            "records": 4179968
+            "bytes": 1196704851,
+            "flushes": 3910,
+            "mean": 0.002383973145780051,
+            "p50": 6.623451969558297e-4,
+            "p99": 0.029881118172682856,
+            "p999": 0.0326193761646853,
+            "records": 4003840
           },
-          "generator_cpu_cores": 0.32,
+          "generator_cpu_cores": 0.34,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 110.22,
+            "p50": 115.1,
             "p99": 155.87,
             "p99_9": 185.36,
-            "p99_99": 202.14
+            "p99_99": 185.36
           },
-          "records_per_s": 281327,
-          "records_per_s_max": 281327,
-          "records_per_s_min": 281327,
+          "records_per_s": 267537,
+          "records_per_s_max": 267537,
+          "records_per_s_min": 267537,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.05,
+          "server_cpu_cores": 1.14,
           "status": "clean"
         },
         {
@@ -673,27 +673,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1114679971,
-            "flushes": 3642,
-            "mean": 0.002706333333333333,
-            "p50": 5.079522466886907e-4,
-            "p99": 0.030572980182801364,
-            "p999": 0.053232627454007614,
-            "records": 3729408
+            "bytes": 1092643473,
+            "flushes": 3570,
+            "mean": 0.002520353781512605,
+            "p50": 6.718782260203673e-4,
+            "p99": 0.030022763107353707,
+            "p999": 0.03264010617443753,
+            "records": 3655680
           },
-          "generator_cpu_cores": 0.3,
+          "generator_cpu_cores": 0.33,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 240.39,
-            "p99": 480.77,
-            "p99_9": 571.74,
-            "p99_99": 571.74
+            "p50": 262.14,
+            "p99": 355.01,
+            "p99_9": 370.73,
+            "p99_99": 370.73
           },
-          "records_per_s": 249993,
-          "records_per_s_max": 249993,
-          "records_per_s_min": 249993,
+          "records_per_s": 245214,
+          "records_per_s_max": 245214,
+          "records_per_s_min": 245214,
           "repetitions_completed": 1,
-          "server_cpu_cores": 0.97,
+          "server_cpu_cores": 1.16,
           "status": "clean"
         },
         {
@@ -701,27 +701,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1256693841,
-            "flushes": 4106,
-            "mean": 0.0022376254262055527,
-            "p50": 5.007168876447255e-4,
-            "p99": 0.02906546264164395,
-            "p999": 0.032568370105563314,
-            "records": 4204544
+            "bytes": 1079177409,
+            "flushes": 3526,
+            "mean": 0.0024851749858196257,
+            "p50": 6.604942986877856e-4,
+            "p99": 0.029804832621039144,
+            "p999": 0.03423738548242546,
+            "records": 3610624
           },
-          "generator_cpu_cores": 0.32,
+          "generator_cpu_cores": 0.33,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 460.39,
-            "p99": 547.5,
-            "p99_9": 571.74,
-            "p99_99": 571.74
+            "p50": 547.5,
+            "p99": 623.49,
+            "p99_9": 651.09,
+            "p99_99": 651.09
           },
-          "records_per_s": 281668,
-          "records_per_s_max": 281668,
-          "records_per_s_min": 281668,
+          "records_per_s": 241186,
+          "records_per_s_max": 241186,
+          "records_per_s_min": 241186,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.21,
+          "server_cpu_cores": 1.3,
           "status": "clean"
         }
       ],
@@ -732,36 +732,38 @@
       "batch": 4096,
       "bytes_per_request": 1048576,
       "group_commit": false,
-      "lower_bound_reasons": [],
+      "lower_bound_reasons": [
+        "ladder_limit"
+      ],
       "payload": "constant",
       "payload_seed": null,
       "peak": {
-        "connections": 8,
+        "connections": 64,
         "errors": 0,
         "flush_latency_error": null,
         "flush_latency_seconds": {
-          "bytes": 1273220523,
-          "flushes": 1040,
-          "mean": 0.008714824038461537,
-          "p50": 0.0019490830284548807,
-          "p99": 0.037983242590885334,
-          "p999": 0.04626721989916732,
-          "records": 4259840
+          "bytes": 1187524474,
+          "flushes": 970,
+          "mean": 0.008728449484536082,
+          "p50": 0.0024930978220523885,
+          "p99": 0.04407006254147238,
+          "p999": 0.06590799632466421,
+          "records": 3973120
         },
-        "generator_cpu_cores": 0.45,
+        "generator_cpu_cores": 0.4,
         "latency_ms": {
-          "p50": 105.55,
-          "p99": 155.87,
-          "p99_9": 169.98,
-          "p99_99": 177.5
+          "p50": 1004.12,
+          "p99": 1923.1,
+          "p99_9": 2493.95,
+          "p99_99": 2493.95
         },
-        "records_per_s": 286174,
-        "records_per_s_max": 286174,
-        "records_per_s_min": 286174,
+        "records_per_s": 268151,
+        "records_per_s_max": 268151,
+        "records_per_s_min": 268151,
         "repetitions_completed": 1,
-        "server_cpu_cores": 1.66
+        "server_cpu_cores": 1.81
       },
-      "peak_at_ladder_limit": false,
+      "peak_at_ladder_limit": true,
       "record_size": 256,
       "regime_label": "batch 4096 x 256B (1MB of values per request, group commit off, segment preallocation 64MB)",
       "rungs": [
@@ -770,27 +772,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1185061419,
-            "flushes": 968,
-            "mean": 0.00917617561983471,
-            "p50": 0.0023566833908763036,
-            "p99": 0.038665832638317944,
-            "p999": 0.04532136788228811,
-            "records": 3964928
+            "bytes": 1172818992,
+            "flushes": 958,
+            "mean": 0.009045456158663883,
+            "p50": 0.002210498394510724,
+            "p99": 0.038888028422814545,
+            "p999": 0.06605679485453074,
+            "records": 3923968
           },
-          "generator_cpu_cores": 0.42,
+          "generator_cpu_cores": 0.44,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 52.77,
+            "p50": 55.11,
             "p99": 77.94,
-            "p99_9": 84.99,
-            "p99_99": 88.75
+            "p99_9": 92.68,
+            "p99_99": 92.68
           },
-          "records_per_s": 265421,
-          "records_per_s_max": 265421,
-          "records_per_s_min": 265421,
+          "records_per_s": 263782,
+          "records_per_s_max": 263782,
+          "records_per_s_min": 263782,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.57,
+          "server_cpu_cores": 1.66,
           "status": "clean"
         },
         {
@@ -798,25 +800,25 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1273220523,
-            "flushes": 1040,
-            "mean": 0.008714824038461537,
-            "p50": 0.0019490830284548807,
-            "p99": 0.037983242590885334,
-            "p999": 0.04626721989916732,
-            "records": 4259840
+            "bytes": 1175280480,
+            "flushes": 960,
+            "mean": 0.009085815625,
+            "p50": 0.00233528164440689,
+            "p99": 0.03945947282890463,
+            "p999": 0.06053103398563218,
+            "records": 3932160
           },
           "generator_cpu_cores": 0.45,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 105.55,
-            "p99": 155.87,
-            "p99_9": 169.98,
-            "p99_99": 177.5
+            "p50": 115.1,
+            "p99": 142.94,
+            "p99_9": 149.26,
+            "p99_99": 149.26
           },
-          "records_per_s": 286174,
-          "records_per_s_max": 286174,
-          "records_per_s_min": 286174,
+          "records_per_s": 263236,
+          "records_per_s_max": 263236,
+          "records_per_s_min": 263236,
           "repetitions_completed": 1,
           "server_cpu_cores": 1.66,
           "status": "clean"
@@ -826,27 +828,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1219353428,
-            "flushes": 996,
-            "mean": 0.009193300200803214,
-            "p50": 0.0022593615481048576,
-            "p99": 0.03966502344605729,
-            "p999": 0.04567335735526317,
-            "records": 4079616
+            "bytes": 1152019670,
+            "flushes": 941,
+            "mean": 0.009376146652497343,
+            "p50": 0.002179064881545414,
+            "p99": 0.042689369168339535,
+            "p999": 0.04597579192749136,
+            "records": 3854336
           },
-          "generator_cpu_cores": 0.45,
+          "generator_cpu_cores": 0.44,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 230.2,
-            "p99": 285.87,
-            "p99_9": 298.53,
-            "p99_99": 311.74
+            "p50": 240.39,
+            "p99": 311.74,
+            "p99_9": 339.96,
+            "p99_99": 339.96
           },
-          "records_per_s": 274159,
-          "records_per_s_max": 274159,
-          "records_per_s_min": 274159,
+          "records_per_s": 256956,
+          "records_per_s_max": 256956,
+          "records_per_s_min": 256956,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.61,
+          "server_cpu_cores": 1.66,
           "status": "clean"
         },
         {
@@ -854,27 +856,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1237717902,
-            "flushes": 1011,
-            "mean": 0.009005854599406529,
-            "p50": 0.00238567523518657,
-            "p99": 0.038830300104283275,
-            "p999": 0.06547865143108554,
-            "records": 4141056
+            "bytes": 1125086780,
+            "flushes": 919,
+            "mean": 0.009341496191512512,
+            "p50": 0.0023709134762713103,
+            "p99": 0.04226310762623854,
+            "p999": 0.05595357548499215,
+            "records": 3764224
           },
-          "generator_cpu_cores": 0.4,
+          "generator_cpu_cores": 0.39,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 460.39,
-            "p99": 623.49,
-            "p99_9": 651.09,
-            "p99_99": 651.09
+            "p50": 524.29,
+            "p99": 597.05,
+            "p99_9": 597.05,
+            "p99_99": 597.05
           },
-          "records_per_s": 277163,
-          "records_per_s_max": 277163,
-          "records_per_s_min": 277163,
+          "records_per_s": 252587,
+          "records_per_s_max": 252587,
+          "records_per_s_min": 252587,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.56,
+          "server_cpu_cores": 1.75,
           "status": "clean"
         },
         {
@@ -882,27 +884,27 @@
           "errors": 0,
           "flush_latency_error": null,
           "flush_latency_seconds": {
-            "bytes": 1238942963,
-            "flushes": 1012,
-            "mean": 0.00893170256916996,
-            "p50": 0.002548525825389513,
-            "p99": 0.041735653743260714,
-            "p999": 0.05500377102056822,
-            "records": 4145152
+            "bytes": 1187524474,
+            "flushes": 970,
+            "mean": 0.008728449484536082,
+            "p50": 0.0024930978220523885,
+            "p99": 0.04407006254147238,
+            "p999": 0.06590799632466421,
+            "records": 3973120
           },
-          "generator_cpu_cores": 0.42,
+          "generator_cpu_cores": 0.4,
           "generator_saturated": false,
           "latency_ms": {
-            "p50": 961.55,
-            "p99": 1095.0,
-            "p99_9": 1143.48,
-            "p99_99": 1143.48
+            "p50": 1004.12,
+            "p99": 1923.1,
+            "p99_9": 2493.95,
+            "p99_99": 2493.95
           },
-          "records_per_s": 278528,
-          "records_per_s_max": 278528,
-          "records_per_s_min": 278528,
+          "records_per_s": 268151,
+          "records_per_s_max": 268151,
+          "records_per_s_min": 268151,
           "repetitions_completed": 1,
-          "server_cpu_cores": 1.76,
+          "server_cpu_cores": 1.81,
           "status": "clean"
         }
       ],
@@ -911,22 +913,22 @@
     }
   ],
   "latency_ms": {
-    "p50": 11.59,
-    "p99": 28.77,
-    "p99_9": 38.97,
-    "p99_99": 55.11
+    "p50": 31.38,
+    "p99": 52.77,
+    "p99_9": 68.44,
+    "p99_99": 74.63
   },
   "headline_status": "peak",
-  "route_refreshes": 256,
+  "route_refreshes": 384,
   "record_size": 256,
   "rate_limited": 0,
   "linger_bytes": 2820,
   "lower_bound_reasons": [],
-  "records": 764330,
+  "records": 570300,
   "meta": {
-    "command": "mix malachi.loadtest --scenario=produce --connections=64 --duration=15 --warmup=3 --batch=10 --record-size=256 --keys=1000 --pipeline=1 --max=100 --window=100 --prepopulate=0 --topics=1 --topic=loadtest_1796443101446 --host=127.0.0.1 --port=4040 --connect-strategy=bounded --connect-concurrency=32 --linger-ms=0 --linger-bytes=2820 --user=admin --json",
-    "git_ref": "86f4aeb",
-    "git_ref_date": "2026-12-05T00:53:07-03:00",
+    "command": "mix malachi.loadtest --scenario=produce --connections=128 --duration=15 --warmup=3 --batch=10 --record-size=256 --keys=1000 --pipeline=1 --max=100 --window=100 --prepopulate=0 --topics=1 --topic=loadtest_1796443392070 --host=127.0.0.1 --port=4040 --connect-strategy=bounded --connect-concurrency=32 --linger-ms=0 --linger-bytes=2820 --user=admin --json",
+    "git_ref": "b81c9b9",
+    "git_ref_date": "2026-12-05T00:53:49-03:00",
     "hardware": {
       "cores": 1,
       "cpu": "x86_64-pc-linux-gnu",
@@ -934,17 +936,17 @@
       "schedulers": 1
     },
     "malachi_version": "0.29.1",
-    "timestamp": "2026-12-05T03:58:43.311266Z"
+    "timestamp": "2026-12-05T04:03:37.772849Z"
   },
   "pipeline": 1,
   "dropped": 0,
-  "ops_per_s": 5096,
-  "connections": 64,
-  "mb_per_s": 12.44,
+  "ops_per_s": 3802,
+  "connections": 128,
+  "mb_per_s": 9.28,
   "payload_seed": null,
   "linger_ms": 0,
-  "moved": 256,
-  "records_per_s": 50955,
+  "moved": 384,
+  "records_per_s": 38020,
   "flush_latency_error": null,
   "segment_prealloc_bytes": 67108864,
   "peak_at_ladder_limit": false,
@@ -952,17 +954,17 @@
   "generator_cpu_budget": 1,
   "server_cpu_budget": 3,
   "payload_pool_values": null,
-  "server_cpu_cores": 0.77,
+  "server_cpu_cores": 0.7,
   "scenario": "produce",
   "payload": "constant",
   "sweep": {
     "aa_control": {
       "batch": 10,
-      "connections": 64,
-      "delta_pct": -9.2,
-      "first_records_per_s": 50955,
+      "connections": 128,
+      "delta_pct": 0.5,
+      "first_records_per_s": 38020,
       "repeat_errors": 0,
-      "repeat_records_per_s": 46267
+      "repeat_records_per_s": 38220
     },
     "aa_control_reason": null,
     "batch_ladder": [
@@ -1009,7 +1011,7 @@
         128
       ]
     },
-    "cpu_sampled": true,
+    "cpu_sampled": false,
     "generator_saturation_threshold": 0.9,
     "group_commit": false,
     "headline_batch": 10,
@@ -1022,15 +1024,15 @@
   },
   "duration_s": 15,
   "flush_latency_seconds": {
-    "bytes": 227622760,
-    "flushes": 76171,
-    "mean": 1.7829792178125533e-4,
-    "p50": 1.4512810797328028e-4,
-    "p99": 3.44313302415731e-4,
-    "p999": 0.0015911650321626157,
-    "records": 761710
+    "bytes": 169800988,
+    "flushes": 56822,
+    "mean": 2.360072507127521e-4,
+    "p50": 1.9105125814835046e-4,
+    "p99": 4.390464366517696e-4,
+    "p999": 0.001455122146207385,
+    "records": 568220
   },
-  "generator_cpu_cores": 0.29,
+  "generator_cpu_cores": 0.23,
   "group_commit": false,
   "overloaded": 0,
   "batch": 10,
