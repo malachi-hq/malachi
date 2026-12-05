@@ -26,6 +26,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "Falha no handshake TLS: %{reason}",
       "en_US" => "TLS handshake failed: %{reason}"
     },
+    socket_hand_off_failed: %{
+      "pt_BR" => "Falha ao entregar o socket aceito ao processo de conexão: %{reason}",
+      "en_US" => "Failed to hand the accepted socket to its connection process: %{reason}"
+    },
     # TLS Validator translations
     tls_validation_started: %{
       "pt_BR" => "🔒 Iniciando validação TLS...",

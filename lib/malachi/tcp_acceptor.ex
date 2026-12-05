@@ -23,6 +23,9 @@ defmodule Malachi.TCPAcceptor do
   alias Malachi.TCPProtocol
   alias Malachi.Wire
 
+  # How long a freshly spawned connection process waits for the acceptor to hand it the socket.
+  @hand_off_timeout_ms 5_000
+
   @doc """
   Starts an acceptor for `{port, opts, id, transport}`: `opts` are the `:gen_tcp`/`:ssl` listen
   options, `id` labels this acceptor in logs, and `transport` is `:gen_tcp` or `:ssl`.
@@ -64,8 +67,8 @@ defmodule Malachi.TCPAcceptor do
       {:ok, client} ->
         # Hand the raw (not-yet-handshaken) socket to a fresh process and go back to accepting at once.
         # The TLS handshake then runs in that process, so a slow or malicious peer cannot stall this
-        # acceptor for the whole handshake.
-        hand_off_client(client, transport)
+        # acceptor for the whole handshake. A failed hand-off is released, counted and logged inside it.
+        _ = hand_off_client(client, transport)
 
         send(self(), :accept)
         {:noreply, %{state | connections: state.connections + 1, idle_count: 0}}
@@ -111,31 +114,70 @@ defmodule Malachi.TCPAcceptor do
     end
   end
 
+  @doc false
   # Hands the raw accepted socket to a fresh process, transferring socket ownership to it and then
   # signaling that the transfer is complete. That process performs the TLS handshake (for `:ssl`) and
   # serves the client, so neither the handshake nor request handling runs in the acceptor.
-  defp hand_off_client(client, transport) do
-    pid =
-      spawn(fn ->
-        # Wait for socket ownership transfer before proceeding
-        receive do
-          :socket_ready ->
-            case establish_client_socket(client, transport) do
-              nil -> :ok
-              client_socket -> handle_client(client_socket, transport)
-            end
-        after
-          5000 -> :timeout
-        end
-      end)
+  #
+  # When the transfer fails, the waiting process is told so and exits without touching the socket, the
+  # failure is counted and logged, and a `:gen_tcp` socket is closed here: it is still owned by the
+  # acceptor, which outlives every connection, so nothing else would ever release its descriptor.
+  # Public only so the failure path can be driven from a test.
+  @spec hand_off_client(term(), :gen_tcp | :ssl) :: {:ok, pid()} | {:error, term()}
+  def hand_off_client(client, transport) do
+    pid = spawn(fn -> await_socket_ready(client, transport, @hand_off_timeout_ms) end)
 
-    case transport do
-      :ssl -> :ssl.controlling_process(client, pid)
-      :gen_tcp -> :gen_tcp.controlling_process(client, pid)
+    case transfer_ownership(client, transport, pid) do
+      :ok ->
+        send(pid, :socket_ready)
+        {:ok, pid}
+
+      {:error, reason} ->
+        release_failed_socket(client, transport)
+        send(pid, :hand_off_failed)
+        Malachi.Metrics.increment_socket_hand_off_failed()
+        Logger.warning(I18n.t(:socket_hand_off_failed, reason: inspect(reason)))
+        {:error, reason}
     end
-
-    send(pid, :socket_ready)
   end
+
+  @doc false
+  # The connection process's side of the hand-off: wait for the acceptor to say the socket is ours, then
+  # serve the client. A failed transfer ends the wait at once. A wait that expires means the acceptor never
+  # finished the hand-off, so the socket is released before exiting. Public only for tests.
+  @spec await_socket_ready(term(), :gen_tcp | :ssl, timeout()) :: :ok
+  def await_socket_ready(client, transport, timeout) do
+    receive do
+      :socket_ready ->
+        case establish_client_socket(client, transport) do
+          nil -> :ok
+          client_socket -> handle_client(client_socket, transport)
+        end
+
+        :ok
+
+      :hand_off_failed ->
+        :ok
+    after
+      timeout ->
+        release_failed_socket(client, transport)
+    end
+  end
+
+  defp transfer_ownership(client, :gen_tcp, pid), do: :gen_tcp.controlling_process(client, pid)
+  defp transfer_ownership(client, :ssl, pid), do: :ssl.controlling_process(client, pid)
+
+  # Releases an accepted socket whose hand-off did not complete. A port can be closed by any process, so
+  # this works whether or not the caller owns it. A socket from `:ssl.transport_accept/2` needs nothing:
+  # its connection process ends the socket when the process that owns it exits, the only error its
+  # `controlling_process/2` returns means that process is already gone, and `:ssl.close/1` refuses to act
+  # on a socket that has not been through `:ssl.handshake/2`.
+  defp release_failed_socket(client, :gen_tcp) do
+    :gen_tcp.close(client)
+    :ok
+  end
+
+  defp release_failed_socket(_client, :ssl), do: :ok
 
   # Budget for the TLS handshake, run in the connection process. Dedicated (not the accept idle-backoff,
   # which is inverted: long when idle, short when busy) so a stalled handshake is bounded regardless of load.
