@@ -886,6 +886,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "rebalanceamento automático parcial: aplicado=%{applied} falha=%{failure}",
       "en_US" => "auto-rebalance partial: applied=%{applied} failure=%{failure}"
     },
+    rebalance_roles_unknown: %{
+      "pt_BR" => "rebalanceamento deixou de fora %{count} vnode(s) com um membro de papel desconhecido: %{vnodes}",
+      "en_US" => "rebalance left out %{count} vnode(s) with a member whose role is unknown: %{vnodes}"
+    },
     vnode_coordinators_down: %{
       "pt_BR" => "coordenadores do vnode %{vnode} caíram (%{reason}); reiniciando no próximo reconcile",
       "en_US" => "vnode %{vnode} coordinators went down (%{reason}); restarting on the next reconcile"

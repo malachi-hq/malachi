@@ -2,8 +2,9 @@ defmodule Malachi.Cluster.Rebalance do
   @moduledoc """
   Executes a rebalancing plan (from `Malachi.Application.rebalance_plan/2`) against the vnodes' ra
   clusters. For each change it **adds the joining members before removing the leaving ones**
-  (add-before-remove, so a vnode never drops below its replication factor mid-move; how an add keeps a
-  vnode with a dead member at quorum is on `ra_add_member/4`) through injected `add_member` /
+  (add-before-remove, so a vnode never drops below its replication factor mid-move; an add joins its
+  member as a promotable non-voter and answers only once the group has promoted it, so the remove that
+  follows runs against a caught-up voter, see `ra_add_member/4`) through injected `add_member` /
   `remove_member` seams, so the executor is testable without ra, and R3-b supplies the real ra ops.
 
   It is **idempotent**: the seams must treat an already-present add / already-gone remove as `:ok`, so an
@@ -19,8 +20,9 @@ defmodule Malachi.Cluster.Rebalance do
   under, and hands every step a `t:budget/0` that answers how long the run may still act: `:expired` once
   the lease is no longer held at that same token, or its renew deadline has passed
   (`Malachi.Cluster.LeaseHolder.lease_deadline/1`). The budget is read before every step and before every
-  request a step sends to ra (the start, each join or leave, each retry), and each of those requests is
-  given what remains of it as its timeout, never more than the request's own default.
+  request a step sends to ra (each role read, the start, each join or leave, each retry, the barrier), and
+  each of those requests is given what remains of it as its timeout, never more than the request's own
+  default.
 
   What stays open is the tail of the last request sent. A timeout bounds each call to ra, not the request:
   ra follows a redirect to the leader with a fresh timeout of the same length, and a request that timed
@@ -37,6 +39,7 @@ defmodule Malachi.Cluster.Rebalance do
 
   alias Malachi.Cluster.MetadataMachine
   alias Malachi.Cluster.RaCluster
+  alias Malachi.Cluster.RaResume
 
   @system :default
   @machine {:module, MetadataMachine, %{}}
@@ -46,9 +49,29 @@ defmodule Malachi.Cluster.Rebalance do
   @membership_timeout_ms 5_000
   @change_retry_ms 5_000
   @change_retry_sleep_ms 100
+  # How long an add made outside any run waits for a promotion: the lease's default renew deadline, the
+  # bound a run's own wait never exceeds.
+  @unbounded_wait_ms 10_000
+  # The barrier of a settled read: answered by the leader only with no membership change pending, and
+  # applied there to its state with nothing of this module's code.
+  @barrier_query {:erlang, :is_map, []}
 
   @type change :: %{vnode_id: atom(), add: [node()], remove: [node()]}
   @type step :: :add | :remove
+
+  @typedoc """
+  The role the group's leader gives a member (`member_roles/3`): its membership, `:unknown` when it is
+  neither a voter nor promotable or cannot be read, and its uid, `nil` for an initial member.
+  """
+  @type role :: %{membership: :voter | :promotable | :unknown, uid: binary() | nil}
+  @type roles :: %{node() => role()}
+
+  @typedoc "What `start_local_member/7` did on the new member's node."
+  @type start_result ::
+          {:resumed, binary()}
+          | {:created, binary()}
+          | {:other, binary(), :stopped | {:running, atom()}}
+          | {:error, term()}
 
   @typedoc """
   The lease a run is fenced by: `{:ok, fence, remaining_ms}` while this node holds it, `:error` otherwise
@@ -151,57 +174,542 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  defp unbounded, do: {:ok, :infinity}
+  @doc """
+  The budget of a call made outside any run: never expired, and no bound but each request's own.
+  """
+  @spec no_budget() :: {:ok, :infinity}
+  def no_budget, do: {:ok, :infinity}
+
+  @doc """
+  A budget that answers like `budget` until `deadline_at` (a `System.monotonic_time(:millisecond)`
+  instant), and `:expired` from then on: `{:ok, remaining_ms}` is never more than what is left until
+  `deadline_at`, and an unbounded `budget` is bounded by it. How a wait inside a step gets its own
+  deadline without ever outliving the lease.
+  """
+  @spec capped_budget(budget(), integer()) :: budget()
+  def capped_budget(budget, deadline_at) do
+    fn ->
+      left_ms = deadline_at - System.monotonic_time(:millisecond)
+
+      case budget.() do
+        :expired -> :expired
+        {:ok, _remaining} when left_ms <= 0 -> :expired
+        {:ok, :infinity} -> {:ok, left_ms}
+        {:ok, remaining_ms} -> {:ok, min(remaining_ms, left_ms)}
+      end
+    end
+  end
+
+  @doc """
+  Reads the roles of vnode members from the group's leader through `server_ids`, one member at a time
+  (`:ra.members_info/2`, a leader call, each bounded by what remains of `budget` and by five seconds,
+  moving on to the next member only when one could not answer). Returns `{:ok, roles, leader}` with each
+  member node's `t:role/0`, or the error of the last member asked.
+
+  A member whose `voter_status` names `voter` or `promotable` gets that membership and its uid. One whose
+  status names no membership is a voter, as ra counts it, with no uid (`nil`): a member of the group's
+  initial membership, or one joined by its server id alone. Anything else, a `non_voter` or a uid that is
+  not a binary, is `:unknown`, and callers treat it conservatively. An answer that is not shaped like the
+  leader's (its own entry carries `status`) is refused as `{:error, :not_leader_answer}`: a follower's
+  answer leaves every other member's entry empty.
+
+  Seam: `:members_info` (`(server_id, timeout) -> ra answer`, default `:ra.members_info/2`).
+  """
+  @spec member_roles([RaCluster.server_id()], budget(), keyword()) ::
+          {:ok, roles(), RaCluster.server_id()} | {:error, term()}
+  def member_roles(server_ids, budget, opts \\ []) do
+    members_info = Keyword.get(opts, :members_info, &:ra.members_info/2)
+    request = fn server_id, timeout -> safe_call(fn -> members_info.(server_id, timeout) end) end
+
+    server_ids
+    |> one_member_at_a_time(budget, request, RaCluster.unreached_errors(), true)
+    |> parse_members_info()
+  end
+
+  defp parse_members_info({:ok, info, {_name, _node} = leader}) when is_map(info) do
+    if leader_answer?(info, leader) do
+      {:ok, Map.new(info, fn {{_name, node}, peer} -> {node, role(peer)} end), leader}
+    else
+      {:error, :not_leader_answer}
+    end
+  end
+
+  defp parse_members_info({:timeout, _server_id}), do: {:error, :timeout}
+  defp parse_members_info({:error, _reason} = error), do: error
+  defp parse_members_info(other), do: {:error, {:unexpected_answer, other}}
+
+  defp leader_answer?(info, leader) do
+    Enum.all?(Map.keys(info), &match?({name, node} when is_atom(name) and is_atom(node), &1)) and
+      match?(%{^leader => %{status: _, next_index: _}}, info)
+  end
+
+  # ra counts a member whose voter status names no membership as a voter (`match_indexes/1` skips only a
+  # membership other than `voter`): a member of the initial membership, or one joined by server id alone,
+  # as every member was before joins named a membership.
+  defp role(peer) do
+    status = Map.get(peer, :voter_status, %{})
+
+    case {Map.get(status, :membership, :voter), Map.get(status, :uid)} do
+      {membership, uid} when membership in [:voter, :promotable] and (is_binary(uid) or is_nil(uid)) ->
+        %{membership: membership, uid: uid}
+
+      _non_voter_or_not_a_uid ->
+        unknown_role()
+    end
+  end
+
+  defp unknown_role, do: %{membership: :unknown, uid: nil}
 
   @doc """
   Adds `new_node` to vnode `vnode_id`'s ra cluster (the real `add_member` seam `apply_plan/5` uses in
-  production): starts the ra server on `new_node` (via `:erpc`, as a member of the existing cluster) and
-  only then adds it to the consensus, routing the change through `current_members` (any of them reaches
-  the leader). **Idempotent**. An already-running server or already-present member counts as `:ok`. On
-  success ra replicates the vnode's state (log/snapshot) to the new member automatically.
+  production), as a **promotable non-voter** the group's leader makes a voter once it has caught up, and
+  answers `:ok` only once the group counts it as a voter. **Idempotent**: what it does depends on the role
+  the group already gives `new_node` (`member_roles/3`, or the `:roles` it is handed).
 
-  Started before it is announced, never the reverse. ra counts an announced member as a voter at once,
-  running or not, so announcing first raises the group's quorum before the member can vote. When the
-  member being replaced is on a dead node, `{A, B, C}` with C dead becomes `{A, B, C, D}`: quorum 3, with
-  two members alive. A `D` that then fails to start leaves the group unable to commit anything, including
-  the change that would take `D` or `C` back out, since ra accepts a membership change only once the one
-  before it has committed. Starting `D` first means a start that fails announces nothing and leaves the
-  quorum alone.
+  ## Why promotable
 
-  A start that fails answers its error and announces nothing. A server that started late (the call timed
-  out but the start went through on `new_node`) runs outside the group, which never counts it. A later add
-  of the same node reuses it as already started; if the planner places the member elsewhere instead, it
-  stays running and registered on `new_node`. A start whose budget ran out before its join leaves the
-  same: a server the group does not count, reused by the next holder's add. A join that fails answers its error and leaves the started
-  server running: the join may still commit, and deleting the server then would leave the group a voter
-  with no server.
+  A voter counts in the group's quorum from the moment its join is appended. Replacing a member on a dead
+  node, `{A, B, C}` with C dead, a voter join makes `{A, B, C, D}` with quorum 3 and two members alive, and
+  until `D` has caught up on the vnode's snapshot and log, every commit waits on it. A `D` that died in
+  that window left the group unable to commit anything, including the change that would take `D` or `C`
+  back out (ra accepts a membership change only once the one before it has committed), and the planner,
+  which counted `D`, never repaired it. A promotable member is not counted (ra's quorum counts voters
+  only, and a non-voter neither asks for nor grants a vote), so while `D` catches up the quorum stays with
+  the voters there were. The leader promotes `D` on its own once its log reaches the index the join was
+  appended at.
 
-  One window stays open: from the join's append until `D` acknowledges it, every commit waits on `D`, for
-  as long as `D` takes to catch up on the vnode's snapshot and log. A `D` that dies inside that window
-  leaves the group in the state above until `D`'s or `C`'s node comes back. A later rebalance does not
-  repair it, since the planner already counts `D` as a member and never adds it again.
+  What stays open is the window of the leave that follows: from `D`'s promotion until `C`'s leave commits,
+  `{A, B, C, D}` needs three of its four members. `D` is caught up by then, so the window lasts as long as
+  committing one entry, not a catch-up. The promotion itself is made by the leader, outside the lease's
+  fence.
 
-  Seams, defaulting to live `ra`: `:erpc` (`(node, module, function, args, timeout) -> term`, how the
-  server is started on `new_node`), `:join` (`(server_id, new_server_id, timeout) -> ra answer`, sent to
-  one member at a time) and `:start_timeout_ms` (default 10 seconds), the bound on the remote start.
-  `:budget` (`t:budget/0`, unbounded by default) bounds the start and every join sent; once it has
-  expired nothing more is sent and the answer is `{:error, :lease_expired}`.
+  ## What happens, by the role the group gives `new_node`
+
+    * **absent**: its server is started on `new_node` as promotable, under a uid generated here, and then
+      announced with that uid. A server already running there that believes itself promotable (the
+      remains of a start that outlived its call) is reused under its own uid. A server registered there
+      and stopped (a member removed while its node was down, whose delete could not reach it) is never
+      restarted, since a restart would bring it back with the role it was started with: once the group
+      has been seen, in a settled read (below), not to count it, it is deleted and a new one created, the
+      delete its removal meant to make.
+    * **promotable**: its server is resumed when its uid is the group's; one running under another uid is
+      reused as above, by announcing that uid. When nothing is registered on `new_node`, the member is
+      announced again under a fresh uid **before** its server is created: a non-voter does not count, so
+      announcing first raises no quorum, and the fresh uid gives it a fresh promotion target, so a server
+      created afterwards is never promoted under the uid of the one that was lost. A server that turns out
+      registered under yet another uid by then is refused (`:uid_mismatch`) and the next plan retries.
+    * **voter**: nothing is announced (a promotable join over a voter would demote it). Its server is
+      resumed if stopped, and the call waits until a settled read shows it as a voter. A voter counted
+      with no server registered on `new_node` is refused (`:counted_unregistered`): creating one would
+      bring it back empty, a voter whose acknowledgements count for entries it never stored. A voter whose
+      running server has another uid is refused too (`:uid_mismatch`): it counts in the quorum and never
+      votes, and only the operator, or a later reconciler, can tell which copy to keep.
+    * **unknown**: refused (`:membership_unknown`); the planner never plans for such a vnode.
+
+  A running server that believes itself a voter while the group does not count it as one is refused
+  (`:stale_server`) and never reused: a candidate counts every vote it receives, and such a server grants
+  them. One whose role is not yet known, right after it started, answers `:membership_settling`, and the
+  next plan reads it again. A failure that is not the budget's stops the plan there (`apply_plan/5` is
+  fail-fast); none of them deletes or demotes anything.
+
+  ## The wait for the promotion
+
+  After the announce, the group's roles are read every 100 ms until `new_node` is a voter under the uid
+  announced, for at most what remained of the budget when the wait began, never extended
+  (`:promotion_timeout` past it; `:lease_expired` when the lease itself ran out). A read that shows the
+  member gone answers `:join_lost`. A voter in a read is not yet success: ra has no check-quorum, so a
+  deposed leader still answers reads. It is confirmed by a **settled read**: a barrier
+  (`:ra.consistent_query/3` with `{:erlang, :is_map, []}`, answered by the leader only once no membership
+  change is pending, and running no code of this module there) and a second read, the read, the barrier
+  and the second read all answered by the same leader. A second read that shows the member promotable
+  again answers `:promotion_reverted`. Anything else (no leader, another uid, an unreadable answer) keeps
+  the wait going. Every add, including one of a member already a voter, ends with this wait, so an add
+  answers `:ok` only on the group's word, read where it committed.
+
+  One join is sent per call and never resent after a timeout (`{:error, :timeout}`): the next plan reads
+  the roles again and decides from them. A join refused while an earlier change settles
+  (`cluster_change_not_permitted`) was never appended and is retried, for at most five seconds. A join
+  that a follower held until after this call gave up can still be appended later, and may demote for a
+  while a member already promoted; the leader promotes it again once it catches up. A creation that keeps
+  failing announces a fresh uid on every plan, one membership entry each time.
+
+  ## Bounds
+
+  Every request is bounded by the budget: the role reads, the remote start (`:start_timeout_ms`, default
+  10 seconds), each join, the barrier. The worst case of one add, with no leader answering and every
+  request timing out, is about 75 seconds: the role reads, the start, the join, a creation and the wait.
+
+  Seams, defaulting to live `ra`: `:erpc` (`(node, module, function, args, timeout) -> term`, how
+  `start_local_member/7` runs on `new_node`), `:join` (`(server_id, member, timeout) -> ra answer`),
+  `:members_info` (as on `member_roles/3`), `:query` (`(server_id, query, timeout) -> ra answer`, the
+  barrier), `:new_uid` (`(-> binary)`), `:poll_ms` (default 100) and `:start_timeout_ms`. `:budget`
+  (`t:budget/0`, `no_budget/0` by default) bounds everything; once it has expired nothing more is sent
+  and the answer is `{:error, :lease_expired}`. `:roles` skips the first read.
   """
   @spec ra_add_member(atom(), node(), [node()], keyword()) :: :ok | {:error, term()}
   def ra_add_member(vnode_id, new_node, current_members, opts \\ []) do
-    erpc = Keyword.get(opts, :erpc, &:erpc.call/5)
-    join = Keyword.get(opts, :join, &:ra.add_member/3)
-    start_timeout_ms = Keyword.get(opts, :start_timeout_ms, @start_timeout_ms)
-    budget = Keyword.get(opts, :budget, &unbounded/0)
-    server_ids = Enum.map(current_members, &{vnode_id, &1})
-    new_server = {vnode_id, new_node}
+    ctx = add_context(vnode_id, new_node, current_members, opts)
 
-    with {:ok, timeout} <- request_timeout(budget, start_timeout_ms),
-         :ok <- start_member(erpc, new_server, server_ids, timeout) do
-      change_membership(budget, fn ->
-        one_member_at_a_time(server_ids, budget, &join.(&1, new_server, &2), join_moves_on())
-      end)
+    with {:ok, roles} <- known_roles(ctx, opts) do
+      case Map.fetch(roles, new_node) do
+        :error -> add_absent(ctx)
+        {:ok, %{membership: :voter, uid: uid}} -> confirm_voter(ctx, uid)
+        {:ok, %{membership: :promotable, uid: uid}} -> add_promotable(ctx, uid)
+        {:ok, _unknown} -> {:error, {:membership_unknown, new_node}}
+      end
     end
+  end
+
+  defp add_context(vnode_id, new_node, current_members, opts) do
+    %{
+      node: new_node,
+      server_id: {vnode_id, new_node},
+      server_ids: Enum.map(current_members, &{vnode_id, &1}),
+      budget: Keyword.get(opts, :budget, &no_budget/0),
+      erpc: Keyword.get(opts, :erpc, &:erpc.call/5),
+      join: Keyword.get(opts, :join, &:ra.add_member/3),
+      query: Keyword.get(opts, :query, &:ra.consistent_query/3),
+      read_opts: Keyword.take(opts, [:members_info]),
+      new_uid: Keyword.get(opts, :new_uid, fn -> :ra.new_uid(Atom.to_string(vnode_id)) end),
+      poll_ms: Keyword.get(opts, :poll_ms, @change_retry_sleep_ms),
+      start_timeout_ms: Keyword.get(opts, :start_timeout_ms, @start_timeout_ms)
+    }
+  end
+
+  defp known_roles(ctx, opts) do
+    case Keyword.fetch(opts, :roles) do
+      {:ok, roles} ->
+        {:ok, roles}
+
+      :error ->
+        with {:ok, roles, _leader} <- member_roles(ctx.server_ids, ctx.budget, ctx.read_opts), do: {:ok, roles}
+    end
+  end
+
+  defp add_absent(ctx) do
+    uid = ctx.new_uid.()
+
+    case start_local(ctx, :resume_or_create, uid, uid) do
+      {:ok, {_created_or_resumed, ^uid}} -> join_then_await(ctx, uid)
+      {:ok, {:other, other_uid, liveness}} -> adopt(ctx, other_uid, liveness)
+      {:ok, _unexpected} -> {:error, {:uid_mismatch, ctx.node}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp add_promotable(ctx, uid) do
+    with :ok <- check_uid(ctx, uid) do
+      case start_local(ctx, :resume_only, uid, nil) do
+        {:ok, {:resumed, _uid}} -> await_voter(ctx, uid)
+        {:ok, {:other, running_uid, liveness}} -> adopt(ctx, running_uid, liveness)
+        {:error, :unregistered} -> announce_first(ctx)
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  defp confirm_voter(ctx, uid) do
+    case start_local(ctx, :resume_only, uid, nil) do
+      {:ok, {:resumed, _uid}} -> await_voter(ctx, uid)
+      {:ok, {:other, _running_uid, _liveness}} -> {:error, {:uid_mismatch, ctx.node}}
+      {:error, :unregistered} -> {:error, {:counted_unregistered, ctx.node}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # A server on `new_node` the group does not count under its uid: reused only when it believes itself
+  # promotable, replaced only when stopped (see `ra_add_member/4`).
+  defp adopt(ctx, uid, {:running, :promotable}), do: join_then_await(ctx, uid)
+  defp adopt(ctx, _uid, {:running, :unknown}), do: {:error, {:membership_settling, ctx.node}}
+  defp adopt(ctx, _uid, {:running, _counts_itself}), do: {:error, {:stale_server, ctx.node}}
+  defp adopt(ctx, stopped_uid, :stopped), do: replace_stopped(ctx, stopped_uid)
+
+  defp replace_stopped(ctx, stopped_uid) do
+    uid = ctx.new_uid.()
+
+    with :ok <- confirm_not_counted(ctx, stopped_uid) do
+      case start_local(ctx, :replace_stopped, stopped_uid, uid) do
+        {:ok, {:created, ^uid}} -> join_then_await(ctx, uid)
+        {:ok, {:other, running_uid, {:running, _membership} = liveness}} -> adopt(ctx, running_uid, liveness)
+        {:ok, _unexpected} -> {:error, {:uid_mismatch, ctx.node}}
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  defp announce_first(ctx) do
+    uid = ctx.new_uid.()
+
+    with :ok <- join(ctx, uid) do
+      case start_local(ctx, :resume_or_create, uid, uid) do
+        {:ok, {_created_or_resumed, ^uid}} -> await_voter(ctx, uid)
+        {:ok, _another} -> {:error, {:uid_mismatch, ctx.node}}
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  defp join_then_await(ctx, uid) do
+    with :ok <- check_uid(ctx, uid),
+         :ok <- join(ctx, uid) do
+      await_voter(ctx, uid)
+    end
+  end
+
+  # One promotable join, sent to one member at a time but never resent after a timeout (see
+  # `ra_add_member/4`).
+  defp join(ctx, uid) do
+    member = promotable_join(ctx.server_id, uid)
+
+    change_membership(ctx.budget, fn ->
+      one_member_at_a_time(ctx.server_ids, ctx.budget, &ctx.join.(&1, member, &2), join_moves_on(), false)
+    end)
+  end
+
+  # The only place a join is built: ra 3.2.0's leader crashes on a promotable join with no uid.
+  defp promotable_join(server_id, uid) when is_binary(uid), do: %{id: server_id, uid: uid, membership: :promotable}
+
+  defp check_uid(ctx, uid), do: if(valid_uid?(uid), do: :ok, else: {:error, {:no_uid, ctx.node}})
+
+  # ra's own check of a uid, which raises on anything but a string.
+  defp valid_uid?(uid), do: is_binary(uid) and :ra_lib.validate_base64uri(uid)
+
+  defp await_voter(ctx, uid) do
+    budget = wait_budget(ctx)
+    wait(ctx, budget, :promotion_timeout, fn -> voter_step(ctx, budget, uid) end)
+  end
+
+  defp voter_step(ctx, budget, uid) do
+    case member_roles(ctx.server_ids, budget, ctx.read_opts) do
+      {:ok, roles, leader} ->
+        case Map.get(roles, ctx.node) do
+          nil -> {:done, {:error, :join_lost}}
+          %{membership: :voter, uid: ^uid} = role -> settle_voter(ctx, budget, leader, role)
+          _not_yet -> :again
+        end
+
+      {:error, _unread} ->
+        :again
+    end
+  end
+
+  defp settle_voter(ctx, budget, leader, role) do
+    case settled(ctx, budget, leader, role) do
+      :settled -> {:done, :ok}
+      {:changed, nil} -> {:done, {:error, :join_lost}}
+      {:changed, %{membership: :promotable}} -> {:done, {:error, :promotion_reverted}}
+      _unsettled -> :again
+    end
+  end
+
+  # The group no longer counts the stopped server's uid on `new_node`: absent from it, or announced
+  # under another uid as a non-voter, in a settled read.
+  defp confirm_not_counted(ctx, stopped_uid) do
+    budget = wait_budget(ctx)
+    wait(ctx, budget, :membership_unconfirmed, fn -> not_counted_step(ctx, budget, stopped_uid) end)
+  end
+
+  defp not_counted_step(ctx, budget, stopped_uid) do
+    with {:ok, roles, leader} <- member_roles(ctx.server_ids, budget, ctx.read_opts),
+         role = Map.get(roles, ctx.node),
+         true <- not_counted?(role, stopped_uid),
+         :settled <- settled(ctx, budget, leader, role) do
+      {:done, :ok}
+    else
+      false -> {:done, {:error, {:stale_server, ctx.node}}}
+      {:changed, _role} -> {:done, {:error, {:membership_changed, ctx.node}}}
+      _unread_or_unsettled -> :again
+    end
+  end
+
+  defp not_counted?(nil, _stopped_uid), do: true
+  defp not_counted?(%{membership: :promotable, uid: uid}, stopped_uid), do: uid != stopped_uid
+  defp not_counted?(_role, _stopped_uid), do: false
+
+  # A role read at `leader` holds once the leader has answered a barrier, which it does only with no
+  # membership change pending, and a second read gives the same role: the read, the barrier and the
+  # second read all answered by that same leader.
+  defp settled(ctx, budget, leader, role) do
+    with {:ok, timeout} <- request_timeout(budget, @membership_timeout_ms),
+         {:ok, _is_map, ^leader} <- safe_call(fn -> ctx.query.(leader, @barrier_query, timeout) end),
+         {:ok, roles, ^leader} <- member_roles(leader_first(ctx.server_ids, leader), budget, ctx.read_opts) do
+      case Map.get(roles, ctx.node) do
+        ^role -> :settled
+        reread -> {:changed, reread}
+      end
+    else
+      _unsettled -> :unsettled
+    end
+  end
+
+  defp leader_first(server_ids, leader), do: [leader | List.delete(server_ids, leader)]
+
+  # What remained of the budget when a wait began, and never more (see `ra_add_member/4`).
+  defp wait_budget(ctx) do
+    remaining_ms =
+      case ctx.budget.() do
+        {:ok, :infinity} -> @unbounded_wait_ms
+        {:ok, remaining_ms} -> remaining_ms
+        :expired -> 0
+      end
+
+    capped_budget(ctx.budget, System.monotonic_time(:millisecond) + remaining_ms)
+  end
+
+  # Runs `step` every `poll_ms` until it is done or `budget` expires: past the wait's own deadline that
+  # is `deadline_error`, and the lease lost only when the run's budget has expired too.
+  defp wait(ctx, budget, deadline_error, step) do
+    case budget.() do
+      {:ok, _remaining} ->
+        case step.() do
+          {:done, result} ->
+            result
+
+          :again ->
+            Process.sleep(ctx.poll_ms)
+            wait(ctx, budget, deadline_error, step)
+        end
+
+      :expired ->
+        case ctx.budget.() do
+          {:ok, _remaining} -> {:error, deadline_error}
+          :expired -> {:error, :lease_expired}
+        end
+    end
+  end
+
+  # Runs `start_local_member/7` on `new_node`, bounded by the budget, and checks every uid it answers.
+  defp start_local(ctx, mode, expected_uid, new_uid) do
+    with {:ok, timeout} <- request_timeout(ctx.budget, ctx.start_timeout_ms) do
+      args = [mode, ctx.server_id, expected_uid, new_uid, ctx.server_ids, timeout]
+
+      ctx.erpc
+      |> safe_erpc(ctx.node, __MODULE__, :start_local_member, args, timeout)
+      |> started(ctx)
+    end
+  end
+
+  defp started({kind, uid} = result, ctx) when kind in [:resumed, :created], do: checked_uid(result, uid, ctx)
+  defp started({:other, uid, liveness} = result, ctx) when liveness == :stopped, do: checked_uid(result, uid, ctx)
+  defp started({:other, uid, {:running, _membership}} = result, ctx), do: checked_uid(result, uid, ctx)
+  defp started({:error, _reason} = error, _ctx), do: error
+  defp started(other, _ctx), do: {:error, {:unexpected_answer, other}}
+
+  defp checked_uid(result, uid, ctx) do
+    with :ok <- check_uid(ctx, uid), do: {:ok, result}
+  end
+
+  @doc """
+  Starts vnode member `server_id` on **this** node, the half of `ra_add_member/4` that runs on the new
+  member's node (through `:erpc`), so that what it reads and what it does are one step there. Never
+  restarts a server registered under another uid than `expected_uid` (`nil` accepts any, for a member of
+  the group's initial membership), never creates over a registered name, and deletes only in
+  `:replace_stopped`, a server registered under `expected_uid` and not running.
+
+  By `mode`:
+
+    * `:resume_only`: resumes the registered server; `{:error, :unregistered}` when there is none.
+    * `:resume_or_create`: the same, but with none registered, creates it as promotable under `new_uid`.
+    * `:replace_stopped`: deletes the stopped server registered under `expected_uid` (bounded by
+      `timeout`) and creates it as promotable under `new_uid`.
+
+  Answers `{:resumed, uid}`, `{:created, uid}`, `{:other, uid, liveness}` for a registered server it left
+  untouched (`:stopped`, or `{:running, membership}` with the membership the server gives itself, read
+  without calling it), or `{:error, reason}`.
+
+  Seams, defaulting to live `ra`: `:uid_of` (`(name) -> uid | :undefined`), `:restart`, `:start_server`
+  (as `:ra.start_server/5`), `:force_delete` (`(system, server_id, timeout) -> term`) and `:key_metrics`
+  (`(server_id) -> map`).
+  """
+  @spec start_local_member(
+          :resume_only | :resume_or_create | :replace_stopped,
+          RaCluster.server_id(),
+          binary() | nil,
+          binary() | nil,
+          [RaCluster.server_id()],
+          timeout(),
+          keyword()
+        ) :: start_result()
+  def start_local_member(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, ra \\ []) do
+    uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
+
+    case uid_of.(name) do
+      :undefined ->
+        create_unregistered(mode, server_id, new_uid, server_ids, ra)
+
+      ^expected_uid when mode == :replace_stopped ->
+        replace_if_stopped(server_id, expected_uid, new_uid, server_ids, timeout, ra)
+
+      uid when mode != :replace_stopped and (expected_uid == nil or uid == expected_uid) ->
+        resume_registered(server_id, uid, ra)
+
+      uid ->
+        {:other, uid, liveness(server_id, ra)}
+    end
+  end
+
+  defp create_unregistered(:resume_only, _server_id, _new_uid, _server_ids, _ra), do: {:error, :unregistered}
+
+  defp create_unregistered(_mode, server_id, new_uid, server_ids, ra) do
+    case create(server_id, new_uid, server_ids, ra) do
+      :ok -> {:created, new_uid}
+      {:error, reason} -> if registered_meanwhile?(reason), do: registered_as(server_id, ra), else: {:error, reason}
+    end
+  end
+
+  defp replace_if_stopped(server_id, stopped_uid, new_uid, server_ids, timeout, ra) do
+    force_delete = Keyword.get(ra, :force_delete, &:ra.force_delete_server/3)
+
+    with :stopped <- liveness(server_id, ra),
+         :ok <- force_delete.(@system, server_id, timeout),
+         :ok <- create(server_id, new_uid, server_ids, ra) do
+      {:created, new_uid}
+    else
+      {:running, _membership} = running -> {:other, stopped_uid, running}
+      {:error, _reason} = error -> error
+      other -> {:error, other}
+    end
+  end
+
+  defp resume_registered(server_id, uid, ra) do
+    restart = Keyword.get(ra, :restart, &:ra.restart_server/2)
+
+    case RaResume.resume_or(@system, server_id, fn -> {:error, :unregistered} end, restart) do
+      :ok -> {:resumed, uid}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp create({vnode_id, _node} = server_id, uid, server_ids, ra) do
+    start_server = Keyword.get(ra, :start_server, &:ra.start_server/5)
+    start_server.(@system, vnode_id, %{id: server_id, uid: uid, membership: :promotable}, @machine, server_ids)
+  end
+
+  # A start that lost a race with another one for the same name: answer what is registered now.
+  defp registered_as({name, _node} = server_id, ra) do
+    uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
+
+    case uid_of.(name) do
+      :undefined -> {:error, :not_new}
+      uid -> {:other, uid, liveness(server_id, ra)}
+    end
+  end
+
+  defp registered_meanwhile?(:not_new), do: true
+  defp registered_meanwhile?(reason), do: already_started?(reason)
+
+  # Whether the server runs, and the membership it gives itself, read from ra's local state table without
+  # calling the server (`:ra.key_metrics/1`).
+  defp liveness(server_id, ra) do
+    key_metrics = Keyword.get(ra, :key_metrics, &:ra.key_metrics/1)
+
+    case key_metrics.(server_id) do
+      %{state: :noproc} -> :stopped
+      %{membership: membership} when membership in [:voter, :promotable, :non_voter] -> {:running, membership}
+      _unknown -> {:running, :unknown}
+    end
+  catch
+    _kind, _reason -> {:running, :unknown}
   end
 
   @doc """
@@ -230,12 +738,12 @@ defmodule Malachi.Cluster.Rebalance do
   def ra_remove_member(vnode_id, leaving_node, current_members, opts \\ []) do
     leave = Keyword.get(opts, :leave, &:ra.leave_and_delete_server/4)
     stop = Keyword.get(opts, :stop, &:ra.stop_server/2)
-    budget = Keyword.get(opts, :budget, &unbounded/0)
+    budget = Keyword.get(opts, :budget, &no_budget/0)
     server_ids = Enum.map(current_members, &{vnode_id, &1})
     target = {vnode_id, leaving_node}
 
     change_membership(budget, fn ->
-      one_member_at_a_time(server_ids, budget, &leave_then_delete(leave, stop, &1, target, &2), leave_moves_on())
+      one_member_at_a_time(server_ids, budget, &leave_then_delete(leave, stop, &1, target, &2), leave_moves_on(), true)
     end)
   end
 
@@ -279,15 +787,6 @@ defmodule Malachi.Cluster.Rebalance do
   defp after_committed_leave({:error, reason}) when reason in [:system_not_started, :not_found], do: :ok
   defp after_committed_leave(other), do: other
 
-  defp start_member(erpc, {vnode_id, new_node} = new_server, server_ids, timeout) do
-    args = [@system, vnode_id, new_server, @machine, server_ids]
-
-    case safe_erpc(erpc, new_node, :ra, :start_server, args, timeout) do
-      :ok -> :ok
-      {:error, reason} -> if already_started?(reason), do: :ok, else: {:error, reason}
-    end
-  end
-
   # ra wraps an already-running server as {:already_started, pid}, possibly nested inside a supervisor
   # start failure; either shape means the member's server is up, which is what we want (idempotent).
   defp already_started?({:already_started, _pid}), do: true
@@ -326,15 +825,17 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  # Sends a membership request to one member at a time, moving to the next only on the answers ra itself
-  # moves on for (the member timed out, or is not running), and bounding each by the budget. ra would do
+  # Sends a request to one member at a time, moving to the next only on the answers ra itself moves on
+  # for (the member is not running, or could not be reached), and bounding each by the budget. ra would do
   # the same given the whole list, but with its full timeout for every member it tries: with three members
-  # a join could then be sent twice more after the budget had run out. Here the budget is read before
+  # a request could then be sent twice more after the budget had run out. Here the budget is read before
   # each one, so nothing is sent once it has expired.
   #
   # The errors that move on are `Malachi.Cluster.RaCluster`'s, the answers of a member that could not take
-  # the request. Unlike `RaCluster`, a timeout moves on here too, as it does in ra: a membership change sent
-  # twice is refused or heard as already done (`change_membership/3`), never applied twice.
+  # the request. A timeout moves on too when `timeouts_move_on?` says so: for a role read, which is safe to
+  # send twice, and for a leave, which a second send hears as already done. Never for a promotable join:
+  # one that timed out may still be appended, and a second one sent after it would set the member's
+  # promotion target again (`ra_add_member/4`).
   defp join_moves_on, do: RaCluster.unreached_errors()
 
   # A leave does not move on for `:system_not_started`: the leave-and-delete also answers it when the leave
@@ -342,30 +843,34 @@ defmodule Malachi.Cluster.Rebalance do
   # sending that leave again elsewhere would be heard as `not_member`.
   defp leave_moves_on, do: RaCluster.unreached_errors() -- [:system_not_started]
 
-  defp one_member_at_a_time([], _budget, _request, _move_on), do: {:error, :no_members}
+  defp one_member_at_a_time([], _budget, _request, _move_on, _timeouts_move_on?), do: {:error, :no_members}
 
-  defp one_member_at_a_time([server_id | rest], budget, request, move_on) do
+  defp one_member_at_a_time([server_id | rest], budget, request, move_on, timeouts_move_on?) do
     with {:ok, timeout} <- request_timeout(budget, @membership_timeout_ms) do
       answer = request.(server_id, timeout)
 
-      if rest != [] and move_on?(answer, move_on) do
-        one_member_at_a_time(rest, budget, request, move_on)
+      if rest != [] and move_on?(answer, move_on, timeouts_move_on?) do
+        one_member_at_a_time(rest, budget, request, move_on, timeouts_move_on?)
       else
         answer
       end
     end
   end
 
-  defp move_on?({:timeout, _server}, _move_on), do: true
-  defp move_on?(:timeout, _move_on), do: true
-  defp move_on?({:error, reason}, move_on), do: reason in move_on
-  defp move_on?(_answer, _move_on), do: false
+  defp move_on?({:timeout, _server}, _move_on, timeouts_move_on?), do: timeouts_move_on?
+  defp move_on?(:timeout, _move_on, timeouts_move_on?), do: timeouts_move_on?
+  defp move_on?({:error, reason}, move_on, _timeouts_move_on?), do: reason in move_on
+  defp move_on?(_answer, _move_on, _timeouts_move_on?), do: false
 
   # :erpc.call raises on rpc/node errors and on its timeout; normalize to {:error, _} so callers see a
   # uniform result. A timeout abandons the call but not the start on the remote node, which may still
-  # finish: that server runs outside the group, reused only by a later add of the same node.
+  # finish: `start_local_member/7` then left a server the next add finds registered.
   defp safe_erpc(erpc, node, module, fun, args, timeout) do
-    erpc.(node, module, fun, args, timeout)
+    safe_call(fn -> erpc.(node, module, fun, args, timeout) end)
+  end
+
+  defp safe_call(call) do
+    call.()
   catch
     kind, reason -> {:error, {kind, reason}}
   end

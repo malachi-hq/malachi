@@ -21,12 +21,14 @@ defmodule Malachi.Cluster.RaResume do
   a registered member is exactly the amnesia path described in the moduledoc.
 
   Returns `:ok` when resumed (or already running), otherwise `never_started_fun`'s result or the
-  restart error.
+  restart error. `restart` (`(system, server_id) -> ra answer`, default `:ra.restart_server/2`) is the
+  restart itself, a seam for callers that test this rule without ra.
   """
-  @spec resume_or(atom(), :ra.server_id(), (-> result)) :: :ok | result | {:error, term()}
+  @spec resume_or(atom(), :ra.server_id(), (-> result), (atom(), :ra.server_id() -> term())) ::
+          :ok | result | {:error, term()}
         when result: term()
-  def resume_or(system, server_id, never_started_fun) do
-    case :ra.restart_server(system, server_id) do
+  def resume_or(system, server_id, never_started_fun, restart \\ &:ra.restart_server/2) do
+    case restart.(system, server_id) do
       :ok -> :ok
       {:error, {:already_started, _pid}} -> :ok
       {:error, reason} when reason in [:name_not_registered, :not_found] -> never_started_fun.()
