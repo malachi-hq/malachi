@@ -37,6 +37,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.LeaseMachine
   alias Malachi.Cluster.LeaseReconciler
   alias Malachi.Cluster.LeaseServer
+  alias Malachi.Cluster.LeaseWork
   alias Malachi.Cluster.MemberIncarnation
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
@@ -669,6 +670,8 @@ defmodule Malachi.Application do
 
   defp rebalance_children(nodes, _vnodes) do
     _ = LeaseServer.start(@log_lease, nodes)
+    # before the coordinators start: their work under the lease is what holds the lease back on shutdown
+    _ = LeaseWork.init()
 
     [
       lease_reconciler_child(nodes),
@@ -869,6 +872,15 @@ defmodule Malachi.Application do
     error in RuntimeError -> StartupRefusal.refuse!(I18n.t(:lease_timings_invalid, reason: error.message), halt_fun)
   end
 
+  # How long the holder waits on the lease cluster for a renewal (ra's own default) and for the release on
+  # shutdown. The supervisor's shutdown message waits behind a renewal already in flight, then the release
+  # runs, so the holder's shutdown time covers both and a second more. A renewal that follows a redirect to
+  # the lease leader can take longer: the holder is then killed before it releases, and the lease expires
+  # as if there had been no early release.
+  @lease_renew_timeout_ms 5_000
+  @lease_release_timeout_ms 2_000
+  @lease_holder_shutdown_ms @lease_renew_timeout_ms + @lease_release_timeout_ms + 1_000
+
   @doc false
   @spec lease_holder_child() :: Supervisor.child_spec()
   def lease_holder_child do
@@ -879,7 +891,9 @@ defmodule Malachi.Application do
     opts = [
       name: @log_lease_holder,
       renew: fn -> renew_lease(lease_server, timings.duration_ms) end,
-      release: fn fence -> LeaseServer.release(lease_server, node(), fence) end,
+      release: fn fence ->
+        release_lease(fence, &LeaseServer.release(lease_server, node(), &1, @lease_release_timeout_ms))
+      end,
       # on becoming leader, reconcile any split a previously-crashed coordinator left in flight. Async
       # cast (never blocks the election loop); a no-op if the split coordinator is absent or nothing pends.
       on_acquired: fn _fence -> SplitCoordinator.reconcile(Malachi.LogSplitCoordinator) end,
@@ -887,12 +901,36 @@ defmodule Malachi.Application do
       renew_deadline_ms: timings.renew_deadline_ms
     ]
 
-    %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}}
+    %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}, shutdown: @lease_holder_shutdown_ms}
+  end
+
+  @doc """
+  The holder's release seam: hands the lease back at `fence` through `release` (`fence -> result`) only
+  when `Malachi.Cluster.LeaseWork.release_allowed?/1` says no lease work of this node can still land,
+  and otherwise leaves it to expire. Answers `:released`, `:failed` (the release did not answer
+  `{:ok, :ok}`) or `:skipped`, logging the last two. `lease_work` takes a test's own marker options.
+  """
+  @spec release_lease(non_neg_integer(), (non_neg_integer() -> term()), [LeaseWork.option()]) ::
+          :released | :failed | :skipped
+  def release_lease(fence, release, lease_work \\ []) do
+    if LeaseWork.release_allowed?(lease_work) do
+      case release.(fence) do
+        {:ok, :ok} ->
+          :released
+
+        other ->
+          Logger.warning(I18n.t(:lease_release_failed, fence: fence, reason: inspect(other)))
+          :failed
+      end
+    else
+      Logger.info(I18n.t(:lease_release_skipped_lease_work, fence: fence))
+      :skipped
+    end
   end
 
   # Normalizes a LeaseServer.acquire_or_renew result into the holder's renew seam contract.
   defp renew_lease(lease_server, duration) do
-    case LeaseServer.acquire_or_renew(lease_server, node(), duration) do
+    case LeaseServer.acquire_or_renew(lease_server, node(), duration, @lease_renew_timeout_ms) do
       {:ok, {:ok, fence}} -> {:ok, fence}
       {:ok, {:error, {:held, _holder}}} -> {:error, :held}
       {:error, _reason} -> {:error, :unavailable}

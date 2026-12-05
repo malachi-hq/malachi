@@ -14,10 +14,16 @@ defmodule Malachi.Cluster.SplitCoordinator do
   `Malachi.Cluster.TopologyPublisher.seam/2`, which records the ring durably before gossiping it, so a
   reshard survives a full-cluster restart. `:lease` answers `{:ok, fence} | :error`; the fence rides into
   every durable write so a coordinator that has lost the lease is refused by the store.
+
+  The topic migrations a split (or its reconcile) sends are not fenced that way, so both run as lease
+  work (`Malachi.Cluster.LeaseWork.run/2`), lease read included: the holder does not hand the lease back
+  while their tail can still land. `:lease_work` takes a test's own marker options; in production it is
+  the node's marker.
   """
 
   use GenServer
 
+  alias Malachi.Cluster.LeaseWork
   alias Malachi.Cluster.VnodeSplit
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -51,7 +57,8 @@ defmodule Malachi.Cluster.SplitCoordinator do
   def init(opts) do
     state = %{
       membership: Keyword.fetch!(opts, :membership),
-      split_opts: [publish: Keyword.fetch!(opts, :publish), lease: Keyword.fetch!(opts, :lease)]
+      split_opts: [publish: Keyword.fetch!(opts, :publish), lease: Keyword.fetch!(opts, :lease)],
+      lease_work: Keyword.get(opts, :lease_work, [])
     }
 
     # a coordinator (re)starting may be resuming after a crash mid-split: reconcile any interrupted split.
@@ -62,12 +69,13 @@ defmodule Malachi.Cluster.SplitCoordinator do
 
   @impl true
   def handle_call({:split, new_vnode_id, token, nodes}, _from, state) do
-    {:reply, VnodeSplit.split(state.membership, new_vnode_id, token, nodes, state.split_opts), state}
+    split = fn -> VnodeSplit.split(state.membership, new_vnode_id, token, nodes, state.split_opts) end
+    {:reply, LeaseWork.run(split, state.lease_work), state}
   end
 
   @impl true
   def handle_cast(:reconcile, state) do
-    VnodeSplit.reconcile(state.membership, state.split_opts)
+    LeaseWork.run(fn -> VnodeSplit.reconcile(state.membership, state.split_opts) end, state.lease_work)
     {:noreply, state}
   end
 end

@@ -739,6 +739,24 @@ defmodule Malachi.I18n do
           "leaves %{margin} ms, less than one membership request (%{request} ms): a member change sent just " <>
           "before the deadline can be applied after another node has been granted the lease"
     },
+    # The lease could not be handed back on shutdown (`Malachi.Application.release_lease/3`)
+    lease_release_failed: %{
+      "pt_BR" =>
+        "⚠️ o lease de rebalanceamento não foi devolvido na fence %{fence} (%{reason}); o próximo líder " <>
+          "espera ele expirar. Esperado quando o cluster inteiro para",
+      "en_US" =>
+        "⚠️ the rebalancing lease was not handed back at fence %{fence} (%{reason}); the next leader waits " <>
+          "for it to expire. Expected when the whole cluster stops"
+    },
+    # The release was skipped: lease work of this node may still land (`Malachi.Cluster.LeaseWork`)
+    lease_release_skipped_lease_work: %{
+      "pt_BR" =>
+        "lease de rebalanceamento não devolvido na fence %{fence}: um rebalance ou split deste nó ainda pode " <>
+          "ser aplicado, então o lease expira normalmente",
+      "en_US" =>
+        "rebalancing lease not handed back at fence %{fence}: a rebalance or split of this node may still " <>
+          "land, so the lease expires instead"
+    },
     unexpected_messages_log_limit: %{
       "pt_BR" =>
         "processo %{server} já registrou %{limit} formatos de mensagem inesperada; os próximos são só " <>
