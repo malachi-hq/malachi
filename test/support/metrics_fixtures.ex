@@ -30,7 +30,7 @@ defmodule Malachi.Test.MetricsFixtures do
         dashboard_api_blocked: 2,
         connection_blocks: 3
       },
-      connections: %{hand_off_failed: 8},
+      connections: %{hand_off_failed: 11},
       security: %{
         failed_auth_attempts: 7,
         account_lockouts: 2,
