@@ -58,7 +58,7 @@ defmodule DepsCheck do
   # `mix test` as well; naming it makes the gate say which callers were checked.
   @auth_suite "mix test test/malachi/auth/jwt_provider_test.exs test/malachi/auth/jwt_validator_test.exs " <>
                 "test/malachi/auth/oidc_config_test.exs test/oidc_auth_test.exs"
-  @tracing_suite "mix test test/malachi/log_api_tracing_test.exs test/malachi/cluster/scrubber_tracing_test.exs"
+  @tracing_suite "mix test test/malachi/stream_tracing_test.exs test/malachi/cluster/scrubber_tracing_test.exs"
   @runtime_suite "mix test test/malachi/wire_test.exs test/dashboard_test.exs test/acl_enforcement_test.exs " <>
                    "test/auth_test.exs test/malachi/telemetry"
   @http_suite "mix test test/malachi/http test/malachi/dashboard test/malachi/console test/dashboard_security_test.exs " <>
