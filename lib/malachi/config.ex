@@ -25,6 +25,13 @@ defmodule Malachi.Config do
   # size first, short enough that a quiet one is not held back from age retention for weeks.
   @default_segment_max_age_ms 7 * 24 * 60 * 60 * 1000
 
+  # The rebalancing lease's timings (`default_lease_timings/0`, `lease_timings/3`) and the environment
+  # variables that set them, named in every refusal.
+  @default_lease_timings %{duration_ms: 15_000, renew_deadline_ms: 10_000, retry_period_ms: 2_000}
+  @lease_duration_var "MALACHI_LEASE_DURATION_MS"
+  @lease_renew_deadline_var "MALACHI_LEASE_RENEW_DEADLINE_MS"
+  @lease_retry_period_var "MALACHI_LEASE_RETRY_PERIOD_MS"
+
   @doc """
   Normalizes an on-disk data directory taken from an environment variable.
 
@@ -287,6 +294,68 @@ defmodule Malachi.Config do
       default
     end
   end
+
+  @doc """
+  The lease timings a sharded control plane runs with when none are configured: the lease lasts
+  `duration_ms`, a holder that cannot renew gives it up `renew_deadline_ms` after its last renewal, and
+  it tries to renew every `retry_period_ms`. The only place these defaults live, so the boot check in
+  `lease_timings/3` and the holder always judge the same numbers.
+
+  ## Examples
+
+      iex> Malachi.Config.default_lease_timings()
+      %{duration_ms: 15_000, renew_deadline_ms: 10_000, retry_period_ms: 2_000}
+  """
+  @spec default_lease_timings() :: %{duration_ms: 15_000, renew_deadline_ms: 10_000, retry_period_ms: 2_000}
+  def default_lease_timings, do: @default_lease_timings
+
+  @doc """
+  The lease timings `duration_ms > renew_deadline_ms > retry_period_ms > 0`, all whole numbers, as a map.
+  Anything else raises, so a node with a sharded control plane refuses to boot.
+
+  Refusing rather than falling back to the defaults, because each broken rule silently voids a guarantee
+  instead of costing a cadence. A renew deadline at or above the lease's duration lets a holder answer as
+  leader after the store has granted the lease to another node, so two nodes can change the members of
+  one vnode at once: the gap between the two is the margin the rebalance fencing relies on. A retry
+  period at or above the renew deadline makes a healthy leader give the lease up between two renewals,
+  and a retry period of zero or less is a busy loop or a crash.
+
+  The message names the environment variables, because that is what the operator has to go and fix.
+
+  ## Examples
+
+      iex> Malachi.Config.lease_timings(15_000, 10_000, 2_000)
+      %{duration_ms: 15_000, renew_deadline_ms: 10_000, retry_period_ms: 2_000}
+  """
+  @spec lease_timings(term(), term(), term()) :: %{
+          duration_ms: pos_integer(),
+          renew_deadline_ms: pos_integer(),
+          retry_period_ms: pos_integer()
+        }
+  def lease_timings(duration_ms, renew_deadline_ms, retry_period_ms) do
+    whole_number!(@lease_duration_var, duration_ms)
+    whole_number!(@lease_renew_deadline_var, renew_deadline_ms)
+    whole_number!(@lease_retry_period_var, retry_period_ms)
+
+    cond do
+      retry_period_ms <= 0 ->
+        raise "#{@lease_retry_period_var} (#{retry_period_ms}) must be greater than 0: the holder renews every retry period"
+
+      renew_deadline_ms >= duration_ms ->
+        raise "#{@lease_renew_deadline_var} (#{renew_deadline_ms}) must be less than #{@lease_duration_var} " <>
+                "(#{duration_ms}): a holder must give the lease up before the store can grant it to another node"
+
+      retry_period_ms >= renew_deadline_ms ->
+        raise "#{@lease_retry_period_var} (#{retry_period_ms}) must be less than #{@lease_renew_deadline_var} " <>
+                "(#{renew_deadline_ms}): a healthy leader must renew at least once before it gives the lease up"
+
+      true ->
+        %{duration_ms: duration_ms, renew_deadline_ms: renew_deadline_ms, retry_period_ms: retry_period_ms}
+    end
+  end
+
+  defp whole_number!(_var, value) when is_integer(value), do: :ok
+  defp whole_number!(var, value), do: raise("#{var} must be a whole number of milliseconds, got: #{inspect(value)}")
 
   @doc """
   Normalizes the orphan sweep mode taken from `MALACHI_RETENTION_ORPHAN_SWEEP`.

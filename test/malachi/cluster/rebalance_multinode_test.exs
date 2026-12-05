@@ -197,7 +197,12 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     name = :"rebal_lease_holder_#{System.unique_integer([:positive])}"
 
     {:ok, _pid} =
-      LeaseHolder.start_link(name: name, renew: fn -> Agent.get(renew, & &1) end, retry_period_ms: 600_000)
+      LeaseHolder.start_link(
+        name: name,
+        renew: fn -> Agent.get(renew, & &1) end,
+        retry_period_ms: 600_000,
+        renew_deadline_ms: 10_000
+      )
 
     name
   end

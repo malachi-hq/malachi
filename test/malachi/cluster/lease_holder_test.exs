@@ -25,6 +25,18 @@ defmodule Malachi.Cluster.LeaseHolderTest do
     name
   end
 
+  test "refuses to start without its two timings, which have no default of their own" do
+    Process.flag(:trap_exit, true)
+    base = [renew: fn -> {:error, :held} end, retry_period_ms: 60_000, renew_deadline_ms: 10_000]
+
+    for missing <- [:retry_period_ms, :renew_deadline_ms] do
+      name = :"lease_holder_#{System.unique_integer([:positive])}"
+      opts = Keyword.delete([name: name] ++ base, missing)
+
+      assert {:error, {%KeyError{key: ^missing}, _stack}} = LeaseHolder.start_link(opts)
+    end
+  end
+
   test "a follower that acquires the lease becomes leader and calls on_acquired with the fence" do
     {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
     {:ok, clock} = Agent.start_link(fn -> 0 end)
@@ -354,17 +366,24 @@ defmodule Malachi.Cluster.LeaseHolderTest do
     end
 
     name = :"lease_holder_#{System.unique_integer([:positive])}"
-    {:ok, _pid} = LeaseHolder.start_link(name: name, renew: renew, retry_period_ms: 10)
+    {:ok, _pid} = LeaseHolder.start_link(name: name, renew: renew, retry_period_ms: 10, renew_deadline_ms: 10_000)
 
     assert_receive :renewing
     assert_receive :renewing
     assert {:ok, 1, _remaining_ms} = LeaseHolder.lease_deadline(name)
   end
 
-  test "with only a renew seam it leads, loses and shuts down on the real clock" do
+  test "with only its required seams it leads, loses and shuts down on the real clock" do
     {:ok, renew} = Agent.start_link(fn -> {:ok, 9} end)
     name = :"lease_holder_#{System.unique_integer([:positive])}"
-    {:ok, pid} = LeaseHolder.start_link(name: name, renew: fn -> Agent.get(renew, & &1) end, retry_period_ms: 600_000)
+
+    {:ok, pid} =
+      LeaseHolder.start_link(
+        name: name,
+        renew: fn -> Agent.get(renew, & &1) end,
+        retry_period_ms: 600_000,
+        renew_deadline_ms: 10_000
+      )
 
     assert LeaseHolder.tick_now(name) == {:leader, 9}
     assert {:ok, 9, remaining_ms} = LeaseHolder.lease_deadline(name)

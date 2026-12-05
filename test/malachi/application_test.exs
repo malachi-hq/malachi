@@ -1262,3 +1262,119 @@ defmodule Malachi.ApplicationDistributionSafeTest do
     assert output =~ "does not run over TLS"
   end
 end
+
+defmodule Malachi.ApplicationLeaseTimingsTest do
+  @moduledoc """
+  The rebalancing lease's timings as the application reads them: `lease_timings/0`, the startup gate
+  `ensure_lease_timings/2`, the margin warning and the holder's child spec.
+
+  `async: false`: these tests set the application environment the timings are read from, and the gate's
+  refusal goes to standard error (see `Malachi.ApplicationAdvertisedAddressTest`).
+  """
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
+
+  alias Malachi.Application, as: App
+
+  @keys [:lease_duration_ms, :lease_renew_deadline_ms, :lease_retry_period_ms]
+
+  setup do
+    saved = Map.new(@keys, &{&1, Application.fetch_env(:malachi, &1)})
+
+    on_exit(fn ->
+      Enum.each(saved, fn
+        {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
+        {key, :error} -> Application.delete_env(:malachi, key)
+      end)
+    end)
+
+    Enum.each(@keys, &Application.delete_env(:malachi, &1))
+    :ok
+  end
+
+  defp put_timings(duration, renew_deadline, retry_period) do
+    Application.put_env(:malachi, :lease_duration_ms, duration)
+    Application.put_env(:malachi, :lease_renew_deadline_ms, renew_deadline)
+    Application.put_env(:malachi, :lease_retry_period_ms, retry_period)
+  end
+
+  describe "lease_timings/0" do
+    test "falls back to the defaults when nothing is configured" do
+      assert App.lease_timings() == Malachi.Config.default_lease_timings()
+    end
+
+    test "reads the configured timings" do
+      put_timings(30_000, 20_000, 3_000)
+      assert App.lease_timings() == %{duration_ms: 30_000, renew_deadline_ms: 20_000, retry_period_ms: 3_000}
+    end
+
+    test "refuses a renew deadline at or above the configured duration" do
+      put_timings(15_000, 20_000, 2_000)
+
+      assert_raise RuntimeError, ~r/MALACHI_LEASE_RENEW_DEADLINE_MS \(20000\) must be less than/, fn ->
+        App.lease_timings()
+      end
+    end
+  end
+
+  describe "ensure_lease_timings/2" do
+    defp gate(timings_fun) do
+      test = self()
+      halt = fn status -> send(test, {:halted, status}) end
+
+      output =
+        capture_io(:stderr, fn ->
+          capture_log(fn -> send(test, {:result, App.ensure_lease_timings(timings_fun, halt)}) end)
+        end)
+
+      {output, receive(do: ({:result, result} -> result))}
+    end
+
+    test "valid timings let the node start and come back as they were read" do
+      put_timings(30_000, 20_000, 3_000)
+      assert {"", %{renew_deadline_ms: 20_000}} = gate(&App.lease_timings/0)
+      refute_received {:halted, _status}
+    end
+
+    test "timings that break the triangle refuse the start with the settings named" do
+      put_timings(15_000, 20_000, 2_000)
+      {output, _} = gate(&App.lease_timings/0)
+
+      assert_received {:halted, 78}
+      assert output =~ "REFUSING TO START (exit 78)"
+      assert output =~ "MALACHI_LEASE_RENEW_DEADLINE_MS (20000) must be less than MALACHI_LEASE_DURATION_MS (15000)"
+    end
+  end
+
+  describe "warn_short_lease_margin/1" do
+    test "warns when the margin is shorter than one membership request" do
+      log =
+        capture_log(fn ->
+          assert App.warn_short_lease_margin(%{duration_ms: 14_999, renew_deadline_ms: 10_000}) == :warned
+        end)
+
+      assert log =~ "leaves 4999 ms, less than one membership request (5000 ms)"
+    end
+
+    test "is quiet at exactly one membership request, the defaults' margin" do
+      log =
+        capture_log(fn ->
+          assert App.warn_short_lease_margin(Malachi.Config.default_lease_timings()) == :ok
+        end)
+
+      refute log =~ "membership request"
+    end
+  end
+
+  describe "lease_holder_child/0" do
+    test "hands the holder the checked timings" do
+      put_timings(30_000, 20_000, 3_000)
+      %{start: {_module, :start_link, [opts]}} = App.lease_holder_child()
+
+      assert opts[:retry_period_ms] == 3_000
+      assert opts[:renew_deadline_ms] == 20_000
+    end
+  end
+end

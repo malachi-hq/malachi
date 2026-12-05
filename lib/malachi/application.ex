@@ -60,6 +60,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Topology
   alias Malachi.Cluster.TopologyPublisher
   alias Malachi.Cluster.VnodeCoordinatorManager
+  alias Malachi.Config
   alias Malachi.Console.Endpoint
   alias Malachi.Console.HeaderDeadline
   alias Malachi.Consumer.CoordinatorRouter
@@ -801,19 +802,89 @@ defmodule Malachi.Application do
     %{id: Malachi.LogLeaseReconciler, start: {LeaseReconciler, :start_link, [opts]}}
   end
 
-  defp lease_holder_child do
+  @doc """
+  The rebalancing lease's timings, from `:lease_duration_ms`, `:lease_renew_deadline_ms` and
+  `:lease_retry_period_ms`, each falling back to `Malachi.Config.default_lease_timings/0`, and checked by
+  `Malachi.Config.lease_timings/3`, which raises on timings that break
+  `duration > renew deadline > retry period > 0`.
+
+  The one place the lease timings are read: anything that must stay inside the lease's margins (the
+  holder here, a rebalance step's deadline) reads them through this, never from the config on its own.
+  Logs nothing, so it can be called at any time.
+  """
+  @spec lease_timings() :: %{
+          duration_ms: pos_integer(),
+          renew_deadline_ms: pos_integer(),
+          retry_period_ms: pos_integer()
+        }
+  def lease_timings do
+    defaults = Config.default_lease_timings()
+
+    Config.lease_timings(
+      Application.get_env(:malachi, :lease_duration_ms, defaults.duration_ms),
+      Application.get_env(:malachi, :lease_renew_deadline_ms, defaults.renew_deadline_ms),
+      Application.get_env(:malachi, :lease_retry_period_ms, defaults.retry_period_ms)
+    )
+  end
+
+  @doc """
+  Warns, once at boot, when the gap between the lease's duration and its renew deadline is shorter than
+  one rebalance membership request (`Malachi.Cluster.Rebalance.membership_timeout_ms/0`), and answers
+  `:warned`; answers `:ok` otherwise.
+
+  That gap is all the time a join or leave sent just before the renew deadline has to land in before the
+  store can grant the lease to another node. `lease_timings/0` refuses a gap of zero or less; a gap that
+  is merely short is legal and still worth a line.
+  """
+  @spec warn_short_lease_margin(%{duration_ms: pos_integer(), renew_deadline_ms: pos_integer()}) :: :warned | :ok
+  def warn_short_lease_margin(%{duration_ms: duration, renew_deadline_ms: renew_deadline}) do
+    margin = duration - renew_deadline
+    request = Rebalance.membership_timeout_ms()
+
+    if margin < request do
+      Logger.warning(
+        I18n.t(:lease_margin_below_request_timeout,
+          margin: margin,
+          duration: duration,
+          renew_deadline: renew_deadline,
+          request: request
+        )
+      )
+
+      :warned
+    else
+      :ok
+    end
+  end
+
+  @doc """
+  The startup gate over the lease timings: answers `lease_timings/0`'s map, or refuses the start through
+  `Malachi.StartupRefusal` with the settings named, rather than leaving the reason inside an
+  application-start crash report. `timings_fun` and `halt_fun` are seams for tests.
+  """
+  @spec ensure_lease_timings((-> map()), (non_neg_integer() -> any())) :: map() | any()
+  def ensure_lease_timings(timings_fun \\ &lease_timings/0, halt_fun \\ &System.halt/1) do
+    timings_fun.()
+  rescue
+    error in RuntimeError -> StartupRefusal.refuse!(I18n.t(:lease_timings_invalid, reason: error.message), halt_fun)
+  end
+
+  @doc false
+  @spec lease_holder_child() :: Supervisor.child_spec()
+  def lease_holder_child do
     lease_server = {@log_lease, node()}
-    duration = Application.get_env(:malachi, :lease_duration_ms, 15_000)
+    timings = ensure_lease_timings()
+    _ = warn_short_lease_margin(timings)
 
     opts = [
       name: @log_lease_holder,
-      renew: fn -> renew_lease(lease_server, duration) end,
+      renew: fn -> renew_lease(lease_server, timings.duration_ms) end,
       release: fn fence -> LeaseServer.release(lease_server, node(), fence) end,
       # on becoming leader, reconcile any split a previously-crashed coordinator left in flight. Async
       # cast (never blocks the election loop); a no-op if the split coordinator is absent or nothing pends.
       on_acquired: fn _fence -> SplitCoordinator.reconcile(Malachi.LogSplitCoordinator) end,
-      retry_period_ms: Application.get_env(:malachi, :lease_retry_period_ms, 2_000),
-      renew_deadline_ms: Application.get_env(:malachi, :lease_renew_deadline_ms, 10_000)
+      retry_period_ms: timings.retry_period_ms,
+      renew_deadline_ms: timings.renew_deadline_ms
     ]
 
     %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}}
