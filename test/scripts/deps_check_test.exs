@@ -280,6 +280,17 @@ defmodule DepsCheckTest do
       assert MapSet.disjoint?(MapSet.new(gates), MapSet.new(@drills))
     end
 
+    test "every test path a gate names exists, so no gate passes by running nothing" do
+      # mix test exits 0 when one of the paths it is given is gone, which made the tracing gate pass on a file
+      # deleted long before. Each path a tier names must still be there.
+      for tier <- DepsCheck.tier_names(),
+          "mix test " <> args <- DepsCheck.gates_for([tier]),
+          path <- String.split(args),
+          String.starts_with?(path, "test/") do
+        assert File.exists?(path), "#{tier} names #{path}, which does not exist"
+      end
+    end
+
     test "the non-Hex tiers are the only ones without the base Hex gates" do
       assert Enum.sort(DepsCheck.non_hex_tiers()) == [:actions, :docker]
 
