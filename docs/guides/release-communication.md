@@ -115,7 +115,12 @@ approves its text. Accounts, logins, terms and verification codes stay with the 
 - The [Malachi LinkedIn Page](https://www.linkedin.com/company/malachi-hq): a feed post per release, from `site/kit/linkedin-feed-post.md`,
   and an Article for a milestone, from `site/kit/linkedin-article.md`, which carries "originally published at"
   and the canonical link.
-- Elixir Forum, ElixirStatus (the source of Elixir Weekly and Elixir Radar), Reddit, Bluesky and X.
+- Elixir Forum: a new topic per release in News > News & Updates, never a reply in the project's thread, which
+  the moderators decline. It follows the template the category's composer opens with: the title as
+  `Malachi (short description) - short description of the update`, the `library-update` tag, a link to the
+  project's thread in News > Announcing, and every change of the release in the post itself, not only a link.
+  New topics wait for a moderator's approval.
+- ElixirStatus (the source of Elixir Weekly and Elixir Radar), Reddit, Bluesky and X.
 
 ## The newsletter
 
@@ -135,7 +140,8 @@ configured `action` (the check reads the form's tag, not its fields: stage the s
 
 ## A first round, done once
 
-- A thread in the Elixir Forum's libraries category.
+- The project's thread in the Elixir Forum's News > Announcing category, one per project, which later releases
+  link to.
 - A pull request to awesome-elixir.
 - A post in r/elixir.
 - A pitch to the Thinking Elixir podcast.
