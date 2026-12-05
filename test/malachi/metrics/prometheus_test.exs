@@ -61,6 +61,12 @@ defmodule Malachi.Metrics.PrometheusTest do
     assert out =~ "malachi_tls_enabled 1\n"
   end
 
+  test "failed socket hand-offs are a counter" do
+    out = render([])
+
+    assert out =~ "# TYPE malachi_socket_hand_off_failed_total counter\nmalachi_socket_hand_off_failed_total 11\n"
+  end
+
   test "the degraded-reconcile series carries every reason, zeroes included" do
     # A node that stops reconciling keeps serving the view it holds, correctly and increasingly stale,
     # so this total is the only thing that says the control plane stopped answering. Every reason is
