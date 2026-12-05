@@ -13,7 +13,7 @@ defmodule Malachi.Cluster.Topology do
 
   Supported strategies:
 
-    * `:gossip`. UDP multicast (dev/LAN, near-zero config; `:port` has a default)
+    * `:gossip`. UDP multicast (trusted network only, near-zero config; `:port` has a default)
     * `:kubernetes`. Pod discovery via the Kubernetes API (`:kubernetes_selector` and
                       `:kubernetes_node_basename` are required)
     * `:epmd`. A static host list (bridges the existing `:log_nodes`), kept connected by libcluster

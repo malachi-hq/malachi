@@ -133,12 +133,33 @@ the variable, nothing changes (single-node, no distribution required). A cluster
 or more than one `MALACHI_LOG_NODES`, needs its own `RELEASE_COOKIE` and TLS distribution: see
 [Inter-node TLS](#inter-node-tls-erlang-distribution).
 
-- `gossip`: UDP multicast, near-zero config (dev/LAN). Tune with `MALACHI_CLUSTER_GOSSIP_PORT`,
-  `MALACHI_CLUSTER_GOSSIP_SECRET`, `MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR`.
+- `gossip`: UDP multicast, near-zero config, **trusted network only**. Tune with `MALACHI_CLUSTER_GOSSIP_PORT`,
+  `MALACHI_CLUSTER_GOSSIP_SECRET`, `MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR`. Read the
+  [gossip trust model](#gossip-trust-model) before using it anywhere other hosts can reach.
 - `kubernetes`: pod discovery via the Kubernetes API. Requires `MALACHI_CLUSTER_KUBERNETES_SELECTOR`
   and `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME`; optional `MALACHI_CLUSTER_KUBERNETES_NAMESPACE` and
   `MALACHI_CLUSTER_KUBERNETES_MODE` (`hostname`/`ip`/`dns`).
 - `epmd`: a static host list, reusing `MALACHI_LOG_NODES`, that libcluster keeps connected.
+
+#### Gossip trust model
+
+The `gossip` strategy discovers peers from UDP datagrams, so whoever can send to its port takes part in
+discovery. What it does and does not protect:
+
+- The port listens on every IPv4 interface; `MALACHI_DIST_INTERFACE` does not apply to it. The multicast TTL only
+  limits what the node sends: the port accepts unicast datagrams from any sender that can route to it. Block
+  `MALACHI_CLUSTER_GOSSIP_PORT` at the firewall for every host outside the cluster.
+- Without `MALACHI_CLUSTER_GOSSIP_SECRET`, anyone who reaches the port can announce node names. The node dials each
+  announced `name@host`, resolving the host, and anyone who reaches the port can spend the allowance of 10,000
+  new names, after which names the node has not seen before are ignored until discovery restarts.
+- `MALACHI_CLUSTER_GOSSIP_SECRET` encrypts heartbeats but does not authenticate them: AES-256-CBC with no MAC and a
+  key that is one unsalted SHA-256 of the secret. One captured packet is enough to test guesses offline, so use a
+  long random secret, and recorded heartbeats can be replayed (a replay only announces a real node again).
+- What refuses a node that should not join is the Erlang cookie, and mutual TLS when `MALACHI_DIST_TLS=true`.
+  With `MALACHI_DIST_TLS=false` only the cookie does, and dialing an announced host hands that host a response
+  to the cookie challenge.
+
+Where hosts you do not control can reach the network, use `epmd` (a fixed host list) or `kubernetes` instead.
 
 For a full multi-node deploy, [`deploy/kubernetes/`](deploy/kubernetes/README.md) ships a worked example: a 3-node
 CP cluster as a StatefulSet with stable Raft identities, zone-aware placement (`min_domains`), and the

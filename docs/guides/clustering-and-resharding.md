@@ -26,7 +26,7 @@ flowchart LR
 > (joining the Erlang cluster) does not put you to work, only the roster (`MALACHI_LOG_NODES`) does.
 
 ```bash
-MALACHI_CLUSTER_STRATEGY=gossip     # or kubernetes, epmd. Absent = single node
+MALACHI_CLUSTER_STRATEGY=epmd       # or kubernetes, gossip. Absent = single node
 MALACHI_LOG_CLUSTER=true
 MALACHI_LOG_NODES=malachi@10.0.0.1,malachi@10.0.0.2,malachi@10.0.0.3
 MALACHI_LOG_REPLICATION_FACTOR=3
@@ -35,7 +35,7 @@ MALACHI_ADVERTISED_HOST=10.0.0.1    # this node as clients reach it: required wi
 
 | strategy | for |
 |---|---|
-| `gossip` | UDP multicast, good on a flat network |
+| `gossip` | UDP multicast, trusted network only: see the [gossip trust model](../../README.md#gossip-trust-model) |
 | `kubernetes` | queries the API for pods matching a selector |
 | `epmd` | a fixed list of known hosts |
 
