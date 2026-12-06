@@ -178,8 +178,11 @@ Three properties worth knowing:
 - **No existing token moves.** Growth only subdivides, so no topic is relocated except those displaced by
   the one split that covers them.
 - **Splits run one at a time**, driven only by the node holding the cluster lease. (The lease is the single
-  key to a room: only its holder may act, and a node that loses the key stops immediately, so two nodes
-  never reshard at once.)
+  key to a room: only its holder may start a split or write the ring.) A node that loses the lease in the
+  middle of a split cannot write the ring again, because every ring write carries the lease's fencing
+  token and the store refuses a stale one. The topic moves it already sent are not fenced and can still
+  land for a short while; the lease's expiry is what keeps the next holder from acting until then, and the
+  next holder picks up the split it finds pending.
 - **It is resumable.** The plan is a pure function of the live ring and the target, so if a reshard is
   interrupted, re-run the same `--to` and it continues from where the ring actually is.
 
