@@ -58,8 +58,10 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     {:ok, state} = retry(fn -> MetadataServer.query({vnode, node_b}, &Function.identity/1) end)
     assert Metadata.get_topic(state, "t").name == "t"
 
-    # idempotent: adding node_b again is a no-op
+    # idempotent: adding node_b again is a no-op, and it stays a voter
     assert Rebalance.ra_add_member(vnode, node_b, [node_a]) == :ok
+    assert {:ok, roles, _leader} = Rebalance.member_roles([{vnode, node_a}], &Rebalance.no_budget/0)
+    assert roles[node_b].membership == :voter
 
     # shrink it back off node_b
     assert Rebalance.ra_remove_member(vnode, node_b, [node_a, node_b]) == :ok
@@ -154,8 +156,9 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
              retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "after", 4}) end)
   end
 
-  test "adding a member the group already counts but that has no server starts it, and it takes the state" do
-    # Idempotency, called directly: a planner that already counts the member never asks for this add.
+  test "a voter the group already counts but that has no server is refused, and nothing is started for it" do
+    # A counted voter created empty would come back with no log, its acknowledgements counted for entries
+    # it never stored: deciding whether that is safe is left to a reconciler that reads the commit state.
     {_peer_a, node_a} = start_peer()
     {_peer_b, node_b} = start_peer()
     {_peer_d, node_d} = start_peer()
@@ -164,14 +167,195 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b]])
     {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
 
-    # Announced without a server, the order this module used to follow. With node_a and node_b alive the
-    # group of three still has its quorum.
+    # Announced as a voter without a server. With node_a and node_b alive the group of three still commits.
     {:ok, _reply, _leader} = :ra.add_member([{vnode, node_a}, {vnode, node_b}], {vnode, node_d})
-    assert :erpc.call(node_d, Process, :whereis, [vnode]) == nil
+
+    assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b]) == {:error, {:counted_unregistered, node_d}}
+    assert :erpc.call(node_d, :ra_directory, :uid_of, [:default, vnode]) == :undefined
+  end
+
+  # Wraps the real remote start so that the new member's server is suspended as soon as it has started,
+  # before it can acknowledge anything: the replacement that dies in the middle of its catch-up.
+  defp suspending_start(vnode) do
+    fn node, module, fun, args, timeout ->
+      answer = :erpc.call(node, module, fun, args, timeout)
+      :ok = :erpc.call(node, :sys, :suspend, [vnode])
+      answer
+    end
+  end
+
+  defp roles(vnode, nodes) do
+    {:ok, roles} =
+      retry(fn ->
+        case Rebalance.member_roles(Enum.map(nodes, &{vnode, &1}), &Rebalance.no_budget/0) do
+          {:ok, roles, _leader} -> {:ok, roles}
+          other -> other
+        end
+      end)
+
+    roles
+  end
+
+  test "a replacement that stops answering before it catches up leaves the vnode committing, and the next plan removes it" do
+    {vnode, node_a, node_b, node_c} = vnode_with_dead_member()
+    {peer_d, node_d} = start_peer()
+
+    budget = fn -> {:ok, 2_000} end
+
+    assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b, node_c],
+             erpc: suspending_start(vnode),
+             budget: budget
+           ) ==
+             {:error, :promotion_timeout}
+
+    # node_d was announced, as a non-voter: the quorum is still two of the three voters, and with node_a
+    # and node_b alive the vnode commits. As a voter it would have made the quorum three of four, with two
+    # alive and node_d never answering, and this command could not commit.
+    assert %{membership: :promotable, uid: uid} = roles(vnode, [node_a, node_b])[node_d]
+    assert is_binary(uid)
+
+    assert {:ok, {:ok, _root}} =
+             retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "after", 4}) end)
+
+    # node_d's node dies, and the next plan, which counts only voters, removes it rather than waiting on it.
+    :peer.stop(peer_d)
+    current = [{vnode, 0, roles(vnode, [node_a, node_b])}]
+
+    assert [%{add: [], remove: removed}] =
+             Malachi.Application.rebalance_plan(current, [{vnode, 0, [node_a, node_b, node_c]}])
+
+    assert removed == [node_d]
+
+    assert Rebalance.ra_remove_member(vnode, node_d, [node_a, node_b, node_c, node_d]) == :ok
+    refute {vnode, node_d} in members(vnode, node_a)
+
+    assert {:ok, {:ok, _root}} =
+             retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "later", 4}) end)
+  end
+
+  test "a promotable member whose server was never started is started under a fresh uid and promoted" do
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {_peer_d, node_d} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+
+    member = %{id: {vnode, node_d}, uid: "NEVERSTARTED", membership: :promotable}
+    {:ok, _reply, _leader} = :ra.add_member([{vnode, node_a}, {vnode, node_b}], member)
 
     assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b]) == :ok
 
+    assert %{membership: :voter, uid: uid} = roles(vnode, [node_a, node_b])[node_d]
+    refute uid == "NEVERSTARTED"
+    assert :erpc.call(node_d, :ra_directory, :uid_of, [:default, vnode]) == uid
     assert {:ok, %{name: "t"}} = retry(fn -> local_topic(vnode, node_d, "t") end)
+  end
+
+  test "a voter whose server runs under another uid is refused, and its server is left running" do
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {_peer_d, node_d} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+
+    ids = [{vnode, node_a}, {vnode, node_b}]
+    {:ok, _reply, _leader} = :ra.add_member(ids, %{id: {vnode, node_d}, uid: "COUNTED", membership: :voter})
+
+    conf = %{id: {vnode, node_d}, uid: "RUNNING", membership: :voter}
+
+    :ok =
+      :erpc.call(node_d, :ra, :start_server, [
+        :default,
+        vnode,
+        conf,
+        {:module, Malachi.Cluster.MetadataMachine, %{}},
+        ids
+      ])
+
+    assert Rebalance.ra_add_member(vnode, node_d, [node_a, node_b]) == {:error, {:uid_mismatch, node_d}}
+    assert :erpc.call(node_d, :ra_directory, :uid_of, [:default, vnode]) == "RUNNING"
+    assert is_pid(:erpc.call(node_d, Process, :whereis, [vnode]))
+  end
+
+  test "a stopped voter registered under the group's uid is resumed, and stays a voter" do
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+    assert Rebalance.ra_add_member(vnode, node_b, [node_a]) == :ok
+
+    :ok = :ra.stop_server(:default, {vnode, node_b})
+    assert :erpc.call(node_b, Process, :whereis, [vnode]) == nil
+
+    assert Rebalance.ra_add_member(vnode, node_b, [node_a, node_b]) == :ok
+    assert is_pid(:erpc.call(node_b, Process, :whereis, [vnode]))
+    assert %{membership: :voter} = roles(vnode, [node_a])[node_b]
+  end
+
+  test "a member removed while its server could not be deleted is replaced when its vnode comes back to its node" do
+    # The delete of a removed member fails when its node is down, and the member stays registered there,
+    # stopped. Placed back on that node, it is deleted and created anew rather than restarted with the role
+    # it had.
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {_peer_c, node_c} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b, node_c]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+    old_uid = :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode])
+
+    # the leave commits, and the delete never reaches node_c: its server is only stopped
+    :ok = :ra.stop_server(:default, {vnode, node_c})
+    leave_only = fn _system, server_id, target, timeout -> :ra.remove_member(server_id, target, timeout) end
+    stop = fn _system, _server -> :ok end
+    assert Rebalance.ra_remove_member(vnode, node_c, [node_a, node_b], leave: leave_only, stop: stop) == :ok
+    refute {vnode, node_c} in members(vnode, node_a)
+    assert :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode]) == old_uid
+
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "while_out", 4}) end)
+
+    assert Rebalance.ra_add_member(vnode, node_c, [node_a, node_b]) == :ok
+
+    assert %{membership: :voter, uid: new_uid} = roles(vnode, [node_a, node_b])[node_c]
+    refute new_uid == old_uid
+    assert :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode]) == new_uid
+    assert {:ok, %{name: "while_out"}} = retry(fn -> local_topic(vnode, node_c, "while_out") end)
+  end
+
+  test "a running server the group no longer counts, which still believes itself a voter, is replaced" do
+    {_peer_a, node_a} = start_peer()
+    {_peer_b, node_b} = start_peer()
+    {_peer_c, node_c} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_b, node_c]])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "t", 4}) end)
+
+    # the leave commits without node_c's server being stopped or deleted
+    leave_only = fn _system, server_id, target, timeout -> :ra.remove_member(server_id, target, timeout) end
+    stop = fn _system, _server -> :ok end
+    assert Rebalance.ra_remove_member(vnode, node_c, [node_a, node_b], leave: leave_only, stop: stop) == :ok
+    refute {vnode, node_c} in members(vnode, node_a)
+
+    # node_c was cut off from the change that removed it, so its server still counts itself a voter
+    assert %{membership: :voter} = :erpc.call(node_c, :ra, :key_metrics, [{vnode, node_c}])
+    old_uid = :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "while_out", 4}) end)
+
+    # placed back on node_c, the old server is deleted and a new one joins and is promoted
+    assert Rebalance.ra_add_member(vnode, node_c, [node_a, node_b]) == :ok
+
+    assert %{membership: :voter, uid: new_uid} = roles(vnode, [node_a, node_b])[node_c]
+    refute new_uid == old_uid
+    assert :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode]) == new_uid
+    assert {:ok, %{name: "while_out"}} = retry(fn -> local_topic(vnode, node_c, "while_out") end)
   end
 
   test "ra_remove_member takes a dead node's member out of the group, which is how a lost replica is replaced" do
