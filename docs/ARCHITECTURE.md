@@ -369,7 +369,7 @@ Any node can compute a plan; only the commit is gated. Three limits apply, each 
   of a split, a member change cannot carry the lease's fencing token into a store that refuses a stale one:
   `ra` orders two holders' membership changes, one per group at a time, but refuses neither. So a commit
   runs its plan under the token it was computed under, and before every step, and every request a step
-  sends (the start, each join or leave, each retry, the membership read), it reads the lease again and
+  sends (each role read, the start, each join or leave, each retry, the barrier), it reads the lease again and
   gives the request what remains until the renew deadline as its timeout. A holder whose lease was lost,
   taken back under a new token, or past its renew deadline stops at the next step with `{:lost_lease, step}`
   and undoes nothing, so a change cut short leaves its vnode with an extra member that the next holder's
@@ -377,16 +377,26 @@ Any node can compute a plan; only the commit is gated. Three limits apply, each 
   with a fresh timeout and appends a request whose caller already timed out, so one join or leave sent
   before the deadline can still commit after it. The margin for that tail is the gap between the lease's
   duration and its renew deadline (five seconds by default), and both are settings nothing compares.
-- **Add-before-remove keeps quorum only while the current members are alive.** The new member joins as a
-  voter before its server starts. Replacing a member on a dead node, a vnode of three with one dead becomes
-  four voters with two alive, below the quorum of three, until the new member runs and catches up; if it
-  never starts, the commit stops before removing the dead member and the vnode stays without quorum until
-  the commit is run again or the dead node returns (#364).
+- **Add-before-remove leaves one entry's window.** The new member's server starts first, and it joins as a
+  promotable non-voter: `ra` counts only voters in the quorum, so while it catches up on the vnode's
+  snapshot and log the quorum stays with the members there were, and a new member that dies in that window
+  costs the vnode nothing. The group's leader promotes it once its log reaches the join, and the add answers
+  only once a settled read (a barrier and a second read, both from the same leader) shows it as a voter,
+  within what is left of the lease; only then is the leaving member removed. What stays open is the window
+  of that removal: replacing a member on a dead node, from the promotion until the dead member's leave
+  commits, the vnode needs three of its four members, one of them the member just caught up, so the window
+  lasts as long as committing one entry. A server the group no longer counts that is still registered on
+  the new member's node (a member removed while that node was down or cut off) is deleted and created anew
+  once a settled read confirms it is not counted, never restarted. A member the group counts as a voter
+  with no server on its node, or with a server under another uid, is refused, and the plan stops there
+  until it is cleaned up by hand.
 - **It is one process.** The cost is below.
 
 What it costs: the plan reads every vnode's membership one vnode at a time on the lease holder, and the
-commit applies one member change at a time, so both grow with the vnode count rather than spreading across
-the vnode leaders. With automatic rebalancing off, the default, a vnode that lost a member stays one member
+commit applies one member change at a time, each add waiting until its member has caught up and been
+promoted, so both grow with the vnode count rather than spreading across the vnode leaders. An add whose
+member does not catch up within what is left of the lease stops the commit (`:promotion_timeout`); the
+leader keeps catching the member up meanwhile, and the next plan orders that vnode last. With automatic rebalancing off, the default, a vnode that lost a member stays one member
 short until an operator commits.
 
 What would reopen it, with the per-vnode decision of NorthGuard or with per-vnode proposals admitted by one

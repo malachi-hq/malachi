@@ -364,7 +364,8 @@ defmodule Malachi.ApplicationTest do
       assert_received {:members_asked, :vn_0, :a@h, 5_000}
       assert_received {:members_asked, :vn_0, :b@h, 5_000}
       roles = voters([:a@h, :b@h, :c@h])
-      assert_received {:op, :vn_0, :d@h, [:a@h, :b@h, :c@h], [budget: ^budget, roles: ^roles]}
+      # b answered as the group's leader, so it leads the members the op asks
+      assert_received {:op, :vn_0, :d@h, [:b@h, :a@h, :c@h], [budget: ^budget, roles: ^roles]}
     end
 
     test "asks the live entry nodes first, and hands the op the live members first" do
@@ -376,7 +377,25 @@ defmodule Malachi.ApplicationTest do
       assert_received {:members_asked, :vn_0, :b@h, _}
       assert_received {:members_asked, :vn_0, :c@h, _}
       refute_received {:members_asked, :vn_0, :a@h, _}
-      assert_received {:op, :vn_0, :d@h, [:b@h, :c@h, :a@h], _opts}
+      # c, the leader that answered, first; then the live members, then the others
+      assert_received {:op, :vn_0, :d@h, [:c@h, :b@h, :a@h], _opts}
+    end
+
+    test "hands the op the leader that answered the read first, whatever its name sorts as" do
+      read = fn _ids, _budget -> {:ok, voters([:a@h, :b@h, :z@h]), {:vn_0, :z@h}} end
+      op = App.rebalance_member_op([:a@h], recording_op(), read, fn -> [:a@h, :b@h, :z@h] end)
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == :ok
+      assert_received {:op, :vn_0, :d@h, [:z@h, :a@h, :b@h], _opts}
+    end
+
+    test "a membership server that does not answer only costs the order" do
+      read = role_read(%{a@h: {:ok, [:a@h, :b@h]}})
+      silent = fn -> exit({:timeout, {GenServer, :call, [Malachi.LogMembership, :alive_members, 5_000]}}) end
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read, silent)
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == :ok
+      assert_received {:op, :vn_0, :d@h, [:a@h, :b@h], _opts}
     end
 
     test "bounds each role read by what remains of the budget" do
@@ -466,10 +485,35 @@ defmodule Malachi.ApplicationTest do
     import ExUnit.CaptureLog
 
     test "logs every vnode left out, in one warning" do
-      log = capture_log(fn -> assert App.warn_unknown_roles([:vn_0, :vn_2]) == :ok end)
-      assert log =~ "2"
+      log = capture_log(fn -> assert App.warn_unknown_roles([:vn_a, :vn_b]) == :ok end)
+      assert log =~ ~r/ 2 vnode/
+      assert log =~ ":vn_a"
+      assert log =~ ":vn_b"
+    end
+  end
+
+  describe "rebalance_plan_now/4" do
+    import ExUnit.CaptureLog
+
+    test "places over the live members, reads through the live nodes first, and warns of what it left out" do
+      test_pid = self()
+
+      read = fn [{vnode_id, _} | _] = server_ids, budget ->
+        send(test_pid, {:read, server_ids, budget.()})
+
+        case vnode_id do
+          :vn_0 -> {:ok, %{a@h: %{membership: :unknown, uid: nil}}, {:vn_0, :a@h}}
+          :vn_1 -> {:ok, voters([:a@h]), {:vn_1, :a@h}}
+        end
+      end
+
+      seams = [alive: fn -> [:b@h] end, configs: fn -> [{:vn_0, 0}, {:vn_1, 1}] end, read_roles: read]
+      log = capture_log(fn -> send(test_pid, {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], seams)}) end)
+
+      assert_received {:plan, [%{vnode_id: :vn_1, add: [:b@h], remove: [:a@h]}]}
+      assert_received {:read, [{:vn_0, :b@h}, {:vn_0, :a@h}], {:ok, :infinity}}
+      assert log =~ ~r/ 1 vnode/
       assert log =~ ":vn_0"
-      assert log =~ ":vn_2"
     end
   end
 

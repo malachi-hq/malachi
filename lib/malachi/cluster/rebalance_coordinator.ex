@@ -7,7 +7,7 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   It is a GenServer so commits serialize (one at a time) and it holds the wiring; the world is reached
   through seams, so it is testable without ra or a real lease:
 
-    * `:plan_fun` - `(-> plan)`, the current rebalancing plan (wired to `Malachi.Application.live_rebalance_plan/5`);
+    * `:plan_fun` - `(-> plan)`, the current rebalancing plan (wired to `Malachi.Application.rebalance_plan_now/4`);
     * `:add_member` / `:remove_member` - the `Malachi.Cluster.Rebalance` member ops (wired to `ra_*`);
     * `:lease` - `Rebalance.lease()`, the lease with its fencing token and how long it still counts as
       held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` takes the token before it computes the

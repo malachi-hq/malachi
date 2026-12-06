@@ -843,11 +843,23 @@ defmodule Malachi.Application do
     %{id: @log_rebalance_coordinator, start: {RebalanceCoordinator, :start_link, [opts]}}
   end
 
-  # The live plan, each vnode's roles read through the live nodes first.
-  defp rebalance_plan_now(nodes, rf, place_opts) do
-    alive = alive_nodes()
-    members_of = rebalance_members_of(alive_first(nodes, alive))
-    live_rebalance_plan(current_vnode_configs(), members_of, alive, rf, place_opts, &warn_unknown_roles/1)
+  @doc """
+  The live rebalancing plan, the coordinator's `:plan_fun`: placed over the live cluster members, each
+  vnode's roles read through `nodes` with the live ones first (`rebalance_members_of/2`), and the vnodes
+  left out for an unknown role logged in one warning (`warn_unknown_roles/1`).
+
+  Seams, defaulting to the live cluster: `:alive` (`(-> [node()])`), `:configs` (`(-> [{vnode_id,
+  token}]`, `current_vnode_configs/0`) and `:read_roles` (as on `rebalance_members_of/2`).
+  """
+  @spec rebalance_plan_now([node()], pos_integer(), keyword(), keyword()) :: [Rebalance.change()]
+  def rebalance_plan_now(nodes, rf, place_opts, seams \\ []) do
+    alive = Keyword.get(seams, :alive, &alive_nodes/0).()
+    configs = Keyword.get(seams, :configs, &current_vnode_configs/0).()
+
+    members_of =
+      rebalance_members_of(alive_first(nodes, alive), Keyword.get(seams, :read_roles, &Rebalance.member_roles(&1, &2)))
+
+    live_rebalance_plan(configs, members_of, alive, rf, place_opts, &warn_unknown_roles/1)
   end
 
   @doc """
@@ -901,8 +913,10 @@ defmodule Malachi.Application do
   @doc """
   A rebalance member op (`t:Malachi.Cluster.Rebalance.member_op/0`) for `op`, `Rebalance.ra_add_member/4`
   or `Rebalance.ra_remove_member/4`: it reads the vnode's members and their roles through `nodes`, the
-  live ones first, then runs `op` over those members, the live ones first too, with the step's budget,
-  which bounds every request `op` sends, and the roles it read (`roles:`).
+  live ones first, then runs `op` over those members, the leader that answered the read first and then
+  the live ones, with the step's budget, which bounds every request `op` sends, and the roles it read
+  (`roles:`). A membership server that cannot say which nodes are alive only costs the order: the
+  members are then asked in their own order.
 
   The read is bounded by the same budget: each entry node is asked with what remains of it as the
   timeout, and no node is asked once it has expired, which answers `{:error, :lease_expired}` as `op`
@@ -919,12 +933,12 @@ defmodule Malachi.Application do
         ) :: Rebalance.member_op()
   def rebalance_member_op(nodes, op, read_roles \\ &Rebalance.member_roles(&1, &2), alive \\ &alive_nodes/0) do
     fn vnode_id, node, budget ->
-      alive_now = alive.()
+      alive_now = alive_or_none(alive)
       entries = nodes |> alive_first(alive_now) |> Enum.map(&{vnode_id, &1})
 
       case read_roles.(entries, budget) do
-        {:ok, roles, _leader} ->
-          members = roles |> Map.keys() |> Enum.sort() |> alive_first(alive_now)
+        {:ok, roles, {_vnode_id, leader_node}} ->
+          members = roles |> Map.keys() |> Enum.sort() |> alive_first(alive_now) |> leader_node_first(leader_node)
           op.(vnode_id, node, members, budget: budget, roles: roles)
 
         {:error, :lease_expired} = expired ->
@@ -934,6 +948,18 @@ defmodule Malachi.Application do
           unreachable_or_expired(budget)
       end
     end
+  end
+
+  # The live members, or none when the membership server does not answer: the order of a step's requests
+  # is all they decide, never what the step does.
+  defp alive_or_none(alive) do
+    alive.()
+  catch
+    :exit, _reason -> []
+  end
+
+  defp leader_node_first(members, leader_node) do
+    if leader_node in members, do: [leader_node | List.delete(members, leader_node)], else: members
   end
 
   # No entry node answered: because the budget ran out before every one could be asked, or because none

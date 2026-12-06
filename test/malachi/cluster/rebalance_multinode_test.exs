@@ -329,7 +329,7 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
     assert {:ok, %{name: "while_out"}} = retry(fn -> local_topic(vnode, node_c, "while_out") end)
   end
 
-  test "a running server the group no longer counts, which still believes itself a voter, is refused" do
+  test "a running server the group no longer counts, which still believes itself a voter, is replaced" do
     {_peer_a, node_a} = start_peer()
     {_peer_b, node_b} = start_peer()
     {_peer_c, node_c} = start_peer()
@@ -346,10 +346,16 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
 
     # node_c was cut off from the change that removed it, so its server still counts itself a voter
     assert %{membership: :voter} = :erpc.call(node_c, :ra, :key_metrics, [{vnode, node_c}])
+    old_uid = :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode])
+    {:ok, {:ok, _root}} = retry(fn -> MetadataServer.command({vnode, node_a}, {:create_topic, "while_out", 4}) end)
 
-    assert Rebalance.ra_add_member(vnode, node_c, [node_a, node_b]) == {:error, {:stale_server, node_c}}
-    refute {vnode, node_c} in members(vnode, node_a)
-    assert is_pid(:erpc.call(node_c, Process, :whereis, [vnode]))
+    # placed back on node_c, the old server is deleted and a new one joins and is promoted
+    assert Rebalance.ra_add_member(vnode, node_c, [node_a, node_b]) == :ok
+
+    assert %{membership: :voter, uid: new_uid} = roles(vnode, [node_a, node_b])[node_c]
+    refute new_uid == old_uid
+    assert :erpc.call(node_c, :ra_directory, :uid_of, [:default, vnode]) == new_uid
+    assert {:ok, %{name: "while_out"}} = retry(fn -> local_topic(vnode, node_c, "while_out") end)
   end
 
   test "ra_remove_member takes a dead node's member out of the group, which is how a lost replica is replaced" do

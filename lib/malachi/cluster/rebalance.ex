@@ -287,11 +287,13 @@ defmodule Malachi.Cluster.Rebalance do
 
     * **absent**: its server is started on `new_node` as promotable, under a uid generated here, and then
       announced with that uid. A server already running there that believes itself promotable (the
-      remains of a start that outlived its call) is reused under its own uid. A server registered there
-      and stopped (a member removed while its node was down, whose delete could not reach it) is never
-      restarted, since a restart would bring it back with the role it was started with: once the group
-      has been seen, in a settled read (below), not to count it, it is deleted and a new one created, the
-      delete its removal meant to make.
+      remains of a start that outlived its call) is reused under its own uid. Any other server registered
+      there under a uid the group does not count (a member removed while its node was down or cut off,
+      whose delete could not reach it, stopped or still running and believing itself a voter) is never
+      restarted nor reused: a restart would bring it back with the role it was started with, and a running
+      one grants votes a candidate counts. Once the group has been seen, in a settled read (below), not to
+      count its uid, it is deleted (stopped first when it runs) and a new one created, the delete its
+      removal meant to make.
     * **promotable**: its server is resumed when its uid is the group's; one running under another uid is
       reused as above, by announcing that uid. When nothing is registered on `new_node`, the member is
       announced again under a fresh uid **before** its server is created: a non-voter does not count, so
@@ -306,9 +308,8 @@ defmodule Malachi.Cluster.Rebalance do
       votes, and only the operator, or a later reconciler, can tell which copy to keep.
     * **unknown**: refused (`:membership_unknown`); the planner never plans for such a vnode.
 
-  A running server that believes itself a voter while the group does not count it as one is refused
-  (`:stale_server`) and never reused: a candidate counts every vote it receives, and such a server grants
-  them. One whose role is not yet known, right after it started, answers `:membership_settling`, and the
+  A server whose uid the group still counts, by the settled read, is refused (`:stale_server`) and left
+  alone. One whose role is not yet known, right after it started, answers `:membership_settling`, and the
   next plan reads it again. A failure that is not the budget's stops the plan there (`apply_plan/5` is
   fail-fast); none of them deletes or demotes anything.
 
@@ -327,7 +328,9 @@ defmodule Malachi.Cluster.Rebalance do
   answers `:ok` only on the group's word, read where it committed.
 
   One join is sent per call and never resent after a timeout (`{:error, :timeout}`): the next plan reads
-  the roles again and decides from them. A join refused while an earlier change settles
+  the roles again and decides from them. It goes to the members in the order given, which the leader of
+  the roles read leads (`Malachi.Application.rebalance_member_op/4` puts it first, and a call that reads
+  the roles itself does the same), so a member that knows no leader and holds the join is asked last. A join refused while an earlier change settles
   (`cluster_change_not_permitted`) was never appended and is retried, for at most five seconds. A join
   that a follower held until after this call gave up can still be appended later, and may demote for a
   while a member already promoted; the leader promotes it again once it catches up. A creation that keeps
@@ -350,7 +353,7 @@ defmodule Malachi.Cluster.Rebalance do
   def ra_add_member(vnode_id, new_node, current_members, opts \\ []) do
     ctx = add_context(vnode_id, new_node, current_members, opts)
 
-    with {:ok, roles} <- known_roles(ctx, opts) do
+    with {:ok, roles, ctx} <- known_roles(ctx, opts) do
       case Map.fetch(roles, new_node) do
         :error -> add_absent(ctx)
         {:ok, %{membership: :voter, uid: uid}} -> confirm_voter(ctx, uid)
@@ -379,10 +382,12 @@ defmodule Malachi.Cluster.Rebalance do
   defp known_roles(ctx, opts) do
     case Keyword.fetch(opts, :roles) do
       {:ok, roles} ->
-        {:ok, roles}
+        {:ok, roles, ctx}
 
       :error ->
-        with {:ok, roles, _leader} <- member_roles(ctx.server_ids, ctx.budget, ctx.read_opts), do: {:ok, roles}
+        with {:ok, roles, leader} <- member_roles(ctx.server_ids, ctx.budget, ctx.read_opts) do
+          {:ok, roles, %{ctx | server_ids: leader_first(ctx.server_ids, leader)}}
+        end
     end
   end
 
@@ -418,21 +423,27 @@ defmodule Malachi.Cluster.Rebalance do
   end
 
   # A server on `new_node` the group does not count under its uid: reused only when it believes itself
-  # promotable, replaced only when stopped (see `ra_add_member/4`).
+  # promotable, otherwise replaced (see `ra_add_member/4`).
   defp adopt(ctx, uid, {:running, :promotable}), do: join_then_await(ctx, uid)
   defp adopt(ctx, _uid, {:running, :unknown}), do: {:error, {:membership_settling, ctx.node}}
-  defp adopt(ctx, _uid, {:running, _counts_itself}), do: {:error, {:stale_server, ctx.node}}
-  defp adopt(ctx, stopped_uid, :stopped), do: replace_stopped(ctx, stopped_uid)
+  defp adopt(ctx, old_uid, _stopped_or_counting_itself), do: replace_uncounted(ctx, old_uid)
 
-  defp replace_stopped(ctx, stopped_uid) do
+  defp replace_uncounted(ctx, old_uid) do
     uid = ctx.new_uid.()
 
-    with :ok <- confirm_not_counted(ctx, stopped_uid) do
-      case start_local(ctx, :replace_stopped, stopped_uid, uid) do
-        {:ok, {:created, ^uid}} -> join_then_await(ctx, uid)
-        {:ok, {:other, running_uid, {:running, _membership} = liveness}} -> adopt(ctx, running_uid, liveness)
-        {:ok, _unexpected} -> {:error, {:uid_mismatch, ctx.node}}
-        {:error, _reason} = error -> error
+    with :ok <- confirm_not_counted(ctx, old_uid) do
+      case start_local(ctx, :replace_uncounted, old_uid, uid) do
+        {:ok, {:created, ^uid}} ->
+          join_then_await(ctx, uid)
+
+        {:ok, {:other, ^old_uid, {:running, m} = liveness}} when m in [:promotable, :unknown] ->
+          adopt(ctx, old_uid, liveness)
+
+        {:ok, _unexpected} ->
+          {:error, {:uid_mismatch, ctx.node}}
+
+        {:error, _reason} = error ->
+          error
       end
     end
   end
@@ -502,17 +513,17 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  # The group no longer counts the stopped server's uid on `new_node`: absent from it, or announced
-  # under another uid as a non-voter, in a settled read.
-  defp confirm_not_counted(ctx, stopped_uid) do
+  # The group no longer counts the old server's uid on `new_node`: absent from it, or announced under
+  # another uid as a non-voter, in a settled read.
+  defp confirm_not_counted(ctx, old_uid) do
     budget = wait_budget(ctx)
-    wait(ctx, budget, :membership_unconfirmed, fn -> not_counted_step(ctx, budget, stopped_uid) end)
+    wait(ctx, budget, :membership_unconfirmed, fn -> not_counted_step(ctx, budget, old_uid) end)
   end
 
-  defp not_counted_step(ctx, budget, stopped_uid) do
+  defp not_counted_step(ctx, budget, old_uid) do
     with {:ok, roles, leader} <- member_roles(ctx.server_ids, budget, ctx.read_opts),
          role = Map.get(roles, ctx.node),
-         true <- not_counted?(role, stopped_uid),
+         true <- not_counted?(role, old_uid),
          :settled <- settled(ctx, budget, leader, role) do
       {:done, :ok}
     else
@@ -522,9 +533,9 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  defp not_counted?(nil, _stopped_uid), do: true
-  defp not_counted?(%{membership: :promotable, uid: uid}, stopped_uid), do: uid != stopped_uid
-  defp not_counted?(_role, _stopped_uid), do: false
+  defp not_counted?(nil, _old_uid), do: true
+  defp not_counted?(%{membership: :promotable, uid: uid}, old_uid), do: uid != old_uid
+  defp not_counted?(_role, _old_uid), do: false
 
   # A role read at `leader` holds once the leader has answered a barrier, which it does only with no
   # membership change pending, and a second read gives the same role: the read, the barrier and the
@@ -604,14 +615,17 @@ defmodule Malachi.Cluster.Rebalance do
   member's node (through `:erpc`), so that what it reads and what it does are one step there. Never
   restarts a server registered under another uid than `expected_uid` (`nil` accepts any, for a member of
   the group's initial membership), never creates over a registered name, and deletes only in
-  `:replace_stopped`, a server registered under `expected_uid` and not running.
+  `:replace_uncounted`, a server registered under `expected_uid` that is stopped or believes itself a
+  voter or a non-voter.
 
   By `mode`:
 
     * `:resume_only`: resumes the registered server; `{:error, :unregistered}` when there is none.
     * `:resume_or_create`: the same, but with none registered, creates it as promotable under `new_uid`.
-    * `:replace_stopped`: deletes the stopped server registered under `expected_uid` (bounded by
-      `timeout`) and creates it as promotable under `new_uid`.
+    * `:replace_uncounted`: deletes the server registered under `expected_uid` (stopping it first when it
+      runs, bounded by `timeout`) and creates it as promotable under `new_uid`. One that believes itself
+      promotable, or whose role is not known yet, is left untouched. The caller has confirmed, in a
+      settled read, that the group does not count `expected_uid`.
 
   Answers `{:resumed, uid}`, `{:created, uid}`, `{:other, uid, liveness}` for a registered server it left
   untouched (`:stopped`, or `{:running, membership}` with the membership the server gives itself, read
@@ -622,7 +636,7 @@ defmodule Malachi.Cluster.Rebalance do
   (`(server_id) -> map`).
   """
   @spec start_local_member(
-          :resume_only | :resume_or_create | :replace_stopped,
+          :resume_only | :resume_or_create | :replace_uncounted,
           RaCluster.server_id(),
           binary() | nil,
           binary() | nil,
@@ -637,10 +651,10 @@ defmodule Malachi.Cluster.Rebalance do
       :undefined ->
         create_unregistered(mode, server_id, new_uid, server_ids, ra)
 
-      ^expected_uid when mode == :replace_stopped ->
-        replace_if_stopped(server_id, expected_uid, new_uid, server_ids, timeout, ra)
+      ^expected_uid when mode == :replace_uncounted ->
+        replace_registered(server_id, expected_uid, new_uid, server_ids, timeout, ra)
 
-      uid when mode != :replace_stopped and (expected_uid == nil or uid == expected_uid) ->
+      uid when mode != :replace_uncounted and (expected_uid == nil or uid == expected_uid) ->
         resume_registered(server_id, uid, ra)
 
       uid ->
@@ -657,19 +671,24 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
-  defp replace_if_stopped(server_id, stopped_uid, new_uid, server_ids, timeout, ra) do
+  defp replace_registered(server_id, old_uid, new_uid, server_ids, timeout, ra) do
     force_delete = Keyword.get(ra, :force_delete, &:ra.force_delete_server/3)
 
-    with :stopped <- liveness(server_id, ra),
+    with :replaceable <- replaceable(liveness(server_id, ra)),
          :ok <- force_delete.(@system, server_id, timeout),
          :ok <- create(server_id, new_uid, server_ids, ra) do
       {:created, new_uid}
     else
-      {:running, _membership} = running -> {:other, stopped_uid, running}
+      {:keep, running} -> {:other, old_uid, running}
       {:error, _reason} = error -> error
       other -> {:error, other}
     end
   end
+
+  # A server reused, or read again, rather than deleted: one that believes itself promotable, or whose
+  # role is not known yet.
+  defp replaceable({:running, membership} = running) when membership in [:promotable, :unknown], do: {:keep, running}
+  defp replaceable(_stopped_or_counting_itself), do: :replaceable
 
   defp resume_registered(server_id, uid, ra) do
     restart = Keyword.get(ra, :restart, &:ra.restart_server/2)

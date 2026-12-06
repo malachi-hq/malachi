@@ -360,10 +360,22 @@ defmodule Malachi.Cluster.RebalanceTest do
       assert joins_made(seam_calls()) == [promotable("ORPHAN")]
     end
 
-    test "a server running there that believes itself a voter, or a non-voter, is refused and never reused" do
+    test "a server running there that believes itself a voter, or a non-voter, is replaced, never reused" do
       for membership <- [:voter, :non_voter] do
-        assert add(nil, starts: [{:other, "OLD", {:running, membership}}]) == {:error, {:stale_server, :d@h}}
-        assert joins_made(seam_calls()) == []
+        starts = [{:other, "OLD", {:running, membership}}, {:created, "NEW2"}]
+        assert add(nil, starts: starts, reads: [nil, nil, {:voter, "NEW2"}]) == :ok
+
+        calls = seam_calls()
+        assert [[:resume_or_create | _], [:replace_uncounted, @d, "OLD", "NEW2", _, _]] = starts_made(calls)
+        assert joins_made(calls) == [promotable("NEW2")]
+      end
+    end
+
+    test "a running server whose uid the group still counts is never deleted" do
+      for counted <- [{:voter, "OLD"}, {:promotable, "OLD"}] do
+        starts = [{:other, "OLD", {:running, :voter}}, {:created, "NEW2"}]
+        assert add(nil, starts: starts, reads: [counted]) == {:error, {:stale_server, :d@h}}
+        assert length(starts_made(seam_calls())) == 1
       end
     end
 
@@ -380,7 +392,7 @@ defmodule Malachi.Cluster.RebalanceTest do
 
       assert [
                [:resume_or_create, @d, "NEW1", "NEW1", _ids, _t1],
-               [:replace_stopped, @d, "OLD", "NEW2", _ids2, _t2]
+               [:replace_uncounted, @d, "OLD", "NEW2", _ids2, _t2]
              ] = starts_made(calls)
 
       # the barrier of the settled read comes before the replacement, which comes before the join
@@ -429,13 +441,21 @@ defmodule Malachi.Cluster.RebalanceTest do
       assert length(starts_made(seam_calls())) == 1
     end
 
-    test "a stopped server found running when it is to be replaced is judged as a running one" do
-      starts = [{:other, "OLD", :stopped}, {:other, "OLD", {:running, :voter}}]
-      assert add(nil, starts: starts, reads: [nil]) == {:error, {:stale_server, :d@h}}
-
+    test "a server found, when it is to be replaced, believing itself promotable or settling is left to adopt" do
       starts = [{:other, "OLD", :stopped}, {:other, "OLD", {:running, :promotable}}]
       assert add(nil, starts: starts, reads: [nil, nil, {:voter, "OLD"}]) == :ok
       assert joins_made(seam_calls()) == [promotable("OLD")]
+
+      starts = [{:other, "OLD", :stopped}, {:other, "OLD", {:running, :unknown}}]
+      assert add(nil, starts: starts, reads: [nil]) == {:error, {:membership_settling, :d@h}}
+      assert joins_made(seam_calls()) == []
+    end
+
+    test "a replacement that finds another uid, or one counting itself, joins nothing" do
+      for found <- [{:other, "ELSE", :stopped}, {:other, "OLD", {:running, :voter}}] do
+        assert add(nil, starts: [{:other, "OLD", :stopped}, found], reads: [nil]) == {:error, {:uid_mismatch, :d@h}}
+        assert joins_made(seam_calls()) == []
+      end
     end
 
     test "a replacement that answers anything but the new uid is not joined" do
@@ -549,6 +569,14 @@ defmodule Malachi.Cluster.RebalanceTest do
     end
   end
 
+  describe "ra_add_member/4, the order members are asked in" do
+    test "a call that reads the roles itself sends the join to the leader of that read first" do
+      opts = seams(reads: [{:from, :b@h, nil}, {:from, :b@h, {:voter, "NEW1"}}], barriers: [:same])
+      assert Rebalance.ra_add_member(:vn_0, :d@h, [:a@h, :b@h], opts) == :ok
+      assert [{:join, {:vn_0, :b@h}, _, _} | _] = for({:join, _, _, _} = j <- seam_calls(), do: j)
+    end
+  end
+
   describe "ra_add_member/4, errors on the new member's node" do
     test "a failing start or creation is answered as is, and nothing more is sent" do
       voter = %{membership: :voter, uid: "U1"}
@@ -576,7 +604,7 @@ defmodule Malachi.Cluster.RebalanceTest do
       reads = [{:promotable, "U1"}, {:promotable, "U1"}, {:voter, "NEW1"}]
 
       assert add(role, starts: starts, reads: reads) == :ok
-      assert [[:resume_only | _], [:replace_stopped, @d, "OLD", "NEW1", _, _]] = starts_made(seam_calls())
+      assert [[:resume_only | _], [:replace_uncounted, @d, "OLD", "NEW1", _, _]] = starts_made(seam_calls())
     end
 
     test "a stopped server whose uid the group gives the promotable member is never deleted" do
@@ -697,12 +725,20 @@ defmodule Malachi.Cluster.RebalanceTest do
       assert System.monotonic_time(:millisecond) - started < 2_000
     end
 
-    test "every read and the barrier are bounded by what remains of the wait" do
-      assert add(nil, reads: [{:voter, "NEW1"}], budget: fn -> {:ok, 900} end) == :ok
+    test "every read and the barrier of the wait are bounded by what remained when it began" do
+      # the lease answers more time on every read, so only the wait's own deadline keeps the bound
+      {:ok, granted} = Agent.start_link(fn -> 300 end)
+      growing = fn -> {:ok, Agent.get_and_update(granted, &{&1, &1 + 1_000})} end
+      reads = [{:promotable, "NEW1"}, {:promotable, "NEW1"}, {:voter, "NEW1"}]
 
-      for {seam, timeout} <- for({:read, _, t} <- seam_calls(reads: true), do: {:read, t}) do
-        assert timeout <= 900, "#{seam} not bounded"
-      end
+      assert add(nil, reads: reads, budget: growing) == :ok
+
+      calls = seam_calls(reads: true)
+      waited = for {:read, _, t} <- Enum.drop_while(calls, &(not match?({:join, _, _, _}, &1))), do: t
+      barriers = for {:barrier, _, _, t} <- calls, do: t
+
+      assert waited != [] and barriers != []
+      assert Enum.all?(waited ++ barriers, &(&1 <= 2_300)), inspect({waited, barriers})
     end
 
     test "a lease lost during the wait answers the lease lost" do
@@ -956,31 +992,40 @@ defmodule Malachi.Cluster.RebalanceTest do
       assert local(:resume_or_create, "NEW", "NEW", ra) == {:error, :system_not_started}
     end
 
-    test "replace_stopped: deletes the stopped server, bounded by the timeout, then creates the new one" do
-      assert local(:replace_stopped, "OLD", "NEW", local_ra("OLD", @stopped)) == {:created, "NEW"}
+    test "replace_uncounted: deletes the stopped server, bounded by the timeout, then creates the new one" do
+      assert local(:replace_uncounted, "OLD", "NEW", local_ra("OLD", @stopped)) == {:created, "NEW"}
       assert_received {:force_delete, @d, 700}
       assert_received {:start_server, %{uid: "NEW", membership: :promotable}, _, _}
     end
 
-    test "replace_stopped: deletes nothing that runs, or that is registered under another uid" do
-      assert local(:replace_stopped, "OLD", "NEW", local_ra("OLD", running(:voter))) ==
-               {:other, "OLD", {:running, :voter}}
+    test "replace_uncounted: deletes a running server that counts itself a voter or a non-voter" do
+      for membership <- [:voter, :non_voter] do
+        assert local(:replace_uncounted, "OLD", "NEW", local_ra("OLD", running(membership))) == {:created, "NEW"}
+        assert_received {:force_delete, @d, 700}
+        assert_received {:start_server, %{uid: "NEW", membership: :promotable}, _, _}
+      end
+    end
 
-      assert local(:replace_stopped, "OLD", "NEW", local_ra("ELSE", @stopped)) == {:other, "ELSE", :stopped}
+    test "replace_uncounted: deletes nothing promotable or settling, or registered under another uid" do
+      assert local(:replace_uncounted, "OLD", "NEW", local_ra("OLD", running(:promotable))) ==
+               {:other, "OLD", {:running, :promotable}}
+
+      assert local(:replace_uncounted, "OLD", "NEW", local_ra("OLD", %{})) == {:other, "OLD", {:running, :unknown}}
+      assert local(:replace_uncounted, "OLD", "NEW", local_ra("ELSE", @stopped)) == {:other, "ELSE", :stopped}
       refute_received {:force_delete, _, _}
       refute_received {:start_server, _, _, _}
     end
 
-    test "replace_stopped: a delete that fails creates nothing" do
+    test "replace_uncounted: a delete that fails creates nothing" do
       for failure <- [{:error, :nodedown}, {:badrpc, :timeout}] do
         ra = local_ra("OLD", @stopped, force_delete: fn _, _, _ -> failure end)
-        assert {:error, _} = local(:replace_stopped, "OLD", "NEW", ra)
+        assert {:error, _} = local(:replace_uncounted, "OLD", "NEW", ra)
         refute_received {:start_server, _, _, _}
       end
     end
 
-    test "replace_stopped: with nothing registered any more, creates the new one" do
-      assert local(:replace_stopped, "OLD", "NEW", local_ra(:undefined, @stopped)) == {:created, "NEW"}
+    test "replace_uncounted: with nothing registered any more, creates the new one" do
+      assert local(:replace_uncounted, "OLD", "NEW", local_ra(:undefined, @stopped)) == {:created, "NEW"}
       refute_received {:force_delete, _, _}
     end
   end
