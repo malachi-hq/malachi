@@ -891,8 +891,8 @@ defmodule Malachi.Application do
     }
 
   @doc false
-  @spec lease_holder_child() :: Supervisor.child_spec()
-  def lease_holder_child do
+  @spec lease_holder_child(keyword()) :: Supervisor.child_spec()
+  def lease_holder_child(overrides \\ []) do
     lease_server = {@log_lease, node()}
     timings = ensure_lease_timings()
     _ = warn_short_lease_margin(timings)
@@ -900,7 +900,13 @@ defmodule Malachi.Application do
     opts = [
       name: @log_lease_holder,
       renew: fn -> renew_lease(lease_server, timings.duration_ms) end,
-      release: lease_release_seam(lease_server),
+      # :release and :lease_work replace LeaseServer.release/4 and the node's marker, for tests only
+      release:
+        lease_release_seam(
+          lease_server,
+          Keyword.get(overrides, :release, &LeaseServer.release/4),
+          Keyword.get(overrides, :lease_work, [])
+        ),
       # on becoming leader, reconcile any split a previously-crashed coordinator left in flight. Async
       # cast (never blocks the election loop); a no-op if the split coordinator is absent or nothing pends.
       on_acquired: fn _fence -> SplitCoordinator.reconcile(Malachi.LogSplitCoordinator) end,

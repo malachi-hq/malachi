@@ -1401,11 +1401,11 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
         {:ok, :ok}
       end
 
-      seam = App.lease_release_seam(:lease_server, release, marker(@tail))
+      %{start: {_module, :start_link, [opts]}} = App.lease_holder_child(release: release, lease_work: marker(@tail))
 
-      assert seam.(9) == :released
+      assert opts[:release].(9) == :released
       %{release_ms: timeout} = App.lease_holder_timeouts()
-      assert_received {:release, :lease_server, candidate, 9, ^timeout}
+      assert_received {:release, {Malachi.LogLease, candidate}, candidate, 9, ^timeout}
       assert candidate == node()
     end
   end
