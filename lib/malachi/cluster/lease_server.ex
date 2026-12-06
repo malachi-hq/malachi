@@ -48,15 +48,18 @@ defmodule Malachi.Cluster.LeaseServer do
   `{:ok, {:ok, fence}}` on grant, `{:ok, {:error, {:held, holder}}}` when held by another, or
   `{:error, reason}` when the cluster is unreachable.
   """
-  @spec acquire_or_renew(server_id(), term(), pos_integer()) :: {:ok, Lease.reply()} | {:error, term()}
-  def acquire_or_renew(server_id, candidate, duration_ms) do
-    command(server_id, {:acquire_or_renew, candidate, duration_ms})
+  @spec acquire_or_renew(server_id(), term(), pos_integer(), timeout()) :: {:ok, Lease.reply()} | {:error, term()}
+  def acquire_or_renew(server_id, candidate, duration_ms, timeout \\ RaCluster.default_timeout()) do
+    RaCluster.command(server_id, {:acquire_or_renew, candidate, duration_ms}, timeout)
   end
 
-  @doc "Releases the lease if `candidate` still holds it at `fence` (idempotent). Returns `{:ok, :ok}`."
-  @spec release(server_id(), term(), non_neg_integer()) :: {:ok, Lease.reply()} | {:error, term()}
-  def release(server_id, candidate, fence) do
-    command(server_id, {:release, candidate, fence})
+  @doc """
+  Releases the lease if `candidate` still holds it at `fence` (idempotent). Returns `{:ok, :ok}`. `timeout`
+  bounds the wait for the commit, as in `acquire_or_renew/4`.
+  """
+  @spec release(server_id(), term(), non_neg_integer(), timeout()) :: {:ok, Lease.reply()} | {:error, term()}
+  def release(server_id, candidate, fence, timeout \\ RaCluster.default_timeout()) do
+    RaCluster.command(server_id, {:release, candidate, fence}, timeout)
   end
 
   @doc """
@@ -77,6 +80,4 @@ defmodule Malachi.Cluster.LeaseServer do
     _ = RaCluster.delete(cluster_name)
     :ok
   end
-
-  defp command(server_id, command), do: RaCluster.command(server_id, command)
 end

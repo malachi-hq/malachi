@@ -12,8 +12,10 @@ defmodule Malachi.Shutdown do
     3. **close**, close the remaining connections.
 
   The lease is released separately by the `Malachi.Cluster.LeaseHolder` terminate callback during the
-  supervision-tree teardown that follows (fast failover instead of waiting for expiry), and `ra` persists
-  to disk so a restarted node rejoins as the same member.
+  supervision-tree teardown that follows (fast failover instead of waiting for expiry). The release is
+  best effort, bounded by the holder's child spec shutdown, and skipped while lease work of this node may
+  still land (`Malachi.Cluster.LeaseWork`). `ra` persists to disk so a restarted node rejoins as the same
+  member.
 
   The steps are seams so the orchestration (their order and the drain window) is unit-testable without
   stopping the running application.

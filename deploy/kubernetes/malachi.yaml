@@ -186,7 +186,7 @@ spec:
     spec:
       serviceAccountName: malachi
       # Give graceful shutdown room: the preStop sleep + the app's drain window (MALACHI_SHUTDOWN_GRACE_MS,
-      # default 5s) + lease release must fit inside this.
+      # default 5s) + lease release (up to 8s) must fit inside this.
       terminationGracePeriodSeconds: 40
       securityContext:
         runAsUser: 1000

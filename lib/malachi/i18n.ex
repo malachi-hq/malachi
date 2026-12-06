@@ -726,6 +726,41 @@ defmodule Malachi.I18n do
       "pt_BR" => "⚠️ %{setting} não aceita o valor %{value}; usando o padrão %{default}",
       "en_US" => "⚠️ %{setting} does not accept the value %{value}; using the default %{default}"
     },
+    # The rebalancing lease's timings break duration > renew deadline > retry period > 0
+    # (`Malachi.Application.ensure_lease_timings/2`)
+    lease_timings_invalid: %{
+      "pt_BR" => "tempos do lease de rebalanceamento inválidos: %{reason}",
+      "en_US" => "invalid rebalancing lease timings: %{reason}"
+    },
+    # The lease's margin is shorter than one membership request (`Malachi.Application.warn_short_lease_margin/1`)
+    lease_margin_below_request_timeout: %{
+      "pt_BR" =>
+        "⚠️ MALACHI_LEASE_DURATION_MS (%{duration}) menos MALACHI_LEASE_RENEW_DEADLINE_MS (%{renew_deadline}) " <>
+          "deixa %{margin} ms, menos que um pedido de membership (%{request} ms): uma mudança de membros " <>
+          "enviada pouco antes do prazo pode ser aplicada depois que outro nó receber o lease",
+      "en_US" =>
+        "⚠️ MALACHI_LEASE_DURATION_MS (%{duration}) minus MALACHI_LEASE_RENEW_DEADLINE_MS (%{renew_deadline}) " <>
+          "leaves %{margin} ms, less than one membership request (%{request} ms): a member change sent just " <>
+          "before the deadline can be applied after another node has been granted the lease"
+    },
+    # The lease could not be handed back on shutdown (`Malachi.Application.release_lease/3`)
+    lease_release_failed: %{
+      "pt_BR" =>
+        "⚠️ o lease de rebalanceamento não foi devolvido na fence %{fence} (%{reason}); o próximo líder " <>
+          "espera ele expirar. Esperado quando o cluster inteiro para",
+      "en_US" =>
+        "⚠️ the rebalancing lease was not handed back at fence %{fence} (%{reason}); the next leader waits " <>
+          "for it to expire. Expected when the whole cluster stops"
+    },
+    # The release was skipped: lease work of this node may still land (`Malachi.Cluster.LeaseWork`)
+    lease_release_skipped_lease_work: %{
+      "pt_BR" =>
+        "lease de rebalanceamento não devolvido na fence %{fence}: um rebalance ou split deste nó ainda pode " <>
+          "ser aplicado, então o lease expira normalmente",
+      "en_US" =>
+        "rebalancing lease not handed back at fence %{fence}: a rebalance or split of this node may still " <>
+          "land, so the lease expires instead"
+    },
     unexpected_messages_log_limit: %{
       "pt_BR" =>
         "processo %{server} já registrou %{limit} formatos de mensagem inesperada; os próximos são só " <>

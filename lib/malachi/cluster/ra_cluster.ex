@@ -103,6 +103,10 @@ defmodule Malachi.Cluster.RaCluster do
     if node() in nodes, do: node(), else: hd(nodes)
   end
 
+  @doc "How long a command or a read waits by default: ra's own default, 5 seconds."
+  @spec default_timeout() :: pos_integer()
+  def default_timeout, do: @default_timeout
+
   @doc """
   Submits `command` through the Raft log and returns `{:ok, machine_reply}`, or `{:error, reason}`
   when the cluster is unreachable. The caller distinguishes a refusal (a machine reply that is itself

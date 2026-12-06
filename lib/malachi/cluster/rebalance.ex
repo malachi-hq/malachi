@@ -66,6 +66,24 @@ defmodule Malachi.Cluster.Rebalance do
   @type failure :: {step(), atom(), node(), term()} | {:lost_lease, {step(), atom(), node()}}
 
   @doc """
+  How long one join or leave waits on ra at most: ra's own default for a membership request. The margin
+  between the lease's duration and its renew deadline should not be shorter, or the tail of the last
+  request sent before the deadline has no time left to land in.
+  """
+  @spec membership_timeout_ms() :: pos_integer()
+  def membership_timeout_ms, do: @membership_timeout_ms
+
+  @doc """
+  How long a request sent to ra without a fence (a join or leave here, a split's migration in
+  `Malachi.Cluster.ReplicatedDSRSM`) can still be appended after it was sent: two request timeouts,
+  because ra follows a redirect to the leader with a fresh timeout of the same length. A heuristic, not a
+  guarantee, for the reason given in the module doc: a request that reached the leader commits whenever
+  the leader gets to it.
+  """
+  @spec request_tail_ms() :: pos_integer()
+  def request_tail_ms, do: 2 * @membership_timeout_ms
+
+  @doc """
   Applies one change: adds every `add` member, then removes every `remove` member (never the reverse),
   stopping at the first failure. Each step first reads `budget` and is not attempted once it has
   expired. Returns `:ok`, `{:error, {step, vnode_id, node, reason}}`, or

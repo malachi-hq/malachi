@@ -348,10 +348,15 @@ config :malachi,
   retention_orphan_max_per_pass: parse_int.("MALACHI_RETENTION_ORPHAN_MAX_PER_PASS", 50),
   retention_orphan_max_tracked: parse_int.("MALACHI_RETENTION_ORPHAN_MAX_TRACKED", 10_000),
   # Rebalancing lease (only used by a sharded control plane). The k8s-style timer triangle must satisfy
-  # lease_duration_ms > lease_renew_deadline_ms > lease_retry_period_ms.
-  lease_duration_ms: parse_int.("MALACHI_LEASE_DURATION_MS", 15_000),
-  lease_renew_deadline_ms: parse_int.("MALACHI_LEASE_RENEW_DEADLINE_MS", 10_000),
-  lease_retry_period_ms: parse_int.("MALACHI_LEASE_RETRY_PERIOD_MS", 2_000),
+  # lease_duration_ms > lease_renew_deadline_ms > lease_retry_period_ms > 0: a node that starts with a
+  # sharded control plane refuses any other values (Malachi.Config.lease_timings/3), and warns when the
+  # gap between the duration and the renew deadline is under five seconds, the margin a rebalance
+  # member change still in flight relies on.
+  lease_duration_ms: parse_int.("MALACHI_LEASE_DURATION_MS", Malachi.Config.default_lease_timings().duration_ms),
+  lease_renew_deadline_ms:
+    parse_int.("MALACHI_LEASE_RENEW_DEADLINE_MS", Malachi.Config.default_lease_timings().renew_deadline_ms),
+  lease_retry_period_ms:
+    parse_int.("MALACHI_LEASE_RETRY_PERIOD_MS", Malachi.Config.default_lease_timings().retry_period_ms),
   # How often each node reconciles itself into the lease cluster (self-join, so a staggered boot converges
   # to a fully-replicated lease). Idempotent once joined.
   lease_reconcile_interval_ms: parse_int.("MALACHI_LEASE_RECONCILE_INTERVAL_MS", 30_000),

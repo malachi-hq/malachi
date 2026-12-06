@@ -16,17 +16,31 @@ defmodule Malachi.Cluster.LeaseHolder do
   The triangle must satisfy `lease duration > renew_deadline_ms > retry_period_ms`: the holder gives up
   (deadline) before the lease expires (duration), leaving a safety margin for another node to take over;
   it retries several times (retry period) within the deadline. Elapsed time is measured on the **local**
-  clock (`:clock`), tolerating clock skew as k8s does (assumes NTP). On normal shutdown a leader releases
-  the lease, so the next holder can take over without waiting for expiry.
+  clock (`:clock`), tolerating clock skew as k8s does (assumes NTP).
+
+  ## Stopping
+
+  The holder traps exits, so when its supervisor shuts it down (or it stops for any reason but a kill) a
+  leader first stops answering as leader and then calls `:release`, so the next holder need not wait for
+  the lease to expire. The supervisor's shutdown waits behind a renewal already in flight, so the child
+  spec's shutdown time must cover a renewal and a release. The release itself is best effort, and in
+  production it is skipped while lease work this node cut short may still land
+  (`Malachi.Cluster.LeaseWork`). A renewal that timed out may still commit after the release and grant
+  this stopped node the lease again at the next fence, until it expires: no process holds that token,
+  so nothing acts under it.
+
+  A linked process that exits arrives as an `:EXIT` message: `:normal` is ignored, any other reason stops
+  the holder with it (and so releases), as the link did before the holder trapped exits.
 
   Seams (all injected, so the timing logic is testable without ra):
 
     * `:renew` - `(-> {:ok, fence} | {:error, :held} | {:error, reason})` (`:held` means another node
       holds the lease; any other error means it could not be reached/renewed this tick);
-    * `:release` - `(fence -> any)`, best-effort release on shutdown;
+    * `:release` - `(fence -> any)`, best-effort release on shutdown (see "Stopping");
     * `:on_acquired` - `(fence -> any)`, leadership gained;
     * `:on_lost` - `(-> any)`, leadership lost/dropped;
-    * `:retry_period_ms` (default 2_000), `:renew_deadline_ms` (default 10_000);
+    * `:retry_period_ms`, `:renew_deadline_ms` - **required**, the triangle's two local timings
+      (`Malachi.Application.lease_timings/0` reads and checks them in production);
     * `:clock` - `(-> integer())` monotonic ms (default `System.monotonic_time/1`);
     * `:name` - **required** registered name, also the name of the table the lease is read from.
 
@@ -49,9 +63,6 @@ defmodule Malachi.Cluster.LeaseHolder do
   """
 
   use GenServer
-
-  @default_retry_period_ms 2_000
-  @default_renew_deadline_ms 10_000
 
   @doc "Starts the holder under its required `:name`. See the module doc for the seams."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -116,13 +127,16 @@ defmodule Malachi.Cluster.LeaseHolder do
 
   @impl true
   def init(opts) do
+    # so a supervisor's shutdown runs terminate/2, which releases the lease
+    Process.flag(:trap_exit, true)
+
     state = %{
       renew: Keyword.fetch!(opts, :renew),
       release: Keyword.get(opts, :release, fn _fence -> :ok end),
       on_acquired: Keyword.get(opts, :on_acquired, fn _fence -> :ok end),
       on_lost: Keyword.get(opts, :on_lost, fn -> :ok end),
-      retry_period_ms: Keyword.get(opts, :retry_period_ms, @default_retry_period_ms),
-      renew_deadline_ms: Keyword.get(opts, :renew_deadline_ms, @default_renew_deadline_ms),
+      retry_period_ms: Keyword.fetch!(opts, :retry_period_ms),
+      renew_deadline_ms: Keyword.fetch!(opts, :renew_deadline_ms),
       clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end),
       table: :ets.new(Keyword.fetch!(opts, :name), [:set, :protected, :named_table, read_concurrency: true]),
       role: :follower,
@@ -146,6 +160,9 @@ defmodule Malachi.Cluster.LeaseHolder do
     schedule(state)
     {:noreply, state}
   end
+
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+  def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
 
   @impl true
   def terminate(_reason, %{role: :leader, fence: fence} = state) do
