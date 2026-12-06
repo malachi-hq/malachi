@@ -133,12 +133,36 @@ the variable, nothing changes (single-node, no distribution required). A cluster
 or more than one `MALACHI_LOG_NODES`, needs its own `RELEASE_COOKIE` and TLS distribution: see
 [Inter-node TLS](#inter-node-tls-erlang-distribution).
 
-- `gossip`: UDP multicast, near-zero config (dev/LAN). Tune with `MALACHI_CLUSTER_GOSSIP_PORT`,
-  `MALACHI_CLUSTER_GOSSIP_SECRET`, `MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR`.
+- `gossip`: UDP multicast, near-zero config, **trusted network only**. Tune with `MALACHI_CLUSTER_GOSSIP_PORT`,
+  `MALACHI_CLUSTER_GOSSIP_SECRET`, `MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR`. Read the
+  [gossip trust model](#gossip-trust-model) before using it anywhere other hosts can reach.
 - `kubernetes`: pod discovery via the Kubernetes API. Requires `MALACHI_CLUSTER_KUBERNETES_SELECTOR`
   and `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME`; optional `MALACHI_CLUSTER_KUBERNETES_NAMESPACE` and
   `MALACHI_CLUSTER_KUBERNETES_MODE` (`hostname`/`ip`/`dns`).
 - `epmd`: a static host list, reusing `MALACHI_LOG_NODES`, that libcluster keeps connected.
+
+### Gossip trust model
+
+The `gossip` strategy discovers peers from UDP datagrams, so whoever can send to its port takes part in
+discovery. What it does and does not protect:
+
+- The port listens on every IPv4 interface; `MALACHI_DIST_INTERFACE` does not apply to it. The multicast TTL only
+  limits what the node sends: the port accepts unicast datagrams from any sender that can route to it. Block
+  `MALACHI_CLUSTER_GOSSIP_PORT` at the firewall for every host outside the cluster.
+- Without `MALACHI_CLUSTER_GOSSIP_SECRET`, anyone who reaches the port can announce node names. The node dials each
+  announced `name@host`, resolving the host, and anyone who reaches the port can spend the allowance of 10,000
+  new names, after which names the node has not seen before are ignored until discovery restarts.
+- `MALACHI_CLUSTER_GOSSIP_SECRET` encrypts heartbeats but does not authenticate them: AES-256-CBC with no MAC and a
+  key that is one unsalted SHA-256 of the secret. One captured packet is enough to test guesses offline, so use a
+  long random secret. Recorded heartbeats can be replayed, which only announces a real node again, but a captured
+  heartbeat can also be altered without the key: some altered copies decode to new node names, so a secret makes
+  forging harder without preventing it, and anyone who reaches the port can still spend the 10,000 allowance and
+  make the node dial hosts that do not exist.
+- What refuses a node that should not join is the Erlang cookie, and mutual TLS when `MALACHI_DIST_TLS=true`.
+  With `MALACHI_DIST_TLS=false` only the cookie does, and dialing an announced host hands that host a response
+  to the cookie challenge.
+
+Where hosts you do not control can reach the network, use `epmd` (a fixed host list) or `kubernetes` instead.
 
 For a full multi-node deploy, [`deploy/kubernetes/`](deploy/kubernetes/README.md) ships a worked example: a 3-node
 CP cluster as a StatefulSet with stable Raft identities, zone-aware placement (`min_domains`), and the
@@ -396,6 +420,9 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_AUTO_REBALANCE` | false | Auto-commit vnode rebalancing on membership change (else operator-driven) |
 | `MALACHI_AUTO_REBALANCE_INTERVAL_MS` | 30000 | Reconcile interval for auto-rebalancing |
 | `MALACHI_AUTO_REBALANCE_STABILIZATION` | 3 | Consecutive stable reconciles before an auto-commit (absorbs flaps) |
+| `MALACHI_LEASE_DURATION_MS` | 15000 | How long the rebalancing lease lasts once granted (sharded control plane only). Must be greater than `MALACHI_LEASE_RENEW_DEADLINE_MS`, or a node with a sharded control plane refuses to start; a node warns when the gap between the two is under 5000 ms, the time a member change sent just before the deadline has to land |
+| `MALACHI_LEASE_RENEW_DEADLINE_MS` | 10000 | How long a leader that cannot renew keeps the lease before giving it up. Must be less than `MALACHI_LEASE_DURATION_MS` and greater than `MALACHI_LEASE_RETRY_PERIOD_MS` |
+| `MALACHI_LEASE_RETRY_PERIOD_MS` | 2000 | How often a node tries to acquire or renew the lease. Must be greater than 0 and less than `MALACHI_LEASE_RENEW_DEADLINE_MS` |
 | `MALACHI_SHUTDOWN_GRACE_MS` | 5000 | Drain window on shutdown after the acceptor quiesces, before closing connections |
 | `MALACHI_CLUSTER_STRATEGY` | _(unset)_ | Node discovery: `gossip`, `kubernetes`, or `epmd` (see below) |
 | `RELEASE_COOKIE` | _(drawn once per node on a single node)_ | Erlang distribution cookie; required on a clustered node, a random secret of at least 20 bytes |

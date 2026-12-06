@@ -26,7 +26,7 @@ flowchart LR
 > (joining the Erlang cluster) does not put you to work, only the roster (`MALACHI_LOG_NODES`) does.
 
 ```bash
-MALACHI_CLUSTER_STRATEGY=gossip     # or kubernetes, epmd. Absent = single node
+MALACHI_CLUSTER_STRATEGY=epmd       # or kubernetes, gossip. Absent = single node
 MALACHI_LOG_CLUSTER=true
 MALACHI_LOG_NODES=malachi@10.0.0.1,malachi@10.0.0.2,malachi@10.0.0.3
 MALACHI_LOG_REPLICATION_FACTOR=3
@@ -35,7 +35,7 @@ MALACHI_ADVERTISED_HOST=10.0.0.1    # this node as clients reach it: required wi
 
 | strategy | for |
 |---|---|
-| `gossip` | UDP multicast, good on a flat network |
+| `gossip` | UDP multicast, trusted network only: see the [gossip trust model](../../README.md#gossip-trust-model) |
 | `kubernetes` | queries the API for pods matching a selector |
 | `epmd` | a fixed list of known hosts |
 
@@ -178,8 +178,13 @@ Three properties worth knowing:
 - **No existing token moves.** Growth only subdivides, so no topic is relocated except those displaced by
   the one split that covers them.
 - **Splits run one at a time**, driven only by the node holding the cluster lease. (The lease is the single
-  key to a room: only its holder may act, and a node that loses the key stops immediately, so two nodes
-  never reshard at once.)
+  key to a room: only its holder may start a split or write the ring.) Every ring write carries the
+  lease's fencing token, and the store refuses a token older than one it has already seen, so a node that
+  lost the lease in the middle of a split is refused as soon as the next holder has written the ring.
+  Until then nothing stops it: a split already under way keeps moving its remaining topics until it ends,
+  even after its lease has expired, and those moves are not fenced, while the next holder picks up the
+  split it finds pending. The lease's expiry covers only a holder that stops, such as one shut down by
+  its supervisor.
 - **It is resumable.** The plan is a pure function of the live ring and the target, so if a reshard is
   interrupted, re-run the same `--to` and it continues from where the ring actually is.
 

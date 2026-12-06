@@ -1455,3 +1455,201 @@ defmodule Malachi.ApplicationDistributionSafeTest do
     assert output =~ "does not run over TLS"
   end
 end
+
+defmodule Malachi.ApplicationLeaseTimingsTest do
+  @moduledoc """
+  The rebalancing lease's timings as the application reads them: `lease_timings/0`, the startup gate
+  `ensure_lease_timings/2`, the margin warning and the holder's child spec.
+
+  `async: false`: these tests set the application environment the timings are read from, and the gate's
+  refusal goes to standard error (see `Malachi.ApplicationAdvertisedAddressTest`).
+  """
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
+
+  alias Malachi.Application, as: App
+  alias Malachi.Cluster.LeaseWork
+  alias Malachi.Cluster.RaCluster
+  alias Malachi.Cluster.Rebalance
+  alias Malachi.Config
+
+  @tail Rebalance.request_tail_ms()
+
+  @keys [:lease_duration_ms, :lease_renew_deadline_ms, :lease_retry_period_ms]
+
+  setup do
+    saved = Map.new(@keys, &{&1, Application.fetch_env(:malachi, &1)})
+
+    on_exit(fn ->
+      Enum.each(saved, fn
+        {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
+        {key, :error} -> Application.delete_env(:malachi, key)
+      end)
+    end)
+
+    Enum.each(@keys, &Application.delete_env(:malachi, &1))
+    :ok
+  end
+
+  defp put_timings(duration, renew_deadline, retry_period) do
+    Application.put_env(:malachi, :lease_duration_ms, duration)
+    Application.put_env(:malachi, :lease_renew_deadline_ms, renew_deadline)
+    Application.put_env(:malachi, :lease_retry_period_ms, retry_period)
+  end
+
+  describe "lease_timings/0" do
+    test "falls back to the defaults when nothing is configured" do
+      assert App.lease_timings() == Config.default_lease_timings()
+    end
+
+    test "reads the configured timings" do
+      put_timings(30_000, 20_000, 3_000)
+      assert App.lease_timings() == %{duration_ms: 30_000, renew_deadline_ms: 20_000, retry_period_ms: 3_000}
+    end
+
+    test "refuses a renew deadline at or above the configured duration" do
+      put_timings(15_000, 20_000, 2_000)
+
+      assert_raise RuntimeError, ~r/MALACHI_LEASE_RENEW_DEADLINE_MS \(20000\) must be less than/, fn ->
+        App.lease_timings()
+      end
+    end
+  end
+
+  describe "ensure_lease_timings/2" do
+    defp gate(timings_fun) do
+      test = self()
+      halt = fn status -> send(test, {:halted, status}) end
+
+      output =
+        capture_io(:stderr, fn ->
+          capture_log(fn -> send(test, {:result, App.ensure_lease_timings(timings_fun, halt)}) end)
+        end)
+
+      {output, receive(do: ({:result, result} -> result))}
+    end
+
+    test "valid timings let the node start and come back as they were read" do
+      put_timings(30_000, 20_000, 3_000)
+      assert {"", %{renew_deadline_ms: 20_000}} = gate(&App.lease_timings/0)
+      refute_received {:halted, _status}
+    end
+
+    test "timings that break the triangle refuse the start with the settings named" do
+      put_timings(15_000, 20_000, 2_000)
+      {output, _} = gate(&App.lease_timings/0)
+
+      assert_received {:halted, 78}
+      assert output =~ "REFUSING TO START (exit 78)"
+      assert output =~ "MALACHI_LEASE_RENEW_DEADLINE_MS (20000) must be less than MALACHI_LEASE_DURATION_MS (15000)"
+    end
+  end
+
+  describe "warn_short_lease_margin/1" do
+    test "warns when the margin is shorter than one membership request" do
+      log =
+        capture_log(fn ->
+          assert App.warn_short_lease_margin(%{duration_ms: 14_999, renew_deadline_ms: 10_000}) == :warned
+        end)
+
+      assert log =~ "leaves 4999 ms, less than one membership request (5000 ms)"
+    end
+
+    test "is quiet at exactly one membership request, the defaults' margin" do
+      log =
+        capture_log(fn ->
+          assert App.warn_short_lease_margin(Config.default_lease_timings()) == :ok
+        end)
+
+      refute log =~ "membership request"
+    end
+  end
+
+  describe "lease_holder_child/0" do
+    test "hands the holder the checked timings" do
+      put_timings(30_000, 20_000, 3_000)
+      %{start: {_module, :start_link, [opts]}} = App.lease_holder_child()
+
+      assert opts[:retry_period_ms] == 3_000
+      assert opts[:renew_deadline_ms] == 20_000
+    end
+
+    test "gives the holder time to finish a renewal in flight and then release, on shutdown" do
+      %{renew_ms: renewal, release_ms: release, shutdown_ms: budget} = App.lease_holder_timeouts()
+      assert %{shutdown: ^budget} = App.lease_holder_child()
+
+      assert budget >= renewal + release
+      # each wait is bounded below ra's default, which a call without its own timeout would get
+      assert renewal <= RaCluster.default_timeout()
+      assert release < RaCluster.default_timeout()
+    end
+
+    test "the release seam hands the lease back with the release timeout, so it fits the shutdown" do
+      test_pid = self()
+
+      release = fn server, candidate, fence, timeout ->
+        send(test_pid, {:release, server, candidate, fence, timeout})
+        {:ok, :ok}
+      end
+
+      %{start: {_module, :start_link, [opts]}} = App.lease_holder_child(release: release, lease_work: marker(@tail))
+
+      assert opts[:release].(9) == :released
+      %{release_ms: timeout} = App.lease_holder_timeouts()
+      assert_received {:release, {Malachi.LogLease, candidate}, candidate, 9, ^timeout}
+      assert candidate == node()
+    end
+  end
+
+  describe "release_lease/3" do
+    defp marker(ended_ago_ms) do
+      key = {__MODULE__, make_ref()}
+      on_exit(fn -> :persistent_term.erase(key) end)
+      ref = LeaseWork.init(key: key)
+      :atomics.put(ref, 2, System.monotonic_time(:millisecond) - ended_ago_ms)
+      [ref: ref]
+    end
+
+    test "hands the lease back when no lease work can still land, and logs nothing" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      log = capture_log(fn -> assert App.release_lease(7, release, marker(@tail)) == :released end)
+
+      assert_received {:released, 7}
+      refute log =~ "rebalancing lease"
+    end
+
+    test "says so when the release does not go through, which leaves the lease to expire" do
+      log =
+        capture_log(fn ->
+          assert App.release_lease(7, fn _fence -> {:error, :timeout} end, marker(@tail)) == :failed
+        end)
+
+      assert log =~ "the rebalancing lease was not handed back at fence 7 ({:error, :timeout})"
+    end
+
+    test "does not release when the node has no marker to tell whether lease work may still land" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      absent = [key: {__MODULE__, make_ref()}]
+      log = capture_log([level: :info], fn -> assert App.release_lease(7, release, absent) == :skipped end)
+
+      refute_received {:released, _fence}
+      assert log =~ "rebalancing lease not handed back at fence 7"
+    end
+
+    test "does not release while lease work of this node may still land" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      log = capture_log([level: :info], fn -> assert App.release_lease(7, release, marker(0)) == :skipped end)
+
+      refute_received {:released, _fence}
+      assert log =~ "rebalancing lease not handed back at fence 7"
+    end
+  end
+end

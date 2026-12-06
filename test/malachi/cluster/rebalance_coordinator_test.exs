@@ -1,6 +1,7 @@
 defmodule Malachi.Cluster.RebalanceCoordinatorTest do
   use ExUnit.Case, async: true
 
+  alias Malachi.Cluster.LeaseWork
   alias Malachi.Cluster.RebalanceCoordinator, as: Coordinator
 
   @plan [%{vnode_id: :vn_0, add: [:d@h], remove: [:a@h]}]
@@ -83,5 +84,24 @@ defmodule Malachi.Cluster.RebalanceCoordinatorTest do
   test "commit/1 surfaces a failed change fail-fast" do
     coordinator = start(add_member: fn _vnode_id, _node, _budget -> {:error, :boom} end)
     assert Coordinator.commit(coordinator) == {:error, {[], {:add, :vn_0, :d@h, :boom}}}
+  end
+
+  test "commit/1 runs as lease work, from before it reads the lease until it is done" do
+    key = {__MODULE__, make_ref()}
+    on_exit(fn -> :persistent_term.erase(key) end)
+    ref = LeaseWork.init(key: key)
+    test_pid = self()
+
+    lease = fn ->
+      send(test_pid, {:in_flight_at_lease_read, :atomics.get(ref, 1)})
+      {:ok, 1, 8_000}
+    end
+
+    coordinator = start(lease: lease, lease_work: [ref: ref])
+    assert Coordinator.commit(coordinator) == {:ok, [:vn_0]}
+
+    assert_received {:in_flight_at_lease_read, 1}
+    assert :atomics.get(ref, 1) == 0
+    refute LeaseWork.release_allowed?(ref: ref)
   end
 end

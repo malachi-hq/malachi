@@ -376,7 +376,12 @@ Any node can compute a plan; only the commit is gated. Three limits apply, each 
   plan removes. What stays open is the tail of the last request sent: `ra` follows a redirect to the leader
   with a fresh timeout and appends a request whose caller already timed out, so one join or leave sent
   before the deadline can still commit after it. The margin for that tail is the gap between the lease's
-  duration and its renew deadline (five seconds by default), and both are settings nothing compares.
+  duration and its renew deadline (five seconds by default). A node with a sharded control plane refuses
+  to start unless `duration > renew deadline > retry period > 0`, and warns when that gap is shorter than
+  one membership request (`Malachi.Cluster.Rebalance.membership_timeout_ms/0`). A holder stopped by its
+  supervisor hands the lease back at once rather than letting it expire, but only when no rebalance commit
+  or split of its node is running and the last one ended more than two request timeouts ago
+  (`Malachi.Cluster.LeaseWork`); otherwise the lease expires, and the expiry still covers the tail.
 - **Add-before-remove leaves one entry's window.** The new member's server starts first, and it joins as a
   promotable non-voter: `ra` counts only voters in the quorum, so while it catches up on the vnode's
   snapshot and log the quorum stays with the members there were, and a new member that dies in that window

@@ -13,6 +13,10 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
       held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` takes the token before it computes the
       plan, and `Rebalance.apply_plan/5` runs that plan only under that same token, stopping at the first
       step where this node no longer holds it.
+    * `:lease_work` - optional `Malachi.Cluster.LeaseWork` options (a test's own marker); in production the
+      node's marker. A commit sends joins and leaves no store fences, so it runs as lease work
+      (`Malachi.Cluster.LeaseWork.run/2`), lease read included, and the holder does not hand the lease back
+      while its tail can still land;
     * `:name` - optional registered name.
 
   `commit/1` returns `Rebalance.apply_plan/5`'s result: `{:ok, applied}`, `{:error, {applied, failure}}`
@@ -22,6 +26,7 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
   use GenServer
 
+  alias Malachi.Cluster.LeaseWork
   alias Malachi.Cluster.Rebalance
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -49,7 +54,8 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
       plan_fun: Keyword.fetch!(opts, :plan_fun),
       add_member: Keyword.fetch!(opts, :add_member),
       remove_member: Keyword.fetch!(opts, :remove_member),
-      lease: Keyword.fetch!(opts, :lease)
+      lease: Keyword.fetch!(opts, :lease),
+      lease_work: Keyword.get(opts, :lease_work, [])
     }
 
     {:ok, state}
@@ -62,17 +68,18 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
   @impl true
   def handle_call(:commit, _from, state) do
-    reply =
-      case state.lease.() do
-        # the plan is fenced by the token it was computed under, read before it is computed
-        {:ok, fence, _remaining_ms} ->
-          Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.lease, fence)
+    {:reply, LeaseWork.run(fn -> commit_plan(state) end, state.lease_work), state}
+  end
 
-        # not computing a plan this node may not apply
-        :error ->
-          {:error, :not_leader}
-      end
+  defp commit_plan(state) do
+    case state.lease.() do
+      # the plan is fenced by the token it was computed under, read before it is computed
+      {:ok, fence, _remaining_ms} ->
+        Rebalance.apply_plan(state.plan_fun.(), state.add_member, state.remove_member, state.lease, fence)
 
-    {:reply, reply, state}
+      # not computing a plan this node may not apply
+      :error ->
+        {:error, :not_leader}
+    end
   end
 end
