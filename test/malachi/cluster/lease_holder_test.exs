@@ -297,12 +297,22 @@ defmodule Malachi.Cluster.LeaseHolderTest do
       assert_receive {:renewing, pid}
 
       stopper = Task.async(fn -> Supervisor.terminate_child(sup, LeaseHolder) end)
-      # the shutdown is queued behind the renewal; let it reach the holder before answering
-      Process.sleep(50)
+      # answer only once the shutdown sits in the holder's mailbox, queued behind the renewal
+      await_message(pid, &match?({:EXIT, ^sup, :shutdown}, &1))
       send(pid, :answer)
 
       assert Task.await(stopper) == :ok
       assert_received {:released, 5, :error}
+    end
+
+    # Waits, without a fixed sleep, until `pid`'s mailbox holds a message `matches?` accepts.
+    defp await_message(pid, matches?) do
+      {:messages, messages} = Process.info(pid, :messages)
+
+      unless Enum.any?(messages, matches?) do
+        Process.sleep(1)
+        await_message(pid, matches?)
+      end
     end
 
     test "a linked process that exits normally leaves the holder running and leading" do

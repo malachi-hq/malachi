@@ -1282,6 +1282,8 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
   alias Malachi.Cluster.Rebalance
   alias Malachi.Config
 
+  @tail Rebalance.request_tail_ms()
+
   @keys [:lease_duration_ms, :lease_renew_deadline_ms, :lease_retry_period_ms]
 
   setup do
@@ -1382,11 +1384,29 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
     end
 
     test "gives the holder time to finish a renewal in flight and then release, on shutdown" do
-      %{shutdown: shutdown} = App.lease_holder_child()
-      renewal = RaCluster.default_timeout()
-      release = 2_000
+      %{renew_ms: renewal, release_ms: release, shutdown_ms: budget} = App.lease_holder_timeouts()
+      assert %{shutdown: ^budget} = App.lease_holder_child()
 
-      assert shutdown >= renewal + release
+      assert budget >= renewal + release
+      # each wait is bounded below ra's default, which a call without its own timeout would get
+      assert renewal <= RaCluster.default_timeout()
+      assert release < RaCluster.default_timeout()
+    end
+
+    test "the release seam hands the lease back with the release timeout, so it fits the shutdown" do
+      test_pid = self()
+
+      release = fn server, candidate, fence, timeout ->
+        send(test_pid, {:release, server, candidate, fence, timeout})
+        {:ok, :ok}
+      end
+
+      seam = App.lease_release_seam(:lease_server, release, marker(@tail))
+
+      assert seam.(9) == :released
+      %{release_ms: timeout} = App.lease_holder_timeouts()
+      assert_received {:release, :lease_server, candidate, 9, ^timeout}
+      assert candidate == node()
     end
   end
 
@@ -1398,8 +1418,6 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
       :atomics.put(ref, 2, System.monotonic_time(:millisecond) - ended_ago_ms)
       [ref: ref]
     end
-
-    @tail Rebalance.request_tail_ms()
 
     test "hands the lease back when no lease work can still land, and logs nothing" do
       test_pid = self()
@@ -1418,6 +1436,17 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
         end)
 
       assert log =~ "the rebalancing lease was not handed back at fence 7 ({:error, :timeout})"
+    end
+
+    test "does not release when the node has no marker to tell whether lease work may still land" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      absent = [key: {__MODULE__, make_ref()}]
+      log = capture_log([level: :info], fn -> assert App.release_lease(7, release, absent) == :skipped end)
+
+      refute_received {:released, _fence}
+      assert log =~ "rebalancing lease not handed back at fence 7"
     end
 
     test "does not release while lease work of this node may still land" do

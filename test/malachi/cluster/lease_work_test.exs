@@ -53,9 +53,9 @@ defmodule Malachi.Cluster.LeaseWorkTest do
   end
 
   describe "run/2" do
-    test "without a marker it only runs the function" do
+    test "without a marker it only runs the function, and a release is never allowed" do
       assert LeaseWork.run(fn -> :done end, key: {__MODULE__, :absent}) == :done
-      assert LeaseWork.release_allowed?(key: {__MODULE__, :absent})
+      refute LeaseWork.release_allowed?(key: {__MODULE__, :absent})
     end
 
     test "counts the run while it runs, then dates its end and blocks the release for a tail" do

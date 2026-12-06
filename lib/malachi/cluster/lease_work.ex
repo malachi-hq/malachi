@@ -17,15 +17,21 @@ defmodule Malachi.Cluster.LeaseWork do
   lease to expire as it would without an early release. That is the point: a coordinator cut short is the
   case whose tail is still live.
 
+  Every run dates its end, even one that sent nothing: a reconcile with no split pending, or work refused
+  because the lease is not held. One such run follows every start of `Malachi.Cluster.SplitCoordinator`
+  and every acquisition of the lease, so a node stopped within the tail of either keeps the lease until it
+  expires, as it did before the early release.
+
   What this covers is the release on shutdown only. A split that keeps running after its holder failed to
   renew is not stopped by anything here.
 
   The marker is an `:atomics` of two slots, its reference kept in `:persistent_term`: how many runs are in
   flight, and when the last one ended (`System.monotonic_time/1`, in milliseconds). Only
-  `Malachi.Application` calls `init/1`, once per start of the sharded control plane. A node that never
-  called it (no sharded control plane) has no lease work to guard: `run/2` only runs the function and
-  `release_allowed?/1` answers `true`. Tests pass their own reference (`:ref`) or key (`:key`), so they
-  never share the node's.
+  `Malachi.Application` calls `init/1`, once per start of the sharded control plane, before the
+  coordinators and the holder start. Without a marker, `run/2` only runs the function, and
+  `release_allowed?/1` answers `false`: a holder that cannot tell whether lease work may still land leaves
+  the lease to expire, so a marker that was never created can only slow a failover down, never make a
+  release unsafe. Tests pass their own reference (`:ref`) or key (`:key`), so they never share the node's.
   """
 
   alias Malachi.Cluster.Rebalance
@@ -90,13 +96,14 @@ defmodule Malachi.Cluster.LeaseWork do
 
   @doc """
   Whether the lease may be handed back now: no run in flight and the last one ended at least
-  `Malachi.Cluster.Rebalance.request_tail_ms/0` ago. `true` without a marker.
+  `Malachi.Cluster.Rebalance.request_tail_ms/0` ago. `false` without a marker: what is not known to be
+  over is taken as still running.
   """
   @spec release_allowed?([option()]) :: boolean()
   def release_allowed?(opts \\ []) do
     case ref(opts) do
       nil ->
-        true
+        false
 
       ref ->
         release_allowed?(

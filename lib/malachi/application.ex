@@ -882,6 +882,15 @@ defmodule Malachi.Application do
   @lease_holder_shutdown_ms @lease_renew_timeout_ms + @lease_release_timeout_ms + 1_000
 
   @doc false
+  @spec lease_holder_timeouts() :: %{renew_ms: pos_integer(), release_ms: pos_integer(), shutdown_ms: pos_integer()}
+  def lease_holder_timeouts,
+    do: %{
+      renew_ms: @lease_renew_timeout_ms,
+      release_ms: @lease_release_timeout_ms,
+      shutdown_ms: @lease_holder_shutdown_ms
+    }
+
+  @doc false
   @spec lease_holder_child() :: Supervisor.child_spec()
   def lease_holder_child do
     lease_server = {@log_lease, node()}
@@ -891,9 +900,7 @@ defmodule Malachi.Application do
     opts = [
       name: @log_lease_holder,
       renew: fn -> renew_lease(lease_server, timings.duration_ms) end,
-      release: fn fence ->
-        release_lease(fence, &LeaseServer.release(lease_server, node(), &1, @lease_release_timeout_ms))
-      end,
+      release: lease_release_seam(lease_server),
       # on becoming leader, reconcile any split a previously-crashed coordinator left in flight. Async
       # cast (never blocks the election loop); a no-op if the split coordinator is absent or nothing pends.
       on_acquired: fn _fence -> SplitCoordinator.reconcile(Malachi.LogSplitCoordinator) end,
@@ -901,7 +908,17 @@ defmodule Malachi.Application do
       renew_deadline_ms: timings.renew_deadline_ms
     ]
 
-    %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}, shutdown: @lease_holder_shutdown_ms}
+    %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}, shutdown: lease_holder_timeouts().shutdown_ms}
+  end
+
+  @doc false
+  # The holder's release seam over `lease_server`: `release_lease/3` through `release` (`LeaseServer.release/4`
+  # in production), bounded by the release timeout. `release` and `lease_work` are for tests.
+  @spec lease_release_seam(term(), (term(), node(), non_neg_integer(), timeout() -> term()), [LeaseWork.option()]) ::
+          (non_neg_integer() -> :released | :failed | :skipped)
+  def lease_release_seam(lease_server, release \\ &LeaseServer.release/4, lease_work \\ []) do
+    timeout = lease_holder_timeouts().release_ms
+    fn fence -> release_lease(fence, &release.(lease_server, node(), &1, timeout), lease_work) end
   end
 
   @doc """
@@ -930,7 +947,7 @@ defmodule Malachi.Application do
 
   # Normalizes a LeaseServer.acquire_or_renew result into the holder's renew seam contract.
   defp renew_lease(lease_server, duration) do
-    case LeaseServer.acquire_or_renew(lease_server, node(), duration, @lease_renew_timeout_ms) do
+    case LeaseServer.acquire_or_renew(lease_server, node(), duration, lease_holder_timeouts().renew_ms) do
       {:ok, {:ok, fence}} -> {:ok, fence}
       {:ok, {:error, {:held, _holder}}} -> {:error, :held}
       {:error, _reason} -> {:error, :unavailable}

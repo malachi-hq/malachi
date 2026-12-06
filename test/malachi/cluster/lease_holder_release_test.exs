@@ -45,7 +45,14 @@ defmodule Malachi.Cluster.LeaseHolderReleaseTest do
       renew_deadline_ms: 10_000
     ]
 
-    start_supervised!(%{id: name, start: {LeaseHolder, :start_link, [opts]}, restart: :temporary})
+    # the supervisor waits for the release, however slow, rather than killing the holder mid-release
+    start_supervised!(%{
+      id: name,
+      start: {LeaseHolder, :start_link, [opts]},
+      restart: :temporary,
+      shutdown: @release_timeout + 1_000
+    })
+
     name
   end
 
