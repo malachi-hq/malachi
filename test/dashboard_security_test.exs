@@ -9,6 +9,7 @@ defmodule Malachi.DashboardSecurityTest do
   alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.PollingHelper
+  alias Malachi.Test.SecurityHeadersFixture
 
   # These tests require dashboard authentication and rate limiting enabled in config/test.exs
 
@@ -410,17 +411,7 @@ defmodule Malachi.DashboardSecurityTest do
 
   describe "configured header bounds" do
     setup do
-      keys = [:dashboard_max_header_count, :dashboard_max_header_line_size, :dashboard_max_header_size]
-      originals = Map.new(keys, &{&1, Application.fetch_env(:malachi, &1)})
-
-      on_exit(fn ->
-        Enum.each(originals, fn
-          {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
-          {key, :error} -> Application.delete_env(:malachi, key)
-        end)
-      end)
-
-      :ok
+      restore_env_on_exit([:dashboard_max_header_count, :dashboard_max_header_line_size, :dashboard_max_header_size])
     end
 
     test "each configured limit is served at its value and refused one past it" do
@@ -663,70 +654,77 @@ defmodule Malachi.DashboardSecurityTest do
 
   # CORS is off by default, so each test sets exactly the configuration it exercises. The preflight must
   # agree with what a real request would get: it answers from the same builder.
+  # The preflight is held to the same rule as every other dashboard response: exactly the set
+  # SecurityHeaders.headers/3 builds for its path and origin, CORS included once, nothing else. Comparing with
+  # headers/3 alone would let a broken headers/3 pass on both sides, so each case also pins the base headers
+  # by value (assert_base_security_headers/2).
   describe "CORS preflight" do
-    setup do
-      original_enabled = Application.get_env(:malachi, :dashboard_cors_enabled, false)
-      original_origins = Application.get_env(:malachi, :dashboard_cors_origins, ["*"])
+    setup :pin_security_header_env
 
-      on_exit(fn ->
-        Application.put_env(:malachi, :dashboard_cors_enabled, original_enabled)
-        Application.put_env(:malachi, :dashboard_cors_origins, original_origins)
-      end)
+    # {label, CORS enabled, whitelist, path, Origin, the allow-origin expected (nil: none), Vary: origin expected}
+    @preflight_cases [
+      {"CORS disabled", false, ["*"], "/metrics", "https://example.com", nil, false},
+      {"a whitelisted origin on /metrics", true, ["https://a.example", "https://b.example"], "/metrics",
+       "https://b.example", "https://b.example", true},
+      {"a whitelisted origin on /stream", true, ["https://a.example", "https://b.example"], "/stream",
+       "https://a.example", "https://a.example", true},
+      # Without Vary a cache could replay this denial to the whitelisted origin.
+      {"an origin outside the whitelist", true, ["https://allowed.example"], "/metrics", "https://evil.example", nil,
+       true},
+      {"the wildcard whitelist", true, ["*"], "/metrics", "https://anything.example", "*", false},
+      {"a non-CORS path", true, ["https://example.com"], "/", "https://example.com", nil, false},
+      {"the asterisk-form target", true, ["*"], "*", "https://example.com", nil, false}
+    ]
 
-      :ok
+    for {label, enabled, origins, path, origin, allowed, vary?} <- @preflight_cases do
+      test "#{label}: the 204 carries exactly the dashboard header set" do
+        Application.put_env(:malachi, :dashboard_cors_enabled, unquote(enabled))
+        Application.put_env(:malachi, :dashboard_cors_origins, unquote(origins))
+
+        response = preflight_response(unquote(path), unquote(origin))
+
+        assert response.status == 204
+        assert response.trailing == ""
+        assert response.headers == SecurityHeaders.headers(unquote(path), unquote(origin))
+        assert_base_security_headers(response.headers)
+        assert_cors_answer(response.headers, unquote(allowed), unquote(vary?))
+      end
     end
 
-    test "sends no CORS headers when CORS is disabled" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, false)
+    test "an operator CSP is the policy the preflight sends" do
+      csp = "default-src 'none'; connect-src 'self'"
+      Application.put_env(:malachi, :dashboard_csp, csp)
 
       response = preflight_response("/metrics", "https://example.com")
 
-      assert String.contains?(response, "204 No Content")
-      refute String.downcase(response) =~ "access-control-allow-origin"
+      assert response.status == 204
+      assert {"content-security-policy", csp} in response.headers
+      assert response.headers == SecurityHeaders.headers("/metrics", "https://example.com")
     end
+  end
 
-    test "echoes a whitelisted origin and varies on it" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["https://a.example", "https://b.example"])
+  describe "security headers on the logo" do
+    setup :pin_security_header_env
 
-      lower = String.downcase(preflight_response("/metrics", "https://b.example"))
+    test "GET /logo.svg carries the dashboard header set around its own three" do
+      logo = File.read!(Path.join(:code.priv_dir(:malachi), "static/logo.svg"))
+      {:ok, socket} = DashboardHelper.connect()
+      :ok = DashboardHelper.send_request(socket, :GET, "/logo.svg")
+      {:ok, response} = DashboardHelper.recv_framed(socket)
+      :gen_tcp.close(socket)
 
-      assert lower =~ "access-control-allow-origin: https://b.example"
-      # Exactly the requesting origin, never the whole whitelist joined into one invalid header.
-      refute lower =~ "https://a.example"
-      assert lower =~ "vary: origin"
-    end
+      assert response.status == 200
+      assert response.body == logo
+      assert response.trailing == ""
 
-    test "refuses an origin outside the whitelist but still varies" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["https://allowed.example"])
+      own = [
+        {"content-type", "image/svg+xml; charset=utf-8"},
+        {"cache-control", "public, max-age=86400"},
+        {"content-length", Integer.to_string(byte_size(logo))}
+      ]
 
-      lower = String.downcase(preflight_response("/metrics", "https://evil.example"))
-
-      assert lower =~ "204 no content"
-      refute lower =~ "access-control-allow-origin"
-      # Without Vary a cache could replay this denial to the whitelisted origin.
-      assert lower =~ "vary: origin"
-    end
-
-    test "answers the wildcard when the whitelist is *" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["*"])
-
-      lower = String.downcase(preflight_response("/metrics", "https://anything.example"))
-
-      assert lower =~ "access-control-allow-origin: *"
-      refute lower =~ "vary: origin"
-    end
-
-    test "sends no CORS headers on a non-CORS path even when enabled" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["https://example.com"])
-
-      response = preflight_response("/", "https://example.com")
-
-      assert String.contains?(response, "204 No Content")
-      refute String.downcase(response) =~ "access-control-allow-origin"
+      assert Enum.sort(response.headers) == Enum.sort(SecurityHeaders.headers("/logo.svg") ++ own)
+      assert_base_security_headers(response.headers, Enum.map(own, &elem(&1, 0)))
     end
   end
 
@@ -1343,16 +1341,76 @@ defmodule Malachi.DashboardSecurityTest do
     end
   end
 
-  # Sends an OPTIONS preflight for `path` carrying `origin` and returns the raw response. Deliberately
-  # strict: the dashboard runs for this suite, so a connect or recv failure is a real failure, not a reason
-  # to skip the assertions and report green.
+  # Sends an OPTIONS preflight for `path` carrying `origin` and returns it parsed, read until the server
+  # closes (DashboardHelper.recv_bodyless/2), so `trailing` holds anything sent after the head. Deliberately
+  # strict: the dashboard runs for this suite, so a connect, send or recv failure is a real failure, not a
+  # reason to skip the assertions and report green.
   defp preflight_response(path, origin) do
     {:ok, socket} = DashboardHelper.connect()
-    :gen_tcp.send(socket, "OPTIONS #{path} HTTP/1.1\r\nHost: localhost\r\nOrigin: #{origin}\r\n\r\n")
-    {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
+    :ok = :gen_tcp.send(socket, "OPTIONS #{path} HTTP/1.1\r\nHost: localhost\r\nOrigin: #{origin}\r\n\r\n")
+    {:ok, response} = DashboardHelper.recv_bodyless(socket)
     :gen_tcp.close(socket)
 
     response
+  end
+
+  # The values the expected header sets depend on. config/runtime.exs reads MALACHI_ENABLE_TLS and
+  # MALACHI_DASHBOARD_CSP from the shell even under test, so both are pinned here rather than inherited: TLS
+  # off (no HSTS) and no operator policy (the default CSP). CORS is restored too, since the tests set it.
+  defp pin_security_header_env(_context) do
+    restore_env_on_exit([:dashboard_cors_enabled, :dashboard_cors_origins, :enable_tls, :dashboard_csp])
+    Application.put_env(:malachi, :enable_tls, false)
+    Application.delete_env(:malachi, :dashboard_csp)
+    :ok
+  end
+
+  # Restores each key to what it was before the test, deleting the ones that were unset, including when an
+  # assertion fails: a leaked value would silently change what the rest of the suite tests.
+  defp restore_env_on_exit(keys) do
+    originals = Map.new(keys, &{&1, Application.fetch_env(:malachi, &1)})
+
+    on_exit(fn ->
+      Enum.each(originals, fn
+        {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
+        {key, :error} -> Application.delete_env(:malachi, key)
+      end)
+    end)
+
+    :ok
+  end
+
+  # The headers every dashboard response carries, by value, with the environment pin_security_header_env/1
+  # sets: four fixed guards, the deny-all Permissions-Policy (the literal in SecurityHeadersFixture) and the
+  # default CSP, no HSTS, and each name once. `own` names the headers the response sets itself (Content-Type,
+  # Content-Length and the like), which are left out of the count of six.
+  defp assert_base_security_headers(headers, own \\ []) do
+    names = Enum.map(headers, &elem(&1, 0))
+    assert names == Enum.uniq(names), "a header is repeated: #{inspect(names)}"
+
+    assert {"x-content-type-options", "nosniff"} in headers
+    assert {"x-frame-options", "DENY"} in headers
+    assert {"x-xss-protection", "1; mode=block"} in headers
+    assert {"referrer-policy", "no-referrer"} in headers
+    assert {"content-security-policy", SecurityHeaders.default_csp()} in headers
+    assert {"permissions-policy", SecurityHeadersFixture.permissions_policy()} in headers
+    refute List.keymember?(headers, "strict-transport-security", 0)
+
+    security = Enum.reject(names, &(String.starts_with?(&1, "access-control-") or &1 in ["vary" | own]))
+    assert length(security) == 6, "expected the 6 security headers, got #{inspect(security)}"
+  end
+
+  # The CORS part of an answer: the allowed origin echoed (nil: no allow header at all) and Vary only under
+  # an explicit whitelist.
+  defp assert_cors_answer(headers, nil, vary?) do
+    refute Enum.any?(headers, fn {name, _value} -> String.starts_with?(name, "access-control-") end)
+    assert List.keymember?(headers, "vary", 0) == vary?
+  end
+
+  defp assert_cors_answer(headers, allowed, vary?) do
+    assert {"access-control-allow-origin", allowed} in headers
+    assert {"access-control-allow-methods", "GET, OPTIONS"} in headers
+    assert {"access-control-max-age", "86400"} in headers
+    assert List.keymember?(headers, "vary", 0) == vary?
   end
 
   # Applies a cookie policy for the duration of `fun` and restores both settings afterwards, including on

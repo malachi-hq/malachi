@@ -366,14 +366,16 @@ defmodule Malachi.Dashboard do
 
   defp status_line(status), do: "#{status} #{Status.reason_phrase(status)}"
 
-  # The preflight answers from the same builder the real responses use, so it can never advertise a
-  # permission the actual request would not get. No headers back (CORS disabled, a non-CORS path, or an
-  # origin outside the whitelist) means a bare 204, which the browser reads as not allowed.
+  # The preflight carries the same security headers as every other dashboard response, on purpose: the rule
+  # holds without an exception a reader has to discover, and a probe with OPTIONS sees what a GET sees. The
+  # set adds about 530 bytes to a head that still fits in one TCP segment, on a connection that is closed
+  # after this response anyway. Its CORS headers come from the same builder the real responses use (inside
+  # add_security_headers/3), so it can never advertise a permission the actual request would not get. No
+  # CORS headers back (CORS disabled, a non-CORS path, or an origin outside the whitelist) is a 204 the
+  # browser reads as not allowed. A 204 carries no Content-Length (RFC 9110, section 8.6).
   defp serve_cors_preflight(socket, headers, path) do
-    cors_headers = SecurityHeaders.build_cors_headers(path, extract_origin(headers))
-
     response =
-      SecurityHeaders.prepend_headers("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", cors_headers)
+      SecurityHeaders.add_security_headers("HTTP/1.1 204 No Content\r\n\r\n", path, extract_origin(headers))
 
     :gen_tcp.send(socket, response)
     :gen_tcp.close(socket)
@@ -680,11 +682,12 @@ defmodule Malachi.Dashboard do
     send_response(socket, status, [{"Content-Type", "application/json"}], Jason.encode!(body_map), "/users")
   end
 
-  # Apart from the two senders named below, every response with a non-empty body is framed here, the dashboard
-  # assets included, so the Content-Length a client reads is the size of exactly the bytes that follow the
-  # blank line. Callers never pass Content-Length: this function owns it. The two are serve_logo/1, which
-  # frames its own static file and sends no security headers, and serve_sse/2, which sends a security-headed
+  # Apart from serve_sse/2, every response with a non-empty body is framed here, the dashboard assets and the
+  # logo included, so the Content-Length a client reads is the size of exactly the bytes that follow the
+  # blank line. Callers never pass Content-Length: this function owns it. serve_sse/2 sends a security-headed
   # head with no Content-Length and then an event stream that the closing connection ends.
+  # serve_cors_preflight/3 has no body at all: its 204 head goes through add_security_headers/3 directly and
+  # carries no Content-Length, which a 204 must not send.
   # The security headers go on the head alone, so the body is sent as built and never rewritten.
   defp send_response(socket, status, headers, body, route, request_origin \\ nil) do
     header_lines = Enum.map_join(headers, fn {name, value} -> "#{name}: #{value}\r\n" end)
@@ -979,16 +982,16 @@ defmodule Malachi.Dashboard do
     send_response(socket, "200 OK", headers, body, path)
   end
 
+  # Framed by send_response/6 like the other static files, so the logo carries the security headers too. An SVG
+  # renders as a document when opened directly, which is where the CSP and nosniff apply; inside the pages'
+  # <img> and favicon links they change nothing.
   defp serve_logo(socket) do
     logo_path = Path.join(:code.priv_dir(:malachi), "static/logo.svg")
 
     case File.read(logo_path) do
       {:ok, data} ->
-        header =
-          "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml; charset=utf-8\r\nContent-Length: #{byte_size(data)}\r\nCache-Control: public, max-age=86400\r\n\r\n"
-
-        :gen_tcp.send(socket, [header, data])
-        :gen_tcp.close(socket)
+        headers = [{"Content-Type", "image/svg+xml; charset=utf-8"}, {"Cache-Control", "public, max-age=86400"}]
+        send_response(socket, "200 OK", headers, data, "/logo.svg")
 
       {:error, _} ->
         serve_404(socket)

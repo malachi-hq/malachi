@@ -162,16 +162,7 @@ defmodule Malachi.Test.DashboardHelper do
   """
   def recv_framed(socket, timeout \\ 2000) do
     with {:ok, head, rest} <- recv_head(socket, "", timeout) do
-      [status_line | header_lines] = String.split(head, "\r\n")
-      [_version, code | _reason] = String.split(status_line, " ", parts: 3)
-
-      headers =
-        Enum.map(header_lines, fn line ->
-          [name, value] = String.split(line, ":", parts: 2)
-          {String.downcase(name), String.trim(value)}
-        end)
-
-      response = %{status: String.to_integer(code), headers: headers}
+      %{headers: headers} = response = parse_head(head)
 
       case List.keyfind(headers, "content-length", 0) do
         nil ->
@@ -184,6 +175,35 @@ defmodule Malachi.Test.DashboardHelper do
           end
       end
     end
+  end
+
+  @doc """
+  Reads a response that has no body by definition (a 204), where `recv_framed/2` cannot help: with no
+  `Content-Length` it returns at the blank line and never looks at what follows. This one reads the head,
+  then everything until the server closes the socket, and returns it as `trailing`, which must be empty.
+
+  Returns `{:ok, %{status: integer, headers: [{lowercase_name, value}], trailing: binary}}`. A server that
+  neither closes nor finishes within `timeout` is an `{:error, {reason, bytes_read}}`, never a short read
+  passed off as a complete response.
+  """
+  def recv_bodyless(socket, timeout \\ 2000) do
+    with {:ok, head, rest} <- recv_head(socket, "", timeout),
+         {:ok, trailing} <- drain(socket, rest, timeout) do
+      {:ok, Map.put(parse_head(head), :trailing, trailing)}
+    end
+  end
+
+  defp parse_head(head) do
+    [status_line | header_lines] = String.split(head, "\r\n")
+    [_version, code | _reason] = String.split(status_line, " ", parts: 3)
+
+    headers =
+      Enum.map(header_lines, fn line ->
+        [name, value] = String.split(line, ":", parts: 2)
+        {String.downcase(name), String.trim(value)}
+      end)
+
+    %{status: String.to_integer(code), headers: headers}
   end
 
   defp recv_head(socket, acc, timeout) do

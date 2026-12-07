@@ -186,9 +186,10 @@ defmodule Malachi.Dashboard.SecurityHeaders do
   outside the whitelist (or a request with no `Origin`) gets no allow header, which the browser reads as not
   allowed, but still gets `Vary: origin` so a cache cannot reuse that denial for a whitelisted origin.
 
-  Returns a list of `{name, value}` tuples, empty when CORS does not apply at all. `Malachi.Dashboard` uses
-  it for both the real responses and the `OPTIONS` preflight, so a preflight can never advertise a permission
-  the actual request would not receive.
+  Returns a list of `{name, value}` tuples, empty when CORS does not apply at all. `headers/3` calls it, and
+  `Malachi.Dashboard` sends both the real responses and the `OPTIONS` preflight through
+  `add_security_headers/3`, so a preflight can never advertise a permission the actual request would not
+  receive, and it carries the rest of the security headers like any other response.
 
   ## Configuration
 
