@@ -393,16 +393,50 @@ Any node can compute a plan; only the commit is gated. Three limits apply, each 
   lasts as long as committing one entry. A server the group no longer counts that is still registered on
   the new member's node (a member removed while that node was down or cut off) is deleted and created anew
   once a settled read confirms it is not counted, never restarted. A member the group counts as a voter
-  with no server on its node, or with a server under another uid, is refused, and the plan stops there
-  until it is cleaned up by hand.
+  with no server on its node, or with a server under another uid, is refused by the plan, and repaired
+  outside it (below).
 - **It is one process.** The cost is below.
+
+**Members the group counts but whose server is gone.** A node that lost its data keeps being counted by
+every group it was a member of, and a counted member with no server takes each of those groups' quorum
+down by one. It is never brought back as an empty voter: a server created empty starts at term 0 with no
+vote cast and grants its vote to any candidate, since every log is at least as complete as an empty one,
+so it could vote twice in a term it voted in before its data was lost and elect a candidate missing
+entries the group acknowledged through it. No reading of the group's commit state rules that out, since
+the vote it cast is not part of it. The repair (`Malachi.Cluster.VnodeMemberRepair`, on the lease holder,
+every `MALACHI_VNODE_MEMBER_REPAIR_INTERVAL_MS`, 10 s by default) goes through the group's commit instead:
+it demotes the member with a promotable join under a fresh uid, an entry that commits only with a quorum of
+the remaining voters, then creates its server as promotable under that uid, and the group's leader
+promotes it once its log reaches the join (`Malachi.Cluster.VnodeMember.repair_member/4`). Without a quorum
+of the remaining voters nothing settles and nothing is created, which is the case where no recreation
+would be safe either. A counted voter whose server runs under another uid (it acknowledges entries but
+never votes) is announced under its own uid the same way. Every member node is asked once per pass which
+uids its vnode servers are registered under, a local read there. The repairs run in the rebalance
+coordinator's process, under the lease and its fence, so a repair never runs while a plan is committed,
+and the member's role is read again, settled, right before the join, so a member a rebalance removed is
+never joined back.
+
+**Servers and directories left outside their group.** A member removed while its node was down keeps its
+server there, calling elections nobody grants. Every node sweeps its own vnode servers
+(`Malachi.Cluster.VnodeStraySweeper`, every `MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS`, 60 s by default):
+one that ra's counters show electing, or promotable, on two sweeps in a row is stopped, the group is read
+again, settled, and it is deleted only if the group still does not count its uid
+(`Malachi.Cluster.VnodeMember.remove_uncounted/4`). The same sweep removes the data directory of a uid ra
+replaced, one whose vnode name is registered under another uid and under which no server runs, once it has
+not changed for `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` (10 minutes); a directory whose name is registered
+under no uid at all is only reported, since a lost directory of names looks the same and that directory
+may hold the only copy of a member's log. `MALACHI_VNODE_STRAY_SWEEP_ENABLED=false` turns the sweep off;
+the repair of counted members stays on.
+
+During a rolling upgrade, a node still on an older release cannot answer the repair's probe, which is
+warned about once and lists nothing for that node until it is upgraded.
 
 What it costs: the plan reads every vnode's membership one vnode at a time on the lease holder, and the
 commit applies one member change at a time, each add waiting until its member has caught up and been
 promoted, so both grow with the vnode count rather than spreading across the vnode leaders. An add whose
 member does not catch up within what is left of the lease stops the commit (`:promotion_timeout`); the
 leader keeps catching the member up meanwhile, and the next plan orders that vnode last. With automatic rebalancing off, the default, a vnode that lost a member stays one member
-short until an operator commits.
+short until an operator commits; a member whose node is back but lost its data is repaired without one.
 
 What would reopen it, with the per-vnode decision of NorthGuard or with per-vnode proposals admitted by one
 fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 vnodes, in which either

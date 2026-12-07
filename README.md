@@ -420,6 +420,10 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_AUTO_REBALANCE` | false | Auto-commit vnode rebalancing on membership change (else operator-driven) |
 | `MALACHI_AUTO_REBALANCE_INTERVAL_MS` | 30000 | Reconcile interval for auto-rebalancing |
 | `MALACHI_AUTO_REBALANCE_STABILIZATION` | 3 | Consecutive stable reconciles before an auto-commit (absorbs flaps) |
+| `MALACHI_VNODE_MEMBER_REPAIR_INTERVAL_MS` | 10000 | How often the lease holder repairs vnode members their group counts but whose server is gone |
+| `MALACHI_VNODE_STRAY_SWEEP_ENABLED` | true | Sweep, on every node, vnode servers running outside their group and directories of uids ra replaced |
+| `MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS` | 60000 | Interval of that sweep |
+| `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` | 600000 | How long a replaced uid's directory must be unchanged before the sweep removes it |
 | `MALACHI_LEASE_DURATION_MS` | 15000 | How long the rebalancing lease lasts once granted (sharded control plane only). Must be greater than `MALACHI_LEASE_RENEW_DEADLINE_MS`, or a node with a sharded control plane refuses to start; a node warns when the gap between the two is under 5000 ms, the time a member change sent just before the deadline has to land |
 | `MALACHI_LEASE_RENEW_DEADLINE_MS` | 10000 | How long a leader that cannot renew keeps the lease before giving it up. Must be less than `MALACHI_LEASE_DURATION_MS` and greater than `MALACHI_LEASE_RETRY_PERIOD_MS` |
 | `MALACHI_LEASE_RETRY_PERIOD_MS` | 2000 | How often a node tries to acquire or renew the lease. Must be greater than 0 and less than `MALACHI_LEASE_RENEW_DEADLINE_MS` |
