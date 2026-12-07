@@ -5,14 +5,11 @@ defmodule Malachi.DashboardSecurityHeadersTest do
 
   doctest Malachi.Dashboard.SecurityHeaders
 
-  # The full deny-all value, spelled out on purpose: repeating it here is what makes the test fail when a
-  # feature is dropped from the policy by accident. Asserting only this one line (never the whole header
-  # block) is also what keeps this file async: other suites put_env :enable_tls and :dashboard_csp, which
-  # move HSTS and the CSP around underneath us.
-  @permissions_policy "accelerometer=(), autoplay=(), camera=(), display-capture=(), " <>
-                        "encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), " <>
-                        "magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), " <>
-                        "publickey-credentials-get=(), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
+  # The full deny-all value, spelled out once in Malachi.Test.SecurityHeadersFixture: a literal is what makes
+  # the test fail when a feature is dropped from the policy by accident. Asserting only this one line (never
+  # the whole header block) is also what keeps this file async: other suites put_env :enable_tls and
+  # :dashboard_csp, which move HSTS and the CSP around underneath us.
+  @permissions_policy Malachi.Test.SecurityHeadersFixture.permissions_policy()
 
   @html_response "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n<html>"
 

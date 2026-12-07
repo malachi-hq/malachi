@@ -9,6 +9,7 @@ defmodule Malachi.DashboardSecurityTest do
   alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.PollingHelper
+  alias Malachi.Test.SecurityHeadersFixture
 
   # These tests require dashboard authentication and rate limiting enabled in config/test.exs
 
@@ -1379,9 +1380,9 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   # The headers every dashboard response carries, by value, with the environment pin_security_header_env/1
-  # sets: four fixed guards, the deny-all Permissions-Policy and the default CSP, no HSTS, and each name once.
-  # `own` names the headers the response sets itself (Content-Type, Content-Length and the like), which are
-  # left out of the count of six.
+  # sets: four fixed guards, the deny-all Permissions-Policy (the literal in SecurityHeadersFixture) and the
+  # default CSP, no HSTS, and each name once. `own` names the headers the response sets itself (Content-Type,
+  # Content-Length and the like), which are left out of the count of six.
   defp assert_base_security_headers(headers, own \\ []) do
     names = Enum.map(headers, &elem(&1, 0))
     assert names == Enum.uniq(names), "a header is repeated: #{inspect(names)}"
@@ -1391,7 +1392,7 @@ defmodule Malachi.DashboardSecurityTest do
     assert {"x-xss-protection", "1; mode=block"} in headers
     assert {"referrer-policy", "no-referrer"} in headers
     assert {"content-security-policy", SecurityHeaders.default_csp()} in headers
-    assert List.keymember?(headers, "permissions-policy", 0)
+    assert {"permissions-policy", SecurityHeadersFixture.permissions_policy()} in headers
     refute List.keymember?(headers, "strict-transport-security", 0)
 
     security = Enum.reject(names, &(String.starts_with?(&1, "access-control-") or &1 in ["vary" | own]))
