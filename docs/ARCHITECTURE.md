@@ -379,9 +379,10 @@ Any node can compute a plan; only the commit is gated. Three limits apply, each 
   duration and its renew deadline (five seconds by default). A node with a sharded control plane refuses
   to start unless `duration > renew deadline > retry period > 0`, and warns when that gap is shorter than
   one membership request (`Malachi.Cluster.Rebalance.membership_timeout_ms/0`). A holder stopped by its
-  supervisor hands the lease back at once rather than letting it expire, but only when no rebalance commit
-  or split of its node is running and the last one ended more than two request timeouts ago
-  (`Malachi.Cluster.LeaseWork`); otherwise the lease expires, and the expiry still covers the tail.
+  supervisor hands the lease back at once rather than letting it expire, but only when no rebalance commit,
+  member repair or split of its node is running and the last one ended more than two request timeouts ago
+  (`Malachi.Cluster.LeaseWork`); otherwise the lease expires, and the expiry still covers the tail. A repair
+  pass that finds nothing to repair is not counted: listing the members reads, and sends nothing.
 - **Add-before-remove leaves one entry's window.** The new member's server starts first, and it joins as a
   promotable non-voter: `ra` counts only voters in the quorum, so while it catches up on the vnode's
   snapshot and log the quorum stays with the members there were, and a new member that dies in that window
@@ -421,11 +422,17 @@ server there, calling elections nobody grants. Every node sweeps its own vnode s
 (`Malachi.Cluster.VnodeStraySweeper`, every `MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS`, 60 s by default):
 one that ra's counters show electing, or promotable, on two sweeps in a row is stopped, the group is read
 again, settled, and it is deleted only if the group still does not count its uid
-(`Malachi.Cluster.VnodeMember.remove_uncounted/4`). The same sweep removes the data directory of a uid ra
+(`Malachi.Cluster.VnodeMember.remove_uncounted/4`). The same sweep looks at the data directory of a uid ra
 replaced, one whose vnode name is registered under another uid and under which no server runs, once it has
-not changed for `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` (10 minutes); a directory whose name is registered
-under no uid at all is only reported, since a lost directory of names looks the same and that directory
-may hold the only copy of a member's log. `MALACHI_VNODE_STRAY_SWEEP_ENABLED=false` turns the sweep off;
+not changed for `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` (10 minutes). ra replaces a name in two cases only the
+group can tell apart: after a repair, whose demotion the group committed, the old log is needed by nobody;
+after a start that formed the group over a stopped member (a restart that reached the group before the
+member was resumed), the group counts this node as it did and the old directory may hold the only copy of
+what it acknowledged. So the directory is removed only when a settled read of the group shows this node not
+counted, or counted under the uid its name is registered under now
+(`Malachi.Cluster.VnodeMember.remove_replaced_dir/5`); otherwise it is kept and reported, for the
+operator. A directory whose name is registered under no uid at all is only reported too, since a lost
+directory of names looks the same. `MALACHI_VNODE_STRAY_SWEEP_ENABLED=false` turns the sweep off;
 the repair of counted members stays on.
 
 During a rolling upgrade, a node still on an older release cannot answer the repair's probe, which is
@@ -433,23 +440,31 @@ warned about once and lists nothing for that node until it is upgraded.
 
 What it costs: the plan reads every vnode's membership one vnode at a time on the lease holder, and the
 commit applies one member change at a time, each add waiting until its member has caught up and been
-promoted, so both grow with the vnode count rather than spreading across the vnode leaders. An add whose
+promoted, so both grow with the vnode count rather than spreading across the vnode leaders. The repair of
+counted members costs the same read on every pass, every 10 s by default and whether automatic rebalancing
+is on or not, plus one probe per member node; a vnode with no leader adds up to one membership timeout
+(5 s) per node asked. Its repairs run in the rebalance coordinator's process, so a commit waits behind a
+pass that is repairing, and the automatic rebalancer skips a tick whose plan does not answer in time
+rather than failing. An add whose
 member does not catch up within what is left of the lease stops the commit (`:promotion_timeout`); the
 leader keeps catching the member up meanwhile, and the next plan orders that vnode last. With automatic rebalancing off, the default, a vnode that lost a member stays one member
 short until an operator commits; a member whose node is back but lost its data is repaired without one.
 
 What would reopen it, with the per-vnode decision of NorthGuard or with per-vnode proposals admitted by one
-fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 vnodes, in which either
+fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 vnodes, in which any of
 
 - the 99th percentile wall time of one plan exceeds 10% of the automatic rebalancing interval (3 s at the
   30 s default), or
 - after a node is killed with automatic rebalancing on, the serial commit that brings every vnode back to
   its replication factor takes longer than the stabilization wait before it (two intervals after the plan
   first appears, 60 s at the defaults), so that the single coordinator, rather than the protection against
-  membership flaps, dominates the time to repair.
+  membership flaps, dominates the time to repair, or
+- the 99th percentile wall time of one repair pass that finds nothing to repair exceeds 10% of the repair
+  interval (1 s at the 10 s default), or a node that comes back without its data is not fully repaired
+  within three repair intervals.
 
-Both bounds are design choices, written down so the measurement has something to be compared against.
-Nothing measures either one today.
+These bounds are design choices, written down so the measurement has something to be compared against.
+Nothing measures any of them today.
 
 ## Key design decisions
 
