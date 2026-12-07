@@ -23,10 +23,15 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
 
   A directory under ra's data directory whose `config` names a vnode server of this node, under a uid
   that name is no longer registered under while the name is registered under another uid, is what ra
-  leaves when it replaces a server: it is removed
-  (`Malachi.Cluster.VnodeMember.remove_replaced_dir/4`) once it has not changed for `:min_dir_age_ms`.
-  One whose name is registered under no uid at all is only reported: a lost directory of names looks the
-  same, and that directory may hold the only copy of a member's log.
+  leaves when it replaces a server. Once it has not changed for `:min_dir_age_ms`, it is removed only if
+  the group, in a settled read through `peers`, does not count this node or counts it under the uid the
+  name is registered under now (`Malachi.Cluster.VnodeMember.remove_replaced_dir/5`): a replacement the
+  group never agreed to (a restart that formed the group over a stopped member) leaves the old directory
+  as the only copy of that member's log, and it is kept and reported. One whose name is registered under
+  no uid at all is only reported: a lost directory of names looks the same.
+
+  What each server or directory was last reported for is kept only while that server is registered and
+  that directory exists, so the record follows what is on the node.
 
   ## Options
     * `:vnodes` - `(-> [atom()])`, the vnode names of the current ring;
@@ -38,7 +43,7 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
       `:remove` (`(vnode_id, uid, peers) -> :ok | {:error, reason}`), `:data_dir` (`(-> path)`),
       `:read_config` (`(dir) -> {:ok, map} | {:error, reason}`), `:uid_of`, `:dir_mtime` (`(dir) ->
       {:ok, posix_seconds} | :error`), `:now` (`(-> posix_seconds)`) and `:remove_dir` (`(vnode_id, uid,
-      dir) -> :ok | {:error, reason}`);
+      dir, peers) -> :ok | {:error, reason}`);
     * `:name` - optional registered name.
   """
 
@@ -107,7 +112,7 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
       {dirs, state} = sweep_dirs(state, vnodes, registered)
       %{state | last_sweep: %{servers: servers, dirs: dirs}}
     else
-      %{state | suspects: MapSet.new(), last_sweep: %{servers: [], dirs: []}}
+      %{state | suspects: MapSet.new(), reported: %{}, last_sweep: %{servers: [], dirs: []}}
     end
   end
 
@@ -126,7 +131,7 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
         {{name, uid, result}, report_server(reported, name, uid, result)}
       end)
 
-    {results, %{state | suspects: suspects, reported: reported}}
+    {results, %{state | suspects: suspects, reported: prune(reported, :server, MapSet.new(registered))}}
   end
 
   defp suspect?(key_metrics, name) do
@@ -157,16 +162,17 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
     registered_uids = MapSet.new(registered, fn {_name, uid} -> uid end)
     data_dir = seam(state, :data_dir).()
 
+    dirs = list_dirs(data_dir)
+
     {results, reported} =
-      data_dir
-      |> list_dirs()
+      dirs
       |> Enum.reject(&(Path.basename(&1) in registered_uids))
       |> Enum.flat_map(&vnode_dir(state, &1, vnodes))
       |> Enum.map_reduce(state.reported, fn {name, uid, dir}, reported ->
         sweep_dir(state, name, uid, dir, reported)
       end)
 
-    {Enum.reject(results, &is_nil/1), %{state | reported: reported}}
+    {Enum.reject(results, &is_nil/1), %{state | reported: prune(reported, :dir, MapSet.new(dirs))}}
   end
 
   defp list_dirs(data_dir) do
@@ -215,13 +221,20 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
   end
 
   defp remove_dir(state, name, uid, dir, reported) do
-    case seam(state, :remove_dir).(name, uid, dir) do
+    case seam(state, :remove_dir).(name, uid, dir, state.peers.()) do
       :ok ->
         Logger.warning(I18n.t(:vnode_stray_dir_removed, dir: dir, uid: uid, vnode: inspect(name)))
         {{name, uid, dir, :ok}, Map.delete(reported, {:dir, dir})}
 
       {:error, reason} = error ->
-        {{name, uid, dir, error}, Map.put(reported, {:dir, dir}, reason)}
+        reported =
+          once(reported, {:dir, dir}, reason, fn ->
+            Logger.warning(
+              I18n.t(:vnode_stray_dir_kept, dir: dir, uid: uid, vnode: inspect(name), reason: inspect(reason))
+            )
+          end)
+
+        {{name, uid, dir, error}, reported}
     end
   end
 
@@ -231,6 +244,16 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
   defp once(reported, key, reason, log) do
     if Map.get(reported, key) != reason, do: log.()
     Map.put(reported, key, reason)
+  end
+
+  # Keeps the `kind` entries whose subject is still in `present`: `{name, uid}` for a server, a path for a
+  # directory. An entry for anything that went away by another route would otherwise stay for good.
+  defp prune(reported, kind, present) do
+    Map.filter(reported, fn
+      {{^kind, name, uid}, _reason} -> MapSet.member?(present, {name, uid})
+      {{^kind, dir}, _reason} -> MapSet.member?(present, dir)
+      _other_kind -> true
+    end)
   end
 
   defp seam(state, key), do: Keyword.get_lazy(state.seams, key, fn -> default(key) end)
@@ -243,7 +266,7 @@ defmodule Malachi.Cluster.VnodeStraySweeper do
   defp default(:uid_of), do: &:ra_directory.uid_of(@system, &1)
   defp default(:dir_mtime), do: &dir_mtime/1
   defp default(:now), do: fn -> System.os_time(:second) end
-  defp default(:remove_dir), do: &VnodeMember.remove_replaced_dir(&1, &2, &3)
+  defp default(:remove_dir), do: &VnodeMember.remove_replaced_dir(&1, &2, &3, &4)
 
   defp dir_mtime(dir) do
     case File.stat(dir, time: :posix) do

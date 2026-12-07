@@ -917,6 +917,10 @@ defmodule Malachi.I18n do
           "answered, and %{needed} are needed to cover every acknowledged write. Its range is blocked for " <>
           "writes until they return, because sealing on fewer could discard acknowledged writes"
     },
+    auto_rebalance_plan_unavailable: %{
+      "pt_BR" => "rebalanceamento automático pulou este ciclo: o plano não respondeu a tempo: %{reason}",
+      "en_US" => "automatic rebalancing skipped this tick: the plan did not answer in time: %{reason}"
+    },
     auto_rebalance_committed: %{
       "pt_BR" => "rebalanceamento automático aplicado: %{applied}",
       "en_US" => "auto-rebalance committed: %{applied}"
@@ -991,6 +995,10 @@ defmodule Malachi.I18n do
     vnode_stray_dir_removed: %{
       "pt_BR" => "diretório %{dir} do uid %{uid}, substituído no vnode %{vnode}, removido",
       "en_US" => "removed directory %{dir} of uid %{uid}, replaced in vnode %{vnode}"
+    },
+    vnode_stray_dir_kept: %{
+      "pt_BR" => "diretório %{dir} do uid %{uid}, substituído no vnode %{vnode}, mantido: %{reason}",
+      "en_US" => "kept directory %{dir} of uid %{uid}, replaced in vnode %{vnode}: %{reason}"
     },
     vnode_stray_dir_unregistered: %{
       "pt_BR" =>

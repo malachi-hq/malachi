@@ -201,8 +201,8 @@ defmodule Malachi.Cluster.VnodeMemberMultinodeTest do
     assert is_pid(:erpc.call(node_b, Process, :whereis, [vnode]))
   end
 
-  test "the directory of a uid ra replaced is removed, and ra starts again cleanly" do
-    {peer_d, node_d} = start_peer()
+  test "a replaced uid's directory the group still counts with no uid is kept: it may be the only copy" do
+    {_peer_d, node_d} = start_peer()
     vnode = :"vn_#{System.unique_integer([:positive])}"
     ids = [{vnode, node_d}]
 
@@ -211,28 +211,64 @@ defmodule Malachi.Cluster.VnodeMemberMultinodeTest do
 
     :ok = :erpc.call(node_d, :ra, :stop_server, [:default, {vnode, node_d}])
 
-    # ra replaces the stopped server's name with a new uid and leaves the old uid's directory
+    # a start over the stopped member, as a restart that formed the group before resuming it: ra replaces the
+    # name with an empty server under a new uid, which the group counts as it did, an initial member
     :ok =
       :erpc.call(node_d, :ra, :start_server, [:default, vnode, %{id: {vnode, node_d}, uid: "NEWUID"}, @machine, ids])
 
+    :ok = :ra.trigger_election({vnode, node_d})
+    {:ok, _members} = retry(fn -> with {:ok, members, _leader} <- :ra.members({vnode, node_d}), do: {:ok, members} end)
     data_dir = :erpc.call(node_d, :ra_env, :server_data_dir, [:default, "OLDUID"]) |> to_string()
+
+    assert :erpc.call(node_d, VnodeMember, :remove_replaced_dir, [vnode, "OLDUID", data_dir, [node_d]]) ==
+             {:error, {:still_counted, node_d}}
+
+    assert :erpc.call(node_d, File, :dir?, [data_dir])
+  end
+
+  test "the directory of a uid a repair replaced is removed, and ra starts again cleanly" do
+    {_peer_a, node_a} = start_peer()
+    {peer_d, node_d} = start_peer()
+    vnode = :"vn_#{System.unique_integer([:positive])}"
+
+    {:ok, _server} = :erpc.call(node_a, MetadataServer, :start, [vnode, [node_a, node_d]])
+    {:ok, {:ok, _root}} = command(vnode, node_a, "t")
+    old_uid = uid_on(node_d, vnode)
+    :ok = :erpc.call(node_d, :ra, :stop_server, [:default, {vnode, node_d}])
+
+    # what a repair does: demote d under a new uid, which node_a alone commits, then start its server
+    # there as promotable under that uid, which ra registers over the stopped one
+    {:ok, _reply, _leader} =
+      :ra.add_member([{vnode, node_a}], %{id: {vnode, node_d}, uid: "NEWUID", membership: :promotable})
+
+    conf = %{id: {vnode, node_d}, uid: "NEWUID", membership: :promotable}
+    :ok = :erpc.call(node_d, :ra, :start_server, [:default, vnode, conf, @machine, [{vnode, node_a}, {vnode, node_d}]])
+
+    assert {:ok, :voter} =
+             retry(fn ->
+               case roles(vnode, [node_a])[node_d] do
+                 %{membership: :voter, uid: "NEWUID"} -> {:ok, :voter}
+                 other -> {:error, other}
+               end
+             end)
+
+    data_dir = :erpc.call(node_d, :ra_env, :server_data_dir, [:default, old_uid]) |> to_string()
     assert :erpc.call(node_d, File, :dir?, [data_dir])
 
-    assert :erpc.call(node_d, VnodeMember, :remove_replaced_dir, [vnode, "OLDUID", data_dir]) == :ok
+    assert :erpc.call(node_d, VnodeMember, :remove_replaced_dir, [vnode, old_uid, data_dir, [node_a, node_d]]) ==
+             :ok
+
     refute :erpc.call(node_d, File, :dir?, [data_dir])
 
-    # ra comes back with only the new uid, and its server resumes
+    # ra comes back with only the new uid, and its server resumes and catches up
     :ok = :erpc.call(node_d, :application, :stop, [:ra])
     {:ok, _} = :erpc.call(node_d, :application, :ensure_all_started, [:ra])
     ra_root = data_dir |> Path.dirname() |> Path.dirname() |> String.to_charlist()
     {:ok, _} = :erpc.call(node_d, :ra, :start_in, [ra_root])
     assert uid_on(node_d, vnode) == "NEWUID"
     assert :ok = :erpc.call(node_d, :ra, :restart_server, [:default, {vnode, node_d}])
-    :ok = :ra.trigger_election({vnode, node_d})
-
-    assert {:ok, _members} =
-             retry(fn -> with {:ok, members, _leader} <- :ra.members({vnode, node_d}), do: {:ok, members} end)
-
+    {:ok, {:ok, _root}} = command(vnode, node_a, "after")
+    assert {:ok, %{name: "after"}} = retry(fn -> local_topic(vnode, node_d, "after") end)
     :peer.stop(peer_d)
   end
 end

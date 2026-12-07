@@ -1176,7 +1176,8 @@ defmodule Malachi.Cluster.VnodeMemberTest do
     end
   end
 
-  describe "remove_replaced_dir/4" do
+  describe "remove_replaced_dir/5" do
+    # `role` is this node's role in the leader's answer, as in local_view/1: nil (absent) or {membership, uid}.
     defp dir_ra(current, old_pid, overrides \\ []) do
       test_pid = self()
 
@@ -1186,37 +1187,81 @@ defmodule Malachi.Cluster.VnodeMemberTest do
         rm_rf: fn dir ->
           send(test_pid, {:rm_rf, dir})
           {:ok, [dir]}
-        end
+        end,
+        members_info: fn _server_id, _timeout -> send(test_pid, :group_read) && local_view(nil) end,
+        query: fn leader, _query, _timeout -> {:ok, true, leader} end,
+        poll_ms: 1,
+        budget: fn -> {:ok, 300} end
       ]
       |> Keyword.merge(overrides)
     end
 
-    test "removes the directory of a uid whose name is now registered under another uid, with none running" do
-      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", dir_ra("NEW", :undefined)) == :ok
+    defp in_group(role), do: [members_info: fn _server_id, _timeout -> local_view(role) end]
+
+    defp remove_dir(current, old_pid, overrides \\ []) do
+      VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", [:a@h, node()], dir_ra(current, old_pid, overrides))
+    end
+
+    test "removes the directory once the group does not count this node, or counts it under the new uid" do
+      assert remove_dir("NEW", :undefined) == :ok
       assert_received {:rm_rf, "/ra/OLD"}
+
+      # demoted and promoted again by a repair: the group counts this node under the uid registered now
+      for role <- [{:voter, "NEW"}, {:promotable, "NEW"}] do
+        assert remove_dir("NEW", :undefined, in_group(role)) == :ok
+      end
 
       # ra keeps the replaced uid's entry, with the pid it last ran under, until it restarts
       dead = spawn(fn -> :ok end)
       ref = Process.monitor(dead)
       assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
-      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", dir_ra("NEW", dead)) == :ok
+      assert remove_dir("NEW", dead) == :ok
     end
 
-    test "keeps it while the name is unregistered, still the old uid's, or a server runs under the old uid" do
-      for {current, old_pid} <- [{:undefined, :undefined}, {"OLD", :undefined}, {"NEW", self()}] do
-        assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", dir_ra(current, old_pid)) ==
-                 {:error, :not_replaced}
+    test "keeps it while the group counts this node with no uid, or under the old one" do
+      # ra replaced the name under a group that never agreed to it (formed over a stopped member): the old
+      # directory may hold the only copy of what this member acknowledged
+      for role <- [{:voter, nil}, {:voter, "OLD"}, {:promotable, "OLD"}, {:voter, "OTHER"}] do
+        assert remove_dir("NEW", :undefined, in_group(role)) == {:error, {:still_counted, node()}}
       end
 
       refute_received {:rm_rf, _}
     end
 
-    test "a failed removal is its error, and a busy name removes nothing" do
-      failing = dir_ra("NEW", :undefined, rm_rf: fn dir -> {:error, :eacces, dir} end)
-      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", failing) == {:error, :eacces}
+    test "keeps it when this node's role changes between the read and its settled reread" do
+      views = script([nil, {:voter, nil}])
+      changing = [members_info: fn _server_id, _timeout -> local_view(views.()) end]
+      assert remove_dir("NEW", :undefined, changing) == {:error, {:membership_changed, node()}}
+      refute_received {:rm_rf, _}
+    end
 
-      busy = dir_ra("NEW", :undefined, lock: fn :vn_0, _fun -> :aborted end)
-      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", busy) == {:error, :member_busy}
+    test "keeps it when the group cannot be read, settled, within the budget" do
+      unread = [members_info: fn _server_id, _timeout -> {:error, :timeout} end, budget: fn -> {:ok, 30} end]
+      assert remove_dir("NEW", :undefined, unread) == {:error, :membership_unconfirmed}
+      refute_received {:rm_rf, _}
+    end
+
+    test "keeps it, without reading the group, while the name is unregistered or still the old uid's" do
+      for current <- [:undefined, "OLD"] do
+        assert remove_dir(current, :undefined) == {:error, :not_replaced}
+      end
+
+      refute_received :group_read
+      refute_received {:rm_rf, _}
+    end
+
+    test "keeps it when, under the lock, a server runs under the old uid or the name moved again" do
+      assert remove_dir("NEW", self()) == {:error, :not_replaced}
+
+      {:ok, reads} = Agent.start_link(fn -> ["NEW", "NEWER"] end)
+      moving = fn :vn_0 -> Agent.get_and_update(reads, fn [uid | rest] -> {uid, rest} end) end
+      assert remove_dir("NEW", :undefined, uid_of: moving) == {:error, :not_replaced}
+      refute_received {:rm_rf, _}
+    end
+
+    test "a failed removal is its error, and a busy name removes nothing" do
+      assert remove_dir("NEW", :undefined, rm_rf: fn dir -> {:error, :eacces, dir} end) == {:error, :eacces}
+      assert remove_dir("NEW", :undefined, lock: fn :vn_0, _fun -> :aborted end) == {:error, :member_busy}
       refute_received {:rm_rf, _}
     end
   end

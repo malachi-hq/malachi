@@ -59,6 +59,11 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   Repairs, under the lease, the counted members whose server is not the one their group expects
   (`Rebalance.apply_repairs/4`), serialized with commits. Refuses with `{:error, :not_leader}` unless this
   node holds the lease.
+
+  Only a pass that has members to repair runs as lease work (`Malachi.Cluster.LeaseWork`): listing them
+  reads, and sends no membership change, so a pass that finds nothing to repair leaves the lease free to
+  be handed back on shutdown. A pass with repairs keeps it for one request tail after it ends, as a commit
+  does.
   """
   @spec repair(GenServer.server()) ::
           {:ok, Rebalance.repair_report()}
@@ -93,18 +98,24 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
 
   @impl true
   def handle_call(:repair, _from, state) do
-    {:reply, LeaseWork.run(fn -> repair_members(state) end, state.lease_work), state}
+    {:reply, repair_members(state), state}
   end
 
   defp repair_members(state) do
     case state.lease.() do
       # the repairs are fenced by the token read before they are listed, as a plan is
-      {:ok, fence, _remaining_ms} ->
-        Rebalance.apply_repairs(state.repair_plan_fun.(), state.repair_member, state.lease, fence)
-
-      :error ->
-        {:error, :not_leader}
+      {:ok, fence, _remaining_ms} -> apply_repairs(state, state.repair_plan_fun.(), fence)
+      :error -> {:error, :not_leader}
     end
+  end
+
+  defp apply_repairs(_state, [], _fence), do: {:ok, %{repaired: [], failed: []}}
+
+  defp apply_repairs(state, repairs, fence) do
+    LeaseWork.run(
+      fn -> Rebalance.apply_repairs(repairs, state.repair_member, state.lease, fence) end,
+      state.lease_work
+    )
   end
 
   defp commit_plan(state) do

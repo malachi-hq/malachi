@@ -26,8 +26,9 @@ defmodule Malachi.Cluster.VnodeStraySweeperTest do
         :ok
       end,
       data_dir: fn -> "/nonexistent/ra-data" end,
-      remove_dir: fn name, uid, dir ->
+      remove_dir: fn name, uid, dir, peers ->
         send(test_pid, {:remove_dir, name, uid, dir})
+        send(test_pid, {:remove_dir_peers, peers})
         :ok
       end
     ]
@@ -115,6 +116,26 @@ defmodule Malachi.Cluster.VnodeStraySweeperTest do
       assert capture_log([level: :info], fn -> sweep(sweeper) end) =~ ":timeout"
     end
 
+    test "what a server was reported for is forgotten once it is no longer registered" do
+      {:ok, registered} = Agent.start_link(fn -> [{:vn_0, "OLD"}] end)
+      remove = fn _name, _uid, _peers -> {:error, :stale_server} end
+
+      sweeper =
+        start([], %{vn_0: @electing}, remove: remove, registered: fn -> Agent.get(registered, & &1) end)
+
+      kept = fn -> capture_log([level: :info], fn -> sweep(sweeper) end) =~ "kept this node's server" end
+      sweep(sweeper)
+      assert kept.()
+      refute kept.()
+
+      # deleted by another route (a rebalance), then registered again under the same uid
+      Agent.update(registered, fn _ -> [] end)
+      sweep(sweeper)
+      Agent.update(registered, fn _ -> [{:vn_0, "OLD"}] end)
+      sweep(sweeper)
+      assert kept.()
+    end
+
     test "switched off, nothing is swept, and suspicion starts over once it is back on" do
       {:ok, on?} = Agent.start_link(fn -> true end)
       sweeper = start([{:vn_0, "OLD"}], %{vn_0: @electing}, enabled?: fn -> Agent.get(on?, & &1) end)
@@ -177,6 +198,9 @@ defmodule Malachi.Cluster.VnodeStraySweeperTest do
       log = capture_log(fn -> assert sweep(sweeper).dirs == [{:vn_0, "OLD", Path.join(dir, "OLD"), :ok}] end)
       assert_received {:remove_dir, :vn_0, "OLD", path}
       assert path == Path.join(dir, "OLD")
+      # the group is read through every node, this one included: its server under the new uid is a member
+      assert_received {:remove_dir_peers, peers}
+      assert peers == [node(), :a@h, :b@h]
       refute_received {:remove_dir, _, _, _}
       assert log =~ "removed directory"
       assert log =~ "belongs to no server registered on this node"
@@ -195,13 +219,38 @@ defmodule Malachi.Cluster.VnodeStraySweeperTest do
       refute_received {:remove_dir, _, _, _}
     end
 
-    test "a refused removal is kept as its error", %{dir: dir} do
-      remove_dir = fn _name, _uid, _dir -> {:error, :not_replaced} end
-      sweeper = start([{:vn_0, "LIVE"}], %{}, dir_opts(dir, remove_dir: remove_dir))
+    test "a refused removal is kept as its error, and reported once per reason", %{dir: dir} do
+      {:ok, answers} = Agent.start_link(fn -> [{:error, {:still_counted, node()}}, {:error, :not_replaced}] end)
 
-      capture_log(fn ->
-        assert sweep(sweeper).dirs == [{:vn_0, "OLD", Path.join(dir, "OLD"), {:error, :not_replaced}}]
-      end)
+      remove_dir = fn _name, _uid, _dir, _peers ->
+        Agent.get_and_update(answers, fn [a | rest] -> {a, rest ++ [a]} end)
+      end
+
+      sweeper = start([{:vn_0, "LIVE"}], %{}, dir_opts(dir, remove_dir: remove_dir))
+      old = Path.join(dir, "OLD")
+
+      log =
+        capture_log(fn -> assert sweep(sweeper).dirs == [{:vn_0, "OLD", old, {:error, {:still_counted, node()}}}] end)
+
+      assert log =~ "kept directory #{old} of uid OLD, replaced in vnode :vn_0: {:still_counted"
+
+      log = capture_log(fn -> assert sweep(sweeper).dirs == [{:vn_0, "OLD", old, {:error, :not_replaced}}] end)
+      assert log =~ ":not_replaced"
+    end
+
+    test "what a directory was reported for is forgotten once it is gone, so it is news again", %{dir: dir} do
+      remove_dir = fn _name, _uid, _dir, _peers -> {:error, {:still_counted, node()}} end
+      sweeper = start([{:vn_0, "LIVE"}], %{}, dir_opts(dir, remove_dir: remove_dir))
+      old = Path.join(dir, "OLD")
+
+      assert capture_log(fn -> sweep(sweeper) end) =~ "kept directory #{old}"
+      refute capture_log(fn -> sweep(sweeper) end) =~ "kept directory #{old}"
+
+      # removed by an operator, then left again by ra under the same uid
+      File.rm_rf!(old)
+      capture_log(fn -> sweep(sweeper) end)
+      File.mkdir_p!(old)
+      assert capture_log(fn -> sweep(sweeper) end) =~ "kept directory #{old}"
     end
 
     test "an unreadable data directory, or config, sweeps nothing" do

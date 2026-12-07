@@ -94,7 +94,8 @@ defmodule Malachi.Cluster.VnodeMemberRepairTest do
     worker = start(repair_fun: answering([lost, {:error, :not_leader}]))
 
     assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ "vnode :vn_1 on node :d@h"
-    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) == ""
+    # matched against this worker's own lines: the module is async, so a capture can hold other tests' logs
+    refute capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ ~r/repair|vnode/i
   end
 
   test "a coordinator that is down skips the pass, warned about once, and the worker stays up" do

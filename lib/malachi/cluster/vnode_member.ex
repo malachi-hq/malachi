@@ -392,34 +392,55 @@ defmodule Malachi.Cluster.VnodeMember do
   @doc """
   Removes `dir`, the data directory of `uid`, a server of vnode `vnode_id` that ra **replaced** on this
   node: registering a new uid under a name already taken overwrites the name and leaves the old uid's
-  directory behind. Removed only while, under the lock on the vnode's name (`start_local_member/7`), the
-  name is registered under another uid and no server runs under `uid` (ra keeps the replaced uid's own
-  entry until it restarts, so whether one runs is what tells). A directory whose
-  name is registered under no uid at all is never removed here: that is what a lost directory of names
-  looks like too, and the directory may hold the only copy of a member's log.
+  directory behind.
+
+  ra replaces a name in two very different cases, and only the group can tell them apart. After a repair
+  (`repair_member/4`) the group has committed this node's demotion and counts it under the new uid: the
+  old log is not needed by anyone. After `:ra.start_cluster` or `:ra.start_server` ran over a stopped,
+  registered member (a restart that formed the group before the member was resumed), the group still
+  counts this node as it did, and the old directory may hold the only copy of what this member
+  acknowledged. So the directory is removed only after a settled read of the group, through `peers`
+  (this node included or not), shows this node **not counted at all**, or counted under the uid the name
+  is registered under now; a node counted with no uid (an initial member) or under the old uid keeps the
+  directory (`{:still_counted, node()}`). Then, under the lock on the vnode's name
+  (`start_local_member/7`), the name must still be registered under that same uid and no server may run
+  under `uid` (ra keeps the replaced uid's own entry until it restarts, so whether one runs is what
+  tells). A directory whose name is registered under no uid at all is never removed here: that is what a
+  lost directory of names looks like too.
 
   Never unregisters anything: unregistering the old uid would also drop the name's entry for the new one.
 
-  Answers `:ok`, `{:error, :not_replaced}` when the registration no longer says it was replaced, or
-  `{:error, reason}`. Seams: `:uid_of` (`(name) -> uid | :undefined`), `:where_is` (`(uid) -> pid |
-  :undefined`), `:rm_rf` (as `File.rm_rf/1`) and `:lock`.
+  Answers `:ok`, `{:error, :not_replaced}` when the registration does not say it was replaced (or changed
+  between the read and the lock), `{:error, {:still_counted, node}}`, `{:error,
+  :membership_unconfirmed}` when no settled read came within the budget, or `{:error, reason}`. Options and
+  seams as on `ra_add_member/4` (`:budget`, `:members_info`, `:query`, `:poll_ms`), plus `:uid_of`
+  (`(name) -> uid | :undefined`), `:where_is` (`(uid) -> pid | :undefined`), `:rm_rf` (as
+  `File.rm_rf/1`) and `:lock`.
   """
-  @spec remove_replaced_dir(atom(), binary(), Path.t(), keyword()) :: :ok | {:error, term()}
-  def remove_replaced_dir(vnode_id, uid, dir, ra \\ []) do
-    lock = Keyword.get(ra, :lock, &name_lock/2)
+  @spec remove_replaced_dir(atom(), binary(), Path.t(), [node()], keyword()) :: :ok | {:error, term()}
+  def remove_replaced_dir(vnode_id, uid, dir, peers, opts \\ []) do
+    uid_of = Keyword.get(opts, :uid_of, &:ra_directory.uid_of(@system, &1))
+    lock = Keyword.get(opts, :lock, &name_lock/2)
+    ctx = add_context(vnode_id, node(), Enum.uniq(peers), opts)
 
-    case lock.(vnode_id, fn -> remove_if_replaced(vnode_id, uid, dir, ra) end) do
-      :aborted -> {:error, :member_busy}
-      result -> result
+    with current when is_binary(current) and current != uid <- uid_of.(vnode_id),
+         :ok <- confirm_replaced(ctx, current) do
+      case lock.(vnode_id, fn -> remove_if_replaced(vnode_id, uid, current, dir, opts) end) do
+        :aborted -> {:error, :member_busy}
+        result -> result
+      end
+    else
+      {:error, _reason} = error -> error
+      _not_replaced -> {:error, :not_replaced}
     end
   end
 
-  defp remove_if_replaced(vnode_id, uid, dir, ra) do
-    uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
-    where_is = Keyword.get(ra, :where_is, &:ra_directory.where_is(@system, &1))
-    rm_rf = Keyword.get(ra, :rm_rf, &File.rm_rf/1)
+  defp remove_if_replaced(vnode_id, uid, current, dir, opts) do
+    uid_of = Keyword.get(opts, :uid_of, &:ra_directory.uid_of(@system, &1))
+    where_is = Keyword.get(opts, :where_is, &:ra_directory.where_is(@system, &1))
+    rm_rf = Keyword.get(opts, :rm_rf, &File.rm_rf/1)
 
-    with current when is_binary(current) and current != uid <- uid_of.(vnode_id),
+    with ^current <- uid_of.(vnode_id),
          false <- running?(where_is.(uid)),
          {:ok, _removed} <- rm_rf.(dir) do
       :ok
@@ -428,6 +449,30 @@ defmodule Malachi.Cluster.VnodeMember do
       _not_replaced -> {:error, :not_replaced}
     end
   end
+
+  # The group, in a settled read, does not count this node, or counts it under `current`, the uid its
+  # name is registered under now.
+  defp confirm_replaced(ctx, current) do
+    budget = wait_budget(ctx)
+    wait(ctx, budget, :membership_unconfirmed, fn -> replaced_step(ctx, budget, current) end)
+  end
+
+  defp replaced_step(ctx, budget, current) do
+    with {:ok, roles, leader} <- member_roles(ctx.server_ids, budget, ctx.read_opts),
+         role = Map.get(roles, ctx.node),
+         true <- replaced?(role, current),
+         :settled <- settled(ctx, budget, leader, role) do
+      {:done, :ok}
+    else
+      false -> {:done, {:error, {:still_counted, ctx.node}}}
+      {:changed, _role} -> {:done, {:error, {:membership_changed, ctx.node}}}
+      _unread_or_unsettled -> :again
+    end
+  end
+
+  defp replaced?(nil, _current), do: true
+  defp replaced?(%{uid: current}, current), do: true
+  defp replaced?(_role, _current), do: false
 
   defp running?(pid) when is_pid(pid), do: Process.alive?(pid)
   defp running?(_undefined), do: false
