@@ -94,9 +94,10 @@ defmodule Malachi.Auth.JwtValidatorTest do
     property "rejects any non-integer JSON value as exp with :missing_expiry", %{
       sign: sign,
       config: config,
-      claims: claims
+      claims: claims,
+      now: now
     } do
-      check all(exp <- non_integer_json(), max_runs: 50) do
+      check all(exp <- non_integer_json(now), max_runs: 50) do
         token = JwtFixtures.sign(sign, %{claims | "exp" => exp})
         assert {:error, :missing_expiry} = JwtValidator.validate(token, config)
       end
@@ -153,12 +154,15 @@ defmodule Malachi.Auth.JwtValidatorTest do
   end
 
   # Every JSON value except an integer: strings (numeric ones included), floats on both sides of the clock,
-  # booleans, null, arrays and objects.
-  defp non_integer_json do
+  # booleans, null, arrays and objects. The floats come in two bounded branches around `now`, because an
+  # unbounded float() rarely reaches the current Unix time within 50 runs, and only a future float gets past
+  # joken to the validator's own integer check.
+  defp non_integer_json(now) do
     one_of([
       string(:printable, max_length: 20),
       map(integer(), &Integer.to_string/1),
-      float(),
+      float(min: now + 1),
+      float(max: now - 1),
       boolean(),
       constant(nil),
       list_of(integer(), max_length: 3),

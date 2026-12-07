@@ -9,7 +9,7 @@ defmodule Malachi.Auth.JwtValidator do
   classic JWT footguns are closed: an `alg: none` (unsigned) token and an HS256/RS256 confusion attack (HMAC
   signing with the public key as the secret) both fail signature verification. Pure and side-effect free: it
   does not fetch keys or read a clock beyond the `exp` comparison (the library uses the system clock for
-  expiry, the one unavoidable time input; `nbf` is not checked).
+  expiry, the one unavoidable time input).
   """
 
   @typedoc """
