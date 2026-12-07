@@ -917,6 +917,10 @@ defmodule Malachi.I18n do
           "answered, and %{needed} are needed to cover every acknowledged write. Its range is blocked for " <>
           "writes until they return, because sealing on fewer could discard acknowledged writes"
     },
+    auto_rebalance_plan_unavailable: %{
+      "pt_BR" => "rebalanceamento automático pulou este ciclo: o plano não respondeu a tempo: %{reason}",
+      "en_US" => "automatic rebalancing skipped this tick: the plan did not answer in time: %{reason}"
+    },
     auto_rebalance_committed: %{
       "pt_BR" => "rebalanceamento automático aplicado: %{applied}",
       "en_US" => "auto-rebalance committed: %{applied}"
@@ -962,6 +966,45 @@ defmodule Malachi.I18n do
     retention_metadata_unavailable: %{
       "pt_BR" => "varredura de retenção pulada: não foi possível ler a metadata (%{reason})",
       "en_US" => "retention sweep skipped: the metadata could not be read (%{reason})"
+    },
+    vnode_member_repaired: %{
+      "pt_BR" => "membro do vnode %{vnode} no nó %{node} reparado: o grupo volta a contar o servidor que espera",
+      "en_US" => "repaired the member of vnode %{vnode} on node %{node}: its group counts the server it expects again"
+    },
+    vnode_member_repair_failed: %{
+      "pt_BR" =>
+        "não foi possível reparar o membro do vnode %{vnode} no nó %{node}: %{reason}; nova tentativa no próximo ciclo",
+      "en_US" => "could not repair the member of vnode %{vnode} on node %{node}: %{reason}; retrying on the next pass"
+    },
+    vnode_member_repair_unavailable: %{
+      "pt_BR" => "reparo dos membros dos vnodes pulado: %{reason}",
+      "en_US" => "skipped repairing the vnodes' members: %{reason}"
+    },
+    vnode_member_repair_probe_failed: %{
+      "pt_BR" => "não foi possível ler os servidores registrados no nó %{node} para o reparo: %{reason}",
+      "en_US" => "could not read the servers registered on node %{node} for the repair: %{reason}"
+    },
+    vnode_stray_server_removed: %{
+      "pt_BR" => "servidor do vnode %{vnode} sob o uid %{uid}, que o grupo não conta mais, apagado deste nó",
+      "en_US" => "deleted this node's server of vnode %{vnode} under uid %{uid}, which its group no longer counts"
+    },
+    vnode_stray_server_kept: %{
+      "pt_BR" => "servidor do vnode %{vnode} sob o uid %{uid} mantido: %{reason}",
+      "en_US" => "kept this node's server of vnode %{vnode} under uid %{uid}: %{reason}"
+    },
+    vnode_stray_dir_removed: %{
+      "pt_BR" => "diretório %{dir} do uid %{uid}, substituído no vnode %{vnode}, removido",
+      "en_US" => "removed directory %{dir} of uid %{uid}, replaced in vnode %{vnode}"
+    },
+    vnode_stray_dir_kept: %{
+      "pt_BR" => "diretório %{dir} do uid %{uid}, substituído no vnode %{vnode}, mantido: %{reason}",
+      "en_US" => "kept directory %{dir} of uid %{uid}, replaced in vnode %{vnode}: %{reason}"
+    },
+    vnode_stray_dir_unregistered: %{
+      "pt_BR" =>
+        "diretório %{dir} do vnode %{vnode} não pertence a nenhum servidor registrado neste nó; mantido para o operador",
+      "en_US" =>
+        "directory %{dir} of vnode %{vnode} belongs to no server registered on this node; kept for the operator"
     },
     vnode_member_resumed: %{
       "pt_BR" => "membro deste nó no vnode %{vnode} retomado a partir do log persistido",

@@ -157,8 +157,8 @@ defmodule Malachi.Cluster.RebalanceMultinodeTest do
   end
 
   test "a voter the group already counts but that has no server is refused, and nothing is started for it" do
-    # A counted voter created empty would come back with no log, its acknowledgements counted for entries
-    # it never stored: deciding whether that is safe is left to a reconciler that reads the commit state.
+    # A counted voter created empty would come back with no log and no memory of its vote: an add never
+    # creates one, and the repair (VnodeMember.repair_member/4) brings it back through a demotion instead.
     {_peer_a, node_a} = start_peer()
     {_peer_b, node_b} = start_peer()
     {_peer_d, node_d} = start_peer()

@@ -83,8 +83,20 @@ defmodule Malachi.Cluster.AutoRebalancer do
     if leader?.(), do: on_leader(state), else: %{state | last_plan: [], stable_count: 0}
   end
 
-  defp on_leader(%{last_plan: last} = state) do
-    case state.plan_fun.() do
+  # The plan comes from the rebalance coordinator, which also runs commits and member repairs: a pass of
+  # either can outlast the plan call's timeout. That exit would take this worker down, and its restart
+  # would drop the stabilization count, so a long repair pass would hold back rebalancing for as long as it
+  # lasted. The tick is skipped instead (see `PeriodicWorker.ask/1`), keeping the count: no plan was seen,
+  # so none was seen to change.
+  defp on_leader(state) do
+    case PeriodicWorker.ask(state.plan_fun) do
+      {:ok, plan} -> state |> PeriodicWorker.resume() |> on_plan(plan)
+      {:error, reason} -> PeriodicWorker.skip(state, :auto_rebalance_plan_unavailable, reason)
+    end
+  end
+
+  defp on_plan(%{last_plan: last} = state, plan) do
+    case plan do
       # nothing to do: reset so a later change starts its stabilization window fresh
       [] -> %{state | last_plan: [], stable_count: 0}
       # unchanged plan (non-empty; the empty case is handled above): one more stable tick
