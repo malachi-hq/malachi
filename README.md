@@ -709,7 +709,7 @@ docker run \
 With an explicit list, the request's own `Origin` is echoed back when it is on the list, and nothing is sent
 when it is not: `Access-Control-Allow-Origin` carries a single origin, never the whole list. The default `*`
 answers every origin. The `OPTIONS` preflight applies the same rules, so it never advertises access the real
-request would be denied.
+request would be denied, and it carries the same security headers as every other dashboard response.
 
 Only `/metrics` and `/stream` are cross-origin endpoints, and a preflight for any other path is refused. Note
 what that does and does not buy: CORS decides whether a browser lets a page **read** a response, not what

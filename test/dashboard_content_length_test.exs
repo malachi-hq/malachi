@@ -7,7 +7,9 @@ defmodule Malachi.DashboardContentLengthTest do
   # Every response is read by its framing (DashboardHelper.recv_framed/2): exactly Content-Length bytes of
   # body, and then nothing but the server closing the socket. A byte after the declared body is harmless
   # while the socket closes after each response, and becomes the first byte of the next response the moment
-  # a connection is reused, so each route that answers with a body has its own row here.
+  # a connection is reused, so each route that answers with a body has its own row here. Two responses are
+  # framed otherwise and have tests of their own: the SSE stream, framed by its events, and the preflight
+  # 204, which has no body and must not declare a Content-Length.
 
   @admin "content_length_admin"
   @password "content_length_pass_123"
@@ -71,7 +73,6 @@ defmodule Malachi.DashboardContentLengthTest do
     {"redirect to login", :GET, "/", :none, %{}, nil, 302, @to_login},
     {"cookie clearing redirect", :GET, "/logout", :none, %{}, nil, 302,
      Map.put(@to_login, "set-cookie", "malachi_token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0")},
-    {"CORS preflight", :OPTIONS, "/metrics", :none, %{"Origin" => "https://app.example"}, nil, 204, %{}},
     {"serve_logo", :GET, "/logo.svg", :none, %{}, nil, 200,
      %{"content-type" => "image/svg+xml; charset=utf-8", "cache-control" => "public, max-age=86400"}},
     {"serve_asset, stylesheet", :GET, Assets.versioned_path("/app.css"), :none, %{}, nil, 200, @asset_css},
@@ -105,6 +106,20 @@ defmodule Malachi.DashboardContentLengthTest do
 
     assert response.status == 200
     refute List.keymember?(response.headers, "content-length", 0)
+  end
+
+  test "OPTIONS /metrics (CORS preflight) is a 204 with no Content-Length and nothing after the head" do
+    {:ok, socket} = DashboardHelper.connect()
+
+    :ok =
+      DashboardHelper.send_request(socket, :OPTIONS, "/metrics", headers: %{"Origin" => "https://app.example"})
+
+    {:ok, response} = DashboardHelper.recv_bodyless(socket)
+    :gen_tcp.close(socket)
+
+    assert response.status == 204
+    refute List.keymember?(response.headers, "content-length", 0)
+    assert response.trailing == ""
   end
 
   @tag :slow
