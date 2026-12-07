@@ -13,6 +13,19 @@ defmodule DashboardTransportTest do
   @scrape_lib Path.expand("../../scripts/metrics_scrape_lib.sh", __DIR__)
   @curl_lib Path.expand("../../scripts/lib/dashboard_curl.sh", __DIR__)
 
+  # Prefixed to a command, makes the race between the secret's writer and a reader that exits early come
+  # out the same way every run. Every `printf` sleeps before it writes, so a reader that returns without
+  # reading has always closed the pipe by then; SIGPIPE is ignored, as it is for every child of the BEAM
+  # (CI included), so the late write fails with "Broken pipe" on stderr instead of killing the writer
+  # silently, which would let the race pass unseen. Each `printf` that is not `printf -v` also leaves a mark
+  # in WRITER_MARK: a case without curl asserts there is none, that is, that nothing was ever piped. The
+  # override reaches `printf -v` too, so ms_http_get sleeps once even when it pipes nothing. A curl stub
+  # that starts slower than the sleep can only turn a red case green, never a green one red.
+  @slow_writer ~S"""
+  trap '' PIPE
+  printf() { if [ "$1" != -v ]; then echo w >> "$WRITER_MARK"; fi; sleep 0.3; builtin printf "$@"; }
+  """
+
   setup_all do
     # Missing tools fail loudly instead of skipping: a skipped harness test reads as a passing one.
     %{
@@ -26,7 +39,13 @@ defmodule DashboardTransportTest do
     File.mkdir_p!(stubs)
     write_stub!(stubs, "curl", curl_stub())
     write_stub!(stubs, "jq", jq_wrapper(jq))
-    %{stubs: stubs, argv: Path.join(dir, "argv.log"), stdin: Path.join(dir, "stdin.log")}
+
+    %{
+      stubs: stubs,
+      argv: Path.join(dir, "argv.log"),
+      stdin: Path.join(dir, "stdin.log"),
+      mark: Path.join(dir, "writer.mark")
+    }
   end
 
   describe "ms_http_post" do
@@ -43,6 +62,21 @@ defmodule DashboardTransportTest do
 
     test "a refused request prints the status alone", ctx do
       assert {"HTTP 403\n", 1} = call(ctx, ~s(ms_http_post /login "{}"), [{"STUB_STATUS", "403"}])
+    end
+
+    test "without curl it says so and runs nothing", ctx do
+      assert {"curl not found\n", 1} =
+               call(ctx, @slow_writer <> ~s(ms_http_post /login "{}"), [{"CURL", "no-such-curl"}])
+
+      refute File.exists?(ctx.argv)
+      refute File.exists?(ctx.mark)
+    end
+
+    # A regression guard for the hook's contract rather than for a current caller: ms_login strips the
+    # newline already, through the command substitution around jq.
+    test "a body ending in a newline reaches curl byte for byte", ctx do
+      assert {"ok-body\n", 0} = call(ctx, ~s(ms_http_post /login "$ARG1"), [{"ARG1", ~s({"a":1}\n)}])
+      assert stdin_entries(ctx) == [~s(curl:{"a":1}\n)]
     end
   end
 
@@ -75,8 +109,29 @@ defmodule DashboardTransportTest do
     end
 
     test "without curl it says so and runs nothing", ctx do
-      assert {"curl not found\n", 1} = call(ctx, "ms_http_get /metrics tok", [{"CURL", "no-such-curl"}])
+      assert {"curl not found\n", 1} =
+               call(ctx, @slow_writer <> "ms_http_get /metrics tok", [{"CURL", "no-such-curl"}])
+
       refute File.exists?(ctx.argv)
+      refute File.exists?(ctx.mark)
+    end
+  end
+
+  describe "dashboard_request" do
+    for {hook, command, arg, secret} <- [
+          {"ms_http_get", ~s(ms_http_get /metrics "$ARG1"), "tok_EN-1", "tok_EN-1"},
+          {"ms_http_post", ~s(ms_http_post /login "$ARG1"), ~s({"username":"admin","password":"s3cret"}), "s3cret"}
+        ] do
+      test "#{hook} with a curl that exits without reading stdin prints curl's failure alone", ctx do
+        assert {"curl could not reach http://dash.test (exit 7)\n", 1} =
+                 call(ctx, @slow_writer <> unquote(command), [
+                   {"ARG1", unquote(arg)},
+                   {"STUB_SKIP_STDIN", "1"},
+                   {"STUB_EXIT", "7"}
+                 ])
+
+        refute File.read!(ctx.argv) =~ unquote(secret)
+      end
     end
   end
 
@@ -168,7 +223,9 @@ defmodule DashboardTransportTest do
       {"STUB_STDIN_LOG", ctx.stdin},
       {"STUB_STATUS", "200"},
       {"STUB_BODY", "ok-body"},
-      {"STUB_EXIT", "0"}
+      {"STUB_EXIT", "0"},
+      {"STUB_SKIP_STDIN", "0"},
+      {"WRITER_MARK", ctx.mark}
     ]
 
     env = Enum.reduce(env, base, fn {key, value}, acc -> List.keystore(acc, key, 0, {key, value}) end)
@@ -188,11 +245,13 @@ defmodule DashboardTransportTest do
 
   # Answers like curl with `-w '\n%{http_code}'`: STUB_BODY, then STUB_STATUS on its own line, or exits
   # with STUB_EXIT. The argv goes to STUB_ARGV_LOG one line per call, the stdin to STUB_STDIN_LOG as it
-  # came, NUL-terminated, since a body may hold newlines.
+  # came, NUL-terminated, since a body may hold newlines. With STUB_SKIP_STDIN=1 it exits with STUB_EXIT
+  # before reading its stdin, as a curl that fails before reading would.
   defp curl_stub do
     ~S"""
     #!/usr/bin/env bash
     printf 'curl %s\n' "$*" >> "$STUB_ARGV_LOG"
+    if [ "$STUB_SKIP_STDIN" = 1 ]; then exit "$STUB_EXIT"; fi
     { printf 'curl:'; cat; printf '\0'; } >> "$STUB_STDIN_LOG"
     [ "$STUB_EXIT" = 0 ] || exit "$STUB_EXIT"
     printf '%s\n%s' "$STUB_BODY" "$STUB_STATUS"
