@@ -72,7 +72,7 @@ defmodule DashboardTransportTest do
       refute File.exists?(ctx.mark)
     end
 
-    # A regression guard for the hook's contract rather than for a current caller: ms_login strips the
+    # A contract test for the hook, green before and after the curl check moved: ms_login strips the
     # newline already, through the command substitution around jq.
     test "a body ending in a newline reaches curl byte for byte", ctx do
       assert {"ok-body\n", 0} = call(ctx, ~s(ms_http_post /login "$ARG1"), [{"ARG1", ~s({"a":1}\n)}])

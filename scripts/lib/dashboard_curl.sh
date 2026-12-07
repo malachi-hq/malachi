@@ -25,8 +25,9 @@
 # pipe can only fail when curl exited without reading it, and curl's own exit status already reports
 # that. Real curl reads `-K -` and `@-` while it parses its options, before any network I/O. Under
 # pipefail the status of the pipeline is curl's whenever curl fails, so the message keeps curl's exit
-# code; a curl that ignored its stdin and still exited 0 would turn the writer's status (1 with SIGPIPE
-# ignored, 141 otherwise) into a failure, which is why every caller must make curl read it.
+# code; a curl that ignored its stdin and still exited 0 can turn the writer's status (1 with SIGPIPE
+# ignored, 141 otherwise) into a failure, when curl exits before the write lands, which is why every
+# caller must make curl read it.
 dashboard_request() {
   local stdin="$1"
   shift
