@@ -40,11 +40,13 @@ defmodule Malachi.Cluster.VnodeMember do
   @type start_result ::
           {:resumed, binary()}
           | {:created, binary()}
+          | {:stopped, binary()}
+          | {:deleted, binary()}
           | {:other, binary(), :stopped | {:running, atom()}}
           | {:error, term()}
 
   @typedoc "What `start_local_member/7` is asked to do: see its doc."
-  @type start_mode :: :resume_only | :resume_or_create | :replace_uncounted
+  @type start_mode :: :resume_only | :resume_or_create | :replace_uncounted | :stop_uncounted | :delete_uncounted
 
   @typedoc """
   How long a step may still act under the lease its run started with: `{:ok, remaining_ms}`, or
@@ -195,9 +197,10 @@ defmodule Malachi.Cluster.VnodeMember do
     * **voter**: nothing is announced (a promotable join over a voter would demote it). Its server is
       resumed if stopped, and the call waits until a settled read shows it as a voter. A voter counted
       with no server registered on `new_node` is refused (`:counted_unregistered`): creating one would
-      bring it back empty, a voter whose acknowledgements count for entries it never stored. A voter whose
-      running server has another uid is refused too (`:uid_mismatch`): it counts in the quorum and never
-      votes, and only the operator, or a later reconciler, can tell which copy to keep.
+      bring it back empty, a voter that has forgotten its vote. A voter whose running server has another
+      uid is refused too (`:uid_mismatch`): it counts in the quorum and never votes. Both are left to the
+      repair (`repair_member/4`), which the lease holder runs on its own tick, through a demotion the
+      group commits, never as part of a plan.
     * **unknown**: refused (`:membership_unknown`); the planner never plans for such a vnode.
 
   A server whose uid the group still counts, by the settled read, is refused (`:stale_server`) and left
@@ -281,6 +284,163 @@ defmodule Malachi.Cluster.VnodeMember do
           {:ok, roles, %{ctx | server_ids: leader_first(ctx.server_ids, leader)}}
         end
     end
+  end
+
+  @doc """
+  Repairs member `node` of vnode `vnode_id`, one the group counts whose server on `node` is not the one the
+  group expects: none registered there (`:counted_unregistered` to `ra_add_member/4`), or one registered
+  under another uid than the group's (`:uid_mismatch`). The real op of
+  `Malachi.Cluster.Rebalance.apply_repairs/4`, run by the lease holder under its lease.
+
+  ## Never an empty voter
+
+  A server created empty starts at term 0 with no vote cast, and believes itself a voter. It grants its
+  vote to any candidate, since every log is at least as complete as an empty one, and the candidate counts
+  it whoever sent it: no ra message carries a uid. So a voter recreated empty may vote a second time in a
+  term it already voted in before its data was lost, and a candidate whose log misses entries the group
+  acknowledged through it can win. No reading of the group's commit state rules that out, since the vote
+  it already cast is not in that state.
+
+  So the repair goes through the group's commit instead. The member is first **demoted**: a promotable
+  join under a fresh uid over the counted member is a membership entry, effective once appended, that
+  commits only with a quorum of the remaining voters, after which no candidate with an older log wins. Its
+  server is then created as promotable under that uid, so its own role matches the group's, and the leader
+  promotes it once its log reaches the join (as on `ra_add_member/4`). When no quorum without it exists
+  the join does not commit and nothing is created, which is the case in which no recreation would be safe
+  either. A server running under another uid than the group's is announced under its own uid the same
+  way, so it keeps its log and votes once promoted.
+
+  ## What it reads first
+
+  The role of `node` is read again, and settled (the read, the barrier and a second read answered by the
+  same leader), right before the join: a member the group no longer counts, because a rebalance removed
+  it since the caller looked, is never joined back (`:not_counted`). A promotable member is repaired as
+  `ra_add_member/4` repairs it. Answers `:ok` once the group counts the member as a voter under the uid
+  announced, `:ok` at once when the server it finds is the one the group expects (nothing to repair), or
+  `{:error, reason}`.
+
+  Options and seams as on `ra_add_member/4`, except `:roles`, which is never used: the role is always read
+  here.
+  """
+  @spec repair_member(atom(), node(), [node()], keyword()) :: :ok | {:error, term()}
+  def repair_member(vnode_id, node, current_members, opts \\ []) do
+    ctx = add_context(vnode_id, node, current_members, opts)
+
+    with {:ok, roles, leader} <- member_roles(ctx.server_ids, ctx.budget, ctx.read_opts),
+         ctx = %{ctx | server_ids: leader_first(ctx.server_ids, leader)},
+         {:ok, role} <- counted_role(roles, node),
+         :settled <- settled(ctx, ctx.budget, leader, role) do
+      repair_counted(ctx, role)
+    else
+      {:changed, _role} -> {:error, {:membership_changed, node}}
+      :unsettled -> {:error, {:membership_unsettled, node}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp counted_role(roles, node) do
+    case Map.get(roles, node) do
+      nil -> {:error, {:not_counted, node}}
+      %{membership: membership} = role when membership in [:voter, :promotable] -> {:ok, role}
+      _unknown -> {:error, {:membership_unknown, node}}
+    end
+  end
+
+  defp repair_counted(ctx, %{membership: :promotable, uid: uid}), do: add_promotable(ctx, uid)
+
+  defp repair_counted(ctx, %{membership: :voter, uid: uid}) do
+    case start_local(ctx, :resume_only, uid, nil) do
+      {:ok, {:resumed, _uid}} -> :ok
+      {:ok, {:other, running_uid, _liveness}} -> join_then_await(ctx, running_uid)
+      {:error, :unregistered} -> announce_first(ctx)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc """
+  Removes the server of vnode `vnode_id` registered on **this** node under `old_uid`, once the group,
+  asked through `peers`, has been seen in a settled read not to count that uid (absent from the group, or
+  announced under another uid as a non-voter): the delete a member's removal meant to make and could not,
+  because its node was down or cut off when the leave committed.
+
+  In two steps, each under the lock on the vnode's name (`start_local_member/7`): the server is stopped,
+  the group is read again, settled, and only then is it deleted. A stopped server cannot catch up, so a
+  join of its uid that lands between the reads (one a follower held, say) cannot get it promoted and
+  counted before the delete; the second read sees that join and the server stays, stopped, for
+  `Malachi.Application.resume_local_vnodes/3` to resume. Answers `:ok` once deleted, or `{:error,
+  reason}`: `{:stale_server, node}` when the group counts the uid, `:membership_unconfirmed` when no
+  settled read came within the budget. Nothing is deleted on any error.
+
+  Options and seams as on `ra_add_member/4` (`:budget`, `:members_info`, `:query`, `:erpc`, `:poll_ms`,
+  `:start_timeout_ms`).
+  """
+  @spec remove_uncounted(atom(), binary(), [node()], keyword()) :: :ok | {:error, term()}
+  def remove_uncounted(vnode_id, old_uid, peers, opts \\ []) do
+    ctx = add_context(vnode_id, node(), peers, opts)
+
+    with :ok <- confirm_not_counted(ctx, old_uid),
+         {:ok, {:stopped, ^old_uid}} <- start_local(ctx, :stop_uncounted, old_uid, nil),
+         :ok <- confirm_not_counted(ctx, old_uid),
+         {:ok, {:deleted, ^old_uid}} <- start_local(ctx, :delete_uncounted, old_uid, nil) do
+      :ok
+    else
+      {:ok, other} -> {:error, {:unexpected_answer, other}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc """
+  Removes `dir`, the data directory of `uid`, a server of vnode `vnode_id` that ra **replaced** on this
+  node: registering a new uid under a name already taken overwrites the name and leaves the old uid's
+  directory behind. Removed only while, under the lock on the vnode's name (`start_local_member/7`), the
+  name is registered under another uid and no server runs under `uid` (ra keeps the replaced uid's own
+  entry until it restarts, so whether one runs is what tells). A directory whose
+  name is registered under no uid at all is never removed here: that is what a lost directory of names
+  looks like too, and the directory may hold the only copy of a member's log.
+
+  Never unregisters anything: unregistering the old uid would also drop the name's entry for the new one.
+
+  Answers `:ok`, `{:error, :not_replaced}` when the registration no longer says it was replaced, or
+  `{:error, reason}`. Seams: `:uid_of` (`(name) -> uid | :undefined`), `:where_is` (`(uid) -> pid |
+  :undefined`), `:rm_rf` (as `File.rm_rf/1`) and `:lock`.
+  """
+  @spec remove_replaced_dir(atom(), binary(), Path.t(), keyword()) :: :ok | {:error, term()}
+  def remove_replaced_dir(vnode_id, uid, dir, ra \\ []) do
+    lock = Keyword.get(ra, :lock, &name_lock/2)
+
+    case lock.(vnode_id, fn -> remove_if_replaced(vnode_id, uid, dir, ra) end) do
+      :aborted -> {:error, :member_busy}
+      result -> result
+    end
+  end
+
+  defp remove_if_replaced(vnode_id, uid, dir, ra) do
+    uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
+    where_is = Keyword.get(ra, :where_is, &:ra_directory.where_is(@system, &1))
+    rm_rf = Keyword.get(ra, :rm_rf, &File.rm_rf/1)
+
+    with current when is_binary(current) and current != uid <- uid_of.(vnode_id),
+         false <- running?(where_is.(uid)),
+         {:ok, _removed} <- rm_rf.(dir) do
+      :ok
+    else
+      {:error, reason, _path} -> {:error, reason}
+      _not_replaced -> {:error, :not_replaced}
+    end
+  end
+
+  defp running?(pid) when is_pid(pid), do: Process.alive?(pid)
+  defp running?(_undefined), do: false
+
+  @doc """
+  The uid each of `vnode_ids` is registered under on **this** node, or `:undefined`: what the repair asks
+  every member node for, once per pass, through `:erpc`. A local read of ra's directory, calling no
+  server. Seam: `:uid_of` (`(name) -> uid | :undefined`).
+  """
+  @spec registered_uids([atom()], keyword()) :: %{atom() => binary() | :undefined}
+  def registered_uids(vnode_ids, ra \\ []) do
+    uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
+    Map.new(vnode_ids, &{&1, uid_of.(&1)})
   end
 
   defp add_absent(ctx) do
@@ -493,7 +653,9 @@ defmodule Malachi.Cluster.VnodeMember do
     end
   end
 
-  defp started({kind, uid} = result, ctx) when kind in [:resumed, :created], do: checked_uid(result, uid, ctx)
+  defp started({kind, uid} = result, ctx) when kind in [:resumed, :created, :stopped, :deleted],
+    do: checked_uid(result, uid, ctx)
+
   defp started({:other, uid, liveness} = result, ctx) when liveness == :stopped, do: checked_uid(result, uid, ctx)
   defp started({:other, uid, {:running, _membership}} = result, ctx), do: checked_uid(result, uid, ctx)
   defp started({:error, _reason} = error, _ctx), do: error
@@ -519,14 +681,26 @@ defmodule Malachi.Cluster.VnodeMember do
       runs, bounded by `timeout`) and creates it as promotable under `new_uid`. One that believes itself
       promotable, or whose role is not known yet, is left untouched. The caller has confirmed, in a
       settled read, that the group does not count `expected_uid`.
+    * `:stop_uncounted`: stops the server registered under `expected_uid`, keeping it registered, and
+      answers `{:stopped, uid}`. The first half of removing a stray server (`remove_uncounted/5`): once
+      stopped it cannot catch up, so a join that lands afterwards cannot get it promoted.
+    * `:delete_uncounted`: deletes the server registered under `expected_uid`, only while it is stopped,
+      and answers `{:deleted, uid}`. The caller has confirmed again, after the stop, that the group does
+      not count it.
 
-  Answers `{:resumed, uid}`, `{:created, uid}`, `{:other, uid, liveness}` for a registered server it left
-  untouched (`:stopped`, or `{:running, membership}` with the membership the server gives itself, read
-  without calling it), or `{:error, reason}`.
+  Every mode reads the registration and acts on it under a lock on the vnode's name on this node, so two
+  callers here never act on the same name at once: ra deletes a server by its name, and a delete decided
+  for one uid must never reach a server since created under another.
+
+  Answers `{:resumed, uid}`, `{:created, uid}`, `{:stopped, uid}`, `{:deleted, uid}`, `{:other, uid,
+  liveness}` for a registered server it left untouched (`:stopped`, or `{:running, membership}` with the
+  membership the server gives itself, read without calling it), or `{:error, reason}`:
+  `{:error, :member_busy}` when the lock could not be taken in time.
 
   Seams, defaulting to live `ra`: `:uid_of` (`(name) -> uid | :undefined`), `:restart`, `:start_server`
-  (as `:ra.start_server/5`), `:force_delete` (`(system, server_id, timeout) -> term`) and `:key_metrics`
-  (`(server_id) -> map`).
+  (as `:ra.start_server/5`), `:stop` (`(system, server_id) -> term`), `:force_delete` (`(system,
+  server_id, timeout) -> term`), `:key_metrics` (`(server_id) -> map`) and `:lock` (`(name, fun) ->
+  result | :aborted`).
   """
   @spec start_local_member(
           start_mode(),
@@ -538,20 +712,76 @@ defmodule Malachi.Cluster.VnodeMember do
           keyword()
         ) :: start_result()
   def start_local_member(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, ra \\ []) do
+    lock = Keyword.get(ra, :lock, &name_lock/2)
+
+    case lock.(name, fn -> start_locked(mode, server_id, expected_uid, new_uid, server_ids, timeout, ra) end) do
+      :aborted -> {:error, :member_busy}
+      result -> result
+    end
+  end
+
+  @removal_modes [:stop_uncounted, :delete_uncounted]
+  @uncounted_modes [:replace_uncounted | @removal_modes]
+
+  defp start_locked(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, ra) do
     uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
 
     case uid_of.(name) do
+      :undefined when mode in @removal_modes ->
+        {:error, :unregistered}
+
       :undefined ->
         create_unregistered(mode, server_id, new_uid, server_ids, ra)
 
       ^expected_uid when mode == :replace_uncounted ->
         replace_registered(server_id, expected_uid, new_uid, server_ids, timeout, ra)
 
-      uid when mode != :replace_uncounted and (expected_uid == nil or uid == expected_uid) ->
+      ^expected_uid when mode == :stop_uncounted ->
+        stop_registered(server_id, expected_uid, ra)
+
+      ^expected_uid when mode == :delete_uncounted ->
+        delete_stopped(server_id, expected_uid, timeout, ra)
+
+      uid when mode not in @uncounted_modes and (expected_uid == nil or uid == expected_uid) ->
         resume_registered(server_id, uid, ra)
 
       uid ->
         {:other, uid, liveness(server_id, ra)}
+    end
+  end
+
+  # How many times the lock on a name is retried before the call gives up: `:global` backs off between
+  # tries, about two seconds in all for four, well within a remote start's timeout.
+  @lock_retries 4
+
+  # A lock on `name` among the processes of this node only (`:global.trans/4` with this node alone).
+  defp name_lock(name, fun), do: :global.trans({{__MODULE__, name}, self()}, fun, [node()], @lock_retries)
+
+  defp stop_registered(server_id, uid, ra) do
+    stop = Keyword.get(ra, :stop, &:ra.stop_server/2)
+
+    case stop.(@system, server_id) do
+      :ok -> {:stopped, uid}
+      {:error, _reason} = error -> error
+      other -> {:error, other}
+    end
+  catch
+    :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  defp delete_stopped(server_id, uid, timeout, ra) do
+    force_delete = Keyword.get(ra, :force_delete, &:ra.force_delete_server/3)
+
+    case liveness(server_id, ra) do
+      :stopped ->
+        case force_delete.(@system, server_id, timeout) do
+          :ok -> {:deleted, uid}
+          {:error, _reason} = error -> error
+          other -> {:error, other}
+        end
+
+      running ->
+        {:other, uid, running}
     end
   end
 

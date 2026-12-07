@@ -517,6 +517,95 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
+  describe "repair_plan_now/2" do
+    import ExUnit.CaptureLog
+
+    defp role(membership, uid), do: %{membership: membership, uid: uid}
+
+    # Group roles: vn_0 counts a (initial voter), b (voter U0b) and c (promotable P0c); vn_1 counts a
+    # (voter U1a) and d (voter U1d); vn_2 cannot be read; vn_3 has an unknown role on a.
+    defp repair_roles do
+      fn [{vnode_id, _} | _], _budget ->
+        case vnode_id do
+          :vn_0 ->
+            {:ok, %{a@h: role(:voter, nil), b@h: role(:voter, "U0b"), c@h: role(:promotable, "P0c")}, {:vn_0, :a@h}}
+
+          :vn_1 ->
+            {:ok, %{a@h: role(:voter, "U1a"), d@h: role(:voter, "U1d")}, {:vn_1, :a@h}}
+
+          :vn_2 ->
+            {:error, :timeout}
+
+          :vn_3 ->
+            {:ok, %{a@h: role(:unknown, nil)}, {:vn_3, :a@h}}
+        end
+      end
+    end
+
+    defp repair_seams(probe) do
+      [
+        alive: fn -> [:a@h, :b@h, :c@h, :d@h] end,
+        configs: fn -> [{:vn_0, 0}, {:vn_1, 1}, {:vn_2, 2}, {:vn_3, 3}] end,
+        read_roles: repair_roles(),
+        probe: probe
+      ]
+    end
+
+    test "lists the counted members whose node has no server, or one under another uid, sorted" do
+      test_pid = self()
+
+      registered = %{
+        a@h: %{vn_0: "ANY", vn_1: "U1a"},
+        b@h: %{vn_0: :undefined},
+        c@h: %{vn_0: "RUNNING"},
+        d@h: %{vn_1: "U1d"}
+      }
+
+      probe = fn node, vnode_ids ->
+        send(test_pid, {:probe, node, Enum.sort(vnode_ids)})
+        {:ok, Map.fetch!(registered, node)}
+      end
+
+      assert App.repair_plan_now([:a@h, :b@h, :c@h, :d@h], repair_seams(probe)) == [{:vn_0, :b@h}, {:vn_0, :c@h}]
+
+      # every member node is asked once, for all its vnodes
+      assert_received {:probe, :a@h, [:vn_0, :vn_1]}
+      assert_received {:probe, :b@h, [:vn_0]}
+      assert_received {:probe, :d@h, [:vn_1]}
+    end
+
+    test "a node that cannot be probed lists nothing, warned about once per reason" do
+      probe = fn
+        :b@h, _vnode_ids -> {:error, {:error, {:exception, :undef, [:stack]}}}
+        _node, vnode_ids -> {:ok, Map.new(vnode_ids, &{&1, :undefined})}
+      end
+
+      plan = fn -> App.repair_plan_now([:a@h, :b@h, :c@h, :d@h], repair_seams(probe)) end
+      log = capture_log(fn -> send(self(), {:plan, plan.()}) end)
+
+      assert_received {:plan, [{:vn_0, :a@h}, {:vn_0, :c@h}, {:vn_1, :a@h}, {:vn_1, :d@h}]}
+      assert log =~ "could not read the servers registered on node :b@h for the repair: :undef"
+      refute capture_log(fn -> plan.() end) =~ "could not read"
+    end
+
+    test "a probe that does not answer in time lists nothing for its node" do
+      probe = fn
+        :b@h, _vnode_ids -> Process.sleep(:infinity)
+        _node, vnode_ids -> {:ok, Map.new(vnode_ids, &{&1, :undefined})}
+      end
+
+      log = capture_log(fn -> send(self(), {:plan, App.repair_plan_now([:a@h, :b@h], repair_seams(probe))}) end)
+      assert_received {:plan, plan}
+      refute {:vn_0, :b@h} in plan
+      assert log =~ "node :b@h"
+    end
+
+    test "with the live probe, a node that is not connected lists nothing" do
+      seams = repair_seams(nil) |> Keyword.delete(:probe)
+      capture_log(fn -> assert App.repair_plan_now([:a@h], seams) == [] end)
+    end
+  end
+
   describe "live_rebalance_plan/6" do
     defp roles_from(placement) do
       fn id -> {:ok, placement |> Enum.find(&(elem(&1, 0) == id)) |> elem(2) |> voters()} end

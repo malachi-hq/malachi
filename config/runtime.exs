@@ -368,7 +368,13 @@ config :malachi,
   shutdown_grace_ms: parse_int.("MALACHI_SHUTDOWN_GRACE_MS", 5_000),
   auto_rebalance: System.get_env("MALACHI_AUTO_REBALANCE") == "true",
   auto_rebalance_interval_ms: parse_int.("MALACHI_AUTO_REBALANCE_INTERVAL_MS", 30_000),
-  auto_rebalance_stabilization: parse_int.("MALACHI_AUTO_REBALANCE_STABILIZATION", 3)
+  auto_rebalance_stabilization: parse_int.("MALACHI_AUTO_REBALANCE_STABILIZATION", 3),
+  # Repair of counted vnode members whose server is gone (on the lease holder, always on), and the sweep,
+  # on every node, of vnode servers running outside their group and of directories of replaced uids.
+  vnode_member_repair_interval_ms: parse_int.("MALACHI_VNODE_MEMBER_REPAIR_INTERVAL_MS", 10_000),
+  vnode_stray_sweep_enabled: System.get_env("MALACHI_VNODE_STRAY_SWEEP_ENABLED", "true") != "false",
+  vnode_stray_sweep_interval_ms: parse_int.("MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS", 60_000),
+  vnode_stray_dir_min_age_ms: parse_int.("MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS", 600_000)
 
 # Everything in this block is owned by config/test.exs when running tests. runtime.exs is evaluated after
 # the environment file, so setting any of it unconditionally would silently overwrite the test values,

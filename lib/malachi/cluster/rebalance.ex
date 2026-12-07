@@ -121,6 +121,51 @@ defmodule Malachi.Cluster.Rebalance do
     end
   end
 
+  @typedoc "A member to repair: `{vnode_id, node}`."
+  @type repair :: {atom(), node()}
+
+  @typedoc "What a repair pass did: the members repaired and the ones that failed, with their reason."
+  @type repair_report :: %{repaired: [repair()], failed: [{atom(), node(), term()}]}
+
+  @doc """
+  Repairs each member of `repairs` in order with `repair_member` (`VnodeMember.repair_member/4` through
+  `Malachi.Application.rebalance_member_op/4` in production), fenced by `lease` at `fence` like
+  `apply_plan/5`. Unlike a plan, a failed repair does not stop the others: each vnode's group is repaired
+  on its own, and one that cannot be (no quorum without the member, say) must not keep every other vnode
+  waiting. The pass stops only when the lease runs out.
+
+  Returns `{:ok, report}`, `{:error, {:lost_lease, report}}` with what was done before the lease ran out,
+  or `{:error, :not_leader}` when this node does not hold the lease at `fence` to begin with.
+  """
+  @spec apply_repairs([repair()], member_op(), lease(), non_neg_integer()) ::
+          {:ok, repair_report()} | {:error, {:lost_lease, repair_report()}} | {:error, :not_leader}
+  def apply_repairs(repairs, repair_member, lease, fence) do
+    budget = fenced_budget(lease, fence)
+
+    case budget.() do
+      {:ok, _remaining_ms} -> do_apply_repairs(repairs, repair_member, budget, %{repaired: [], failed: []})
+      :expired -> {:error, :not_leader}
+    end
+  end
+
+  defp do_apply_repairs([], _repair_member, _budget, report), do: {:ok, ordered(report)}
+
+  defp do_apply_repairs([{vnode_id, node} = repair | rest], repair_member, budget, report) do
+    case run_step(budget, fn -> repair_member.(vnode_id, node, budget) end) do
+      :ok ->
+        do_apply_repairs(rest, repair_member, budget, %{report | repaired: [repair | report.repaired]})
+
+      {:error, :lease_expired} ->
+        {:error, {:lost_lease, ordered(report)}}
+
+      {:error, reason} ->
+        do_apply_repairs(rest, repair_member, budget, %{report | failed: [{vnode_id, node, reason} | report.failed]})
+    end
+  end
+
+  defp ordered(%{repaired: repaired, failed: failed}),
+    do: %{repaired: Enum.reverse(repaired), failed: Enum.reverse(failed)}
+
   # The budget of a run that started under `fence`: a lease since lost, or since re-acquired under a new
   # fence, is expired for this run, which must not resume as if no other holder had acted in the gap.
   defp fenced_budget(lease, fence) do

@@ -13,6 +13,10 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
       held (wired to `LeaseHolder.lease_deadline/1`). `commit/1` takes the token before it computes the
       plan, and `Rebalance.apply_plan/5` runs that plan only under that same token, stopping at the first
       step where this node no longer holds it.
+    * `:repair_plan_fun` - `(-> [Rebalance.repair()])`, the counted members whose server is not the one
+      their group expects (wired to `Malachi.Application.repair_plan_now/2`; default: none);
+    * `:repair_member` - the `Malachi.Cluster.Rebalance` member op that repairs one
+      (`Malachi.Cluster.VnodeMember.repair_member/4`; default: none to run);
     * `:lease_work` - optional `Malachi.Cluster.LeaseWork` options (a test's own marker); in production the
       node's marker. A commit sends joins and leaves no store fences, so it runs as lease work
       (`Malachi.Cluster.LeaseWork.run/2`), lease read included, and the holder does not hand the lease back
@@ -22,6 +26,9 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   `commit/1` returns `Rebalance.apply_plan/5`'s result: `{:ok, applied}`, `{:error, {applied, failure}}`
   (with `{:lost_lease, step}` as the failure when the lease ran out mid-commit), or `{:error, :not_leader}`
   when this node does not hold the lease.
+
+  `repair/1` runs `Rebalance.apply_repairs/4` the same way, in this same process, so a repair never runs
+  while a commit does, and never against a plan's change half applied.
   """
 
   use GenServer
@@ -48,6 +55,17 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
           {:ok, [atom()]} | {:error, {[atom()], Rebalance.failure()}} | {:error, :not_leader}
   def commit(server), do: GenServer.call(server, :commit, :infinity)
 
+  @doc """
+  Repairs, under the lease, the counted members whose server is not the one their group expects
+  (`Rebalance.apply_repairs/4`), serialized with commits. Refuses with `{:error, :not_leader}` unless this
+  node holds the lease.
+  """
+  @spec repair(GenServer.server()) ::
+          {:ok, Rebalance.repair_report()}
+          | {:error, {:lost_lease, Rebalance.repair_report()}}
+          | {:error, :not_leader}
+  def repair(server), do: GenServer.call(server, :repair, :infinity)
+
   @impl true
   def init(opts) do
     state = %{
@@ -55,6 +73,8 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
       add_member: Keyword.fetch!(opts, :add_member),
       remove_member: Keyword.fetch!(opts, :remove_member),
       lease: Keyword.fetch!(opts, :lease),
+      repair_plan_fun: Keyword.get(opts, :repair_plan_fun, fn -> [] end),
+      repair_member: Keyword.get(opts, :repair_member, fn _vnode_id, _node, _budget -> :ok end),
       lease_work: Keyword.get(opts, :lease_work, [])
     }
 
@@ -69,6 +89,22 @@ defmodule Malachi.Cluster.RebalanceCoordinator do
   @impl true
   def handle_call(:commit, _from, state) do
     {:reply, LeaseWork.run(fn -> commit_plan(state) end, state.lease_work), state}
+  end
+
+  @impl true
+  def handle_call(:repair, _from, state) do
+    {:reply, LeaseWork.run(fn -> repair_members(state) end, state.lease_work), state}
+  end
+
+  defp repair_members(state) do
+    case state.lease.() do
+      # the repairs are fenced by the token read before they are listed, as a plan is
+      {:ok, fence, _remaining_ms} ->
+        Rebalance.apply_repairs(state.repair_plan_fun.(), state.repair_member, state.lease, fence)
+
+      :error ->
+        {:error, :not_leader}
+    end
   end
 
   defp commit_plan(state) do

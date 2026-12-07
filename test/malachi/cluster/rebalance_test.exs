@@ -228,4 +228,46 @@ defmodule Malachi.Cluster.RebalanceTest do
                {:error, :unregistered}
     end
   end
+
+  describe "apply_repairs/4" do
+    defp repairer(fails \\ %{}) do
+      test_pid = self()
+
+      fn vnode_id, node, _budget ->
+        send(test_pid, {:repair, vnode_id, node})
+        Map.get(fails, {vnode_id, node}, :ok)
+      end
+    end
+
+    test "repairs every member in order, and a failure does not stop the others" do
+      repairs = [{:vn_0, :a@h}, {:vn_1, :b@h}, {:vn_2, :c@h}]
+      op = repairer(%{{:vn_1, :b@h} => {:error, {:not_counted, :b@h}}})
+
+      assert Rebalance.apply_repairs(repairs, op, held(), 1) ==
+               {:ok, %{repaired: [{:vn_0, :a@h}, {:vn_2, :c@h}], failed: [{:vn_1, :b@h, {:not_counted, :b@h}}]}}
+
+      for {vnode_id, node} <- repairs, do: assert_received({:repair, ^vnode_id, ^node})
+    end
+
+    test "stops where the lease ran out, read before a repair or inside one" do
+      lease = lease_answering([{:ok, 1, 8_000}, {:ok, 1, 8_000}, :error])
+      repairs = [{:vn_0, :a@h}, {:vn_1, :b@h}]
+
+      assert Rebalance.apply_repairs(repairs, repairer(), lease, 1) ==
+               {:error, {:lost_lease, %{repaired: [{:vn_0, :a@h}], failed: []}}}
+
+      refute_received {:repair, :vn_1, _}
+
+      expired_inside = repairer(%{{:vn_0, :a@h} => {:error, :lease_expired}})
+
+      assert Rebalance.apply_repairs(repairs, expired_inside, held(), 1) ==
+               {:error, {:lost_lease, %{repaired: [], failed: []}}}
+    end
+
+    test "refuses to start without the lease at the fence given" do
+      assert Rebalance.apply_repairs([{:vn_0, :a@h}], repairer(), fn -> {:ok, 2, 8_000} end, 1) == {:error, :not_leader}
+      assert Rebalance.apply_repairs([{:vn_0, :a@h}], repairer(), fn -> :error end, 1) == {:error, :not_leader}
+      refute_received {:repair, _, _}
+    end
+  end
 end

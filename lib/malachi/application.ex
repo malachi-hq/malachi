@@ -61,6 +61,9 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Topology
   alias Malachi.Cluster.TopologyPublisher
   alias Malachi.Cluster.VnodeCoordinatorManager
+  alias Malachi.Cluster.VnodeMember
+  alias Malachi.Cluster.VnodeMemberRepair
+  alias Malachi.Cluster.VnodeStraySweeper
   alias Malachi.Config
   alias Malachi.Console.Endpoint
   alias Malachi.Console.HeaderDeadline
@@ -678,8 +681,38 @@ defmodule Malachi.Application do
       lease_holder_child(),
       rebalance_coordinator_child(nodes),
       split_coordinator_child(nodes),
-      reshard_coordinator_child()
+      reshard_coordinator_child(),
+      vnode_member_repair_child(),
+      vnode_stray_sweeper_child(nodes)
     ] ++ auto_rebalancer_children()
+  end
+
+  # Repairs, on the lease holder, the counted vnode members whose server is not the one their group
+  # expects, through the rebalance coordinator, which it must follow in the list.
+  defp vnode_member_repair_child do
+    opts = [
+      name: Malachi.LogVnodeMemberRepair,
+      repair_fun: fn -> RebalanceCoordinator.repair(@log_rebalance_coordinator) end,
+      leader?: fn -> LeaseHolder.leader?(@log_lease_holder) end,
+      interval: Application.get_env(:malachi, :vnode_member_repair_interval_ms, 10_000)
+    ]
+
+    %{id: Malachi.LogVnodeMemberRepair, start: {VnodeMemberRepair, :start_link, [opts]}}
+  end
+
+  # Clears, on this node, the vnode servers running outside their group and the directories of uids ra
+  # replaced. The group reads go through every configured node.
+  defp vnode_stray_sweeper_child(nodes) do
+    opts = [
+      name: Malachi.LogVnodeStraySweeper,
+      vnodes: fn -> Enum.map(current_vnode_configs(), fn {vnode_id, _token} -> vnode_id end) end,
+      peers: fn -> nodes end,
+      enabled?: fn -> Application.get_env(:malachi, :vnode_stray_sweep_enabled, true) end,
+      interval: Application.get_env(:malachi, :vnode_stray_sweep_interval_ms, 60_000),
+      min_dir_age_ms: Application.get_env(:malachi, :vnode_stray_dir_min_age_ms, 600_000)
+    ]
+
+    %{id: Malachi.LogVnodeStraySweeper, start: {VnodeStraySweeper, :start_link, [opts]}}
   end
 
   # The vnode-split coordinator (operator-driven, lease-gated): only the lease holder splits, one at a time.
@@ -969,6 +1002,8 @@ defmodule Malachi.Application do
       plan_fun: fn -> rebalance_plan_now(nodes, rf, place_opts) end,
       add_member: rebalance_member_op(nodes, &Rebalance.ra_add_member/4),
       remove_member: rebalance_member_op(nodes, &Rebalance.ra_remove_member/4),
+      repair_plan_fun: fn -> repair_plan_now(nodes) end,
+      repair_member: rebalance_member_op(nodes, &VnodeMember.repair_member/4),
       lease: fn -> LeaseHolder.lease_deadline(@log_lease_holder) end
     ]
 
@@ -1011,6 +1046,105 @@ defmodule Malachi.Application do
         {:error, _reason} = error -> error
       end
     end
+  end
+
+  # How long the repair waits on one node for the uids its vnode servers are registered under: a local
+  # read there, so far below a repair tick.
+  @repair_probe_timeout_ms 3_000
+
+  @doc """
+  The counted vnode members to repair (`Malachi.Cluster.Rebalance.apply_repairs/4`): every member a
+  vnode's group counts, as a voter or as promotable, whose node has no server registered for that vnode,
+  or one registered under another uid than the group's. Sorted by vnode and node, so the order of the
+  repairs is stable from one pass to the next.
+
+  Each vnode's roles are read through `nodes`, the live ones first (`rebalance_members_of/2`); a vnode
+  whose roles cannot be read, or whose role for a member is unknown, lists nothing for that member. Then
+  every member node is asked once for all its vnodes (`Malachi.Cluster.VnodeMember.registered_uids/2`, a
+  local read there), at once and bounded; a node that does not answer, cut off or still on an older
+  release, lists nothing this pass and is logged. Nothing here changes anything: the repair itself reads
+  the member's role again, settled, before it acts.
+
+  Seams, defaulting to the live cluster: `:alive`, `:configs` and `:read_roles` as on
+  `rebalance_plan_now/4`, and `:probe` (`(node, [vnode_id]) -> {:ok, %{vnode_id => uid | :undefined}} |
+  {:error, reason}`).
+  """
+  @spec repair_plan_now([node()], keyword()) :: [Rebalance.repair()]
+  def repair_plan_now(nodes, seams \\ []) do
+    alive = Keyword.get(seams, :alive, &alive_nodes/0).()
+    configs = Keyword.get(seams, :configs, &current_vnode_configs/0).()
+    probe = Keyword.get(seams, :probe, &probe_registered_uids/2)
+
+    members_of =
+      rebalance_members_of(alive_first(nodes, alive), Keyword.get(seams, :read_roles, &Rebalance.member_roles(&1, &2)))
+
+    counted =
+      for {vnode_id, _token} <- configs,
+          {:ok, roles} <- [members_of.(vnode_id)],
+          {node, %{membership: membership, uid: uid}} <- roles,
+          membership in [:voter, :promotable],
+          do: {vnode_id, node, uid}
+
+    registered = registered_by_node(counted, probe)
+
+    counted
+    |> Enum.filter(fn {vnode_id, node, uid} ->
+      case registered do
+        %{^node => %{^vnode_id => found}} -> not_expected_server?(found, uid)
+        _unprobed -> false
+      end
+    end)
+    |> Enum.map(fn {vnode_id, node, _uid} -> {vnode_id, node} end)
+    |> Enum.sort()
+  end
+
+  # Nothing registered, or registered under another uid than the group's; an initial member (no uid in
+  # the group) accepts any.
+  defp not_expected_server?(:undefined, _uid), do: true
+  defp not_expected_server?(_found, nil), do: false
+  defp not_expected_server?(found, uid), do: found != uid
+
+  defp registered_by_node(counted, probe) do
+    by_node = Enum.group_by(counted, fn {_vnode_id, node, _uid} -> node end, fn {vnode_id, _node, _uid} -> vnode_id end)
+
+    by_node
+    |> Task.async_stream(fn {node, vnode_ids} -> {node, probe.(node, vnode_ids)} end,
+      timeout: @repair_probe_timeout_ms + 1_000,
+      on_timeout: :kill_task
+    )
+    |> Enum.zip(Map.keys(by_node))
+    |> Enum.reduce({%{}, %{}}, fn
+      {{:ok, {node, {:ok, uids}}}, _node}, {registered, failed} -> {Map.put(registered, node, uids), failed}
+      {answer, node}, {registered, failed} -> {registered, Map.put(failed, node, probe_failure(answer))}
+    end)
+    |> warn_probe_failures()
+  end
+
+  # What a probe failed with, without what changes from one failure to the next (a stack trace).
+  defp probe_failure({:ok, {_node, {:error, {:error, {:exception, reason, _stack}}}}}), do: reason
+  defp probe_failure({:ok, {_node, {:error, reason}}}), do: reason
+  defp probe_failure(other), do: other
+
+  # A node that cannot be probed (down, cut off, or still on a release without the probe) is warned about
+  # once per reason, not on every pass: the failures of the last pass are kept in the dictionary of the
+  # process running the passes, the rebalance coordinator.
+  @repair_probe_failures {__MODULE__, :repair_probe_failures}
+
+  defp warn_probe_failures({registered, failed}) do
+    previous = Process.get(@repair_probe_failures, %{})
+
+    for {node, reason} <- failed, Map.get(previous, node) != reason do
+      Logger.warning(I18n.t(:vnode_member_repair_probe_failed, node: inspect(node), reason: inspect(reason)))
+    end
+
+    Process.put(@repair_probe_failures, failed)
+    registered
+  end
+
+  defp probe_registered_uids(node, vnode_ids) do
+    {:ok, :erpc.call(node, VnodeMember, :registered_uids, [vnode_ids], @repair_probe_timeout_ms)}
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   @doc """

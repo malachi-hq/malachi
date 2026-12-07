@@ -104,4 +104,49 @@ defmodule Malachi.Cluster.RebalanceCoordinatorTest do
     assert :atomics.get(ref, 1) == 0
     refute LeaseWork.release_allowed?(ref: ref)
   end
+
+  describe "repair/1" do
+    defp repairing(opts) do
+      test_pid = self()
+
+      start(
+        [
+          repair_plan_fun: fn -> send(test_pid, :listed) && [{:vn_0, :c@h}, {:vn_1, :d@h}] end,
+          repair_member: fn vnode_id, node, _budget -> send(test_pid, {:repair, vnode_id, node}) && :ok end
+        ] ++ opts
+      )
+    end
+
+    test "repairs each listed member under the lease" do
+      assert Coordinator.repair(repairing([])) == {:ok, %{repaired: [{:vn_0, :c@h}, {:vn_1, :d@h}], failed: []}}
+      assert_received {:repair, :vn_0, :c@h}
+      assert_received {:repair, :vn_1, :d@h}
+    end
+
+    test "refuses, without listing anything, when this node does not hold the lease" do
+      assert Coordinator.repair(repairing(lease: fn -> :error end)) == {:error, :not_leader}
+      refute_received :listed
+      refute_received {:repair, _, _}
+    end
+
+    test "runs as lease work, like a commit" do
+      key = {__MODULE__, make_ref()}
+      on_exit(fn -> :persistent_term.erase(key) end)
+      ref = LeaseWork.init(key: key)
+      test_pid = self()
+
+      lease = fn ->
+        send(test_pid, {:in_flight_at_lease_read, :atomics.get(ref, 1)})
+        {:ok, 1, 8_000}
+      end
+
+      assert {:ok, _report} = Coordinator.repair(repairing(lease: lease, lease_work: [ref: ref]))
+      assert_received {:in_flight_at_lease_read, 1}
+      assert :atomics.get(ref, 1) == 0
+    end
+
+    test "with no repair seams, has nothing to repair" do
+      assert Coordinator.repair(start([])) == {:ok, %{repaired: [], failed: []}}
+    end
+  end
 end

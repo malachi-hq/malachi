@@ -920,4 +920,304 @@ defmodule Malachi.Cluster.VnodeMemberTest do
       refute_received {:leave, _, _}
     end
   end
+
+  describe "start_local_member/7, the modes that remove a stray server" do
+    defp stray_ra(registered, metrics, overrides \\ []) do
+      test_pid = self()
+
+      [
+        uid_of: fn :vn_0 -> registered end,
+        stop: fn :default, server_id ->
+          send(test_pid, {:stop, server_id})
+          :ok
+        end,
+        force_delete: fn :default, server_id, timeout ->
+          send(test_pid, {:force_delete, server_id, timeout})
+          :ok
+        end,
+        key_metrics: fn @d -> metrics end
+      ]
+      |> Keyword.merge(overrides)
+    end
+
+    defp stray(mode, expected, ra), do: VnodeMember.start_local_member(mode, @d, expected, nil, [], 700, ra)
+
+    test "stop_uncounted stops the server registered under the expected uid and keeps it registered" do
+      assert stray(:stop_uncounted, "OLD", stray_ra("OLD", %{state: :follower, membership: :voter})) ==
+               {:stopped, "OLD"}
+
+      assert_received {:stop, @d}
+      refute_received {:force_delete, _, _}
+    end
+
+    test "delete_uncounted deletes only a stopped server, within the timeout given" do
+      assert stray(:delete_uncounted, "OLD", stray_ra("OLD", %{state: :noproc})) == {:deleted, "OLD"}
+      assert_received {:force_delete, @d, 700}
+
+      running = %{state: :follower, membership: :promotable}
+
+      assert stray(:delete_uncounted, "OLD", stray_ra("OLD", running)) ==
+               {:other, "OLD", {:running, :promotable}}
+
+      refute_received {:force_delete, _, _}
+    end
+
+    test "neither mode touches a server registered under another uid, nor answers for an unregistered name" do
+      for mode <- [:stop_uncounted, :delete_uncounted] do
+        assert stray(mode, "OLD", stray_ra("NEW", %{state: :noproc})) == {:other, "NEW", :stopped}
+        assert stray(mode, "OLD", stray_ra(:undefined, %{state: :noproc})) == {:error, :unregistered}
+      end
+
+      refute_received {:stop, _}
+      refute_received {:force_delete, _, _}
+    end
+
+    test "a failed stop or delete is its error" do
+      for answer <- [{:error, :system_not_started}, :unexpected] do
+        expected = if answer == :unexpected, do: {:error, :unexpected}, else: answer
+        assert stray(:stop_uncounted, "OLD", stray_ra("OLD", %{}, stop: fn _, _ -> answer end)) == expected
+
+        deleting = stray_ra("OLD", %{state: :noproc}, force_delete: fn _, _, _ -> answer end)
+        assert stray(:delete_uncounted, "OLD", deleting) == expected
+      end
+
+      exiting = stray_ra("OLD", %{}, stop: fn _, _ -> exit(:noproc) end)
+      assert stray(:stop_uncounted, "OLD", exiting) == {:error, {:exit, :noproc}}
+    end
+  end
+
+  describe "start_local_member/7, the lock on the vnode's name" do
+    test "reads and acts on the registration while holding the lock on the name" do
+      test_pid = self()
+
+      uid_of = fn :vn_0 ->
+        other = spawn(fn -> :ok end)
+        send(test_pid, {:lock_free?, :global.set_lock({{VnodeMember, :vn_0}, other}, [node()], 0)})
+        :undefined
+      end
+
+      assert VnodeMember.start_local_member(:resume_only, @d, nil, nil, [], 700, uid_of: uid_of) ==
+               {:error, :unregistered}
+
+      assert_received {:lock_free?, false}
+    end
+
+    test "answers member_busy when the lock cannot be taken, and does nothing" do
+      ra = [lock: fn :vn_0, _fun -> :aborted end, uid_of: fn _ -> flunk("read without the lock") end]
+      assert VnodeMember.start_local_member(:delete_uncounted, @d, "OLD", nil, [], 700, ra) == {:error, :member_busy}
+    end
+  end
+
+  describe "repair_member/4" do
+    defp repair(opts), do: VnodeMember.repair_member(:vn_0, :d@h, [:a@h, :b@h], seams(opts))
+
+    test "a counted voter with no server registered is demoted under a fresh uid, created, and promoted" do
+      opts = [
+        reads: [{:voter, "U1"}, {:voter, "U1"}, {:voter, "NEW1"}],
+        starts: [{:error, :unregistered}, {:created, "NEW1"}]
+      ]
+
+      assert repair(opts) == :ok
+      calls = seam_calls()
+      assert joins_made(calls) == [promotable("NEW1")]
+
+      assert [[:resume_only, @d, "U1", nil, _ids1, _t1], [:resume_or_create, @d, "NEW1", "NEW1", _ids2, _t2]] =
+               starts_made(calls)
+
+      # the join comes after the settled read and before the server is created
+      assert [{:barrier, _, _, _}, {:start, _, _, _, [:resume_only | _], _}, {:join, _, _, _} | _] = calls
+    end
+
+    test "a counted initial voter (no uid) with no server registered is demoted the same way" do
+      opts = [
+        reads: [{:voter, nil}, {:voter, nil}, {:voter, "NEW1"}],
+        starts: [{:error, :unregistered}, {:created, "NEW1"}]
+      ]
+
+      assert repair(opts) == :ok
+      assert joins_made(seam_calls()) == [promotable("NEW1")]
+    end
+
+    test "a counted voter whose server runs under another uid is announced under that uid and promoted" do
+      opts = [
+        reads: [{:voter, "U1"}, {:voter, "U1"}, {:voter, "RUN"}],
+        starts: [{:other, "RUN", {:running, :promotable}}]
+      ]
+
+      assert repair(opts) == :ok
+      assert joins_made(seam_calls()) == [promotable("RUN")]
+    end
+
+    test "a counted voter whose server is the group's needs nothing: it is resumed, nothing is joined" do
+      assert repair(reads: [{:voter, "U1"}], starts: [{:resumed, "U1"}]) == :ok
+      assert joins_made(seam_calls()) == []
+    end
+
+    test "a promotable member is repaired as an add repairs it" do
+      opts = [
+        reads: [{:promotable, "P1"}, {:promotable, "P1"}, {:voter, "NEW1"}],
+        starts: [{:error, :unregistered}, {:created, "NEW1"}]
+      ]
+
+      assert repair(opts) == :ok
+      assert joins_made(seam_calls()) == [promotable("NEW1")]
+    end
+
+    test "a member the group no longer counts is never joined back" do
+      assert repair(reads: [nil]) == {:error, {:not_counted, :d@h}}
+      calls = seam_calls()
+      assert joins_made(calls) == []
+      assert starts_made(calls) == []
+    end
+
+    test "a role that changes or does not settle stops the repair before anything is sent" do
+      assert repair(reads: [{:voter, "U1"}, nil]) == {:error, {:membership_changed, :d@h}}
+      assert repair(reads: [{:voter, "U1"}], barriers: [{:from, :b@h}]) == {:error, {:membership_unsettled, :d@h}}
+      assert repair(reads: [{:non_voter, nil}]) == {:error, {:membership_unknown, :d@h}}
+      calls = seam_calls()
+      assert joins_made(calls) == []
+      assert starts_made(calls) == []
+    end
+
+    test "an unreadable group and a failed start are their errors" do
+      assert repair(reads: [{:error, :noproc}]) == {:error, :noproc}
+      assert repair(reads: [{:voter, "U1"}], starts: [{:error, :enoent}]) == {:error, :enoent}
+      assert joins_made(seam_calls()) == []
+    end
+  end
+
+  describe "remove_uncounted/4 (on the stray server's own node)" do
+    # The leader's answer with voters `a` and `b`, and this node in `role`: nil (absent) or {membership, uid}.
+    defp local_view({:error, _reason} = error), do: error
+
+    defp local_view(role) do
+      me = {:vn_0, node()}
+      peers = %{{:vn_0, :a@h} => %{next_index: 9, status: :normal, voter_status: %{membership: :voter}}}
+
+      peers =
+        case role do
+          nil -> peers
+          {membership, uid} -> Map.put(peers, me, %{next_index: 9, voter_status: %{membership: membership, uid: uid}})
+        end
+
+      {:ok, peers, {:vn_0, :a@h}}
+    end
+
+    defp remove(views, starts) do
+      test_pid = self()
+      views = script(views)
+      starts = script(starts)
+
+      VnodeMember.remove_uncounted(:vn_0, "OLD", [:a@h],
+        members_info: fn _server_id, _timeout -> local_view(views.()) end,
+        query: fn leader, _query, _timeout -> {:ok, true, leader} end,
+        erpc: fn node, module, fun, args, _timeout ->
+          send(test_pid, {:local, node, module, fun, args})
+          starts.()
+        end,
+        poll_ms: 1,
+        budget: fn -> {:ok, 300} end
+      )
+    end
+
+    defp modes_sent do
+      {:messages, messages} = Process.info(self(), :messages)
+      for {:local, _node, _module, :start_local_member, [mode | _]} <- messages, do: mode
+    end
+
+    test "stops, reads again, and deletes a server the group does not count" do
+      assert remove([nil], [{:stopped, "OLD"}, {:deleted, "OLD"}]) == :ok
+      assert modes_sent() == [:stop_uncounted, :delete_uncounted]
+
+      assert_received {:local, node, Malachi.Cluster.Rebalance, :start_local_member,
+                       [:stop_uncounted, {:vn_0, node}, "OLD" | _]}
+
+      assert node == node()
+    end
+
+    test "a server announced again under another uid as promotable is not counted, and is removed" do
+      assert remove([{:promotable, "NEW"}], [{:stopped, "OLD"}, {:deleted, "OLD"}]) == :ok
+    end
+
+    test "a server the group counts is left alone" do
+      for role <- [{:voter, "OLD"}, {:voter, nil}, {:promotable, "OLD"}] do
+        assert remove([role], []) == {:error, {:stale_server, node()}}
+      end
+
+      assert modes_sent() == []
+    end
+
+    test "a join of its uid seen after the stop keeps it, stopped, and nothing is deleted" do
+      assert remove([nil, nil, {:promotable, "OLD"}], [{:stopped, "OLD"}]) == {:error, {:stale_server, node()}}
+      assert modes_sent() == [:stop_uncounted]
+    end
+
+    test "an unexpected answer on this node stops the removal" do
+      assert remove([nil], [{:other, "NEW", :stopped}]) ==
+               {:error, {:unexpected_answer, {:other, "NEW", :stopped}}}
+
+      assert remove([nil], [{:error, :member_busy}]) == {:error, :member_busy}
+    end
+
+    test "no settled read within the budget deletes nothing" do
+      assert remove([{:error, :noproc}], []) == {:error, :membership_unconfirmed}
+      assert modes_sent() == []
+    end
+  end
+
+  describe "registered_uids/2" do
+    test "answers each vnode's registered uid on this node, or :undefined" do
+      uid_of = fn
+        :vn_0 -> "U0"
+        :vn_1 -> :undefined
+      end
+
+      assert VnodeMember.registered_uids([:vn_0, :vn_1], uid_of: uid_of) == %{vn_0: "U0", vn_1: :undefined}
+    end
+  end
+
+  describe "remove_replaced_dir/4" do
+    defp dir_ra(current, old_pid, overrides \\ []) do
+      test_pid = self()
+
+      [
+        uid_of: fn :vn_0 -> current end,
+        where_is: fn "OLD" -> old_pid end,
+        rm_rf: fn dir ->
+          send(test_pid, {:rm_rf, dir})
+          {:ok, [dir]}
+        end
+      ]
+      |> Keyword.merge(overrides)
+    end
+
+    test "removes the directory of a uid whose name is now registered under another uid, with none running" do
+      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", dir_ra("NEW", :undefined)) == :ok
+      assert_received {:rm_rf, "/ra/OLD"}
+
+      # ra keeps the replaced uid's entry, with the pid it last ran under, until it restarts
+      dead = spawn(fn -> :ok end)
+      ref = Process.monitor(dead)
+      assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
+      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", dir_ra("NEW", dead)) == :ok
+    end
+
+    test "keeps it while the name is unregistered, still the old uid's, or a server runs under the old uid" do
+      for {current, old_pid} <- [{:undefined, :undefined}, {"OLD", :undefined}, {"NEW", self()}] do
+        assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", dir_ra(current, old_pid)) ==
+                 {:error, :not_replaced}
+      end
+
+      refute_received {:rm_rf, _}
+    end
+
+    test "a failed removal is its error, and a busy name removes nothing" do
+      failing = dir_ra("NEW", :undefined, rm_rf: fn dir -> {:error, :eacces, dir} end)
+      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", failing) == {:error, :eacces}
+
+      busy = dir_ra("NEW", :undefined, lock: fn :vn_0, _fun -> :aborted end)
+      assert VnodeMember.remove_replaced_dir(:vn_0, "OLD", "/ra/OLD", busy) == {:error, :member_busy}
+      refute_received {:rm_rf, _}
+    end
+  end
 end
