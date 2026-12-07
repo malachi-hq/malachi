@@ -1,5 +1,6 @@
 defmodule Malachi.Auth.JwtValidatorTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Malachi.Auth.JwtValidator
   alias Malachi.Test.JwtFixtures
@@ -50,6 +51,59 @@ defmodule Malachi.Auth.JwtValidatorTest do
     end
   end
 
+  # A token whose `exp` is present but not an integer has no usable expiry. It is rejected as
+  # `:missing_expiry` whether joken refuses the value itself (a non-number, or a number in the past) or lets
+  # it through to the validator's own integer check (a float in the future). `iss` and `aud` stay valid so
+  # the reason cannot depend on which claim is checked first.
+  describe "validate/2, malformed exp" do
+    for {label, exp} <- [
+          {"a numeric string", "9999999999"},
+          {"a word", "soon"},
+          {"null", nil},
+          {"a boolean", true},
+          {"an object", %{}},
+          {"an array", []},
+          {"an empty string", ""}
+        ] do
+      test "rejects an exp that is #{label} as :missing_expiry", %{sign: sign, config: config, claims: claims} do
+        token = JwtFixtures.sign(sign, %{claims | "exp" => unquote(Macro.escape(exp))})
+        assert {:error, :missing_expiry} = JwtValidator.validate(token, config)
+      end
+    end
+
+    test "rejects a float exp in the future as :missing_expiry", %{sign: sign, config: config, claims: claims, now: now} do
+      token = JwtFixtures.sign(sign, %{claims | "exp" => now + 300.5})
+      assert {:error, :missing_expiry} = JwtValidator.validate(token, config)
+    end
+
+    test "rejects a float exp in the past as :missing_expiry", %{sign: sign, config: config, claims: claims, now: now} do
+      token = JwtFixtures.sign(sign, %{claims | "exp" => now - 10.5})
+      assert {:error, :missing_expiry} = JwtValidator.validate(token, config)
+    end
+
+    test "still reports an integer exp in the past as :token_expired", %{
+      sign: sign,
+      config: config,
+      claims: claims,
+      now: now
+    } do
+      token = JwtFixtures.sign(sign, %{claims | "exp" => now - 1})
+      assert {:error, :token_expired} = JwtValidator.validate(token, config)
+    end
+
+    property "rejects any non-integer JSON value as exp with :missing_expiry", %{
+      sign: sign,
+      config: config,
+      claims: claims,
+      now: now
+    } do
+      check all(exp <- non_integer_json(now), max_runs: 50) do
+        token = JwtFixtures.sign(sign, %{claims | "exp" => exp})
+        assert {:error, :missing_expiry} = JwtValidator.validate(token, config)
+      end
+    end
+  end
+
   describe "validate/2, signature attacks (security-critical)" do
     test "rejects a token signed by a different key", %{config: config, claims: claims} do
       {other_sign, _} = JwtFixtures.rs256_keypair()
@@ -97,5 +151,22 @@ defmodule Malachi.Auth.JwtValidatorTest do
       assert {:error, :missing_identity_claim} = JwtValidator.identity(%{}, "sub")
       assert {:error, :missing_identity_claim} = JwtValidator.identity(%{"sub" => 123}, "sub")
     end
+  end
+
+  # Every JSON value except an integer: strings (numeric ones included), floats on both sides of the clock,
+  # booleans, null, arrays and objects. The floats come in two bounded branches around `now`, because an
+  # unbounded float() rarely reaches the current Unix time within 50 runs, and only a future float gets past
+  # joken to the validator's own integer check.
+  defp non_integer_json(now) do
+    one_of([
+      string(:printable, max_length: 20),
+      map(integer(), &Integer.to_string/1),
+      float(min: now + 1),
+      float(max: now - 1),
+      boolean(),
+      constant(nil),
+      list_of(integer(), max_length: 3),
+      map_of(string(:alphanumeric, max_length: 5), integer(), max_length: 2)
+    ])
   end
 end

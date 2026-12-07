@@ -63,6 +63,12 @@ defmodule Malachi.Auth.JwtProviderTest do
     assert {:error, :invalid_signature} = JwtProvider.authenticate(forged, context)
   end
 
+  test "a token with a non-integer exp passes through as :missing_expiry, not :token_expired", ctx do
+    context = Map.put(ctx.context, :lookup, lookup(%{"alice" => [:produce]}))
+    token = JwtFixtures.sign(ctx.sign, %{ctx.claims | "exp" => "9999999999"})
+    assert {:error, :missing_expiry} = JwtProvider.authenticate(token, context)
+  end
+
   test "a user-store error is passed through (not masked as unknown_identity)", ctx do
     token = JwtFixtures.sign(ctx.sign, ctx.claims)
     context = Map.put(ctx.context, :lookup, fn _username -> {:error, :timeout} end)
