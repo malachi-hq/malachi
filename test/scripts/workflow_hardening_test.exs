@@ -11,7 +11,8 @@ defmodule WorkflowHardeningTest do
 
   @harden_runner "step-security/harden-runner"
 
-  defp workflow_files, do: Path.wildcard(Path.join(@workflows, "*.yml"))
+  # GitHub runs both extensions, so a workflow named .yaml must not escape every check below.
+  defp workflow_files, do: Path.wildcard(Path.join(@workflows, "*.{yml,yaml}"))
   defp read(file), do: File.read!(Path.join(@workflows, file))
 
   # Every job's `steps:` key sits at four spaces. The step that follows it is the job's first step.
