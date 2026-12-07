@@ -107,6 +107,56 @@ defmodule WorkflowHardeningTest do
     end
   end
 
+  # A `uses:` key, as a step (`- uses:` or `uses:` under a named step) or as a job's reusable workflow.
+  @uses_key ~r/^\s*(?:- )?uses:\s*/
+  @sha_pinned ~r/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]+@[0-9a-f]{40}\z/
+
+  # A tag or a branch moves under the same name, so only a full commit SHA fixes what runs. A `./` reference is an
+  # action or reusable workflow of this repository, read at the commit being run, so it needs no pin. Anything
+  # else (a tag, a branch, a short or uppercase SHA, a `docker://` image by tag, no ref at all) is not pinned.
+  defp pinned_by_sha?(line) do
+    [value | _] = line |> String.replace(@uses_key, "", global: false) |> String.split(~r/\s/, parts: 2)
+    String.starts_with?(value, "./") or value =~ @sha_pinned
+  end
+
+  describe "Action pins" do
+    test "every action in every workflow is pinned by a full commit SHA" do
+      for file <- workflow_files(),
+          {line, n} <- file |> File.read!() |> String.split("\n") |> Enum.with_index(1),
+          line =~ @uses_key do
+        assert pinned_by_sha?(line),
+               "#{Path.basename(file)}:#{n} is not pinned by a full commit SHA: #{String.trim(line)}"
+      end
+    end
+
+    test "the pin check accepts a full SHA and a local reference, and refuses every movable ref" do
+      sha = String.duplicate("0123456789", 4)
+
+      for line <- [
+            "        uses: actions/checkout@#{sha} # v7.0.1",
+            "        uses: actions/checkout@#{sha}",
+            "      - uses: github/codeql-action/upload-sarif@#{sha} # v4.39.5",
+            "        uses: ./.github/actions/setup",
+            "    uses: ./.github/workflows/reusable.yml"
+          ] do
+        assert pinned_by_sha?(line), "refused: #{line}"
+      end
+
+      for line <- [
+            "        uses: actions/dependency-review-action@v5",
+            "        uses: actions/checkout@main",
+            "        uses: actions/checkout@#{String.slice(sha, 0, 39)}",
+            "        uses: actions/checkout@#{sha}0",
+            "        uses: actions/checkout@#{String.upcase("abcdef" <> String.slice(sha, 6, 34))}",
+            "        uses: docker://alpine:3",
+            "        uses: actions/checkout",
+            "        uses: checkout@#{sha}"
+          ] do
+        refute pinned_by_sha?(line), "accepted: #{line}"
+      end
+    end
+  end
+
   describe "OpenSSF Scorecard workflow" do
     setup do
       %{text: read("scorecard.yml")}
