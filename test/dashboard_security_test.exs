@@ -656,7 +656,7 @@ defmodule Malachi.DashboardSecurityTest do
   # The preflight is held to the same rule as every other dashboard response: exactly the set
   # SecurityHeaders.headers/3 builds for its path and origin, CORS included once, nothing else. Comparing with
   # headers/3 alone would let a broken headers/3 pass on both sides, so each case also pins the base headers
-  # by value (assert_base_security_headers/1).
+  # by value (assert_base_security_headers/2).
   describe "CORS preflight" do
     setup :pin_security_header_env
 
@@ -668,8 +668,8 @@ defmodule Malachi.DashboardSecurityTest do
       {"a whitelisted origin on /stream", true, ["https://a.example", "https://b.example"], "/stream",
        "https://a.example", "https://a.example", true},
       # Without Vary a cache could replay this denial to the whitelisted origin.
-      {"an origin outside the whitelist", true, ["https://allowed.example"], "/metrics", "https://evil.example",
-       nil, true},
+      {"an origin outside the whitelist", true, ["https://allowed.example"], "/metrics", "https://evil.example", nil,
+       true},
       {"the wildcard whitelist", true, ["*"], "/metrics", "https://anything.example", "*", false},
       {"a non-CORS path", true, ["https://example.com"], "/", "https://example.com", nil, false},
       {"the asterisk-form target", true, ["*"], "*", "https://example.com", nil, false}
@@ -699,6 +699,31 @@ defmodule Malachi.DashboardSecurityTest do
       assert response.status == 204
       assert {"content-security-policy", csp} in response.headers
       assert response.headers == SecurityHeaders.headers("/metrics", "https://example.com")
+    end
+  end
+
+  describe "security headers on the logo" do
+    setup :pin_security_header_env
+
+    test "GET /logo.svg carries the dashboard header set around its own three" do
+      logo = File.read!(Path.join(:code.priv_dir(:malachi), "static/logo.svg"))
+      {:ok, socket} = DashboardHelper.connect()
+      :ok = DashboardHelper.send_request(socket, :GET, "/logo.svg")
+      {:ok, response} = DashboardHelper.recv_framed(socket)
+      :gen_tcp.close(socket)
+
+      assert response.status == 200
+      assert response.body == logo
+      assert response.trailing == ""
+
+      own = [
+        {"content-type", "image/svg+xml; charset=utf-8"},
+        {"cache-control", "public, max-age=86400"},
+        {"content-length", Integer.to_string(byte_size(logo))}
+      ]
+
+      assert Enum.sort(response.headers) == Enum.sort(SecurityHeaders.headers("/logo.svg") ++ own)
+      assert_base_security_headers(response.headers, Enum.map(own, &elem(&1, 0)))
     end
   end
 
@@ -1354,9 +1379,10 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   # The headers every dashboard response carries, by value, with the environment pin_security_header_env/1
-  # sets: four fixed guards, the deny-all Permissions-Policy and the default CSP, no HSTS, each name once,
-  # and no Content-Length (a 204 must not send one; a response with a body gets its own from send_response).
-  defp assert_base_security_headers(headers) do
+  # sets: four fixed guards, the deny-all Permissions-Policy and the default CSP, no HSTS, and each name once.
+  # `own` names the headers the response sets itself (Content-Type, Content-Length and the like), which are
+  # left out of the count of six.
+  defp assert_base_security_headers(headers, own \\ []) do
     names = Enum.map(headers, &elem(&1, 0))
     assert names == Enum.uniq(names), "a header is repeated: #{inspect(names)}"
 
@@ -1368,7 +1394,7 @@ defmodule Malachi.DashboardSecurityTest do
     assert List.keymember?(headers, "permissions-policy", 0)
     refute List.keymember?(headers, "strict-transport-security", 0)
 
-    security = Enum.reject(names, &(String.starts_with?(&1, "access-control-") or &1 in ["vary", "content-length"]))
+    security = Enum.reject(names, &(String.starts_with?(&1, "access-control-") or &1 in ["vary" | own]))
     assert length(security) == 6, "expected the 6 security headers, got #{inspect(security)}"
   end
 

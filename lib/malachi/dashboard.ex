@@ -682,10 +682,9 @@ defmodule Malachi.Dashboard do
     send_response(socket, status, [{"Content-Type", "application/json"}], Jason.encode!(body_map), "/users")
   end
 
-  # Apart from the two senders named below, every response with a non-empty body is framed here, the dashboard
-  # assets included, so the Content-Length a client reads is the size of exactly the bytes that follow the
-  # blank line. Callers never pass Content-Length: this function owns it. The two are serve_logo/1, which
-  # frames its own static file and sends no security headers, and serve_sse/2, which sends a security-headed
+  # Apart from serve_sse/2, every response with a non-empty body is framed here, the dashboard assets and the
+  # logo included, so the Content-Length a client reads is the size of exactly the bytes that follow the
+  # blank line. Callers never pass Content-Length: this function owns it. serve_sse/2 sends a security-headed
   # head with no Content-Length and then an event stream that the closing connection ends.
   # serve_cors_preflight/3 has no body at all: its 204 head goes through add_security_headers/3 directly and
   # carries no Content-Length, which a 204 must not send.
@@ -983,16 +982,16 @@ defmodule Malachi.Dashboard do
     send_response(socket, "200 OK", headers, body, path)
   end
 
+  # Framed by send_response/6 like the other static files, so the logo carries the security headers too. An SVG
+  # renders as a document when opened directly, which is where the CSP and nosniff apply; inside the pages'
+  # <img> and favicon links they change nothing.
   defp serve_logo(socket) do
     logo_path = Path.join(:code.priv_dir(:malachi), "static/logo.svg")
 
     case File.read(logo_path) do
       {:ok, data} ->
-        header =
-          "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml; charset=utf-8\r\nContent-Length: #{byte_size(data)}\r\nCache-Control: public, max-age=86400\r\n\r\n"
-
-        :gen_tcp.send(socket, [header, data])
-        :gen_tcp.close(socket)
+        headers = [{"Content-Type", "image/svg+xml; charset=utf-8"}, {"Cache-Control", "public, max-age=86400"}]
+        send_response(socket, "200 OK", headers, data, "/logo.svg")
 
       {:error, _} ->
         serve_404(socket)
