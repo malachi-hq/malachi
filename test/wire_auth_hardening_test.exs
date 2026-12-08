@@ -195,10 +195,8 @@ defmodule Malachi.WireAuthHardeningTest do
       assert {true, _session} = token_login(jwt)
       assert {false, "invalid_credentials"} = token_login("not.a.jwt")
       assert login(username, @password) == :ok
-      # The bucket is spent: the token that logged in a moment ago is refused now, and so is a password. The
-      # token path names every refusal past its feature gate `invalid_credentials`, the limit included, so
-      # the refusal is what is asserted here, and the password's answer shows which limit refused it.
-      assert {false, _refused} = token_login(jwt)
+      # the bucket is spent: the token that logged in a moment ago is refused now, by the limit, and so is a password
+      assert {false, "rate_limit_exceeded"} = token_login(jwt)
       assert login(username, @password) == {:error, "rate_limit_exceeded"}
     end
   end

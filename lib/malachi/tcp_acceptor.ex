@@ -448,7 +448,11 @@ defmodule Malachi.TCPAcceptor do
 
   # A token-validation or identity-mapping failure collapses to :invalid_credentials so we never reveal why a
   # token was rejected or which identities exist; config/protocol errors (feature off, misconfigured) surface.
-  defp oidc_client_error(reason) when reason in [:oidc_auth_disabled, :oidc_misconfigured], do: reason
+  # The rate limit is no secret about the token either: it names itself, as on the password and mTLS paths,
+  # so a client knows to back off.
+  defp oidc_client_error(reason) when reason in [:oidc_auth_disabled, :oidc_misconfigured, :rate_limit_exceeded],
+    do: reason
+
   defp oidc_client_error(_validation_or_identity_error), do: :invalid_credentials
 
   # Reads request frames and dispatches each; loops until the socket closes or errors. A frame that opens a
