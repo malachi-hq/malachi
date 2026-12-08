@@ -8,10 +8,6 @@ name: Reshard restart certification
 # include this drill (scripts/deps_check.exs), and a run of the update's head is the evidence of that gate.
 # The pull request trigger is what makes that possible before the workflow reaches main, since a dispatch
 # only finds workflows the default branch has. Not a required check and nothing publishes its result.
-#
-# Expect a red run for now: the script's header explains why its two data-plane invariants fail after the
-# full-cluster restart while the reshard and the ring's survival, which this drill exists to certify, pass.
-# Telling a regression from that known failure takes a run of the base next to a run of the change.
 on:
   pull_request:
     paths:

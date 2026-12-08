@@ -285,9 +285,7 @@ nothing: its JSON and any evidence are uploaded as the `chaos-storage` artifact.
 and reshard drills run in CI too (the Config deploy certification and Reshard restart certification
 workflows: on demand, and on pull requests that change `mix.lock`, the drill or the harness). Neither
 is a required check or publishes anything:
-their JSON and any evidence are uploaded as the `chaos-config` and `chaos-reshard` artifacts. The
-reshard drill is red on its two data-plane invariants for the reason its script's header gives, so read
-a red run of it next to a run of the base.
+their JSON and any evidence are uploaded as the `chaos-config` and `chaos-reshard` artifacts.
 
 ## Reading a failure
 

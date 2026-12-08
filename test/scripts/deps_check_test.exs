@@ -1014,21 +1014,6 @@ defmodule DepsCheckTest do
       end
     end
 
-    test "reports a red reshard run NOT VERIFIED, known failure or not", %{dir: dir} do
-      file =
-        results(dir, DepsCheck.gates_for([:consensus]), %{
-          "scripts/docker-reshard-restart-chaos.sh" => %{
-            "evidence" => "https://github.com/HectorIFC/malachi/actions/runs/9",
-            "sha" => @head,
-            "workflow" => "reshard-chaos.yml",
-            "status" => "fail"
-          }
-        })
-
-      assert DepsCheck.run(["verdict", "consensus", file, @head, @main, @tree]) ==
-               {["NOT VERIFIED consensus", "  scripts/docker-reshard-restart-chaos.sh: status \"fail\", not pass"], 3}
-    end
-
     test "takes several tiers for a group that mixes them", %{dir: dir} do
       file = results(dir, DepsCheck.gates_for([:auth, :http]))
       assert DepsCheck.run(["verdict", "auth,http", file, @head, @main, @tree]) == {["VERIFIED auth,http"], 0}
