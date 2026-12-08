@@ -98,9 +98,9 @@ defmodule Malachi.BrokerServer do
   # and each read the periodic reconcile task makes.
   @default_reconcile_read_timeout 1_000
   # How long the reconcile TASK may run before it is killed. Its reads are bounded by the above, but
-  # bootstrapping a vnode reaches `:ra.start_cluster`, which does an `rpc:call/4` with no timeout at
-  # all. Only one reconcile runs at a time, so a task wedged there would mean no reconcile ever runs
-  # again: this deadline is what keeps that from happening silently.
+  # bootstrapping a vnode reaches `:ra.start_cluster`, which waits up to its own timeout for each vnode,
+  # so a pass over many vnodes can run far past any single read. Only one reconcile runs at a time, so a
+  # task stuck there would hold up every later reconcile: this deadline is what bounds that, and logs it.
   @default_reconcile_deadline 30_000
 
   # --- client API ---
@@ -1096,9 +1096,9 @@ defmodule Malachi.BrokerServer do
     {:noreply, finish_reconcile_task(state)}
   end
 
-  # The task overran. Its reads are bounded, but bootstrapping a vnode reaches `:ra.start_cluster`,
-  # which does an `rpc:call/4` with no timeout, so a task can wedge there for good. Killing it is what
-  # keeps the mutual exclusion from freezing every later reconcile, silently.
+  # The task overran. Its reads are bounded, but each vnode it bootstraps waits on `:ra.start_cluster`
+  # up to that call's own timeout, so a pass over many can run long. Killing it is what keeps the mutual
+  # exclusion from holding up every later reconcile, silently.
   def handle_info({:reconcile_deadline, ref}, %{reconcile_task: %{ref: ref, pid: pid}} = state) do
     Logger.warning(I18n.t(:broker_reconcile_task_timeout, timeout_ms: state.reconcile_deadline))
     Telemetry.reconcile_degraded(:timeout)
@@ -2023,7 +2023,7 @@ defmodule Malachi.BrokerServer do
   # vnode whose cluster already exists returns an error and is ignored (the name fences a double start).
   #
   # `ready?/2` is bounded like every other read the reconcile makes. `MetadataServer.start/2` is NOT:
-  # it reaches `:ra.start_cluster`, whose `rpc:call/4` has no timeout at all. That is why the periodic
+  # it reaches `:ra.start_cluster`, bounded by its own timeout rather than this one. That is why the periodic
   # pass runs off the loop behind a deadline, and why the boot pass, which does run on the loop, is the
   # one place this can still cost more than its bound.
   defp bootstrap_missing_vnodes(nil, _read_timeout), do: :ok
@@ -2042,9 +2042,10 @@ defmodule Malachi.BrokerServer do
   # concurrently. In sequence, a pass over n silent vnodes cost n times that before the metadata read
   # even began, and this pass runs ON THIS LOOP at boot and in `reconcile_now/2`.
   #
-  # The starts that follow stay sequential on purpose: each reaches `:ra.start_cluster`, whose
-  # `rpc:call/4` has no timeout, and firing n of those at once would multiply what a single wedged one
-  # already costs rather than bound it.
+  # The starts that follow stay sequential on purpose: each reaches `:ra.start_cluster`, which on its
+  # timeout kills the starts still pending and deletes the members it started, while a start already
+  # queued on a slow node can finish afterwards. Firing n of those at once would pile that onto the slow
+  # node rather than bound it.
   defp not_ready(vnodes, replicated, read_timeout) do
     vnodes
     |> BoundedFanout.map(

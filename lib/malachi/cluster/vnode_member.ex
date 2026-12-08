@@ -408,7 +408,8 @@ defmodule Malachi.Cluster.VnodeMember do
   tells). A directory whose name is registered under no uid at all is never removed here: that is what a
   lost directory of names looks like too.
 
-  Never unregisters anything: unregistering the old uid would also drop the name's entry for the new one.
+  Never unregisters anything: the name is already registered under the new uid, and ra drops the replaced
+  uid's own entry when it restarts, so nothing is left for an unregister to do.
 
   Answers `:ok`, `{:error, :not_replaced}` when the registration does not say it was replaced (or changed
   between the read and the lock), `{:error, {:still_counted, node}}`, `{:error,
