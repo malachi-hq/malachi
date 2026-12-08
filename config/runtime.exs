@@ -103,6 +103,8 @@ config :malachi,
   tcp_send_timeout: String.to_integer(System.get_env("MALACHI_TCP_SEND_TIMEOUT") || "30000"),
   # Largest request frame the binary protocol accepts (bytes); rejected at the length prefix.
   max_frame_size: parse_int.("MALACHI_MAX_FRAME_SIZE", 16_777_216),
+  # Largest frame before authentication (bytes), never more than max_frame_size.
+  max_auth_frame_size: parse_int.("MALACHI_MAX_AUTH_FRAME_SIZE", 65_536),
   enable_tls: enable_tls,
   require_tls: require_tls,
   tls_certfile: System.get_env("MALACHI_TLS_CERTFILE"),

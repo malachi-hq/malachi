@@ -437,6 +437,8 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CLUSTER_KUBERNETES_SELECTOR` | _(unset)_ | k8s pod selector, e.g. `app=malachi` (kubernetes strategy) |
 | `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME` | _(unset)_ | k8s node basename, e.g. `malachi` (kubernetes strategy) |
 | `MALACHI_MAX_FRAME_SIZE` | 16777216 | Max request frame bytes (also `:max_frame_size` app env) |
+| `MALACHI_MAX_AUTH_FRAME_SIZE` | 65536 | Max bytes of the first frame, before the client has authenticated; never more than `MALACHI_MAX_FRAME_SIZE` |
+| `MALACHI_AUTH_TIMEOUT_MS` | 10000 | Budget of the whole auth handshake, however the client splits its frame |
 | `MALACHI_AUDIT_LOG_OUTPUT` | both (`stdout` in the Docker image) | Audit log output (file/stdout/both/ets_only) |
 | `MALACHI_AUDIT_LOG_FILE` | /var/log/malachi/audit.log | Audit log file path |
 | `MALACHI_AUDIT_LOG_MAX_SIZE_MB` | 1 | Max audit log file size (MB) |
