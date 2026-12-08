@@ -56,12 +56,20 @@ defmodule Malachi.WireFuzzTest do
             ) do
         {outcome, memory} = bounded(fn -> split_all(buffer, max_size, []) end, byte_size(buffer))
         assert_within_heap(memory, byte_size(buffer))
-        assert {:returned, {frames, ending}} = outcome
+        assert {:returned, {frames, ending, rest}} = outcome
 
         assert Enum.all?(frames, &(byte_size(&1) <= max_size))
-        assert ending in [:incomplete, :frame_too_large]
-        consumed = Enum.reduce(frames, 0, &(&2 + 4 + byte_size(&1)))
-        assert consumed <= byte_size(buffer)
+
+        # Exactly: the frames, framed again, followed by what is left, are the buffer, byte for byte.
+        assert IO.iodata_to_binary([Enum.map(frames, &Wire.encode_frame/1), rest]) == buffer
+
+        # And it stopped for the reason it gave: what is left holds no whole frame, or opens with a length past
+        # the limit.
+        case {ending, rest} do
+          {:incomplete, rest} -> refute whole_frame?(rest)
+          {:frame_too_large, <<len::32, _::binary>>} -> assert len > max_size
+          {:frame_too_large, short} -> flunk("frame_too_large on #{byte_size(short)} bytes, too few for a length")
+        end
       end
     end
   end
@@ -180,13 +188,17 @@ defmodule Malachi.WireFuzzTest do
   end
 
   # Splits `buffer` into frames the way a connection reads its buffer, until it holds no whole frame.
+  # Returns the frames, why it stopped, and the bytes it did not consume.
   defp split_all(buffer, max_size, frames) do
     case Wire.decode_frame(buffer, max_size) do
       {:ok, body, rest} -> split_all(rest, max_size, [body | frames])
-      :incomplete -> {Enum.reverse(frames), :incomplete}
-      {:error, :frame_too_large} -> {Enum.reverse(frames), :frame_too_large}
+      :incomplete -> {Enum.reverse(frames), :incomplete, buffer}
+      {:error, :frame_too_large} -> {Enum.reverse(frames), :frame_too_large, buffer}
     end
   end
+
+  defp whole_frame?(<<len::32, body::binary>>), do: byte_size(body) >= len
+  defp whole_frame?(_short), do: false
 
   defp decode_payload(decoder, payload) do
     _decoded = apply(Wire, decoder, [payload])

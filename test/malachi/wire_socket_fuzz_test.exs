@@ -3,7 +3,7 @@ defmodule Malachi.WireSocketFuzzTest do
   # (`Malachi.Test.WireGenerators`) in each mode a connection goes through, then proof the server still serves.
   #
   #   * The first frame, before authentication: `TCPAcceptor`'s auth frame path, whose rescue answers
-  #     `auth_required`.
+  #     `auth_required`. No case may crash the connection process (`refute_crash/1`).
   #   * After authenticating: the request mode, `TcpProtocol.process_frame/4`. Every damaged request is
   #     framed correctly, so it reaches the dispatch: the server must answer it under its own correlation id,
   #     ok or error, and keep serving the connection.
@@ -20,6 +20,8 @@ defmodule Malachi.WireSocketFuzzTest do
   # runs of each property (50 by default).
   use ExUnit.Case, async: false
   use ExUnitProperties
+
+  import ExUnit.CaptureLog
 
   alias Malachi.Test.StreamTCP
   alias Malachi.Test.TCPHelper
@@ -41,14 +43,16 @@ defmodule Malachi.WireSocketFuzzTest do
   setup {Malachi.Test.RouterTopology, :clear}
 
   property "the first frame, before authentication: an error or a closed socket, and the server lives on" do
-    check all(buffer <- WireGenerators.frame_buffer_gen(), max_runs: @runs) do
-      {:ok, socket} = TCPHelper.connect()
-      :ok = :gen_tcp.send(socket, buffer)
-      assert drain(socket) in [:closed, :quiet]
-      :gen_tcp.close(socket)
-    end
+    refute_crash(fn ->
+      check all(buffer <- WireGenerators.frame_buffer_gen(), max_runs: @runs) do
+        {:ok, socket} = TCPHelper.connect()
+        :ok = :gen_tcp.send(socket, buffer)
+        assert drain(socket) in [:closed, :quiet]
+        :gen_tcp.close(socket)
+      end
 
-    TCPHelper.assert_server_alive()
+      TCPHelper.assert_server_alive()
+    end)
   end
 
   property "request mode: every framed request is answered under its own id, and the connection keeps serving" do
@@ -84,16 +88,27 @@ defmodule Malachi.WireSocketFuzzTest do
     assert code == Wire.ok_code()
     :gen_tcp.close(socket)
 
-    check all(buffer <- streams_mode_buffer_gen(), max_runs: @runs) do
-      socket = authenticated()
-      # a connection numbers its streams from 1, so the first one it opens is the one the frames name
-      assert {:ok, %{stream_id: @stream_id}} = StreamTCP.open(socket, topic)
-      :ok = :gen_tcp.send(socket, buffer)
-      assert drain(socket) in [:closed, :quiet]
-      :gen_tcp.close(socket)
-    end
+    refute_crash(fn ->
+      check all(buffer <- streams_mode_buffer_gen(), max_runs: @runs) do
+        socket = authenticated()
+        # a connection numbers its streams from 1, so the first one it opens is the one the frames name
+        assert {:ok, %{stream_id: @stream_id}} = StreamTCP.open(socket, topic)
+        :ok = :gen_tcp.send(socket, buffer)
+        assert drain(socket) in [:closed, :quiet]
+        :gen_tcp.close(socket)
+      end
 
-    TCPHelper.assert_server_alive()
+      TCPHelper.assert_server_alive()
+    end)
+  end
+
+  # A connection is an unlinked process: when one crashes its socket closes, which `drain/1` reads as the
+  # server refusing, and the acceptor lives on, which `assert_server_alive/0` reads as fine. The crash report
+  # in the log is the one trace it leaves, so every case runs under a captured log that must hold none. That
+  # is what catches a damaged frame reaching a decoder outside the rescue that answers it.
+  defp refute_crash(fun) do
+    log = capture_log(fun)
+    refute log =~ ~r/raised an exception|Error in process|terminating|\*\* \(EXIT/, log
   end
 
   # The request mode cases: every sample but the auth ones, which this mode answers as unknown keys.

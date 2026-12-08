@@ -15,6 +15,7 @@ defmodule Malachi.WireAuthHardeningTest do
   alias Malachi.RateLimiter
   alias Malachi.TCPAcceptorPool
   alias Malachi.Test.CertFixtures
+  alias Malachi.Test.JwtFixtures
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.StreamTCP
   alias Malachi.Test.TCPHelper
@@ -27,6 +28,8 @@ defmodule Malachi.WireAuthHardeningTest do
   @lockout_threshold 5
   @loopback "127.0.0.1"
   @password "Wire-Hardening-1!"
+  @issuer "https://idp.wire-hardening.test"
+  @audience "malachi"
 
   setup do
     keys = [
@@ -38,7 +41,11 @@ defmodule Malachi.WireAuthHardeningTest do
       :tls_cacertfile,
       :tls_verify,
       :tls_fail_if_no_peer_cert,
-      :mtls_auth
+      :mtls_auth,
+      :oidc_auth,
+      :oidc_public_key,
+      :oidc_issuer,
+      :oidc_audience
     ]
 
     prior = Map.new(keys, &{&1, Application.get_env(:malachi, &1)})
@@ -65,6 +72,22 @@ defmodule Malachi.WireAuthHardeningTest do
     end)
 
     username
+  end
+
+  # Waits for every task running now on `Malachi.TaskSupervisor`, where `LockoutManager` writes: a handshake
+  # starts its lockout write before it answers, so once these are gone every write the handshakes before this
+  # call started has committed.
+  defp await_background_writes do
+    refs = for pid <- Task.Supervisor.children(Malachi.TaskSupervisor), do: Process.monitor(pid)
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _pid, _reason}, 10_000)
+  end
+
+  # One token handshake on a fresh connection: `{ok?, session token or refusal}`.
+  defp token_login(jwt) do
+    {:ok, socket} = TCPHelper.connect()
+    {code, payload} = TCPHelper.request(socket, Wire.token_auth_key(), 1, Wire.encode_token_auth_req(jwt))
+    :gen_tcp.close(socket)
+    {code == Wire.ok_code(), Wire.decode_auth_resp(payload)}
   end
 
   # One password handshake on a fresh connection: `:ok` or `{:error, reason}`.
@@ -124,14 +147,19 @@ defmodule Malachi.WireAuthHardeningTest do
 
       assert login(username, @password) == :ok
       assert login(username, "wrong-password") == {:error, "invalid_credentials"}
+      wait_until!(fn -> LockoutManager.get_failed_attempts(username, @loopback) == 1 end)
+
       assert login(username, @password) == {:error, "rate_limit_exceeded"}
       assert login(username, "wrong-password") == {:error, "rate_limit_exceeded"}
 
-      # a refused handshake is not a failed password: it does not count toward the lockout
-      assert LockoutManager.get_failed_attempts(username, @loopback) <= 1
+      # A refused handshake is not a failed password: it does not count toward the lockout. The lockout writes
+      # in the background, so every write those two handshakes could have started is awaited before the count
+      # is read; reading it at once would pass whatever they wrote.
+      await_background_writes()
+      assert LockoutManager.get_failed_attempts(username, @loopback) == 1
     end
 
-    test "the limit counts mTLS and token handshakes too" do
+    test "the limit counts mTLS handshakes too" do
       RateLimiter.reset_bucket(@loopback, :auth)
       Application.put_env(:malachi, :auth_rate_limit, 1)
       Application.put_env(:malachi, :mtls_auth, true)
@@ -147,6 +175,31 @@ defmodule Malachi.WireAuthHardeningTest do
       {_code, payload} = TCPHelper.request(socket, Wire.mtls_auth_key(), 1, Wire.encode_mtls_auth_req())
       assert Wire.decode_auth_resp(payload) == "rate_limit_exceeded"
       :gen_tcp.close(socket)
+    end
+
+    # A token handshake is refused before its token is checked once the limit is spent, so it never reaches
+    # the identity provider's key; the limit is the address's, shared with the password handshakes.
+    test "the limit counts token handshakes too, in the same bucket as passwords" do
+      {sign, verify} = JwtFixtures.rs256_keypair()
+      Application.put_env(:malachi, :oidc_auth, true)
+      Application.put_env(:malachi, :oidc_public_key, verify.jwk |> JOSE.JWK.to_pem() |> elem(1))
+      Application.put_env(:malachi, :oidc_issuer, @issuer)
+      Application.put_env(:malachi, :oidc_audience, @audience)
+      username = user!([:produce])
+      claims = %{"iss" => @issuer, "aud" => @audience, "sub" => username, "exp" => System.system_time(:second) + 300}
+      jwt = JwtFixtures.sign(sign, claims)
+
+      RateLimiter.reset_bucket(@loopback, :auth)
+      Application.put_env(:malachi, :auth_rate_limit, 3)
+
+      assert {true, _session} = token_login(jwt)
+      assert {false, "invalid_credentials"} = token_login("not.a.jwt")
+      assert login(username, @password) == :ok
+      # The bucket is spent: the token that logged in a moment ago is refused now, and so is a password. The
+      # token path names every refusal past its feature gate `invalid_credentials`, the limit included, so
+      # the refusal is what is asserted here, and the password's answer shows which limit refused it.
+      assert {false, _refused} = token_login(jwt)
+      assert login(username, @password) == {:error, "rate_limit_exceeded"}
     end
   end
 
