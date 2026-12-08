@@ -574,7 +574,7 @@ defmodule Malachi.Cluster.VnodeMember do
     end)
   end
 
-  # The only place a join is built: ra 3.2.0's leader crashes on a promotable join with no uid.
+  # The only place a join is built: ra's leader crashes on a promotable join with no uid.
   defp promotable_join(server_id, uid) when is_binary(uid), do: %{id: server_id, uid: uid, membership: :promotable}
 
   defp check_uid(ctx, uid), do: if(valid_uid?(uid), do: :ok, else: {:error, {:no_uid, ctx.node}})
