@@ -4,9 +4,17 @@ name: Config deploy certification
 # config that fails at boot deployed to one node and rolled back, with the acked-durability checker producing
 # through every step.
 #
-# On demand only. A dependency update whose gates include this drill (scripts/deps_check.exs) dispatches it on
-# its branch, and the run is the evidence of that gate. Not a required check and nothing publishes its result.
+# On pull requests that change mix.lock, the drill or the harness, and on demand. A dependency update's gates
+# include this drill (scripts/deps_check.exs), and a run of the update's head is the evidence of that gate.
+# The pull request trigger is what makes that possible before the workflow reaches main, since a dispatch
+# only finds workflows the default branch has. Not a required check and nothing publishes its result.
 on:
+  pull_request:
+    paths:
+      - mix.lock
+      - scripts/docker-config-chaos.sh
+      - scripts/chaos_lib.sh
+      - .github/workflows/config-chaos.yml
   workflow_dispatch:
 
 permissions:

@@ -500,19 +500,21 @@ which a dependency update does not change, so it would validate the image from b
 mix ones run in the box, the others in their own containers, with the output saved under `$S/results/`.
 
 **Drills** run only in GitHub Actions, never on this machine, each one a run of the pushed group
-branch. `results.yml` runs the node drill on every pull request. The other four run when dispatched on
-the branch: `storage-chaos.yml` (its pull request trigger is filtered by paths that do not include
-`mix.lock`, so a dependency update never starts it), `upgrade-chaos.yml` (with no `old_ref`, from the
-newest release whose code differs), `config-chaos.yml` and `reshard-chaos.yml`. Dispatch them one at a
-time; dispatching is an outward action, proposed and approved like any other. The upgrade drill
-matters most for `ra`: it is the one that proves the on-disk format crosses versions.
+branch. `results.yml` runs the node drill on every pull request, and `config-chaos.yml` and
+`reshard-chaos.yml` run the config and reshard drills on every pull request that changes `mix.lock`.
+The other two run when dispatched on the branch: `storage-chaos.yml` (its pull request trigger is
+filtered by paths that do not include `mix.lock`, so a dependency update never starts it) and
+`upgrade-chaos.yml` (with no `old_ref`, from the newest release whose code differs). Dispatch them one
+at a time; dispatching is an outward action, proposed and approved like any other, and it finds only
+workflows the default branch already has. The upgrade drill matters most for `ra`: it is the one that
+proves the on-disk format crosses versions.
 
 Two failures are known and not the update's: the node fault drill's post chaos produce (#161) and the
 flush window property, about once in 37 runs (#220). A failure there is the update's only when a rerun
 of the same commit fails again. The reshard drill is red on its two data-plane invariants (acked-write
 survival and the post chaos produce) for a reason its script's header gives, while its reshard and ring
-events pass. A red reshard run is the update's unless a run of the base, dispatched on the commit
-before the update, failed with the same `failures` and `invariants` lists and the same verify counts.
+events pass. A red reshard run is the update's unless a run of the base, on the commit before the
+update, failed with the same `failures` and `invariants` lists and the same verify counts.
 
 When a gate fails because of one package, take that package out of the group, resolve the lock again
 for the rest, and report the failure with its log. Never change application code to make an update

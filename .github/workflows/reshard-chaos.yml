@@ -4,13 +4,21 @@ name: Reshard restart certification
 # on a live cluster, then every node stopped together and started again, with the acked-durability checker
 # producing throughout.
 #
-# On demand only. A dependency update whose gates include this drill (scripts/deps_check.exs) dispatches it on
-# its branch, and the run is the evidence of that gate. Not a required check and nothing publishes its result.
+# On pull requests that change mix.lock, the drill or the harness, and on demand. A dependency update's gates
+# include this drill (scripts/deps_check.exs), and a run of the update's head is the evidence of that gate.
+# The pull request trigger is what makes that possible before the workflow reaches main, since a dispatch
+# only finds workflows the default branch has. Not a required check and nothing publishes its result.
 #
 # Expect a red run for now: the script's header explains why its two data-plane invariants fail after the
 # full-cluster restart while the reshard and the ring's survival, which this drill exists to certify, pass.
 # Telling a regression from that known failure takes a run of the base next to a run of the change.
 on:
+  pull_request:
+    paths:
+      - mix.lock
+      - scripts/docker-reshard-restart-chaos.sh
+      - scripts/chaos_lib.sh
+      - .github/workflows/reshard-chaos.yml
   workflow_dispatch:
 
 permissions:
