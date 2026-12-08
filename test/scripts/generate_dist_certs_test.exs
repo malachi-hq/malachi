@@ -80,6 +80,61 @@ defmodule GenerateDistCertsTest do
     refute File.read!(Path.join(dir, "ca.crt")) == first
   end
 
+  describe "DIST_WIRE_DIR, the client protocol's certificates" do
+    defp verify(ca, cert), do: System.cmd("openssl", ~w(verify -CAfile #{ca} #{cert}), stderr_to_stdout: true)
+
+    test "unset, the run writes nothing beyond the distribution files", %{tmp_dir: dir} do
+      assert {out, 0} = run(dir, [])
+      refute out =~ "Wire certificates"
+      assert Enum.sort(File.ls!(dir)) == ~w(ca.crt dist_tls.conf node.crt node.key)
+    end
+
+    test "set, a CA of its own signs a server certificate for the same hosts and one client certificate", %{
+      tmp_dir: dir
+    } do
+      dist = Path.join(dir, "dist")
+      wire = Path.join(dir, "wire")
+
+      assert {_out, 0} =
+               run(dist, [
+                 {"DIST_CERT_HOSTS", "malachi1,malachi2"},
+                 {"DIST_WIRE_DIR", wire},
+                 {"DIST_WIRE_CLIENT_CN", "app"}
+               ])
+
+      assert Enum.sort(File.ls!(dist)) == ~w(ca.crt dist_tls.conf node.crt node.key)
+      assert Enum.sort(File.ls!(wire)) == ~w(ca.crt client.crt client.key server.crt server.key)
+
+      for key <- ~w(server.key client.key), do: assert(mode(Path.join(wire, key)) == 0o600)
+      for public <- ~w(ca.crt server.crt client.crt), do: assert(mode(Path.join(wire, public)) == 0o644)
+
+      server = text(Path.join(wire, "server.crt"))
+      for san <- ~w(DNS:malachi1 DNS:malachi2 DNS:localhost), do: assert(server =~ san, "no #{san}")
+      assert server =~ "TLS Web Server Authentication"
+
+      client = text(Path.join(wire, "client.crt"))
+      assert client =~ ~r/Subject: O ?= ?Malachi, CN ?= ?app/
+      assert client =~ "TLS Web Client Authentication"
+
+      wire_ca = Path.join(wire, "ca.crt")
+      dist_ca = Path.join(dist, "ca.crt")
+      assert {_out, 0} = verify(wire_ca, Path.join(wire, "server.crt"))
+      assert {_out, 0} = verify(wire_ca, Path.join(wire, "client.crt"))
+
+      # the separation the option exists for: no wire certificate is a distribution identity, and back
+      assert {_out, status} = verify(dist_ca, Path.join(wire, "client.crt"))
+      refute status == 0
+      assert {_out, status} = verify(wire_ca, Path.join(dist, "node.crt"))
+      refute status == 0
+    end
+
+    test "the same directory as the distribution files is refused, writing nothing", %{tmp_dir: dir} do
+      assert {out, 2} = run(dir, [{"DIST_WIRE_DIR", dir}])
+      assert out =~ "DIST_WIRE_DIR must not be DIST_CERT_DIR"
+      assert File.ls!(dir) == []
+    end
+  end
+
   for {name, env} <- [
         {"a host name that is not one", [{"DIST_CERT_HOSTS", "bad host"}]},
         {"an injected extension", [{"DIST_CERT_HOSTS", "a,IP:1.2.3.4"}]},
@@ -88,7 +143,8 @@ defmodule GenerateDistCertsTest do
         {"an IPv4 octet over 255", [{"DIST_CERT_HOSTS", "10.0.0.256"}]},
         {"a relative prefix", [{"DIST_CONF_PREFIX", "dist"}]},
         {"a prefix with a quote", [{"DIST_CONF_PREFIX", ~s(/di"st)}]},
-        {"a validity that is not a number", [{"DIST_CERT_DAYS", "ten"}]}
+        {"a validity that is not a number", [{"DIST_CERT_DAYS", "ten"}]},
+        {"a client name that could inject a subject field", [{"DIST_WIRE_CLIENT_CN", "app/O=Evil"}]}
       ] do
     test "refuses #{name}, writing nothing", %{tmp_dir: dir} do
       assert {out, 2} = run(dir, unquote(Macro.escape(env)))

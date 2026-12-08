@@ -15,15 +15,25 @@
 #   DIST_CONF_PREFIX  the directory the options file names the files under, for a file read inside a container
 #                     where DIST_CERT_DIR is mounted elsewhere (default: DIST_CERT_DIR's absolute path)
 #   DIST_CERT_DAYS    validity in days (default 825)
+#   DIST_WIRE_DIR     when set, also write certificates for the client protocol (the wire listener) there, from a
+#                     CA of their own: ca.crt, server.crt and server.key for the same hosts, client.crt and client.key
+#                     for one client. Unset (the default), nothing else is written. A separate CA keeps every wire
+#                     certificate from being a distribution identity: a client certificate is refused by the nodes'
+#                     distribution listener, which trusts only the distribution CA.
+#   DIST_WIRE_CLIENT_CN  the client certificate's common name, which mTLS authentication maps to a user
+#                     (default malachi-client); letters, digits, dots, dashes and underscores only
 #
 # The CA's private key is deleted once the node certificate is signed: nothing that mounts the directory can mint
-# another certificate the cluster would trust. Run the script again to start over with a new CA.
+# another certificate the cluster would trust. The wire CA's key goes the same way. Run the script again to start
+# over with new CAs.
 set -euo pipefail
 umask 077
 
 CERT_DIR="${DIST_CERT_DIR:-priv/dist_cert}"
 HOSTS="${DIST_CERT_HOSTS:-malachi-node}"
 DAYS="${DIST_CERT_DAYS:-825}"
+WIRE_DIR="${DIST_WIRE_DIR:-}"
+WIRE_CLIENT_CN="${DIST_WIRE_CLIENT_CN:-malachi-client}"
 
 fail() {
   echo "generate-dist-certs: $*" >&2
@@ -32,6 +42,7 @@ fail() {
 
 [ "$#" -eq 0 ] || fail "takes no arguments (settings come from the environment, see the header)"
 case "$DAYS" in '' | *[!0-9]*) fail "DIST_CERT_DAYS must be a whole number of days" ;; esac
+[[ "$WIRE_CLIENT_CN" =~ ^[A-Za-z0-9._-]+$ ]] || fail "DIST_WIRE_CLIENT_CN may hold only letters, digits, dots, dashes and underscores"
 
 # Each host becomes one subjectAltName entry: an IPv4 address as IP:, anything else, checked, as DNS:.
 sans=""
@@ -61,6 +72,11 @@ ABS="$(cd "$CERT_DIR" && pwd)"
 PREFIX="${DIST_CONF_PREFIX:-$ABS}"
 case "$PREFIX" in /*) ;; *) fail "DIST_CONF_PREFIX must be an absolute path" ;; esac
 case "$PREFIX" in *'"'* | *'\'*) fail "DIST_CONF_PREFIX cannot hold a quote or a backslash" ;; esac
+if [ -n "$WIRE_DIR" ]; then
+  mkdir -p "$WIRE_DIR"
+  WIRE_ABS="$(cd "$WIRE_DIR" && pwd)"
+  [ "$WIRE_ABS" != "$ABS" ] || fail "DIST_WIRE_DIR must not be DIST_CERT_DIR: the two CAs would overwrite each other"
+fi
 
 echo "Generating inter-node TLS certificates in $CERT_DIR for $sans"
 
@@ -109,6 +125,35 @@ cat >"$ABS/dist_tls.conf" <<EOF
 ].
 EOF
 chmod 644 "$ABS/dist_tls.conf"
+
+# The client protocol's certificates, from a CA of their own (see DIST_WIRE_DIR in the header).
+if [ -n "$WIRE_DIR" ]; then
+  rm -f "$WIRE_ABS/ca.crt" "$WIRE_ABS/server.crt" "$WIRE_ABS/server.key" "$WIRE_ABS/client.crt" "$WIRE_ABS/client.key"
+
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days "$DAYS" \
+    -keyout "$work/wire-ca.key" -out "$WIRE_ABS/ca.crt" -subj "/O=Malachi/CN=Malachi Wire CA"
+
+  # wire_leaf <name> <common name> <extended key usage> [subjectAltName]
+  wire_leaf() {
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout "$WIRE_ABS/$1.key" -out "$work/$1.csr" -subj "/O=Malachi/CN=$2"
+    {
+      echo "basicConstraints=CA:FALSE"
+      echo "keyUsage=digitalSignature,keyEncipherment"
+      echo "extendedKeyUsage=$3"
+      [ -z "${4:-}" ] || echo "subjectAltName=$4"
+    } >"$work/$1.ext"
+    openssl x509 -req -days "$DAYS" -in "$work/$1.csr" -CA "$WIRE_ABS/ca.crt" -CAkey "$work/wire-ca.key" \
+      -CAcreateserial -CAserial "$work/wire-ca.srl" -extfile "$work/$1.ext" -out "$WIRE_ABS/$1.crt"
+    chmod 600 "$WIRE_ABS/$1.key"
+    chmod 644 "$WIRE_ABS/$1.crt"
+  }
+
+  wire_leaf server malachi-wire serverAuth "$sans"
+  wire_leaf client "$WIRE_CLIENT_CN" clientAuth
+  chmod 644 "$WIRE_ABS/ca.crt"
+  echo "Wire certificates: ca.crt, server.crt, server.key, client.crt and client.key in $WIRE_DIR (the CA key is not kept)."
+fi
 
 echo "Done: ca.crt, node.crt, node.key and dist_tls.conf in $CERT_DIR (the CA key is not kept)."
 echo "Run a release with inter-node TLS:"

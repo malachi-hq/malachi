@@ -13,7 +13,7 @@ defmodule ClusterDistLibTest do
     script = ~S"""
     . scripts/cluster_dist_lib.sh
     cluster_dist_setup "$1" || exit $?
-    printf 'COOKIE=%s\nTLS=%s\nOPTS=%s\nDIR=%s\n' "$MALACHI_COOKIE" "$MALACHI_DIST_TLS" "$MALACHI_DIST_ERL_OPTIONS" "$MALACHI_DIST_DIR"
+    printf 'COOKIE=%s\nTLS=%s\nOPTS=%s\nDIR=%s\nWIRE=%s\n' "$MALACHI_COOKIE" "$MALACHI_DIST_TLS" "$MALACHI_DIST_ERL_OPTIONS" "$MALACHI_DIST_DIR" "${MALACHI_WIRE_DIR:-}"
     """
 
     {out, status} = System.cmd("bash", ["-c", script, "bash", dir], cd: @root, env: env, stderr_to_stdout: true)
@@ -44,6 +44,31 @@ defmodule ClusterDistLibTest do
 
       {text, 0} = System.cmd("openssl", ~w(x509 -noout -text -in #{Path.join(dir, "node.crt")}))
       for host <- ~w(malachi1 malachi2 malachi3), do: assert(text =~ "DNS:#{host}")
+    end
+
+    test "without DIST_WIRE_DIR no wire certificates are made and none is exported", %{tmp_dir: tmp} do
+      {vars, _out, 0} = setup_in(Path.join(tmp, "dist"))
+      assert vars["WIRE"] == ""
+    end
+
+    test "DIST_WIRE_DIR adds the client protocol's certificates, readable by the node user", %{tmp_dir: tmp} do
+      dir = Path.join(tmp, "dist")
+      wire = Path.join(tmp, "wire")
+      {vars, _out, 0} = setup_in(dir, [{"DIST_WIRE_DIR", wire}])
+
+      assert vars["WIRE"] == wire
+      assert Enum.sort(File.ls!(dir)) == ~w(ca.crt dist_tls.conf node.crt node.key)
+      assert Enum.sort(File.ls!(wire)) == ~w(ca.crt client.crt client.key server.crt server.key)
+      assert mode(wire) == 0o755
+      for key <- ~w(server.key client.key), do: assert(mode(Path.join(wire, key)) == 0o644)
+
+      {text, 0} = System.cmd("openssl", ~w(x509 -noout -text -in #{Path.join(wire, "server.crt")}))
+      for host <- ~w(malachi1 malachi2 malachi3), do: assert(text =~ "DNS:#{host}")
+    end
+
+    test "DIST_WIRE_DIR with plaintext distribution is refused", %{tmp_dir: tmp} do
+      {_vars, out, 1} = setup_in(Path.join(tmp, "dist"), [{"DIST_TLS", "0"}, {"DIST_WIRE_DIR", Path.join(tmp, "w")}])
+      assert out =~ "DIST_WIRE_DIR needs DIST_TLS=1"
     end
 
     test "every run gets another cookie", %{tmp_dir: tmp} do

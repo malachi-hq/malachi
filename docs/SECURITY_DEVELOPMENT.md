@@ -167,3 +167,68 @@ Results are visible in:
 - GitHub Actions workflow runs
 - GitHub Security tab (Trivy SARIF uploads)
 - PR comments (dependency review)
+
+## Grey-box Pentest of a Running Cluster
+
+The pentest workflow (`.github/workflows/pentest.yml`) attacks a three-node cluster of the release image from
+containers on the cluster's own network, which has no route out. It runs **only on a release pull request**
+(`release/*` into `main`, from this repository): never on a feature pull request, a path filter or by hand.
+
+### What it covers
+
+| Job | What it runs |
+|---|---|
+| `cluster` | The default configuration (`docker-compose.pentest.yml`), then the hardened one (`docker-compose.pentest-hardened.yml`): container posture, ports (nmap), TLS protocols, ciphers and vulnerability verdicts (testssl.sh), a passive ZAP baseline of the dashboard and the console, and the Elixir probes (`scripts/pentest_probes.exs`) of the distribution, client protocol and HTTP boundaries |
+| `canary` | A cluster weakened on purpose (`docker-compose.pentest-canary.yml`: dashboard authentication off, a huge frame cap, a leaked cookie). Its probes must report those breaches, or they are blind and the run is red |
+| `fuzz` | The frame decoder fuzzer (`test/malachi/wire_fuzz_test.exs`) at 250,000 cases a property in each of four shards, each with its own seed |
+
+Every check, its surface, whether it is sensitive, and what each configuration must answer are in
+`test/fixtures/pentest/expected.json`. A result that differs from it, a check that never answered, or a check the
+matrix does not list makes the run red.
+
+### Reading the comment
+
+The workflow keeps one comment of `github-actions[bot]` on the release pull request up to date. Per job it shows:
+
+- a table of the public checks (hardening: posture, ports, protocols, headers, ZAP's low and informational
+  counts), with each cell's status and, when it differs, what was expected;
+- **one** line for every sensitive check of the job: `N sensitive boundary checks: held`, or
+  `N sensitive boundary checks: deviation, handle privately`. It never says which check;
+- the public detail, marked where it changed from `test/fixtures/pentest/baselines.json`;
+- the fuzzer's verdict and seed per shard. A fuzzer failure is public like any failing test: replay it with
+  `MALACHI_FUZZ_RUNS=250000 mix test test/malachi/wire_fuzz_test.exs --seed <seed>`.
+
+Statuses: `held` (the control resisted), `weak (known)` (a documented default, such as plain HTTP on the
+dashboard), `info`, `n/a`, `BREACHED` and `ERROR` (the probe could not decide).
+
+### Decrypting the private record
+
+The detail of every sensitive check, held or not, is uploaded as `pentest-private-cluster` and
+`pentest-private-canary`, encrypted with [age](https://age-encryption.org) to the public key in the repository
+variable `PENTEST_AGE_RECIPIENT`, always the same size, kept 30 days. Without a valid key the jobs fail before any
+probe. Set the key up once, on your own machine (the private key never goes to GitHub):
+
+```bash
+age-keygen -o ~/.config/malachi/pentest.key        # prints the public key: age1...
+gh variable set PENTEST_AGE_RECIPIENT --body 'age1...'
+```
+
+Then, for a run:
+
+```bash
+gh run download <run id> -n pentest-private-cluster
+age -d -i ~/.config/malachi/pentest.key pentest-private-cluster.age | jq .
+```
+
+### When a sensitive check deviates
+
+Treat it as a vulnerability report: open a private security advisory, and keep the reproduction out of the
+repository, its commits, its tests and its pull requests until the fix is released. The fix ships its regression
+test.
+
+### Updating the matrix and the baselines
+
+A change that alters what a configuration answers (a new default, a new probe) updates `expected.json` in the same
+pull request; `test/scripts/pentest_report_test.exs` fails when a check the harness runs is missing from it. A public
+detail that changes on purpose (a port, a cipher suite) updates its value in `baselines.json`. Neither file may
+hold a sensitive check's detail.
