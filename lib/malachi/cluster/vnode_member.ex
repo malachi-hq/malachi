@@ -408,7 +408,8 @@ defmodule Malachi.Cluster.VnodeMember do
   tells). A directory whose name is registered under no uid at all is never removed here: that is what a
   lost directory of names looks like too.
 
-  Never unregisters anything: unregistering the old uid would also drop the name's entry for the new one.
+  Never unregisters anything: the name is already registered under the new uid, and ra drops the replaced
+  uid's own entry when it restarts, so nothing is left for an unregister to do.
 
   Answers `:ok`, `{:error, :not_replaced}` when the registration does not say it was replaced (or changed
   between the read and the lock), `{:error, {:still_counted, node}}`, `{:error,
@@ -574,7 +575,7 @@ defmodule Malachi.Cluster.VnodeMember do
     end)
   end
 
-  # The only place a join is built: ra 3.2.0's leader crashes on a promotable join with no uid.
+  # The only place a join is built: ra's leader crashes on a promotable join with no uid.
   defp promotable_join(server_id, uid) when is_binary(uid), do: %{id: server_id, uid: uid, membership: :promotable}
 
   defp check_uid(ctx, uid), do: if(valid_uid?(uid), do: :ok, else: {:error, {:no_uid, ctx.node}})

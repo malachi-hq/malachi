@@ -376,10 +376,10 @@ The local gates that run in the box (credo and the dev compile, step 6) run with
 Three things need more: this resolution and the fetch in step 6, which need hex.pm, and the gates
 that build and run the image (the image gate and the drills), whose build fetches from hex.pm and whose
 nodes talk to each other. Those gates come from CI wherever a workflow runs them (`ci.yml` builds and
-boots the image, `results.yml`, `storage-chaos.yml` and `upgrade-chaos.yml` run the node, storage and
-upgrade drills), where the runner holds nothing of this machine. Only what no workflow runs is run
-here (the config and reshard drills, `make docker-build docker-validate`), and the report must
-declare that exposure next to its result.
+boots the image, `results.yml`, `storage-chaos.yml`, `upgrade-chaos.yml`, `config-chaos.yml` and
+`reshard-chaos.yml` run the node, storage, upgrade, config and reshard drills), where the runner holds
+nothing of this machine. Only what no workflow runs is run here (`make docker-build docker-validate`),
+and the report must declare that exposure next to its result.
 
 The package names reach that command only after the character check in step 0. `$S` lives under
 `/Users`, the only path Docker on this machine shares. Then the floor and the plan, on the lock that came
@@ -489,28 +489,25 @@ A run URL is evidence only for the gates its workflow runs as **blocking** steps
 the pushed group branch (step 8). The script holds that map, and the skill test checks it against the
 workflow files: `ci.yml` proves the build, format, test, coverage, dialyzer, docs,
 static assets and multinode gates; `security.yml` proves `mix sobelow --config` and `mix deps.audit`;
-`results.yml`, `storage-chaos.yml` and `upgrade-chaos.yml` prove the node, storage and upgrade drills.
+`results.yml`, `storage-chaos.yml`, `upgrade-chaos.yml`, `config-chaos.yml` and `reshard-chaos.yml`
+prove the node, storage, upgrade, config and reshard drills.
 Everything else needs the log of a run on Linux kept as a file: `mix credo --strict` (ci.yml lets it
 fail), `MIX_ENV=dev mix compile --warnings-as-errors` (no workflow runs it), `make docker-build docker-validate`,
-the config and reshard drills, and `actionlint`. The image gate names both make targets on purpose:
+and `actionlint`. The image gate names both make targets on purpose:
 `scripts/validate-docker-build.sh` on its own runs whatever image already carries the version tag,
 which a dependency update does not change, so it would validate the image from before the update.
 `make docker-build` builds that tag from the worktree first (and retags `latest` on this machine). The
 mix ones run in the box, the others in their own containers, with the output saved under `$S/results/`.
 
-**Drills** run one at a time across every worktree on this machine. Before each one, `docker ps
---filter name=malachi-cluster-` must list nothing (`scripts/chaos_lib.sh` refuses a second cluster
-anyway); never stop a container this session did not start. Docker here is Colima with four CPUs:
-
-```
-SRV_CPUSET=1,2,3 LT_CPUSET=0 CHAOS_RESULT_FILE="$S/results/chaos-node.json" scripts/docker-chaos-test.sh
-```
-
-and the same for `docker-config-chaos.sh`, `docker-reshard-restart-chaos.sh`, `docker-storage-chaos.sh`
-and `docker-upgrade-chaos.sh`, each with its own result file. The upgrade drill matters most for `ra`:
-it is the one that proves the on-disk format crosses versions. `upgrade-chaos.yml` and
-`storage-chaos.yml` can also be dispatched on the branch; dispatching is an outward action, proposed
-and approved like any other.
+**Drills** run only in GitHub Actions, never on this machine, each one a run of the pushed group
+branch. `results.yml` runs the node drill on every pull request, and `config-chaos.yml` and
+`reshard-chaos.yml` run the config and reshard drills on every pull request that changes `mix.lock`.
+The other two run when dispatched on the branch: `storage-chaos.yml` (its pull request trigger is
+filtered by paths that do not include `mix.lock`, so a dependency update never starts it) and
+`upgrade-chaos.yml` (with no `old_ref`, from the newest release whose code differs). Dispatch them one
+at a time; dispatching is an outward action, proposed and approved like any other, and it finds only
+workflows the default branch already has. The upgrade drill matters most for `ra`: it is the one that
+proves the on-disk format crosses versions.
 
 Two failures are known and not the update's: the node fault drill's post chaos produce (#161) and the
 flush window property, about once in 37 runs (#220). A failure there is the update's only when a rerun

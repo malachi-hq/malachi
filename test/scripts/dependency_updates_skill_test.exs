@@ -406,6 +406,8 @@ defmodule DependencyUpdatesSkillTest do
     "mix sobelow --config" => "mix sobelow --config\n",
     "mix deps.audit" => "mix deps.audit",
     "scripts/docker-chaos-test.sh" => "scripts/docker-chaos-test.sh",
+    "scripts/docker-config-chaos.sh" => "scripts/docker-config-chaos.sh",
+    "scripts/docker-reshard-restart-chaos.sh" => "scripts/docker-reshard-restart-chaos.sh",
     "scripts/docker-storage-chaos.sh" => "scripts/docker-storage-chaos.sh",
     "scripts/docker-upgrade-chaos.sh" => "scripts/docker-upgrade-chaos.sh",
     "pull request CI" => nil
@@ -426,6 +428,49 @@ defmodule DependencyUpdatesSkillTest do
       end
     end
   end
+
+  # The paths a workflow's pull request trigger is filtered by, as yamerl reads its `on`.
+  defp pull_request_paths(file) do
+    [document] = :yamerl_constr.file(String.to_charlist(WorkflowText.path(file)), [:str_node_as_binary])
+    {"on", on} = List.keyfind(document, "on", 0)
+    {"pull_request", settings} = List.keyfind(on, "pull_request", 0)
+    Map.new(settings)["paths"]
+  end
+
+  # What every drill runs besides its own script: the shared plumbing, the checker, the cluster and its image.
+  @drill_harness [
+    "scripts/chaos_lib.sh",
+    "scripts/cluster_dist_lib.sh",
+    "scripts/generate-dist-certs.sh",
+    "scripts/chaos_checker.exs",
+    "docker-compose.cluster.yml",
+    "benchmark/Dockerfile.loadtest"
+  ]
+
+  test "the config and reshard drills run on a pull request that changes the lock, their script or the harness" do
+    assert one_line_skill() =~
+             "`config-chaos.yml` and `reshard-chaos.yml` run the config and reshard drills on every pull request that changes `mix.lock`"
+
+    for {workflow, script} <- [
+          {"config-chaos.yml", "scripts/docker-config-chaos.sh"},
+          {"reshard-chaos.yml", "scripts/docker-reshard-restart-chaos.sh"}
+        ] do
+      paths = pull_request_paths(workflow)
+      expected = ["mix.lock", script, ".github/workflows/#{workflow}" | @drill_harness]
+
+      assert expected -- paths == [], "#{workflow} does not run on a change to #{inspect(expected -- paths)}"
+      assert Enum.all?(paths, &File.exists?(Path.join(@root, &1))), "#{workflow} names a path that does not exist"
+    end
+  end
+
+  test "the storage drill does not run on a lock change, which is why the skill dispatches it" do
+    refute "mix.lock" in pull_request_paths("storage-chaos.yml")
+
+    assert one_line_skill() =~
+             "`storage-chaos.yml` (its pull request trigger is filtered by paths that do not include `mix.lock`"
+  end
+
+  defp one_line_skill, do: @skill |> File.read!() |> String.replace(~r/\s+/, " ")
 
   # A step blocks when neither it nor its job may fail, and when, for at least one entry of the job's
   # matrix, both the job's and the step's `if` let it run. A run whose gate step was skipped still ends

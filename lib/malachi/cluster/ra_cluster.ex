@@ -166,7 +166,7 @@ defmodule Malachi.Cluster.RaCluster do
   A linearizable read that returns `apply(m, f, a ++ [state])` computed **inside the leader**.
 
   For a caller that needs one part of a large state and should not copy the rest across the network.
-  The price is what makes this dangerous: ra 3.1 applies the `{M, F, A}` in the leader's server
+  The price is what makes this dangerous: ra applies the `{M, F, A}` in the leader's server
   process without a `catch` (`ra_machine:apply_fun/3`), so a function that raises, or that is missing
   from the leader's code during a rolling upgrade or a rolled back build, takes that server down and
   forces an election. Only pass a total function from the standard library, which every node has
