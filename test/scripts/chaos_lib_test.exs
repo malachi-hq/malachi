@@ -24,7 +24,7 @@ defmodule ChaosLibTest do
     root = Path.join(dir, "tree")
     File.mkdir_p!(Path.join(root, "scripts"))
 
-    for script <- ~w(chaos_lib.sh cluster_dist_lib.sh generate-dist-certs.sh),
+    for script <- ~w(chaos_lib.sh cluster_lib.sh cluster_dist_lib.sh generate-dist-certs.sh),
         do: File.cp!(Path.join(@scripts, script), Path.join([root, "scripts", script]))
 
     File.cp!(Path.join(@scripts, "../mix.exs"), Path.join(root, "mix.exs"))
@@ -268,6 +268,22 @@ defmodule ChaosLibTest do
       assert Enum.any?(calls, &String.starts_with?(&1, "up -d"))
       refute Enum.any?(calls, &(&1 =~ "malachi.flag enable producer_streams"))
       refute output =~ "the stream keys are on"
+    end
+
+    # The config and reshard drills run only on a workstation and source this library the same way, so this is
+    # what stands in for running them: the generic helpers now live in scripts/cluster_lib.sh, and the drills'
+    # cluster must still be found by its own prefix, three nodes, recreated from nothing.
+    test "goes through cluster_lib with the drills' own prefix, node count and compose file", ctx do
+      assert {output, 0} = drive(ctx, "start_cluster; wait_healthy && echo healthy")
+      assert output =~ "cluster healthy"
+      assert output =~ "healthy"
+      assert output =~ ~r/host load: load average/
+      calls = docker_calls(ctx)
+      assert "ps --filter name=malachi-cluster- --format {{.Names}}" in calls
+      assert "ps --filter name=malachi-cluster --filter health=healthy --format {{.Names}}" in calls
+
+      assert ["down -v", "up -d --force-recreate malachi1 malachi2 malachi3" | _] =
+               Enum.drop_while(calls, &(&1 != "down -v"))
     end
   end
 

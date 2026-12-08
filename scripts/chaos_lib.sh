@@ -11,6 +11,8 @@
 # read by a human still leaves a record.
 
 COMPOSE="docker compose -f docker-compose.cluster.yml"
+# shellcheck source=scripts/cluster_lib.sh
+. scripts/cluster_lib.sh
 # shellcheck source=scripts/cluster_dist_lib.sh
 . scripts/cluster_dist_lib.sh
 # The scratch dir is bind-mounted into the checker container (`-v "$WORK:/chaos"`), so it must live where the
@@ -63,14 +65,7 @@ event() {
   say "event $1"
 }
 
-wait_healthy() {
-  for _ in $(seq 1 48); do
-    h=$(docker ps --filter "name=malachi-cluster" --filter "health=healthy" --format '{{.Names}}' | wc -l | tr -d ' ')
-    [ "$h" = "3" ] && return 0
-    sleep 5
-  done
-  return 1
-}
+wait_healthy() { cluster_wait_healthy malachi-cluster 3; }
 
 build_images() {
   say "building images"
@@ -87,15 +82,11 @@ build_images() {
 # The host load is printed too: a drill that shares the machine with a CPU-heavy job can fail for reasons that
 # are not in the broker, and the run should say so on its face.
 preflight_cluster() {
-  if [ "$OWN_CLUSTER" != "1" ]; then
-    running=$(docker ps --filter "name=malachi-cluster-" --format '{{.Names}}' | sort | tr '\n' ' ')
-    if [ -n "$running" ]; then
-      echo "refusing to start: another cluster is already running (${running% })."
-      echo "Another harness may be using it. If it is a leftover, remove it with: $COMPOSE down -v"
-      abort_run "another cluster is already running (${running% })"
-    fi
+  if [ "$OWN_CLUSTER" != "1" ] && ! cluster_preflight malachi-cluster-; then
+    echo "Another harness may be using it. If it is a leftover, remove it with: $COMPOSE down -v"
+    abort_run "another cluster is already running ($(cluster_running malachi-cluster-))"
   fi
-  echo "host load:$(uptime | sed 's/.*load average/ load average/')"
+  cluster_host_load
 }
 
 # Fresh cluster on fresh volumes; sets NET to the compose network name for partition events.
@@ -103,8 +94,8 @@ start_cluster() {
   say "starting 3-node RF=${RF} cluster (fresh persistent volumes)"
   preflight_cluster
   OWN_CLUSTER=1
-  $COMPOSE down -v >/dev/null 2>&1
-  $COMPOSE up -d --force-recreate malachi1 malachi2 malachi3 >"$WORK/up.log" 2>&1
+  # shellcheck disable=SC2086 # COMPOSE is a command line, split into its words on purpose
+  cluster_fresh_up "$WORK/up.log" $COMPOSE
   wait_healthy || { cat "$WORK/up.log"; abort_run "cluster never converged"; }
   NET=$(docker inspect malachi-cluster-1 --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
   echo "cluster healthy; network: $NET"
