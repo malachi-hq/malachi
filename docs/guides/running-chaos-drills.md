@@ -282,8 +282,11 @@ published. The storage-corruption
 drill also runs in CI (the Storage chaos certification workflow: on demand, weekly, and on pull requests
 that touch storage, replication, repair or the drill). It is not a required check, and it publishes
 nothing: its JSON and any evidence are uploaded as the `chaos-storage` artifact. The config-deployment
-and reshard drills are run by hand, so a record from either stays wherever you point
-`CHAOS_RESULT_FILE`.
+and reshard drills run in CI on demand only (the Config deploy certification and Reshard restart
+certification workflows, dispatched on a branch). Neither is a required check or publishes anything:
+their JSON and any evidence are uploaded as the `chaos-config` and `chaos-reshard` artifacts. The
+reshard drill is red on its two data-plane invariants for the reason its script's header gives, so read
+a red run of it next to a run of the base.
 
 ## Reading a failure
 

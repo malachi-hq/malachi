@@ -193,6 +193,8 @@ defmodule DepsCheck do
     ],
     "security.yml" => ["mix deps.unlock --check-unused", "mix sobelow --config", "mix deps.audit"],
     "results.yml" => ["scripts/docker-chaos-test.sh"],
+    "config-chaos.yml" => ["scripts/docker-config-chaos.sh"],
+    "reshard-chaos.yml" => ["scripts/docker-reshard-restart-chaos.sh"],
     "storage-chaos.yml" => ["scripts/docker-storage-chaos.sh"],
     "upgrade-chaos.yml" => ["scripts/docker-upgrade-chaos.sh"]
   }

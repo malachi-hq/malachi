@@ -406,6 +406,8 @@ defmodule DependencyUpdatesSkillTest do
     "mix sobelow --config" => "mix sobelow --config\n",
     "mix deps.audit" => "mix deps.audit",
     "scripts/docker-chaos-test.sh" => "scripts/docker-chaos-test.sh",
+    "scripts/docker-config-chaos.sh" => "scripts/docker-config-chaos.sh",
+    "scripts/docker-reshard-restart-chaos.sh" => "scripts/docker-reshard-restart-chaos.sh",
     "scripts/docker-storage-chaos.sh" => "scripts/docker-storage-chaos.sh",
     "scripts/docker-upgrade-chaos.sh" => "scripts/docker-upgrade-chaos.sh",
     "pull request CI" => nil

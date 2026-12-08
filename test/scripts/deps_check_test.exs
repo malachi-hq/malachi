@@ -962,6 +962,12 @@ defmodule DepsCheckTest do
         "mix deps.audit" => %{"evidence" => run_url, "sha" => @head, "workflow" => "security.yml"},
         "scripts/docker-upgrade-chaos.sh" => %{"evidence" => run_url, "sha" => @head, "workflow" => "upgrade-chaos.yml"},
         "scripts/docker-chaos-test.sh" => %{"evidence" => run_url, "sha" => @head, "workflow" => "results.yml"},
+        "scripts/docker-config-chaos.sh" => %{"evidence" => run_url, "sha" => @head, "workflow" => "config-chaos.yml"},
+        "scripts/docker-reshard-restart-chaos.sh" => %{
+          "evidence" => run_url,
+          "sha" => @head,
+          "workflow" => "reshard-chaos.yml"
+        },
         "mix test --only multinode" => %{"evidence" => run_url, "sha" => @head, "workflow" => "ci.yml"}
       }
 
@@ -975,6 +981,28 @@ defmodule DepsCheckTest do
 
       assert {["NOT VERIFIED consensus", "  mix deps.audit: a run of ci.yml does not prove it" <> _], 3} =
                DepsCheck.run(["verdict", "consensus", wrong, @head, @main, @tree])
+    end
+
+    test "refuses the run of one drill's workflow as evidence of another drill", %{dir: dir} do
+      run_url = "https://github.com/HectorIFC/malachi/actions/runs/8"
+
+      for {gate, workflow} <- [
+            {"scripts/docker-config-chaos.sh", "reshard-chaos.yml"},
+            {"scripts/docker-reshard-restart-chaos.sh", "config-chaos.yml"},
+            {"scripts/docker-config-chaos.sh", "storage-chaos.yml"},
+            {"scripts/docker-reshard-restart-chaos.sh", "results.yml"}
+          ] do
+        file =
+          results(dir, DepsCheck.gates_for([:consensus]), %{
+            gate => %{"evidence" => run_url, "sha" => @head, "workflow" => workflow}
+          })
+
+        assert DepsCheck.run(["verdict", "consensus", file, @head, @main, @tree]) ==
+                 {[
+                    "NOT VERIFIED consensus",
+                    "  #{gate}: a run of #{workflow} does not prove it: keep the log of a run on Linux"
+                  ], 3}
+      end
     end
 
     test "takes several tiers for a group that mixes them", %{dir: dir} do
