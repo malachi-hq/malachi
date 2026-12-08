@@ -983,26 +983,50 @@ defmodule DepsCheckTest do
                DepsCheck.run(["verdict", "consensus", wrong, @head, @main, @tree])
     end
 
-    test "refuses the run of one drill's workflow as evidence of another drill", %{dir: dir} do
+    test "takes a drill's run only from that drill's own workflow", %{dir: dir} do
       run_url = "https://github.com/HectorIFC/malachi/actions/runs/8"
 
-      for {gate, workflow} <- [
-            {"scripts/docker-config-chaos.sh", "reshard-chaos.yml"},
-            {"scripts/docker-reshard-restart-chaos.sh", "config-chaos.yml"},
-            {"scripts/docker-config-chaos.sh", "storage-chaos.yml"},
-            {"scripts/docker-reshard-restart-chaos.sh", "results.yml"}
-          ] do
+      drills = %{
+        "scripts/docker-chaos-test.sh" => "results.yml",
+        "scripts/docker-config-chaos.sh" => "config-chaos.yml",
+        "scripts/docker-reshard-restart-chaos.sh" => "reshard-chaos.yml",
+        "scripts/docker-storage-chaos.sh" => "storage-chaos.yml",
+        "scripts/docker-upgrade-chaos.sh" => "upgrade-chaos.yml"
+      }
+
+      for {gate, own} <- drills, {_, workflow} <- drills do
         file =
           results(dir, DepsCheck.gates_for([:consensus]), %{
             gate => %{"evidence" => run_url, "sha" => @head, "workflow" => workflow}
           })
 
-        assert DepsCheck.run(["verdict", "consensus", file, @head, @main, @tree]) ==
-                 {[
-                    "NOT VERIFIED consensus",
-                    "  #{gate}: a run of #{workflow} does not prove it: keep the log of a run on Linux"
-                  ], 3}
+        expected =
+          if workflow == own,
+            do: {["VERIFIED consensus"], 0},
+            else:
+              {[
+                 "NOT VERIFIED consensus",
+                 "  #{gate}: a run of #{workflow} does not prove it: keep the log of a run on Linux"
+               ], 3}
+
+        assert DepsCheck.run(["verdict", "consensus", file, @head, @main, @tree]) == expected,
+               "#{gate} from a run of #{workflow}"
       end
+    end
+
+    test "reports a red reshard run NOT VERIFIED, known failure or not", %{dir: dir} do
+      file =
+        results(dir, DepsCheck.gates_for([:consensus]), %{
+          "scripts/docker-reshard-restart-chaos.sh" => %{
+            "evidence" => "https://github.com/HectorIFC/malachi/actions/runs/9",
+            "sha" => @head,
+            "workflow" => "reshard-chaos.yml",
+            "status" => "fail"
+          }
+        })
+
+      assert DepsCheck.run(["verdict", "consensus", file, @head, @main, @tree]) ==
+               {["NOT VERIFIED consensus", "  scripts/docker-reshard-restart-chaos.sh: status \"fail\", not pass"], 3}
     end
 
     test "takes several tiers for a group that mixes them", %{dir: dir} do

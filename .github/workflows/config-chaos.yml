@@ -14,6 +14,11 @@ on:
       - mix.lock
       - scripts/docker-config-chaos.sh
       - scripts/chaos_lib.sh
+      - scripts/cluster_dist_lib.sh
+      - scripts/generate-dist-certs.sh
+      - scripts/chaos_checker.exs
+      - docker-compose.cluster.yml
+      - benchmark/Dockerfile.loadtest
       - .github/workflows/config-chaos.yml
   workflow_dispatch:
 

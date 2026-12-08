@@ -18,6 +18,11 @@ on:
       - mix.lock
       - scripts/docker-reshard-restart-chaos.sh
       - scripts/chaos_lib.sh
+      - scripts/cluster_dist_lib.sh
+      - scripts/generate-dist-certs.sh
+      - scripts/chaos_checker.exs
+      - docker-compose.cluster.yml
+      - benchmark/Dockerfile.loadtest
       - .github/workflows/reshard-chaos.yml
   workflow_dispatch:
 

@@ -513,8 +513,13 @@ Two failures are known and not the update's: the node fault drill's post chaos p
 flush window property, about once in 37 runs (#220). A failure there is the update's only when a rerun
 of the same commit fails again. The reshard drill is red on its two data-plane invariants (acked-write
 survival and the post chaos produce) for a reason its script's header gives, while its reshard and ring
-events pass. A red reshard run is the update's unless a run of the base, on the commit before the
-update, failed with the same `failures` and `invariants` lists and the same verify counts.
+events pass. A red reshard run is the update's unless every entry of its `failures` is one of those two
+invariants and a run of the base, on the commit before the update, failed on the same entries. Compare
+what failed, not the numbers an entry carries: `invariants` and the post chaos produce's message hold
+counts and rates that differ on every run. A failure of the reshard or of the ring (the ring size, its
+change across the restart, the reconvergence) is always the update's. Either way the gate is recorded
+with `"status": "fail"`, so the verdict reports it NOT VERIFIED: the pull request names the base run
+next to the head run, and merging is the contributor's decision.
 
 When a gate fails because of one package, take that package out of the group, resolve the lock again
 for the rest, and report the failure with its log. Never change application code to make an update
