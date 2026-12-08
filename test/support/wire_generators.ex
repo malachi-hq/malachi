@@ -55,7 +55,7 @@ defmodule Malachi.Test.WireGenerators do
             value <- binary(max_length: value_max),
             key <- one_of([constant(nil), binary(max_length: key_max)]),
             headers <-
-              list_of({binary(max_length: header_max), binary(max_length: header_max)}, max_length: headers_max)
+              list_of(tuple({binary(max_length: header_max), binary(max_length: header_max)}), max_length: headers_max)
           ) do
         {value, key, headers}
       end
@@ -148,16 +148,20 @@ defmodule Malachi.Test.WireGenerators do
   defp one_mutation_gen(binary) do
     size = byte_size(binary)
 
+    # a byte of `binary`, where a mutation lands
+    position = integer(0..(size - 1))
+    lying = member_of([0, 1, size + 1, 0x8000_0000, 0xFFFF_FFFF])
+
     one_of([
-      map({integer(0..(size - 1)), integer(0..7)}, fn {at, bit} -> flip(binary, at, bit) end),
-      map(integer(0..(size - 1)), &binary_part(binary, 0, &1)),
-      map({integer(0..(size - 1)), member_of([0, 1, size + 1, 0x8000_0000, 0xFFFF_FFFF])}, fn {at, value} ->
-        overwrite(binary, at, <<value::32>>)
+      map(tuple({position, integer(0..7)}), fn {at, bit} -> flip(binary, at, bit) end),
+      map(position, &binary_part(binary, 0, &1)),
+      map(tuple({position, lying}), fn {at, value} -> overwrite(binary, at, <<value::32>>) end),
+      map(tuple({position, member_of([0xFF, 65])}), fn {at, value} -> overwrite(binary, at, <<value>>) end),
+      map(tuple({integer(0..size), binary(min_length: 1, max_length: 32)}), fn {at, bytes} ->
+        insert(binary, at, bytes)
       end),
-      map({integer(0..(size - 1)), member_of([0xFF, 65])}, fn {at, value} -> overwrite(binary, at, <<value>>) end),
-      map({integer(0..size), binary(min_length: 1, max_length: 32)}, fn {at, bytes} -> insert(binary, at, bytes) end),
       map(binary(min_length: 1, max_length: 64), &(binary <> &1)),
-      map({integer(0..(size - 1)), integer(1..16)}, fn {at, len} -> repeat(binary, at, len) end)
+      map(tuple({position, integer(1..16)}), fn {at, len} -> repeat(binary, at, len) end)
     ])
   end
 
