@@ -8,22 +8,12 @@ defmodule Malachi.BatchCodecTest do
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
   alias Malachi.Log.Record
+  alias Malachi.Test.WireGenerators
   alias Malachi.Wire.Batch
 
   @cap 16_777_216
 
-  defp record_gen do
-    gen all(
-          value <- binary(max_length: 64),
-          key <- one_of([constant(nil), binary(max_length: 16)]),
-          headers <- list_of({binary(max_length: 8), binary(max_length: 8)}, max_length: 3),
-          timestamp <- integer(0..4_000_000_000_000)
-        ) do
-      %Record{value: value, key: key, headers: headers, timestamp: timestamp}
-    end
-  end
-
-  defp entries_gen, do: list_of(tuple({record_gen(), boolean()}), min_length: 1, max_length: 20)
+  defp entries_gen, do: WireGenerators.entries_gen()
 
   property "validate/5 reads back what build/2 wrote, with the same fields, for every codec" do
     check all(entries <- entries_gen(), codec <- member_of(BatchCodec.codecs())) do

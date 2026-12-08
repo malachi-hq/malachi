@@ -29,14 +29,6 @@ defmodule Malachi.BinaryProtocolSecurityTest do
   # decodes an error response payload (the reason travels as a length-prefixed string)
   defp reason(payload), do: Wire.decode_auth_resp(payload)
 
-  # a valid request on a fresh authenticated connection must still succeed, proof the server survived
-  defp assert_server_alive do
-    socket = connect_auth()
-    {code, _} = TCPHelper.request(socket, Wire.create_topic_key(), 1, Wire.encode_create_topic_req("surv_#{uniq()}", 8))
-    assert code == Wire.ok_code()
-    :gen_tcp.close(socket)
-  end
-
   describe "authentication" do
     test "rejects invalid credentials" do
       socket = connect()
@@ -64,7 +56,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       _ = TCPHelper.recv_frame(socket, timeout: 500)
       :gen_tcp.close(socket)
 
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
   end
 
@@ -129,7 +121,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       :ok = :gen_tcp.send(socket, <<1_000_000::32, 1, 2, 3>>)
       :gen_tcp.close(socket)
 
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
   end
 
@@ -147,7 +139,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       assert reason(payload) == "frame_too_large"
 
       :gen_tcp.close(socket)
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
 
     test "an oversized first (auth) frame is rejected at the handshake" do
@@ -158,7 +150,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       _ = TCPHelper.recv_frame(socket, timeout: 1_000)
       :gen_tcp.close(socket)
 
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
 
     test "the boundary: a frame at the cap is processed, one over is rejected" do
