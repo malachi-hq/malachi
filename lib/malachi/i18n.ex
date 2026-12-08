@@ -1307,6 +1307,14 @@ defmodule Malachi.I18n do
       "pt_BR" => "Não foi possível ler sua conta agora. Tente de novo em instantes.",
       "en_US" => "Your account could not be read right now. Try again shortly."
     },
+    "errors.auth.csrf_rejected" => %{
+      "pt_BR" => "Este login não veio da página de login do painel. Recarregue a página e entre de novo.",
+      "en_US" => "This login did not come from the dashboard's login page. Reload the page and sign in again."
+    },
+    "errors.http.unsupported_media_type" => %{
+      "pt_BR" => "Este endereço só aceita um corpo application/json.",
+      "en_US" => "This address only takes an application/json body."
+    },
     "errors.http.invalid_request" => %{
       "pt_BR" => "A requisição não é válida.",
       "en_US" => "The request is not valid."

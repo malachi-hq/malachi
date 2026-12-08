@@ -39,6 +39,26 @@ defmodule UpgradeChaosMetricsTest do
     assert stdin =~ "Authorization: Bearer tok_EN-123\r\n"
   end
 
+  test "logs in on /token, the scripts' login, and stops there when it answers", ctx do
+    assert {_output, 0} = run_in_node_script(ctx, "tok_EN-123")
+    logins = ctx.argv |> File.read!() |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "wget "))
+    assert [only] = logins
+    assert String.ends_with?(only, "http://127.0.0.1:4041/token")
+  end
+
+  # A node still on a release from before /token existed answers 404 there; busybox wget then prints nothing
+  # and exits non-zero, and that node's /login still carries the token in its body.
+  test "falls back to /login on a node that has no /token", ctx do
+    assert {output, 0} = run_in_node_script(ctx, "tok_old", "login")
+    assert output =~ "kind=\"cast\"} 7"
+
+    logins = ctx.argv |> File.read!() |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "wget "))
+    assert [first, second] = logins
+    assert String.ends_with?(first, "/token")
+    assert String.ends_with?(second, "/login")
+    refute File.read!(ctx.argv) =~ "admin123"
+  end
+
   test "a login that answers no token scrapes nothing and fails", ctx do
     assert {_output, 1} = run_in_node_script(ctx, "")
     refute File.read!(ctx.argv) =~ "nc "
@@ -53,7 +73,7 @@ defmodule UpgradeChaosMetricsTest do
   end
 
   # The heredoc `unexpected_casts` sends to `docker exec -i ... sh -s`, run under sh as the node would.
-  defp run_in_node_script(ctx, token) do
+  defp run_in_node_script(ctx, token, serves \\ "token") do
     [_, after_start] = @drill |> File.read!() |> String.split("sh -s 2>/dev/null <<'EOF'", parts: 2)
     [_line_rest, body] = String.split(after_start, "\n", parts: 2)
     [script, _] = String.split(body, "\nEOF\n", parts: 2)
@@ -63,7 +83,8 @@ defmodule UpgradeChaosMetricsTest do
         {"PATH", ctx.stubs <> ":" <> System.get_env("PATH", "")},
         {"STUB_ARGV_LOG", ctx.argv},
         {"STUB_STDIN_LOG", ctx.stdin},
-        {"STUB_TOKEN", token}
+        {"STUB_TOKEN", token},
+        {"STUB_SERVES", serves}
       ],
       stderr_to_stdout: true
     )
@@ -79,7 +100,11 @@ defmodule UpgradeChaosMetricsTest do
     #!/bin/sh
     printf 'wget %s\n' "$*" >> "$STUB_ARGV_LOG"
     { printf 'wget:'; cat; printf '\n'; } >> "$STUB_STDIN_LOG"
-    printf '{"s":"ok","token":"%s"}' "$STUB_TOKEN"
+    for url; do :; done
+    case "$url" in
+      */"$STUB_SERVES") printf '{"s":"ok","token":"%s"}' "$STUB_TOKEN" ;;
+      *) exit 1 ;;
+    esac
     """
   end
 

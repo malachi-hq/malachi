@@ -150,14 +150,15 @@ defmodule DashboardSecurityBenchmark do
     end
   end
 
-  # Logs in through the dashboard's HTTP /login and returns the session token from the JSON response.
+  # Logs in through the dashboard's HTTP /token, the scripts' login, and returns the session token from the JSON
+  # response.
   defp fetch_dashboard_token do
     case :gen_tcp.connect({127, 0, 0, 1}, @dashboard_port, [:binary, active: false], 5000) do
       {:ok, socket} ->
         body = Jason.encode!(%{username: "admin", password: "admin123"})
 
         request =
-          "POST /login HTTP/1.1\r\n" <>
+          "POST /token HTTP/1.1\r\n" <>
             "Host: localhost\r\n" <>
             "Content-Type: application/json\r\n" <>
             "Content-Length: #{byte_size(body)}\r\n\r\n" <> body
@@ -197,7 +198,7 @@ defmodule DashboardSecurityBenchmark do
         body = Jason.encode!(%{username: "admin", password: "admin123"})
         
         request = """
-        POST /login HTTP/1.1\r
+        POST /token HTTP/1.1\r
         Host: localhost\r
         Content-Type: application/json\r
         Content-Length: #{byte_size(body)}\r

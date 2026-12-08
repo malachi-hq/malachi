@@ -55,9 +55,13 @@ defmodule Malachi.DashboardContentLengthTest do
   # asks for a non-negative integer. The cookies expect the Secure policy off, which setup pins.
   @framed [
     {"serve_login_page", :GET, "/login", :none, %{}, nil, 200, @html},
-    {"send_login_success", :POST, "/login", :none, %{}, :valid_login, 200,
+    {"send_login_success, browser", :POST, "/login", :login_form, %{}, :valid_login, 200,
      Map.put(@json, "set-cookie", {:wraps, "malachi_token=", "; HttpOnly; Path=/; SameSite=Strict"})},
-    {"send_problem, wrong password", :POST, "/login", :none, %{}, :wrong_login, 401, @problem_401},
+    {"send_login_success, token", :POST, "/token", :none, %{}, :valid_login, 200, @json},
+    {"send_problem, wrong password", :POST, "/login", :login_form, %{}, :wrong_login, 401, @problem_401},
+    {"send_problem, no login token", :POST, "/login", :none, %{}, :valid_login, 403, @problem},
+    {"send_problem, form-encoded login", :POST, "/token", :none, %{"Content-Type" => "text/plain"}, :valid_login, 415,
+     @problem},
     {"send_problem, invalid token", :GET, "/metrics", :bogus_bearer, %{}, nil, 401, @problem_401},
     {"send_problem, no credentials", :GET, "/metrics", :none, %{}, nil, 401, @problem_401},
     {"serve_html", :GET, "/", :cookie, %{}, nil, 200, @html},
@@ -137,14 +141,20 @@ defmodule Malachi.DashboardContentLengthTest do
     assert_headers(rate_limited, Map.put(@problem, "retry-after", :integer))
   end
 
-  defp request(method, path, credentials, headers, body, token) do
-    {:ok, socket} = DashboardHelper.connect()
+  # :login_form loads the login page first, as a browser does, and sends its token in the body and its cookie
+  # back, which is what POST /login asks of a browser (Malachi.Dashboard.LoginGuard).
+  defp request(method, path, :login_form, headers, body, _token) do
+    form = DashboardHelper.login_form()
+    body = body |> request_body() |> Jason.decode!() |> Map.put("csrf_token", form.token) |> Jason.encode!()
+    send_and_read(method, path, Map.put(headers, "Cookie", form.cookie), body)
+  end
 
-    :ok =
-      DashboardHelper.send_request(socket, method, path,
-        headers: Map.merge(headers, credential_headers(credentials, token)),
-        body: request_body(body)
-      )
+  defp request(method, path, credentials, headers, body, token),
+    do: send_and_read(method, path, Map.merge(credential_headers(credentials, token), headers), request_body(body))
+
+  defp send_and_read(method, path, headers, body) do
+    {:ok, socket} = DashboardHelper.connect()
+    :ok = DashboardHelper.send_request(socket, method, path, headers: headers, body: body)
 
     {:ok, response} = DashboardHelper.recv_framed(socket)
     :gen_tcp.close(socket)

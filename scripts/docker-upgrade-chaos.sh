@@ -428,9 +428,15 @@ effective_version() {
 # scrape is a raw HTTP/1.0 request on nc's stdin, since busybox wget reads no header from a file.
 unexpected_casts() {
   docker exec -i "malachi-cluster-$1" sh -s 2>/dev/null <<'EOF' | sed -n 's/^malachi_unexpected_messages_total{server="replication",kind="cast"} \([0-9][0-9]*\).*/\1/p'
-token=$(printf '%s' '{"username":"admin","password":"admin123"}' |
-  wget -qO- -T 5 --header 'Content-Type: application/json' --post-file /dev/stdin http://127.0.0.1:4041/login |
-  sed -n 's/.*"token":"\([A-Za-z0-9_-]*\)".*/\1/p')
+# /token is the scripts' login; a node still on a release from before it was added only has /login, which
+# answered with the token in its body there.
+login() {
+  printf '%s' '{"username":"admin","password":"admin123"}' |
+    wget -qO- -T 5 --header 'Content-Type: application/json' --post-file /dev/stdin "http://127.0.0.1:4041/$1" |
+    sed -n 's/.*"token":"\([A-Za-z0-9_-]*\)".*/\1/p'
+}
+token=$(login token)
+[ -n "$token" ] || token=$(login login)
 [ -n "$token" ] || exit 1
 printf 'GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nAccept: text/plain\r\n\r\n' "$token" |
   nc -w 5 127.0.0.1 4041

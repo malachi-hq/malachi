@@ -127,6 +127,18 @@ test('topicIndexFrom resolves the header from a nested target and ignores everyt
   assert.equal(app.topicIndexFrom({}), null);
 });
 
+test('a login is sent as JSON with the page token, so another site can neither send nor forge it', () => {
+  const request = login.buildLoginRequest('alice', 'secret', 'tok_123');
+  assert.equal(request.method, 'POST');
+  assert.deepEqual(request.headers, { 'Content-Type': 'application/json' });
+  assert.deepEqual(JSON.parse(request.body), { username: 'alice', password: 'secret', csrf_token: 'tok_123' });
+});
+
+test('the login error messages name an expired login page and a refused media type', () => {
+  assert.match(login.getErrorMessage('errors.auth.csrf_rejected'), /Reload/);
+  assert.match(login.getErrorMessage('errors.http.unsupported_media_type'), /Reload/);
+});
+
 test('the login error messages map known problem types and fall back for anything else', () => {
   assert.equal(login.getErrorMessage('errors.auth.invalid_credentials'), 'Invalid username or password');
   assert.equal(login.getErrorMessage('errors.http.rate_limited'), 'Too many attempts. Please try again later.');

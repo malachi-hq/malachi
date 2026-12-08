@@ -86,11 +86,12 @@ defmodule Malachi.Console.Access do
   }
 
   @routes [
-    # Public: the login flow, the probes, the logo and the dashboard's script and stylesheet
-    # (Malachi.Dashboard.Assets: fixed files, no data) send no credentials. The login page loads its assets
-    # before there is a session.
+    # Public: the login flow (the browser's /login and the scripts' /token), the probes, the logo and the
+    # dashboard's script and stylesheet (Malachi.Dashboard.Assets: fixed files, no data) send no credentials.
+    # The login page loads its assets before there is a session.
     {"GET", ["login"], :public},
     {"POST", ["login"], :public},
+    {"POST", ["token"], :public},
     {"GET", ["logout"], :public},
     {"GET", ["health"], :public},
     {"GET", ["ready"], :public},

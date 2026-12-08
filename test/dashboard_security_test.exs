@@ -175,50 +175,22 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   describe "login endpoint" do
-    test "POST /login with valid credentials returns token and Set-Cookie" do
-      case DashboardHelper.connect() do
-        {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
+    # The browser's login answers with the HttpOnly cookie alone: the session never reaches a script.
+    test "POST /login with valid credentials sets the session cookie and returns no token" do
+      {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123")
 
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
-
-          assert String.contains?(response, "200 OK") or
-                   String.contains?(response, "200")
-
-          assert String.contains?(response, "token")
-          assert String.contains?(response, "Set-Cookie: malachi_token=")
-          assert String.contains?(response, "HttpOnly")
-
-          :gen_tcp.close(socket)
-
-        {:error, _} ->
-          :ok
-      end
+      assert status_code(response) == 200
+      assert String.contains?(response, "Set-Cookie: malachi_token=")
+      assert String.contains?(response, "HttpOnly")
+      [_head, body] = String.split(response, "\r\n\r\n", parts: 2)
+      assert Jason.decode!(body) == %{"s" => "ok"}
     end
 
     test "POST /login with invalid credentials returns 401" do
-      case DashboardHelper.connect() do
-        {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "wrong_password"})
+      {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "wrong_password")
 
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
-
-          assert String.contains?(response, "401 Unauthorized")
-          assert String.contains?(response, "errors.auth.invalid_credentials")
-
-          :gen_tcp.close(socket)
-
-        {:error, _} ->
-          :ok
-      end
+      assert String.contains?(response, "401 Unauthorized")
+      assert String.contains?(response, "errors.auth.invalid_credentials")
     end
 
     test "GET /login returns HTML login page" do
@@ -905,7 +877,7 @@ defmodule Malachi.DashboardSecurityTest do
               body = Jason.encode!(%{"username" => "nonexistent", "password" => "wrong"})
 
               request =
-                "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
+                "POST /token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
 
               :gen_tcp.send(socket, request)
 
@@ -1044,14 +1016,8 @@ defmodule Malachi.DashboardSecurityTest do
       # Step 1: Login and capture Set-Cookie
       case DashboardHelper.connect() do
         {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, login_response} = :gen_tcp.recv(socket, 0, 2000)
           :gen_tcp.close(socket)
+          {:ok, login_response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123")
 
           assert String.contains?(login_response, "Set-Cookie: malachi_token=")
 
@@ -1305,13 +1271,8 @@ defmodule Malachi.DashboardSecurityTest do
       # token is minted over HTTP with a User-Agent, so a hardcoded "" at login would make this fail.
       case DashboardHelper.connect() do
         {:ok, login_socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
           {:ok, login_resp} =
-            DashboardHelper.request(login_socket, :POST, "/login",
-              body: body,
-              headers: %{"User-Agent" => "AgentX/1.0"}
-            )
+            DashboardHelper.browser_login("dashboard_admin", "admin_pass_123", headers: %{"User-Agent" => "AgentX/1.0"})
 
           :gen_tcp.close(login_socket)
           token = DashboardHelper.extract_set_cookie(login_resp)
@@ -1438,13 +1399,7 @@ defmodule Malachi.DashboardSecurityTest do
   # Both of these bind the socket with a match rather than a case: a connection that fails has to fail the
   # test, not pass it quietly.
   defp login_response(extra_headers \\ %{}) do
-    {:ok, socket} = DashboardHelper.connect()
-    body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
-    {:ok, response} =
-      DashboardHelper.request(socket, :POST, "/login", body: body, headers: extra_headers)
-
-    :gen_tcp.close(socket)
+    {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123", headers: extra_headers)
     response
   end
 

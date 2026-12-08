@@ -21,6 +21,6 @@ defmodule Malachi.DashboardJsTest do
   end
 
   test "the pure functions pass their unit tests", %{node: node} do
-    NodeUnit.assert_pass(node, @unit_tests, tests: 9)
+    NodeUnit.assert_pass(node, @unit_tests, tests: 11)
   end
 end

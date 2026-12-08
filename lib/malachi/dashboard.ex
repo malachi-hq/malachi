@@ -18,6 +18,7 @@ defmodule Malachi.Dashboard do
   alias Malachi.Console.Access
   alias Malachi.Console.Reads
   alias Malachi.Dashboard.Assets
+  alias Malachi.Dashboard.LoginGuard
   alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.HTTP.Limits
   alias Malachi.HTTP.Problem
@@ -343,16 +344,22 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  defp send_login_success(socket, token, headers) do
+  # The browser gets the session only as the HttpOnly cookie: no script on the page ever holds it. A script
+  # gets it only in the body, and no cookie, so a forged /token request leaves nothing in the browser.
+  defp send_login_success(socket, token, headers, :browser) do
     warn_on_proto_mismatch(headers)
-    body = Jason.encode!(%{"s" => "ok", "token" => token})
 
     headers = [
       {"Content-Type", "application/json"},
       {"Set-Cookie", "malachi_token=#{token}; HttpOnly; Path=/; SameSite=Strict#{secure_cookie_flag()}"}
     ]
 
-    send_response(socket, "200 OK", headers, body, "/login")
+    send_response(socket, "200 OK", headers, Jason.encode!(%{"s" => "ok"}), "/login")
+  end
+
+  defp send_login_success(socket, token, _headers, :token) do
+    body = Jason.encode!(%{"s" => "ok", "token" => token})
+    send_response(socket, "200 OK", [{"Content-Type", "application/json"}], body, "/token")
   end
 
   # Every error leaves as an application/problem+json body built by Malachi.HTTP.Problem, the shape the
@@ -394,47 +401,70 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  defp handle_login(socket, headers, client_ip) do
-    case read_json_body(socket, headers) do
-      {:ok, %{"username" => username, "password" => password}} ->
-        case Access.check_login_bucket(client_ip) do
-          :ok ->
-            # Authenticate
-            case Auth.authenticate(username, password, client_ip, extract_user_agent(headers)) do
-              {:ok, token} ->
-                Metrics.increment_dashboard_auth_success()
+  # The browser's login (POST /login) and the scripts' one (POST /token) share the credential check and
+  # differ in what they prove first and what they answer: the browser proves the request came from the
+  # login page (Malachi.Dashboard.LoginGuard) and gets only the HttpOnly session cookie; a script gets the
+  # Bearer token in the body and no cookie, which is why it needs no proof that another site could forge.
+  defp handle_login(socket, headers, client_ip, kind) do
+    with :ok <- check_login_headers(headers, kind),
+         {:ok, %{"username" => username, "password" => password} = body} <- read_json_body(socket, headers),
+         :ok <- check_login_token(headers, body, kind) do
+      authenticate_login(socket, headers, client_ip, kind, username, password)
+    else
+      {:error, refusal} when refusal in [:unsupported_media_type, :csrf_rejected] ->
+        Metrics.increment_dashboard_auth_blocked()
+        send_problem(socket, refusal, login_path(kind))
 
-                AuditLog.log_event(
-                  :dashboard_login_success,
-                  %{username: username, ip: client_ip},
-                  "login",
-                  :success,
-                  %{}
-                )
+      _malformed ->
+        send_problem(socket, :invalid_request, login_path(kind))
+    end
+  end
 
-                send_login_success(socket, token, headers)
+  defp check_login_headers(headers, :browser), do: LoginGuard.check_headers(headers)
 
-              {:error, _reason} ->
-                Metrics.increment_dashboard_auth_failed()
+  defp check_login_headers(headers, :token),
+    do: if(LoginGuard.json?(headers), do: :ok, else: {:error, :unsupported_media_type})
 
-                AuditLog.log_event(
-                  :dashboard_auth_failure,
-                  %{username: username, ip: client_ip},
-                  "login",
-                  :failure,
-                  %{reason: :invalid_credentials}
-                )
+  defp check_login_token(headers, body, :browser), do: LoginGuard.check_token(headers, body, secure_cookie?())
+  defp check_login_token(_headers, _body, :token), do: :ok
 
-                send_problem(socket, :invalid_credentials, "/login")
-            end
+  defp login_path(:browser), do: "/login"
+  defp login_path(:token), do: "/token"
 
-          {:error, :rate_limit_exceeded, retry_after_ms} ->
-            Metrics.increment_dashboard_auth_blocked()
-            send_problem(socket, {:rate_limited, retry_after_ms}, "/login")
+  defp authenticate_login(socket, headers, client_ip, kind, username, password) do
+    case Access.check_login_bucket(client_ip) do
+      :ok ->
+        case Auth.authenticate(username, password, client_ip, extract_user_agent(headers)) do
+          {:ok, token} ->
+            Metrics.increment_dashboard_auth_success()
+
+            AuditLog.log_event(
+              :dashboard_login_success,
+              %{username: username, ip: client_ip},
+              "login",
+              :success,
+              %{}
+            )
+
+            send_login_success(socket, token, headers, kind)
+
+          {:error, _reason} ->
+            Metrics.increment_dashboard_auth_failed()
+
+            AuditLog.log_event(
+              :dashboard_auth_failure,
+              %{username: username, ip: client_ip},
+              "login",
+              :failure,
+              %{reason: :invalid_credentials}
+            )
+
+            send_problem(socket, :invalid_credentials, login_path(kind))
         end
 
-      _ ->
-        send_problem(socket, :invalid_request, "/login")
+      {:error, :rate_limit_exceeded, retry_after_ms} ->
+        Metrics.increment_dashboard_auth_blocked()
+        send_problem(socket, {:rate_limited, retry_after_ms}, login_path(kind))
     end
   end
 
@@ -449,7 +479,12 @@ defmodule Malachi.Dashboard do
     {"Cache-Control", "no-store, no-cache, must-revalidate"}
   ]
 
-  defp serve_login_page(socket), do: send_response(socket, "200 OK", @html_headers, login_page_html(), "/login")
+  # Every login page carries a fresh token, in its form and in a cookie (Malachi.Dashboard.LoginGuard).
+  defp serve_login_page(socket) do
+    token = LoginGuard.new_token()
+    headers = [{"Set-Cookie", LoginGuard.set_cookie(token, secure_cookie?())} | @html_headers]
+    send_response(socket, "200 OK", headers, login_page_html(token), "/login")
+  end
 
   # --- user management: REST CRUD over the replicated user store. The auth stage already gated these to
   # the console :admin role (Malachi.Console.Access), so the handlers run only for console admins.
@@ -704,7 +739,10 @@ defmodule Malachi.Dashboard do
     do: serve_login_page(socket)
 
   defp handle_route(socket, %{method: :POST, path: "/login"}, headers, client_ip, _session),
-    do: handle_login(socket, headers, client_ip)
+    do: handle_login(socket, headers, client_ip, :browser)
+
+  defp handle_route(socket, %{method: :POST, path: "/token"}, headers, client_ip, _session),
+    do: handle_login(socket, headers, client_ip, :token)
 
   defp handle_route(socket, %{method: :GET, path: "/health"}, _headers, _client_ip, _session),
     do: serve_health(socket)
@@ -1046,8 +1084,9 @@ defmodule Malachi.Dashboard do
   # The form names POST and /login although login.js submits it: if the script ever fails to load (a policy
   # that blocks it, a network error), the browser falls back to submitting the form itself, and a form with no
   # method is a GET that puts the password in the URL, where history, proxies and access logs keep it. As a POST
-  # it gets a 400 problem instead.
-  defp login_page_html do
+  # it gets a 415 problem instead, since
+  # the browser sends it form-encoded and the route takes only JSON.
+  defp login_page_html(csrf_token) do
     """
     <!DOCTYPE html>
     <html>
@@ -1063,6 +1102,7 @@ defmodule Malachi.Dashboard do
         <h1><img src="/logo.svg" alt="Malachi" class="brand-logo">Malachi</h1>
         <div id="error" class="error"></div>
         <form id="loginForm" method="post" action="/login">
+          <input type="hidden" id="csrfToken" name="#{LoginGuard.field()}" value="#{csrf_token}">
           <div class="form-group">
             <label for="username">Username</label>
             <input type="text" id="username" name="username" autocomplete="username" required autofocus>

@@ -97,7 +97,7 @@ defmodule Malachi.DashboardCSPTest do
     test "the login form the login script binds is on the page" do
       html = get("/login", nil).body
 
-      for id <- ~w(loginForm error username password loginBtn), do: assert(html =~ ~s(id="#{id}"))
+      for id <- ~w(loginForm csrfToken error username password loginBtn), do: assert(html =~ ~s(id="#{id}"))
       assert html =~ ~s(<body class="login-page">)
       # Without the script the browser submits the form itself; it must never be a GET with the password in the URL.
       assert html =~ ~s(<form id="loginForm" method="post" action="/login">)
@@ -116,7 +116,9 @@ defmodule Malachi.DashboardCSPTest do
     {:ok, response} = DashboardHelper.recv_framed(socket)
     :gen_tcp.close(socket)
 
-    assert response.status == 400
+    # The form sends its own media type, which the route refuses before it reads the body.
+    assert response.status == 415
+    assert Jason.decode!(response.body)["type"] == "errors.http.unsupported_media_type"
     assert header_values(response, "set-cookie") == []
   end
 

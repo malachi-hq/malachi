@@ -1787,7 +1787,7 @@ defmodule ChaosChecker do
   # --- topology (dashboard HTTP) ---
 
   # Logs into the first reachable node's dashboard and fetches the topic drill-down. Plain :httpc
-  # (the dashboard speaks HTTP/1.1 on 4041); the Bearer token comes from POST /login, the same
+  # (the dashboard speaks HTTP/1.1 on 4041); the Bearer token comes from POST /token, the same
   # credentials the wire connection uses.
   # Starts :inets here rather than at each call site: the dashboard is now read from the verify
   # failure paths too, and an http client that is only started on one of them is a diagnostic that
@@ -1806,8 +1806,7 @@ defmodule ChaosChecker do
     http_opts = [timeout: 5_000]
     opts = [body_format: :binary]
 
-    with {:ok, {{_http, 200, _msg}, _hdrs, login}} <-
-           :httpc.request(:post, {~c"#{base}/login", [], ~c"application/json", login_body}, http_opts, opts),
+    with {:ok, login} <- dashboard_login(base, login_body, http_opts, opts),
          {:ok, %{"token" => token}} <- Jason.decode(login),
          auth = [{~c"authorization", ~c"Bearer #{token}"}],
          {:ok, {{_http2, 200, _msg2}, _hdrs2, detail}} <-
@@ -1817,6 +1816,27 @@ defmodule ChaosChecker do
     else
       _error when rest != [] -> request_topology(rest, topic)
       error -> {:error, error}
+    end
+  end
+
+  @doc """
+  Logs in to the dashboard at `base` and returns the JSON body that carries the Bearer token. POST /token is
+  the scripts' login. A node on a release from before it existed answers 404 there, and its /login still
+  returns the token in the body, so the upgrade drill can read a cluster mid-upgrade.
+  """
+  def dashboard_login(base, body, http_opts, opts) do
+    case :httpc.request(:post, {~c"#{base}/token", [], ~c"application/json", body}, http_opts, opts) do
+      {:ok, {{_http, 200, _msg}, _hdrs, login}} ->
+        {:ok, login}
+
+      {:ok, {{_http, 404, _msg}, _hdrs, _body}} ->
+        case :httpc.request(:post, {~c"#{base}/login", [], ~c"application/json", body}, http_opts, opts) do
+          {:ok, {{_http, 200, _msg}, _hdrs, login}} -> {:ok, login}
+          other -> {:error, other}
+        end
+
+      other ->
+        {:error, other}
     end
   end
 

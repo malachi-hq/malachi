@@ -31,10 +31,12 @@ defmodule Malachi.HTTP.Problem do
     "errors.auth.session_rejected" => 401,
     "errors.auth.session_invalid" => 401,
     "errors.auth.missing_role" => 403,
+    "errors.auth.csrf_rejected" => 403,
     "errors.auth.unavailable" => 503,
     "errors.http.invalid_request" => 400,
     "errors.http.not_found" => 404,
     "errors.http.method_not_allowed" => 405,
+    "errors.http.unsupported_media_type" => 415,
     "errors.http.header_fields_too_large" => 431,
     "errors.http.rate_limited" => 429,
     "errors.users.exists" => 409,
@@ -121,7 +123,9 @@ defmodule Malachi.HTTP.Problem do
   defp classify({:missing_role, required, actual}),
     do: {"errors.auth.missing_role", %{"required_role" => role_string(required), "role" => role_string(actual)}}
 
+  defp classify(:csrf_rejected), do: {"errors.auth.csrf_rejected", %{}}
   defp classify(:invalid_request), do: {"errors.http.invalid_request", %{}}
+  defp classify(:unsupported_media_type), do: {"errors.http.unsupported_media_type", %{}}
   defp classify(:not_found), do: {"errors.http.not_found", %{}}
   defp classify({:topic_not_found, topic}), do: {"errors.topics.not_found", %{"topic" => topic}}
 

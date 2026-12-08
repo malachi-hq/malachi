@@ -10,9 +10,21 @@ function getErrorMessage(type) {
     'errors.auth.invalid_credentials': 'Invalid username or password',
     'errors.http.rate_limited': 'Too many attempts. Please try again later.',
     'errors.http.invalid_request': 'Enter a username and a password.',
-    'errors.http.header_fields_too_large': 'The request was too large. Clear the cookies for this site and try again.'
+    'errors.http.header_fields_too_large': 'The request was too large. Clear the cookies for this site and try again.',
+    'errors.auth.csrf_rejected': 'This login page expired. Reload it and try again.',
+    'errors.http.unsupported_media_type': 'The browser sent the login in a form the dashboard does not take. Reload the page.'
   };
   return Object.prototype.hasOwnProperty.call(messages, type) ? messages[type] : 'An error occurred. Please try again.';
+}
+
+// The fetch options of one login: JSON, which a form on another site cannot send without a preflight, with
+// the page's token, which another site cannot read (Malachi.Dashboard.LoginGuard).
+function buildLoginRequest(username, password, csrfToken) {
+  return {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password, csrf_token: csrfToken })
+  };
 }
 
 function startLogin() {
@@ -25,17 +37,14 @@ function startLogin() {
 
     const username = document.getElementById('username').value;
     const password = document.getElementById('password').value;
+    const csrfToken = document.getElementById('csrfToken').value;
 
     errorDiv.classList.remove('show');
     loginBtn.disabled = true;
     loginBtn.textContent = 'Logging in...';
 
     try {
-      const response = await fetch('/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password })
-      });
+      const response = await fetch('/login', buildLoginRequest(username, password, csrfToken));
 
       const data = await response.json();
 
@@ -63,5 +72,5 @@ if (typeof document !== 'undefined') {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { getErrorMessage };
+  module.exports = { getErrorMessage, buildLoginRequest };
 }

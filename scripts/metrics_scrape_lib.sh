@@ -80,7 +80,7 @@ ms_login() { # ms_login <user> <pass>
     echo "login failed: jq could not build the request"
     return 1
   }
-  if ! body="$(ms_http_post /login "$payload")"; then
+  if ! body="$(ms_http_post /token "$payload")"; then
     echo "login failed: $(ms_explain "$body")"
     return 1
   fi
