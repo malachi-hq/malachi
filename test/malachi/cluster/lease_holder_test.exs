@@ -3,6 +3,11 @@ defmodule Malachi.Cluster.LeaseHolderTest do
 
   alias Malachi.Cluster.LeaseHolder
 
+  # How long a test waits for what another process does on its own schedule: a holder that stops writes its
+  # termination report before it exits, and under the load of the whole suite that alone can take longer
+  # than assert_receive's default 100 ms. A wait this long costs time only when the test is failing.
+  @await_ms 5_000
+
   # Drives the holder deterministically: `renew` returns whatever the renew_agent currently holds, the
   # clock reads the clock_agent, and the callbacks report to the test. retry_period is long so the timer
   # never fires mid-test; tick_now/1 drives each election tick. Answers the holder's registered name,
@@ -294,7 +299,7 @@ defmodule Malachi.Cluster.LeaseHolderTest do
 
       # the holder's own tick, in the holder: the renewal blocks until the test answers it
       send(name, :tick)
-      assert_receive {:renewing, pid}
+      assert_receive {:renewing, pid}, @await_ms
 
       stopper = Task.async(fn -> Supervisor.terminate_child(sup, LeaseHolder) end)
       # answer only once the shutdown sits in the holder's mailbox, queued behind the renewal
@@ -336,7 +341,7 @@ defmodule Malachi.Cluster.LeaseHolderTest do
 
       ref = Process.monitor(child)
       send(child, :done)
-      assert_receive {:DOWN, ^ref, :process, ^child, :normal}
+      assert_receive {:DOWN, ^ref, :process, ^child, :normal}, @await_ms
       # a call after the :EXIT was delivered proves the holder handled it and kept going
       assert LeaseHolder.tick_now(holder) == {:leader, 2}
       assert Process.alive?(pid)
@@ -361,7 +366,7 @@ defmodule Malachi.Cluster.LeaseHolderTest do
       assert_received {:linked, child}
 
       send(child, :fail)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :boom}
+      assert_receive {:DOWN, ^ref, :process, ^pid, :boom}, @await_ms
       assert_received {:released, 4, :error}
     end
   end
@@ -440,7 +445,7 @@ defmodule Malachi.Cluster.LeaseHolderTest do
       assert LeaseHolder.tick_now(holder) == {:leader, 1}
 
       tick = Task.async(fn -> LeaseHolder.tick_now(holder) end)
-      assert_receive {:renewing, holder_pid}
+      assert_receive {:renewing, holder_pid}, @await_ms
 
       assert LeaseHolder.lease_deadline(holder) == {:ok, 1, 10_000}
       assert LeaseHolder.leader?(holder)
@@ -494,7 +499,7 @@ defmodule Malachi.Cluster.LeaseHolderTest do
       Process.unlink(pid)
       ref = Process.monitor(pid)
       Process.exit(pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, @await_ms
 
       assert LeaseHolder.lease_deadline(holder) == :error
       refute LeaseHolder.leader?(holder)
@@ -512,8 +517,8 @@ defmodule Malachi.Cluster.LeaseHolderTest do
     name = :"lease_holder_#{System.unique_integer([:positive])}"
     {:ok, _pid} = LeaseHolder.start_link(name: name, renew: renew, retry_period_ms: 10, renew_deadline_ms: 10_000)
 
-    assert_receive :renewing
-    assert_receive :renewing
+    assert_receive :renewing, @await_ms
+    assert_receive :renewing, @await_ms
     assert {:ok, 1, _remaining_ms} = LeaseHolder.lease_deadline(name)
   end
 
