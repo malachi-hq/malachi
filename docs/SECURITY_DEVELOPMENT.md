@@ -209,15 +209,19 @@ variable `PENTEST_AGE_RECIPIENT`, always the same size, kept 30 days. Without a 
 probe. Set the key up once, on your own machine (the private key never goes to GitHub):
 
 ```bash
-age-keygen -o ~/.config/malachi/pentest.key        # prints the public key: age1...
+age-keygen -pq=false -o ~/.config/malachi/pentest.key   # prints the public key: age1...
 gh variable set PENTEST_AGE_RECIPIENT --body 'age1...'
 ```
+
+The key is a classic X25519 one (`-pq=false`, which age 1.3 and later need: they make a post-quantum key by
+default). The runner decrypts nothing, but it encrypts with the age of its Ubuntu archive, which reads only
+X25519 recipients, and `scripts/pentest_seal.sh` refuses any other form before a probe runs.
 
 Then, for a run:
 
 ```bash
-gh run download <run id> -n pentest-private-cluster
-age -d -i ~/.config/malachi/pentest.key pentest-private-cluster.age | jq .
+gh run download <run id> -n pentest-private-cluster -D pentest-cluster
+age -d -i ~/.config/malachi/pentest.key pentest-cluster/pentest-private.age | jq .
 ```
 
 ### When a sensitive check deviates
