@@ -347,6 +347,40 @@ defmodule Malachi.Dashboard do
     end
   end
 
+  # The one refusal a misconfigured cookie policy also causes: a browser drops the CSRF cookie when it is
+  # Secure and the page came over plain HTTP, so this login never reaches the success that says so. Only that
+  # case is said here (a plain cookie over HTTPS is kept, and never causes the refusal). The refusal comes
+  # before the login rate limit, from anyone, with a header the client sets itself, so the line is said at
+  # most once an interval (`:dashboard_csrf_warning_interval_ms`, a minute by default): enough to diagnose,
+  # never a flood.
+  defp warn_on_dropped_csrf_cookie(headers) do
+    proto = Map.get(headers, "x-forwarded-proto")
+
+    if secure_cookie?() and is_binary(proto) and proto != "https" and claim_csrf_warning() do
+      Logger.warning(I18n.t(:dashboard_cookie_secure_over_plain, proto: proto))
+    end
+
+    :ok
+  end
+
+  # True when the interval since the last such warning has passed, and marks now as the last. Two refusals
+  # racing may both win once; the bound is on the rate, not an exact count. :persistent_term is written at most
+  # once an interval, so its global cost on update stays negligible.
+  defp claim_csrf_warning do
+    key = {__MODULE__, :csrf_proto_warning}
+    now = System.monotonic_time(:millisecond)
+    interval = Application.get_env(:malachi, :dashboard_csrf_warning_interval_ms, 60_000)
+
+    case :persistent_term.get(key, nil) do
+      last when is_integer(last) and now - last < interval ->
+        false
+
+      _never_or_stale ->
+        :persistent_term.put(key, now)
+        true
+    end
+  end
+
   # The browser gets the session only as the HttpOnly cookie: no script on the page ever holds it. A script
   # gets it only in the body, and no cookie, so a forged /token request leaves nothing in the browser.
   defp send_login_success(socket, token, headers, :browser) do
@@ -415,10 +449,7 @@ defmodule Malachi.Dashboard do
       authenticate_login(socket, headers, client_ip, kind, username, password)
     else
       {:error, :csrf_rejected} ->
-        # The one refusal a misconfigured cookie policy also causes: a browser drops the CSRF cookie when it
-        # is Secure and the page came over plain HTTP. Said here, since this login never reaches the success
-        # that says it otherwise.
-        warn_on_proto_mismatch(headers)
+        warn_on_dropped_csrf_cookie(headers)
         Metrics.increment_dashboard_auth_blocked()
         send_problem(socket, :csrf_rejected, login_path(kind))
 
