@@ -183,9 +183,12 @@ Three properties worth knowing:
   lost the lease in the middle of a split is refused as soon as the next holder has written the ring.
   The topic moves themselves are not written through that store, so a split also stops on its own once
   its lease's renew deadline has passed. It undoes nothing then: the split stays pending, and the next
-  holder completes it. A split that fails while its lease is still held rolls itself back, and a new
-  split is refused while another one is pending. What remains is the tail of the last move sent before
-  the deadline, which can still land after it; the margin between the lease's duration and its renew
+  holder completes it. A split that fails for another reason rolls itself back, one step at a time and
+  only while a whole request timeout (five seconds) of the lease is left for that step. With less left,
+  or when a topic cannot be moved back, the split stays pending instead, and the split coordinator keeps
+  retrying to complete it while its node holds the lease. A new split is refused while another one is
+  pending, re-running a reshard included, until that one completes. What remains is the tail of the last
+  move sent before the deadline, which can still land after it; the margin between the lease's duration and its renew
   deadline is what covers it.
 - **It is resumable.** The plan is a pure function of the live ring and the target, so if a reshard is
   interrupted, re-run the same `--to` and it continues from where the ring actually is.

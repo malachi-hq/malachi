@@ -15,6 +15,7 @@ defmodule Malachi.Cluster.VnodeSplitTest do
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Cluster.SplitCoordinator
   alias Malachi.Cluster.TopologyPublisher
   alias Malachi.Cluster.VnodeSplit
   alias Malachi.Metadata
@@ -379,6 +380,49 @@ defmodule Malachi.Cluster.VnodeSplitTest do
 
       assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, fn -> {:ok, 2, :infinity} end))
       assert assert_completed(ctx).version == 2
+    end
+
+    defp eventually(check, attempts \\ 300) do
+      cond do
+        check.() -> :ok
+        attempts == 0 -> flunk("the condition never held")
+        true -> Process.sleep(20) && eventually(check, attempts - 1)
+      end
+    end
+
+    test "a split cut short while this node keeps the lease is completed by the coordinator's own retry" do
+      ctx = split_setup(:vsplit_retry)
+      {:ok, blip} = Agent.start_link(fn -> :armed end)
+
+      # held at fence 0 throughout, except for one read that misses it, right after the first topic
+      # reached the new vnode: no loss and no acquisition follow, so no `on_acquired` reconciles it
+      lease = fn ->
+        missed? = topics_on(ctx.dest) != [] and Agent.get_and_update(blip, &{&1, :spent}) == :armed
+        if missed?, do: :error, else: {:ok, 0, 60_000}
+      end
+
+      {:ok, coord} =
+        SplitCoordinator.start_link(
+          membership: ctx.membership,
+          publish: TopologyPublisher.gossip_only(ctx.membership),
+          lease: lease,
+          retry_ms: 50
+        )
+
+      on_exit(fn -> stop_quietly(coord) end)
+
+      log =
+        capture_log(fn ->
+          send(self(), {:split, SplitCoordinator.split(coord, ctx.dest, ctx.token, [node()])})
+          eventually(fn -> MembershipServer.topology(ctx.membership).version == 2 end)
+        end)
+
+      assert_received {:split, {:error, {:lost_lease, {:extract, _first}}}}
+      # reported as a pause with the lease still held, not as a lease that ran out
+      assert log =~ "this node still holds the lease"
+      refute log =~ "this node's lease ran out"
+      assert_completed(ctx)
+      assert :sys.get_state(coord).retry_timer == nil
     end
 
     test "a split whose rollback leaves topics on the new vnode keeps its intent pending" do

@@ -32,9 +32,11 @@ defmodule Malachi.Cluster.VnodeSplit do
   (`Malachi.Cluster.VnodeMember.fenced_budget/2`), and stop with `{:error, {:lost_lease, step}}` once the
   lease is no longer held at it (see "Bounded by the lease" in `Malachi.Cluster.ReplicatedDSRSM.split_vnode/5`).
   A split stopped that way, or whose rollback left topics on the new vnode, publishes nothing: its intent
-  stays pending, with the partial migration in place, for the next holder's reconcile to complete. The
-  holder calls `on_acquired`, which reconciles, on every acquisition, including a renewal that came back
-  only after the lease had lapsed.
+  stays pending, with the partial migration in place, for a reconcile to complete. Two things drive that
+  reconcile. The holder calls `on_acquired`, which reconciles, on every acquisition, including a renewal
+  that came back only after the lease had lapsed. And `Malachi.Cluster.SplitCoordinator` retries it for as
+  long as `pending_retry?/2` holds, which covers a holder that never lost the lease: a rollback step that
+  a whole request timeout no longer fit in, or a rollback that could not move every topic back.
 
   This ties the split slices together: the migration (VS-2a/VS-2c), the versioned disseminable ring
   (VS-2b), the durable ring (issue #32), and the runtime adoption (Int-1).
@@ -98,7 +100,7 @@ defmodule Malachi.Cluster.VnodeSplit do
   unreachable), the intent is **kept pending** so a later takeover/restart retries: the partial state is
   left intact, never cleared, so no progress is lost (an explicit abort is
   `ReplicatedDSRSM.abort_split/3`). The same holds when this holder's lease runs out while it completes
-  the split: it stops, and the next holder carries on from there. A no-op when nothing is pending. Only the lease leader acts
+  the split: it stops, and a later reconcile carries on from there. A no-op when nothing is pending. Only the lease leader acts
   (`{:error, :not_leader}` otherwise). Idempotent.
 
   Because the intent is part of the durable topology, it now also survives a **full-cluster restart**:
@@ -117,6 +119,18 @@ defmodule Malachi.Cluster.VnodeSplit do
     end
   end
 
+  @doc """
+  Whether this node holds the lease and the topology still carries a pending split: the condition
+  `Malachi.Cluster.SplitCoordinator` keeps retrying `reconcile/2` on. A split cut short without the lease
+  changing hands (see "The lease seam carries a token and a deadline") leaves exactly that, and no
+  acquisition follows to reconcile it.
+  """
+  @spec pending_retry?(GenServer.server(), [option()]) :: boolean()
+  def pending_retry?(membership, opts) do
+    match?({:ok, _fence}, held_lease(opts)) and
+      match?(%RingTopology{pending: %{new_vnode: _}}, MembershipServer.topology(membership))
+  end
+
   defp complete_pending(topology, new_vnode, token, nodes, publish, fence, budget) do
     state = %ReplicatedDSRSM{ring: topology.ring, vnodes: RingTopology.servers(topology)}
 
@@ -129,8 +143,8 @@ defmodule Malachi.Cluster.VnodeSplit do
         :ok
 
       {:error, {:lost_lease, step}} ->
-        # this holder ran out of lease while completing: the intent stays pending for the next one
-        log_lost_lease(new_vnode, step)
+        # this holder ran out of lease while completing: the intent stays pending for the next reconcile
+        log_lost_lease(new_vnode, step, budget)
 
       {:error, _reason} ->
         # a vnode was unreachable, so the split could not complete now; keep the intent pending (the
@@ -162,14 +176,14 @@ defmodule Malachi.Cluster.VnodeSplit do
         publish.(RingTopology.advance(pending, grown.ring, grown_placements), pending.version, fence)
 
       {:error, {:lost_lease, step}} = error ->
-        # the lease ran out mid-split: undo nothing and publish nothing, the next holder's reconcile
-        # finds the intent pending and completes the split from where it stopped
-        log_lost_lease(new_vnode_id, step)
+        # the lease ran out mid-split, or too little of it was left for a rollback step: undo nothing and
+        # publish nothing, a reconcile finds the intent pending and completes the split from where it stopped
+        log_lost_lease(new_vnode_id, step, budget)
         error
 
       {:error, {:rollback_incomplete, reason}} = error ->
         # topics are still on the new vnode, so the split is not undone: clearing the intent would leave
-        # them where the ring does not route. The next holder's reconcile completes it instead.
+        # them where the ring does not route. A reconcile completes it instead.
         Logger.warning(I18n.t(:split_rollback_incomplete, vnode: inspect(new_vnode_id), reason: inspect(reason)))
         error
 
@@ -195,8 +209,11 @@ defmodule Malachi.Cluster.VnodeSplit do
     Logger.warning(I18n.t(message_key, vnode: inspect(vnode_id), reason: inspect(reason)))
   end
 
-  defp log_lost_lease(vnode_id, step) do
-    Logger.warning(I18n.t(:split_stopped_lease_lost, vnode: inspect(vnode_id), step: inspect(step)))
+  # A stop is reported as the lease running out only when it has: a rollback step refused for want of a
+  # whole request timeout stops with the lease still held, and the operator should not wait for a handover.
+  defp log_lost_lease(vnode_id, step, budget) do
+    key = if budget.() == :expired, do: :split_stopped_lease_lost, else: :split_paused_lease_short
+    Logger.warning(I18n.t(key, vnode: inspect(vnode_id), step: inspect(step)))
   end
 
   # `{:error, :not_leader}` keeps the historical contract: callers already treat it as "someone else
