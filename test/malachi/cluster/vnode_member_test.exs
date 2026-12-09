@@ -4,6 +4,8 @@ defmodule Malachi.Cluster.VnodeMemberTest do
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.VnodeMember
 
+  doctest VnodeMember, only: [fenced_budget: 2]
+
   # --- ra_add_member/4 against a scripted group -------------------------------------------------------
 
   @voter %{membership: :voter, uid: nil}
@@ -694,6 +696,29 @@ defmodule Malachi.Cluster.VnodeMemberTest do
 
       future = System.monotonic_time(:millisecond) + 10_000
       assert VnodeMember.capped_budget(fn -> :expired end, future).() == :expired
+    end
+  end
+
+  describe "fenced_budget/2" do
+    test "answers what remains while the lease is held at the run's fence" do
+      assert VnodeMember.fenced_budget(fn -> {:ok, 7, 2_500} end, 7).() == {:ok, 2_500}
+      assert VnodeMember.fenced_budget(fn -> {:ok, 7, :infinity} end, 7).() == {:ok, :infinity}
+    end
+
+    test "expires when the lease is not held, ran out, or is held under another fence" do
+      assert VnodeMember.fenced_budget(fn -> :error end, 7).() == :expired
+      assert VnodeMember.fenced_budget(fn -> {:ok, 7, 0} end, 7).() == :expired
+      assert VnodeMember.fenced_budget(fn -> {:ok, 7, -5} end, 7).() == :expired
+      assert VnodeMember.fenced_budget(fn -> {:ok, 8, 2_500} end, 7).() == :expired
+      assert VnodeMember.fenced_budget(fn -> {:ok, 8, :infinity} end, 7).() == :expired
+    end
+
+    test "reads the lease again on every call" do
+      answers = script([{:ok, 7, 2_500}, :error])
+      budget = VnodeMember.fenced_budget(answers, 7)
+
+      assert budget.() == {:ok, 2_500}
+      assert budget.() == :expired
     end
   end
 

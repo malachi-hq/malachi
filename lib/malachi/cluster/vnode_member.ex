@@ -74,6 +74,40 @@ defmodule Malachi.Cluster.VnodeMember do
   @spec no_budget() :: {:ok, :infinity}
   def no_budget, do: {:ok, :infinity}
 
+  @typedoc """
+  A lease read with its fencing token and how long it still counts as held: `{:ok, fence, remaining_ms}`
+  while held (`Malachi.Cluster.LeaseHolder.lease_deadline/1`), `:error` otherwise. `:infinity` stands for
+  a lease that never runs out, which only tests use.
+  """
+  @type lease_deadline :: (-> {:ok, non_neg_integer(), pos_integer() | :infinity} | :error)
+
+  @doc """
+  The budget of a run that started under `fence`: what remains of `lease` while it is still held at that
+  same token, and `:expired` once it is not held, its renew deadline has passed, or it is held under
+  another token. A lease since re-acquired under a new fence is expired for this run, which must not
+  resume as if no other holder had acted in the gap.
+
+  ## Examples
+
+      iex> budget = Malachi.Cluster.VnodeMember.fenced_budget(fn -> {:ok, 3, 1_500} end, 3)
+      iex> budget.()
+      {:ok, 1500}
+
+      iex> budget = Malachi.Cluster.VnodeMember.fenced_budget(fn -> {:ok, 4, 1_500} end, 3)
+      iex> budget.()
+      :expired
+  """
+  @spec fenced_budget(lease_deadline(), non_neg_integer()) :: budget()
+  def fenced_budget(lease, fence) do
+    fn ->
+      case lease.() do
+        {:ok, ^fence, :infinity} -> {:ok, :infinity}
+        {:ok, ^fence, remaining_ms} when is_integer(remaining_ms) and remaining_ms > 0 -> {:ok, remaining_ms}
+        _lost_or_changed -> :expired
+      end
+    end
+  end
+
   @doc """
   A budget that answers like `budget` until `deadline_at` (a `System.monotonic_time(:millisecond)`
   instant), and `:expired` from then on: `{:ok, remaining_ms}` is never more than what is left until
