@@ -112,19 +112,23 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   (`Malachi.Cluster.VnodeMember.fenced_budget/2` over the lease the split started under, unbounded by
   default) is read before the new vnode's cluster is started and before every read and command, and each
   is given what remains of it as its timeout. Once it has run out the split stops where it is with
-  `{:error, {:lost_lease, step}}` and **undoes nothing**: the next lease holder's reconcile
-  (`complete_split/5`) carries the split forward from that state. A stop between a topic's insert and its
+  `{:error, {:lost_lease, step}}` and **undoes nothing**: a reconcile (`complete_split/5`) carries the
+  split forward from that state. A stop between a topic's insert and its
   extract leaves the topic on both vnodes, with its fence still up on the source the ring routes to: the
   next insert overwrites the copy, and the extract that follows removes the source's.
 
   A failure that is not the lease's is rolled back, but only under the lease, and each rollback step
   only when a whole request timeout still fits in what remains: a move back sent late could land after
-  the next holder moved the topic forward again and delete it from both vnodes. A rollback the lease cut
-  short is `{:error, {:lost_lease, {:roll_back, step}}}`, and one that ended with topics still on the new
-  vnode (a move back that failed) is `{:error, {:rollback_incomplete, reason}}`: in both cases the split
-  must be left for the next reconcile, not reported undone. A complete rollback deletes the emptied new
-  vnode's cluster under the same rule, so a later split with the same id starts it afresh; without the
-  time to, it is `{:error, {:lost_lease, {:roll_back, :delete}}}`.
+  the next holder moved the topic forward again and delete it from both vnodes. Less than that left is
+  reported as `{:error, {:lost_lease, {:roll_back, step}}}` even while the lease is still held, and a
+  rollback that ended with topics still on the new vnode (a move back that failed, or a new vnode that
+  did not answer) is `{:error, {:rollback_incomplete, reason}}`: in both cases the split must be left for
+  a reconcile to complete forward, not reported undone. A topic moved back is fenced on its source
+  before it is extracted from the new vnode (its insert is only sent while both still fit), and a topic
+  still on the new vnode keeps its source's fence, so a source copy that a reconcile will merge over
+  never takes writes in between. A complete rollback
+  deletes the emptied new vnode's cluster under the same rule, so a later split with the same id starts
+  it afresh; without the time to, it is `{:error, {:lost_lease, {:roll_back, :delete}}}`.
 
   What stays open is the tail of the last request sent, as for `Malachi.Cluster.Rebalance`: a request
   that timed out may still be appended, and committed, after the deadline. The start of the new vnode's
@@ -166,8 +170,10 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   @doc """
   Aborts a split that a crashed coordinator left in flight, rolling it back to the pre-split state: moves
-  every topic that reached the new vnode back to its owner under `state`'s (unchanged) ring and lifts any
-  migration fence left on a source: the same derived, best-effort rollback an in-call failure runs.
+  every topic that reached the new vnode back to its owner under `state`'s (unchanged) ring and lifts the
+  migration fences left on the sources: the same derived, best-effort rollback an in-call failure runs.
+  A topic still on the new vnode keeps its source's fence, and none is lifted when the new vnode does not
+  answer, since a source copy taking writes next to one there would have them undone by a later merge.
   `state` is the pre-split topology (a pending split never advanced the ring); `new_server_id` addresses the
   new vnode's (possibly unreachable) cluster.
 
@@ -181,16 +187,16 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   """
   @spec abort_split(t(), vnode_id(), MetadataServer.server_id()) :: :ok | {:error, :incomplete}
   def abort_split(%__MODULE__{} = state, _new_vnode_id, new_server_id) do
-    :ok = roll_back(state, new_server_id, &VnodeMember.no_budget/0)
-
     # delete the orphan new vnode only once it is confirmed empty, deleting one that still holds topics
     # (a move-back that failed, or an unreachable vnode) would lose them
-    if new_vnode_empty?(new_server_id) do
-      # Best-effort cleanup of the now-empty orphan cluster; the rollback itself already succeeded.
-      _ = MetadataServer.delete(new_server_id)
-      :ok
-    else
-      {:error, :incomplete}
+    case roll_back(state, new_server_id, &VnodeMember.no_budget/0) do
+      {:ok, []} ->
+        # Best-effort cleanup of the now-empty orphan cluster; the rollback itself already succeeded.
+        _ = MetadataServer.delete(new_server_id)
+        :ok
+
+      {:ok, _left_or_unknown} ->
+        {:error, :incomplete}
     end
   end
 
@@ -569,7 +575,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # `do_migrate` for a **fresh** split: on a failure that is not the lease's it rolls back (moves anything
   # that reached the new vnode back to its old-ring owner and lifts any fence left on a source), so a failed
   # split leaves no orphaned topic and no stuck fence. Never without the lease: a split that ran out of it,
-  # or whose rollback did, is left for the next holder's reconcile, and so is a rollback that left topics
+  # or whose rollback did, is left for a reconcile, and so is a rollback that left topics
   # on the new vnode, which the caller must not report as undone.
   defp migrate_displaced(state, new_ring, new_vnode_id, new_server_id, budget) do
     case do_migrate(state, new_ring, new_vnode_id, new_server_id, budget) do
@@ -581,19 +587,15 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   defp undo(state, new_server_id, budget, reason, error) do
     case roll_back(state, new_server_id, budget) do
-      :ok ->
-        if new_vnode_empty?(new_server_id),
-          do: drop_new_vnode(new_server_id, budget, error),
-          else: {:error, {:rollback_incomplete, reason}}
-
-      {:error, {:lost_lease, _step}} = lost ->
-        lost
+      {:ok, []} -> drop_new_vnode(new_server_id, budget, error)
+      {:ok, _left_or_unknown} -> {:error, {:rollback_incomplete, reason}}
+      {:error, {:lost_lease, _step}} = lost -> lost
     end
   end
 
   # A rolled-back split leaves the new vnode's cluster empty, and nothing routes to it once its intent is
   # cleared: delete it, as `abort_split/3` does, so a later split with the same id starts it afresh. Only
-  # while a whole request timeout still fits in the lease, since the next holder's reconcile starts the
+  # while a whole request timeout still fits in the lease, since a reconcile starts the
   # same cluster to move topics into it, and a late delete would take them with it. Without the time the
   # split is left for that reconcile, which completes it forward from the empty cluster.
   defp drop_new_vnode(new_server_id, budget, error) do
@@ -606,15 +608,6 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       lost ->
         lost
     end
-  end
-
-  # Whether the new vnode is confirmed to hold no topic. One that does not answer is not confirmed. Query
-  # with a named stdlib capture (loadable on a possibly-remote leader) and test emptiness locally.
-  defp new_vnode_empty?(new_server_id) do
-    match?(
-      {:ok, %{topics: topics}} when map_size(topics) == 0,
-      MetadataServer.query(new_server_id, &Function.identity/1)
-    )
   end
 
   # Find the source's topics that now route to the new vnode, **fence** them (seal-first, so no write can
@@ -653,7 +646,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     timeout_for = &step_timeout(budget, &1)
 
     Enum.reduce_while(names, :ok, fn name, :ok ->
-      case move_topic(source_server, new_server, Metadata.export_topic(snapshot, name), name, timeout_for) do
+      case move_topic(:forward, source_server, new_server, Metadata.export_topic(snapshot, name), name, timeout_for) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -670,9 +663,15 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # Only an insert the destination answered `:ok` may be followed by the extract, or a refused insert
   # would delete the topic from both vnodes. A refused extract leaves the source's fence up, so it is a
   # failure too rather than a split that reports success with writes still blocked.
-  defp move_topic(from_server, to_server, export, name, timeout_for) do
+  #
+  # Moving a topic back (`:back`) also fences it on `to_server` between the insert and the extract. The
+  # copy the forward extract left the source with carries no fence, so a rollback stopped before its
+  # extract would otherwise leave the source accepting writes next to the new vnode's stale copy, and the
+  # next reconcile's insert merges that copy back over them: a deleted segment or topic would return.
+  defp move_topic(direction, from_server, to_server, export, name, timeout_for) do
     with {:ok, insert_timeout} <- timeout_for.({:insert, name}),
          {:ok, :ok} <- MetadataServer.command(to_server, {:insert_topic, export}, insert_timeout),
+         :ok <- fence_moved_back(direction, to_server, name, timeout_for),
          {:ok, extract_timeout} <- timeout_for.({:extract, name}),
          {:ok, extracted} when is_map(extracted) or is_nil(extracted) <-
            MetadataServer.command(from_server, {:extract_topic, name}, extract_timeout) do
@@ -684,16 +683,42 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     end
   end
 
-  # Rollback of a failed split, **derived from the current state** (no per-step tracking): move every topic
-  # that reached the new vnode back to the source it owns under the (unchanged) ring, then lift any
-  # migration fence left on a source. Idempotent. A move back that fails is passed over (whether the new
-  # vnode ended up empty is the caller's to check), but a step the budget cannot cover stops the rollback
-  # with the lease lost at it: each step needs a whole request timeout left (`rollback_timeout/2`).
-  defp roll_back(state, new_server_id, budget) do
-    timeout_for = fn step -> rollback_timeout(budget, {:roll_back, step}) end
+  defp fence_moved_back(:forward, _server, _name, _timeout_for), do: :ok
 
-    with :ok <- move_back(state, new_server_id, timeout_for) do
-      lift_fences(state, timeout_for)
+  defp fence_moved_back(:back, server, name, timeout_for) do
+    with {:ok, timeout} <- timeout_for.({:fence, name}),
+         {:ok, :ok} <- MetadataServer.command(server, {:begin_migration, name}, timeout) do
+      :ok
+    end
+  end
+
+  # Rollback of a failed split, **derived from the current state** (no per-step tracking): move every topic
+  # that reached the new vnode back to the source it owns under the (unchanged) ring, read what the new
+  # vnode still holds, then lift the migration fences left on the sources, except those of the topics
+  # still there. Idempotent. A move back that fails is passed over, but a step the budget cannot cover
+  # stops the rollback with the lease lost at it: each step needs a whole request timeout left
+  # (`rollback_timeout/2`).
+  #
+  # Answers the topics left on the new vnode (`[]` once it is confirmed empty), or `:unknown` when it did
+  # not answer. A fence is the only thing keeping a source's copy from taking writes the next reconcile's
+  # merging insert would undo, so a topic still on the new vnode keeps its fence, and when what the new
+  # vnode holds is unknown no fence is lifted: that split is left for the reconcile to complete forward.
+  defp roll_back(state, new_server_id, budget) do
+    timeout_for = fn step -> rollback_timeout(budget, {:roll_back, step}, rollback_needs_ms(step)) end
+
+    with :ok <- move_back(state, new_server_id, timeout_for),
+         {:ok, left} <- topics_left(new_server_id, timeout_for),
+         :ok <- lift_fences(state, left, timeout_for) do
+      {:ok, left}
+    end
+  end
+
+  defp topics_left(new_server_id, timeout_for) do
+    with {:ok, timeout} <- timeout_for.(:read_left) do
+      case MetadataServer.query(new_server_id, &Function.identity/1, timeout) do
+        {:ok, meta} -> {:ok, Enum.sort(Map.keys(meta.topics))}
+        _unreachable -> {:ok, :unknown}
+      end
     end
   end
 
@@ -716,26 +741,28 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     case HashRing.route(state.ring, name) do
       {:ok, source_vnode} ->
         export = Metadata.export_topic(new_meta, name)
-        move_topic(new_server_id, Map.fetch!(state.vnodes, source_vnode), export, name, timeout_for)
+        move_topic(:back, new_server_id, Map.fetch!(state.vnodes, source_vnode), export, name, timeout_for)
 
       _unrouted ->
         :ok
     end
   end
 
-  defp lift_fences(state, timeout_for) do
+  defp lift_fences(_state, :unknown, _timeout_for), do: :ok
+
+  defp lift_fences(state, left, timeout_for) do
     Enum.reduce_while(Enum.sort(state.vnodes), :ok, fn {source_id, source_server}, :ok ->
-      case lift_source_fences(source_id, source_server, timeout_for) do
+      case lift_source_fences(source_id, source_server, left, timeout_for) do
         {:error, {:lost_lease, _step}} = lost -> {:halt, lost}
         _lifted_or_unreachable -> {:cont, :ok}
       end
     end)
   end
 
-  defp lift_source_fences(source_id, source_server, timeout_for) do
+  defp lift_source_fences(source_id, source_server, left, timeout_for) do
     with {:ok, timeout} <- timeout_for.({:read, source_id}),
          {:ok, meta} <- MetadataServer.query(source_server, &Function.identity/1, timeout) do
-      Enum.reduce_while(Map.keys(meta.migrating), :ok, fn name, :ok ->
+      Enum.reduce_while(Map.keys(meta.migrating) -- left, :ok, fn name, :ok ->
         case timeout_for.({:lift_fence, name}) do
           {:ok, fence_timeout} ->
             _ = MetadataServer.command(source_server, {:end_migration, name}, fence_timeout)
@@ -764,14 +791,20 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     end
   end
 
-  # The timeout of one rollback request: always ra's whole default, and only while that much of the budget
-  # is left. Going forward is what the next holder does anyway; a move back sent late could land after it
-  # and delete the topic from both vnodes, so a rollback step that might outlive the lease is not sent.
-  defp rollback_timeout(budget, step) do
+  # The timeout of one rollback request: always ra's whole default, and only while `needs_ms` of the budget
+  # is left (that default, or more for a step that must be followed by another). Going forward is what the
+  # next holder does anyway; a move back sent late could land after it and delete the topic from both
+  # vnodes, so a rollback step that might outlive the lease is not sent.
+  defp rollback_timeout(budget, step, needs_ms \\ @default_timeout) do
     case budget.() do
       {:ok, :infinity} -> {:ok, @default_timeout}
-      {:ok, remaining_ms} when remaining_ms >= @default_timeout -> {:ok, @default_timeout}
+      {:ok, remaining_ms} when remaining_ms >= needs_ms -> {:ok, @default_timeout}
       _short_or_expired -> {:error, {:lost_lease, step}}
     end
   end
+
+  # A move back's insert is only sent while the fence that must follow it still fits too: a stop between
+  # the two would leave the source with an unfenced copy next to the new vnode's.
+  defp rollback_needs_ms({:insert, _name}), do: 2 * @default_timeout
+  defp rollback_needs_ms(_step), do: @default_timeout
 end
