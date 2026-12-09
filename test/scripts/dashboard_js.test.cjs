@@ -149,3 +149,51 @@ test('the login error messages map known problem types and fall back for anythin
     assert.equal(login.getErrorMessage(other), 'An error occurred. Please try again.', String(other));
   }
 });
+
+// A fetch that answers from `answers` in order and records each call.
+function fakeFetch(answers) {
+  const calls = [];
+  const fn = async (url, options) => {
+    calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null });
+    const next = answers.shift();
+    return {
+      ok: next.status === 200,
+      json: async () => next.json,
+      text: async () => next.text
+    };
+  };
+  return { fn, calls };
+}
+
+const expiredPage = { status: 403, json: { type: 'errors.auth.csrf_rejected' } };
+const freshPage = { status: 200, text: '<input type="hidden" name="csrf_token" value="fresh_tok-1">' };
+
+test('a login refused for its token loads the page again and tries once with the fresh token', async () => {
+  const { fn, calls } = fakeFetch([expiredPage, freshPage, { status: 200, json: { s: 'ok' } }]);
+  const result = await login.submitLogin(fn, 'alice', 'secret', 'old_tok');
+
+  assert.deepEqual(result, { ok: true, type: undefined, token: 'fresh_tok-1' });
+  assert.deepEqual(calls.map(c => [c.method, c.url]), [['POST', '/login'], ['GET', '/login'], ['POST', '/login']]);
+  assert.equal(calls[0].body.csrf_token, 'old_tok');
+  assert.equal(calls[2].body.csrf_token, 'fresh_tok-1');
+});
+
+test('a login refused again, or for any other reason, is not tried a third time', async () => {
+  const twice = fakeFetch([expiredPage, freshPage, expiredPage]);
+  assert.equal((await login.submitLogin(twice.fn, 'a', 'b', 'old')).type, 'errors.auth.csrf_rejected');
+  assert.equal(twice.calls.length, 3);
+
+  const wrong = fakeFetch([{ status: 401, json: { type: 'errors.auth.invalid_credentials' } }]);
+  assert.deepEqual(await login.submitLogin(wrong.fn, 'a', 'b', 'tok'), { ok: false, type: 'errors.auth.invalid_credentials', token: 'tok' });
+  assert.equal(wrong.calls.length, 1);
+
+  const noToken = fakeFetch([expiredPage, { status: 200, text: '<html>no form</html>' }]);
+  assert.equal((await login.submitLogin(noToken.fn, 'a', 'b', 'tok')).type, 'errors.auth.csrf_rejected');
+  assert.equal(noToken.calls.length, 2);
+});
+
+test('the token is read only from a csrf_token field of the expected shape', () => {
+  assert.equal(login.csrfTokenFromPage('<input name="csrf_token" value="abc_DEF-9">'), 'abc_DEF-9');
+  assert.equal(login.csrfTokenFromPage('<input name="csrf_token" value="a b">'), null);
+  assert.equal(login.csrfTokenFromPage('<input name="other" value="abc">'), null);
+});
