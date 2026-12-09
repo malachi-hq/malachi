@@ -6,6 +6,7 @@ defmodule Malachi.Cluster.RetentionTimeRollTest do
   use ExUnit.Case, async: true
 
   import Malachi.Test.PollingHelper
+  import Malachi.Test.TeardownHelper
 
   alias Malachi.BrokerServer
   alias Malachi.Cluster.RetentionCoordinator
@@ -24,7 +25,8 @@ defmodule Malachi.Cluster.RetentionTimeRollTest do
 
     # The default segment size, 64 MiB: nothing this test writes comes near it, so no roll is by size.
     {:ok, broker} = BrokerServer.start_link(directory, name: name)
-    on_exit(fn -> if Process.alive?(broker), do: BrokerServer.stop(broker) end)
+    # the broker is linked to the test process and can die between an alive check and the stop
+    on_exit(fn -> stop_quietly(broker) end)
 
     # The sweep's clock, moved by the test.
     {:ok, clock} = Agent.start_link(fn -> System.system_time(:millisecond) end)
