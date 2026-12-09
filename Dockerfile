@@ -1,4 +1,4 @@
-FROM elixir:1.19-otp-28-alpine@sha256:07b2cb62c04ce868a1cc7105ab4b673511a8bd18cd1c3fea68d1ba99b969be59 AS builder
+FROM elixir:1.19-otp-28-alpine@sha256:ae6fe457b11a76dfe8cb182d4414002352ba7371b1d45dfc6ddd56b1fc55ad4b AS builder
 
 WORKDIR /app
 
@@ -8,7 +8,7 @@ RUN apk add --no-cache git build-base ca-certificates
 # this stage (see below), and that copy is what OTP's crypto NIF loads, so the fix has to land here. The
 # base image predates the patched packages, so a digest bump alone does not bring them. Each future CVE
 # in these packages moves these minimums; apk fails the build if the repository no longer has them.
-RUN apk add --no-cache 'libssl3>=3.5.9-r1' 'libcrypto3>=3.5.9-r1'
+RUN apk add --no-cache 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0'
 
 ENV MIX_ENV=prod
 ENV ERL_FLAGS="+JPperf true"
@@ -33,7 +33,7 @@ RUN mix compile && \
     mix release && \
     rm _build/prod/rel/malachi/releases/COOKIE
 
-FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS runner
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runner
 
 ARG APP_VERSION
 
@@ -44,26 +44,34 @@ LABEL org.opencontainers.image.title="Malachi" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.vendor="HectorIFC"
 
-# zlib, libssl3, libcrypto3 and the busybox packages carry explicit minimum versions: the base image
-# predates the patched packages, so neither a digest bump nor Dependabot brings them. The OpenSSL
+# zlib, libssl3, libcrypto3 and the busybox packages carry explicit minimum versions, each the release
+# of this Alpine branch that carries the latest security fix. Today the base image already ships them.
+# A fix Alpine releases after the pinned digest reaches the image only when a minimum names it: apk add
+# does not upgrade an installed package that already satisfies its constraint, and it fails the build
+# if the repository no longer has the version. The OpenSSL
 # libraries are overwritten by the builder's copy below; pinning them here keeps the apk database, which
 # image scanners read, honest about what ships. busybox, busybox-binsh and ssl_client are built from one
-# source and are patched together. Each future CVE in these packages moves these minimums.
+# source and are patched together, so they share one minimum. The busybox version named in
+# .vex/malachi.openvex.json is that minimum, not what a newer base digest may install: a digest bump
+# that brings a newer busybox moves the minimum with it. Each future CVE in these packages moves these
+# minimums.
 RUN apk add --no-cache \
         libstdc++ \
         libgcc \
         ncurses-libs \
         ca-certificates \
         'zlib>=1.4-r0' \
-        'libssl3>=3.5.9-r1' \
-        'libcrypto3>=3.5.9-r1' \
-        'busybox>=1.37.0-r32' \
-        'busybox-binsh>=1.37.0-r32' \
-        'ssl_client>=1.37.0-r32'
+        'libssl3>=3.5.10-r0' \
+        'libcrypto3>=3.5.10-r0' \
+        'busybox>=1.38.0-r9' \
+        'busybox-binsh>=1.38.0-r9' \
+        'ssl_client>=1.38.0-r9'
 
-# Copy OpenSSL libraries from builder to ensure binary compatibility with crypto.so
-# The elixir:1.19-otp-28-alpine image has crypto.so compiled against a specific OpenSSL version
-# that may not match the runner's Alpine package version (the two base images are bumped separately)
+# Copy OpenSSL libraries from builder to ensure binary compatibility with crypto.so. The
+# elixir:1.19-otp-28-alpine image has crypto.so compiled against its own Alpine release's OpenSSL, and the
+# two base images are bumped separately, so the runner's package can drift from it even when, as today,
+# both stages install the same OpenSSL release. The builder's Alpine release is older than the runner's;
+# musl is backward compatible, so libraries built against the older one load on the newer.
 COPY --from=builder /usr/lib/libssl.so.3 /usr/lib/
 COPY --from=builder /usr/lib/libcrypto.so.3 /usr/lib/
 
