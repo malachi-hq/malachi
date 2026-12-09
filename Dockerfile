@@ -1,4 +1,4 @@
-FROM elixir:1.19-otp-28-alpine@sha256:07b2cb62c04ce868a1cc7105ab4b673511a8bd18cd1c3fea68d1ba99b969be59 AS builder
+FROM elixir:1.19-otp-28-alpine@sha256:ae6fe457b11a76dfe8cb182d4414002352ba7371b1d45dfc6ddd56b1fc55ad4b AS builder
 
 WORKDIR /app
 
