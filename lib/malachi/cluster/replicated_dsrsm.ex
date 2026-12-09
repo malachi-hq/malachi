@@ -122,7 +122,9 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   the next holder moved the topic forward again and delete it from both vnodes. A rollback the lease cut
   short is `{:error, {:lost_lease, {:roll_back, step}}}`, and one that ended with topics still on the new
   vnode (a move back that failed) is `{:error, {:rollback_incomplete, reason}}`: in both cases the split
-  must be left for the next reconcile, not reported undone.
+  must be left for the next reconcile, not reported undone. A complete rollback deletes the emptied new
+  vnode's cluster under the same rule, so a later split with the same id starts it afresh; without the
+  time to, it is `{:error, {:lost_lease, {:roll_back, :delete}}}`.
 
   What stays open is the tail of the last request sent, as for `Malachi.Cluster.Rebalance`: a request
   that timed out may still be appended, and committed, after the deadline. The start of the new vnode's
@@ -579,8 +581,30 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   defp undo(state, new_server_id, budget, reason, error) do
     case roll_back(state, new_server_id, budget) do
-      :ok -> if new_vnode_empty?(new_server_id), do: error, else: {:error, {:rollback_incomplete, reason}}
-      {:error, {:lost_lease, _step}} = lost -> lost
+      :ok ->
+        if new_vnode_empty?(new_server_id),
+          do: drop_new_vnode(new_server_id, budget, error),
+          else: {:error, {:rollback_incomplete, reason}}
+
+      {:error, {:lost_lease, _step}} = lost ->
+        lost
+    end
+  end
+
+  # A rolled-back split leaves the new vnode's cluster empty, and nothing routes to it once its intent is
+  # cleared: delete it, as `abort_split/3` does, so a later split with the same id starts it afresh. Only
+  # while a whole request timeout still fits in the lease, since the next holder's reconcile starts the
+  # same cluster to move topics into it, and a late delete would take them with it. Without the time the
+  # split is left for that reconcile, which completes it forward from the empty cluster.
+  defp drop_new_vnode(new_server_id, budget, error) do
+    case rollback_timeout(budget, {:roll_back, :delete}) do
+      {:ok, _timeout} ->
+        # best-effort: the rollback itself is complete, and a cluster left behind only holds nothing
+        _ = MetadataServer.delete(new_server_id)
+        error
+
+      lost ->
+        lost
     end
   end
 

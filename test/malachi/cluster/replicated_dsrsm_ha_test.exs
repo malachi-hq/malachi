@@ -268,9 +268,10 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     assert meta.migrating == %{}
     assert commit(replicated, "orders", {:commit_offset, "workers", "orders", %{root => 900}}) == :ok
 
-    # and the new vnode was emptied by the move-back, nothing orphaned there
-    {:ok, dest_meta} = MetadataServer.query({dest, node()}, &Function.identity/1)
-    assert Metadata.get_topic(dest_meta, "orders") == nil
+    # and the new vnode, emptied by the move-back, was deleted: nothing orphaned, and a retry starts afresh
+    assert {:error, _deleted} = MetadataServer.query({dest, node()}, &Function.identity/1)
+    assert {:ok, grown} = ReplicatedDSRSM.split_vnode(replicated, dest, token, [node()])
+    assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, dest}
   end
 
   test "complete_split runs a split from scratch (via ensure_started), migrating the displaced topic" do
@@ -437,6 +438,30 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       {:ok, meta} = MetadataServer.query({ctx.source, node()}, &Function.identity/1)
       assert Map.keys(meta.migrating) == ["orders"]
       assert holds_orders?(ctx.source)
+    end
+
+    test "a complete rollback keeps the emptied new vnode when deleting it would outlive the lease" do
+      ctx = broken_split_setup(:rd_rbd, &MetadataServer.start(&1, [node()]))
+
+      # the budget reads, in order: the start, the source's read, the fence, the snapshot, the insert, the
+      # extract and the unreachable vnode's read; then the rollback's read of the new vnode, the move back
+      # (insert and extract), the two sources' reads for fences to lift, and the delete, which is where
+      # less than one request timeout is left
+      {:ok, reads} = Agent.start_link(fn -> 0 end)
+      budget = fn -> if Agent.get_and_update(reads, &{&1 + 1, &1 + 1}) < 13, do: {:ok, 60_000}, else: {:ok, 1_000} end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, :delete}}}
+
+      # rolled back, and the empty cluster is still there for the next holder's reconcile to complete into
+      assert holds_orders?(ctx.source)
+      assert {:ok, %{topics: topics}} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
+      assert topics == %{}
+
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, ctx.dest}
+      assert holds_orders?(ctx.dest)
+      refute holds_orders?(ctx.source)
     end
 
     test "a rollback that leaves topics on the new vnode reports itself incomplete" do
