@@ -12,6 +12,7 @@ defmodule Malachi.Cluster.VnodeSplitTest do
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.TopologyPublisher
@@ -35,7 +36,7 @@ defmodule Malachi.Cluster.VnodeSplitTest do
 
   # The split machinery's own tests are about the migration, not about durability, so they publish
   # straight to the membership. The durable store is covered by RingServerTest and the restart test.
-  defp split_opts(membership, lease \\ fn -> {:ok, 0} end) do
+  defp split_opts(membership, lease \\ fn -> {:ok, 0, :infinity} end) do
     [publish: TopologyPublisher.gossip_only(membership), lease: lease]
   end
 
@@ -114,7 +115,7 @@ defmodule Malachi.Cluster.VnodeSplitTest do
         assert {:error, _migration_reason} =
                  VnodeSplit.split(membership, dest, token, [:"nonexistent@127.0.0.1"],
                    publish: refuse_clear,
-                   lease: fn -> {:ok, 0} end
+                   lease: fn -> {:ok, 0, :infinity} end
                  )
       end)
 
@@ -214,5 +215,217 @@ defmodule Malachi.Cluster.VnodeSplitTest do
     {:ok, meta} = ReplicatedDSRSM.query(replicated, "orders", &Function.identity/1)
     assert Metadata.get_topic(meta, "orders").name == "orders"
     assert meta.migrating == %{}
+  end
+
+  describe "bounded by the lease" do
+    # A source vnode holding 16 topics, of which a split at 2^31 displaces at least three, and a membership
+    # carrying the version-0 topology.
+    defp split_setup(prefix) do
+      unique = System.unique_integer([:positive])
+      source = :"#{prefix}_src_#{unique}"
+      dest = :"#{prefix}_dst_#{unique}"
+      on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+
+      {:ok, replicated} = ReplicatedDSRSM.add_vnode(ReplicatedDSRSM.new(), source, 0, [node()])
+      names = for index <- 1..16, do: "topic-#{index}"
+      for name <- names, do: {:ok, _root} = commit(replicated, name, {:create_topic, name, 4})
+
+      token = Integer.pow(2, 31)
+      {:ok, grown_ring} = HashRing.add_vnode(replicated.ring, dest, token)
+      displaced = for name <- names, HashRing.route(grown_ring, name) == {:ok, dest}, do: name
+      assert length(displaced) >= 3
+
+      membership = start_membership(RingTopology.new(replicated.ring, %{source => [node()]}))
+      %{source: source, dest: dest, token: token, names: names, displaced: displaced, membership: membership}
+    end
+
+    # A lease held at `fence` for as long as `held?` answers true, read on every call.
+    defp lease_while(fence, held?), do: fn -> if held?.(), do: {:ok, fence, 60_000}, else: :error end
+
+    defp topics_on(vnode) do
+      case MetadataServer.query({vnode, node()}, &Function.identity/1) do
+        {:ok, meta} -> meta.topics |> Map.keys() |> Enum.sort()
+        {:error, _not_started} -> []
+      end
+    end
+
+    defp fenced_on(vnode) do
+      {:ok, meta} = MetadataServer.query({vnode, node()}, &Function.identity/1)
+      meta.migrating |> Map.keys() |> Enum.sort()
+    end
+
+    defp split_cut(ctx, lease) do
+      capture_log(fn ->
+        send(
+          self(),
+          {:split, VnodeSplit.split(ctx.membership, ctx.dest, ctx.token, [node()], split_opts(ctx.membership, lease))}
+        )
+      end)
+    end
+
+    # The issue's outcome, checked against the published ring: every topic on the one vnode it routes
+    # to, none on the other, and no fence left anywhere.
+    defp assert_completed(ctx) do
+      topo = MembershipServer.topology(ctx.membership)
+      assert topo.pending == nil
+      assert topo.ring |> HashRing.vnode_ids() |> Enum.sort() == Enum.sort([ctx.source, ctx.dest])
+
+      on_source = topics_on(ctx.source)
+      on_dest = topics_on(ctx.dest)
+
+      for name <- ctx.names do
+        {:ok, owner} = HashRing.route(topo.ring, name)
+        holders = for {vnode, topics} <- [{ctx.source, on_source}, {ctx.dest, on_dest}], name in topics, do: vnode
+        assert holders == [owner], "#{name} is on #{inspect(holders)}, the ring routes it to #{owner}"
+      end
+
+      assert fenced_on(ctx.source) == []
+      assert fenced_on(ctx.dest) == []
+      topo
+    end
+
+    test "a holder whose lease runs out between a topic's insert and its extract stops there and undoes nothing" do
+      ctx = split_setup(:vsplit_cut_ins)
+
+      log = split_cut(ctx, lease_while(0, fn -> topics_on(ctx.dest) == [] end))
+      assert_received {:split, {:error, {:lost_lease, {:extract, first}}}}
+
+      # nothing published after the intent: still pending at version 1, the ring not advanced
+      topo = MembershipServer.topology(ctx.membership)
+      assert topo.version == 1
+      assert topo.pending.new_vnode == ctx.dest
+
+      # the topic is on both vnodes, its source copy fenced, and nothing was moved back
+      assert first in ctx.displaced
+      assert topics_on(ctx.dest) == [first]
+      assert topics_on(ctx.source) == Enum.sort(ctx.names)
+      assert fenced_on(ctx.source) == Enum.sort(ctx.displaced)
+
+      assert log =~ "The split for vnode"
+      assert log =~ "this node's lease ran out"
+      assert log =~ inspect(ctx.dest)
+
+      # the next holder completes it forward from that state
+      assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, fn -> {:ok, 1, :infinity} end))
+      assert assert_completed(ctx).version == 2
+    end
+
+    test "a holder whose lease runs out after a topic's extract stops before the next insert" do
+      ctx = split_setup(:vsplit_cut_ext)
+
+      _log = split_cut(ctx, lease_while(0, fn -> topics_on(ctx.source) == Enum.sort(ctx.names) end))
+      assert_received {:split, {:error, {:lost_lease, {:insert, second}}}}
+
+      [first] = topics_on(ctx.dest)
+      assert second in ctx.displaced and second != first
+      refute first in topics_on(ctx.source)
+      assert MembershipServer.topology(ctx.membership).version == 1
+
+      assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, fn -> {:ok, 1, :infinity} end))
+      assert assert_completed(ctx).version == 2
+    end
+
+    test "a holder whose lease runs out while it fences the displaced topics stops before the next fence" do
+      ctx = split_setup(:vsplit_cut_fence)
+
+      _log = split_cut(ctx, lease_while(0, fn -> fenced_on(ctx.source) == [] end))
+      assert_received {:split, {:error, {:lost_lease, {:fence, second}}}}
+
+      # one topic fenced, none moved
+      assert [first] = fenced_on(ctx.source)
+      assert second in ctx.displaced and second != first
+      assert topics_on(ctx.dest) == []
+      assert MembershipServer.topology(ctx.membership).version == 1
+
+      assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, fn -> {:ok, 1, :infinity} end))
+      assert assert_completed(ctx).version == 2
+    end
+
+    test "a reconcile whose lease runs out stops too, and a third holder completes the split" do
+      ctx = split_setup(:vsplit_cut_rec)
+
+      _log = split_cut(ctx, lease_while(0, fn -> topics_on(ctx.dest) == [] end))
+      assert_received {:split, {:error, {:lost_lease, _step}}}
+
+      # B resumes, moves one more topic, and loses the lease in turn: the intent stays pending
+      b_lease = lease_while(1, fn -> length(topics_on(ctx.dest)) < 2 end)
+
+      log =
+        capture_log(fn -> assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, b_lease)) end)
+
+      assert log =~ "this node's lease ran out"
+      assert MembershipServer.topology(ctx.membership).version == 1
+      assert length(topics_on(ctx.dest)) == 2
+
+      assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, fn -> {:ok, 2, :infinity} end))
+      assert assert_completed(ctx).version == 2
+    end
+
+    test "a lease held again under another fence counts as lost: the split stops before it starts the new vnode" do
+      ctx = split_setup(:vsplit_refenced)
+      {:ok, reads} = Agent.start_link(fn -> 0 end)
+
+      # the first read (the split's own) answers fence 1, every later one fence 2: another holder acted
+      lease = fn ->
+        fence = if Agent.get_and_update(reads, &{&1, &1 + 1}) == 0, do: 1, else: 2
+        {:ok, fence, 60_000}
+      end
+
+      _log = split_cut(ctx, lease)
+      assert_received {:split, {:error, {:lost_lease, :start}}}
+      assert MembershipServer.topology(ctx.membership).version == 1
+      assert topics_on(ctx.dest) == []
+      assert fenced_on(ctx.source) == []
+
+      assert :ok = VnodeSplit.reconcile(ctx.membership, split_opts(ctx.membership, fn -> {:ok, 2, :infinity} end))
+      assert assert_completed(ctx).version == 2
+    end
+
+    test "a split whose rollback leaves topics on the new vnode keeps its intent pending" do
+      unique = System.unique_integer([:positive])
+      # the source sorts before the unreachable vnode, so "orders" has moved when the migration fails, and
+      # its group refuses every insert, so the move back cannot land
+      source = :"vsplit_rbi_a_src_#{unique}"
+      down = :"vsplit_rbi_z_down_#{unique}"
+      dest = :"vsplit_rbi_dst_#{unique}"
+      on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+
+      {:ok, server} = RaCluster.start(Malachi.Test.RefusingInsertMachine, source, [node()])
+      {:ok, ring} = HashRing.add_vnode(HashRing.new(), source, Integer.pow(2, 32) - 1)
+      {:ok, ring} = HashRing.add_vnode(ring, down, 1)
+      replicated = %ReplicatedDSRSM{ring: ring, vnodes: %{source => server}}
+      {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
+
+      membership = start_membership(RingTopology.new(ring, %{source => [node()], down => [:"nonexistent@127.0.0.1"]}))
+      token = :erlang.phash2("orders", Integer.pow(2, 32))
+      assert token > 1
+
+      log =
+        capture_log(fn ->
+          assert {:error, {:rollback_incomplete, _reason}} =
+                   VnodeSplit.split(membership, dest, token, [node()], split_opts(membership))
+        end)
+
+      assert log =~ "its rollback left topics on the new vnode"
+      topo = MembershipServer.topology(membership)
+      assert topo.version == 1
+      assert topo.pending.new_vnode == dest
+    end
+
+    test "a split is refused while another is pending, leaving the pending one intact" do
+      ctx = split_setup(:vsplit_refused)
+
+      _log = split_cut(ctx, lease_while(0, fn -> topics_on(ctx.dest) == [] end))
+      assert_received {:split, {:error, {:lost_lease, _step}}}
+      pending = MembershipServer.topology(ctx.membership)
+
+      other = :"vsplit_refused_other_#{System.unique_integer([:positive])}"
+
+      assert VnodeSplit.split(ctx.membership, other, 1_000, [node()], split_opts(ctx.membership)) ==
+               {:error, {:split_pending, ctx.dest}}
+
+      assert MembershipServer.topology(ctx.membership) == pending
+      assert {:error, _not_started} = MetadataServer.query({other, node()}, &Function.identity/1)
+    end
   end
 end

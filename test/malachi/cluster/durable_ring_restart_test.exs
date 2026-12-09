@@ -96,7 +96,7 @@ defmodule Malachi.Cluster.DurableRingRestartTest do
       SplitCoordinator.start_link(
         membership: membership,
         publish: TopologyPublisher.seam(ring_server_id, membership),
-        lease: fn -> {:ok, 1} end
+        lease: fn -> {:ok, 1, :infinity} end
       )
 
     # The reshard names its vnodes from the ring token, so they cannot be known up front; record each

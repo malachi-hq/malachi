@@ -25,7 +25,7 @@ defmodule Malachi.Cluster.SplitCoordinatorTest do
     pid
   end
 
-  defp held(fence \\ 0), do: fn -> {:ok, fence} end
+  defp held(fence \\ 0), do: fn -> {:ok, fence, :infinity} end
   defp lost, do: fn -> :error end
 
   # a lone membership server (no gossip ticks); the split reads/publishes its topology
@@ -82,7 +82,7 @@ defmodule Malachi.Cluster.SplitCoordinatorTest do
 
       fn ->
         send(test_pid, {:in_flight_at_lease_read, :atomics.get(ref, 1)})
-        {:ok, 0}
+        {:ok, 0, :infinity}
       end
     end
 

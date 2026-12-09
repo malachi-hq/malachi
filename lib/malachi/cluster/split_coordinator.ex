@@ -12,8 +12,10 @@ defmodule Malachi.Cluster.SplitCoordinator do
 
   `:publish` is how a ring change reaches the world: in production
   `Malachi.Cluster.TopologyPublisher.seam/2`, which records the ring durably before gossiping it, so a
-  reshard survives a full-cluster restart. `:lease` answers `{:ok, fence} | :error`; the fence rides into
-  every durable write so a coordinator that has lost the lease is refused by the store.
+  reshard survives a full-cluster restart. `:lease` answers `{:ok, fence, remaining_ms} | :error`
+  (`Malachi.Cluster.LeaseHolder.lease_deadline/1`); the fence rides into every durable write so a
+  coordinator that has lost the lease is refused by the store, and the deadline stops the topic migration,
+  which no store fences, once the lease has run out.
 
   The topic migrations a split (or its reconcile) sends are not fenced that way, so both run as lease
   work (`Malachi.Cluster.LeaseWork.run/2`), lease read included: the holder does not hand the lease back
