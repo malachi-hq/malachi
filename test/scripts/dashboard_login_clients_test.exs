@@ -10,10 +10,13 @@ defmodule DashboardLoginClientsTest do
   @dirs ~w(deploy scripts benchmark loadtest rel)
   @extensions ~w(.sh .exs .ex .js .cjs .mjs .py .yml .yaml)
 
-  # file => why it may name /login
+  # file => {why it may name /login, its call on /token, its call on /login}. The calls are the code itself,
+  # never a word a comment could also hold, so their order is the order the fallback asks in.
   @allowed %{
-    "scripts/chaos_checker.exs" => "falls back to /login on a node of an older release",
-    "scripts/docker-upgrade-chaos.sh" => "falls back to /login on a node of an older release"
+    "scripts/chaos_checker.exs" =>
+      {"falls back to /login on a node of an older release", ~S|~c"#{base}/token"|, ~S|~c"#{base}/login"|},
+    "scripts/docker-upgrade-chaos.sh" =>
+      {"falls back to /login on a node of an older release", "token=$(login token)", "token=$(login login)"}
   }
 
   defp scripts do
@@ -40,11 +43,11 @@ defmodule DashboardLoginClientsTest do
   end
 
   test "each allowed fallback tries /token first" do
-    for {file, _why} <- @allowed do
+    for {file, {_why, token_call, login_call}} <- @allowed do
       text = File.read!(Path.join(@root, file))
-      {token_at, _} = :binary.match(text, "token")
-      {login_at, _} = :binary.match(text, "/login")
-      assert token_at < login_at, file
+      assert [{token_at, _}] = :binary.matches(text, token_call), "#{file} has no single #{token_call}"
+      assert [{login_at, _}] = :binary.matches(text, login_call), "#{file} has no single #{login_call}"
+      assert token_at < login_at, "#{file} asks #{login_call} before #{token_call}"
     end
   end
 

@@ -53,18 +53,19 @@ defmodule ChaosCheckerLoginTest do
     assert paths_asked() == ["/token", "/login"]
   end
 
+  # A transport error is not a refusal: /login would fail the same way, so the node is asked once.
   test "a node that does not answer is not asked twice" do
-    {:ok, listen} = :gen_tcp.listen(0, [])
-    {:ok, port} = :inet.port(listen)
-    :ok = :gen_tcp.close(listen)
+    base = fake_dashboard(%{"/token" => :hang_up, "/login" => {200, ~s({"token":"old"})}})
 
-    assert {:error, {:error, _reason}} = login("http://127.0.0.1:#{port}")
+    assert {:error, {:error, _reason}} = login(base)
+    assert paths_asked() == ["/token"]
   end
 
   defp login(base), do: ChaosChecker.dashboard_login(base, @body, [timeout: 2_000], body_format: :binary)
 
-  # A listener that answers one request per connection from `routes` (path => {status, body}), 404 for any
-  # other path, and sends each path it was asked for to the test process.
+  # A listener that answers one request per connection from `routes` (path => {status, body}, or :hang_up to
+  # close the connection with no answer), 404 for any other path, and sends each path it was asked for to the
+  # test process.
   defp fake_dashboard(routes) do
     {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :http_bin, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listen)
@@ -80,20 +81,23 @@ defmodule ChaosCheckerLoginTest do
         {:ok, {:http_request, _method, {:abs_path, path}, _version}} = :gen_tcp.recv(socket, 0, 2_000)
         send(test, {:asked, path})
         drain_headers(socket)
-        {status, body} = Map.get(routes, path, {404, "{}"})
-
-        :gen_tcp.send(
-          socket,
-          "HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n" <>
-            "Connection: close\r\n\r\n" <> body
-        )
-
+        answer(socket, Map.get(routes, path, {404, "{}"}))
         :gen_tcp.close(socket)
         serve(listen, routes, test)
 
       {:error, _closed} ->
         :ok
     end
+  end
+
+  defp answer(_socket, :hang_up), do: :ok
+
+  defp answer(socket, {status, body}) do
+    :gen_tcp.send(
+      socket,
+      "HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n" <>
+        "Connection: close\r\n\r\n" <> body
+    )
   end
 
   defp drain_headers(socket) do
