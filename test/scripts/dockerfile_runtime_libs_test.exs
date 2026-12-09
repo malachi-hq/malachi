@@ -80,6 +80,15 @@ defmodule DockerfileRuntimeLibsTest do
       assert apk_constraints(stages(text)["builder"]) == []
     end
 
+    test "a minimum commented out inside a continued apk add does not count" do
+      text =
+        "FROM alpine AS runner\nRUN apk add --no-cache \\\n    'busybox>=1.38.0-r9' \\\n" <>
+          "#   'busybox-binsh>=1.38.0-r9' \\\n    'ssl_client>=1.38.0-r9'\n"
+
+      assert apk_constraints(stages(text)["runner"]) == ["busybox>=1.38.0-r9", "ssl_client>=1.38.0-r9"]
+      assert {:error, %{"busybox-binsh" => nil}} = busybox_minimum(stages(text)["runner"])
+    end
+
     test "busybox packages on different minimums, or one missing, are refused" do
       same = "RUN apk add 'busybox>=1.38.0-r9' 'busybox-binsh>=1.38.0-r9' 'ssl_client>=1.38.0-r9'\n"
       split = "RUN apk add 'busybox>=1.38.0-r9' 'busybox-binsh>=1.38.0-r9' 'ssl_client>=1.37.0-r32'\n"
@@ -159,9 +168,14 @@ defmodule DockerfileRuntimeLibsTest do
     |> Enum.uniq()
   end
 
-  # Every word of every `RUN apk add` instruction (continuation lines joined), quotes stripped.
+  # Every word of every `RUN apk add` instruction (continuation lines joined), quotes stripped. Comment
+  # lines go first, as Docker removes them before it joins continuations: a pin commented out inside a
+  # continued `apk add` is not installed, so it must not count here either.
   defp apk_words(text) do
     text
+    |> String.split("\n")
+    |> Enum.reject(&(&1 =~ ~r/^\s*#/))
+    |> Enum.join("\n")
     |> String.replace(~r/\\\n/, " ")
     |> String.split("\n")
     |> Enum.filter(&(&1 =~ ~r/^RUN\s+apk\s+add\b/))
