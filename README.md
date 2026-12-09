@@ -842,10 +842,11 @@ Malachi.AuditLog.get_stats()
 
 ### Content Security Policy (CSP)
 
-The default policy allows no inline script or style:
+The default policy allows no inline script or style, no framing, no form posting elsewhere, no `<base>` and no
+plugins:
 
 ```
-default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'
+default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
 ```
 
 The dashboard's script and stylesheet are files of their own (`/app.js`, `/login.js`, `/app.css`), public

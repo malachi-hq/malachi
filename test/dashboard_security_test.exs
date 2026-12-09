@@ -609,6 +609,38 @@ defmodule Malachi.DashboardSecurityTest do
       assert log =~ "X-Forwarded-Proto"
     end
 
+    # With the cookie Secure and the page reached over plain HTTP, the browser drops the login page's CSRF
+    # cookie, so the login is refused before it could succeed: the warning has to come from the refusal.
+    test "warns on a login refused for a CSRF cookie a Secure policy over plain HTTP would have dropped" do
+      log =
+        capture_log(fn ->
+          response =
+            with_cookie_policy(true, false, fn ->
+              form = DashboardHelper.login_form()
+
+              body =
+                Jason.encode!(%{
+                  "username" => "dashboard_admin",
+                  "password" => "admin_pass_123",
+                  "csrf_token" => form.token
+                })
+
+              {:ok, socket} = DashboardHelper.connect()
+              # no Cookie header: the browser did not keep it
+              {:ok, response} =
+                DashboardHelper.request(socket, :POST, "/login", body: body, headers: %{"X-Forwarded-Proto" => "http"})
+
+              :gen_tcp.close(socket)
+              response
+            end)
+
+          assert response =~ "403"
+          assert response =~ "errors.auth.csrf_rejected"
+        end)
+
+      assert log =~ "X-Forwarded-Proto: http"
+    end
+
     test "stays quiet when the forwarded protocol agrees, and when there is none" do
       # A proxy that does not forward the header is ordinary, so its absence cannot be a warning without
       # becoming noise. Silence here is what keeps the two warnings above worth reading.

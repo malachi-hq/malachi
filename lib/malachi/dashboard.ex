@@ -75,7 +75,9 @@ defmodule Malachi.Dashboard do
         :persistent_term.put({__MODULE__, name}, port)
         Logger.info(I18n.t(:dashboard_started, port: port))
         # Stating the cookie policy at boot is part of the fix rather than decoration: the failure it
-        # guards against is a login that answers 200 and does nothing, which is invisible from the outside.
+        # guards against is a login that cannot work, which is hard to read from the outside (the browser
+        # drops a Secure cookie served over plain HTTP, the login page's CSRF cookie with it, and every
+        # login is refused as if the page had expired).
         # The two states need different advice, not one sentence with a boolean in it, so they are two
         # messages: one names the variable to set, the other names the assumption being made.
         Logger.info(
@@ -319,8 +321,9 @@ defmodule Malachi.Dashboard do
   # `:gen_tcp.listen` and has no TLS path, so the transport it serves is always plain HTTP; the only way it
   # is reached over HTTPS is behind a proxy that terminates TLS, and that is a fact about the deployment
   # which only the operator can state. It used to read `:enable_tls`, the broker's switch for another port,
-  # which marked the cookie Secure over plain HTTP: browsers refuse to store that, so login failed with a
-  # 200 and no error for anyone not on localhost. Shared by the login cookie and the cookie-clearing
+  # which marked the cookie Secure over plain HTTP: browsers refuse to store that, so login failed for
+  # anyone not on localhost (once with a 200 that did nothing; since the login page's CSRF cookie is Secure
+  # too, with a 403 that blames an expired page). Shared by the login cookie and the cookie-clearing
   # redirects, so a change to the policy cannot make them disagree.
   defp secure_cookie_flag do
     if secure_cookie?(), do: "; Secure", else: ""
@@ -411,9 +414,17 @@ defmodule Malachi.Dashboard do
          :ok <- check_login_token(headers, body, kind) do
       authenticate_login(socket, headers, client_ip, kind, username, password)
     else
-      {:error, refusal} when refusal in [:unsupported_media_type, :csrf_rejected] ->
+      {:error, :csrf_rejected} ->
+        # The one refusal a misconfigured cookie policy also causes: a browser drops the CSRF cookie when it
+        # is Secure and the page came over plain HTTP. Said here, since this login never reaches the success
+        # that says it otherwise.
+        warn_on_proto_mismatch(headers)
         Metrics.increment_dashboard_auth_blocked()
-        send_problem(socket, refusal, login_path(kind))
+        send_problem(socket, :csrf_rejected, login_path(kind))
+
+      {:error, :unsupported_media_type} ->
+        Metrics.increment_dashboard_auth_blocked()
+        send_problem(socket, :unsupported_media_type, login_path(kind))
 
       _malformed ->
         send_problem(socket, :invalid_request, login_path(kind))

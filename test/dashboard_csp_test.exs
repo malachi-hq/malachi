@@ -243,4 +243,14 @@ defmodule Malachi.DashboardCSPTest do
   end
 
   defp header_values(response, name), do: for({^name, value} <- response.headers, do: value)
+
+  # The README quotes the default word for word, and an operator who extends it copies that line into
+  # MALACHI_DASHBOARD_CSP, which replaces the whole policy: a stale quote would drop what the default holds.
+  test "the README quotes the default policy as the code has it" do
+    readme = File.read!(Path.expand("../README.md", __DIR__))
+    [_, section] = String.split(readme, "### Content Security Policy (CSP)", parts: 2)
+    [_block, quoted] = Regex.run(~r/```\n([^\n]+)\n```/, section)
+
+    assert quoted == SecurityHeaders.default_csp()
+  end
 end
