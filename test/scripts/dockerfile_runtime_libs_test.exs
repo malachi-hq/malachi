@@ -4,8 +4,10 @@ defmodule DockerfileRuntimeLibsTest do
   # libssl.so.3 and libcrypto.so.3 from it, and that copy is what OTP's crypto NIF loads; the runner pins
   # the same packages plus zlib so the apk database image scanners read matches what ships. Dropping a
   # minimum, or turning it into a bare package name, would silently ship the vulnerable versions again.
-  # The busybox packages, built from one source, share one minimum, and the busybox version the VEX
-  # statement assesses follows it, so a busybox bump cannot leave the assessment on an older release.
+  # The busybox packages, built from one source, share one minimum, held here like the OpenSSL one, and
+  # the busybox version the VEX statement names is that minimum: moving the minimum without the VEX fails.
+  # The check is against the Dockerfile, not the image, so a base digest that installs a newer busybox
+  # than the minimum is not caught here.
   use ExUnit.Case, async: true
 
   @dockerfile Path.expand("../../Dockerfile", __DIR__)
@@ -14,6 +16,7 @@ defmodule DockerfileRuntimeLibsTest do
   @openssl ["libssl3>=3.5.10-r0", "libcrypto3>=3.5.10-r0"]
   @zlib "zlib>=1.4-r0"
   @busybox ~w(busybox busybox-binsh ssl_client)
+  @busybox_minimum "1.38.0-r9"
   @pinned ~w(zlib libssl3 libcrypto3 busybox busybox-binsh ssl_client)
 
   setup_all do
@@ -48,10 +51,10 @@ defmodule DockerfileRuntimeLibsTest do
   end
 
   test "the runner installs each busybox package with one shared minimum", %{stages: stages} do
-    assert {:ok, _version} = busybox_minimum(stages["runner"])
+    assert busybox_minimum(stages["runner"]) == {:ok, @busybox_minimum}
   end
 
-  test "the VEX statement assesses the busybox release the runner installs", %{stages: stages} do
+  test "the VEX statement names the busybox minimum of the runner", %{stages: stages} do
     {:ok, version} = busybox_minimum(stages["runner"])
     assert vex_busybox_versions(File.read!(@vex)) == [version]
   end

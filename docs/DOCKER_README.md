@@ -351,13 +351,13 @@ endpoint.
 
 | Property | Value |
 |----------|-------|
-| **Base Image** | `alpine:3.25` |
+| **Base Image** | `alpine`, release and digest pinned in the [Dockerfile](https://github.com/malachi-hq/malachi/blob/main/Dockerfile) |
 | **Runtime** | Erlang/OTP 28, Elixir 1.19 |
 | **Architecture** | `linux/amd64`, `linux/arm64` |
 | **User** | `malachi` (UID 1000) |
 | **Workdir** | `/app` |
 | **JIT Compilation** | Enabled (`+JPperf true`) |
-| **Runtime Dependencies** | `libssl3` and `libcrypto3` `>=3.5.10-r0` (copied from the builder), `zlib>=1.4-r0`, `busybox`, `busybox-binsh` and `ssl_client` `>=1.38.0-r9`, `libstdc++`, `libgcc`, `ncurses-libs` |
+| **Runtime Dependencies** | `libssl3` and `libcrypto3` (copied from the builder), `zlib`, `busybox`, `busybox-binsh`, `ssl_client`, `libstdc++`, `libgcc`, `ncurses-libs`; the minimum versions live in the [Dockerfile](https://github.com/malachi-hq/malachi/blob/main/Dockerfile) |
 
 ---
 

@@ -45,13 +45,16 @@ LABEL org.opencontainers.image.title="Malachi" \
       org.opencontainers.image.vendor="HectorIFC"
 
 # zlib, libssl3, libcrypto3 and the busybox packages carry explicit minimum versions, each the release
-# of this Alpine branch that carries the latest security fix. Today the base image already ships them;
-# the minimums keep that true when a fix lands after the digest, since neither a digest bump nor
-# Dependabot brings one, and apk fails the build if the repository no longer has them. The OpenSSL
+# of this Alpine branch that carries the latest security fix. Today the base image already ships them.
+# A fix Alpine releases after the pinned digest reaches the image only when a minimum names it: apk add
+# does not upgrade an installed package that already satisfies its constraint, and it fails the build
+# if the repository no longer has the version. The OpenSSL
 # libraries are overwritten by the builder's copy below; pinning them here keeps the apk database, which
 # image scanners read, honest about what ships. busybox, busybox-binsh and ssl_client are built from one
-# source and are patched together, so they share one minimum, and the busybox version named in
-# .vex/malachi.openvex.json follows it. Each future CVE in these packages moves these minimums.
+# source and are patched together, so they share one minimum. The busybox version named in
+# .vex/malachi.openvex.json is that minimum, not what a newer base digest may install: a digest bump
+# that brings a newer busybox moves the minimum with it. Each future CVE in these packages moves these
+# minimums.
 RUN apk add --no-cache \
         libstdc++ \
         libgcc \
