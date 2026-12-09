@@ -175,50 +175,22 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   describe "login endpoint" do
-    test "POST /login with valid credentials returns token and Set-Cookie" do
-      case DashboardHelper.connect() do
-        {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
+    # The browser's login answers with the HttpOnly cookie alone: the session never reaches a script.
+    test "POST /login with valid credentials sets the session cookie and returns no token" do
+      {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123")
 
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
-
-          assert String.contains?(response, "200 OK") or
-                   String.contains?(response, "200")
-
-          assert String.contains?(response, "token")
-          assert String.contains?(response, "Set-Cookie: malachi_token=")
-          assert String.contains?(response, "HttpOnly")
-
-          :gen_tcp.close(socket)
-
-        {:error, _} ->
-          :ok
-      end
+      assert status_code(response) == 200
+      assert String.contains?(response, "Set-Cookie: malachi_token=")
+      assert String.contains?(response, "HttpOnly")
+      [_head, body] = String.split(response, "\r\n\r\n", parts: 2)
+      assert Jason.decode!(body) == %{"s" => "ok"}
     end
 
     test "POST /login with invalid credentials returns 401" do
-      case DashboardHelper.connect() do
-        {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "wrong_password"})
+      {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "wrong_password")
 
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
-
-          assert String.contains?(response, "401 Unauthorized")
-          assert String.contains?(response, "errors.auth.invalid_credentials")
-
-          :gen_tcp.close(socket)
-
-        {:error, _} ->
-          :ok
-      end
+      assert String.contains?(response, "401 Unauthorized")
+      assert String.contains?(response, "errors.auth.invalid_credentials")
     end
 
     test "GET /login returns HTML login page" do
@@ -637,6 +609,62 @@ defmodule Malachi.DashboardSecurityTest do
       assert log =~ "X-Forwarded-Proto"
     end
 
+    # With the cookie Secure and the page reached over plain HTTP, the browser drops the login page's CSRF
+    # cookie, so the login is refused before it could succeed: the warning has to come from the refusal.
+    test "warns on a login refused for a CSRF cookie a Secure policy over plain HTTP would have dropped" do
+      forget_csrf_warning()
+
+      log =
+        capture_log(fn ->
+          response = with_cookie_policy(true, false, fn -> csrf_refused_login("http") end)
+          assert response =~ "403"
+          assert response =~ "errors.auth.csrf_rejected"
+        end)
+
+      assert log =~ "X-Forwarded-Proto: http"
+    end
+
+    # A plain cookie over HTTPS is kept, so it never causes this refusal: a client claiming https cannot make
+    # the refusal say anything.
+    test "a refusal says nothing when the policy could not have caused it" do
+      forget_csrf_warning()
+
+      log =
+        capture_log(fn ->
+          with_cookie_policy(false, false, fn -> csrf_refused_login("https") end)
+          with_cookie_policy(true, false, fn -> csrf_refused_login("https") end)
+          with_cookie_policy(true, false, fn -> csrf_refused_login(nil) end)
+        end)
+
+      refute log =~ "X-Forwarded-Proto"
+    end
+
+    # The refusal is anonymous and comes before the login rate limit, so a loop of them must not flood the log.
+    test "refusals warn once an interval, not once a request" do
+      forget_csrf_warning()
+
+      log =
+        capture_log(fn ->
+          with_cookie_policy(true, false, fn -> for _ <- 1..5, do: csrf_refused_login("http") end)
+        end)
+
+      assert length(String.split(log, "X-Forwarded-Proto: http")) == 2
+
+      forget_csrf_warning()
+      Application.put_env(:malachi, :dashboard_csrf_warning_interval_ms, 0)
+
+      try do
+        log =
+          capture_log(fn ->
+            with_cookie_policy(true, false, fn -> for _ <- 1..2, do: csrf_refused_login("http") end)
+          end)
+
+        assert length(String.split(log, "X-Forwarded-Proto: http")) == 3
+      after
+        Application.delete_env(:malachi, :dashboard_csrf_warning_interval_ms)
+      end
+    end
+
     test "stays quiet when the forwarded protocol agrees, and when there is none" do
       # A proxy that does not forward the header is ordinary, so its absence cannot be a warning without
       # becoming noise. Silence here is what keeps the two warnings above worth reading.
@@ -905,7 +933,7 @@ defmodule Malachi.DashboardSecurityTest do
               body = Jason.encode!(%{"username" => "nonexistent", "password" => "wrong"})
 
               request =
-                "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
+                "POST /token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
 
               :gen_tcp.send(socket, request)
 
@@ -1044,14 +1072,8 @@ defmodule Malachi.DashboardSecurityTest do
       # Step 1: Login and capture Set-Cookie
       case DashboardHelper.connect() do
         {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, login_response} = :gen_tcp.recv(socket, 0, 2000)
           :gen_tcp.close(socket)
+          {:ok, login_response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123")
 
           assert String.contains?(login_response, "Set-Cookie: malachi_token=")
 
@@ -1305,13 +1327,8 @@ defmodule Malachi.DashboardSecurityTest do
       # token is minted over HTTP with a User-Agent, so a hardcoded "" at login would make this fail.
       case DashboardHelper.connect() do
         {:ok, login_socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
           {:ok, login_resp} =
-            DashboardHelper.request(login_socket, :POST, "/login",
-              body: body,
-              headers: %{"User-Agent" => "AgentX/1.0"}
-            )
+            DashboardHelper.browser_login("dashboard_admin", "admin_pass_123", headers: %{"User-Agent" => "AgentX/1.0"})
 
           :gen_tcp.close(login_socket)
           token = DashboardHelper.extract_set_cookie(login_resp)
@@ -1438,15 +1455,24 @@ defmodule Malachi.DashboardSecurityTest do
   # Both of these bind the socket with a match rather than a case: a connection that fails has to fail the
   # test, not pass it quietly.
   defp login_response(extra_headers \\ %{}) do
+    {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123", headers: extra_headers)
+    response
+  end
+
+  # A login with the page's token but without its cookie, as a browser that dropped it sends, with
+  # `X-Forwarded-Proto: proto` (none when nil). Answers the raw response.
+  defp csrf_refused_login(proto) do
+    form = DashboardHelper.login_form()
+    body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123", "csrf_token" => form.token})
+    headers = if proto, do: %{"X-Forwarded-Proto" => proto}, else: %{}
     {:ok, socket} = DashboardHelper.connect()
-    body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
-    {:ok, response} =
-      DashboardHelper.request(socket, :POST, "/login", body: body, headers: extra_headers)
-
+    {:ok, response} = DashboardHelper.request(socket, :POST, "/login", body: body, headers: headers)
     :gen_tcp.close(socket)
     response
   end
+
+  # The refusal's warning is said once an interval, process-wide: each test starts from none said.
+  defp forget_csrf_warning, do: :persistent_term.erase({Malachi.Dashboard, :csrf_proto_warning})
 
   defp clearing_response do
     {:ok, socket} = DashboardHelper.connect()

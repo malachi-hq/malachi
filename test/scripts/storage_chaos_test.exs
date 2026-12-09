@@ -29,7 +29,7 @@ defmodule StorageChaosTest do
     root = Path.join(dir, "tree")
     File.mkdir_p!(Path.join(root, "scripts"))
 
-    for name <- ~w(docker-storage-chaos.sh chaos_lib.sh cluster_dist_lib.sh generate-dist-certs.sh) do
+    for name <- ~w(docker-storage-chaos.sh chaos_lib.sh cluster_lib.sh cluster_dist_lib.sh generate-dist-certs.sh) do
       File.cp!(Path.join(@scripts, name), Path.join([root, "scripts", name]))
     end
 

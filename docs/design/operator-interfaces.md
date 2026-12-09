@@ -1169,7 +1169,8 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 
 | Route | Auth | Shape |
 |---|---|---|
-| `POST /login` | Public, rate limited | `{"s":"ok","token":"<43 chars>"}` plus a `malachi_token` cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
+| `POST /login` | Public, rate limited | The browser's login: JSON with the login page's `csrf_token`, refused cross-site (`Malachi.Dashboard.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
+| `POST /token` | Public, rate limited | The scripts' login: JSON in, `{"s":"ok","token":"<43 chars>"}` out, no cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
 | `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives the dashboard JSON |
 | `GET /stream` | Viewer | SSE, the identical JSON payload, once a second, **no `event:`, no `id:`, no `retry:`, no heartbeat** |
 | `GET /topic?name=` | Viewer | Ranges and segments, unpaged |
@@ -1198,7 +1199,7 @@ The split is the first item of work in this whole document:
 
 | Route class | Bucket |
 |---|---|
-| `POST /login` | `:dashboard_auth`, unchanged, because brute force is real |
+| `POST /login`, `POST /token` | `:dashboard_auth`, unchanged, because brute force is real |
 | `/api/v1/*` | `:dashboard_api`, keyed by session rather than IP |
 | `/stream` | No bucket. One long lived connection |
 

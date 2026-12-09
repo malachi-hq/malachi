@@ -296,7 +296,7 @@ per-topic gauges
 scrape_configs:
   - job_name: malachi
     scheme: http
-    authorization: { credentials: "<token from POST /login>" }
+    authorization: { credentials: "<token from POST /token>" }
     static_configs: [{ targets: ["malachi-host:4041"] }]
 ```
 
@@ -437,6 +437,8 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CLUSTER_KUBERNETES_SELECTOR` | _(unset)_ | k8s pod selector, e.g. `app=malachi` (kubernetes strategy) |
 | `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME` | _(unset)_ | k8s node basename, e.g. `malachi` (kubernetes strategy) |
 | `MALACHI_MAX_FRAME_SIZE` | 16777216 | Max request frame bytes (also `:max_frame_size` app env) |
+| `MALACHI_MAX_AUTH_FRAME_SIZE` | 65536 | Max bytes of the first frame, before the client has authenticated; never more than `MALACHI_MAX_FRAME_SIZE` |
+| `MALACHI_AUTH_TIMEOUT_MS` | 10000 | Budget of the whole auth handshake, however the client splits its frame |
 | `MALACHI_AUDIT_LOG_OUTPUT` | both (`stdout` in the Docker image) | Audit log output (file/stdout/both/ets_only) |
 | `MALACHI_AUDIT_LOG_FILE` | /var/log/malachi/audit.log | Audit log file path |
 | `MALACHI_AUDIT_LOG_MAX_SIZE_MB` | 1 | Max audit log file size (MB) |
@@ -611,14 +613,18 @@ docker run \
 
 1. Navigate to `http://localhost:4041/login`
 2. Enter your credentials
-3. Token is stored in browser localStorage
+3. The session is kept in an `HttpOnly` cookie, which no script on the page can read
 4. Auto-redirect on token expiry
+
+`POST /login` is the browser's login only. It takes a JSON body carrying the `csrf_token` of the login page,
+checks it against the cookie the page set, refuses a browser that says the request came from another site
+(`Sec-Fetch-Site`), and answers with the session cookie alone. Scripts and API clients log in on `POST /token`.
 
 #### API Access with Bearer Token
 
 ```bash
-# Get token via login endpoint
-TOKEN=$(curl -X POST http://localhost:4041/login \
+# Get a Bearer token from the scripts' login endpoint (JSON only; it sets no cookie)
+TOKEN=$(curl -X POST http://localhost:4041/token \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"your_password"}' \
   | jq -r '.token')
@@ -685,7 +691,7 @@ a console `admin`. See [console roles](docs/guides/authentication.md#console-rol
 - **`/`**, **`/stream`**, **`/metrics`**, **`/topic`** and **`/rate_limits`**: `viewer`
 - **Storage policy writes**: `editor`
 - **Users and ACLs**: `admin`
-- **`/login`**, **`/health`**, **`/ready`**: public
+- **`/login`**, **`/token`**, **`/health`**, **`/ready`**: public
 
 ### Security Headers
 
@@ -836,10 +842,11 @@ Malachi.AuditLog.get_stats()
 
 ### Content Security Policy (CSP)
 
-The default policy allows no inline script or style:
+The default policy allows no inline script or style, no framing, no form posting elsewhere, no `<base>` and no
+plugins:
 
 ```
-default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'
+default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
 ```
 
 The dashboard's script and stylesheet are files of their own (`/app.js`, `/login.js`, `/app.css`), public
@@ -859,7 +866,7 @@ since it reopens the dashboard to injected script. An empty value counts as unse
 Dashboard authentication is rate-limited to prevent brute-force attacks:
 - Default: 10 attempts per 60 seconds per IP
 - Failed attempts trigger account lockout (configurable)
-- The limit applies to the `/login` endpoint and to tokens (cookie or Bearer) that do not validate
+- The limit applies to the `/login` and `/token` endpoints and to tokens (cookie or Bearer) that do not validate
 
 Requests with a valid session spend a separate budget, 300 per 60 seconds per session by default, so
 operators behind one address do not share a limit and a busy console never locks anyone out of logging

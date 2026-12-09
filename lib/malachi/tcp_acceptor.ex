@@ -232,22 +232,36 @@ defmodule Malachi.TCPAcceptor do
     end
   end
 
-  # The auth handshake is a binary frame: read one, and (if it is an auth request) validate it. Frames may
-  # arrive split across recvs, so an incomplete buffer loops for more bytes.
-  defp authenticate_client(%{socket: socket, transport: transport, buffer: buffer} = state) do
+  # The auth handshake is a binary frame: read one, and (if it is an auth request) validate it. The client has
+  # not proved anything yet, so what it can make the server hold is bounded three ways:
+  #
+  #   * in time: `auth_timeout_ms` is the budget of the whole handshake, not of each read, so bytes dripped
+  #     one at a time cannot hold a connection open past it;
+  #   * in size: the frame may be no larger than `max_auth_frame_size` (a password, an mTLS request or a
+  #     JWT all fit in a few KiB), checked as soon as its length prefix is read;
+  #   * in work: the reads are kept as a list and joined into one binary at most twice (once to read the
+  #     length prefix, once when the frame is whole), so a frame split across many reads costs its size in
+  #     copies, never its size times the number of reads.
+  defp authenticate_client(%{socket: socket, transport: transport} = state) do
     set_socket_opts(socket, transport, active: false)
-    recv_timeout = Application.get_env(:malachi, :auth_timeout_ms, 10_000)
+    deadline = System.monotonic_time(:millisecond) + Application.get_env(:malachi, :auth_timeout_ms, 10_000)
+    read_auth_frame(state, {[], 0, nil}, deadline)
+  end
 
-    case recv_data(socket, transport, 0, recv_timeout) do
+  # `pending` is `{reads, bytes, length}`: the reads so far as iodata, their size, and the frame's declared
+  # length once its prefix has arrived (`nil` before).
+  defp read_auth_frame(%{socket: socket, transport: transport} = state, pending, deadline) do
+    case recv_data(socket, transport, 0, max(deadline - System.monotonic_time(:millisecond), 0)) do
       {:ok, data} ->
-        case Wire.decode_frame(buffer <> data, max_frame_size()) do
-          {:ok, frame_body, rest} ->
+        case auth_frame_progress(pending, data, max_auth_frame_size()) do
+          {:more, pending} ->
+            read_auth_frame(state, pending, deadline)
+
+          {:whole, buffer} ->
+            {:ok, frame_body, rest} = Wire.decode_frame(buffer)
             process_auth_frame(frame_body, %{state | buffer: rest})
 
-          :incomplete ->
-            authenticate_client(%{state | buffer: buffer <> data})
-
-          {:error, :frame_too_large} ->
+          :frame_too_large ->
             send_oversized_error(socket, transport)
             {:error, :frame_too_large}
         end
@@ -256,6 +270,40 @@ defmodule Malachi.TCPAcceptor do
         {:error, :connection_error}
     end
   end
+
+  @doc false
+  # Adds one read to the pending auth frame: `{:more, pending}` while it is not whole, `{:whole, buffer}` (the
+  # frame and whatever followed it) once it is, and `:frame_too_large` when its length prefix declares more
+  # than `max_size`. Public for its tests only.
+  @spec auth_frame_progress({iodata(), non_neg_integer(), non_neg_integer() | nil}, binary(), non_neg_integer()) ::
+          {:more, {iodata(), non_neg_integer(), non_neg_integer() | nil}} | {:whole, binary()} | :frame_too_large
+  def auth_frame_progress({reads, bytes, length}, data, max_size) do
+    reads = [reads | data]
+    bytes = bytes + byte_size(data)
+
+    cond do
+      is_nil(length) and bytes < 4 ->
+        {:more, {reads, bytes, nil}}
+
+      is_nil(length) ->
+        <<length::32, _::binary>> = buffer = IO.iodata_to_binary(reads)
+        auth_frame_length_known(buffer, bytes, length, max_size)
+
+      bytes >= 4 + length ->
+        {:whole, IO.iodata_to_binary(reads)}
+
+      true ->
+        {:more, {reads, bytes, length}}
+    end
+  end
+
+  defp auth_frame_length_known(_buffer, _bytes, length, max_size) when length > max_size, do: :frame_too_large
+  defp auth_frame_length_known(buffer, bytes, length, _max_size) when bytes >= 4 + length, do: {:whole, buffer}
+  defp auth_frame_length_known(buffer, bytes, length, _max_size), do: {:more, {buffer, bytes, length}}
+
+  # The largest frame a client may send before it has authenticated: never more than `max_frame_size`.
+  defp max_auth_frame_size,
+    do: min(Application.get_env(:malachi, :max_auth_frame_size, 65_536), max_frame_size())
 
   # The first frame must be an auth request: password (`auth`) or mTLS-identity (`mtls_auth`); any other
   # api_key or a malformed frame is rejected.
@@ -448,7 +496,11 @@ defmodule Malachi.TCPAcceptor do
 
   # A token-validation or identity-mapping failure collapses to :invalid_credentials so we never reveal why a
   # token was rejected or which identities exist; config/protocol errors (feature off, misconfigured) surface.
-  defp oidc_client_error(reason) when reason in [:oidc_auth_disabled, :oidc_misconfigured], do: reason
+  # The rate limit is no secret about the token either: it names itself, as on the password and mTLS paths,
+  # so a client knows to back off.
+  defp oidc_client_error(reason) when reason in [:oidc_auth_disabled, :oidc_misconfigured, :rate_limit_exceeded],
+    do: reason
+
   defp oidc_client_error(_validation_or_identity_error), do: :invalid_credentials
 
   # Reads request frames and dispatches each; loops until the socket closes or errors. A frame that opens a

@@ -159,8 +159,9 @@ When you do put a proxy in front, set `MALACHI_DASHBOARD_SECURE_COOKIE=true`. Th
 the server cannot work out for itself: it only ever sees a plain-HTTP connection from the proxy, so
 whether the browser reached it over HTTPS is a fact about your deployment. Leave it off for a
 dashboard reached directly, because a browser refuses to store a `Secure` cookie served over plain
-HTTP, and the resulting login answers 200 and simply does nothing. The boot log states which of the
-two is in effect. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
+HTTP: the login page's CSRF cookie is dropped with the session one, and every login is refused with
+"This login page expired", however often the page is reloaded. The boot log states which of the two
+is in effect, and a proxy that forwards `X-Forwarded-Proto: http` gets a warning on each such login. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
 and made every production build mark the cookie `Secure` over plain HTTP; if you run behind a proxy
 and login worked before without setting anything, that is the setting you now need.
 

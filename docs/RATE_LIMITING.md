@@ -9,7 +9,7 @@ All six actions are enforced:
 | action | keyed by | applied at | default |
 |---|---|---|---|
 | `:auth` | client IP | the TCP auth handshake | 10 per 60s |
-| `:dashboard_auth` | client IP | dashboard `POST /login`, and dashboard tokens that do not validate | 10 per 60s |
+| `:dashboard_auth` | client IP | dashboard `POST /login` and `POST /token`, and dashboard tokens that do not validate | 10 per 60s |
 | `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated dashboard request, `/stream` once when it opens | 300 per 60s (`0` turns it off) |
 | `:publish` | authenticated username | the records of a stream `append` | **off** (limit `0`) |
 | `:publish_bytes` | authenticated username | the inflated bytes of a stream `append` | **off** (limit `0`) |
@@ -322,7 +322,7 @@ again.
 
 1. **Connection** → ConnectionLimiter checks per-IP + global limits
 2. **TCP authentication** → RateLimiter checks the `:auth` limit by IP
-3. **Dashboard** → a `POST /login` spends the `:dashboard_auth` limit by IP before the password is checked.
+3. **Dashboard** → a `POST /login` or `POST /token` spends the `:dashboard_auth` limit by IP before the password is checked.
    A session token is first checked without side effects: one that validates spends its session's
    `:dashboard_api` budget and never the address's; one that does not validate spends the address's
    `:dashboard_auth` budget **before** it is validated, so the expiry and hijack audit events that

@@ -90,7 +90,12 @@ defmodule Malachi.Dashboard.SecurityHeaders do
 
   # No 'unsafe-inline' and no 'unsafe-eval' (#38): the dashboard's script and stylesheet are files of their own
   # (Malachi.Dashboard.Assets), and no page carries an inline block, an inline handler or a style attribute.
-  @default_csp "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'"
+  # The last four directives have no fallback to default-src, so each is spelled out: no page may be framed
+  # (frame-ancestors, the CSP form of X-Frame-Options: DENY), a form may only post back to the dashboard
+  # (form-action), an injected <base> cannot move relative URLs (base-uri), and no plugin content loads
+  # (object-src).
+  @default_csp "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " <>
+                 "connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'"
 
   # Source keywords that let injected markup run or style the page. Matched case-insensitively, as browsers do.
   @weak_keywords ["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'"]
@@ -101,7 +106,7 @@ defmodule Malachi.Dashboard.SecurityHeaders do
   ## Examples
 
       iex> Malachi.Dashboard.SecurityHeaders.default_csp()
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'"
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'"
 
   """
   @spec default_csp() :: String.t()

@@ -168,18 +168,22 @@ defmodule Malachi.I18n do
     dashboard_cookie_secure: %{
       "pt_BR" =>
         "Cookie de sessão do dashboard marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
-          "frente: alcançado direto por HTTP, o navegador descarta o cookie e o login falha sem erro",
+          "frente: alcançado direto por HTTP, o navegador descarta os cookies e todo login é recusado como " <>
+          "se a página tivesse expirado",
       "en_US" =>
         "Dashboard session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
-          "reached directly over HTTP, the browser drops the cookie and login fails with no error"
+          "reached directly over HTTP, the browser drops the cookies and every login is refused as if the " <>
+          "page had expired"
     },
     dashboard_cookie_secure_over_plain: %{
       "pt_BR" =>
         "Cookie Secure emitido, mas a requisição chegou com X-Forwarded-Proto: %{proto}. Se o navegador " <>
-          "alcança o dashboard por HTTP puro, ele descarta o cookie e o login falha sem erro",
+          "alcança o dashboard por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
+          "página tivesse expirado",
       "en_US" =>
         "Issued a Secure cookie, but the request arrived with X-Forwarded-Proto: %{proto}. If the browser " <>
-          "reaches the dashboard over plain HTTP it drops the cookie and login fails with no error"
+          "reaches the dashboard over plain HTTP it drops the cookies and every login is refused as if the " <>
+          "page had expired"
     },
     dashboard_cookie_plain_over_https: %{
       "pt_BR" =>
@@ -1306,6 +1310,14 @@ defmodule Malachi.I18n do
     "errors.auth.unavailable" => %{
       "pt_BR" => "Não foi possível ler sua conta agora. Tente de novo em instantes.",
       "en_US" => "Your account could not be read right now. Try again shortly."
+    },
+    "errors.auth.csrf_rejected" => %{
+      "pt_BR" => "Este login não veio da página de login do painel. Recarregue a página e entre de novo.",
+      "en_US" => "This login did not come from the dashboard's login page. Reload the page and sign in again."
+    },
+    "errors.http.unsupported_media_type" => %{
+      "pt_BR" => "Este endereço só aceita um corpo application/json.",
+      "en_US" => "This address only takes an application/json body."
     },
     "errors.http.invalid_request" => %{
       "pt_BR" => "A requisição não é válida.",

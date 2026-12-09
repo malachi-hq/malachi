@@ -291,7 +291,7 @@ defmodule LoadtestCeilingTest do
 
       assert Enum.chunk_every(calls, 3)
              |> Enum.all?(fn chunk ->
-               Enum.map(chunk, &elem(&1, 0)) == ["POST /login", "GET /metrics", "GET /metrics"]
+               Enum.map(chunk, &elem(&1, 0)) == ["POST /token", "GET /metrics", "GET /metrics"]
              end)
 
       for {"GET /metrics", line} <- calls do
@@ -299,7 +299,7 @@ defmodule LoadtestCeilingTest do
         assert line =~ "Accept: text/plain"
       end
 
-      assert {"POST /login", login} = hd(calls)
+      assert {"POST /token", login} = hd(calls)
       assert login =~ ~s({"username":"admin","password":"admin123"})
     end
 
@@ -329,7 +329,7 @@ defmodule LoadtestCeilingTest do
           refute argv =~ secret, "#{inspect(secret)} reached a process argument:\n#{argv}"
         end
 
-        assert {"POST /login", login} = hd(curl_calls(ctx))
+        assert {"POST /token", login} = hd(curl_calls(ctx))
         [_, body] = String.split(login, "; ", parts: 2)
         assert Jason.decode!(body) == %{"username" => "bench", "password" => password}
         assert Enum.any?(curl_calls(ctx), fn {_, line} -> line =~ "Authorization: Bearer stub-token" end)
@@ -379,7 +379,7 @@ defmodule LoadtestCeilingTest do
 
       run = read_json!(ctx.out)
       assert run["flush_latency_error"] == "no measured window was signaled, so nothing opened the flush window"
-      assert Enum.map(curl_calls(ctx), &elem(&1, 0)) |> Enum.uniq() == ["POST /login"]
+      assert Enum.map(curl_calls(ctx), &elem(&1, 0)) |> Enum.uniq() == ["POST /token"]
     end
 
     test "flush files from a previous sweep are cleared", ctx do
@@ -595,7 +595,7 @@ defmodule LoadtestCeilingTest do
     000'; exit 7; fi
 
     case "$method $path" in
-      "POST /login")
+      "POST /token")
         case "$STUB_CURL" in
           login403) printf '{"s":"error"}
     403' ;;

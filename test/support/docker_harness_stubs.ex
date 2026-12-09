@@ -13,7 +13,7 @@ defmodule Malachi.Test.DockerHarnessStubs do
   An rpc answers STUB_RPC_REPLY (default: what the validation scripts look for), and `inspect` says the
   container is running.
 
-  The curl stub answers like the dashboard: `/login` gives `{"token":"stub-token"}`, `/` a page, `/metrics`
+  The curl stub answers like the dashboard: `/token` gives `{"token":"stub-token"}`, `/` a page, `/metrics`
   the JSON metrics, `/stream` a 200. STUB_CURL changes that: `login403`, `badtoken` (a token with a quote),
   or `stream401`.
   """
@@ -137,9 +137,9 @@ defmodule Malachi.Test.DockerHarnessStubs do
     path="/${url#http://*/}"
     status=200 body=""
     case "$STUB_CURL $path" in
-      "login403 /login") status=403 body='{"error":"invalid"}' ;;
-      "badtoken /login") body='{"token":"stub\"token"}' ;;
-      *" /login") body='{"token":"stub-token"}' ;;
+      "login403 /token") status=403 body='{"error":"invalid"}' ;;
+      "badtoken /token") body='{"token":"stub\"token"}' ;;
+      *" /token") body='{"token":"stub-token"}' ;;
       "stream401 /stream") status=401 ;;
       *" /metrics") body='{"topics":[]}' ;;
       *" /") body='<html>dashboard</html>' ;;

@@ -8,8 +8,8 @@ defmodule Malachi.Test.TCPHelper do
   ## Socket Mode
 
   Uses `packet: 0` (raw mode) so the binary `Malachi.Wire` protocol frames messages itself. The helpers
-  are `connect/1`, `authenticate_wire/3`, `request/4` (send a Wire request, read its response) and
-  `recv_frame/2` (read one length-prefixed frame).
+  are `connect/1`, `authenticate_wire/3`, `request/4` (send a Wire request, read its response),
+  `recv_frame/2` (read one length-prefixed frame) and `assert_server_alive/2`.
   """
 
   alias Malachi.Wire
@@ -98,6 +98,19 @@ defmodule Malachi.Test.TCPHelper do
     else
       {:error, Wire.decode_auth_resp(payload)}
     end
+  end
+
+  @doc """
+  Asserts the server still serves: a fresh connection authenticates as `username` and creates a topic. A test
+  that throws hostile bytes at the server ends with it, as proof the acceptors survived.
+  """
+  def assert_server_alive(username \\ "app", password \\ "app123") do
+    {:ok, socket} = connect()
+    {:ok, _token} = authenticate_wire(socket, username, password)
+    topic = "surv_#{System.unique_integer([:positive])}"
+    {code, _payload} = request(socket, Wire.create_topic_key(), 1, Wire.encode_create_topic_req(topic, 8))
+    ExUnit.Assertions.assert(code == Wire.ok_code(), "the server stopped serving requests")
+    :gen_tcp.close(socket)
   end
 
   @doc """
