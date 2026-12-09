@@ -1821,22 +1821,26 @@ defmodule ChaosChecker do
 
   @doc """
   Logs in to the dashboard at `base` and returns the JSON body that carries the Bearer token. POST /token is
-  the scripts' login. A node on a release from before it existed answers 404 there, and its /login still
-  returns the token in the body, so the upgrade drill can read a cluster mid-upgrade.
+  the scripts' login. A node on a release from before it existed has no such route: it asks for a session
+  before it routes, so it answers 401 there, and its /login still returns the token in the body. So any HTTP
+  answer from /token but a 200 is tried again on /login, which lets the upgrade drill read a cluster
+  mid-upgrade. A node that answers neither leaves the /token answer as the reason: on a current node /login
+  refuses a script outright, and its refusal would hide the one that matters (a wrong password, say). A node
+  that does not answer at all is not asked twice.
   """
   def dashboard_login(base, body, http_opts, opts) do
     case :httpc.request(:post, {~c"#{base}/token", [], ~c"application/json", body}, http_opts, opts) do
       {:ok, {{_http, 200, _msg}, _hdrs, login}} ->
         {:ok, login}
 
-      {:ok, {{_http, 404, _msg}, _hdrs, _body}} ->
+      {:ok, {{_http, _status, _msg}, _hdrs, _body}} = refused ->
         case :httpc.request(:post, {~c"#{base}/login", [], ~c"application/json", body}, http_opts, opts) do
           {:ok, {{_http, 200, _msg}, _hdrs, login}} -> {:ok, login}
-          other -> {:error, other}
+          _also_refused -> {:error, refused}
         end
 
-      other ->
-        {:error, other}
+      unreachable ->
+        {:error, unreachable}
     end
   end
 

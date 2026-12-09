@@ -17,7 +17,7 @@ defmodule DashboardSecurityBenchmark do
     IO.puts("\n🔒 Dashboard Security Performance Benchmark\n")
     IO.puts("Measuring overhead of authentication and security features...\n")
 
-    # Setup: obtain a dashboard token via the dashboard's own /login (HTTP), not the broker's binary
+    # Setup: obtain a dashboard token via the dashboard's own /token (HTTP), not the broker's binary
     # protocol. The broker on port 4040 speaks the length-framed Malachi.Wire protocol, so newline-delimited
     # JSON to it never worked; the token is only used for the dashboard HTTP requests below anyway. The
     # account is the admin: since the console roles (#228) a wire permission such as :produce reads none of
