@@ -162,6 +162,7 @@ defmodule Malachi.Test.UpgradeChaosCase do
       {"PHASE2_WINDOW_S", nil},
       {"PHASE3_WINDOW_S", nil},
       {"PROGRESS_TIMEOUT_S", nil},
+      {"CHAOS_KEEP_EVIDENCE", nil},
       {"COMPOSE_PROJECT_NAME", nil},
       {"MALACHI_RA_MACHINE_VERSION", nil},
       {"MALACHI_SEGMENT_PREALLOC_BYTES", nil},

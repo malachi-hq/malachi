@@ -81,6 +81,98 @@ defmodule ChaosLibTest do
       assert output =~ "FAIL: no produce was acknowledged through the start (stuck at 0)"
       assert output =~ "failed=1"
     end
+
+    test "says how long the step waited and when, at once and after several polls", ctx do
+      assert {output, 0} = drive(ctx, "printf 'a\\nb\\n' > \"$WORK/acked.log\"; require_progress 1 'the step'")
+      {after_s, wait_start, wait_end} = waited(output, "the step (1 -> 2)")
+      assert after_s == 0
+      assert wait_start <= wait_end
+
+      # each poll's sleep stands for two seconds of the step's clock
+      script = """
+      n=0
+      sleep() { SECONDS=$((SECONDS + 2)); n=$((n + 1)); [ "$n" -ge 3 ] && echo late >> "$WORK/acked.log"; return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll'
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      {after_s, wait_start, wait_end} = waited(output, "the roll (1 -> 2)")
+      assert after_s == 6
+      assert wait_start <= wait_end
+    end
+
+    test "says how long a step that never served waited, on its FAIL line", ctx do
+      script = """
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll' || echo failed
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "10"}])
+      assert output =~ "FAIL: no produce was acknowledged through the roll (stuck at 1) after 10s wait_start="
+      {after_s, _wait_start, _wait_end} = waited(output, "the roll (stuck at 1)")
+      assert after_s == 10
+    end
+
+    test "counts the wait from the mark it is given, the stop of a node, rather than from the call", ctx do
+      script = """
+      mark=$SECONDS
+      SECONDS=$((SECONDS + 7))
+      printf 'a\\nb\\n' > "$WORK/acked.log"
+      require_progress 1 'the roll' "$mark"
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      {after_s, wait_start, wait_end} = waited(output, "the roll (1 -> 2)")
+      assert after_s == 7
+      # the wait began 7 seconds of the step's clock before the call, so before the wall clock read at it
+      assert wait_start <= wait_end - 7
+    end
+  end
+
+  describe "print_survivors" do
+    test "names each node still up by the tag of its image, leaving out the one down", ctx do
+      script = "NODE_IMAGES=(drill:new drill:old drill:data); print_survivors malachi1; print_survivors malachi3"
+      assert {output, 0} = drive(ctx, script)
+      assert output =~ ~r/^survivors: malachi2=OLD malachi3=DATA$/m
+      assert output =~ ~r/^survivors: malachi1=NEW malachi2=OLD$/m
+    end
+
+    test "prints nothing, under set -u too, for a drill that runs one build", ctx do
+      assert {output, 0} = drive(ctx, "set -u; print_survivors malachi2; echo \"status=$?\"")
+      refute output =~ "survivors:"
+      assert output =~ "status=0"
+    end
+  end
+
+  describe "start_checker and close_window" do
+    test "keep each labelled window's log apart, and read the last one opened", ctx do
+      script = """
+      checker_run() { echo "checker output for $*"; }
+      echo a > "$WORK/acked.log"
+      start_checker 30 p1; close_window
+      start_checker 40 p2; close_window
+      start_checker 50; close_window
+      ls "$WORK" | grep checker-
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      assert output =~ ~r/^checker-p1\.log$/m
+      assert output =~ ~r/^checker-p2\.log$/m
+      assert output =~ ~r/^checker-window\.log$/m
+      # each close reads the log of the window it closes, which ran for its own number of seconds
+      tails = Regex.scan(~r/^checker output for produce \S+ chaos_acked (\d+) /m, output, capture: :all_but_first)
+      assert tails == [["30"], ["40"], ["50"]]
+    end
+  end
+
+  describe "CHAOS_KEEP_EVIDENCE" do
+    test "anything but empty or always is refused before the run starts", ctx do
+      assert {output, 2} = drive(ctx, "echo started", [{"CHAOS_KEEP_EVIDENCE", "yes"}])
+      assert output =~ "CHAOS_KEEP_EVIDENCE must be empty or always, not: yes"
+      refute output =~ "started"
+    end
   end
 
   describe "capture_logs" do
@@ -122,6 +214,9 @@ defmodule ChaosLibTest do
 
       assert {output, 0} = drive(ctx, script)
       assert output =~ "status=0 failed=0"
+      assert output =~ ~r/^malachi2 stopped in \d+s \(phase 1 roll of malachi2\)$/m
+      # one build for every node: nothing to tell the survivors apart by
+      refute output =~ "survivors:"
       assert output =~ "01 malachi-cluster-2 phase 1 roll of malachi2"
       assert output =~ "acks kept flowing through phase 1 roll of malachi2, while malachi2 was down ("
       assert output =~ "acks kept flowing through phase 1 roll of malachi2, after the node rejoined"
@@ -133,6 +228,25 @@ defmodule ChaosLibTest do
       logs_at = Enum.find_index(calls, &(&1 == "logs malachi-cluster-2"))
       up_at = Enum.find_index(calls, &(&1 == "up -d malachi2"))
       assert (stop_at && logs_at && up_at && stop_at < logs_at) and logs_at < up_at
+    end
+
+    test "names the survivors' builds, and counts the outage from the stop rather than from the log read", ctx do
+      # reading the log takes 5 seconds of the step's clock, and acks come only then
+      script = """
+      docker() {
+        command docker "$@"
+        if [ "$1" = logs ]; then SECONDS=$((SECONDS + 5)); echo more >> "$WORK/acked.log"; fi
+      }
+      sleep() { echo more >> "$WORK/acked.log"; }
+      NODE_IMAGES=(drill:new drill:old drill:new)
+      echo first > "$WORK/acked.log"
+      roll_node malachi2 'p1: node 2 to NEW'
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      assert output =~ ~r/^survivors: malachi1=NEW malachi3=NEW$/m
+      {after_s, _wait_start, _wait_end} = waited(output, "p1: node 2 to NEW, while malachi2 was down (1 -> 2)")
+      assert after_s >= 5
     end
 
     test "fails a step whose acks stopped while the node was down, whatever comes after", ctx do
@@ -412,8 +526,67 @@ defmodule ChaosLibTest do
     end
 
     test "keeps nothing on a passing run", ctx do
-      assert {output, 0} = drive(ctx, "capture_logs malachi-cluster-1 'before'; finish 'LIB TEST'")
+      script = "capture_logs malachi-cluster-1 'before'; echo x > \"$WORK/checker-p1.log\"; finish 'LIB TEST'"
+      assert {output, 0} = drive(ctx, script)
       assert output =~ "LIB TEST PASSED"
+      refute File.exists?(Path.join(ctx.work_root, "evidence"))
+    end
+
+    test "keeps the checker logs beside the container logs on a failed run, and names them in the result", ctx do
+      script = """
+      capture_logs malachi-cluster-1 'before'
+      echo 'PRODUCE t=1s' > "$WORK/checker-p1.log"
+      echo 'PRODUCE t=2s' > "$WORK/checker-p2.log"
+      fail 'something broke'
+      finish 'LIB TEST'
+      """
+
+      result = Path.join(ctx.work_root, "result.json")
+      assert {_output, 1} = drive(ctx, script, [{"CHAOS_RESULT_FILE", result}])
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) |> Enum.sort() == ["01-node-logs", "02-checker-logs"]
+      assert File.ls!(Path.join(dir, "02-checker-logs")) |> Enum.sort() == ["checker-p1.log", "checker-p2.log"]
+      assert File.read!(Path.join([dir, "02-checker-logs", "checker-p2.log"])) =~ "PRODUCE t=2s"
+      assert %{"evidence_dir" => ^dir} = result |> File.read!() |> Jason.decode!()
+    end
+
+    test "with CHAOS_KEEP_EVIDENCE=always keeps them on a passing run too, and names none in the result", ctx do
+      script = """
+      capture_logs malachi-cluster-1 'before'
+      echo 'PRODUCE t=1s' > "$WORK/checker-p1.log"
+      finish 'LIB TEST'
+      """
+
+      result = Path.join(ctx.work_root, "result.json")
+      env = [{"CHAOS_KEEP_EVIDENCE", "always"}, {"CHAOS_RESULT_FILE", result}]
+      assert {output, 0} = drive(ctx, script, env)
+      assert output =~ "LIB TEST PASSED"
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) |> Enum.sort() == ["01-node-logs", "02-checker-logs"]
+      assert File.read!(Path.join([dir, "01-node-logs", "01-malachi-cluster-1.log"])) =~ "log line"
+      assert %{"evidence_dir" => nil} = result |> File.read!() |> Jason.decode!()
+      # the scratch dir holds the run's cookie and distribution certificates, and none of that is kept
+      kept = Path.wildcard(Path.join([dir, "**", "*"]))
+      assert kept != []
+      refute Enum.any?(kept, &(&1 =~ ~r/dist|cookie|\.pem$|\.key$/))
+    end
+
+    test "keeps only what a run has: no container logs, no checker logs, and never the cookie", ctx do
+      assert {_output, 0} =
+               drive(ctx, "echo x > \"$WORK/checker-p1.log\"; finish 'LIB TEST'", [{"CHAOS_KEEP_EVIDENCE", "always"}])
+
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) == ["01-checker-logs"]
+      File.rm_rf!(Path.join(ctx.work_root, "evidence"))
+
+      assert {_output, 0} =
+               drive(ctx, "capture_logs malachi-cluster-1 'x'; finish 'LIB TEST'", [{"CHAOS_KEEP_EVIDENCE", "always"}])
+
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) == ["01-node-logs"]
+      File.rm_rf!(Path.join(ctx.work_root, "evidence"))
+
+      assert {_output, 0} = drive(ctx, "finish 'LIB TEST'", [{"CHAOS_KEEP_EVIDENCE", "always"}])
       refute File.exists?(Path.join(ctx.work_root, "evidence"))
     end
   end
@@ -628,6 +801,14 @@ defmodule ChaosLibTest do
   end
 
   # Sources the library in the tree, the way a drill does, then runs `body` in the same shell.
+  # The seconds a require_progress line says its step waited, and that wait in epoch seconds.
+  defp waited(output, what) do
+    [_, after_s, wait_start, wait_end] =
+      Regex.run(~r/#{Regex.escape(what)} after (\d+)s wait_start=(\d+) wait_end=(\d+)/, output)
+
+    {String.to_integer(after_s), String.to_integer(wait_start), String.to_integer(wait_end)}
+  end
+
   defp drive(ctx, body, env \\ []) do
     base = [
       {"PATH", "#{ctx.stubs}:#{System.get_env("PATH")}"},
@@ -635,6 +816,7 @@ defmodule ChaosLibTest do
       {"CHAOS_WORK_ROOT", ctx.work_root},
       {"CHAOS_RESULT_FILE", nil},
       {"PROGRESS_TIMEOUT_S", nil},
+      {"CHAOS_KEEP_EVIDENCE", nil},
       {"RF", "3"},
       {"CHAOS_TOPIC", "chaos_acked"},
       {"TREE", ctx.root}

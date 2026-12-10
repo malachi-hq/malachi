@@ -22,6 +22,16 @@ COMPOSE="docker compose -f docker-compose.cluster.yml"
 # been acknowledged. Every caller cds to the repo root before sourcing this file, and the repo sits on a path
 # the host shares; CHAOS_WORK_ROOT overrides it.
 CHAOS_WORK_ROOT="${CHAOS_WORK_ROOT:-$PWD/tmp/chaos}"
+# CHAOS_KEEP_EVIDENCE=always keeps the saved container logs and the checker logs on a passing run too, as a
+# failed run always does (`keep_evidence`): the run that passes is the baseline a later failure is read
+# against. Empty keeps them on a failure only. Anything else is a typo, refused before the run starts.
+case "${CHAOS_KEEP_EVIDENCE:-}" in
+  "" | always) ;;
+  *)
+    echo "CHAOS_KEEP_EVIDENCE must be empty or always, not: $CHAOS_KEEP_EVIDENCE"
+    exit 2
+    ;;
+esac
 mkdir -p "$CHAOS_WORK_ROOT" || { echo "cannot create $CHAOS_WORK_ROOT"; exit 1; }
 WORK="$(mktemp -d "$CHAOS_WORK_ROOT/work.XXXXXX")" || { echo "cannot create a scratch dir under $CHAOS_WORK_ROOT"; exit 1; }
 trap 'rm -rf "$WORK"' EXIT
@@ -33,6 +43,8 @@ EVIDENCE_DIR="$CHAOS_WORK_ROOT/evidence/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-par
 EVIDENCE_KEPT=""
 # Captures kept so far in this run, numbering their directories in order.
 EVIDENCE_SEQ=0
+# The log of the checker window opened last (`start_checker`), which `close_window` reads.
+CHECKER_LOG="$WORK/checker-window.log"
 # Extra `docker compose run` arguments for the next checker_run (mounts, --no-deps). Callers set and reset it.
 CHECKER_RUN_ARGS=()
 # Images this run built for itself (the upgrade drill's OLD and NEW), removed by `finish` once no container
@@ -129,20 +141,45 @@ acked_count() { wc -l < "$WORK/acked.log" 2>/dev/null | tr -d ' '; }
 # answers, which can be before its broker serves: a single read right after `wait_healthy` catches that gap
 # and calls it an outage. Availability measured this way is what the NorthGuard certification checks through
 # every admin operation (transcript 581), and it is why no readiness endpoint stands in for it here.
+#
+# The result line ends in how long the step went without an ack it could see, counted from $3 (a $SECONDS
+# value; the call itself when not given), and that wait in epoch seconds (`wait_start=`, `wait_end=`), which
+# is what a drill lines up against the checker's own epoch stamps. The poll still ends on its own count of
+# sleeps, so a stubbed `sleep` does not spin for PROGRESS_TIMEOUT_S of wall clock.
 require_progress() {
+  progress_mark="${3:-$SECONDS}"
+  progress_start_epoch=$(($(date -u +%s) - (SECONDS - progress_mark)))
   waited=0
   while :; do
     now=$(acked_count)
     if [ "${now:-0}" -gt "$1" ]; then
-      echo "acks kept flowing through $2 ($1 -> $now)"
+      progress_elapsed=$((SECONDS - progress_mark))
+      echo "acks kept flowing through $2 ($1 -> $now) after ${progress_elapsed}s" \
+        "wait_start=$progress_start_epoch wait_end=$(date -u +%s)"
       return 0
     fi
     [ "$waited" -ge "${PROGRESS_TIMEOUT_S:-60}" ] && break
     sleep 2
     waited=$((waited + 2))
   done
-  fail "no produce was acknowledged through $2 (stuck at ${now:-0})"
+  progress_elapsed=$((SECONDS - progress_mark))
+  fail "no produce was acknowledged through $2 (stuck at ${now:-0}) after ${progress_elapsed}s wait_start=$progress_start_epoch wait_end=$(date -u +%s)"
   return 1
+}
+
+# Prints which build each node still up runs while compose service $1 (malachiN) is down, as
+# `survivors: malachiA=NEW malachiB=OLD`, the label being the tag of the node's image (`NODE_IMAGES`) in
+# capitals: whether an outage was served by two nodes of the build under test is what a drill's availability
+# verdict is read by. Prints nothing for a drill that runs every node on one build (no `NODE_IMAGES`).
+print_survivors() {
+  [ ${#NODE_IMAGES[@]} -gt 0 ] || return 0
+  survivors="survivors:"
+  for n in 1 2 3; do
+    [ "malachi$n" = "$1" ] && continue
+    image="${NODE_IMAGES[$((n - 1))]:-}"
+    survivors="$survivors malachi$n=$(printf '%s' "${image##*:}" | tr '[:lower:]' '[:upper:]')"
+  done
+  echo "$survivors"
 }
 
 # Saves container $1's log under $WORK/logs, numbered in order, with a line in index.txt naming the step $2.
@@ -174,14 +211,21 @@ capture_logs() {
 #     quorum and the checker stays on one host, so neither count above can see a node that answers its health
 #     check and never serves.
 # The log is read once the container has stopped, so it holds the whole life of the build being replaced. The
-# node is brought back whatever the outage measure said: left down, it would take the next step's node below a
-# quorum with it, and every check after the first failure would fail for that reason instead of its own.
+# outage is counted from the stop, not from the log read: the count and the clock are taken first, so the
+# seconds spent reading the log are part of the outage measured, and how long the stop itself took is printed
+# apart (`stopped in`). The node is brought back whatever the outage measure said: left down, it would take
+# the next step's node below a quorum with it, and every check after the first failure would fail for that
+# reason instead of its own.
 roll_node() {
+  stop_started=$SECONDS
   $COMPOSE stop "$1" >/dev/null 2>&1 || { fail "compose could not stop $1 ($2)"; return 1; }
-  capture_logs "malachi-cluster-${1#malachi}" "$2"
+  stopped_at=$SECONDS
   down=$(acked_count)
+  echo "$1 stopped in $((stopped_at - stop_started))s ($2)"
+  capture_logs "malachi-cluster-${1#malachi}" "$2"
+  print_survivors "$1"
   served_while_down=1
-  require_progress "${down:-0}" "$2, while $1 was down" && served_while_down=0
+  require_progress "${down:-0}" "$2, while $1 was down" "$stopped_at" && served_while_down=0
   $COMPOSE up -d "$1" >/dev/null 2>&1 || { fail "compose could not recreate $1 ($2)"; return 1; }
   wait_healthy || { fail "the cluster did not reconverge after $2"; return 1; }
   [ "$served_while_down" = 0 ] || return 1
@@ -270,10 +314,14 @@ volume_md5() {
     "cd /data && test -d malachi_log && find malachi_log \$(test -d malachi_ra && echo malachi_ra) -type f -exec md5sum {} + | sort -k 2"
 }
 
-# Starts the acked-durability checker in the background for $1 seconds; sets CHECKER (pid).
+# Starts the acked-durability checker in the background for $1 seconds; sets CHECKER (pid). Its output goes to
+# $WORK/checker-$2.log ($2 a label, `window` when not given), so a drill that opens several windows keeps each
+# one's log apart instead of overwriting it; `close_window` reads the last one opened, and `keep_evidence`
+# keeps them all.
 start_checker() {
   say "starting acked-durability checker (${1}s window)"
-  checker_run "produce $CHAOS_HOSTS $CHAOS_TOPIC $1 /chaos/acked.log" >"$WORK/checker.log" 2>&1 &
+  CHECKER_LOG="$WORK/checker-${2:-window}.log"
+  checker_run "produce $CHAOS_HOSTS $CHAOS_TOPIC $1 /chaos/acked.log" >"$CHECKER_LOG" 2>&1 &
   CHECKER=$!
 }
 
@@ -294,7 +342,7 @@ close_window() {
   acked=$(wc -l < "$WORK/acked.log" 2>/dev/null | tr -d ' ')
   ACKED_WRITES="${acked:-0}"
   echo "checker acked $acked writes through the chaos (log tail:)"
-  tail -3 "$WORK/checker.log"
+  tail -3 "$CHECKER_LOG"
   [ "${acked:-0}" -gt 0 ] || fail "checker acked nothing: no availability at any point"
 }
 
@@ -520,6 +568,27 @@ skip_run() {
   exit 0
 }
 
+# Copies what only the scratch dir holds out of it before the EXIT trap removes it: the logs `capture_logs`
+# saved, which belong to containers that no longer exist, and each checker window's log. Never the rest of
+# WORK: `dist` holds this run's cookie and certificates. A failed run names the evidence in its result
+# (`EVIDENCE_KEPT`); a passing one kept with CHAOS_KEEP_EVIDENCE=always leaves it for the upload only, so the
+# published record of a pass stays as it was.
+keep_evidence() {
+  if [ -d "$WORK/logs" ]; then
+    EVIDENCE_SEQ=$((EVIDENCE_SEQ + 1))
+    kept="$EVIDENCE_DIR/$(printf '%02d' "$EVIDENCE_SEQ")-node-logs"
+    mkdir -p "$kept" && cp "$WORK/logs/"* "$kept/" && echo "saved container logs kept in $kept" &&
+      { [ "$FAILED" = "0" ] || EVIDENCE_KEPT="$EVIDENCE_DIR"; }
+  fi
+  if compgen -G "$WORK/checker-*.log" >/dev/null; then
+    EVIDENCE_SEQ=$((EVIDENCE_SEQ + 1))
+    kept="$EVIDENCE_DIR/$(printf '%02d' "$EVIDENCE_SEQ")-checker-logs"
+    mkdir -p "$kept" && cp "$WORK/"checker-*.log "$kept/" && echo "checker logs kept in $kept" &&
+      { [ "$FAILED" = "0" ] || EVIDENCE_KEPT="$EVIDENCE_DIR"; }
+  fi
+  return 0
+}
+
 # Prints the certification banner named $1 and exits 0/1 by the accumulated FAILED flag. On
 # failure, dumps each node's recent logs first: `down` removes the containers, and losing the
 # postmortem to the teardown cost a diagnosis round once.
@@ -541,14 +610,9 @@ finish() {
       done
     fi
 
-    # The logs `capture_logs` saved belong to containers that no longer exist, so the scratch dir is their
-    # only copy and the EXIT trap is about to remove it.
-    if [ -d "$WORK/logs" ]; then
-      EVIDENCE_SEQ=$((EVIDENCE_SEQ + 1))
-      kept="$EVIDENCE_DIR/$(printf '%02d' "$EVIDENCE_SEQ")-node-logs"
-      mkdir -p "$kept" && cp "$WORK/logs/"* "$kept/" && EVIDENCE_KEPT="$EVIDENCE_DIR" &&
-        echo "saved container logs kept in $kept"
-    fi
+  fi
+  if [ "$FAILED" != "0" ] || [ "${CHAOS_KEEP_EVIDENCE:-}" = always ]; then
+    keep_evidence
   fi
 
   # Only a cluster this run started: a run that ends before `start_cluster` (an image that did not build)

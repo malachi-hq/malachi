@@ -126,6 +126,86 @@ defmodule ChaosCheckerStreamsTest do
     assert last =~ ~r/^PRODUCE t=\d+s handed=0 acked=0 resend=0 /
   end
 
+  test "a window with nothing refused counts no refusal on any line", ctx do
+    {_produced, _acked} = produce(ctx.router, ctx.topic, 500, 200)
+    lines = reports()
+
+    assert lines != []
+    for line <- lines, do: assert(line =~ ~r/ refused=%\{\} refused_total=0 at_epoch=\d+/)
+  end
+
+  test "refusals are counted by reason on the line after them, and in all" do
+    # the first three appends are refused for a reason that is not routing, so the producer fails them
+    # and the checker sends their values again; every later one is taken
+    stub = start_stub(%{27 => {:after, 3, {:refuse_append, "invalid_record"}, :default}})
+    {_produced, acked} = produce(stub_router(stub), "t", 1_000, 100)
+    lines = reports()
+
+    assert acked != []
+    refused = for line <- lines, do: line |> field(~r/ refused=(%\{[^}]*\})/) |> Code.eval_string() |> elem(0)
+    # each line counts only what was refused since the one before it, so the lines add up to the total
+    assert refused |> Enum.map(&Map.get(&1, "invalid_record", 0)) |> Enum.sum() == 3
+    assert Enum.all?(refused, &(Map.keys(&1) -- ["invalid_record"] == []))
+    assert lines |> List.last() |> field(~r/ refused_total=(\d+)/) == "3"
+    totals = for line <- lines, do: line |> field(~r/ refused_total=(\d+)/) |> String.to_integer()
+    assert totals == Enum.sort(totals)
+  end
+
+  test "appends in flight on a dropped connection are counted as connection_lost" do
+    # the third append closes the connection with appends on the wire
+    stub = start_stub(%{27 => {:after, 2, :default, :close}})
+    {_produced, _acked} = produce(stub_router(stub), "t", 1_000, 100)
+    lines = reports()
+
+    assert Enum.any?(lines, &(&1 =~ ~r/ refused=%\{[^}]*"connection_lost" => \d+/))
+    assert lines |> List.last() |> field(~r/ refused_total=(\d+)/) |> String.to_integer() > 0
+  end
+
+  test "the last line names the window in epoch seconds, and is written by its deadline when nothing is in flight",
+       ctx do
+    {_produced, _acked} = produce(ctx.router, ctx.topic, 600)
+    {started, deadline, at} = epochs(List.last(reports()))
+
+    assert started <= deadline
+    assert deadline <= at
+    assert at <= deadline + div(5_000, 1000) + 1
+  end
+
+  test "the last line, written after the wait for appends still in flight, falls within that wait" do
+    # nothing is ever answered, so the window ends with appends on the wire and waits for them in vain
+    stub = start_stub()
+    StreamStub.set_appends(stub, :silent)
+    {_produced, acked} = produce(stub_router(stub), "t", 300)
+    {started, deadline, at} = epochs(List.last(reports()))
+
+    assert acked == []
+    assert started <= deadline
+    assert deadline <= at
+    assert at <= deadline + div(5_000, 1000) + 1
+  end
+
+  defp start_stub(overrides \\ %{}) do
+    stub = StreamStub.start(overrides)
+    on_exit(fn -> StreamStub.stop(stub) end)
+    stub
+  end
+
+  defp stub_router(stub) do
+    conn = connect!(stub.port)
+    {:ok, router, conn} = Router.bootstrap(Router.new({"127.0.0.1", stub.port}), conn)
+    Conn.close(conn)
+    router
+  end
+
+  defp field(line, regex), do: regex |> Regex.run(line, capture: :all_but_first) |> hd()
+
+  defp epochs(line) do
+    {at, ""} = Integer.parse(field(line, ~r/ at_epoch=(\d+)/))
+    {started, ""} = Integer.parse(field(line, ~r/ started_epoch=(\d+)/))
+    {deadline, ""} = Integer.parse(field(line, ~r/ deadline_epoch=(\d+)/))
+    {started, deadline, at}
+  end
+
   defp reports do
     receive do
       {:report, line} -> [line | reports()]

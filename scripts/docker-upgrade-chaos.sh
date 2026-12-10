@@ -377,16 +377,18 @@ begin_phase() {
   PHASE_STARTED=$(date +%s)
   CHAOS_TOPIC="chaos_upgrade_p$1"
   rm -f "$WORK/acked.log"
-  start_checker "$2"
+  start_checker "$2" "p$1"
   start_traffic "$2"
   sleep 10
 }
 
 # Closes the phase's window and checks its invariants. A phase whose steps outlasted its window measured
 # availability against a checker that had stopped, so that is a failure of its own, named, rather than a
-# stuck count blamed on the cluster.
+# stuck count blamed on the cluster. How long the phase took is printed either way: the slack left in a
+# window is what says whether it can take a few more outage waits.
 end_phase() {
   elapsed=$(($(date +%s) - PHASE_STARTED))
+  echo "phase $PHASE took ${elapsed}s of its ${PHASE_WINDOW_S}s window"
   [ "$elapsed" -lt "$PHASE_WINDOW_S" ] ||
     fail "phase $PHASE took ${elapsed}s, past its ${PHASE_WINDOW_S}s checker window; raise PHASE${PHASE}_WINDOW_S"
   close_window
@@ -564,6 +566,7 @@ refused_rollback() {
     fail "node 3's data directory changed across the refused start"
   fi
 
+  print_survivors malachi3
   require_progress "$before" "the refused rollback of node 3 (quorum on 2/3)"
   if serves_through malachi1,malachi2; then
     echo "nodes 1 and 2 serve a clean produce while node 3 is down"
