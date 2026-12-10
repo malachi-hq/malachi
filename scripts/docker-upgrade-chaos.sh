@@ -406,6 +406,47 @@ node_eval() {
 
 node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
 
+# What node $1 says, from inside it, about the outage a wait is stuck on (see `outage_snapshot`): its SWIM live
+# set, each vnode of the ring with its ra members and leader as this node sees them, the vnodes it runs
+# coordinators for, each of its healers' mailbox length and current stack (a pass stuck in a call shows there),
+# the checker topic's routes, and the topic's active segments as each vnode's control plane holds them here.
+# The function runs on the node (an evaluated fun travels by value) and returns `{label, term}` pairs that the
+# evaluating VM prints. Its own short name, so a stuck VM does not block the next, and bounded where `timeout`
+# exists (the CI runner); every remote call has its own timeout. A node that is down answers with docker's error,
+# which is itself what the snapshot needs to say.
+snapshot_node() {
+  snap_expr="n = $(node_atom "$1"); topic = ~s($CHAOS_TOPIC)
+safe = fn f -> try do f.() catch kind, why -> {:error, {kind, why}} end end
+snap = fn ->
+  vnodes = case Malachi.Application.current_vnodes() do
+    {:ok, v} -> for {vn, _token, nodes} <- v, do: {vn, nodes}
+    other -> [{:placement_unreadable, other}]
+  end
+  running = safe.(fn -> :sys.get_state(Malachi.LogVnodeCoordinatorManager, 2000).running end)
+  healers = if is_map(running), do: (for {vn, sup} <- running, is_pid(sup), {Malachi.LogHealer, pid, _, _} <- Supervisor.which_children(sup), is_pid(pid), do: {vn, Process.info(pid, [:message_queue_len, :current_stacktrace])}), else: running
+  segments = for {vn, _nodes} <- vnodes, is_atom(vn), do: {vn, safe.(fn -> Malachi.Cluster.MetadataServer.query({vn, node()}, fn m -> for {id, seg} <- m.segments, is_tuple(id) and is_tuple(elem(id, 0)) and elem(elem(id, 0), 0) == topic and seg.state == :active, do: {id, seg.replica_set} end) end)}
+  [alive_members: safe.(fn -> Malachi.Cluster.MembershipServer.alive_members(Malachi.LogMembership) end),
+   vnodes: (for {vn, nodes} <- vnodes, do: {vn, nodes, if(is_atom(vn), do: safe.(fn -> :ra.members({vn, node()}, 2000) end))}),
+   coordinators_running_for: (if is_map(running), do: Map.keys(running), else: running),
+   healers: healers,
+   routes: safe.(fn -> Malachi.Routing.read_topic_routes(topic) end),
+   active_segments: segments]
+end
+case :rpc.call(n, :erlang, :apply, [snap, []], 15_000) do
+  pairs when is_list(pairs) -> for {label, term} <- pairs, do: IO.inspect(term, label: label, limit: 50, printable_limit: 400)
+  other -> IO.inspect(other, label: :snapshot_failed)
+end"
+  if command -v timeout >/dev/null 2>&1; then set -- "$1" timeout 20; else set -- "$1"; fi
+  echo "-- malachi$1 --"
+  "${@:2}" docker exec "malachi-cluster-$1" sh -c "cd /app && elixir --sname chaossnap$1x$$ --cookie \"\$MALACHI_COOKIE\" -e '$snap_expr'" 2>&1
+}
+
+# `require_progress`'s hook (chaos_lib.sh): every node, the stopped one included, so the snapshot says which
+# one did not answer rather than trusting the drill's idea of which is down.
+outage_snapshot() {
+  for n in 1 2 3; do snapshot_node "$n"; done
+}
+
 # Sends the canary command {:canary_note, topic, $2} through node $1's broker and prints the reply.
 canary_note() {
   node_eval "$1" "IO.inspect(:rpc.call($(node_atom "$1"), GenServer, :call, [Malachi.LogBroker, {:canary_note, ~s($CHAOS_TOPIC), $2}]))"

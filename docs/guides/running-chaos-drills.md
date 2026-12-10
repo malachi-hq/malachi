@@ -315,6 +315,12 @@ saved log of every container it replaced (`NN-node-logs`, with `index.txt` namin
 artifact 30 days, so a failure can be read against the passing runs before it. Never the run's cookie or
 distribution certificates.
 
+When an outage wait goes 25 seconds (`OUTAGE_SNAPSHOT_AFTER_S`) without an ack, the upgrade drill asks every
+node, in the background, what it sees: its membership live set, each vnode's ra members, the vnodes it runs
+coordinators for, its healers' mailboxes and stacks, the checker topic's routes and active segments. The answers
+go to `snapshots.log`, kept as `NN-outage-snapshots`. The wait's own verdict does not depend on them. While a
+broker is missing, each node's healer also logs one line per pass saying what it saw and sealed.
+
 A checker log has a `PRODUCE` line every ten seconds: values handed out and acknowledged, what routing did
 (`routing=`, with `redirects_by` counting each redirect under the refusal that caused it, `sealed` and
 `not_primary` included, which the producer otherwise resends silently), the records refused since the line

@@ -162,6 +162,7 @@ defmodule Malachi.Test.UpgradeChaosCase do
       {"PHASE2_WINDOW_S", nil},
       {"PHASE3_WINDOW_S", nil},
       {"PROGRESS_TIMEOUT_S", nil},
+      {"OUTAGE_SNAPSHOT_AFTER_S", nil},
       {"CHAOS_KEEP_EVIDENCE", nil},
       {"COMPOSE_PROJECT_NAME", nil},
       {"MALACHI_RA_MACHINE_VERSION", nil},
@@ -326,6 +327,11 @@ defmodule Malachi.Test.UpgradeChaosCase do
       exec)
         case "$*" in
           *"malachi.flag enable producer_streams"*) echo "cluster flag enabled: producer_streams" ;;
+          *"--sname chaossnap"*)
+            # The outage snapshot: what it asked is kept for the test to read, and it answers as a node would.
+            printf '%s\n' "$*" > "$STUB_LOG.snapshot.${2##*-}"
+            echo "alive_members: [{Malachi.LogMembership, :\"malachi@malachi${2##*-}\"}]"
+            echo "routes: {:ok, %{}}" ;;
           *"malachi.flag enable"*)
             if [ "$2" = malachi-cluster-3 ] && [ "${STUB_MIXED_FLAG:-}" != accepted ]; then
               echo "these nodes are not alive or do not support that flag: malachi@malachi1, malachi@malachi2. Upgrade them"

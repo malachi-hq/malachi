@@ -154,11 +154,21 @@ acked_count() { wc -l < "$WORK/acked.log" 2>/dev/null | tr -d ' '; }
 #
 # The result line ends in how long the step went without an ack it could see, counted from $3 (a $SECONDS
 # value; the call itself when not given), and that wait in epoch seconds (`wait_start=`, `wait_end=`), which
-# is what a drill lines up against the checker's own epoch stamps. The poll still ends on its own count of
-# sleeps, so a stubbed `sleep` does not spin for PROGRESS_TIMEOUT_S of wall clock.
+# is what a drill lines up against the checker's own epoch stamps.
+#
+# The poll ends PROGRESS_TIMEOUT_S after the call by the clock, so time spent between polls (a slow
+# `acked_count`) cannot stretch the wait past it; it also ends after that many seconds' worth of sleeps, so a
+# stubbed `sleep` does not spin for PROGRESS_TIMEOUT_S of wall clock.
+#
+# A drill that defines `outage_snapshot` gets it run once per wait, in the background, when the wait has gone
+# OUTAGE_SNAPSHOT_AFTER_S (25 by default, above the longest wait a passing outage was seen to take) without an
+# ack: what the survivors say about a stalled outage while it lasts, written to $WORK/snapshots.log (kept by
+# `keep_evidence`). The wait never waits for it, so its verdict and epochs are the same with or without it.
 require_progress() {
   progress_mark="${3:-$SECONDS}"
   progress_start_epoch=$(($(date -u +%s) - (SECONDS - progress_mark)))
+  progress_called=$SECONDS
+  progress_snapshot=""
   waited=0
   while :; do
     now=$(acked_count)
@@ -168,6 +178,16 @@ require_progress() {
         "wait_start=$progress_start_epoch wait_end=$(date -u +%s)"
       return 0
     fi
+    progress_elapsed=$((SECONDS - progress_mark))
+    if [ -z "$progress_snapshot" ] && [ "$progress_elapsed" -ge "${OUTAGE_SNAPSHOT_AFTER_S:-25}" ] &&
+      declare -F outage_snapshot >/dev/null; then
+      progress_snapshot=1
+      echo "no ack ${progress_elapsed}s into $2: snapshot of the survivors taken in the background (snapshots.log)"
+      { echo "== $2, ${progress_elapsed}s without an ack, at_epoch=$(date -u +%s) =="; outage_snapshot "$2"; } \
+        >>"$WORK/snapshots.log" 2>&1 &
+      OUTAGE_SNAPSHOT_PIDS="${OUTAGE_SNAPSHOT_PIDS:-} $!"
+    fi
+    [ $((SECONDS - progress_called)) -ge "${PROGRESS_TIMEOUT_S:-60}" ] && break
     [ "$waited" -ge "${PROGRESS_TIMEOUT_S:-60}" ] && break
     sleep 2
     waited=$((waited + 2))
@@ -594,6 +614,14 @@ keep_evidence() {
     EVIDENCE_SEQ=$((EVIDENCE_SEQ + 1))
     kept="$EVIDENCE_DIR/$(printf '%02d' "$EVIDENCE_SEQ")-checker-logs"
     mkdir -p "$kept" && cp "$WORK/"checker-*.log "$kept/" && echo "checker logs kept in $kept" &&
+      { [ "$FAILED" = "0" ] || EVIDENCE_KEPT="$EVIDENCE_DIR"; }
+  fi
+  # A snapshot still being taken finishes first (each is bounded by its own timeouts), or its tail is lost.
+  for pid in ${OUTAGE_SNAPSHOT_PIDS:-}; do wait "$pid" 2>/dev/null; done
+  if [ -s "$WORK/snapshots.log" ]; then
+    EVIDENCE_SEQ=$((EVIDENCE_SEQ + 1))
+    kept="$EVIDENCE_DIR/$(printf '%02d' "$EVIDENCE_SEQ")-outage-snapshots"
+    mkdir -p "$kept" && cp "$WORK/snapshots.log" "$kept/" && echo "outage snapshots kept in $kept" &&
       { [ "$FAILED" = "0" ] || EVIDENCE_KEPT="$EVIDENCE_DIR"; }
   fi
   return 0

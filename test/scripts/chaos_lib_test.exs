@@ -72,6 +72,89 @@ defmodule ChaosLibTest do
       assert output =~ "slept=5 failed=1"
     end
 
+    test "ends PROGRESS_TIMEOUT_S after the call by the clock, however long each poll took", ctx do
+      # Every poll costs five seconds of clock beside its two-second sleep, as a slow acked_count would (counted in
+      # the sleep, since acked_count runs in a subshell): the wait ends on time rather than after ten sleeps.
+      script = """
+      n=0
+      echo 1 > "$WORK/acked.log"
+      sleep() { SECONDS=$((SECONDS + 7)); n=$((n + 1)); return 0; }
+      require_progress 1 'the roll' || echo "failed after $n sleeps"
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "20"}])
+      assert output =~ "failed after 3 sleeps"
+      {after_s, _wait_start, _wait_end} = waited(output, "the roll (stuck at 1)")
+      assert after_s == 21
+    end
+
+    test "takes a drill's outage snapshot once, in the background, after OUTAGE_SNAPSHOT_AFTER_S", ctx do
+      script = """
+      outage_snapshot() { echo "snapshot of $1"; echo "pid $$ args $#"; }
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll' || echo failed
+      wait
+      cat "$WORK/snapshots.log"
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "20"}, {"OUTAGE_SNAPSHOT_AFTER_S", "6"}])
+      assert [_one] = Regex.scan(~r/no ack 6s into the roll: snapshot of the survivors taken in the background/, output)
+      assert [_one] = Regex.scan(~r/^== the roll, 6s without an ack, at_epoch=\d+ ==$/m, output)
+      assert output =~ "snapshot of the roll"
+      # the snapshot changes nothing about the wait's own verdict
+      assert output =~ "FAIL: no produce was acknowledged through the roll (stuck at 1) after 20s"
+    end
+
+    test "never takes it on a wait that served before the threshold, nor in a drill without one", ctx do
+      script = """
+      outage_snapshot() { echo taken; }
+      n=0
+      sleep() { SECONDS=$((SECONDS + 2)); n=$((n + 1)); [ "$n" -ge 2 ] && echo late >> "$WORK/acked.log"; return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll'
+      wait
+      test -e "$WORK/snapshots.log" && echo has-snapshots || echo no-snapshots
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"OUTAGE_SNAPSHOT_AFTER_S", "25"}])
+      assert output =~ "no-snapshots"
+      refute output =~ "snapshot of the survivors"
+
+      script = """
+      set -u
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll' || echo failed
+      test -e "$WORK/snapshots.log" && echo has-snapshots || echo no-snapshots
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "40"}])
+      assert output =~ "no-snapshots"
+      assert output =~ "failed"
+    end
+
+    test "a snapshot slower than the wait does not hold it up, and its evidence is kept whole", ctx do
+      script = """
+      outage_snapshot() { command sleep 2; echo "late snapshot line"; }
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      start=$(date +%s)
+      require_progress 1 'the roll' || echo failed
+      echo "wait took $(( $(date +%s) - start ))s"
+      FAILED=1
+      EVIDENCE_DIR="$WORK/evidence"
+      keep_evidence
+      cat "$WORK"/evidence/*-outage-snapshots/snapshots.log
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "30"}, {"OUTAGE_SNAPSHOT_AFTER_S", "4"}])
+      assert [_, took] = Regex.run(~r/wait took (\d+)s/, output)
+      assert String.to_integer(took) < 2
+      assert output =~ "outage snapshots kept in"
+      assert output =~ "late snapshot line"
+    end
+
     test "counts a missing acked file as zero acks", ctx do
       assert {output, 0} =
                drive(ctx, "sleep() { :; }; require_progress 0 'the start'; echo \"failed=$FAILED\"", [
