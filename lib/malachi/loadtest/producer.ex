@@ -30,6 +30,13 @@ defmodule Malachi.Loadtest.Producer do
   read again after a backoff (`Malachi.Loadtest.Links.unadvertised/4`), and the range's records wait in
   its buffer meanwhile rather than fail.
 
+  `stats/1` counts what routing did: streams told `moved`, redirects, route reads, dropped connections and
+  failed connects, and `:redirects_by`, the same redirects by the refusal that caused each (the open's
+  refusal, `unadvertised`, or an append's `not_primary` or `sealed`) plus the `moved` pushes under
+  `moved_push`. So the redirects under any key but `moved_push` add up to `:redirects`, and `moved_push`
+  equals `:moved`. Only this producer keeps `:redirects_by`; the consumer, the fetcher and the Node
+  generator count redirects without a reason.
+
   Lingering, per range: each `produce/4` call's share of a range waits in the range's buffer as one unit,
   until the buffer holds `linger_bytes` (counted by `record_bytes/2`) or its oldest unit has waited
   `linger_ms`; then as many whole units as fit in `linger_bytes` go out as one append, never splitting
@@ -71,7 +78,8 @@ defmodule Malachi.Loadtest.Producer do
           redirects: non_neg_integer(),
           refreshes: non_neg_integer(),
           dropped: non_neg_integer(),
-          connect_failures: non_neg_integer()
+          connect_failures: non_neg_integer(),
+          redirects_by: %{optional(String.t()) => pos_integer()}
         }
 
   # The inflated bytes a stream asks the broker for; the broker caps it (`MALACHI_STREAM_MAX_WINDOW_BYTES`).
@@ -103,7 +111,7 @@ defmodule Malachi.Loadtest.Producer do
     streams: %{},
     opening: %{},
     next_corr: @first_corr,
-    stats: %{moved: 0, redirects: 0, refreshes: 0, dropped: 0, connect_failures: 0}
+    stats: %{moved: 0, redirects: 0, refreshes: 0, dropped: 0, connect_failures: 0, redirects_by: %{}}
   ]
 
   @type t :: %__MODULE__{}
@@ -484,7 +492,7 @@ defmodule Malachi.Loadtest.Producer do
 
       # routes that name no address for the primary are behind the cluster's, as a redirect says
       {:error, :unadvertised} ->
-        {Links.unadvertised(p, key, lane, now), []}
+        {p |> Links.unadvertised(key, lane, now) |> count_by_reason("unadvertised"), []}
     end
   end
 
@@ -655,7 +663,9 @@ defmodule Malachi.Loadtest.Producer do
       # ones still to be acknowledged
       rejected: 0,
       # the sequences refused as routing (`@routing_refusals`): they stay in flight until the stream drains
-      rerouted: MapSet.new()
+      rerouted: MapSet.new(),
+      # the first routing refusal the stream got, which the redirect it ends in is counted under
+      routing_reason: nil
     }
 
     lane = %{Map.fetch!(p.lanes, key) | stream: {:open, {address, resp.stream_id}}, redirects: 0}
@@ -667,7 +677,7 @@ defmodule Malachi.Loadtest.Producer do
     lane = %{Map.fetch!(p.lanes, key) | stream: nil}
 
     if is_redirect(reason) do
-      {Links.redirected(p, key, lane, now), events}
+      {p |> Links.redirected(key, lane, now) |> count_by_reason(reason), events}
     else
       {p, failed} = fail_buffer(p, key, lane, reason, now)
       {p, events ++ failed}
@@ -686,7 +696,7 @@ defmodule Malachi.Loadtest.Producer do
   defp push(p, events, address, {:moved, %{stream_id: id}}) do
     case Map.fetch(p.streams, {address, id}) do
       {:ok, %{lane: {topic, _range} = key} = stream} ->
-        p = p |> bump(:moved) |> forget(topic) |> retire(key, {address, id}, stream)
+        p = p |> bump(:moved) |> count_by_reason("moved_push") |> forget(topic) |> retire(key, {address, id}, stream)
         {p, events}
 
       :error ->
@@ -751,11 +761,18 @@ defmodule Malachi.Loadtest.Producer do
     end
   end
 
-  defp count_rerouted(p, key, %{rerouted: rerouted}) do
+  defp count_rerouted(p, key, %{rerouted: rerouted, routing_reason: reason}) do
     if MapSet.size(rerouted) == 0,
       do: p,
-      else: Links.redirected(p, key, Map.fetch!(p.lanes, key), mono_ms())
+      else: p |> Links.redirected(key, Map.fetch!(p.lanes, key), mono_ms()) |> count_by_reason(reason)
   end
+
+  # What routing did, by the reason that made it: each redirect (`:redirects`) under the refusal that
+  # caused it (an open refused `moved`, `stale_routes`, `not_owner` or `migrating`, routes naming no
+  # address as `unadvertised`, an append refused `not_primary` or `sealed`), and each `moved` push
+  # (`:moved`) under `moved_push`, apart from an open refused `moved`.
+  defp count_by_reason(p, reason),
+    do: %{p | stats: %{p.stats | redirects_by: Map.update(p.stats.redirects_by, reason, 1, &(&1 + 1))}}
 
   defp unsend_all(p, key, inflight) do
     inflight
@@ -865,7 +882,8 @@ defmodule Malachi.Loadtest.Producer do
         window_appends: ack.window_appends,
         window_bytes: ack.window_bytes,
         rejected: stream.rejected + length(new_rerouted),
-        rerouted: rerouted
+        rerouted: rerouted,
+        routing_reason: stream.routing_reason || routing_reason(ack.errors)
     }
 
     # the range opens a new stream once this one drains (`settle/2`): on a sequence break its routes have not
@@ -896,6 +914,8 @@ defmodule Malachi.Loadtest.Producer do
 
     {Enum.map(routing, & &1.sequence), failures}
   end
+
+  defp routing_reason(errors), do: Enum.find_value(errors, &(&1.reason in @routing_refusals and &1.reason))
 
   # A connection to a broker dropped: its appends in flight may or may not have landed, its streams and
   # opens are gone, and the ranges that streamed through it read their routes again before opening.

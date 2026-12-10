@@ -118,6 +118,15 @@ defmodule Malachi.Loadtest.ProducerTest do
   defp acked(events), do: for({:acked, entries, _latency} <- events, {tag, _record} <- entries, do: tag)
   defp failed(events), do: for({:failed, entries, reason} <- events, {tag, _record} <- entries, do: {tag, reason})
 
+  # What `:redirects_by` promises: every redirect under the reason that caused it, and every `moved` push
+  # under `moved_push`.
+  defp assert_reasons_add_up(p) do
+    stats = Producer.stats(p)
+    {pushes, redirects} = Map.pop(stats.redirects_by, "moved_push", 0)
+    assert redirects |> Map.values() |> Enum.sum() == stats.redirects
+    assert pushes == stats.moved
+  end
+
   # Hands `values` over and waits until each has its outcome.
   defp produce_all(p, topic, values, opts \\ []) do
     {p, early} = Producer.produce(p, topic, entries(values, Keyword.get(opts, :key, & &1)), now())
@@ -142,7 +151,14 @@ defmodule Malachi.Loadtest.ProducerTest do
     assert values(ctx.topic, 0) == ["a", "b", "c"]
     assert Producer.idle?(p)
     # the routes were not read before the first record: they are, once
-    assert Producer.stats(p) == %{moved: 0, redirects: 0, refreshes: 1, dropped: 0, connect_failures: 0}
+    assert Producer.stats(p) == %{
+             moved: 0,
+             redirects: 0,
+             refreshes: 1,
+             dropped: 0,
+             connect_failures: 0,
+             redirects_by: %{}
+           }
   end
 
   test "an acknowledgement carries the round trip it took", ctx do
@@ -208,6 +224,7 @@ defmodule Malachi.Loadtest.ProducerTest do
     assert Enum.sort(acked(events)) == Enum.sort(values)
     assert failed(events) == []
     assert %{moved: 1} = Producer.stats(p)
+    assert_reasons_add_up(p)
     # a child range reads its parent's history too, which holds the record written before the split
     assert Enum.sort(values(ctx.topic, left) ++ values(ctx.topic, right)) == Enum.sort(["before" | values])
   end
@@ -226,7 +243,11 @@ defmodule Malachi.Loadtest.ProducerTest do
     {p, events} = produce_all(producer(%{ctx | router: stale}), ctx.topic, ["a"])
 
     assert acked(events) == ["a"]
-    assert %{redirects: 1, refreshes: 1} = Producer.stats(p)
+    assert %{redirects: 1, refreshes: 1, redirects_by: by} = Producer.stats(p)
+    # counted under the refusal the broker named for the stale open, whichever redirect that is
+    assert [reason] = Map.keys(by)
+    assert reason in ["moved", "stale_routes", "not_owner", "migrating"]
+    assert_reasons_add_up(p)
   end
 
   test "records buffered for a range a split retired go where the routes read now send them", ctx do
@@ -255,7 +276,7 @@ defmodule Malachi.Loadtest.ProducerTest do
 
     assert failed(events) == [{"a", "permission_denied"}, {"b", "permission_denied"}]
     assert acked(events) == []
-    assert %{redirects: 0} = Producer.stats(p)
+    assert %{redirects: 0, redirects_by: %{}} = Producer.stats(p)
   end
 
   test "records for a topic the server does not know fail with its refusal", ctx do
@@ -515,6 +536,9 @@ defmodule Malachi.Loadtest.ProducerTest do
 
     assert acked(events) == ["b"]
     assert %{moved: 1, refreshes: 1} = Producer.stats(p)
+    # a push is counted apart from an open refused `moved`, which is a redirect
+    assert %{redirects: 0, redirects_by: %{"moved_push" => 1}} = Producer.stats(p)
+    assert_reasons_add_up(p)
     # a new connection would authenticate again: on a broker under load, seconds a producer stops for
     assert StreamStub.accepted(stub) == connections
     assert p.control == nil
@@ -577,6 +601,9 @@ defmodule Malachi.Loadtest.ProducerTest do
       assert [{1, 0, ["a"]}, {2, 0, ["a"]}, {2, 1, ["b"]}] = StreamStub.appends(stub)
       assert StreamStub.opened(stub) == 2
       assert Producer.stats(p).redirects == 1
+      # under the refusal, which the producer otherwise sends again without an event
+      assert Producer.stats(p).redirects_by == %{unquote(reason) => 1}
+      assert_reasons_add_up(p)
     end
   end
 
@@ -605,11 +632,49 @@ defmodule Malachi.Loadtest.ProducerTest do
       StreamStub.push(stub, Wire.encode_ok(corr, IO.iodata_to_binary(Wire.encode_push(:append_ack, push))))
     end
 
-    {_p, events, :idle} = Producer.await(p, 5_000)
+    {p, events, :idle} = Producer.await(p, 5_000)
 
     assert acked(events) == ["a", "b", "c"]
     assert failed(events) == []
     assert [{2, 0, ["a"]}, {2, 1, ["b"]}, {2, 2, ["c"]}] = Enum.drop(StreamStub.appends(stub), 3)
+    # three refusals on one stream are one redirect, once it drains, beside the move pushed before them
+    assert %{redirects: 1, moved: 1, redirects_by: %{"not_primary" => 1, "moved_push" => 1}} = Producer.stats(p)
+    assert_reasons_add_up(p)
+  end
+
+  # A stream refused as routing for more than one reason (its segment sealed, then its range placed on
+  # another node) ends in one redirect, counted under the first reason it got.
+  for {first, second} <- [{"sealed", "not_primary"}, {"not_primary", "sealed"}] do
+    test "a stream refused #{first} then #{second} counts one redirect, under #{first}" do
+      stub = start_stub(%{27 => {:after, 2, {:refuse_append, "not_primary"}, :default}})
+      {:ok, p} = stub |> stub_router() |> Producer.new(stub_opts(stub), max_inflight: 4) |> Producer.prepare("t", 2_000)
+
+      StreamStub.set_appends(stub, :silent)
+      p = Enum.reduce(["a", "b"], p, &(&2 |> Producer.produce("t", entries([&1]), now()) |> elem(0)))
+      [{_stream_key, %{corr: corr}}] = Map.to_list(p.streams)
+      PollingHelper.wait_until!(fn -> length(StreamStub.appends(stub)) == 2 end)
+
+      StreamStub.set_appends(stub, :ack)
+
+      for {seq, reason} <- [{0, unquote(first)}, {1, unquote(second)}] do
+        push = %{
+          stream_id: 1,
+          acked_sequence: seq + 1,
+          window_appends: 64,
+          window_bytes: 16_777_216,
+          errors: [%{sequence: seq, reason: reason}]
+        }
+
+        StreamStub.push(stub, Wire.encode_ok(corr, IO.iodata_to_binary(Wire.encode_push(:append_ack, push))))
+      end
+
+      {p, events, :idle} = Producer.await(p, 5_000)
+
+      assert acked(events) == ["a", "b"]
+      assert %{redirects: 1, redirects_by: %{unquote(first) => 1} = by} = Producer.stats(p)
+      assert map_size(by) == 1
+      assert_reasons_add_up(p)
+    end
   end
 
   test "an append refused for a reason that is not routing still fails, and is not sent again" do
@@ -671,6 +736,9 @@ defmodule Malachi.Loadtest.ProducerTest do
 
     {p, [], :idle} = Producer.await(p, 2_000, &(Producer.stats(&1).redirects == 5))
 
+    # an open refused `moved` is a redirect under `moved`, not a `moved` push
+    assert %{moved: 0, redirects_by: %{"moved" => 5}} = Producer.stats(p)
+    assert_reasons_add_up(p)
     assert %{retry_at: retry_at, stream: nil} = p.lanes[{"t", 0}]
     assert is_integer(retry_at)
     assert p.opening == %{}
@@ -731,7 +799,8 @@ defmodule Malachi.Loadtest.ProducerTest do
 
       # the routes are forgotten, to be read again; the record is neither sent nor failed
       assert {p, []} = Producer.produce(Producer.new(router, []), "t", entries(["a"]), now())
-      assert %{redirects: 1} = Producer.stats(p)
+      assert %{redirects: 1, redirects_by: %{"unadvertised" => 1}} = Producer.stats(p)
+      assert_reasons_add_up(p)
       assert Router.routes(p.router, "t") == nil
     end
 
