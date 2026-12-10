@@ -17,14 +17,13 @@ defmodule Malachi.Cluster.BrokerLiveBootstrapMultinodeTest do
 
   alias Malachi.BrokerServer
   alias Malachi.Cluster.DSRSM
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.ReplicationServer
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Metadata
   alias Malachi.Test.Distribution
   alias Malachi.Test.RaPeers
+  alias Malachi.Test.RingFixtures
   alias Malachi.Test.TmpDir
   alias Malachi.Test.VnodeCoordinatorProbe, as: Probe
 
@@ -49,19 +48,7 @@ defmodule Malachi.Cluster.BrokerLiveBootstrapMultinodeTest do
     node
   end
 
-  defp topology(version, vnodes) do
-    ring =
-      Enum.reduce(vnodes, HashRing.new(), fn {vnode_id, token, _nodes}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, vnode_id, token)
-        ring
-      end)
-
-    %RingTopology{
-      version: version,
-      ring: ring,
-      placements: Map.new(vnodes, fn {vnode_id, _token, nodes} -> {vnode_id, nodes} end)
-    }
-  end
+  defp topology(version, vnodes), do: RingFixtures.topology(vnodes, version: version)
 
   # A topic name that routes to `vnode` on `ring`.
   defp topic_on(ring, vnode) do
