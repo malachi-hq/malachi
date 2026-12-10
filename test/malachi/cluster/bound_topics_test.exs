@@ -50,9 +50,11 @@ defmodule Malachi.Cluster.BoundTopicsTest do
   describe "MetadataServer.topics/2" do
     test "returns the vnode's topic records and nothing else" do
       {state, _topology, a, _b} = start_vnodes()
-      topic = bind!(state.vnodes[a], topic_on(state.ring, a, "rec"), "keep")
+      topic = bind!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "rec"), "keep")
 
-      assert {:ok, %{^topic => %{policy: "keep"}} = topics} = MetadataServer.topics(state.vnodes[a])
+      assert {:ok, %{^topic => %{policy: "keep"}} = topics} =
+               MetadataServer.topics(ReplicatedDSRSM.server_for(state, a))
+
       assert map_size(topics) == 1
     end
 
@@ -68,9 +70,9 @@ defmodule Malachi.Cluster.BoundTopicsTest do
   describe "topics_bound_to/3" do
     test "collects the bound topics of every vnode, sorted, and no others" do
       {state, topology, a, b} = start_vnodes()
-      on_a = bind!(state.vnodes[a], topic_on(state.ring, a, "x"), "keep")
-      on_b = bind!(state.vnodes[b], topic_on(state.ring, b, "y"), "keep")
-      _other = bind!(state.vnodes[b], topic_on(state.ring, b, "z"), "other")
+      on_a = bind!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "x"), "keep")
+      on_b = bind!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, b, "y"), "keep")
+      _other = bind!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, b, "z"), "other")
 
       assert ReplicatedDSRSM.topics_bound_to(topology, "keep", @timeout) == {:ok, Enum.sort([on_a, on_b])}
       assert ReplicatedDSRSM.topics_bound_to(topology, "ghost", @timeout) == {:ok, []}
@@ -80,7 +82,7 @@ defmodule Malachi.Cluster.BoundTopicsTest do
       # A vnode only stores what was routed to it, but a broker routing by a stale ring can write a topic
       # to a vnode the ring no longer sends it to. Its binding is real.
       {state, topology, a, b} = start_vnodes()
-      misplaced = bind!(state.vnodes[b], topic_on(state.ring, a, "mis"), "keep")
+      misplaced = bind!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, a, "mis"), "keep")
 
       assert ReplicatedDSRSM.topics_bound_to(topology, "keep", @timeout) == {:ok, [misplaced]}
     end
@@ -112,7 +114,7 @@ defmodule Malachi.Cluster.BoundTopicsTest do
   describe "topics_bound_to_stable/3" do
     test "answers when the topology did not move while the vnodes were asked" do
       {state, topology, a, _b} = start_vnodes()
-      topic = bind!(state.vnodes[a], topic_on(state.ring, a, "st"), "keep")
+      topic = bind!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "st"), "keep")
 
       assert ReplicatedDSRSM.topics_bound_to_stable(fn -> {:ok, topology} end, "keep", @timeout) == {:ok, [topic]}
     end
@@ -227,7 +229,7 @@ defmodule Malachi.Cluster.BoundTopicsTest do
     test "a sharded control plane asks the vnodes by the topology of record, never the broker cache" do
       # The binding exists only on its vnode's log: a cache-backed answer would miss it.
       {state, topology, _a, b} = start_vnodes()
-      topic = bind!(state.vnodes[b], topic_on(state.ring, b, "durable"), "keep")
+      topic = bind!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, b, "durable"), "keep")
       AppChildren.start_ring!(topology)
 
       assert App.bound_topics("keep") == {:ok, [topic]}

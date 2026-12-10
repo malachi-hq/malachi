@@ -507,13 +507,79 @@ defmodule Malachi.ApplicationTest do
         end
       end
 
-      seams = [alive: fn -> [:b@h] end, configs: fn -> [{:vn_0, 0}, {:vn_1, 1}] end, read_roles: read]
+      seams = [
+        alive: fn -> [:b@h] end,
+        configs: fn -> [{:vn_0, 0}, {:vn_1, 1}] end,
+        read_roles: read,
+        formed: fn -> {:ok, MapSet.new([:vn_0, :vn_1])} end
+      ]
+
       log = capture_log(fn -> send(test_pid, {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], seams)}) end)
 
       assert_received {:plan, [%{vnode_id: :vn_1, add: [:b@h], remove: [:a@h]}]}
       assert_received {:read, [{:vn_0, :b@h}, {:vn_0, :a@h}], {:ok, :infinity}}
       assert log =~ ~r/ 1 vnode/
       assert log =~ ":vn_0"
+    end
+
+    # Three vnodes on a@h, each a voter there; b@h is the only live node, so each one would move.
+    defp moving_seams(formed) do
+      read = fn [{vnode_id, _} | _], _budget -> {:ok, voters([:a@h]), {vnode_id, :a@h}} end
+
+      [
+        alive: fn -> [:b@h] end,
+        configs: fn -> [{:vn_0, 0}, {:vn_1, 1}, {:vn_2, 2}] end,
+        read_roles: read,
+        formed: formed
+      ]
+    end
+
+    defp plan_vnodes(plan), do: plan |> Enum.map(& &1.vnode_id) |> Enum.sort()
+
+    test "a vnode the ring does not mark as formed is left out of the plan, and logged" do
+      all =
+        App.rebalance_plan_now([:a@h, :b@h], 1, [], moving_seams(fn -> {:ok, MapSet.new([:vn_0, :vn_1, :vn_2])} end))
+
+      assert plan_vnodes(all) == [:vn_0, :vn_1, :vn_2]
+
+      log =
+        capture_log(fn ->
+          plan = App.rebalance_plan_now([:a@h, :b@h], 1, [], moving_seams(fn -> {:ok, MapSet.new([:vn_0, :vn_2])} end))
+          send(self(), {:plan, plan})
+        end)
+
+      assert_received {:plan, plan}
+      assert plan_vnodes(plan) == [:vn_0, :vn_2]
+      # the vnodes still moved move exactly where they would have with nothing left out
+      assert Enum.sort(plan) == Enum.sort(Enum.reject(all, &(&1.vnode_id == :vn_1)))
+      assert log =~ ":vn_1"
+      assert log =~ "does not mark as formed"
+    end
+
+    test "with max_skew, leaving a vnode out does not change what the others move to" do
+      place = [max_skew: 1]
+
+      all =
+        App.rebalance_plan_now([:a@h, :b@h], 1, place, moving_seams(fn -> {:ok, MapSet.new([:vn_0, :vn_1, :vn_2])} end))
+
+      some = App.rebalance_plan_now([:a@h, :b@h], 1, place, moving_seams(fn -> {:ok, MapSet.new([:vn_0])} end))
+
+      assert some == Enum.filter(all, &(&1.vnode_id == :vn_0))
+    end
+
+    test "a ring whose marks cannot be read moves nothing" do
+      log =
+        capture_log(fn ->
+          send(self(), {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], moving_seams(fn -> :error end))})
+        end)
+
+      assert_received {:plan, []}
+      assert log =~ "the rebalance moves nothing"
+    end
+
+    test "by default the marks are those of the ring this node adopted, and none adopted moves nothing" do
+      seams = Keyword.delete(moving_seams(nil), :formed)
+      assert capture_log(fn -> assert App.rebalance_plan_now([:a@h, :b@h], 1, [], seams) == [] end) =~ "moves nothing"
     end
   end
 
@@ -727,10 +793,27 @@ defmodule Malachi.ApplicationTest do
           resume: fn server ->
             send(test_pid, {:resumed, server})
             :ok
-          end
+          end,
+          # the seed as it is, as `VnodeLocation.resolve/2` with nothing in ra and nothing alive
+          location: fn vnode_id, seed -> Enum.map(seed, &{vnode_id, &1}) end
         ],
         overrides
       )
+    end
+
+    test "a group is asked through where its seed resolves to, a node the seed does not mention included" do
+      test_pid = self()
+
+      members = fn {:vn_a, node} = server ->
+        send(test_pid, {:asked, server})
+        if node == :moved@h, do: {:ok, [:moved@h, :n3@h]}, else: :error
+      end
+
+      # the rebalance moved the group off its seed: n1 and n2 hold nothing, moved@h holds a member
+      opts = resume_opts(members: members, peers: [], location: fn v, _seed -> [{v, :moved@h}, {v, :n1@h}] end)
+
+      assert App.resume_local_vnodes([{:vn_a, 0, [:n1@h, :n2@h, :n3@h]}], :n3@h, opts) == [{:vn_a, :ok}]
+      assert_received {:asked, {:vn_a, :moved@h}}
     end
 
     test "resumes this node's stopped member of every vnode the group still counts it in" do
@@ -1269,10 +1352,11 @@ defmodule Malachi.ApplicationLivePlacementTest do
   """
   use ExUnit.Case, async: false
 
+  import Malachi.Test.RingFixtures, only: [topology: 2]
+
   alias Malachi.Application, as: App
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MembershipServer
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Test.AppChildren
 
   setup do
@@ -1294,16 +1378,6 @@ defmodule Malachi.ApplicationLivePlacementTest do
     def handle_call(_message, _from, state), do: {:noreply, state}
   end
 
-  defp topology(vnodes, placements) do
-    ring =
-      Enum.reduce(vnodes, HashRing.new(), fn {id, token}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, id, token)
-        ring
-      end)
-
-    RingTopology.new(ring, placements)
-  end
-
   defp start_membership(opts \\ []) do
     {:ok, pid} = MembershipServer.start_link([name: @membership, self_ref: {@membership, node()}] ++ opts)
     on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
@@ -1311,17 +1385,17 @@ defmodule Malachi.ApplicationLivePlacementTest do
   end
 
   test "reads the vnodes the gossiped ring names, in token order" do
-    start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], %{vn_a: [:n1@h], vn_b: [:n2@h]}))
+    start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], placements: %{vn_a: [:n1@h], vn_b: [:n2@h]}))
 
     assert App.current_vnodes() == {:ok, [{:vn_a, 100, [:n1@h]}, {:vn_b, 900, [:n2@h]}]}
   end
 
   test "a ring change is visible to the very next read" do
-    membership = start_membership(topology: topology([{:vn_a, 100}], %{vn_a: [:n1@h]}))
+    membership = start_membership(topology: topology([{:vn_a, 100}], placements: %{vn_a: [:n1@h]}))
     assert {:ok, [{:vn_a, 100, [:n1@h]}]} = App.current_vnodes()
 
     # what a split publishes: a higher version carrying the new vnode
-    grown = topology([{:vn_a, 100}, {:vn_new, 700}], %{vn_a: [:n1@h], vn_new: [:n2@h]})
+    grown = topology([{:vn_a, 100}, {:vn_new, 700}], placements: %{vn_a: [:n1@h], vn_new: [:n2@h]})
     :ok = MembershipServer.set_topology(membership, %{grown | version: 1})
 
     assert {:ok, [{:vn_a, 100, [:n1@h]}, {:vn_new, 700, [:n2@h]}]} = App.current_vnodes()
@@ -1352,7 +1426,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   describe "current_ring/0" do
     test "is the gossiped ring" do
-      start_membership(topology: topology([{:vn_a, 100}], %{vn_a: [:n1@h]}))
+      start_membership(topology: topology([{:vn_a, 100}], placements: %{vn_a: [:n1@h]}))
 
       assert %HashRing{} = ring = App.current_ring()
       assert {:ok, :vn_a} = HashRing.route(ring, "anything")
@@ -1370,7 +1444,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   describe "current_vnode_configs/0" do
     test "is the live ring's vnodes and tokens, which is what a rebalancing plan moves" do
-      start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], %{vn_a: [:n1@h], vn_b: [:n2@h]}))
+      start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], placements: %{vn_a: [:n1@h], vn_b: [:n2@h]}))
 
       assert App.current_vnode_configs() == [{:vn_a, 100}, {:vn_b, 900}]
     end
@@ -1384,12 +1458,12 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   describe "vnode_coordinator_manager_opts/0" do
     test "resolves the placement on every call instead of capturing one" do
-      membership = start_membership(topology: topology([{:vn_a, 100}], %{vn_a: [:n1@h]}))
+      membership = start_membership(topology: topology([{:vn_a, 100}], placements: %{vn_a: [:n1@h]}))
       opts = App.vnode_coordinator_manager_opts()
 
       assert {:ok, [{:vn_a, 100, [:n1@h]}]} = opts[:placement].()
 
-      grown = topology([{:vn_a, 100}, {:vn_new, 700}], %{vn_a: [:n1@h], vn_new: [:n2@h]})
+      grown = topology([{:vn_a, 100}, {:vn_new, 700}], placements: %{vn_a: [:n1@h], vn_new: [:n2@h]})
       :ok = MembershipServer.set_topology(membership, %{grown | version: 1})
 
       assert {:ok, [{:vn_a, 100, [:n1@h]}, {:vn_new, 700, [:n2@h]}]} = opts[:placement].()

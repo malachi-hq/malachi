@@ -85,7 +85,14 @@ defmodule Malachi.Console.ApiClusterTest do
     if sharded?() do
       # a ring member with no topology recorded yet has no vnodes either
       assert last["control_plane"] == "sharded"
-      assert Enum.all?(vnodes, &match?(%{"vnode" => _, "nodes" => [_ | _]}, &1))
+
+      assert Enum.all?(
+               vnodes,
+               &match?(%{"vnode" => _, "seed_nodes" => [_ | _], "formed" => formed} when is_boolean(formed), &1)
+             )
+
+      # `nodes` stays, deprecated, as the same seed
+      assert Enum.all?(vnodes, &(&1["nodes"] == &1["seed_nodes"]))
     else
       assert %{"control_plane" => "unsharded", "ring" => nil} = last
       assert vnodes == []

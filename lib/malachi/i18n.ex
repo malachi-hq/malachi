@@ -984,6 +984,58 @@ defmodule Malachi.I18n do
       "pt_BR" => "reparo dos membros dos vnodes pulado: %{reason}",
       "en_US" => "skipped repairing the vnodes' members: %{reason}"
     },
+    bootstrap_marks_unknown: %{
+      "pt_BR" =>
+        "%{count} vnode(s) sem cluster pronto não formados: não foi possível ler quais vnodes o ring marca como formados",
+      "en_US" =>
+        "did not form %{count} vnode(s) whose cluster is not ready: could not read which vnodes the ring marks as formed"
+    },
+    bootstrap_vnode_formed_not_ready: %{
+      "pt_BR" =>
+        "vnode %{vnode} não está pronto e não é formado de novo: o ring o marca como formado, então seus membros existem em algum nó",
+      "en_US" =>
+        "vnode %{vnode} is not ready and is not formed again: the ring marks it as formed, so its members exist on some node"
+    },
+    bootstrap_vnode_registered: %{
+      "pt_BR" => "vnode %{vnode} não está pronto e não é formado: os nós %{nodes} registram um membro dele",
+      "en_US" => "vnode %{vnode} is not ready and is not formed: nodes %{nodes} register a member of it"
+    },
+    bootstrap_vnode_silent: %{
+      "pt_BR" =>
+        "vnode %{vnode} não está pronto e não é formado: os nós %{nodes} não responderam se registram um membro dele",
+      "en_US" =>
+        "vnode %{vnode} is not ready and is not formed: nodes %{nodes} did not answer whether they register a member of it"
+    },
+    bootstrap_universe_unknown: %{
+      "pt_BR" =>
+        "%{count} vnode(s) sem cluster pronto não formados: não foi possível ler os nós da membership que precisam responder",
+      "en_US" =>
+        "did not form %{count} vnode(s) whose cluster is not ready: could not read the membership nodes that must answer first"
+    },
+    split_new_vnode_resume_failed: %{
+      "pt_BR" =>
+        "o split pendente do vnode %{vnode} continua pendente: o membro registrado no nó %{node} não reiniciou: %{reason}",
+      "en_US" =>
+        "the pending split of vnode %{vnode} stays pending: the member registered on node %{node} did not restart: %{reason}"
+    },
+    split_new_vnode_stuck: %{
+      "pt_BR" =>
+        "o split pendente do vnode %{vnode} continua pendente há mais de %{ms} ms: o cluster do vnode novo não fica pronto",
+      "en_US" =>
+        "the pending split of vnode %{vnode} has stayed pending for more than %{ms} ms: the new vnode's cluster does not become ready"
+    },
+    ring_marks_unreadable: %{
+      "pt_BR" => "marcas de vnodes formados não gravadas neste ciclo: %{reason}",
+      "en_US" => "did not record the vnodes formed this pass: %{reason}"
+    },
+    rebalance_skipped_unformed: %{
+      "pt_BR" => "rebalance deixou de fora %{count} vnode(s) que o ring ainda não marca como formados: %{vnodes}",
+      "en_US" => "the rebalance left out %{count} vnode(s) the ring does not mark as formed yet: %{vnodes}"
+    },
+    rebalance_ring_unreadable: %{
+      "pt_BR" => "rebalance sem movimentos: não foi possível ler quais vnodes o ring marca como formados",
+      "en_US" => "the rebalance moves nothing: could not read which vnodes the ring marks as formed"
+    },
     vnode_member_repair_probe_failed: %{
       "pt_BR" => "não foi possível ler os servidores registrados no nó %{node} para o reparo: %{reason}",
       "en_US" => "could not read the servers registered on node %{node} for the repair: %{reason}"

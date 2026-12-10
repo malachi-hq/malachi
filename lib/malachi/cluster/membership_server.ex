@@ -30,6 +30,12 @@ defmodule Malachi.Cluster.MembershipServer do
   higher version (last-version-wins), so a vnode split's ring change disseminates and converges the same
   way membership does: NorthGuard's *"minimal global state"* spread over the SWIM dissemination path.
 
+  A server started under a registered `:name` also keeps the **nodes** of its view in a `:protected` ETS
+  table it alone writes (`alive_nodes_local/1`, `known_nodes/1`), rewritten only when the alive or the
+  known set changes. Readers on a hot path (`Malachi.Cluster.VnodeLocation`) and the boot path's
+  registration probe read it without a call, so a gossip loop that is busy never stalls them. A server
+  started without a name keeps no table, and both reads answer as if nothing were known.
+
   Scope: direct ping, indirect ping, suspicion, gossip (membership + topology), and a join handshake.
   """
 
@@ -75,6 +81,35 @@ defmodule Malachi.Cluster.MembershipServer do
       {:ok, name} -> [name: name]
       :error -> []
     end
+  end
+
+  @doc """
+  The nodes of the alive members of the server registered as `server`, read from its table without a
+  call. `[]` when the server keeps no table (it has no name) or is restarting.
+  """
+  @spec alive_nodes_local(atom()) :: [node()]
+  def alive_nodes_local(server) when is_atom(server) do
+    case :ets.lookup(nodes_table(server), :alive) do
+      [{:alive, nodes}] -> nodes
+      [] -> []
+    end
+  rescue
+    ArgumentError -> []
+  end
+
+  @doc """
+  The nodes of every member of the view of the server registered as `server`, whatever their status, a
+  dead one included, read from its table without a call. `:unknown` when the server keeps no table or is
+  restarting: a caller deciding whether everyone answered must treat that as someone silent.
+  """
+  @spec known_nodes(atom()) :: [node()] | :unknown
+  def known_nodes(server) when is_atom(server) do
+    case :ets.lookup(nodes_table(server), :known) do
+      [{:known, nodes}] -> nodes
+      [] -> :unknown
+    end
+  rescue
+    ArgumentError -> :unknown
   end
 
   @doc "The sorted list of currently alive members (the live broker set)."
@@ -170,9 +205,14 @@ defmodule Malachi.Cluster.MembershipServer do
       suspicion_timeout: Keyword.get(opts, :suspicion_timeout, @default_suspicion_timeout),
       awaiting: MapSet.new(),
       # The unknown message shapes already logged (see `Malachi.UnexpectedMessage`).
-      unexpected_shapes: MapSet.new()
+      unexpected_shapes: MapSet.new(),
+      # The table `alive_nodes_local/1` and `known_nodes/1` read (nil without a registered name), and the
+      # sets last written to it, so it is rewritten only when one of them changes.
+      nodes_table: new_nodes_table(Keyword.get(opts, :name)),
+      nodes_written: nil
     }
 
+    state = publish_nodes(state)
     schedule_period(state)
     send_joins(state)
     {:ok, state}
@@ -381,7 +421,7 @@ defmodule Malachi.Cluster.MembershipServer do
   # incarnation instead, so as to stay within the block, would mean refusing to refute a suspicion, and
   # the node would be declared dead and taken out of placement for certain rather than at risk.
   defp put_view(state, view) do
-    state = %{state | view: view}
+    state = publish_nodes(%{state | view: view})
 
     case Membership.incarnation(view, state.self) do
       incarnation when is_integer(incarnation) and incarnation >= state.ceiling ->
@@ -391,6 +431,39 @@ defmodule Malachi.Cluster.MembershipServer do
         state
     end
   end
+
+  # The view's nodes, written to the table only when the alive or the known set moved. A suspect member
+  # leaves the alive set here, which is what a reader resolving a location needs to see first.
+  defp publish_nodes(%{nodes_table: nil} = state), do: state
+
+  defp publish_nodes(state) do
+    members = state.view.members
+    alive = members |> Enum.flat_map(fn {m, %{status: s}} -> if s == :alive, do: member_node(m), else: [] end)
+    known = members |> Map.keys() |> Enum.flat_map(&member_node/1)
+    sets = {alive |> Enum.uniq() |> Enum.sort(), known |> Enum.uniq() |> Enum.sort()}
+
+    if sets == state.nodes_written do
+      state
+    else
+      {alive_nodes, known_nodes} = sets
+      true = :ets.insert(state.nodes_table, [{:alive, alive_nodes}, {:known, known_nodes}])
+      %{state | nodes_written: sets}
+    end
+  end
+
+  # A member is gossiped as a `{name, node}` reference across nodes, and as a local name or a pid in tests.
+  defp member_node({_name, node}) when is_atom(node), do: [node]
+  defp member_node(name) when is_atom(name), do: [node()]
+  defp member_node(pid) when is_pid(pid), do: [node(pid)]
+  defp member_node(_other), do: []
+
+  defp new_nodes_table(name) when is_atom(name) and not is_nil(name) do
+    :ets.new(nodes_table(name), [:named_table, :protected, :set, read_concurrency: true])
+  end
+
+  defp new_nodes_table(_unnamed), do: nil
+
+  defp nodes_table(server), do: Module.concat(server, Nodes)
 
   # Already stopping: the decision was taken and the write already failed, so trying again would only add
   # an fsync and a log line per gossip message until the VM goes down.

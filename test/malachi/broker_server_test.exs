@@ -858,7 +858,7 @@ defmodule Malachi.BrokerServerTest do
       # the refresh source (bootstrap.replicated, which the rebuilt metadata_refresh snapshots) targets the
       # new ring, so the periodic reconcile re-seeds against it instead of reverting to the boot ring
       assert adopted.bootstrap.replicated.ring == ring1
-      assert adopted.bootstrap.replicated.vnodes == %{v0: [{:v0, node()}], v1: [{:v1, node()}]}
+      assert adopted.bootstrap.replicated.vnodes == %{v0: [node()], v1: [node()]}
       assert is_function(adopted.metadata_refresh, 0)
 
       # And the generation moved, which is what makes a reconcile started against ring0 arrive stale
@@ -900,7 +900,37 @@ defmodule Malachi.BrokerServerTest do
       {:noreply, adopted} = BrokerServer.handle_cast({:adopt_topology, topology}, state)
 
       assert adopted.bootstrap.vnodes == [{:v0, 0, [node()]}]
-      assert adopted.bootstrap.replicated.vnodes == %{v0: [{:v0, node()}]}
+      assert adopted.bootstrap.replicated.vnodes == %{v0: [node()]}
+      # a ring written before the marks marks nothing
+      assert adopted.bootstrap.formed == MapSet.new()
+    end
+
+    test "handle_cast adopt_topology takes the adopted ring's marks for the bootstrap pass" do
+      {:ok, ring0} = HashRing.add_vnode(HashRing.new(), :v0, 0)
+
+      {:ok, broker} =
+        Broker.open(dsrsm: DSRSM.seed(ring0, %{v0: Metadata.new()}), command_fun: fn d, _t, _c -> {d, :ok} end)
+
+      state = %{
+        broker: broker,
+        metadata_refresh: fn -> :stale end,
+        reconcile_read_timeout: 1_000,
+        reconcile_generation: 0,
+        bootstrap: %{
+          orchestrator?: true,
+          vnodes: [{:v0, 0, [node()]}],
+          replicated: %ReplicatedDSRSM{ring: ring0, vnodes: %{v0: [node()]}},
+          formed: :unknown,
+          warned: MapSet.new([{:bootstrap_marks_unknown, count: 1}])
+        }
+      }
+
+      topology = RingTopology.mark_formed(RingTopology.new(ring0, %{v0: [node()]}), [:v0])
+      {:noreply, adopted} = BrokerServer.handle_cast({:adopt_topology, topology}, state)
+
+      assert adopted.bootstrap.formed == MapSet.new([:v0])
+      # what the last pass logged is kept: the next pass decides what to log again
+      assert adopted.bootstrap.warned == state.bootstrap.warned
     end
 
     test "handle_cast adopt_topology leaves a broker without a sharded bootstrap without one" do

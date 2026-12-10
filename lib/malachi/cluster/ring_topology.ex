@@ -1,14 +1,32 @@
 defmodule Malachi.Cluster.RingTopology do
   @moduledoc """
   The cluster's routing topology as a **versioned, gossip-disseminable** value: a `HashRing` (which vnode
-  owns which hash arc) plus each vnode's node placement (`%{vnode_id => [node]}`), tagged with a monotonic
-  `version`.
+  owns which hash arc) plus each vnode's **seed** (`placements`, `%{vnode_id => [node]}`), the set of vnodes
+  known to have been formed (`formed_vnodes`), tagged with a monotonic `version`.
 
   This is how a vnode **split** propagates. NorthGuard keeps *"very minimal global states"* and spreads
   them over its SWIM **dissemination** path (the meetup transcript: *"we also use this dissemination for
   spreading some minimal global like cluster metadata"*); the ring is exactly such minimal global state.
   So rather than a dedicated Raft cluster for the ring (strongly consistent but heavier and less faithful),
   the ring rides the existing gossip and every node converges on the latest version.
+
+  ## The placements are a seed
+
+  A vnode's placement is where it was **first** formed, not where its members are now. A rebalance, the
+  repair of counted members and the orphan sweeper all change a vnode's `ra` membership without touching
+  the ring, so after the first of them the placement is stale, and `ra` is the only authority on who
+  hosts a vnode. The seed decides three things only:
+
+    1. on which nodes the boot path forms a vnode that is **not** in `formed_vnodes` and that no node
+       registers (`Malachi.BrokerServer`);
+    2. on which nodes a split forms its new vnode;
+    3. the order in which addressing tries nodes, as a hint (`Malachi.Cluster.VnodeLocation`).
+
+  It never decides whether a node hosts a vnode, nor who its members are.
+
+  `formed_vnodes` is a one-way mark: once a vnode is in it, the boot path never forms that vnode again,
+  whatever answers. A ring written before the mark existed has no such key, and reads as having no vnode
+  marked (`formed?/2`), which keeps the boot path in its strictest regime rather than its loosest.
 
   Convergence is a CRDT join: `merge/2` keeps the **higher version** (last-version-wins), with a
   deterministic term-order tiebreak on the rare same-version clash, so `merge` is commutative,
@@ -24,6 +42,10 @@ defmodule Malachi.Cluster.RingTopology do
 
   alias Malachi.Cluster.HashRing
 
+  @typedoc """
+  Each vnode's **seed**: the nodes it was first formed on. Not the nodes hosting it now (see the
+  moduledoc): `ra` is the authority on that.
+  """
   @type placements :: %{term() => [node()]}
 
   @typedoc """
@@ -39,10 +61,11 @@ defmodule Malachi.Cluster.RingTopology do
           version: non_neg_integer(),
           ring: HashRing.t() | nil,
           placements: placements(),
-          pending: pending()
+          pending: pending(),
+          formed_vnodes: MapSet.t() | nil
         }
 
-  defstruct version: 0, ring: nil, placements: %{}, pending: nil
+  defstruct version: 0, ring: nil, placements: %{}, pending: nil, formed_vnodes: nil
 
   @doc "The initial (version 0) topology for `ring` and its vnode `placements`; no split pending."
   @spec new(HashRing.t(), placements()) :: t()
@@ -51,25 +74,43 @@ defmodule Malachi.Cluster.RingTopology do
   end
 
   @doc """
-  The `%{vnode_id => location}` routing map derived from the placements, each vnode's members as
-  `location/3` orders them, for `this_node`. A vnode with an empty placement is skipped (it has no cluster
-  to route to). Used to point routing at the topology.
+  The `%{vnode_id => seed}` map of every vnode with a non-empty seed. What a node addressing the vnodes
+  carries: the seed is only a hint, resolved on each call by `Malachi.Cluster.VnodeLocation.resolve/3`.
   """
-  @spec servers(t(), node()) :: %{term() => [{term(), node()}, ...]}
-  def servers(%__MODULE__{placements: placements}, this_node \\ node()) do
-    for {vnode_id, [_ | _] = members} <- placements, into: %{}, do: {vnode_id, location(vnode_id, members, this_node)}
+  @spec seeds(t()) :: %{term() => [node(), ...]}
+  def seeds(%__MODULE__{placements: placements}) do
+    for {vnode_id, [_ | _] = nodes} <- placements, into: %{}, do: {vnode_id, nodes}
+  end
+
+  @doc "The seed of `vnode_id`, `[]` when it has none."
+  @spec seed_nodes(t(), term()) :: [node()]
+  def seed_nodes(%__MODULE__{placements: placements}, vnode_id), do: Map.get(placements, vnode_id, [])
+
+  @doc """
+  Whether `vnode_id` is marked as formed. A topology written before the mark existed has no
+  `formed_vnodes` key at all and marks nothing, as does one whose field is still `nil`.
+  """
+  @spec formed?(t(), term()) :: boolean()
+  def formed?(%__MODULE__{} = topology, vnode_id), do: MapSet.member?(formed(topology), vnode_id)
+
+  @doc "The vnodes marked as formed, empty for a topology written before the mark existed."
+  @spec formed(t()) :: MapSet.t()
+  def formed(%__MODULE__{} = topology) do
+    case Map.get(topology, :formed_vnodes) do
+      %MapSet{} = formed -> formed
+      _absent_or_nil -> MapSet.new()
+    end
   end
 
   @doc """
-  How `this_node` reaches `vnode_id`: every member of its placement, its own first when it hosts one, since
-  it answers whenever this node does, and the others in placement order. Any member resolves the live
-  leader, but only while it is up itself: a vnode addressed through one member would answer nothing, to
-  any node, once that member is gone, with the other two serving (`t:Malachi.Cluster.RaCluster.location/0`).
+  Marks `vnode_ids` as formed at `version + 1`, keeping everything else (a pending split included). Only
+  the lease holder writes it, once the vnodes answered ready.
   """
-  @spec location(term(), [node(), ...], node()) :: [{term(), node()}, ...]
-  def location(vnode_id, [_ | _] = members, this_node \\ node()) do
-    {own, others} = Enum.split_with(members, &(&1 == this_node))
-    Enum.map(own ++ others, &{vnode_id, &1})
+  @spec mark_formed(t(), Enumerable.t()) :: t()
+  def mark_formed(%__MODULE__{} = topology, vnode_ids) do
+    topology
+    |> Map.put(:formed_vnodes, MapSet.union(formed(topology), MapSet.new(vnode_ids)))
+    |> Map.put(:version, topology.version + 1)
   end
 
   @doc """
@@ -79,7 +120,7 @@ defmodule Malachi.Cluster.RingTopology do
   This is the shape `Malachi.Application` already threads through the sharded control plane (it is
   what `place_vnodes/4` returns), so a ring restored from the durable store drops straight into the
   same wiring that an environment-derived one does. A vnode on the ring with no recorded placement is
-  skipped: there is no cluster to address it through, the same rule `servers/1` applies.
+  skipped: there is no seed to form or address it from, the same rule `seeds/1` applies.
   """
   @spec vnode_placement(t()) :: [{term(), HashRing.token(), [node()]}]
   def vnode_placement(%__MODULE__{ring: nil}), do: []
@@ -94,11 +135,14 @@ defmodule Malachi.Cluster.RingTopology do
   A new topology at `version + 1` with `ring`/`placements`: the single-writer bump the rebalancing leader
   applies to **complete** a split (or any ring change). The monotonic version is what makes `merge/2`
   converge. Completing a ring change also **clears** any pending-split intent: the split it recorded is now
-  reflected in the ring, so there is nothing left to reconcile.
+  reflected in the ring, so there is nothing left to reconcile. The marks of `formed_vnodes` are kept, and
+  `newly_formed` (the vnode a split just formed) is added to them.
   """
-  @spec advance(t(), HashRing.t(), placements()) :: t()
-  def advance(%__MODULE__{version: version}, %HashRing{} = ring, placements) when is_map(placements) do
-    %__MODULE__{version: version + 1, ring: ring, placements: placements, pending: nil}
+  @spec advance(t(), HashRing.t(), placements(), [term()]) :: t()
+  def advance(%__MODULE__{version: version} = topology, %HashRing{} = ring, placements, newly_formed \\ [])
+      when is_map(placements) and is_list(newly_formed) do
+    formed = MapSet.union(formed(topology), MapSet.new(newly_formed))
+    %__MODULE__{version: version + 1, ring: ring, placements: placements, pending: nil, formed_vnodes: formed}
   end
 
   @doc """
@@ -109,7 +153,10 @@ defmodule Malachi.Cluster.RingTopology do
   """
   @spec begin_split(t(), HashRing.vnode_id(), HashRing.token(), [node()]) :: t()
   def begin_split(%__MODULE__{} = topology, new_vnode_id, token, nodes) when is_list(nodes) do
-    %{topology | version: topology.version + 1, pending: %{new_vnode: new_vnode_id, token: token, nodes: nodes}}
+    topology
+    |> Map.put(:version, topology.version + 1)
+    |> Map.put(:pending, %{new_vnode: new_vnode_id, token: token, nodes: nodes})
+    |> Map.put(:formed_vnodes, formed(topology))
   end
 
   @doc """
@@ -119,7 +166,10 @@ defmodule Malachi.Cluster.RingTopology do
   """
   @spec clear_pending(t()) :: t()
   def clear_pending(%__MODULE__{} = topology) do
-    %{topology | version: topology.version + 1, pending: nil}
+    topology
+    |> Map.put(:version, topology.version + 1)
+    |> Map.put(:pending, nil)
+    |> Map.put(:formed_vnodes, formed(topology))
   end
 
   @doc """

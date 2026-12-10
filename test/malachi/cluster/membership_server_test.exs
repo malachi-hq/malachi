@@ -5,20 +5,17 @@ defmodule Malachi.Cluster.MembershipServerTest do
 
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.RingFixtures
   alias Malachi.Test.UnknownMessages
 
   # Tight timings so the detector converges quickly in tests.
   @timings [protocol_period: 15, ack_timeout: 15, suspicion_timeout: 90]
 
   # A minimal one-vnode topology at a specific version (content is fixed, so equal versions are `==`).
-  defp topology_at(version) do
-    {:ok, ring} = HashRing.add_vnode(HashRing.new(), :v0, 0)
-    %RingTopology{version: version, ring: ring, placements: %{v0: [node()]}}
-  end
+  defp topology_at(version), do: RingFixtures.topology([v0: 0], version: version)
 
   defp start_node(name, peers) do
     start_supervised!({MembershipServer, [name: name, peers: peers] ++ @timings}, id: name)
@@ -519,6 +516,59 @@ defmodule Malachi.Cluster.MembershipServerTest do
       {:"$gen_cast", {:ack, _from, {updates, _topology}}} -> updates |> Enum.map(&elem(&1, 0)) |> Enum.sort()
     after
       1_000 -> flunk("#{server} never acked the ping")
+    end
+  end
+
+  describe "the nodes table" do
+    test "is readable as soon as the server started, before any gossip" do
+      name = :"msr_nodes_#{System.unique_integer([:positive])}"
+      ghost = :"ghost_#{System.unique_integer([:positive])}@127.0.0.1"
+      start_supervised!({MembershipServer, [name: name, peers: [{name, ghost}], protocol_period: 60_000]}, id: name)
+
+      assert Enum.sort(MembershipServer.alive_nodes_local(name)) == Enum.sort([node(), ghost])
+      assert Enum.sort(MembershipServer.known_nodes(name)) == Enum.sort([node(), ghost])
+    end
+
+    test "follows a peer from alive to dead, and keeps a dead node among the known ones" do
+      name = :"msr_nodes_#{System.unique_integer([:positive])}"
+      ghost = :"ghost_#{System.unique_integer([:positive])}@127.0.0.1"
+      start_supervised!({MembershipServer, [name: name, peers: [{name, ghost}]] ++ @timings}, id: name)
+
+      assert eventually(fn -> MembershipServer.alive_nodes_local(name) == [node()] end)
+      assert eventually(fn -> Membership.status(MembershipServer.view(name), {name, ghost}) == :dead end)
+      assert ghost in MembershipServer.known_nodes(name)
+      assert MembershipServer.alive_nodes_local(name) == [node()]
+    end
+
+    test "is written by the server alone" do
+      name = :"msr_nodes_#{System.unique_integer([:positive])}"
+      start_node(name, [])
+      table = Module.concat(name, Nodes)
+
+      assert :ets.info(table, :protection) == :protected
+      assert_raise ArgumentError, fn -> :ets.insert(table, {:alive, [:intruder@h]}) end
+    end
+
+    test "comes back with a restarted server" do
+      name = :"msr_nodes_#{System.unique_integer([:positive])}"
+      start_node(name, [])
+      assert MembershipServer.alive_nodes_local(name) == [node()]
+
+      :ok = stop_supervised(name)
+      assert MembershipServer.alive_nodes_local(name) == []
+      assert MembershipServer.known_nodes(name) == :unknown
+
+      start_node(name, [])
+      assert MembershipServer.alive_nodes_local(name) == [node()]
+    end
+
+    test "a server without a name keeps no table, and the reads answer as if nothing were known" do
+      {:ok, pid} = MembershipServer.start_link([peers: []] ++ @timings)
+      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+      never_named = :"msr_never_#{System.unique_integer([:positive])}"
+      assert MembershipServer.alive_nodes_local(never_named) == []
+      assert MembershipServer.known_nodes(never_named) == :unknown
     end
   end
 end

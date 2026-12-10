@@ -13,7 +13,10 @@ defmodule Malachi.Consumer.CoordinatorRouterTest do
     ring
   end
 
-  describe "location/4 (pure routing decision)" do
+  # The seed in the given order, as `VnodeLocation.resolve/2` would with no member and no live node known.
+  defp seed_order(vnode_id, seed), do: Enum.map(seed, &{vnode_id, &1})
+
+  describe "location/5 (pure routing decision)" do
     test "no topology (single-node/in-memory) is local, and never queries leadership" do
       assert Router.location("t", nil, :n1@h, fn _ -> flunk("leader_fn must not run") end) == :local
     end
@@ -26,28 +29,71 @@ defmodule Malachi.Consumer.CoordinatorRouterTest do
     end
 
     test "an empty ring falls back to local" do
-      topo = %{ring: HashRing.new(), servers: %{}}
-      assert Router.location("t", topo, :n1@h, fn _ -> :n2@h end) == :local
+      topo = %{ring: HashRing.new(), seeds: %{}}
+      assert Router.location("t", topo, :n1@h, fn _ -> :n2@h end, &seed_order/2) == :local
     end
 
     test "this node leading the topic's vnode is local" do
-      topo = %{ring: single_vnode_ring(), servers: %{v1: {:meta_v1, :owner@h}}}
-      assert Router.location("t", topo, :owner@h, fn {:meta_v1, _} -> :owner@h end) == :local
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:owner@h]}}
+      assert Router.location("t", topo, :owner@h, fn [{:v1, :owner@h}] -> :owner@h end, &seed_order/2) == :local
     end
 
     test "another node leading the topic's vnode is remote" do
-      topo = %{ring: single_vnode_ring(), servers: %{v1: {:meta_v1, :owner@h}}}
-      assert Router.location("t", topo, :me@h, fn {:meta_v1, _} -> :owner@h end) == {:remote, :owner@h}
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:owner@h]}}
+
+      assert Router.location("t", topo, :me@h, fn [{:v1, :owner@h}] -> :owner@h end, &seed_order/2) ==
+               {:remote, :owner@h}
     end
 
-    test "the routed vnode absent from the server map falls back to local" do
-      topo = %{ring: single_vnode_ring(), servers: %{}}
-      assert Router.location("t", topo, :me@h, fn _ -> flunk("leader_fn must not run") end) == :local
+    test "the leader is asked through the nodes the seed resolves to, not the seed itself" do
+      # the vnode moved off its seed: the resolution, not the seed, says where to ask
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:gone@h]}}
+      moved = fn :v1, [:gone@h] -> [{:v1, :member@h}, {:v1, :gone@h}] end
+      leader = fn [{:v1, :member@h} | _] -> :member@h end
+      assert Router.location("t", topo, :me@h, leader, moved) == {:remote, :member@h}
+    end
+
+    test "the routed vnode absent from the seed map falls back to local" do
+      topo = %{ring: single_vnode_ring(), seeds: %{}}
+      assert Router.location("t", topo, :me@h, fn _ -> flunk("leader_fn must not run") end, &seed_order/2) == :local
     end
 
     test "an unresolved leader (nil) falls back to local" do
-      topo = %{ring: single_vnode_ring(), servers: %{v1: {:meta_v1, :owner@h}}}
-      assert Router.location("t", topo, :me@h, fn _ -> nil end) == :local
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:owner@h]}}
+      assert Router.location("t", topo, :me@h, fn _ -> nil end, &seed_order/2) == :local
+    end
+  end
+
+  describe "owns?/4 (local view only)" do
+    test "with no topology this node owns everything" do
+      assert Router.owns?("t", nil, :me@h, fn _ -> flunk("must not look up") end)
+    end
+
+    test "a sharded topology is owned only by the leader this node's ra view names" do
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:other@h]}}
+      assert Router.owns?("t", topo, :me@h, fn :v1 -> {:v1, :me@h} end)
+      refute Router.owns?("t", topo, :me@h, fn :v1 -> {:v1, :other@h} end)
+    end
+
+    test "a leader this node does not know is not ownership" do
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:me@h]}}
+      refute Router.owns?("t", topo, :me@h, fn :v1 -> :undefined end)
+    end
+
+    test "a vnode the topology does not know, or a ring that cannot route, is not ownership" do
+      refute Router.owns?("t", %{ring: single_vnode_ring(), seeds: %{}}, :me@h, fn _ -> {:v1, :me@h} end)
+      refute Router.owns?("t", %{ring: HashRing.new(), seeds: %{}}, :me@h, fn _ -> {:v1, :me@h} end)
+    end
+
+    test "a vnode the seed does not mention is still owned by the leader ra names" do
+      topo = %{ring: single_vnode_ring(), seeds: %{v1: [:seed_a@h, :seed_b@h]}}
+      assert Router.owns?("t", topo, :me@h, fn :v1 -> {:v1, :me@h} end)
+    end
+
+    test "one Raft group for the whole metadata answers as location/5 does" do
+      # an unknown leader falls back to the local coordinator there, exactly as before
+      topo = %{leader_of: {:"router_unknown_#{System.unique_integer([:positive])}", :member@nowhere}}
+      assert Router.owns?("t", topo, :me@h, fn _ -> flunk("must not look up a vnode") end)
     end
   end
 
@@ -76,19 +122,19 @@ defmodule Malachi.Consumer.CoordinatorRouterTest do
     test "put_topology/topology round-trips; teardown restores what was there" do
       restore_topology_on_exit()
       ring = single_vnode_ring()
-      :ok = Router.put_topology(ring, %{v1: {:meta_v1, node()}})
-      assert %{ring: ^ring, servers: %{v1: {:meta_v1, _}}} = Router.topology()
+      :ok = Router.put_topology(ring, %{v1: [node()]})
+      assert %{ring: ^ring, seeds: %{v1: [_]}} = Router.topology()
     end
 
-    test "a vnode published as the members of its placement resolves to the leader ra knows of" do
-      # The shape a sharded node publishes (`RingTopology.servers/2`): a list of members, not one server id.
+    test "a vnode published as its seed resolves to the leader ra knows of" do
+      # The shape a sharded node publishes (`RingTopology.seeds/1`): the seed, resolved on each call.
       restore_topology_on_exit()
       vnode = :"router_list_#{System.unique_integer([:positive])}"
       members = [{vnode, :first@nowhere}, {vnode, :second@nowhere}]
       :ok = :ra_leaderboard.record(vnode, {vnode, :second@nowhere}, members)
       on_exit(fn -> :ra_leaderboard.clear(vnode) end)
       {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
-      :ok = Router.put_topology(ring, %{vnode => members})
+      :ok = Router.put_topology(ring, %{vnode => [:first@nowhere, :second@nowhere]})
 
       assert Router.resolve(@name, "t") == {Router.coordinator_name(@name, vnode), :second@nowhere}
       refute Router.owns?("t")

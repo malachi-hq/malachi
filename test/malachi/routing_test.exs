@@ -137,16 +137,19 @@ defmodule Malachi.RoutingTest do
   describe "metadata_source/3" do
     test "a sharded control plane reads the vnode that owns the topic" do
       {:ok, ring} = HashRing.add_vnode(HashRing.new(), :vn_0, 0)
-      topology = %{ring: ring, servers: %{vn_0: {:vn_0, :malachi@a}}}
+      topology = %{ring: ring, seeds: %{vn_0: [:malachi@a]}}
 
-      assert Routing.metadata_source("orders", topology, :malachi_log) == {:ok, {:vn_0, :malachi@a}}
+      # the seed is resolved on the call, so it is one of the nodes tried, not the only one
+      assert {:ok, [_ | _] = location} = Routing.metadata_source("orders", topology, :malachi_log)
+      assert {:vn_0, :malachi@a} in location
+      assert Enum.all?(location, &match?({:vn_0, _node}, &1))
     end
 
-    test "a vnode missing from the server map, or an empty ring, is unavailable" do
+    test "a vnode missing from the seed map, or an empty ring, is unavailable" do
       {:ok, ring} = HashRing.add_vnode(HashRing.new(), :vn_0, 0)
-      assert Routing.metadata_source("orders", %{ring: ring, servers: %{}}, nil) == {:error, :unavailable}
+      assert Routing.metadata_source("orders", %{ring: ring, seeds: %{}}, nil) == {:error, :unavailable}
 
-      assert Routing.metadata_source("orders", %{ring: HashRing.new(), servers: %{}}, nil) ==
+      assert Routing.metadata_source("orders", %{ring: HashRing.new(), seeds: %{}}, nil) ==
                {:error, :unavailable}
     end
 

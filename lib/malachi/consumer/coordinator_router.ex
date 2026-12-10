@@ -16,16 +16,21 @@ defmodule Malachi.Consumer.CoordinatorRouter do
   the local coordinator like every unresolved case, and the group fence in the control plane still orders
   the checkpoints the group keys commit.
   Single-node / in-memory has no replicated control plane → no topology → everything is `:local`, so the
-  behavior is exactly the pre-routing one. The routing decision is a pure function (`location/4`) with
-  the topology and live leadership passed in; `resolve/2` is the thin runtime wrapper that reads the
+  behavior is exactly the pre-routing one. The routing decision is a pure function (`location/5`) with
+  the topology, live leadership and the resolution of a seed passed in; `resolve/2` is the thin runtime wrapper that reads the
   boot-published topology (`:persistent_term`) and the current Raft leader.
+
+  A sharded topology carries each vnode's **seed** (`Malachi.Cluster.RingTopology`), not its members: a
+  rebalance moves members without republishing the ring, so the nodes to ask for a vnode's leader are
+  resolved on every call (`Malachi.Cluster.VnodeLocation.resolve/3`), and asking them shares one deadline.
   """
 
   alias Malachi.Cluster.HashRing
+  alias Malachi.Cluster.VnodeLocation
 
   @topology_key {__MODULE__, :topology}
 
-  @type topology :: %{ring: HashRing.t(), servers: %{term() => term()}} | %{leader_of: term()}
+  @type topology :: %{ring: HashRing.t(), seeds: %{term() => [node()]}} | %{leader_of: term()}
   @type location :: :local | {:remote, node()}
 
   # -- pure core (topology + leadership passed in; fully unit-testable without a cluster) --
@@ -35,11 +40,13 @@ defmodule Malachi.Consumer.CoordinatorRouter do
   and, **fail-safe**, whenever there is no topology, the ring can't route, the vnode is unknown, or its
   leader can't be resolved (a resolution gap degrades to the local coordinator rather than dropping the
   request). Returns `{:remote, node}` when another node leads the owning vnode. `leader_fn` maps a
-  vnode's server id to the node currently leading it (or `nil` if unknown).
+  vnode's location (`t:Malachi.Cluster.RaCluster.location/0`) to the node currently leading it (or `nil`
+  if unknown).
   """
-  @spec location(term(), topology() | nil, node(), (term() -> node() | nil)) :: location()
-  def location(topic, topology, this_node, leader_fn) do
-    with {:ok, _vnode_id, server_id} <- route(topic, topology),
+  @spec location(term(), topology() | nil, node(), (term() -> node() | nil), (term(), [node()] -> term())) ::
+          location()
+  def location(topic, topology, this_node, leader_fn, locate \\ &VnodeLocation.resolve/2) do
+    with {:ok, _vnode_id, server_id} <- route(topic, topology, locate),
          owner when is_atom(owner) and not is_nil(owner) <- leader_fn.(server_id) do
       if owner == this_node, do: :local, else: {:remote, owner}
     else
@@ -47,7 +54,7 @@ defmodule Malachi.Consumer.CoordinatorRouter do
     end
   end
 
-  @doc "Turns a `location/4` result into a coordinator `GenServer.server()` ref (`{name, node}` if remote)."
+  @doc "Turns a `location/5` result into a coordinator `GenServer.server()` ref (`{name, node}` if remote)."
   @spec ref(location(), atom()) :: GenServer.server()
   def ref(:local, name), do: name
   def ref({:remote, remote_node}, name), do: {name, remote_node}
@@ -72,7 +79,7 @@ defmodule Malachi.Consumer.CoordinatorRouter do
   """
   @spec resolve(atom(), term()) :: GenServer.server()
   def resolve(base_name, topic) do
-    with {:ok, vnode_id, server_id} <- route(topic, topology()),
+    with {:ok, vnode_id, server_id} <- route(topic, topology(), &VnodeLocation.resolve/2),
          owner when is_atom(owner) and not is_nil(owner) <- leader_node(server_id) do
       name = if vnode_id == nil, do: base_name, else: coordinator_name(base_name, vnode_id)
       if owner == node(), do: name, else: {name, owner}
@@ -82,35 +89,58 @@ defmodule Malachi.Consumer.CoordinatorRouter do
   end
 
   @doc """
-  Whether **this** node owns `topic`'s coordination (it leads the topic's vnode, or there is no sharded
-  topology). The owning coordinator uses this to reject work routed to it by a stale leadership view.
+  Whether **this** node owns `topic`'s coordination. The owning coordinator uses this to reject work routed
+  to it by a stale leadership view.
+
+  Sharded, it is answered from this node's own `ra` view alone (`:ra_leaderboard`, no network): `true`
+  only while this node leads the topic's vnode. A topic the ring cannot route, a vnode the topology does
+  not know and a leader this node does not know all answer `false`: the request is routed again rather
+  than served by a coordinator that cannot show it leads. With no topology (single node, in-memory) it is
+  `true`, and a control plane of one Raft group (`put_leader/1`) answers as `location/5` does.
   """
   @spec owns?(term()) :: boolean()
-  def owns?(topic), do: location(topic, topology(), node(), &leader_node/1) == :local
+  def owns?(topic), do: owns?(topic, topology(), node(), &:ra_leaderboard.lookup_leader/1)
 
-  # Routes a topic to its owning vnode and that vnode's ra server id, or `:error` when there is no
-  # topology, the ring can't route, or the vnode is unknown to the server map. One Raft group for the whole
-  # metadata owns every topic, under no vnode id.
-  @spec route(term(), topology() | nil) :: {:ok, term(), term()} | :error
-  defp route(_topic, nil), do: :error
-  defp route(_topic, %{leader_of: server_id}), do: {:ok, nil, server_id}
+  @doc false
+  @spec owns?(term(), topology() | nil, node(), (term() -> term())) :: boolean()
+  def owns?(_topic, nil, _this_node, _lookup_leader), do: true
 
-  defp route(topic, %{ring: ring, servers: servers}) do
+  def owns?(topic, %{leader_of: _} = topology, this_node, _lookup),
+    do: location(topic, topology, this_node, &leader_node/1) == :local
+
+  def owns?(topic, %{ring: ring, seeds: seeds}, this_node, lookup_leader) do
     with {:ok, vnode_id} <- HashRing.route(ring, topic),
-         {:ok, server_id} <- Map.fetch(servers, vnode_id) do
-      {:ok, vnode_id, server_id}
+         true <- Map.has_key?(seeds, vnode_id) do
+      lookup_leader.(vnode_id) == {vnode_id, this_node}
+    else
+      _unrouted -> false
+    end
+  end
+
+  # Routes a topic to its owning vnode and the nodes to try for it, or `:error` when there is no
+  # topology, the ring can't route, or the vnode is unknown to the seed map. One Raft group for the whole
+  # metadata owns every topic, under no vnode id.
+  @spec route(term(), topology() | nil, (term(), [node()] -> term())) :: {:ok, term(), term()} | :error
+  defp route(_topic, nil, _locate), do: :error
+  defp route(_topic, %{leader_of: server_id}, _locate), do: {:ok, nil, server_id}
+
+  defp route(topic, %{ring: ring, seeds: seeds}, locate) do
+    with {:ok, vnode_id} <- HashRing.route(ring, topic),
+         {:ok, seed} <- Map.fetch(seeds, vnode_id) do
+      {:ok, vnode_id, locate.(vnode_id, seed)}
     else
       _unroutable -> :error
     end
   end
 
   @doc """
-  Publishes the static routing topology (the ring + vnode→server-id map) for `resolve/2`. Called once at
-  boot when the sharded control plane is established; unset means single-node / in-memory.
+  Publishes the routing topology (the ring + each vnode's seed, `%{vnode_id => [node]}`) for `resolve/2`.
+  Called at boot when the sharded control plane is established and on every ring this node adopts; unset
+  means single-node / in-memory.
   """
-  @spec put_topology(HashRing.t(), %{term() => term()}) :: :ok
-  def put_topology(ring, servers) do
-    :persistent_term.put(@topology_key, %{ring: ring, servers: servers})
+  @spec put_topology(HashRing.t(), %{term() => [node()]}) :: :ok
+  def put_topology(ring, seeds) when is_map(seeds) do
+    :persistent_term.put(@topology_key, %{ring: ring, seeds: seeds})
   end
 
   @doc """
@@ -143,10 +173,22 @@ defmodule Malachi.Consumer.CoordinatorRouter do
     end
   end
 
+  # Every node of the location is asked in turn, within one deadline for the whole request: a node that
+  # hosts nothing answers at once, and one that times out costs what is left, never the bound again.
   defp ask_leader(location) do
-    case :ra.members(location, @leader_ask_timeout_ms) do
-      {:ok, _members, {_name, owner_node}} -> owner_node
-      _not_ready -> nil
-    end
+    deadline = System.monotonic_time(:millisecond) + @leader_ask_timeout_ms
+
+    Enum.reduce_while(List.wrap(location), nil, fn server_id, nil ->
+      case deadline - System.monotonic_time(:millisecond) do
+        left when left > 0 ->
+          case :ra.members(server_id, left) do
+            {:ok, _members, {_name, owner_node}} -> {:halt, owner_node}
+            _not_ready -> {:cont, nil}
+          end
+
+        _spent ->
+          {:halt, nil}
+      end
+    end)
   end
 end

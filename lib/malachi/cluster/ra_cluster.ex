@@ -35,7 +35,7 @@ defmodule Malachi.Cluster.RaCluster do
   @typedoc """
   How a cluster is reached: one member, or its members in the order to try them. A member that is gone
   answers nothing for the others, however healthy they are, so a caller that does not need one member in
-  particular holds them all (`Malachi.Cluster.RingTopology.location/3`).
+  particular holds them all (`Malachi.Cluster.VnodeLocation.resolve/3`).
   """
   @type location :: server_id() | [server_id(), ...]
 
