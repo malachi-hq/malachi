@@ -1094,10 +1094,10 @@ defmodule Malachi.I18n do
     split_paused_lease_short: %{
       "pt_BR" =>
         "⚠️ O split do vnode %{vnode} parou em %{step}: o lease deste nó segue válido, mas restava menos " <>
-          "que uma requisição inteira. Nada foi desfeito; o coordenador tenta concluir o split de novo",
+          "do que as requisições desse passo precisam. Nada foi desfeito; o coordenador tenta concluir o split de novo",
       "en_US" =>
-        "⚠️ The split for vnode %{vnode} stopped at %{step}: this node still holds the lease, but less than " <>
-          "a whole request was left of it. Nothing was undone; the coordinator retries completing the split"
+        "⚠️ The split for vnode %{vnode} stopped at %{step}: this node still holds the lease, but less of it " <>
+          "was left than that step's requests need. Nothing was undone; the coordinator retries completing the split"
     },
     split_rollback_incomplete: %{
       "pt_BR" =>
