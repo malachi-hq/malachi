@@ -7,6 +7,10 @@ defmodule Malachi.Cluster.LeaseHolder do
 
     * a **follower** that acquires becomes **leader** and calls `on_acquired` with the fencing token;
     * a **leader** that renews stays leader (recording when that renewal was **sent**, see below);
+    * a leader whose renewal succeeds at the same fence only after its renew deadline has passed is
+      treated as having lost and re-acquired the lease (`on_lost`, then `on_acquired`): every read made
+      in between answered `:error`, so work bounded by the lease (`lease_deadline/1`) has stopped, and
+      `on_acquired` is what tells the node to pick up what it left (a pending vnode split, for one);
     * a leader told the lease is **held by another** drops leadership immediately (`on_lost`);
     * a leader that **cannot reach** the lease keeps trying until `:renew_deadline_ms` has passed since
       its last successful renewal, then **proactively drops** leadership (`on_lost`), the k8s
@@ -192,8 +196,14 @@ defmodule Malachi.Cluster.LeaseHolder do
 
     case state.renew.() do
       {:ok, fence} when fence == state.fence ->
-        # normal renewal: keep leadership, dated from when this renewal was sent
-        record_renewal(state, sent_at)
+        if lapsed?(state) do
+          # renewed at the same token, but only after the readers had already seen the lease as lost:
+          # whatever stopped on that lapse must be told it may resume, so it is a loss and an acquisition
+          state |> lose_leadership() |> become_leader(fence, sent_at)
+        else
+          # normal renewal: keep leadership, dated from when this renewal was sent
+          record_renewal(state, sent_at)
+        end
 
       {:ok, fence} ->
         # the fence advanced: we lost and re-acquired the lease (a gap in leadership). Signal the old
@@ -230,10 +240,10 @@ defmodule Malachi.Cluster.LeaseHolder do
   end
 
   defp maybe_give_up(state) do
-    if state.clock.() - state.last_renew_at >= state.renew_deadline_ms do
-      lose_leadership(state)
-    else
-      state
-    end
+    if lapsed?(state), do: lose_leadership(state), else: state
   end
+
+  # Whether the renew deadline of the last successful renewal has passed: from then on every read of the
+  # lease answers `:error`, whatever this holder still believes.
+  defp lapsed?(state), do: state.clock.() - state.last_renew_at >= state.renew_deadline_ms
 end

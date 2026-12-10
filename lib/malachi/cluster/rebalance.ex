@@ -102,7 +102,7 @@ defmodule Malachi.Cluster.Rebalance do
   @spec apply_plan([change()], member_op(), member_op(), lease(), non_neg_integer()) ::
           {:ok, [atom()]} | {:error, {[atom()], failure()}} | {:error, :not_leader}
   def apply_plan(plan, add_member, remove_member, lease, fence) do
-    budget = fenced_budget(lease, fence)
+    budget = VnodeMember.fenced_budget(lease, fence)
 
     case budget.() do
       {:ok, _remaining_ms} -> do_apply_plan(plan, add_member, remove_member, budget, [])
@@ -140,7 +140,7 @@ defmodule Malachi.Cluster.Rebalance do
   @spec apply_repairs([repair()], member_op(), lease(), non_neg_integer()) ::
           {:ok, repair_report()} | {:error, {:lost_lease, repair_report()}} | {:error, :not_leader}
   def apply_repairs(repairs, repair_member, lease, fence) do
-    budget = fenced_budget(lease, fence)
+    budget = VnodeMember.fenced_budget(lease, fence)
 
     case budget.() do
       {:ok, _remaining_ms} -> do_apply_repairs(repairs, repair_member, budget, %{repaired: [], failed: []})
@@ -165,17 +165,6 @@ defmodule Malachi.Cluster.Rebalance do
 
   defp ordered(%{repaired: repaired, failed: failed}),
     do: %{repaired: Enum.reverse(repaired), failed: Enum.reverse(failed)}
-
-  # The budget of a run that started under `fence`: a lease since lost, or since re-acquired under a new
-  # fence, is expired for this run, which must not resume as if no other holder had acted in the gap.
-  defp fenced_budget(lease, fence) do
-    fn ->
-      case lease.() do
-        {:ok, ^fence, remaining_ms} when remaining_ms > 0 -> {:ok, remaining_ms}
-        _lost_or_changed -> :expired
-      end
-    end
-  end
 
   # Applies `op` to each node in order, halting at the first error (fail-fast). A step whose budget has
   # run out, read here or inside the op, is reported as the lease lost at that step.

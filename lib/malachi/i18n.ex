@@ -1083,6 +1083,30 @@ defmodule Malachi.I18n do
         "⚠️ The ring store refused the publication while clearing an aborted split for vnode %{vnode} " <>
           "(%{reason}); the intent stays recorded and a later lease takeover will retry"
     },
+    split_stopped_lease_lost: %{
+      "pt_BR" =>
+        "⚠️ O split do vnode %{vnode} parou em %{step}: o lease deste nó expirou. Nada foi desfeito; " <>
+          "a intenção segue registrada e o dono do lease conclui o split",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} stopped at %{step}: this node's lease ran out. Nothing was undone; " <>
+          "the intent stays recorded and the lease holder completes the split"
+    },
+    split_paused_lease_short: %{
+      "pt_BR" =>
+        "⚠️ O split do vnode %{vnode} parou em %{step}: o lease deste nó segue válido, mas restava menos " <>
+          "do que as requisições desse passo precisam. Nada foi desfeito; o coordenador tenta concluir o split de novo",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} stopped at %{step}: this node still holds the lease, but less of it " <>
+          "was left than that step's requests need. Nothing was undone; the coordinator retries completing the split"
+    },
+    split_rollback_incomplete: %{
+      "pt_BR" =>
+        "⚠️ O split do vnode %{vnode} falhou (%{reason}) e o rollback deixou tópicos no vnode novo; " <>
+          "a intenção segue registrada e o coordenador tenta concluir o split de novo",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} failed (%{reason}) and its rollback left topics on the new vnode; " <>
+          "the intent stays recorded and the coordinator retries completing the split"
+    },
     ring_unseeded: %{
       "pt_BR" =>
         "O anel inicial não pôde ser gravado (%{reason}). Recusando o boot em vez de servir um anel " <>

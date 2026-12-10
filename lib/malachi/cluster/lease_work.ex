@@ -22,8 +22,14 @@ defmodule Malachi.Cluster.LeaseWork do
   and every acquisition of the lease, so a node stopped within the tail of either keeps the lease until it
   expires, as it did before the early release.
 
-  What this covers is the release on shutdown only. A split that keeps running after its holder failed to
-  renew is not stopped by anything here.
+  What this covers is the release on shutdown only. Work that keeps running after its holder failed to
+  renew stops on its own, at the renew deadline it reads before every request it sends
+  (`Malachi.Cluster.LeaseHolder.lease_deadline/1`): a rebalance (`Malachi.Cluster.Rebalance`) and a vnode
+  split or its reconcile (`Malachi.Cluster.ReplicatedDSRSM.split_vnode/5`). What stays open there is the
+  same tail: a request sent before the deadline that lands after it, covered only by the margin between
+  the lease's duration and its renew deadline. For a split, such a late request can overwrite a topic the
+  next holder already moved with an older copy, which is why a split never rolls back once that margin
+  could be needed.
 
   The marker is an `:atomics` of two slots, its reference kept in `:persistent_term`: how many runs are in
   flight, and when the last one ended (`System.monotonic_time/1`, in milliseconds). Only

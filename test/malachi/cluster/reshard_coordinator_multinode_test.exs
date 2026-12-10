@@ -50,7 +50,7 @@ defmodule Malachi.Cluster.ReshardCoordinatorMultinodeTest do
       SplitCoordinator.start_link(
         membership: membership,
         publish: TopologyPublisher.gossip_only(membership),
-        lease: fn -> {:ok, 0} end
+        lease: fn -> {:ok, 0, :infinity} end
       )
 
     # The reshard names its vnodes from the ring token, so they cannot be known up front. Record each one as

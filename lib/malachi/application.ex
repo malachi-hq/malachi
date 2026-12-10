@@ -724,7 +724,8 @@ defmodule Malachi.Application do
       # persist-then-gossip: the ring is recorded durably before it is disseminated, so a reshard
       # survives a full-cluster restart (issue #32)
       publish: TopologyPublisher.seam({@log_ring, RaCluster.member_node(nodes)}, Malachi.LogMembership),
-      lease: fn -> LeaseHolder.lease(@log_lease_holder) end
+      # the deadline, not just the token: the migration is not fenced by a store, so it stops in time
+      lease: fn -> LeaseHolder.lease_deadline(@log_lease_holder) end
     ]
 
     %{id: Malachi.LogSplitCoordinator, start: {SplitCoordinator, :start_link, [opts]}}

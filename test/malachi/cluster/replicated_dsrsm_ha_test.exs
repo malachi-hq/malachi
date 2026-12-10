@@ -10,6 +10,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.RingTopology
   alias Malachi.Metadata
@@ -267,9 +268,10 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     assert meta.migrating == %{}
     assert commit(replicated, "orders", {:commit_offset, "workers", "orders", %{root => 900}}) == :ok
 
-    # and the new vnode was emptied by the move-back, nothing orphaned there
-    {:ok, dest_meta} = MetadataServer.query({dest, node()}, &Function.identity/1)
-    assert Metadata.get_topic(dest_meta, "orders") == nil
+    # and the new vnode, emptied by the move-back, was deleted: nothing orphaned, and a retry starts afresh
+    assert {:error, _deleted} = MetadataServer.query({dest, node()}, &Function.identity/1)
+    assert {:ok, grown} = ReplicatedDSRSM.split_vnode(replicated, dest, token, [node()])
+    assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, dest}
   end
 
   test "complete_split runs a split from scratch (via ensure_started), migrating the displaced topic" do
@@ -346,5 +348,451 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     assert Metadata.get_topic(meta, "orders").name == "orders"
     assert Metadata.committed_offsets(meta, "workers", "orders") == %{root => 500}
     assert {:error, _reason} = MetadataServer.query({dest, node()}, &Function.identity/1)
+  end
+
+  test "abort_split leaves the new vnode in place, and reports itself incomplete, when a topic cannot go back" do
+    unique = System.unique_integer([:positive])
+    source = :"rd_abi_src_#{unique}"
+    dest = :"rd_abi_dst_#{unique}"
+    on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+
+    # the source's group refuses every insert, so what reached the new vnode cannot come back
+    {:ok, server} = RaCluster.start(Malachi.Test.RefusingInsertMachine, source, [node()])
+    {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, server)
+    {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
+    token = :erlang.phash2("orders", Integer.pow(2, 32))
+    {:ok, _grown} = ReplicatedDSRSM.split_vnode(replicated, dest, token, [node()])
+
+    assert ReplicatedDSRSM.abort_split(replicated, dest, {dest, node()}) == {:error, :incomplete}
+
+    # deleting the new vnode would have lost "orders": it is still there
+    assert {:ok, %{topics: %{"orders" => _topic}}} = MetadataServer.query({dest, node()}, &Function.identity/1)
+  end
+
+  test "abort_split lifts no fence when the new vnode does not answer" do
+    unique = System.unique_integer([:positive])
+    source = :"rd_abu_src_#{unique}"
+    on_exit(fn -> MetadataServer.delete(source) end)
+
+    {:ok, replicated} = ReplicatedDSRSM.add_vnode(ReplicatedDSRSM.new(), source, 0, [node()])
+    {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
+    :ok = commit(replicated, "orders", {:begin_migration, "orders"})
+
+    # without the forward pass's context, any fenced topic may have a copy on the silent new vnode
+    unreachable = {:"rd_abu_dst_#{unique}", :"nonexistent@127.0.0.1"}
+    assert ReplicatedDSRSM.abort_split(replicated, :rd_abu_dst, unreachable) == {:error, :incomplete}
+
+    {:ok, meta} = MetadataServer.query({source, node()}, &Function.identity/1)
+    assert Map.keys(meta.migrating) == ["orders"]
+  end
+
+  describe "a rollback bounded by the lease" do
+    # A source vnode holding "orders", which a split at its token moves to `dest`, plus a second source on an
+    # unreachable node, sorted after the first, so the migration fails only once "orders" reached `dest`.
+    # `start_source` starts the first source's group; it answers its server id.
+    defp broken_split_setup(prefix, start_source) do
+      unique = System.unique_integer([:positive])
+      source = :"#{prefix}_a_src_#{unique}"
+      down = :"#{prefix}_z_down_#{unique}"
+      dest = :"#{prefix}_dst_#{unique}"
+      on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+
+      {:ok, server} = start_source.(source)
+      {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, server)
+      {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
+
+      broken = %{replicated | vnodes: Map.put(replicated.vnodes, down, {down, :"nonexistent@127.0.0.1"})}
+      token = :erlang.phash2("orders", Integer.pow(2, 32))
+      %{source: source, dest: dest, replicated: replicated, broken: broken, token: token}
+    end
+
+    defp holds_orders?(vnode) do
+      match?({:ok, %{name: "orders"}}, MetadataServer.query({vnode, node()}, &Metadata.get_topic(&1, "orders")))
+    end
+
+    test "a rollback step that a whole request timeout no longer fits in is not sent: the split is left as is" do
+      ctx = broken_split_setup(:rd_rbl, &MetadataServer.start(&1, [node()]))
+
+      # plenty of lease until "orders" leaves the source, then less than one request timeout
+      budget = fn -> if holds_orders?(ctx.source), do: {:ok, 60_000}, else: {:ok, 1_000} end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, :read_new}}}
+
+      # nothing moved back: "orders" stays on the new vnode, unfenced, for the next holder to carry forward
+      assert holds_orders?(ctx.dest)
+      refute holds_orders?(ctx.source)
+
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, ctx.dest}
+      assert holds_orders?(ctx.dest)
+      refute holds_orders?(ctx.source)
+    end
+
+    defp fenced_on(vnode) do
+      {:ok, meta} = MetadataServer.query({vnode, node()}, &Function.identity/1)
+      meta.migrating |> Map.keys() |> Enum.sort()
+    end
+
+    test "a rollback the lease runs out on halfway through a move back leaves the source copy fenced" do
+      ctx = broken_split_setup(:rd_rbm, &MetadataServer.start(&1, [node()]))
+      {:ok, left} = Agent.start_link(fn -> false end)
+
+      # the lease holds until "orders", once gone from the source, is back on it and fenced there again:
+      # the move back's insert and fence landed, its extract from the new vnode is where it runs out
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+        unless on_source, do: Agent.update(left, fn _ -> true end)
+
+        if on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == ["orders"],
+          do: :expired,
+          else: {:ok, 60_000}
+      end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, {:extract, "orders"}}}}
+
+      # both copies, and the source's takes no write the next holder's merging insert would undo: a delete
+      # acknowledged there would come back from the new vnode's copy
+      assert holds_orders?(ctx.source)
+      assert holds_orders?(ctx.dest)
+      assert fenced_on(ctx.source) == ["orders"]
+      assert commit(ctx.replicated, "orders", {:delete_topic, "orders"}) == {:error, :migrating}
+
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, ctx.dest}
+      assert holds_orders?(ctx.dest)
+      refute holds_orders?(ctx.source)
+      assert fenced_on(ctx.source) == []
+    end
+
+    test "a move back is not inserted unless the fence that follows it still fits in the lease" do
+      ctx = broken_split_setup(:rd_rbf, &MetadataServer.start(&1, [node()]))
+
+      # plenty of lease until "orders" leaves the source, then room for one rollback request, not two
+      budget = fn -> if holds_orders?(ctx.source), do: {:ok, 60_000}, else: {:ok, 7_000} end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, {:insert, "orders"}}}}
+
+      # no unfenced copy went back to the source
+      refute holds_orders?(ctx.source)
+      assert holds_orders?(ctx.dest)
+    end
+
+    test "a topic the rollback could not move back keeps its source's fence" do
+      # the source refuses both the extract (so the migration fails with "orders" on both vnodes) and the
+      # insert back (so the rollback cannot bring the new vnode's copy home)
+      ctx = broken_split_setup(:rd_rbk, &RaCluster.start(Malachi.Test.RefusingMoveMachine, &1, [node()]))
+
+      assert {:error, {:rollback_incomplete, {:migrate, "orders", {:refused, :refused}}}} =
+               ReplicatedDSRSM.split_vnode(ctx.replicated, ctx.dest, ctx.token, [node()])
+
+      # lifting this fence would let the source take writes the next reconcile's merge would undo
+      assert holds_orders?(ctx.source)
+      assert holds_orders?(ctx.dest)
+      assert fenced_on(ctx.source) == ["orders"]
+      assert commit(ctx.replicated, "orders", {:delete_topic, "orders"}) == {:error, :migrating}
+    end
+
+    test "a topic moved back whole keeps no fence, even when the new vnode then stops answering" do
+      ctx = broken_split_setup(:rd_rbu, &MetadataServer.start(&1, [node()]))
+      {:ok, left} = Agent.start_link(fn -> false end)
+
+      # once "orders" is back on its source and gone from the new vnode, the new vnode stops answering: the
+      # rollback's read of what is left on it fails
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+        unless on_source, do: Agent.update(left, fn _ -> true end)
+
+        if on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == ["orders"] and not holds_orders?(ctx.dest),
+          do: :ra.stop_server(:default, {ctx.dest, node()})
+
+        {:ok, 60_000}
+      end
+
+      # what the new vnode holds is unknown, so the split is not reported undone
+      assert {:error, {:rollback_incomplete, _reason}} =
+               ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget)
+
+      # but "orders" was moved back whole, so nothing of it can be left there: its fence is lifted
+      assert fenced_on(ctx.source) == []
+      assert holds_orders?(ctx.source)
+    end
+
+    test "a rollback that cannot tell what the new vnode holds keeps only the fence of the topic it may hold" do
+      unique = System.unique_integer([:positive])
+      source = :"rd_rbw_src_#{unique}"
+      dest = :"rd_rbw_dst_#{unique}"
+      on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+
+      {:ok, replicated} = ReplicatedDSRSM.add_vnode(ReplicatedDSRSM.new(), source, 0, [node()])
+      names = for index <- 1..16, do: "topic-#{index}"
+      for name <- names, do: {:ok, _root} = commit(replicated, name, {:create_topic, name, 4})
+
+      token = Integer.pow(2, 31)
+      {:ok, grown_ring} = HashRing.add_vnode(replicated.ring, dest, token)
+      # migrated in the source's key order, which for these names is their sorted order
+      displaced = for name <- Enum.sort(names), HashRing.route(grown_ring, name) == {:ok, dest}, do: name
+      assert [_first, second, third | _rest] = displaced
+
+      # the new vnode stops answering once the first topic reached it: the second's insert fails
+      {:ok, stopped} = Agent.start_link(fn -> false end)
+
+      budget = fn ->
+        on_dest =
+          match?(
+            {:ok, %{topics: topics}} when map_size(topics) > 0,
+            MetadataServer.query({dest, node()}, &Function.identity/1)
+          )
+
+        if on_dest and not Agent.get_and_update(stopped, &{&1, true}),
+          do: :ra.stop_server(:default, {dest, node()})
+
+        {:ok, 60_000}
+      end
+
+      assert {:error, {:rollback_incomplete, {:migrate, ^second, _reason}}} =
+               ReplicatedDSRSM.split_vnode(replicated, dest, token, [node()], budget)
+
+      # only the second may have reached the new vnode; every topic after it was fenced and never sent, so
+      # it is writable again, while the second keeps refusing writes for the reconcile
+      assert fenced_on(source) == [second]
+      assert commit(replicated, second, {:delete_topic, second}) == {:error, :migrating}
+      assert commit(replicated, third, {:delete_topic, third}) == :ok
+    end
+
+    test "a topic deleted on its source between a move back's insert and its fence stays deleted" do
+      ctx = broken_split_setup(:rd_rbg, &MetadataServer.start(&1, [node()]))
+      {:ok, phase} = Agent.start_link(fn -> :forward end)
+
+      # once "orders" is back on its source, not yet fenced there, a client deletes it: the ring still routes
+      # it to the source, so the delete is acknowledged
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+
+        case Agent.get(phase, & &1) do
+          :forward ->
+            unless on_source, do: Agent.update(phase, fn _ -> :moved end)
+
+          :moved ->
+            if on_source and fenced_on(ctx.source) == [] do
+              Agent.update(phase, fn _ -> :deleted end)
+              :ok = commit(ctx.replicated, "orders", {:delete_topic, "orders"})
+            end
+
+          :deleted ->
+            :ok
+        end
+
+        {:ok, 60_000}
+      end
+
+      assert {:error, _reason} = ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget)
+      assert Agent.get(phase, & &1) == :deleted
+
+      # the fence found no topic, and the new vnode's copy was extracted anyway: the delete holds, and a
+      # reconcile has nothing to bring back
+      refute holds_orders?(ctx.source)
+      refute holds_orders?(ctx.dest)
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert {:ok, nil} = ReplicatedDSRSM.query(grown, "orders", &Metadata.get_topic(&1, "orders"))
+    end
+
+    test "a rollback that cannot lift a fence is not reported complete, so the reconcile clears it" do
+      ctx = broken_split_setup(:rd_rbj, &RaCluster.start(Malachi.Test.RefusingLiftMachine, &1, [node()]))
+
+      assert {:error, {:rollback_incomplete, _reason}} =
+               ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()])
+
+      # "orders" was moved back and fenced, and the source refused to lift the fence: the new vnode is kept
+      # and the split left for the reconcile, whose forward move clears the fence with its extract
+      assert fenced_on(ctx.source) == ["orders"]
+      assert {:ok, %{topics: topics}} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
+      assert topics == %{}
+
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, ctx.dest}
+      assert holds_orders?(ctx.dest)
+      refute holds_orders?(ctx.source)
+      assert fenced_on(ctx.source) == []
+    end
+
+    test "a rollback the lease runs out on when it reads what the new vnode still holds stops there" do
+      ctx = broken_split_setup(:rd_rbr, &MetadataServer.start(&1, [node()]))
+      {:ok, left} = Agent.start_link(fn -> false end)
+
+      # plenty of lease until "orders" is back on its source, fenced, and gone from the new vnode: the next
+      # step is that read
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+        unless on_source, do: Agent.update(left, fn _ -> true end)
+        moved_back = on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == ["orders"]
+        if moved_back and not holds_orders?(ctx.dest), do: {:ok, 1_000}, else: {:ok, 60_000}
+      end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, :read_left}}}
+
+      assert fenced_on(ctx.source) == ["orders"]
+    end
+
+    test "a split whose fence is refused rolls back completely: nothing was sent" do
+      ctx = broken_split_setup(:rd_rbn, &RaCluster.start(Malachi.Test.RefusingFenceMachine, &1, [node()]))
+
+      assert {:error, {:fence, "orders", {:ok, {:error, :refused}}}} =
+               ReplicatedDSRSM.split_vnode(ctx.replicated, ctx.dest, ctx.token, [node()])
+
+      # no topic reached the new vnode, so it was deleted, and "orders" stays where it was, unfenced
+      assert {:error, _deleted} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
+      assert holds_orders?(ctx.source)
+      assert fenced_on(ctx.source) == []
+    end
+
+    test "a split whose lease runs out before it reads a source stops there" do
+      ctx = broken_split_setup(:rd_rbq, &MetadataServer.start(&1, [node()]))
+
+      # held until the new vnode's cluster is up, which is the step before the first source read
+      budget = fn ->
+        started = match?({:ok, _meta}, MetadataServer.query({ctx.dest, node()}, &Function.identity/1))
+        if started, do: :expired, else: {:ok, 60_000}
+      end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.replicated, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:read, ctx.source}}}
+
+      assert fenced_on(ctx.source) == []
+    end
+
+    test "a resumed split reports a source it cannot read as the plain error" do
+      ctx = broken_split_setup(:rd_rbc, &MetadataServer.start(&1, [node()]))
+
+      assert {:error, _unreachable} = ReplicatedDSRSM.complete_split(ctx.broken, ctx.dest, ctx.token, [node()])
+      # the readable source's topic moved, and the split stays for the next attempt
+      assert holds_orders?(ctx.dest)
+    end
+
+    test "a rollback the lease runs out on when it reads a source's fences stops there" do
+      ctx = broken_split_setup(:rd_rbs2, &MetadataServer.start(&1, [node()]))
+      {:ok, left} = Agent.start_link(fn -> false end)
+      {:ok, reads_after} = Agent.start_link(fn -> 0 end)
+
+      # once "orders" is moved back whole the rollback reads what the new vnode holds, then the source's
+      # fences: the lease runs short for that second read
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+        unless on_source, do: Agent.update(left, fn _ -> true end)
+        moved_back = on_source and Agent.get(left, & &1) and not holds_orders?(ctx.dest)
+
+        if moved_back and Agent.get_and_update(reads_after, &{&1 + 1, &1 + 1}) > 1,
+          do: {:ok, 1_000},
+          else: {:ok, 60_000}
+      end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, {:read, ctx.source}}}}
+
+      assert fenced_on(ctx.source) == ["orders"]
+    end
+
+    test "a rollback the lease runs out on while it lifts the fences it left stops there" do
+      ctx = broken_split_setup(:rd_rbx, &MetadataServer.start(&1, [node()]))
+
+      # the destination's group is already up and refuses the insert, so the migration fails with "orders"
+      # fenced on its source and nothing moved, and the rollback has only that fence to lift
+      {:ok, dest_server} = RaCluster.start(Malachi.Test.RefusingInsertMachine, ctx.dest, [node()])
+      on_exit(fn -> RaCluster.delete(dest_server) end)
+
+      # nothing observable changes between the fence and its lifting, so the reads are counted from the
+      # fence on: the snapshot, the refused insert, then the rollback's reads of the new vnode (twice) and
+      # of the source, and the fence to lift, which is where the lease runs out
+      {:ok, reads} = Agent.start_link(fn -> 0 end)
+
+      budget = fn ->
+        fenced = fenced_on(ctx.source) == ["orders"]
+        if fenced and Agent.get_and_update(reads, &{&1 + 1, &1 + 1}) >= 6, do: :expired, else: {:ok, 60_000}
+      end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.replicated, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, {:lift_fence, "orders"}}}}
+
+      # the fence stays up, on the source the ring still routes "orders" to, for the next holder
+      assert fenced_on(ctx.source) == ["orders"]
+      assert holds_orders?(ctx.source)
+    end
+
+    test "a complete rollback keeps the emptied new vnode when deleting it would outlive the lease" do
+      ctx = broken_split_setup(:rd_rbd, &MetadataServer.start(&1, [node()]))
+      {:ok, left} = Agent.start_link(fn -> false end)
+
+      {:ok, reads_after} = Agent.start_link(fn -> 0 end)
+
+      # plenty of lease until the rollback is done with the source: "orders" back on it, unfenced, and the
+      # new vnode empty. One read follows, of the unreachable vnode's fences, and then less than one
+      # request timeout is left, which the delete is the first step to need
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+        unless on_source, do: Agent.update(left, fn _ -> true end)
+        done = on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == [] and not holds_orders?(ctx.dest)
+
+        if done and Agent.get_and_update(reads_after, &{&1 + 1, &1 + 1}) > 1,
+          do: {:ok, 1_000},
+          else: {:ok, 60_000}
+      end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:roll_back, :delete}}}
+
+      # rolled back, and the empty cluster is still there for the next holder's reconcile to complete into
+      assert holds_orders?(ctx.source)
+      assert {:ok, %{topics: topics}} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
+      assert topics == %{}
+
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, ctx.dest}
+      assert holds_orders?(ctx.dest)
+      refute holds_orders?(ctx.source)
+    end
+
+    test "each split request waits no longer than what is left of the lease" do
+      ctx = broken_split_setup(:rd_rbt, &MetadataServer.start(&1, [node()]))
+
+      # the source stops answering, and 300 ms of lease are left: the read of it must give up then, not
+      # after ra's five seconds
+      source_pid = Process.whereis(ctx.source)
+      :ok = :sys.suspend(source_pid)
+      on_exit(fn -> if Process.alive?(source_pid), do: :sys.resume(source_pid) end)
+
+      {elapsed_us, result} =
+        :timer.tc(fn ->
+          ReplicatedDSRSM.split_vnode(ctx.replicated, ctx.dest, ctx.token, [node()], fn -> {:ok, 300} end)
+        end)
+
+      :ok = :sys.resume(source_pid)
+
+      # the read timed out, and with 300 ms left no rollback step is sent either
+      assert result == {:error, {:lost_lease, {:roll_back, :read_new}}}
+      assert elapsed_us < 4_000_000
+    end
+
+    test "a rollback that leaves topics on the new vnode reports itself incomplete" do
+      # the source's group refuses every insert, so the move back cannot land there
+      ctx = broken_split_setup(:rd_rbi, &RaCluster.start(Malachi.Test.RefusingInsertMachine, &1, [node()]))
+
+      assert {:error, {:rollback_incomplete, :nodedown}} =
+               ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()])
+
+      assert holds_orders?(ctx.dest)
+    end
+
+    test "a resumed split stops before it starts the new vnode once the lease has run out" do
+      ctx = broken_split_setup(:rd_rbs, &MetadataServer.start(&1, [node()]))
+
+      assert ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()], fn -> :expired end) ==
+               {:error, {:lost_lease, :start}}
+
+      assert {:error, _not_started} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
+      assert holds_orders?(ctx.source)
+    end
   end
 end

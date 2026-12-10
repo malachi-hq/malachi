@@ -192,6 +192,56 @@ defmodule Malachi.Cluster.LeaseHolderTest do
     assert_received {:acquired, 3}
   end
 
+  test "a renewal at the same fence that lands after the renew deadline is a loss and an acquisition" do
+    {:ok, renew} = Agent.start_link(fn -> {:ok, 4} end)
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+
+    # `{:slow, reply, at}` answers `reply` after moving the clock to `at`, as a renewal whose reply comes
+    # back late would
+    slow_renew = fn ->
+      case Agent.get(renew, & &1) do
+        {:slow, reply, at} ->
+          Agent.update(clock, fn _ -> at end)
+          reply
+
+        reply ->
+          reply
+      end
+    end
+
+    holder = start_holder(renew, clock, renew: slow_renew)
+    assert LeaseHolder.tick_now(holder) == {:leader, 4}
+    assert_received {:acquired, 4}
+
+    # sent at t=9_000, inside the deadline, and answered at t=12_000, past it: readers saw the lease lost
+    # from t=10_000 on, so work bounded by it has stopped
+    Agent.update(clock, fn _ -> 10_000 end)
+    assert LeaseHolder.lease_deadline(holder) == :error
+
+    Agent.update(clock, fn _ -> 9_000 end)
+    Agent.update(renew, fn _ -> {:slow, {:ok, 4}, 12_000} end)
+
+    assert LeaseHolder.tick_now(holder) == {:leader, 4}
+    assert_received :lost
+    assert_received {:acquired, 4}
+
+    # the renewed lease is dated from when the renewal was sent
+    assert LeaseHolder.lease_deadline(holder) == {:ok, 4, 9_000 + 10_000 - 12_000}
+  end
+
+  test "a renewal at the same fence inside the renew deadline signals nothing" do
+    {:ok, renew} = Agent.start_link(fn -> {:ok, 4} end)
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+    holder = start_holder(renew, clock)
+    assert LeaseHolder.tick_now(holder) == {:leader, 4}
+    assert_received {:acquired, 4}
+
+    Agent.update(clock, fn _ -> 9_999 end)
+    assert LeaseHolder.tick_now(holder) == {:leader, 4}
+    refute_received :lost
+    refute_received {:acquired, _}
+  end
+
   test "on normal shutdown a leader releases the lease at its fence" do
     {:ok, renew} = Agent.start_link(fn -> {:ok, 1} end)
     {:ok, clock} = Agent.start_link(fn -> 0 end)
