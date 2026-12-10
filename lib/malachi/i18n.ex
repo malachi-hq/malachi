@@ -921,6 +921,36 @@ defmodule Malachi.I18n do
           "answered, and %{needed} are needed to cover every acknowledged write. Its range is blocked for " <>
           "writes until they return, because sealing on fewer could discard acknowledged writes"
     },
+    heal_pass_during_outage: %{
+      "pt_BR" =>
+        "passe de heal (%{label}) com o cluster desfalcado: vivos %{live}; %{active} segmento(s) ativo(s), " <>
+          "%{primary_down} com o primário fora dos vivos, %{candidates} candidato(s) a failover, %{sealed} " <>
+          "selado(s); %{ms} ms",
+      "en_US" =>
+        "heal pass (%{label}) while the cluster is short of a broker: live %{live}; %{active} active " <>
+          "segment(s), %{primary_down} with their primary outside the live set, %{candidates} failover " <>
+          "candidate(s), %{sealed} sealed; %{ms} ms"
+    },
+    heal_pass_skipped_during_outage: %{
+      "pt_BR" => "passe de heal (%{label}) pulado com o cluster desfalcado: %{skip}, %{reason}; %{ms} ms",
+      "en_US" => "heal pass (%{label}) skipped while the cluster is short of a broker: %{skip}, %{reason}; %{ms} ms"
+    },
+    heal_failover_candidate: %{
+      "pt_BR" => "candidato a failover %{segment_id}: réplicas %{replicas}; %{outcome}",
+      "en_US" => "failover candidate %{segment_id}: replicas %{replicas}; %{outcome}"
+    },
+    heal_failover_candidates_more: %{
+      "pt_BR" => "e mais %{count} candidato(s) a failover neste passe",
+      "en_US" => "and %{count} more failover candidate(s) in this pass"
+    },
+    heal_failover_sealed: %{
+      "pt_BR" =>
+        "seal de failover do segmento %{segment_id} entregue ao control plane em %{length} registro(s), " <>
+          "nova cabeça %{head}: %{applied}",
+      "en_US" =>
+        "failover seal of segment %{segment_id} handed to the control plane at %{length} record(s), new " <>
+          "head %{head}: %{applied}"
+    },
     auto_rebalance_plan_unavailable: %{
       "pt_BR" => "rebalanceamento automático pulou este ciclo: o plano não respondeu a tempo: %{reason}",
       "en_US" => "automatic rebalancing skipped this tick: the plan did not answer in time: %{reason}"

@@ -1358,6 +1358,8 @@ defmodule Malachi.Application do
       apply_command: fn command -> BrokerServer.apply_heal(Malachi.LogBroker, [command]) end,
       replication_factor: replication_factor(),
       leader?: leader?,
+      # What a pass compares its live set with to tell it runs during an outage, when it logs what it did.
+      expected_brokers: fn -> live_replication_refs(for n <- configured_nodes(), do: {Malachi.LogMembership, n}) end,
       # A healed replica set spreads over the attribute its topic's placement uses, the same settings the
       # broker places a new segment with (`data_plane_opts/2`). The attributes are read only by a pass that
       # has a segment to heal under a spread. :min_domains is never a refusal here: healing prioritises
@@ -2012,7 +2014,7 @@ defmodule Malachi.Application do
 
   # A single vnode's heal coordinator (per-vnode analogue of healer_child/0).
   defp heal_vnode_child(vnode_id) do
-    opts = heal_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
+    opts = [label: inspect(vnode_id)] ++ heal_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogHealer, start: {HealCoordinator, :start_link, [opts]}}
   end
 

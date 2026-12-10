@@ -1691,4 +1691,276 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert Process.alive?(coordinator)
     end
   end
+
+  describe "what a pass says while the cluster is short of a broker" do
+    # Rendered in the locale the test runs in, so the assertions hold whichever one it is.
+    defp t(key, bindings), do: Malachi.I18n.t(key, bindings)
+
+    defp pass_log(coordinator), do: ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+
+    # The summary's fixed head, up to the live set, which is the first value in it.
+    defp summary_head(label),
+      do: t(:heal_pass_during_outage, label: label, live: "LIVE") |> String.split("LIVE") |> hd()
+
+    test "a healthy cluster logs nothing, and a pass with every expected broker live is healthy" do
+      a = start_broker()
+      {metadata, _segment_id} = active_segment([a], [a], ["x"])
+      {source, apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [a] end,
+          expected_brokers: fn -> [a] end,
+          metadata_source: source,
+          apply_command: apply
+        )
+
+      refute pass_log(coordinator) =~ summary_head("node-wide")
+    end
+
+    test "with a broker missing and no candidate, the pass still says what it saw" do
+      # The case a silent healer hid: the view has not lost the broker the client cannot reach, or the
+      # segment the client writes to is not here. Either way the pass names its live set and its counts.
+      a = start_broker()
+      {metadata, _segment_id} = active_segment([a], [a], ["x"])
+      {source, apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [a] end,
+          expected_brokers: fn -> [a, :gone] end,
+          metadata_source: source,
+          apply_command: apply,
+          label: ":malachi_log_vn_1"
+        )
+
+      log = pass_log(coordinator)
+      assert log =~ summary_head(":malachi_log_vn_1")
+
+      assert log =~
+               t(:heal_pass_during_outage,
+                 label: ":malachi_log_vn_1",
+                 live: inspect([a]),
+                 active: 1,
+                 primary_down: 0,
+                 candidates: 0,
+                 sealed: 0,
+                 ms: "MS"
+               )
+               |> String.split("MS")
+               |> hd()
+
+      refute log =~ t(:heal_failover_candidate, segment_id: "", replicas: "", outcome: "") |> String.split(":") |> hd()
+    end
+
+    test "a candidate below the seal quorum names why each replica gave no answer" do
+      b = start_broker()
+      {metadata, segment_id} = active_segment([:gone, b, :silent], [b], ["x"])
+      {source, apply} = metadata_store(metadata)
+
+      probe = fn
+        :silent, _id, _base ->
+          {:error, :timeout}
+
+        replica, id, base ->
+          with {:ok, e, bytes} <- ReplicationServer.durable_stats(replica, id, base, 500), do: {e, bytes}
+      end
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [b, :silent] end,
+          metadata_source: source,
+          apply_command: apply,
+          probe: probe
+        )
+
+      log = pass_log(coordinator)
+
+      assert log =~
+               t(:heal_failover_candidate,
+                 segment_id: inspect(segment_id),
+                 replicas: inspect([{:gone, :not_live}, {b, {:end_offset, 1}}, {:silent, {:error, :timeout}}]),
+                 outcome: :below_quorum
+               )
+
+      assert log =~ summary_head("node-wide")
+      assert Metadata.get_segment(source.(), segment_id).state == :active
+    end
+
+    test "the default probe keeps the reason a replica could not be asked" do
+      b = start_broker()
+      nobody = {:no_replication_server_here, node()}
+      {metadata, segment_id} = active_segment([:gone, b, nobody], [b], ["x"])
+      {source, apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [b, nobody] end,
+          metadata_source: source,
+          apply_command: apply,
+          probe_timeout: 500
+        )
+
+      log = pass_log(coordinator)
+      assert log =~ inspect({node(), {:error, :unreachable}})
+      assert log =~ inspect(segment_id)
+    end
+
+    test "a survivor the view has lost and that does not answer the absent probe is not_live" do
+      b = start_broker()
+      c = start_broker()
+      {metadata, segment_id} = active_segment([:gone, b, c], [b, c], ["x"])
+      {source, apply} = metadata_store(metadata)
+
+      # c answers measurements but the one-off probe asking whether it is really gone does not reach it.
+      probe = fn
+        ^c, _id, _base ->
+          {:error, :unreachable}
+
+        replica, id, base ->
+          with {:ok, e, bytes} <- ReplicationServer.durable_stats(replica, id, base, 500), do: {e, bytes}
+      end
+
+      coordinator =
+        start_coordinator(live_brokers: fn -> [b] end, metadata_source: source, apply_command: apply, probe: probe)
+
+      log = pass_log(coordinator)
+
+      assert log =~
+               t(:heal_failover_candidate,
+                 segment_id: inspect(segment_id),
+                 replicas: inspect([{:gone, :not_live}, {b, {:end_offset, 1}}, {c, :not_live}]),
+                 outcome: :below_quorum
+               )
+    end
+
+    test "a candidate that reaches the quorum is sealed, and the seal handed over is said with its head" do
+      b = start_broker()
+      c = start_broker()
+      {metadata, segment_id} = active_segment([:gone, b, c], [b, c], ["x", "y"])
+      {source, apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(live_brokers: fn -> [b, c] end, metadata_source: source, apply_command: apply)
+
+      log = pass_log(coordinator)
+
+      assert log =~
+               t(:heal_failover_candidate,
+                 segment_id: inspect(segment_id),
+                 replicas: inspect([{:gone, :not_live}, {b, {:end_offset, 2}}, {c, {:end_offset, 2}}]),
+                 outcome: :will_seal
+               )
+
+      head = hd(Metadata.get_segment(source.(), segment_id).replica_set)
+
+      assert log =~
+               t(:heal_failover_sealed,
+                 segment_id: inspect(segment_id),
+                 length: 2,
+                 head: inspect(head),
+                 applied: :heal_commands_applied
+               )
+
+      assert Metadata.get_segment(source.(), segment_id).state == :sealed
+    end
+
+    test "a seal the control plane refuses is said as refused" do
+      b = start_broker()
+      c = start_broker()
+      {metadata, segment_id} = active_segment([:gone, b, c], [b, c], ["x"])
+      {source, _apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [b, c] end,
+          metadata_source: source,
+          apply_command: fn _command -> {:error, :not_leader} end
+        )
+
+      log = pass_log(coordinator)
+      assert log =~ "#{inspect(segment_id)}"
+      assert log =~ ~r/#{Regex.escape(inspect(segment_id))}[^\n]*heal_commands_refused/
+    end
+
+    test "past ten candidates, the rest are counted on one line" do
+      b = start_broker()
+      c = start_broker()
+
+      metadata =
+        Enum.reduce(1..12, Metadata.new(), fn n, meta ->
+          {meta, {:ok, range}} = Metadata.apply(meta, {:create_topic, "t#{n}", 4})
+          {meta, :ok} = Metadata.apply(meta, {:register_segment, range, {range, 0}, [:gone, b, c], 0})
+          meta
+        end)
+
+      {source, _apply} = metadata_store(metadata)
+
+      # Nothing answers, so nothing is fenced or sealed: the pass only describes.
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [b, c] end,
+          metadata_source: source,
+          apply_command: fn _command -> :ok end,
+          probe: fn _replica, _id, _base -> {:error, :timeout} end
+        )
+
+      log = pass_log(coordinator)
+
+      candidate_head =
+        t(:heal_failover_candidate, segment_id: "SEG", replicas: "", outcome: "") |> String.split("SEG") |> hd()
+
+      assert length(String.split(log, candidate_head)) - 1 == 10
+      assert log =~ t(:heal_failover_candidates_more, count: 2)
+    end
+
+    test "while short of a broker, every skipped pass says so, not only the first" do
+      a = start_broker()
+      {metadata, _segment_id} = active_segment([a], [a], ["x"])
+      {source, apply} = metadata_store(metadata)
+      {:ok, flag} = Agent.start_link(fn -> :ok end)
+
+      metadata_source = fn ->
+        case Agent.get(flag, & &1) do
+          :ok -> source.()
+          :fail -> exit(:timeout)
+        end
+      end
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [a] end,
+          expected_brokers: fn -> [a, :gone] end,
+          metadata_source: metadata_source,
+          apply_command: apply
+        )
+
+      assert pass_log(coordinator) =~ summary_head("node-wide")
+      Agent.update(flag, fn _ -> :fail end)
+
+      skipped_head =
+        t(:heal_pass_skipped_during_outage, label: "node-wide", skip: :heal_metadata_unavailable, reason: "R", ms: 0)
+        |> String.split("R")
+        |> hd()
+
+      assert pass_log(coordinator) =~ skipped_head
+      assert pass_log(coordinator) =~ skipped_head
+    end
+
+    test "a skipped pass outside an outage adds nothing to the usual warning" do
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [] end,
+          metadata_source: fn -> exit(:timeout) end,
+          apply_command: fn _ -> :ok end
+        )
+
+      log = pass_log(coordinator)
+
+      refute log =~
+               t(:heal_pass_skipped_during_outage, label: "node-wide", skip: "", reason: "", ms: "")
+               |> String.split(":")
+               |> hd()
+    end
+  end
 end
