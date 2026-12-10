@@ -62,6 +62,16 @@ CHAOS_HOSTS="malachi1,malachi2,malachi3"
 EVENTS=()
 FAILURES=()
 
+# What a node logs (en_US, the language every node of a drill logs in) about a segment its store fenced while
+# the control plane never recorded it sealed. A heal pass that finds one says it reconciled it, or that it could
+# not record the seal: either way the segment's range refused every write until then, the outage a rolling
+# upgrade must not have (`ORPHANED_FENCE`). A roll whose seal failed to record says so too, but the fence is
+# sent again and may land, so that alone is reported, not failed (`SEAL_RECORD_FAILED`). A segment is named
+# as `{{topic, range}, segment}` (`SEGMENT_ID`), which tells one segment logged twice from two.
+ORPHANED_FENCE='reconciled [0-9]+ segment\(s\) whose store was fenced while the control plane still called them active|could not record the seal for [0-9]+ fenced segment\(s\)'
+SEAL_RECORD_FAILED='Segment .* was fenced but recording its seal failed'
+SEGMENT_ID='\{\{"[^"]*", [0-9]+\}, [0-9]+\}'
+
 say() { printf '\n== %s ==\n' "$1"; }
 
 fail() {

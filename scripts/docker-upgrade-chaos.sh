@@ -39,7 +39,8 @@
 # Invariants: every write acknowledged in each phase is readable (one checker window and one topic per
 # phase), every Raft group holds the same state on every member at the end of each phase, availability holds
 # through every node swap (`roll_node`), no process crashed except an OLD one in a way that release is known to
-# (check_no_crash, OLD_KNOWN_CRASHES), and a clean produce passes at the end.
+# (check_no_crash, OLD_KNOWN_CRASHES), no build of this tree left a fenced segment unsealed
+# (check_no_orphaned_fence), and a clean produce passes at the end.
 #
 # Knobs: OLD_REF (a release at 0.14.2 or later, 0.16.1 for a sharded run, which no release is before the first
 # with the fix for #136, and one that serves the stream keys); OLD_PATCH and NEW_PATCH, an extra
@@ -624,6 +625,13 @@ without_known_crashes() {
   ' "$1"
 }
 
+# Whether image $1 (a line of `images.txt`) is a build of this tree: NEW always, OLD too when OLD is the working
+# tree (OLD_FROM_TREE), and DATA never. What a build of this tree logs is what the drill certifies; a release's
+# known faults are only reported.
+built_from_tree() {
+  [ "$1" != "${DATA_IMAGE:-}" ] && { [ -n "$OLD_FROM_TREE" ] || [ "$1" != "$OLD_IMAGE" ]; }
+}
+
 check_no_crash() {
   say "invariant: no process crashed on a message it did not know"
   for n in 1 2 3; do capture_logs "malachi-cluster-$n" "end of the drill"; done
@@ -633,7 +641,7 @@ check_no_crash() {
     seq=$(basename "$f" | cut -d- -f1)
     image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
     # The known crashes are a release's: OLD's when OLD is one, and DATA's. A build of this tree excuses none.
-    if [ "$image" != "${DATA_IMAGE:-}" ] && { [ -n "$OLD_FROM_TREE" ] || [ "$image" != "$OLD_IMAGE" ]; }; then
+    if built_from_tree "$image"; then
       checked=$(cat "$f")
     elif ! checked=$(without_known_crashes "$f"); then
       fail "OLD_KNOWN_CRASHES holds an entry that matches an empty line or one awk cannot read as a regular expression"
@@ -654,6 +662,49 @@ check_no_crash() {
     echo "no crash report the certification counts in any of the $(grep -c . "$WORK/logs/index.txt") saved container logs"
   else
     fail "a process crashed during the upgrade (see the logs above)"
+  fi
+}
+
+# Invariant: no build of this tree left a segment fenced in its store while the control plane still called it
+# active (`ORPHANED_FENCE` in chaos_lib.sh). Its range refuses every write until a heal pass reconciles it, so
+# a drill that only measures acks can pass through one when the outage happens to fall between two checks.
+# Read from the logs check_no_crash captured at the end, so it runs after it. One failure for the run, counting
+# distinct segments: the same container's log can be captured twice. What only a release logged, and a roll's
+# seal that failed to record (the fence is sent again), are reported without failing.
+check_no_orphaned_fence() {
+  say "invariant: no fenced segment was left unsealed"
+  orphaned_files=0
+  orphaned_segments=""
+  reported=0
+  for f in "$WORK/logs/"*.log; do
+    [ -f "$f" ] || continue
+    seq=$(basename "$f" | cut -d- -f1)
+    image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
+    step=$(awk -v s="$seq" '$1 == s {$1 = ""; $2 = ""; sub(/^ +/, ""); print}' "$WORK/logs/index.txt" 2>/dev/null)
+    lines=$(grep -E "$ORPHANED_FENCE" "$f")
+    if [ -n "$lines" ] && built_from_tree "$image"; then
+      orphaned_files=$((orphaned_files + 1))
+      echo "--- $(basename "$f") (${image:-unknown image}${step:+, $step})"
+      echo "$lines" | head -5
+      orphaned_segments="$orphaned_segments$(echo "$lines" | grep -oE "$SEGMENT_ID")
+"
+    elif [ -n "$lines" ]; then
+      echo "--- $(basename "$f") (${image}, a release: reported, not failed)"
+      echo "$lines" | head -3
+      reported=$((reported + $(echo "$lines" | grep -c .)))
+    fi
+    seal_failures=$(grep -cE "$SEAL_RECORD_FAILED" "$f")
+    if [ "${seal_failures:-0}" -gt 0 ]; then
+      echo "--- $(basename "$f") (${image:-unknown image}): $seal_failures roll seal(s) failed to record; the fence is sent again, so reported, not failed"
+      reported=$((reported + seal_failures))
+    fi
+  done
+  [ "$reported" -gt 0 ] && echo "$reported fence line(s) reported without failing"
+  if [ "$orphaned_files" -gt 0 ]; then
+    segments=$(printf '%s' "$orphaned_segments" | grep -v '^$' | sort -u | grep -c .)
+    fail "a build of this tree left $segments distinct segment(s) fenced but unsealed, in $orphaned_files saved log(s) (see above)"
+  else
+    echo "no build of this tree left a fenced segment unsealed"
   fi
 }
 
@@ -762,6 +813,7 @@ refused_rollback
 end_phase
 
 check_no_crash
+check_no_orphaned_fence
 check_clean_produce
 record_details
 finish "UPGRADE AND ROLLBACK CERTIFICATION"
