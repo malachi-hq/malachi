@@ -109,6 +109,16 @@ defmodule Malachi.Cluster.SplitCoordinatorTest do
       assert is_reference(state.retry_timer)
     end
 
+    test "each retry waits twice as long as the one before" do
+      membership = start_membership(pending_topology())
+      coord = start_coordinator(held(), membership, [], retry_ms: 50, max_retry_ms: 10_000)
+
+      # init's reconcile scheduled the first retry in 50 ms, so the next would wait 100; once that first
+      # retry has run, 200
+      assert :sys.get_state(coord).retry_delay_ms == 100
+      eventually(fn -> :sys.get_state(coord).retry_delay_ms == 200 end)
+    end
+
     test "once nothing is pending the retries stop and the wait starts over" do
       membership = start_membership(pending_topology())
       coord = start_coordinator(held(), membership, [], retry_ms: 5, max_retry_ms: 20)
