@@ -967,6 +967,18 @@ defmodule Malachi.I18n do
       "pt_BR" => "pelo gossip de %{sender}",
       "en_US" => "from the gossip of %{sender}"
     },
+    segment_fenced: %{
+      "pt_BR" => "segmento %{segment_id} cercado em %{end_offset} registro(s) a pedido de %{requester}",
+      "en_US" => "segment %{segment_id} fenced at %{end_offset} record(s), asked by %{requester}"
+    },
+    roll_fence_unrecorded: %{
+      "pt_BR" =>
+        "o fence da rolagem do segmento %{segment_id} pousou e nenhum selo foi registrado para ele (%{why}): " <>
+          "se o control plane ainda o chama de ativo, é um fence órfão que um passe de heal reconcilia",
+      "en_US" =>
+        "the roll fence of segment %{segment_id} landed and no seal was recorded for it (%{why}): if the " <>
+          "control plane still calls it active, it is an orphaned fence a heal pass reconciles"
+    },
     replica_floor_unmet: %{
       "pt_BR" =>
         "a visão de membership %{live} tem menos brokers que o piso de %{floor} réplica(s) de um segmento " <>

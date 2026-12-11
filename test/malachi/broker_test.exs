@@ -2076,9 +2076,35 @@ defmodule Malachi.BrokerTest do
       broker = Broker.apply_heal(broker, [{:seal_segment, {root_id, 0}, 1, 3, 500}])
       broker = %{broker | rolling: %{root_id => roll}}
 
-      assert {broker, :ok} = Broker.record_fence(broker, roll, 4, 99, 1_000)
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {broker, :ok} = Broker.record_fence(broker, roll, 4, 99, 1_000)
+          send(self(), {:recorded, broker})
+        end)
+
+      assert_received {:recorded, broker}
+      # cleared without a seal of its own, and said, since a view behind the control plane's would leave an
+      # orphaned fence here
+      assert log =~ "the roll fence of segment #{inspect({root_id, 0})} landed and no seal was recorded for it"
+      assert log =~ "already_sealed_here"
       assert Broker.due_rolls(broker) == []
       assert [%{state: :sealed, length: 1, byte_size: 3, sealed_at: 500}] = segments(broker, root_id)
+    end
+
+    test "record_fence/5 on a view that does not hold the segment clears the roll and says so", %{store: store} do
+      {before, root_id, store} = one_record_topic(store)
+      {broker, {:ok, _placements}} = produce_only(before, store, "events", [record("v0", "k0")])
+      {_broker, [roll]} = Broker.fences_to_send(broker, 0, 1_000)
+
+      # the view from before the segment was registered: the control plane it applies to answers no_such_segment
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {cleared, :ok} = Broker.record_fence(before, roll, 1, 3, 1_000)
+          assert Broker.due_rolls(cleared) == []
+        end)
+
+      assert log =~ "the roll fence of segment #{inspect({root_id, 0})} landed and no seal was recorded for it"
+      assert log =~ "no_such_segment"
     end
 
     test "awaiting_fence?/5 holds from the send until the answer is recorded or the window passes", %{store: store} do

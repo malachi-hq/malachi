@@ -644,13 +644,25 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       name = start_broker()
       assert {:ok, 1} = ReplicationServer.replicate(name, @segment, [name], 0, records(["a", "b"]))
 
-      :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :first)
-      assert_receive {:seal_result, :first, {:ok, 2, bytes}}, @fence_answer_ms
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :first)
+          assert_receive {:seal_result, :first, {:ok, 2, _bytes}}, @fence_answer_ms
+        end)
+
+      # the first fence says who asked for it
+      assert log =~ "segment #{inspect(@segment)} fenced at 2 record(s), asked by #{inspect(node())}"
+      {:ok, 2, bytes} = ReplicationServer.seal(name, @segment, 0)
       assert bytes > 0
 
-      # The same numbers again: the resend a caller makes after an unanswered fence is harmless.
-      :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :again)
-      assert_receive {:seal_result, :again, {:ok, 2, ^bytes}}, @fence_answer_ms
+      # The same numbers again: the resend a caller makes after an unanswered fence is harmless, and says nothing.
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :again)
+          assert_receive {:seal_result, :again, {:ok, 2, ^bytes}}, @fence_answer_ms
+        end)
+
+      refute log =~ "fenced at"
 
       assert {:error, {:sealed, 2}} = ReplicationServer.replicate(name, @segment, [name], 0, records(["late"]))
     end

@@ -33,6 +33,8 @@ defmodule Malachi.Broker do
   wires the real `ReplicationServer`-backed effects and serializes access.
   """
 
+  require Logger
+
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
@@ -40,6 +42,7 @@ defmodule Malachi.Broker do
   alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicaTracker
+  alias Malachi.I18n
   alias Malachi.Keyspace
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -1161,13 +1164,22 @@ defmodule Malachi.Broker do
 
       nil ->
         case record_seal(broker, roll, end_offset, byte_size, sealed_at) do
-          {_unchanged, {:error, :no_such_segment}} -> {settle_cleared(broker, roll), :ok}
+          {_unchanged, {:error, :no_such_segment}} -> {settle_unrecorded(broker, roll, :no_such_segment), :ok}
           recorded -> recorded
         end
 
       _sealed ->
-        {settle_cleared(broker, roll), :ok}
+        {settle_unrecorded(broker, roll, :already_sealed_here), :ok}
     end
+  end
+
+  # The fence landed and no seal is recorded for it here, because this frontend's metadata says there is
+  # nothing to record. Right when the metadata is right; when it is behind the control plane's, the store is
+  # fenced while the control plane still calls the segment active, which is an orphaned fence, so the case
+  # is said rather than cleared in silence.
+  defp settle_unrecorded(broker, roll, why) do
+    Logger.warning(I18n.t(:roll_fence_unrecorded, segment_id: inspect(roll.segment_id), why: why))
+    settle_cleared(broker, roll)
   end
 
   defp settle_cleared(broker, roll),
