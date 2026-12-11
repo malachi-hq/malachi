@@ -943,6 +943,30 @@ defmodule Malachi.I18n do
       "pt_BR" => "e mais %{count} candidato(s) a failover neste passe",
       "en_US" => "and %{count} more failover candidate(s) in this pass"
     },
+    membership_peer_left: %{
+      "pt_BR" => "membership: %{peer} saiu do live set deste nó como %{status} (incarnation %{incarnation}): %{source}",
+      "en_US" => "membership: %{peer} left this node's live set as %{status} (incarnation %{incarnation}): %{source}"
+    },
+    membership_peer_back: %{
+      "pt_BR" =>
+        "membership: %{peer} voltou ao live set deste nó depois de %{down_ms} ms fora " <>
+          "(incarnation %{incarnation}): %{source}",
+      "en_US" =>
+        "membership: %{peer} is back in this node's live set after %{down_ms} ms out " <>
+          "(incarnation %{incarnation}): %{source}"
+    },
+    membership_source_probe: %{
+      "pt_BR" => "sem ack a um ping direto em %{ack_ms} ms nem por meio dos relays %{relays} em %{indirect_ms} ms",
+      "en_US" => "no ack to a direct ping in %{ack_ms} ms, nor through the relays %{relays} in %{indirect_ms} ms"
+    },
+    membership_source_suspicion_timeout: %{
+      "pt_BR" => "ainda suspeito depois de %{suspicion_ms} ms",
+      "en_US" => "still suspected after %{suspicion_ms} ms"
+    },
+    membership_source_gossip: %{
+      "pt_BR" => "pelo gossip de %{sender}",
+      "en_US" => "from the gossip of %{sender}"
+    },
     replica_floor_unmet: %{
       "pt_BR" =>
         "a visão de membership %{live} tem menos brokers que o piso de %{floor} réplica(s) de um segmento " <>
