@@ -154,6 +154,32 @@ defmodule Malachi.Cluster.MembershipServerTest do
            end)
   end
 
+  describe "a protocol period that runs late" do
+    test "is said, with how late it ran, and an on-time period says nothing" do
+      name = :"msl_late_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {MembershipServer, [name: name, peers: [], protocol_period: 50, late_period_ms: 200]},
+        id: name
+      )
+
+      on_time = capture_log(fn -> Process.sleep(300) end)
+      refute on_time =~ "ran"
+
+      late =
+        capture_log(fn ->
+          # held up the way a send to a full distribution buffer holds it: no message handled meanwhile
+          :ok = :sys.suspend(name)
+          Process.sleep(500)
+          :ok = :sys.resume(name)
+          Process.sleep(150)
+        end)
+
+      assert [_, ms] = Regex.run(~r/the membership protocol period ran (\d+) ms late \(limit 200 ms\)/, late)
+      assert String.to_integer(ms) >= 200
+    end
+  end
+
   describe "what a node says when a peer leaves or comes back to its live set" do
     # One server and two peers that never answer, with no protocol period of its own: the test drives
     # every probe and every gossip, so what is logged is exactly what the test caused.

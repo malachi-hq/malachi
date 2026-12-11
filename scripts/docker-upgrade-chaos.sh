@@ -406,8 +406,9 @@ node_eval() {
 
 node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
 
-# What node $1 says, from inside it, about the outage a wait is stuck on (see `outage_snapshot`): its SWIM live
-# set, each vnode of the ring with its ra members and leader as this node sees them, the vnodes it runs
+# What node $1 says, from inside it, about the outage a wait is stuck on (see `outage_snapshot`): what its
+# membership server is doing (status, mailbox length and stack, read first and without a call, since a server held
+# up there is one this snapshot exists to catch), its SWIM live set, each vnode of the ring with its ra members and leader as this node sees them, the vnodes it runs
 # coordinators for, each of its healers' mailbox length and current stack (a pass stuck in a call shows there),
 # the checker topic's routes, and the topic's active segments as each vnode's control plane holds them here.
 # The function runs on the node (an evaluated fun travels by value) and returns `{label, term}` pairs that the
@@ -425,7 +426,12 @@ snap = fn ->
   running = safe.(fn -> :sys.get_state(Malachi.LogVnodeCoordinatorManager, 2000).running end)
   healers = if is_map(running), do: (for {vn, sup} <- running, is_pid(sup), {Malachi.LogHealer, pid, _, _} <- Supervisor.which_children(sup), is_pid(pid), do: {vn, Process.info(pid, [:message_queue_len, :current_stacktrace])}), else: running
   segments = for {vn, _nodes} <- vnodes, is_atom(vn), do: {vn, safe.(fn -> Malachi.Cluster.MetadataServer.query({vn, node()}, fn m -> for {id, seg} <- m.segments, is_tuple(id) and is_tuple(elem(id, 0)) and elem(elem(id, 0), 0) == topic and seg.state == :active, do: {id, seg.replica_set} end) end)}
-  [alive_members: safe.(fn -> Malachi.Cluster.MembershipServer.alive_members(Malachi.LogMembership) end),
+  membership = case Process.whereis(Malachi.LogMembership) do
+    nil -> :not_running
+    pid -> Process.info(pid, [:status, :message_queue_len, :current_stacktrace])
+  end
+  [membership: membership,
+   alive_members: safe.(fn -> Malachi.Cluster.MembershipServer.alive_members(Malachi.LogMembership) end),
    vnodes: (for {vn, nodes} <- vnodes, do: {vn, nodes, if(is_atom(vn), do: safe.(fn -> :ra.members({vn, node()}, 2000) end))}),
    coordinators_running_for: (if is_map(running), do: Map.keys(running), else: running),
    healers: healers,

@@ -967,6 +967,20 @@ defmodule Malachi.I18n do
       "pt_BR" => "pelo gossip de %{sender}",
       "en_US" => "from the gossip of %{sender}"
     },
+    membership_period_late: %{
+      "pt_BR" =>
+        "o período de protocolo do membership rodou %{late_ms} ms atrasado (limite %{allowed_ms} ms): o servidor " <>
+          "ficou ocupado ou suspenso esse tempo e não respondeu ping nenhum",
+      "en_US" =>
+        "the membership protocol period ran %{late_ms} ms late (limit %{allowed_ms} ms): the server was busy or " <>
+          "suspended that long and answered no ping"
+    },
+    membership_stalled: %{
+      "pt_BR" =>
+        "%{watched} ficou preso (%{kind}, %{about}), %{suppressed} linha(s) suprimida(s) desde a última; pilha: %{stack}",
+      "en_US" =>
+        "%{watched} was held up (%{kind}, %{about}), %{suppressed} line(s) suppressed since the last; stack: %{stack}"
+    },
     segment_fenced: %{
       "pt_BR" => "segmento %{segment_id} cercado em %{end_offset} registro(s) a pedido de %{requester}",
       "en_US" => "segment %{segment_id} fenced at %{end_offset} record(s), asked by %{requester}"

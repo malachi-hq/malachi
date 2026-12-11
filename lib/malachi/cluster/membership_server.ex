@@ -48,6 +48,7 @@ defmodule Malachi.Cluster.MembershipServer do
   @default_ack_timeout 500
   @default_suspicion_timeout 3_000
   @default_indirect_fanout 3
+  @default_late_period_ms 1_000
 
   @doc """
   Starts a membership server.
@@ -62,6 +63,7 @@ defmodule Malachi.Cluster.MembershipServer do
     * `:protocol_period` / `:ack_timeout` / `:suspicion_timeout` - detector timings in ms.
     * `:indirect_timeout` - ms to wait for an indirect (relayed) ack (default `ack_timeout`).
     * `:indirect_fanout` - number of peers asked to relay a ping (default 3).
+    * `:late_period_ms` - how late a protocol period may run before this server says so (default 1000).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, gen_server_opts(opts))
@@ -168,6 +170,11 @@ defmodule Malachi.Cluster.MembershipServer do
       indirect_timeout: Keyword.get(opts, :indirect_timeout, ack_timeout),
       indirect_fanout: Keyword.get(opts, :indirect_fanout, @default_indirect_fanout),
       suspicion_timeout: Keyword.get(opts, :suspicion_timeout, @default_suspicion_timeout),
+      # When the next protocol period is due (monotonic ms), and how late it may run before this server
+      # says so. A period that runs late means this server was busy or suspended for that long, and so
+      # answered no ping either: its peers may have suspected it, and the timers it set fired late too.
+      period_due: nil,
+      late_period_ms: Keyword.get(opts, :late_period_ms, @default_late_period_ms),
       awaiting: MapSet.new(),
       # The relays asked to probe each target whose direct ping went unanswered (`start_indirect/2`), kept
       # until the target answers or is suspected, so the suspicion can say whom it went through.
@@ -179,7 +186,7 @@ defmodule Malachi.Cluster.MembershipServer do
       unexpected_shapes: MapSet.new()
     }
 
-    schedule_period(state)
+    state = schedule_period(state)
     send_joins(state)
     {:ok, state}
   end
@@ -289,9 +296,9 @@ defmodule Malachi.Cluster.MembershipServer do
 
   @impl true
   def handle_info(:protocol_period, state) do
+    report_late_period(state)
     state = ping_random_peer(state)
-    schedule_period(state)
-    {:noreply, state}
+    {:noreply, schedule_period(state)}
   end
 
   def handle_info({:ack_timeout, target}, state) do
@@ -544,7 +551,18 @@ defmodule Malachi.Cluster.MembershipServer do
 
   defp alive_peers(state), do: Membership.alive_members(state.view) -- [state.self]
 
-  defp schedule_period(state), do: Process.send_after(self(), :protocol_period, state.protocol_period)
+  defp schedule_period(state) do
+    Process.send_after(self(), :protocol_period, state.protocol_period)
+    %{state | period_due: System.monotonic_time(:millisecond) + state.protocol_period}
+  end
+
+  defp report_late_period(%{period_due: due, late_period_ms: allowed}) do
+    late = System.monotonic_time(:millisecond) - due
+
+    if late > allowed do
+      Logger.warning(I18n.t(:membership_period_late, late_ms: late, allowed_ms: allowed))
+    end
+  end
 
   # Fire-and-forget, and never crash this server if the destination is gone (an unregistered name
   # would otherwise raise): a missing peer just produces no ack, which the detector handles.
