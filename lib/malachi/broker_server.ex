@@ -1558,6 +1558,7 @@ defmodule Malachi.BrokerServer do
 
     case Broker.record_fence(state.broker, roll, end_offset, byte_size, System.system_time(:millisecond)) do
       {broker, :ok} ->
+        report_roll_seal(broker, roll)
         %{state | broker: broker}
 
       # The store is fenced and the metadata is not, as in `fence_and_seal/2`, and just as loud. While the
@@ -1581,6 +1582,28 @@ defmodule Malachi.BrokerServer do
   defp record_roll_fence(state, roll, {:error, reason}) do
     Logger.warning(I18n.t(:roll_fence_failed, segment_id: inspect(roll.segment_id), reason: inspect(reason)))
     %{state | broker: Broker.forget_fence(state.broker, roll)}
+  end
+
+  # Where the seal went and what the cache holds after it: a seal the control plane never took shows up later
+  # as a segment fenced under an active one, and this line says whether this frontend believed it recorded.
+  defp report_roll_seal(broker, roll) do
+    topic = elem(elem(roll.segment_id, 0), 0)
+
+    cached =
+      case DSRSM.get_segment(broker.dsrsm, topic, roll.segment_id) do
+        %{state: segment_state, length: length} -> {segment_state, length}
+        nil -> :not_cached
+      end
+
+    vnode =
+      case DSRSM.vnode_for(broker.dsrsm, topic) do
+        {:ok, vnode_id} -> vnode_id
+        _none -> :none
+      end
+
+    Logger.info(
+      I18n.t(:roll_seal_recorded, segment_id: inspect(roll.segment_id), vnode: inspect(vnode), cached: inspect(cached))
+    )
   end
 
   # A dispatch refused by a sealed segment. One that went out behind this frontend's own fence is this

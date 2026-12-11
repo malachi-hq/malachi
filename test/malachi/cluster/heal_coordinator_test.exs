@@ -775,7 +775,8 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       log = ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
 
       assert Metadata.get_segment(source.(), segment_id).state == :sealed
-      assert log =~ "reconciled 1 segment"
+      # named by the healer that saw it, which says which view it judged by
+      assert log =~ "[node-wide] reconciled 1 segment"
       assert ReplicationServer.fenced_segments(ctx.b, [{segment_id, 0}]) == {:ok, %{}}
     end
 

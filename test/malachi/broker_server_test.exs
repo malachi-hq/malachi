@@ -622,6 +622,9 @@ defmodule Malachi.BrokerServerTest do
       assert length(Regex.scan(~r/roll of segment .*: fence sent to its primary/, log)) == 1
       assert log =~ "roll of segment #{inspect(segment_id)}: fence sent to its primary #{inspect(primary)}"
       assert log =~ "roll of segment #{inspect(segment_id)}: the fence answered 1 after #{sends} send(s)"
+      # and what the cache holds once the seal is recorded
+      assert log =~
+               ~r/roll of segment #{Regex.escape(inspect(segment_id))}: seal recorded through vnode \S+; the cache now says \{:sealed, 1\}/
     end
 
     test "a failed fence holds nothing", %{tmp_dir: directory} do

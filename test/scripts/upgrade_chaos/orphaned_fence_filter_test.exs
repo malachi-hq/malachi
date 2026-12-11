@@ -18,7 +18,11 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
     on_exit(fn -> I18n.set_locale(previous) end)
 
     reconciled =
-      I18n.t(:heal_orphaned_fence_reconciled, count: 1, segments: inspect([{{"chaos_upgrade_p3", 0}, 4}]))
+      I18n.t(:heal_orphaned_fence_reconciled,
+        label: ":malachi_log_vn_0",
+        count: 1,
+        segments: inspect([{{"chaos_upgrade_p3", 0}, 4}])
+      )
 
     unrecorded = I18n.t(:heal_orphaned_fence_unrecorded, count: 1, segments: inspect([{{"chaos_upgrade_p1", 2}, 7}]))
     seal_failed = I18n.t(:seal_record_failed, segment_id: inspect({{"chaos_upgrade_p3", 0}, 4}), reason: ":timeout")

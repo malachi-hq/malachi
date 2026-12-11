@@ -850,11 +850,11 @@ defmodule Malachi.I18n do
     },
     heal_orphaned_fence_reconciled: %{
       "pt_BR" =>
-        "%{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
+        "[%{label}] %{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
           "os chamava de ativos: %{segments}. Os ranges deles recusavam toda escrita até agora, então " <>
           "um seal de cerca que não persiste merece investigação a montante",
       "en_US" =>
-        "reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
+        "[%{label}] reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
           "them active: %{segments}. Their ranges were refusing every write until now, so a fence's " <>
           "seal failing to land is worth investigating upstream"
     },
@@ -996,6 +996,10 @@ defmodule Malachi.I18n do
     roll_fence_sent: %{
       "pt_BR" => "rolagem do segmento %{segment_id}: cerca enviada ao primário %{primary}",
       "en_US" => "roll of segment %{segment_id}: fence sent to its primary %{primary}"
+    },
+    roll_seal_recorded: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: selo gravado pelo vnode %{vnode}; o cache agora diz %{cached}",
+      "en_US" => "roll of segment %{segment_id}: seal recorded through vnode %{vnode}; the cache now says %{cached}"
     },
     roll_fence_answered: %{
       "pt_BR" => "rolagem do segmento %{segment_id}: a cerca respondeu %{end_offset} depois de %{sends} envio(s)",

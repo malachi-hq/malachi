@@ -557,12 +557,14 @@ defmodule Malachi.Cluster.HealCoordinator do
   # every orphan of that pass is reported as unrecorded, landed or not.
   defp report_orphans(orphans, state) do
     case PeriodicWorker.ask(state.metadata_source) do
-      {:ok, metadata} -> report_orphans_landed(orphans, metadata)
+      {:ok, metadata} -> report_orphans_landed(orphans, metadata, state.label)
       {:error, _reason} -> :ok
     end
   end
 
-  defp report_orphans_landed(orphans, metadata) do
+  # The label says which healer saw the orphan, and so which view it judged by: the node-wide healer reads this
+  # node's broker cache, a vnode's healer reads the vnode's control plane linearizably.
+  defp report_orphans_landed(orphans, metadata, label) do
     {landed, pending} = Enum.split_with(orphans, &sealed_now?(metadata, &1))
 
     if landed != [] do
@@ -570,6 +572,7 @@ defmodule Malachi.Cluster.HealCoordinator do
 
       Logger.warning(
         I18n.t(:heal_orphaned_fence_reconciled,
+          label: label,
           count: length(landed),
           segments: inspect(Enum.map(landed, &elem(&1, 1)))
         )
