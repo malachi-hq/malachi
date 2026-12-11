@@ -693,6 +693,7 @@ defmodule Malachi.Cluster.Scrubber do
 
     case answer do
       {:ok, ^to_offset, _bytes} ->
+        Logger.info(I18n.t(:scrub_rebuilt_sealed, segment_id: inspect(segment.id), end_offset: to_offset))
         :ok
 
       other ->

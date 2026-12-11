@@ -70,14 +70,15 @@ defmodule Malachi.Broker do
   A map of rolls rather than a set of range ids, because `record_seal/5` can fail (an ra timeout) after
   the cached segment is already gone, and the retry needs the segment id, its primary and its start
   offset. A set would lose them. `fence_sent_at` is when its fence was last sent (`fences_to_send/3`), in
-  monotonic milliseconds, or `nil` before the first send.
+  monotonic milliseconds, or `nil` before the first send, and `fence_sends` how many times it was.
   """
   @type roll :: %{
           range_id: Metadata.range_id(),
           segment_id: Metadata.segment_id(),
           primary: Metadata.broker(),
           start_offset: non_neg_integer(),
-          fence_sent_at: integer() | nil
+          fence_sent_at: integer() | nil,
+          fence_sends: non_neg_integer()
         }
 
   @typedoc "Appends/replicates a batch to a segment, returning the last offset stored."
@@ -1122,7 +1123,7 @@ defmodule Malachi.Broker do
     {broker, due} =
       Enum.reduce(broker.rolling, {broker, []}, fn {range_id, roll}, {acc, due} ->
         if roll.fence_sent_at == nil or now_ms - roll.fence_sent_at >= retry_after_ms do
-          sent = %{roll | fence_sent_at: now_ms}
+          sent = %{roll | fence_sent_at: now_ms, fence_sends: roll.fence_sends + 1}
           fencing = Map.put(acc.fencing, range_id, %{segment_id: roll.segment_id, sent_at: now_ms})
           {%{acc | rolling: Map.put(acc.rolling, range_id, sent), fencing: fencing}, [sent | due]}
         else
@@ -2390,7 +2391,8 @@ defmodule Malachi.Broker do
       segment_id: active.id,
       primary: primary(active),
       start_offset: active.start_offset,
-      fence_sent_at: nil
+      fence_sent_at: nil,
+      fence_sends: 0
     }
   end
 

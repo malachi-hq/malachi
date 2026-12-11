@@ -881,11 +881,36 @@ defmodule Malachi.Cluster.HealCoordinator do
   defp fence_answered(state, segment, answers) do
     if Failover.seal_quorum?(map_size(answers), segment.replica_set) do
       for {replica, _measured} <- answers,
-          fenced = probe_with(state.fence, replica, segment.id, segment.start_offset),
+          fenced = fence(state, replica, segment),
           into: %{},
           do: {replica, fenced}
     else
       answers
+    end
+  end
+
+  # One fence, said either way. A fence whose call did not answer in time may still land on the replica
+  # afterwards, closing it to writes under a segment this pass does not seal: that is an orphaned fence
+  # (`Malachi.Cluster.OrphanedFence`), and this line is what ties it to the pass.
+  defp fence(state, replica, segment) do
+    case probe_status(state.fence, replica, segment.id, segment.start_offset) do
+      {:ok, {end_offset, _sizes} = stats} ->
+        Logger.info(
+          I18n.t(:heal_fenced, segment_id: inspect(segment.id), replica: inspect(replica), end_offset: end_offset)
+        )
+
+        stats
+
+      {:error, reason} ->
+        Logger.warning(
+          I18n.t(:heal_fence_failed,
+            segment_id: inspect(segment.id),
+            replica: inspect(replica),
+            reason: inspect(reason)
+          )
+        )
+
+        nil
     end
   end
 

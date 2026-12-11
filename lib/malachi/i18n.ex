@@ -982,8 +982,36 @@ defmodule Malachi.I18n do
         "%{watched} was held up (%{kind}, %{about}), %{suppressed} line(s) suppressed since the last; stack: %{stack}"
     },
     segment_fenced: %{
-      "pt_BR" => "segmento %{segment_id} cercado em %{end_offset} registro(s) a pedido de %{requester}",
-      "en_US" => "segment %{segment_id} fenced at %{end_offset} record(s), asked by %{requester}"
+      "pt_BR" => "segmento %{segment_id} cercado em %{end_offset} registro(s) a pedido de %{requester} via %{via}",
+      "en_US" => "segment %{segment_id} fenced at %{end_offset} record(s), asked by %{requester} via %{via}"
+    },
+    roll_fence_sent: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: cerca enviada ao primário %{primary}",
+      "en_US" => "roll of segment %{segment_id}: fence sent to its primary %{primary}"
+    },
+    roll_fence_answered: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: a cerca respondeu %{end_offset} depois de %{sends} envio(s)",
+      "en_US" => "roll of segment %{segment_id}: the fence answered %{end_offset} after %{sends} send(s)"
+    },
+    heal_fenced: %{
+      "pt_BR" => "failover cercou o segmento %{segment_id} em %{replica}: %{end_offset} registro(s)",
+      "en_US" => "failover fenced segment %{segment_id} on %{replica} at %{end_offset} record(s)"
+    },
+    heal_fence_failed: %{
+      "pt_BR" =>
+        "o fence de failover do segmento %{segment_id} em %{replica} não respondeu: %{reason}; " <>
+          "ele ainda pode pousar depois, e a resposta não conta para o selo",
+      "en_US" =>
+        "the failover fence of segment %{segment_id} on %{replica} did not answer: %{reason}; it may still " <>
+          "land later, and the answer does not count toward the seal"
+    },
+    split_merge_fenced: %{
+      "pt_BR" => "split ou merge cercou o segmento %{segment_id} em %{end_offset} registro(s)",
+      "en_US" => "a split or merge fenced segment %{segment_id} at %{end_offset} record(s)"
+    },
+    scrub_rebuilt_sealed: %{
+      "pt_BR" => "o scrubber cercou a cópia reconstruída do segmento %{segment_id} em %{end_offset} registro(s)",
+      "en_US" => "the scrubber fenced the rebuilt copy of segment %{segment_id} at %{end_offset} record(s)"
     },
     roll_fence_unrecorded: %{
       "pt_BR" =>

@@ -596,6 +596,34 @@ defmodule Malachi.BrokerServerTest do
       assert elapsed_us < 500_000
     end
 
+    test "a roll says when its fence first goes and what it answered, and a resend says nothing", %{tmp_dir: directory} do
+      one_record = Record.encoded_size(record("v0", "k0"))
+      primary = start_unfenceable(:say_fence, fence: :hold)
+      {server, _root_id} = with_topic(directory, brokers: [primary], segment_max_bytes: one_record)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:ok, _} = BrokerServer.produce(server, "events", [record("v0", "k0")])
+          # held past a retry window, then the periodic pass sends the fence again
+          Process.sleep(1_100)
+          send(server, :reconcile)
+
+          wait_until!(fn ->
+            match?([%{fence_sends: 2}], Broker.due_rolls(:sys.get_state(server).broker))
+          end)
+
+          [roll] = Broker.due_rolls(:sys.get_state(server).broker)
+          send(server, {:seal_result, {:roll_fence, roll}, {:ok, 1, 7}})
+          wait_until!(fn -> Broker.due_rolls(:sys.get_state(server).broker) == [] end)
+          send(self(), {:sends, roll.fence_sends, roll.segment_id})
+        end)
+
+      assert_received {:sends, sends, segment_id}
+      assert length(Regex.scan(~r/roll of segment .*: fence sent to its primary/, log)) == 1
+      assert log =~ "roll of segment #{inspect(segment_id)}: fence sent to its primary #{inspect(primary)}"
+      assert log =~ "roll of segment #{inspect(segment_id)}: the fence answered 1 after #{sends} send(s)"
+    end
+
     test "a failed fence holds nothing", %{tmp_dir: directory} do
       # A fence that answers with an error leaves the segment open, so a produce refused meanwhile was not
       # refused by it: nothing is held, and the roll stays owed.
@@ -741,7 +769,12 @@ defmodule Malachi.BrokerServerTest do
       replication = BrokerServer.replication_ref(server)
       [segment] = BrokerServer.metadata(server) |> Metadata.segments_of_range(root_id)
 
-      assert {:ok, _left, _right} = BrokerServer.split_range(server, root_id)
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:ok, _left, _right} = BrokerServer.split_range(server, root_id)
+        end)
+
+      assert log =~ "a split or merge fenced segment #{inspect(segment.id)} at 1 record(s)"
 
       # Fenced before either child existed: a node that has not seen the split can no longer get a
       # record into the parent, which is the write half of the split gap.

@@ -478,8 +478,9 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
           probe_timeout: 500
         )
 
-      HealCoordinator.heal_now(coordinator)
+      log = ExUnit.CaptureLog.capture_log([level: :info], fn -> HealCoordinator.heal_now(coordinator) end)
 
+      assert log =~ "failover fenced segment #{inspect(segment_id)} on #{inspect(primary)} at 2 record(s)"
       sealed = Metadata.get_segment(source.(), segment_id)
       assert sealed.state == :sealed
       assert sealed.length == 2
@@ -506,6 +507,37 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert log =~ "1 of 3 replicas answered, and 2 are needed"
       assert Metadata.get_segment(source.(), segment_id).state == :active
       assert ReplicationServer.fenced_segments(primary, [{segment_id, 0}]) == {:ok, %{}}
+    end
+  end
+
+  describe "a failover fence that does not answer" do
+    test "is said with the replica and the reason, and its answer does not count toward the seal" do
+      b = start_broker()
+      c = start_broker()
+      {metadata, segment_id} = active_segment([:gone, b, c], [b, c], ["x"])
+      {source, apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [b, c] end,
+          metadata_source: source,
+          apply_command: apply,
+          fence: fn
+            ^b, _segment, _base -> {:error, :unreachable}
+            _replica, _segment, _base -> {1, 0}
+          end,
+          probe_timeout: 500
+        )
+
+      log = ExUnit.CaptureLog.capture_log([level: :info], fn -> HealCoordinator.heal_now(coordinator) end)
+
+      assert log =~
+               "the failover fence of segment #{inspect(segment_id)} on #{inspect(b)} did not answer: :unreachable; " <>
+                 "it may still land later"
+
+      assert log =~ "failover fenced segment #{inspect(segment_id)} on #{inspect(c)} at 1 record(s)"
+      # one fence answer of three replicas is below the seal quorum of two
+      assert Metadata.get_segment(source.(), segment_id).state == :active
     end
   end
 

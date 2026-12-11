@@ -1486,6 +1486,8 @@ defmodule Malachi.BrokerServer do
   defp fence_and_seal(state, roll) do
     case ReplicationServer.seal(roll.primary, roll.segment_id, roll.start_offset, state.fence_timeout) do
       {:ok, end_offset, byte_size} ->
+        Logger.info(I18n.t(:split_merge_fenced, segment_id: inspect(roll.segment_id), end_offset: end_offset))
+
         case Broker.record_seal(state.broker, roll, end_offset, byte_size, System.system_time(:millisecond)) do
           {broker, :ok} ->
             {:ok, %{state | broker: broker}}
@@ -1520,6 +1522,12 @@ defmodule Malachi.BrokerServer do
     {broker, rolls} = Broker.fences_to_send(state.broker, now_ms(), @roll_fence_retry_ms)
 
     for roll <- rolls do
+      # The first send only: a fence goes again every retry window while its primary is silent, which is
+      # exactly when a line per send would flood the log. The answer says how many sends it took.
+      if roll.fence_sends == 1 do
+        Logger.info(I18n.t(:roll_fence_sent, segment_id: inspect(roll.segment_id), primary: inspect(roll.primary)))
+      end
+
       ReplicationServer.seal_async(roll.primary, roll.segment_id, roll.start_offset, self(), {:roll_fence, roll})
     end
 
@@ -1527,6 +1535,14 @@ defmodule Malachi.BrokerServer do
   end
 
   defp record_roll_fence(state, roll, {:ok, end_offset, byte_size}) do
+    Logger.info(
+      I18n.t(:roll_fence_answered,
+        segment_id: inspect(roll.segment_id),
+        end_offset: end_offset,
+        sends: roll.fence_sends
+      )
+    )
+
     case Broker.record_fence(state.broker, roll, end_offset, byte_size, System.system_time(:millisecond)) do
       {broker, :ok} ->
         %{state | broker: broker}
