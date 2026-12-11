@@ -16,6 +16,29 @@ defmodule UpgradeChaos.FailingStepTest do
       assert output =~ "FAIL: no produce was acknowledged through the refused rollback of node 3 (quorum on 2/3)"
     end
 
+    test "a stalled outage gets a snapshot of every node, kept with the evidence", ctx do
+      # The stub's sleep does not move the clock, so a threshold of 0 is what makes the stall cross it.
+      env = [{"STUB_STALL_ON_REFUSED_ROLLBACK", "1"}, {"PROGRESS_TIMEOUT_S", "2"}, {"OUTAGE_SNAPSHOT_AFTER_S", "0"}]
+      assert {output, 1} = run_drill(ctx, env)
+      assert output =~ "snapshot of the survivors taken in the background (snapshots.log)"
+
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*", "*-outage-snapshots"]))
+      snapshots = File.read!(Path.join(dir, "snapshots.log"))
+      assert snapshots =~ "== the refused rollback of node 3 (quorum on 2/3)"
+      for n <- 1..3, do: assert(snapshots =~ "-- malachi#{n} --")
+      assert snapshots =~ ~s(alive_members: [{Malachi.LogMembership, :"malachi@malachi1"}])
+
+      # What each node is asked is Elixir that parses, run on that node with its own short name.
+      for n <- 1..3 do
+        asked = File.read!(ctx.log <> ".snapshot.#{n}")
+        assert asked =~ "--sname chaossnap#{n}x"
+        [_, expr] = Regex.run(~r/-e '(.*)'\n?\z/s, asked)
+        assert {:ok, _quoted} = Code.string_to_quoted(expr), expr
+        assert expr =~ "String.to_atom(~s(malachi@malachi#{n}))"
+        assert expr =~ "topic = ~s(chaos_upgrade_p3)"
+      end
+    end
+
     test "fails when no produce is acknowledged through the split", ctx do
       assert {output, 1} = run_drill(ctx, [{"STUB_STALL_ON_SPLIT", "1"}, {"PROGRESS_TIMEOUT_S", "4"}])
       assert output =~ "FAIL: no produce was acknowledged through the split"

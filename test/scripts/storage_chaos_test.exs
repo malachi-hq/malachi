@@ -233,7 +233,14 @@ defmodule StorageChaosTest do
       assert output =~ "FAIL: rotted sealed copy was not repaired by the integrity scrub"
 
       assert %{"evidence_dir" => evidence} = result(ctx)
-      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair"]
+      # the drill's own captures first, then each checker window's log, kept by `finish`
+      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair", "03-checker-logs"]
+
+      assert File.ls!(Path.join(evidence, "03-checker-logs")) |> Enum.sort() == [
+               "checker-phase1.log",
+               "checker-phase2.log"
+             ]
+
       assert File.read!(Path.join([evidence, "01-repair", "copies.txt"])) =~ "COPIES verdict=behind"
       assert File.dir?(Path.join([evidence, "01-repair", "malachi-cluster-2"]))
 
@@ -247,7 +254,7 @@ defmodule StorageChaosTest do
       assert {_output, 1} = run_drill(ctx, [{"STUB_REPAIR", "never"}, {"STUB_COPIES", "content"}])
 
       assert %{"evidence_dir" => evidence} = result(ctx)
-      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair", "03-invariant-4"]
+      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair", "03-invariant-4", "04-checker-logs"]
       assert File.read!(Path.join([evidence, "01-repair", "copies.txt"])) =~ "COPIES verdict=behind"
       assert File.read!(Path.join([evidence, "03-invariant-4", "copies.txt"])) =~ "COPIES verdict=content"
 
@@ -353,6 +360,7 @@ defmodule StorageChaosTest do
       {"CHAOS_RESULT_FILE", ctx.result},
       # Nothing from the environment running the tests may leak into the drill.
       {"STORAGE_CHAOS_NEGATIVE_CONTROL", nil},
+      {"CHAOS_KEEP_EVIDENCE", nil},
       {"CHECKER_WINDOW_S", nil},
       {"FULL_WINDOW_S", nil},
       {"MALACHI_SEGMENT_PREALLOC_BYTES", nil}

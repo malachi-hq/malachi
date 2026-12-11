@@ -22,7 +22,9 @@
  * `not_primary` or `sealed` is routing too, with no event: the broker answers those only for an append it
  * stored nothing of, so once the stream drains its records go back to the front of their range's buffer, in
  * the order they were sent, and out on the stream the routes name next, the range counted as redirected
- * (`Links.redirected`). An open refused `moved`, `stale_routes`, `not_owner`
+ * (`Links.redirected`). So is `insufficient_replicas`, the broker refusing to open the range's next segment
+ * while its membership view holds too few brokers: an append or an open refused that is sent again the same
+ * way, but only after a fixed backoff. An open refused `moved`, `stale_routes`, `not_owner`
  * or `migrating` reads the routes again and opens where they say, backing off once it has been redirected
  * 5 times in a row; routes that name a range's primary with no address are a redirect too, read again
  * after a backoff, and the range's records wait in its buffer meanwhile rather than fail.
@@ -49,7 +51,11 @@ const OPEN_TIMEOUT_MS = 30000;
 const SEQUENCE_BREAKS = new Set(['sequence_gap', 'sequence_repeat']);
 // The errors with which a broker refuses an append it stored nothing of because the range is written
 // elsewhere now: routing, sent again, not a failure (see the comment at the top).
-const ROUTING_REFUSALS = new Set(['not_primary', 'sealed']);
+// Plus `insufficient_replicas`, a refusal to open the range's next segment while the broker's membership view
+// is too small for one: it stored nothing either and the routes do not change, so it is sent again the same
+// way after a fixed backoff (`Links.unadvertised`), the time a view takes to catch up, rather than at once.
+const VIEW_REFUSALS = new Set(['insufficient_replicas']);
+const ROUTING_REFUSALS = new Set(['not_primary', 'sealed', ...VIEW_REFUSALS]);
 
 const monoUs = () => Number(process.hrtime.bigint() / 1000n);
 const laneKey = (topic, range) => `${topic}\u0000${range}`;
@@ -550,6 +556,10 @@ class Producer {
       this.links.router.forget(lane.topic);
       return this._dropped(opening.address, client, now);
     }
+    if (VIEW_REFUSALS.has(err.message)) {
+      this.links.unadvertised(lane.topic, lane, now);
+      return this._flush(now);
+    }
     if (isRedirect(err.message)) {
       this.links.redirected(lane.topic, lane, now);
       return this._flush(now);
@@ -618,6 +628,7 @@ class Producer {
   _acked(stream, ack) {
     const rerouted = ack.errors.filter((e) => ROUTING_REFUSALS.has(e.reason)).map((e) => e.sequence);
     for (const seq of rerouted) stream.rerouted.add(seq);
+    if (ack.errors.some((e) => VIEW_REFUSALS.has(e.reason))) stream.viewRefused = true;
     stream.rejected += rerouted.length;
     const ends = rerouted.length > 0 || ack.errors.some((e) => SEQUENCE_BREAKS.has(e.reason));
     const errors = new Map(
@@ -663,7 +674,10 @@ class Producer {
     const lane = this.lanes.get(stream.lane) || newLane(topic, range);
     this.lanes.set(stream.lane, lane);
     for (const [, sent] of [...stream.inflight.entries()].sort(([a], [b]) => b - a)) this._unsend(lane, sent.entries);
-    if (stream.rerouted.size > 0) this.links.redirected(topic, lane, monoMs());
+    if (stream.rerouted.size === 0) return;
+    // a refusal that waits on a membership view waits a fixed backoff even the first time
+    if (stream.viewRefused) this.links.unadvertised(topic, lane, monoMs());
+    else this.links.redirected(topic, lane, monoMs());
   }
 
   // Whether `topic` is changing shape, so none of its ranges opens a stream or sends an append: a stream

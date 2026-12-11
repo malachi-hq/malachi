@@ -244,7 +244,17 @@ check and a comparison of every Raft group across its members at equal applied i
 searching the saved log of every container it replaced for a crash report, and any crash fails the run.
 The one exception is a crash an OLD build is known to have, listed in the drill's `OLD_KNOWN_CRASHES` with
 the change that fixed it: certifying NEW cannot wait on fixing a release already shipped, but only a crash
-someone has read and named is excused, and it is still printed.
+someone has read and named is excused, and it is still printed. The same saved logs are searched for a
+segment a node fenced in its store while the control plane still called it active: a heal pass that
+reconciled one, or could not record its seal, means that segment's range refused every write until then.
+Either fails the run when a build of this tree logged it, once for the run with the number of distinct
+segments. A roll whose seal failed to record is only reported, since the fence is sent again, and so is
+anything a release logged.
+
+Every outage window prints which build each surviving node runs (`survivors: malachi1=NEW malachi2=OLD`),
+how long the stop took (`stopped in`), and how long the cluster went without an ack it could see, counted
+from the stop, with that wait in epoch seconds (`after 4s wait_start=... wait_end=...`). Each phase prints
+how much of its window it used.
 
 `OLD_PATCH` and `NEW_PATCH` apply one more patch to either tree. They exist for the runs that show the
 drill catches what it claims (revert a guard and watch it fail); a result recorded with either is marked
@@ -253,6 +263,8 @@ drill catches what it claims (revert a guard and watch it fail); a result record
 A run takes 40 to 55 minutes: the three checker windows alone are 29 (each phase waits out its window),
 on top of three image builds and fourteen node swaps. `PHASE1_WINDOW_S`, `PHASE2_WINDOW_S` and
 `PHASE3_WINDOW_S` size the windows; a phase that outlasts its window fails and names the one to raise.
+The workflow's `phase3_window_s` input raises the third for a batch of runs dispatched by hand, up to
+1080 seconds; such a run is not published.
 A run that cannot start (a patch that no longer applies, an image that does not build, another cluster
 already running) still writes its result, as failed, and removes the images it built.
 
@@ -295,3 +307,24 @@ the postmortem to the teardown once cost a full diagnosis round.
 
 Every check reports through `fail` rather than exiting, so a run always reaches its summary and you
 see every broken invariant in one pass instead of only the first.
+
+A failed run keeps what only its scratch directory held under `tmp/chaos/evidence/<time>-<commit>/`: the
+saved log of every container it replaced (`NN-node-logs`, with `index.txt` naming each step and
+`images.txt` its image) and the log of each checker window (`NN-checker-logs`). Set
+`CHAOS_KEEP_EVIDENCE=always` to keep them on a passing run too; the upgrade workflow does, and keeps the
+artifact 30 days, so a failure can be read against the passing runs before it. Never the run's cookie or
+distribution certificates.
+
+When an outage wait goes 25 seconds (`OUTAGE_SNAPSHOT_AFTER_S`) without an ack, the upgrade drill asks every
+node, in the background, what it sees: its membership live set, each vnode's ra members, the vnodes it runs
+coordinators for, its healers' mailboxes and stacks, the checker topic's routes and active segments. The answers
+go to `snapshots.log`, kept as `NN-outage-snapshots`. The wait's own verdict does not depend on them. While a
+broker is missing, each node's healer also logs one line per pass saying what it saw and sealed.
+
+A checker log has a `PRODUCE` line every ten seconds: values handed out and acknowledged, what routing did
+(`routing=`, with `redirects_by` counting each redirect under the refusal that caused it, `sealed` and
+`not_primary` included, which the producer otherwise resends silently), the records refused since the line
+before by reason (`refused=`) and in all, and the time in epoch seconds (`at_epoch=`). The last line adds
+when the window began and was due to end (`started_epoch=`, `deadline_epoch=`). Lined up against an
+outage's `wait_start` and `wait_end`, they say whether the checker was producing for the whole wait and
+what it was told while it waited.

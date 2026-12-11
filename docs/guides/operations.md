@@ -96,6 +96,15 @@ Worth alerting on:
 - **`malachi_domain_violations`**: segments that cannot meet their placement spread requirement. Non-zero
   means replicas are concentrating where they should not be, which is a real availability risk that is
   otherwise silent.
+- **`malachi_segments_refused_insufficient_replicas_total`**: new segments a node refused to open because
+  its membership view held fewer brokers than the acknowledgement quorum of the effective replication
+  factor (`min(replication factor, configured brokers)`, from 3 up: 2 of 3, 3 of 5). Placed on what such a
+  view holds, a segment could end up on a single broker, and the next stop of that broker would leave its
+  range with no replica to seal it on. Each refusal stored nothing and is answered `insufficient_replicas`,
+  which the load generators send again after a short backoff. A few during a node stop are the window a
+  view takes to catch up; a count that keeps growing means a node's view is stuck below the floor, which
+  the `membership view ... holds fewer brokers than a new segment's floor` warning names. With an
+  effective factor of 1 or 2 there is no floor and a smaller set stays allowed.
 - **`malachi_storage_integrity_failures_total{reason}`**: a stored segment failed checksum verification.
   Non-zero means data at rest is damaged on that node, and the condition is otherwise invisible: a
   damaged copy serves short reads with no error, so a consumer either stalls at the damaged offset or

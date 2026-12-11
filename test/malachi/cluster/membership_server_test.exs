@@ -151,6 +151,162 @@ defmodule Malachi.Cluster.MembershipServerTest do
            end)
   end
 
+  describe "a peer whose distribution buffer is full" do
+    test "is sent to without ever suspending this server, and the dropped messages are said once a period" do
+      name = :"msl_nosuspend_#{System.unique_integer([:positive])}"
+      test_pid = self()
+
+      # The send of a full buffer: what `:erlang.send/3` answers under `:nosuspend` instead of suspending.
+      send_fun = fn dest, message, options ->
+        send(test_pid, {:sent, dest, message, options})
+        :nosuspend
+      end
+
+      start_supervised!(
+        {MembershipServer, [name: name, peers: [:msl_full_peer], protocol_period: 100, send: send_fun]},
+        id: name
+      )
+
+      log =
+        capture_log(fn ->
+          assert_receive {:sent, :msl_full_peer, {:"$gen_cast", {:join, ^name, _payload}}, [:nosuspend]}
+          assert_receive {:sent, :msl_full_peer, {:"$gen_cast", {:ping, ^name, _payload}}, [:nosuspend]}, 1_000
+          Process.sleep(250)
+        end)
+
+      assert [_, dropped] = Regex.run(~r/membership dropped (\d+) message\(s\) in the last period/, log)
+      assert String.to_integer(dropped) >= 1
+      # still answering: a suspended server would not
+      assert is_list(MembershipServer.alive_members(name))
+    end
+
+    test "a send that goes through, or a destination that is gone, drops nothing and says nothing" do
+      name = :"msl_sent_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {MembershipServer, [name: name, peers: [:msl_nobody_registered], protocol_period: 50]},
+        id: name
+      )
+
+      log = capture_log(fn -> Process.sleep(300) end)
+      refute log =~ "dropped"
+      assert Process.alive?(Process.whereis(name))
+    end
+  end
+
+  describe "a protocol period that runs late" do
+    test "is said, with how late it ran, and an on-time period says nothing" do
+      name = :"msl_late_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {MembershipServer, [name: name, peers: [], protocol_period: 50, late_period_ms: 200]},
+        id: name
+      )
+
+      on_time = capture_log(fn -> Process.sleep(300) end)
+      refute on_time =~ "ran"
+
+      late =
+        capture_log(fn ->
+          # held up the way a send to a full distribution buffer holds it: no message handled meanwhile
+          :ok = :sys.suspend(name)
+          Process.sleep(500)
+          :ok = :sys.resume(name)
+          Process.sleep(150)
+        end)
+
+      assert [_, ms] = Regex.run(~r/the membership protocol period ran (\d+) ms late \(limit 200 ms\)/, late)
+      assert String.to_integer(ms) >= 200
+    end
+  end
+
+  describe "what a node says when a peer leaves or comes back to its live set" do
+    # One server and two peers that never answer, with no protocol period of its own: the test drives
+    # every probe and every gossip, so what is logged is exactly what the test caused.
+    defp quiet_node do
+      suffix = System.unique_integer([:positive])
+      {node, target, relay} = {:"msl_#{suffix}", :"msl_target_#{suffix}", :"msl_relay_#{suffix}"}
+
+      start_supervised!(
+        {MembershipServer,
+         [name: node, peers: [target, relay], protocol_period: 3_600_000, ack_timeout: 15, suspicion_timeout: 90]},
+        id: node
+      )
+
+      {node, target, relay}
+    end
+
+    defp status(node, member), do: Membership.status(MembershipServer.view(node), member)
+
+    # Suspects `target` through this node's own probe: its direct ping and the relayed one unanswered.
+    defp probe_unanswered(node, target) do
+      :sys.replace_state(node, &%{&1 | awaiting: MapSet.put(&1.awaiting, target)})
+      send(node, {:ack_timeout, target})
+    end
+
+    test "its own probe: the direct ping and the relays it asked, then dead once the suspicion runs out" do
+      {node, target, relay} = quiet_node()
+
+      log =
+        capture_log([level: :info], fn ->
+          probe_unanswered(node, target)
+          assert eventually(fn -> status(node, target) == :dead end)
+        end)
+
+      assert log =~
+               "membership: #{inspect(target)} left this node's live set as suspect (incarnation 0): " <>
+                 "no ack to a direct ping in 15 ms, nor through the relays #{inspect([relay])} in 15 ms"
+
+      assert log =~
+               "membership: #{inspect(target)} left this node's live set as dead (incarnation 0): " <>
+                 "still suspected after 90 ms"
+
+      refute log =~ inspect(relay) <> " left"
+    end
+
+    test "a peer's gossip, named as its source, and the return with how long the peer was out" do
+      {node, target, relay} = quiet_node()
+
+      log =
+        capture_log([level: :info], fn ->
+          GenServer.cast(node, {:ping, relay, [{target, :suspect, 0, %{}}]})
+          assert eventually(fn -> status(node, target) == :suspect end)
+          GenServer.cast(node, {:ping, target, [{target, :alive, 1, %{}}]})
+          assert eventually(fn -> status(node, target) == :alive end)
+        end)
+
+      assert log =~
+               "membership: #{inspect(target)} left this node's live set as suspect (incarnation 0): " <>
+                 "from the gossip of #{inspect(relay)}"
+
+      assert [_, down_ms] =
+               Regex.run(
+                 ~r/membership: #{Regex.escape(inspect(target))} is back in this node's live set after (\d+) ms out \(incarnation 1\): from the gossip of #{Regex.escape(inspect(target))}/,
+                 log
+               )
+
+      assert String.to_integer(down_ms) >= 0
+    end
+
+    test "nothing for a message that changes no status, a refuted suspicion of itself, or a join" do
+      {node, target, relay} = quiet_node()
+
+      log =
+        capture_log([level: :info], fn ->
+          # an answered ping: the peer is alive and stays so
+          GenServer.cast(node, {:ack, target, [{target, :alive, 0, %{}}]})
+          # a peer suspects this node: it refutes, raising its own incarnation
+          GenServer.cast(node, {:ping, relay, [{node, :suspect, 0, %{}}]})
+          assert eventually(fn -> Membership.incarnation(MembershipServer.view(node), node) >= 1 end)
+          # a member this node did not know joins
+          GenServer.cast(node, {:join, :msl_newcomer, []})
+          assert eventually(fn -> status(node, :msl_newcomer) == :alive end)
+        end)
+
+      refute log =~ "membership:"
+    end
+  end
+
   describe "the incarnation reservation" do
     test "starts at the reserved incarnation rather than at the first-boot default" do
       a = :"msinc_#{System.unique_integer([:positive])}"

@@ -39,7 +39,8 @@
 # Invariants: every write acknowledged in each phase is readable (one checker window and one topic per
 # phase), every Raft group holds the same state on every member at the end of each phase, availability holds
 # through every node swap (`roll_node`), no process crashed except an OLD one in a way that release is known to
-# (check_no_crash, OLD_KNOWN_CRASHES), and a clean produce passes at the end.
+# (check_no_crash, OLD_KNOWN_CRASHES), no build of this tree left a fenced segment unsealed
+# (check_no_orphaned_fence), and a clean produce passes at the end.
 #
 # Knobs: OLD_REF (a release at 0.14.2 or later, 0.16.1 for a sharded run, which no release is before the first
 # with the fix for #136, and one that serves the stream keys); OLD_PATCH and NEW_PATCH, an extra
@@ -377,16 +378,18 @@ begin_phase() {
   PHASE_STARTED=$(date +%s)
   CHAOS_TOPIC="chaos_upgrade_p$1"
   rm -f "$WORK/acked.log"
-  start_checker "$2"
+  start_checker "$2" "p$1"
   start_traffic "$2"
   sleep 10
 }
 
 # Closes the phase's window and checks its invariants. A phase whose steps outlasted its window measured
 # availability against a checker that had stopped, so that is a failure of its own, named, rather than a
-# stuck count blamed on the cluster.
+# stuck count blamed on the cluster. How long the phase took is printed either way: the slack left in a
+# window is what says whether it can take a few more outage waits.
 end_phase() {
   elapsed=$(($(date +%s) - PHASE_STARTED))
+  echo "phase $PHASE took ${elapsed}s of its ${PHASE_WINDOW_S}s window"
   [ "$elapsed" -lt "$PHASE_WINDOW_S" ] ||
     fail "phase $PHASE took ${elapsed}s, past its ${PHASE_WINDOW_S}s checker window; raise PHASE${PHASE}_WINDOW_S"
   close_window
@@ -402,6 +405,53 @@ node_eval() {
 }
 
 node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
+
+# What node $1 says, from inside it, about the outage a wait is stuck on (see `outage_snapshot`): what its
+# membership server is doing (status, mailbox length and stack, read first and without a call, since a server held
+# up there is one this snapshot exists to catch), its SWIM live set, each vnode of the ring with its ra members and leader as this node sees them, the vnodes it runs
+# coordinators for, each of its healers' mailbox length and current stack (a pass stuck in a call shows there),
+# the checker topic's routes, and the topic's active segments as each vnode's control plane holds them here.
+# The function runs on the node (an evaluated fun travels by value) and returns `{label, term}` pairs that the
+# evaluating VM prints. Its own short name, so a stuck VM does not block the next, and bounded where `timeout`
+# exists (the CI runner); every remote call has its own timeout. A node that is down answers with docker's error,
+# which is itself what the snapshot needs to say.
+snapshot_node() {
+  snap_expr="n = $(node_atom "$1"); topic = ~s($CHAOS_TOPIC)
+safe = fn f -> try do f.() catch kind, why -> {:error, {kind, why}} end end
+snap = fn ->
+  vnodes = case Malachi.Application.current_vnodes() do
+    {:ok, v} -> for {vn, _token, nodes} <- v, do: {vn, nodes}
+    other -> [{:placement_unreadable, other}]
+  end
+  running = safe.(fn -> :sys.get_state(Malachi.LogVnodeCoordinatorManager, 2000).running end)
+  healers = if is_map(running), do: (for {vn, sup} <- running, is_pid(sup), {Malachi.LogHealer, pid, _, _} <- Supervisor.which_children(sup), is_pid(pid), do: {vn, Process.info(pid, [:message_queue_len, :current_stacktrace])}), else: running
+  segments = for {vn, _nodes} <- vnodes, is_atom(vn), do: {vn, safe.(fn -> Malachi.Cluster.MetadataServer.query({vn, node()}, fn m -> for {id, seg} <- m.segments, is_tuple(id) and is_tuple(elem(id, 0)) and elem(elem(id, 0), 0) == topic and seg.state == :active, do: {id, seg.replica_set} end) end)}
+  membership = case Process.whereis(Malachi.LogMembership) do
+    nil -> :not_running
+    pid -> Process.info(pid, [:status, :message_queue_len, :current_stacktrace])
+  end
+  [membership: membership,
+   alive_members: safe.(fn -> Malachi.Cluster.MembershipServer.alive_members(Malachi.LogMembership) end),
+   vnodes: (for {vn, nodes} <- vnodes, do: {vn, nodes, if(is_atom(vn), do: safe.(fn -> :ra.members({vn, node()}, 2000) end))}),
+   coordinators_running_for: (if is_map(running), do: Map.keys(running), else: running),
+   healers: healers,
+   routes: safe.(fn -> Malachi.Routing.read_topic_routes(topic) end),
+   active_segments: segments]
+end
+case :rpc.call(n, :erlang, :apply, [snap, []], 15_000) do
+  pairs when is_list(pairs) -> for {label, term} <- pairs, do: IO.inspect(term, label: label, limit: 50, printable_limit: 400)
+  other -> IO.inspect(other, label: :snapshot_failed)
+end"
+  if command -v timeout >/dev/null 2>&1; then set -- "$1" timeout 20; else set -- "$1"; fi
+  echo "-- malachi$1 --"
+  "${@:2}" docker exec "malachi-cluster-$1" sh -c "cd /app && elixir --sname chaossnap$1x$$ --cookie \"\$MALACHI_COOKIE\" -e '$snap_expr'" 2>&1
+}
+
+# `require_progress`'s hook (chaos_lib.sh): every node, the stopped one included, so the snapshot says which
+# one did not answer rather than trusting the drill's idea of which is down.
+outage_snapshot() {
+  for n in 1 2 3; do snapshot_node "$n"; done
+}
 
 # Sends the canary command {:canary_note, topic, $2} through node $1's broker and prints the reply.
 canary_note() {
@@ -564,6 +614,7 @@ refused_rollback() {
     fail "node 3's data directory changed across the refused start"
   fi
 
+  print_survivors malachi3
   require_progress "$before" "the refused rollback of node 3 (quorum on 2/3)"
   if serves_through malachi1,malachi2; then
     echo "nodes 1 and 2 serve a clean produce while node 3 is down"
@@ -621,6 +672,13 @@ without_known_crashes() {
   ' "$1"
 }
 
+# Whether image $1 (a line of `images.txt`) is a build of this tree: NEW always, OLD too when OLD is the working
+# tree (OLD_FROM_TREE), and DATA never. What a build of this tree logs is what the drill certifies; a release's
+# known faults are only reported.
+built_from_tree() {
+  [ "$1" != "${DATA_IMAGE:-}" ] && { [ -n "$OLD_FROM_TREE" ] || [ "$1" != "$OLD_IMAGE" ]; }
+}
+
 check_no_crash() {
   say "invariant: no process crashed on a message it did not know"
   for n in 1 2 3; do capture_logs "malachi-cluster-$n" "end of the drill"; done
@@ -630,7 +688,7 @@ check_no_crash() {
     seq=$(basename "$f" | cut -d- -f1)
     image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
     # The known crashes are a release's: OLD's when OLD is one, and DATA's. A build of this tree excuses none.
-    if [ "$image" != "${DATA_IMAGE:-}" ] && { [ -n "$OLD_FROM_TREE" ] || [ "$image" != "$OLD_IMAGE" ]; }; then
+    if built_from_tree "$image"; then
       checked=$(cat "$f")
     elif ! checked=$(without_known_crashes "$f"); then
       fail "OLD_KNOWN_CRASHES holds an entry that matches an empty line or one awk cannot read as a regular expression"
@@ -651,6 +709,49 @@ check_no_crash() {
     echo "no crash report the certification counts in any of the $(grep -c . "$WORK/logs/index.txt") saved container logs"
   else
     fail "a process crashed during the upgrade (see the logs above)"
+  fi
+}
+
+# Invariant: no build of this tree left a segment fenced in its store while the control plane still called it
+# active (`ORPHANED_FENCE` in chaos_lib.sh). Its range refuses every write until a heal pass reconciles it, so
+# a drill that only measures acks can pass through one when the outage happens to fall between two checks.
+# Read from the logs check_no_crash captured at the end, so it runs after it. One failure for the run, counting
+# distinct segments: the same container's log can be captured twice. What only a release logged, and a roll's
+# seal that failed to record (the fence is sent again), are reported without failing.
+check_no_orphaned_fence() {
+  say "invariant: no fenced segment was left unsealed"
+  orphaned_files=0
+  orphaned_segments=""
+  reported=0
+  for f in "$WORK/logs/"*.log; do
+    [ -f "$f" ] || continue
+    seq=$(basename "$f" | cut -d- -f1)
+    image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
+    step=$(awk -v s="$seq" '$1 == s {$1 = ""; $2 = ""; sub(/^ +/, ""); print}' "$WORK/logs/index.txt" 2>/dev/null)
+    lines=$(grep -E "$ORPHANED_FENCE" "$f")
+    if [ -n "$lines" ] && built_from_tree "$image"; then
+      orphaned_files=$((orphaned_files + 1))
+      echo "--- $(basename "$f") (${image:-unknown image}${step:+, $step})"
+      echo "$lines" | head -5
+      orphaned_segments="$orphaned_segments$(echo "$lines" | grep -oE "$SEGMENT_ID")
+"
+    elif [ -n "$lines" ]; then
+      echo "--- $(basename "$f") (${image}, a release: reported, not failed)"
+      echo "$lines" | head -3
+      reported=$((reported + $(echo "$lines" | grep -c .)))
+    fi
+    seal_failures=$(grep -cE "$SEAL_RECORD_FAILED" "$f")
+    if [ "${seal_failures:-0}" -gt 0 ]; then
+      echo "--- $(basename "$f") (${image:-unknown image}): $seal_failures roll seal(s) failed to record; the fence is sent again, so reported, not failed"
+      reported=$((reported + seal_failures))
+    fi
+  done
+  [ "$reported" -gt 0 ] && echo "$reported fence line(s) reported without failing"
+  if [ "$orphaned_files" -gt 0 ]; then
+    segments=$(printf '%s' "$orphaned_segments" | grep -v '^$' | sort -u | grep -c .)
+    fail "a build of this tree left $segments distinct segment(s) fenced but unsealed, in $orphaned_files saved log(s) (see above)"
+  else
+    echo "no build of this tree left a fenced segment unsealed"
   fi
 }
 
@@ -759,6 +860,7 @@ refused_rollback
 end_phase
 
 check_no_crash
+check_no_orphaned_fence
 check_clean_produce
 record_details
 finish "UPGRADE AND ROLLBACK CERTIFICATION"

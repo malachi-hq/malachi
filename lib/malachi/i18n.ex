@@ -850,13 +850,13 @@ defmodule Malachi.I18n do
     },
     heal_orphaned_fence_reconciled: %{
       "pt_BR" =>
-        "%{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
+        "[%{label}] %{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
           "os chamava de ativos: %{segments}. Os ranges deles recusavam toda escrita até agora, então " <>
-          "um seal de cerca que não persiste merece investigação a montante",
+          "um seal de cerca que não persiste merece investigação a montante (a passagem releu o control plane %{reread_ms} ms depois de a sonda de cerca responder, a sonda levou %{probe_ms} ms, a passagem começou há %{pass_ms} ms)",
       "en_US" =>
-        "reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
+        "[%{label}] reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
           "them active: %{segments}. Their ranges were refusing every write until now, so a fence's " <>
-          "seal failing to land is worth investigating upstream"
+          "seal failing to land is worth investigating upstream (the pass re-read the control plane %{reread_ms} ms after its fence probe answered, the probe took %{probe_ms} ms, the pass started %{pass_ms} ms ago)"
     },
     heal_sealed_copy_confirm_failed: %{
       "pt_BR" =>
@@ -905,10 +905,10 @@ defmodule Malachi.I18n do
       "pt_BR" =>
         "não foi possível registrar o seal de %{count} segmento(s) cercado(s): %{segments}. Os ranges " <>
           "deles não aceitam escrita até uma passagem posterior conseguir, então o control plane é o " <>
-          "lugar a olhar",
+          "lugar a olhar (a passagem releu o control plane %{reread_ms} ms depois de a sonda de cerca responder, a sonda levou %{probe_ms} ms, a passagem começou há %{pass_ms} ms)",
       "en_US" =>
         "could not record the seal for %{count} fenced segment(s): %{segments}. Their ranges take no " <>
-          "write until a later pass succeeds, so the control plane is the thing to look at"
+          "write until a later pass succeeds, so the control plane is the thing to look at (the pass re-read the control plane %{reread_ms} ms after its fence probe answered, the probe took %{probe_ms} ms, the pass started %{pass_ms} ms ago)"
     },
     heal_seal_no_quorum: %{
       "pt_BR" =>
@@ -920,6 +920,140 @@ defmodule Malachi.I18n do
         "segment %{segment_id} cannot be sealed for failover: %{answered} of %{replicas} replicas " <>
           "answered, and %{needed} are needed to cover every acknowledged write. Its range is blocked for " <>
           "writes until they return, because sealing on fewer could discard acknowledged writes"
+    },
+    heal_pass_during_outage: %{
+      "pt_BR" =>
+        "passe de heal (%{label}) com o cluster desfalcado: vivos %{live}; %{active} segmento(s) ativo(s), " <>
+          "%{primary_down} com o primário fora dos vivos, %{candidates} candidato(s) a failover, %{sealed} " <>
+          "selado(s); %{ms} ms",
+      "en_US" =>
+        "heal pass (%{label}) while the cluster is short of a broker: live %{live}; %{active} active " <>
+          "segment(s), %{primary_down} with their primary outside the live set, %{candidates} failover " <>
+          "candidate(s), %{sealed} sealed; %{ms} ms"
+    },
+    heal_pass_skipped_during_outage: %{
+      "pt_BR" => "passe de heal (%{label}) pulado com o cluster desfalcado: %{skip}, %{reason}; %{ms} ms",
+      "en_US" => "heal pass (%{label}) skipped while the cluster is short of a broker: %{skip}, %{reason}; %{ms} ms"
+    },
+    heal_failover_candidate: %{
+      "pt_BR" => "candidato a failover %{segment_id} (%{reason}): réplicas %{replicas}; %{outcome}",
+      "en_US" => "failover candidate %{segment_id} (%{reason}): replicas %{replicas}; %{outcome}"
+    },
+    heal_failover_candidates_more: %{
+      "pt_BR" => "e mais %{count} candidato(s) a failover neste passe",
+      "en_US" => "and %{count} more failover candidate(s) in this pass"
+    },
+    membership_peer_left: %{
+      "pt_BR" => "membership: %{peer} saiu do live set deste nó como %{status} (incarnation %{incarnation}): %{source}",
+      "en_US" => "membership: %{peer} left this node's live set as %{status} (incarnation %{incarnation}): %{source}"
+    },
+    membership_peer_back: %{
+      "pt_BR" =>
+        "membership: %{peer} voltou ao live set deste nó depois de %{down_ms} ms fora " <>
+          "(incarnation %{incarnation}): %{source}",
+      "en_US" =>
+        "membership: %{peer} is back in this node's live set after %{down_ms} ms out " <>
+          "(incarnation %{incarnation}): %{source}"
+    },
+    membership_source_probe: %{
+      "pt_BR" => "sem ack a um ping direto em %{ack_ms} ms nem por meio dos relays %{relays} em %{indirect_ms} ms",
+      "en_US" => "no ack to a direct ping in %{ack_ms} ms, nor through the relays %{relays} in %{indirect_ms} ms"
+    },
+    membership_source_suspicion_timeout: %{
+      "pt_BR" => "ainda suspeito depois de %{suspicion_ms} ms",
+      "en_US" => "still suspected after %{suspicion_ms} ms"
+    },
+    membership_source_gossip: %{
+      "pt_BR" => "pelo gossip de %{sender}",
+      "en_US" => "from the gossip of %{sender}"
+    },
+    membership_period_late: %{
+      "pt_BR" =>
+        "o período de protocolo do membership rodou %{late_ms} ms atrasado (limite %{allowed_ms} ms): o servidor " <>
+          "ficou ocupado ou suspenso esse tempo e não respondeu ping nenhum",
+      "en_US" =>
+        "the membership protocol period ran %{late_ms} ms late (limit %{allowed_ms} ms): the server was busy or " <>
+          "suspended that long and answered no ping"
+    },
+    membership_sends_dropped: %{
+      "pt_BR" =>
+        "o membership descartou %{dropped} mensagem(ns) no último período porque o buffer de distribuição " <>
+          "do par estava cheio: para o detector, é um ping ou ack perdido",
+      "en_US" =>
+        "membership dropped %{dropped} message(s) in the last period because a peer's distribution buffer " <>
+          "was full: to the detector, a lost ping or ack"
+    },
+    membership_stalled: %{
+      "pt_BR" =>
+        "%{watched} ficou preso (%{kind}, %{about}), %{suppressed} linha(s) suprimida(s) desde a última; pilha: %{stack}",
+      "en_US" =>
+        "%{watched} was held up (%{kind}, %{about}), %{suppressed} line(s) suppressed since the last; stack: %{stack}"
+    },
+    segment_fenced: %{
+      "pt_BR" => "segmento %{segment_id} cercado em %{end_offset} registro(s) a pedido de %{requester} via %{via}",
+      "en_US" => "segment %{segment_id} fenced at %{end_offset} record(s), asked by %{requester} via %{via}"
+    },
+    roll_fence_sent: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: cerca enviada ao primário %{primary}",
+      "en_US" => "roll of segment %{segment_id}: fence sent to its primary %{primary}"
+    },
+    roll_seal_recorded: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: selo gravado pelo vnode %{vnode}; o cache agora diz %{cached}",
+      "en_US" => "roll of segment %{segment_id}: seal recorded through vnode %{vnode}; the cache now says %{cached}"
+    },
+    roll_fence_answered: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: a cerca respondeu %{end_offset} depois de %{sends} envio(s)",
+      "en_US" => "roll of segment %{segment_id}: the fence answered %{end_offset} after %{sends} send(s)"
+    },
+    heal_fenced: %{
+      "pt_BR" => "failover cercou o segmento %{segment_id} em %{replica}: %{end_offset} registro(s)",
+      "en_US" => "failover fenced segment %{segment_id} on %{replica} at %{end_offset} record(s)"
+    },
+    heal_fence_failed: %{
+      "pt_BR" =>
+        "o fence de failover do segmento %{segment_id} em %{replica} não respondeu: %{reason}; " <>
+          "ele ainda pode pousar depois, e a resposta não conta para o selo",
+      "en_US" =>
+        "the failover fence of segment %{segment_id} on %{replica} did not answer: %{reason}; it may still " <>
+          "land later, and the answer does not count toward the seal"
+    },
+    split_merge_fenced: %{
+      "pt_BR" => "split ou merge cercou o segmento %{segment_id} em %{end_offset} registro(s)",
+      "en_US" => "a split or merge fenced segment %{segment_id} at %{end_offset} record(s)"
+    },
+    scrub_rebuilt_sealed: %{
+      "pt_BR" => "o scrubber cercou a cópia reconstruída do segmento %{segment_id} em %{end_offset} registro(s)",
+      "en_US" => "the scrubber fenced the rebuilt copy of segment %{segment_id} at %{end_offset} record(s)"
+    },
+    roll_fence_unrecorded: %{
+      "pt_BR" =>
+        "o fence da rolagem do segmento %{segment_id} pousou e nenhum selo foi registrado para ele (%{why}): " <>
+          "se o control plane ainda o chama de ativo, é um fence órfão que um passe de heal reconcilia",
+      "en_US" =>
+        "the roll fence of segment %{segment_id} landed and no seal was recorded for it (%{why}): if the " <>
+          "control plane still calls it active, it is an orphaned fence a heal pass reconciles"
+    },
+    replica_floor_unmet: %{
+      "pt_BR" =>
+        "a visão de membership %{live} tem menos brokers que o piso de %{floor} réplica(s) de um segmento " <>
+          "novo (fator de replicação %{replication_factor}, %{cluster_size} broker(s) configurado(s)): " <>
+          "segmentos novos são recusados com insufficient_replicas até a visão voltar",
+      "en_US" =>
+        "the membership view %{live} holds fewer brokers than a new segment's floor of %{floor} replica(s) " <>
+          "(replication factor %{replication_factor}, %{cluster_size} configured broker(s)): new segments " <>
+          "are refused insufficient_replicas until the view recovers"
+    },
+    replica_floor_met: %{
+      "pt_BR" => "a visão de membership %{live} voltou ao piso de %{floor} réplica(s): segmentos novos abrem de novo",
+      "en_US" => "the membership view %{live} is back at the floor of %{floor} replica(s): new segments open again"
+    },
+    heal_failover_sealed: %{
+      "pt_BR" =>
+        "seal de failover do segmento %{segment_id} entregue ao control plane em %{length} registro(s), " <>
+          "nova cabeça %{head}: %{applied}",
+      "en_US" =>
+        "failover seal of segment %{segment_id} handed to the control plane at %{length} record(s), new " <>
+          "head %{head}: %{applied}"
     },
     auto_rebalance_plan_unavailable: %{
       "pt_BR" => "rebalanceamento automático pulou este ciclo: o plano não respondeu a tempo: %{reason}",

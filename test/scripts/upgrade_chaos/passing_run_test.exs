@@ -40,6 +40,35 @@ defmodule UpgradeChaos.PassingRunTest do
       assert acked == p1 + p2 + p3 and p1 > 0 and p2 > 0 and p3 > 0
     end
 
+    test "names the survivors' builds for every outage, the refused rollback included, and how long each phase took",
+         ctx do
+      assert {output, 0} = run_drill(ctx)
+
+      survivors = Regex.scan(~r/^survivors: .*$/m, output) |> List.flatten()
+      # phase 1: node 3 goes to NEW with 1 and 2 on OLD, then 2, then 1 with both others on NEW
+      assert hd(survivors) == "survivors: malachi1=OLD malachi2=OLD"
+      assert "survivors: malachi2=NEW malachi3=NEW" in survivors
+      # the refused rollback stops node 3 with nodes 1 and 2 on NEW, right before its own availability check
+      assert output =~ ~r/survivors: malachi1=NEW malachi2=NEW\nacks kept flowing through the refused rollback/
+
+      for phase <- 1..3, do: assert(output =~ ~r/^phase #{phase} took \d+s of its \d+s window$/m)
+      assert output =~ ~r/^malachi3 stopped in \d+s \(p1: node 3 to NEW\)$/m
+    end
+
+    test "keeps a passing run's evidence only when asked, and never names it in the result", ctx do
+      assert {_output, 0} = run_drill(ctx, [{"CHAOS_KEEP_EVIDENCE", "always"}])
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) |> Enum.sort() == ["01-node-logs", "02-checker-logs"]
+      # one log per phase's window, none overwriting another
+      assert File.ls!(Path.join(dir, "02-checker-logs")) |> Enum.sort() == [
+               "checker-p1.log",
+               "checker-p2.log",
+               "checker-p3.log"
+             ]
+
+      assert %{"evidence_dir" => nil} = result(ctx)
+    end
+
     test "copies both trees through files, so a tar that stops reading at the end marker cannot fail it", ctx do
       # bsdtar exits as soon as it reads the end-of-archive marker; a writer (`git archive`, or a creating tar)
       # still writing its padding into a pipe then dies of SIGPIPE. This tar, extracting from stdin however it

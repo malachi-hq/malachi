@@ -1499,6 +1499,8 @@ defmodule Malachi.BrokerServer do
   defp fence_and_seal(state, roll) do
     case ReplicationServer.seal(roll.primary, roll.segment_id, roll.start_offset, state.fence_timeout) do
       {:ok, end_offset, byte_size} ->
+        Logger.info(I18n.t(:split_merge_fenced, segment_id: inspect(roll.segment_id), end_offset: end_offset))
+
         case Broker.record_seal(state.broker, roll, end_offset, byte_size, System.system_time(:millisecond)) do
           {broker, :ok} ->
             {:ok, %{state | broker: broker}}
@@ -1533,6 +1535,12 @@ defmodule Malachi.BrokerServer do
     {broker, rolls} = Broker.fences_to_send(state.broker, now_ms(), @roll_fence_retry_ms)
 
     for roll <- rolls do
+      # The first send only: a fence goes again every retry window while its primary is silent, which is
+      # exactly when a line per send would flood the log. The answer says how many sends it took.
+      if roll.fence_sends == 1 do
+        Logger.info(I18n.t(:roll_fence_sent, segment_id: inspect(roll.segment_id), primary: inspect(roll.primary)))
+      end
+
       ReplicationServer.seal_async(roll.primary, roll.segment_id, roll.start_offset, self(), {:roll_fence, roll})
     end
 
@@ -1540,8 +1548,17 @@ defmodule Malachi.BrokerServer do
   end
 
   defp record_roll_fence(state, roll, {:ok, end_offset, byte_size}) do
+    Logger.info(
+      I18n.t(:roll_fence_answered,
+        segment_id: inspect(roll.segment_id),
+        end_offset: end_offset,
+        sends: roll.fence_sends
+      )
+    )
+
     case Broker.record_fence(state.broker, roll, end_offset, byte_size, System.system_time(:millisecond)) do
       {broker, :ok} ->
+        report_roll_seal(broker, roll)
         %{state | broker: broker}
 
       # The store is fenced and the metadata is not, as in `fence_and_seal/2`, and just as loud. While the
@@ -1565,6 +1582,28 @@ defmodule Malachi.BrokerServer do
   defp record_roll_fence(state, roll, {:error, reason}) do
     Logger.warning(I18n.t(:roll_fence_failed, segment_id: inspect(roll.segment_id), reason: inspect(reason)))
     %{state | broker: Broker.forget_fence(state.broker, roll)}
+  end
+
+  # Where the seal went and what the cache holds after it: a seal the control plane never took shows up later
+  # as a segment fenced under an active one, and this line says whether this frontend believed it recorded.
+  defp report_roll_seal(broker, roll) do
+    topic = elem(elem(roll.segment_id, 0), 0)
+
+    cached =
+      case DSRSM.get_segment(broker.dsrsm, topic, roll.segment_id) do
+        %{state: segment_state, length: length} -> {segment_state, length}
+        nil -> :not_cached
+      end
+
+    vnode =
+      case DSRSM.vnode_for(broker.dsrsm, topic) do
+        {:ok, vnode_id} -> vnode_id
+        _none -> :none
+      end
+
+    Logger.info(
+      I18n.t(:roll_seal_recorded, segment_id: inspect(roll.segment_id), vnode: inspect(vnode), cached: inspect(cached))
+    )
   end
 
   # A dispatch refused by a sealed segment. One that went out behind this frontend's own fence is this
@@ -2152,8 +2191,35 @@ defmodule Malachi.BrokerServer do
 
   defp refresh_broker_set(broker, live_brokers) do
     case ask_membership(live_brokers, []) do
-      [] -> broker
-      live -> Broker.set_brokers(broker, live)
+      [] ->
+        broker
+
+      live ->
+        report_replica_floor(broker, live)
+        Broker.set_brokers(broker, live)
+    end
+  end
+
+  # Says once when the view new segments are placed by falls below the replica floor, and once when it is
+  # back, rather than on every produce refused meanwhile: those are counted
+  # (`Malachi.Metrics.increment_segment_refused_insufficient_replicas/0`).
+  defp report_replica_floor(broker, live) do
+    case {Broker.below_replica_floor?(broker, broker.brokers), Broker.below_replica_floor?(broker, live)} do
+      {false, true} ->
+        Logger.warning(
+          I18n.t(:replica_floor_unmet,
+            live: inspect(live),
+            floor: Broker.replica_floor(broker),
+            cluster_size: broker.cluster_size,
+            replication_factor: broker.replication_factor
+          )
+        )
+
+      {true, false} ->
+        Logger.info(I18n.t(:replica_floor_met, live: inspect(live), floor: Broker.replica_floor(broker)))
+
+      _unchanged ->
+        :ok
     end
   end
 
