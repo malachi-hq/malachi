@@ -21,6 +21,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
 
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Metadata
 
   @type t :: %__MODULE__{server_id: MetadataServer.server_id(), cache: Metadata.t()}
@@ -55,13 +56,14 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp cas_refused?(_command, _reply), do: false
 
   @doc """
-  Stateless form: submit `command` to the Raft cluster `server_id` and apply it to the **caller's**
+  Stateless form: submit `command` to the Raft cluster at `server_id` (a server id, or a location listing
+  several to try in order) and apply it to the **caller's**
   `metadata` cache, returning `{metadata, reply}` (the same shape as `Malachi.Metadata.apply/3`, so
   it is a drop-in metadata command function). The caller threads the cache, which lets a single
   operation perform several mutations with read-your-writes between them (e.g. a produce that opens
   and seals a segment). On a transport failure the cache is left unchanged.
   """
-  @spec apply_command(MetadataServer.server_id(), Metadata.t(), Metadata.command()) ::
+  @spec apply_command(RaCluster.location(), Metadata.t(), Metadata.command()) ::
           {Metadata.t(), term()}
   def apply_command(server_id, metadata, command) do
     case submit(server_id, command) do

@@ -6,6 +6,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
+  alias Malachi.Cluster.VnodeMember
   alias Malachi.Metadata
   alias Malachi.Test.SilentRaMember
 
@@ -53,7 +54,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
 
       for other <- ReplicatedDSRSM.vnode_ids(state) -- [owner] do
         # querying the non-owning vnode directly must not find the topic
-        {:ok, server_id} = Map.fetch(state.vnodes, other)
+        server_id = ReplicatedDSRSM.server_for(state, other)
         assert {:ok, nil} = MetadataServer.query(server_id, &Metadata.get_topic(&1, name))
       end
     end
@@ -76,7 +77,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
   test "snapshot names the vnodes it could not read instead of passing their emptiness off as metadata" do
     # route to a server that was never started; snapshot must not fail, only yield empty metadata
     {:ok, state} =
-      ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), :rd_ghost, 0, {:rd_ghost_never_started, node()})
+      ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), :rd_ghost, 0, [node()])
 
     assert {:ok, cache, unreachable} = ReplicatedDSRSM.snapshot(state)
     assert DSRSM.get_topic(cache, "anything") == nil
@@ -102,7 +103,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
       names
       |> Enum.with_index()
       |> Enum.reduce(ReplicatedDSRSM.new(ring_bits: 4), fn {name, index}, acc ->
-        {:ok, acc} = ReplicatedDSRSM.route_vnode(acc, name, index * 4, {name, node()})
+        {:ok, acc} = ReplicatedDSRSM.route_vnode(acc, name, index * 4, [node()])
         acc
       end)
 
@@ -123,7 +124,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
     {:ok, _pid} = SilentRaMember.start_link(name)
     on_exit(fn -> SilentRaMember.stop(name) end)
 
-    {:ok, state} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), name, 0, {name, node()})
+    {:ok, state} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), name, 0, [node()])
 
     {elapsed_us, {:ok, _cache, unreachable}} = :timer.tc(fn -> ReplicatedDSRSM.snapshot(state) end)
 
@@ -145,7 +146,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
     {:ok, _pid} = SilentRaMember.start_redirecting(b, {a, node()}, 20)
     on_exit(fn -> SilentRaMember.stop(b) end)
 
-    {:ok, state} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), a, 0, {a, node()})
+    {:ok, state} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), a, 0, [node()])
 
     {elapsed_us, {:ok, _cache, unreachable}} =
       :timer.tc(fn -> ReplicatedDSRSM.snapshot(state, timeout: 300) end)
@@ -186,7 +187,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
     held =
       for vnode <- [a, b], name <- names, reduce: MapSet.new() do
         acc ->
-          case MetadataServer.query(Map.fetch!(state.vnodes, vnode), &Metadata.get_topic(&1, name)) do
+          case MetadataServer.query(ReplicatedDSRSM.server_for(state, vnode), &Metadata.get_topic(&1, name)) do
             {:ok, %{name: ^name}} -> MapSet.put(acc, name)
             _absent -> acc
           end
@@ -204,7 +205,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
     {:ok, _root} = ReplicatedDSRSM.command(orchestrator, "events", {:create_topic, "events", 4})
 
     # a second view only routes to it (no start) and still reads/commits through the same cluster
-    {:ok, router} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), vnode, 0, {vnode, node()})
+    {:ok, router} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(ring_bits: 4), vnode, 0, [node()])
     assert {:ok, %{name: "events"}} = ReplicatedDSRSM.query(router, "events", &Metadata.get_topic(&1, "events"))
     assert {:ok, _root2} = ReplicatedDSRSM.command(router, "events", {:create_topic, "events2", 4})
 
@@ -212,4 +213,139 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
     assert DSRSM.get_topic(cache, "events").name == "events"
     assert DSRSM.get_topic(cache, "events2").name == "events2"
   end
+
+  describe "complete_split/6 with the new vnode registered somewhere" do
+    # One source vnode holding "orders", and the token a split moves it at. The new vnode's id is unique.
+    defp pending_split do
+      suffix = System.unique_integer([:positive])
+      source = :"rd_cs_src_#{suffix}"
+      dest = :"rd_cs_dst_#{suffix}"
+      {:ok, state} = ReplicatedDSRSM.add_vnode(ReplicatedDSRSM.new(), source, 0, [node()])
+      on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+      {:ok, _root} = ReplicatedDSRSM.command(state, "orders", {:create_topic, "orders", 4})
+      %{state: state, source: source, dest: dest, token: :erlang.phash2("orders", Integer.pow(2, 32))}
+    end
+
+    defp holds_orders?(location),
+      do: match?({:ok, %{name: "orders"}}, MetadataServer.query(location, &Metadata.get_topic(&1, "orders")))
+
+    defp registered(_node, ids), do: {:ok, Map.new(ids, &{&1, "uid"})}
+    defp nobody(_node, ids), do: {:ok, Map.new(ids, &{&1, :undefined})}
+    defp no_start(_node, _server, _timeout), do: flunk("must not resume")
+
+    test "a member registered and stopped on this node is resumed, never formed again, and the split completes" do
+      ctx = pending_split()
+      {:ok, _server} = MetadataServer.start(ctx.dest, [node()])
+      :ok = :ra.stop_server(:default, {ctx.dest, node()})
+
+      # the default probe and resume: the registration is read, the stopped member restarted in place
+      assert {:ok, grown} = ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()])
+      assert grown.vnodes[ctx.dest] == [node()]
+      assert holds_orders?([{ctx.dest, node()}])
+      refute holds_orders?([{ctx.source, node()}])
+    end
+
+    test "a resume that fails leaves the split pending with the node and the reason" do
+      ctx = pending_split()
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
+               probe: &registered/2,
+               resume: fn _node, _server, _timeout -> {:error, :enoent} end
+             ) == {:error, {:resume_failed, node(), :enoent}}
+
+      refute MetadataServer.ready?([{ctx.dest, node()}], 200)
+      assert holds_orders?([{ctx.source, node()}])
+    end
+
+    test "a group that does not come up after its resumes is not ready, and nothing moves" do
+      ctx = pending_split()
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
+               probe: &registered/2,
+               resume: fn _node, _server, _timeout -> :ok end,
+               ready: fn _location, _timeout -> false end
+             ) == {:error, {:not_ready, ctx.dest}}
+
+      assert holds_orders?([{ctx.source, node()}])
+    end
+
+    test "a registration on one node and silence on another resumes, and never forms" do
+      ctx = pending_split()
+      mute = :"mute@127.0.0.1"
+
+      probe = fn
+        ^mute, _ids -> {:error, :nodedown}
+        node, ids -> registered(node, ids)
+      end
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node(), mute], &no_budget/0,
+               probe: probe,
+               resume: fn _node, _server, _timeout -> :not_hosted end,
+               ready: fn _location, _timeout -> false end
+             ) == {:error, {:not_ready, ctx.dest}}
+
+      refute MetadataServer.ready?([{ctx.dest, node()}], 200)
+    end
+
+    test "silence everywhere neither forms nor resumes" do
+      ctx = pending_split()
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
+               probe: fn _node, _ids -> {:error, :nodedown} end,
+               resume: &no_start/3
+             ) == {:error, {:not_ready, ctx.dest}}
+
+      refute MetadataServer.ready?([{ctx.dest, node()}], 200)
+    end
+
+    test "nobody registering it, every node answering, forms it as before" do
+      ctx = pending_split()
+
+      assert {:ok, _grown} =
+               ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
+                 probe: &nobody/2,
+                 resume: &no_start/3
+               )
+
+      assert holds_orders?([{ctx.dest, node()}])
+    end
+
+    test "the migration goes to the location the seed resolves to, not to the seed's first node" do
+      ctx = pending_split()
+      {:ok, _server} = MetadataServer.start(ctx.dest, [node()])
+      gone = :"gone@127.0.0.1"
+
+      # the seed starts at a node with no member; the members ra lists are elsewhere (here: this node)
+      locate = fn vnode, _seed -> [{vnode, gone}, {vnode, node()}] end
+
+      assert {:ok, grown} =
+               ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [gone, node()], &no_budget/0,
+                 probe: fn
+                   ^gone, ids -> nobody(gone, ids)
+                   node, ids -> registered(node, ids)
+                 end,
+                 resume: fn _node, _server, _timeout -> :ok end,
+                 location: locate
+               )
+
+      assert grown.vnodes[ctx.dest] == [gone, node()]
+      assert holds_orders?([{ctx.dest, node()}])
+    end
+
+    test "an insert that reaches no member of the new vnode, after it answered ready, is the vnode not ready" do
+      ctx = pending_split()
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
+               probe: &registered/2,
+               resume: fn _node, _server, _timeout -> :ok end,
+               ready: fn _location, _timeout -> true end,
+               location: fn vnode, _seed -> [{vnode, :"gone@127.0.0.1"}] end
+             ) == {:error, {:not_ready, ctx.dest}}
+
+      # the topic never left: the source still holds it, under the fence the next pass resumes from
+      assert holds_orders?([{ctx.source, node()}])
+    end
+  end
+
+  defp no_budget, do: VnodeMember.no_budget()
 end

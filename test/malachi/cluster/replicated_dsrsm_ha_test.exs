@@ -12,7 +12,6 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Metadata
   alias Malachi.Test.Distribution
   alias Malachi.Test.TmpDir
@@ -57,9 +56,9 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
 
     {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
     {:ok, _server_id} = MetadataServer.start(vnode, members)
-    location = RingTopology.location(vnode, members)
-    assert hd(location) == {vnode, first}
-    replicated = %ReplicatedDSRSM{ring: ring, vnodes: %{vnode => location}}
+    location = Enum.map(members, &{vnode, &1})
+    replicated = %ReplicatedDSRSM{ring: ring, vnodes: %{vnode => members}}
+    assert {vnode, first} in ReplicatedDSRSM.server_for(replicated, vnode)
 
     assert {:ok, _root} = commit(replicated, "before", {:create_topic, "before", 4})
     :ok = Distribution.stop_peer(first_peer)
@@ -129,11 +128,14 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     {:ok, replicated} = ReplicatedDSRSM.add_vnode(ReplicatedDSRSM.new(), vnode_a, 0, placements[vnode_a])
     {:ok, replicated} = ReplicatedDSRSM.add_vnode(replicated, vnode_b, div(Integer.pow(2, 32), 2), placements[vnode_b])
 
-    # the stored server for each vnode addresses one of its placement nodes, never the local node
+    # each vnode is addressed through every node of its placement. The peers are not in this node's
+    # membership view, so the placement comes after the nodes it counts alive (this one, which hosts no
+    # member and so only hands the call on)
     for {vnode, nodes} <- placements do
-      {^vnode, member} = ReplicatedDSRSM.server_for(replicated, vnode)
-      assert member in nodes
-      refute member == node()
+      location = ReplicatedDSRSM.server_for(replicated, vnode)
+      assert Enum.all?(location, &match?({^vnode, _node}, &1))
+      assert nodes -- Enum.map(location, &elem(&1, 1)) == []
+      assert List.last(location) in Enum.map(nodes, &{vnode, &1})
     end
 
     # commit topics through the DS-RSM (routed to the owning vnode's cluster on remote nodes)
@@ -171,7 +173,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     assert {:ok, _root} = commit(orchestrator, "events", {:create_topic, "events", 4})
 
     # non-orchestrator: only routes to a placement member (route_vnode): it never calls start
-    {:ok, router} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), vnode, 0, {vnode, hd(placement)})
+    {:ok, router} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), vnode, 0, [hd(placement)])
 
     # the router reaches the same remote cluster: it reads the orchestrator's write and commits its own
     {:ok, metadata} = ReplicatedDSRSM.query(router, "events", &Function.identity/1)
@@ -254,7 +256,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     # inject a second source vnode whose ra cluster is down (server on an unreachable node). It is not in
     # the ring: it exists only to make the migration fail *after* `source` has already handed "orders" off
     # to the new vnode, so the rollback's move-back path (new -> source) actually runs.
-    broken = %{replicated | vnodes: Map.put(replicated.vnodes, down, {down, :"nonexistent@127.0.0.1"})}
+    broken = %{replicated | vnodes: Map.put(replicated.vnodes, down, [:"nonexistent@127.0.0.1"])}
 
     token = :erlang.phash2("orders", Integer.pow(2, 32))
     assert {:error, _reason} = ReplicatedDSRSM.split_vnode(broken, dest, token, [node()])
@@ -358,7 +360,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
 
     # the source's group refuses every insert, so what reached the new vnode cannot come back
     {:ok, server} = RaCluster.start(Malachi.Test.RefusingInsertMachine, source, [node()])
-    {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, server)
+    {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, [node_of(server)])
     {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
     token = :erlang.phash2("orders", Integer.pow(2, 32))
     {:ok, _grown} = ReplicatedDSRSM.split_vnode(replicated, dest, token, [node()])
@@ -398,10 +400,10 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
 
       {:ok, server} = start_source.(source)
-      {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, server)
+      {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, [node_of(server)])
       {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
 
-      broken = %{replicated | vnodes: Map.put(replicated.vnodes, down, {down, :"nonexistent@127.0.0.1"})}
+      broken = %{replicated | vnodes: Map.put(replicated.vnodes, down, [:"nonexistent@127.0.0.1"])}
       token = :erlang.phash2("orders", Integer.pow(2, 32))
       %{source: source, dest: dest, replicated: replicated, broken: broken, token: token}
     end
@@ -788,11 +790,14 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
     test "a resumed split stops before it starts the new vnode once the lease has run out" do
       ctx = broken_split_setup(:rd_rbs, &MetadataServer.start(&1, [node()]))
 
+      # the first step bounded by the lease is the probe of the new vnode's seed
       assert ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()], fn -> :expired end) ==
-               {:error, {:lost_lease, :start}}
+               {:error, {:lost_lease, :probe}}
 
       assert {:error, _not_started} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
       assert holds_orders?(ctx.source)
     end
   end
+
+  defp node_of({_name, node}), do: node
 end

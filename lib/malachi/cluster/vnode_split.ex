@@ -63,7 +63,8 @@ defmodule Malachi.Cluster.VnodeSplit do
   defaults to a lease held for ever at fence 0, which is what unit tests of the split machinery want
   and what the application never uses: it always wires the real holder.
   """
-  @type option :: {:publish, TopologyPublisher.publish()} | {:lease, lease()}
+  @type option ::
+          {:publish, TopologyPublisher.publish()} | {:lease, lease()} | {:complete_split, keyword()}
 
   @doc """
   Splits the vnode owning `token`'s region by adding `new_vnode_id` at `token` (a new ra cluster on
@@ -105,13 +106,20 @@ defmodule Malachi.Cluster.VnodeSplit do
 
   Because the intent is part of the durable topology, it now also survives a **full-cluster restart**:
   a split interrupted by everything going down is still there to be completed when the cluster returns.
+
+  A pending split whose new vnode could not be brought up this pass is reported, not swallowed:
+  `{:error, {:not_ready, vnode}}` or `{:error, {:resume_failed, node, reason}}`
+  (`Malachi.Cluster.ReplicatedDSRSM.complete_split/6`), so `Malachi.Cluster.SplitCoordinator` can tell an
+  operator about a split that stays stuck. The intent stays pending either way.
   """
-  @spec reconcile(GenServer.server(), [option()]) :: :ok | {:error, :not_leader}
+  @spec reconcile(GenServer.server(), [option()]) ::
+          :ok | {:error, :not_leader} | {:error, ReplicatedDSRSM.stuck()}
   def reconcile(membership, opts) do
     with {:ok, fence} <- held_lease(opts) do
       case MembershipServer.topology(membership) do
         %RingTopology{pending: %{new_vnode: new_vnode, token: token, nodes: [_ | _] = nodes}} = topology ->
-          complete_pending(topology, new_vnode, token, nodes, publish(opts), fence, budget(opts, fence))
+          complete_opts = Keyword.get(opts, :complete_split, [])
+          complete_pending(topology, new_vnode, token, nodes, publish(opts), fence, budget(opts, fence), complete_opts)
 
         _no_pending ->
           :ok
@@ -126,25 +134,44 @@ defmodule Malachi.Cluster.VnodeSplit do
   acquisition follows to reconcile it.
   """
   @spec pending_retry?(GenServer.server(), [option()]) :: boolean()
-  def pending_retry?(membership, opts) do
-    match?({:ok, _fence}, held_lease(opts)) and
-      match?(%RingTopology{pending: %{new_vnode: _}}, MembershipServer.topology(membership))
+  def pending_retry?(membership, opts), do: match?({:ok, _fence, _vnode}, pending_split(membership, opts))
+
+  @doc """
+  `pending_retry?/2` with what it read: `{:ok, fence, new_vnode}` when this node holds the lease under
+  `fence` and the topology carries a pending split of `new_vnode`, `:none` otherwise. Reads the lease once.
+  """
+  @spec pending_split(GenServer.server(), [option()]) :: {:ok, term(), HashRing.vnode_id()} | :none
+  def pending_split(membership, opts) do
+    with {:ok, fence} <- held_lease(opts),
+         %RingTopology{pending: %{new_vnode: new_vnode}} <- MembershipServer.topology(membership) do
+      {:ok, fence, new_vnode}
+    else
+      _not_holding_or_nothing_pending -> :none
+    end
   end
 
-  defp complete_pending(topology, new_vnode, token, nodes, publish, fence, budget) do
-    state = %ReplicatedDSRSM{ring: topology.ring, vnodes: RingTopology.servers(topology)}
+  defp complete_pending(topology, new_vnode, token, nodes, publish, fence, budget, complete_opts) do
+    state = %ReplicatedDSRSM{ring: topology.ring, vnodes: RingTopology.seeds(topology)}
 
-    case ReplicatedDSRSM.complete_split(state, new_vnode, token, nodes, budget) do
+    case ReplicatedDSRSM.complete_split(state, new_vnode, token, nodes, budget, complete_opts) do
       {:ok, grown} ->
-        # the split finished: publish the completed ring + placement (advance clears the intent)
+        # the split finished: publish the completed ring + placement (advance clears the intent), with the
+        # new vnode marked as formed, since this split formed or resumed it
         placements = Map.put(topology.placements, new_vnode, nodes)
-        completed = RingTopology.advance(topology, grown.ring, placements)
+        completed = RingTopology.advance(topology, grown.ring, placements, [new_vnode])
         log_refusal(publish.(completed, topology.version, fence), new_vnode, :ring_publish_refused_completing)
         :ok
 
       {:error, {:lost_lease, step}} ->
         # this holder ran out of lease while completing: the intent stays pending for the next reconcile
         log_lost_lease(new_vnode, step, budget)
+
+      {:error, {:not_ready, _vnode}} = stuck ->
+        # the new vnode's cluster is not up: the intent stays pending, and the coordinator keeps count
+        stuck
+
+      {:error, {:resume_failed, _node, _reason}} = stuck ->
+        stuck
 
       {:error, _reason} ->
         # a vnode was unreachable, so the split could not complete now; keep the intent pending (the
@@ -154,7 +181,7 @@ defmodule Malachi.Cluster.VnodeSplit do
   end
 
   defp do_split(current, new_vnode_id, token, nodes, publish, fence, budget) do
-    replicated = %ReplicatedDSRSM{ring: current.ring, vnodes: RingTopology.servers(current)}
+    replicated = %ReplicatedDSRSM{ring: current.ring, vnodes: RingTopology.seeds(current)}
 
     # Record the split intent *before* migrating: if this coordinator crashes mid-split, the node that
     # takes over the lease finds the pending intent and reconciles the interrupted split (B2-3). The ring
@@ -173,7 +200,8 @@ defmodule Malachi.Cluster.VnodeSplit do
     case ReplicatedDSRSM.split_vnode(replicated, new_vnode_id, token, nodes, budget) do
       {:ok, grown} ->
         grown_placements = Map.put(placements, new_vnode_id, nodes)
-        publish.(RingTopology.advance(pending, grown.ring, grown_placements), pending.version, fence)
+        advanced = RingTopology.advance(pending, grown.ring, grown_placements, [new_vnode_id])
+        publish.(advanced, pending.version, fence)
 
       {:error, {:lost_lease, step}} = error ->
         # the lease ran out mid-split, or too little of it was left for a rollback step: undo nothing and
@@ -216,9 +244,15 @@ defmodule Malachi.Cluster.VnodeSplit do
     Logger.warning(I18n.t(key, vnode: inspect(vnode_id), step: inspect(step)))
   end
 
+  @doc """
+  The fence of the lease when this node holds it, `{:error, :not_leader}` otherwise: what
+  `Malachi.Cluster.SplitCoordinator` reads on every pass to tell whether it still writes the ring, and
+  whether the lease changed hands since its last pass.
+  """
+  @spec held_lease([option()]) :: {:ok, term()} | {:error, :not_leader}
   # `{:error, :not_leader}` keeps the historical contract: callers already treat it as "someone else
   # will do this", and a lost lease is exactly that.
-  defp held_lease(opts) do
+  def held_lease(opts) do
     case lease(opts).() do
       {:ok, fence, remaining_ms} when remaining_ms == :infinity or remaining_ms > 0 -> {:ok, fence}
       _not_held -> {:error, :not_leader}

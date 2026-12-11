@@ -192,16 +192,23 @@ defmodule Malachi.Console.ClusterViewTest do
     assert %{"control_plane" => "unknown", "ring" => %{"state" => "unavailable"}} = body
   end
 
-  test "vnodes are listed in token order with their nodes by name" do
+  test "vnodes are listed in token order with their seed by name and whether they are marked as formed" do
     assert ClusterView.vnodes(ring()) == [
-             %{token: 100, vnode: "vnode_1", nodes: ["a@h", "b@h"]},
-             %{token: 600, vnode: "vnode_2", nodes: ["b@h"]}
+             %{token: 100, vnode: "vnode_1", seed_nodes: ["a@h", "b@h"], formed: false},
+             %{token: 600, vnode: "vnode_2", seed_nodes: ["b@h"], formed: false}
            ]
 
-    assert ClusterView.render_vnode(%{token: 1, vnode: "v", nodes: []}) == %{
+    %Ring{topology: topology} = base = ring()
+    marked = %{base | topology: RingTopology.mark_formed(topology, [:vnode_2])}
+    assert [%{formed: false}, %{formed: true}] = ClusterView.vnodes(marked)
+
+    # `nodes` repeats the seed for the clients that read it, deprecated in favour of `seed_nodes`
+    assert ClusterView.render_vnode(%{token: 1, vnode: "v", seed_nodes: ["a@h"], formed: true}) == %{
              "token" => 1,
              "vnode" => "v",
-             "nodes" => []
+             "seed_nodes" => ["a@h"],
+             "nodes" => ["a@h"],
+             "formed" => true
            }
   end
 
@@ -236,7 +243,10 @@ defmodule Malachi.Console.ClusterViewTest do
 
     assert %{"pending" => nil, "vnodes" => 1} = body["ring"]
     assert [%{"attributes" => %{"zone" => "{:az, 1}", "tier" => "3"}}] = body["nodes"]
-    assert ClusterView.vnodes(%Ring{topology: topology, fence: 1}) == [%{token: 100, vnode: "7", nodes: ["a@h"]}]
+
+    assert ClusterView.vnodes(%Ring{topology: topology, fence: 1}) == [
+             %{token: 100, vnode: "7", seed_nodes: ["a@h"], formed: false}
+           ]
   end
 
   test "the vnode listing says why it has no ring" do

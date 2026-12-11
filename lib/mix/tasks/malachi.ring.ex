@@ -101,9 +101,11 @@ defmodule Mix.Tasks.Malachi.Ring do
   end
 
   defp vnode_lines(topology) do
-    for {vnode_id, token, nodes} <- RingTopology.vnode_placement(topology) do
-      "  #{token}\t#{vnode_id}\t#{Enum.map_join(nodes, ",", &to_string/1)}"
-    end
+    ["  token\tvnode\tseed\tformed"] ++
+      for {vnode_id, token, nodes} <- RingTopology.vnode_placement(topology) do
+        formed = if RingTopology.formed?(topology, vnode_id), do: "yes", else: "no"
+        "  #{token}\t#{vnode_id}\t#{Enum.map_join(nodes, ",", &to_string/1)}\t#{formed}"
+      end
   end
 
   defp pending_line(%{pending: nil}), do: nil
@@ -124,7 +126,8 @@ defmodule Mix.Tasks.Malachi.Ring do
     usage:
       mix malachi.ring --show
 
-    prints the durable vnode ring recorded for the cluster: version, vnodes and their placements.
+    prints the durable vnode ring recorded for the cluster: version, vnodes, the seed each was first
+    formed on (not where its members are now: ra decides that) and whether it is marked as formed.
     the recorded ring outranks MALACHI_LOG_VNODES at boot, so this is what a node actually routes by.
 
     #{Rpc.connection_usage()}

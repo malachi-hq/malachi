@@ -46,6 +46,7 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.I18n
   alias Malachi.Metadata
@@ -104,6 +105,14 @@ defmodule Malachi.BrokerServer do
   @default_reconcile_deadline 30_000
 
   # --- client API ---
+
+  @doc """
+  How long the periodic reconcile task may run before it is killed, when `:reconcile_deadline_ms` is not
+  given: the one source for every period that must not be shorter than a reconcile
+  (`Malachi.Cluster.SplitCoordinator`'s mark tick).
+  """
+  @spec default_reconcile_deadline_ms() :: pos_integer()
+  def default_reconcile_deadline_ms, do: @default_reconcile_deadline
 
   @doc """
   Starts a server whose segment storage is rooted at `directory`.
@@ -518,6 +527,7 @@ defmodule Malachi.BrokerServer do
     {metadata_nodes, opts} = Keyword.pop(opts, :metadata_nodes, [node()])
     {metadata_vnodes, opts} = Keyword.pop(opts, :metadata_vnodes)
     {bootstrap_orchestrator, opts} = Keyword.pop(opts, :bootstrap_orchestrator, fn -> true end)
+    {bootstrap_gate, opts} = pop_bootstrap_gate(opts)
     {skip_reporter, opts} = Keyword.pop(opts, :skip_reporter)
     {external_brokers, log_opts} = Keyword.pop(opts, :brokers)
 
@@ -549,6 +559,8 @@ defmodule Malachi.BrokerServer do
         bootstrap_orchestrator,
         read_timeout
       )
+
+    bootstrap = if bootstrap, do: Map.merge(bootstrap, bootstrap_gate), else: nil
 
     {:ok, broker} = Broker.open(broker_opts)
 
@@ -608,10 +620,11 @@ defmodule Malachi.BrokerServer do
       # already local truth), which is why `metadata_ready?/2` checks that first.
       seen_vnodes: MapSet.new(),
       # Sharded control plane only: `%{orchestrator?: (-> boolean), vnodes: [{id, token, nodes}],
-      # replicated: ReplicatedDSRSM.t()}`. The reconcile loop uses it to bootstrap missing vnodes while
-      # this node is the leader (see `bootstrap_missing_vnodes/2`). `nil` otherwise. Both `vnodes` and
-      # `replicated` follow the ring this node adopted last (see `adopt_bootstrap/3`), not the one it
-      # booted with.
+      # replicated: ReplicatedDSRSM.t(), formed: MapSet.t() | :unknown, universe: (-> [node] | :unknown),
+      # probe: probe | nil, warned: MapSet.t()}`. The reconcile loop uses it to bootstrap missing vnodes
+      # while this node is the leader (see `bootstrap_missing_vnodes/2`). `nil` otherwise. `vnodes`,
+      # `replicated` and `formed` follow the ring this node adopted last (see `adopt_bootstrap/3`), not the
+      # one it booted with; `warned` is what the last applied pass logged, so a reason is logged once.
       bootstrap: bootstrap,
       # Where a consume stream or a `fetch_range` reports the data it moved its reader past (handed to it
       # with each view, see `wake_ranges/2`); nil = nowhere.
@@ -1074,11 +1087,11 @@ defmodule Malachi.BrokerServer do
 
   # The task answered. Apply it only if the ring it read is still the current one: an `:adopt_topology`
   # that landed while it ran bumped the generation, and installing what it read would revert the split.
-  def handle_info({ref, {:reconciled, generation, result}}, %{reconcile_task: %{ref: ref}} = state) do
+  def handle_info({ref, {:reconciled, generation, {warned, result}}}, %{reconcile_task: %{ref: ref}} = state) do
     state = finish_reconcile_task(state)
 
     if generation == state.reconcile_generation,
-      do: {:noreply, apply_reconcile(state, result)},
+      do: {:noreply, state |> put_warned(warned) |> apply_reconcile(result)},
       else: {:noreply, state}
   end
 
@@ -1898,9 +1911,14 @@ defmodule Malachi.BrokerServer do
   # returns plain data: handing it `state.broker` and applying what it gave back would discard every
   # produce, seal and fence the loop handled while it ran.
   defp run_reconcile(bootstrap, metadata_refresh, read_timeout) do
-    bootstrap_missing_vnodes(bootstrap, read_timeout)
-    metadata_refresh.()
+    warned = bootstrap_missing_vnodes(bootstrap, read_timeout)
+    {warned, metadata_refresh.()}
   end
+
+  # What a pass logged, kept on the bootstrap so the next pass logs only what changed. Kept as it was
+  # when the pass's result is dropped.
+  defp put_warned(%{bootstrap: nil} = state, _warned), do: state
+  defp put_warned(state, warned), do: %{state | bootstrap: %{state.bootstrap | warned: warned}}
 
   # Starts the tick's reconcile off the loop. At most one at a time: a control plane slow enough that a
   # pass outlives the tick would otherwise have its passes pile up, each with its own vnode bootstrap.
@@ -1968,7 +1986,7 @@ defmodule Malachi.BrokerServer do
   defp reconcile_synchronously(%{metadata_refresh: nil} = state), do: state
 
   defp reconcile_synchronously(state) do
-    result = run_reconcile(state.bootstrap, state.metadata_refresh, state.reconcile_read_timeout)
+    {warned, result} = run_reconcile(state.bootstrap, state.metadata_refresh, state.reconcile_read_timeout)
 
     # A task already in flight read the control plane BEFORE this pass did, so its result would install
     # that older read over the one this pass is about to install. The journal cannot repair it either:
@@ -1977,6 +1995,7 @@ defmodule Malachi.BrokerServer do
     # makes that task arrive stale and be dropped, which is the right answer: this pass read later.
     state
     |> Map.update!(:reconcile_generation, &(&1 + 1))
+    |> put_warned(warned)
     |> apply_reconcile(result)
   end
 
@@ -2035,23 +2054,86 @@ defmodule Malachi.BrokerServer do
     MapSet.union(state.seen_vnodes, MapSet.new(read))
   end
 
-  # Bootstrap step: only the leader acts, and only on vnodes whose cluster is not yet ready. Starting a
-  # vnode whose cluster already exists returns an error and is ignored (the name fences a double start).
+  # Bootstrap step: only the leader acts, and only on vnodes whose cluster is not yet ready, and of those
+  # only on the ones it may form. A seed is where a vnode was first formed, not where it is now, so:
   #
-  # `ready?/2` is bounded like every other read the reconcile makes. `MetadataServer.start/2` is NOT:
-  # it reaches `:ra.start_cluster`, bounded by its own timeout rather than this one. That is why the periodic
-  # pass runs off the loop behind a deadline, and why the boot pass, which does run on the loop, is the
-  # one place this can still cost more than its bound.
-  defp bootstrap_missing_vnodes(nil, _read_timeout), do: :ok
+  #   * a vnode the ring marks as formed is never formed again: its members exist somewhere, and a group
+  #     formed over its seed would stand empty in front of them;
+  #   * any other vnode is formed only when every node that could hold it (its seed, the configured
+  #     nodes and every node of the view, whatever its status) answered the registration probe and none
+  #     registers a member of it. A registration is a member that exists; silence is a member that may.
+  #
+  # Every reason not to form is logged once (`warned`, handed back to the server).
+  #
+  # `ready?/2` is bounded like every other read the reconcile makes, and so is the probe.
+  # `MetadataServer.start/2` is NOT: it reaches `:ra.start_cluster`, bounded by its own timeout rather
+  # than this one. That is why the periodic pass runs off the loop behind a deadline, and why the boot
+  # pass, which does run on the loop, is the one place this can still cost more than its bound.
+  defp bootstrap_missing_vnodes(nil, _read_timeout), do: MapSet.new()
 
-  defp bootstrap_missing_vnodes(%{orchestrator?: orchestrator?, vnodes: vnodes, replicated: replicated}, read_timeout) do
-    if orchestrator?.() do
-      vnodes
-      |> not_ready(replicated, read_timeout)
-      |> Enum.each(fn {vnode_id, _token, nodes} -> _ = MetadataServer.start(vnode_id, nodes) end)
+  defp bootstrap_missing_vnodes(bootstrap, read_timeout) do
+    if bootstrap.orchestrator?.() do
+      bootstrap.vnodes
+      |> not_ready(bootstrap.replicated, read_timeout)
+      |> gate_bootstrap(bootstrap, read_timeout)
+      |> Enum.reduce(MapSet.new(), &warn_once(&1, &2, bootstrap.warned))
+    else
+      bootstrap.warned
+    end
+  end
+
+  # The reasons not to form, one per vnode or one for the pass; the vnodes that may be formed are
+  # started here, in sequence (see `not_ready/3`).
+  defp gate_bootstrap([], _bootstrap, _read_timeout), do: []
+
+  defp gate_bootstrap(missing, %{formed: :unknown}, _read_timeout),
+    do: [{:bootstrap_marks_unknown, count: length(missing)}]
+
+  defp gate_bootstrap(missing, bootstrap, read_timeout) do
+    {marked, unmarked} = Enum.split_with(missing, fn {vnode_id, _token, _nodes} -> vnode_id in bootstrap.formed end)
+    marked_reasons = for {vnode_id, _token, _nodes} <- marked, do: {:bootstrap_vnode_formed_not_ready, vnode: vnode_id}
+    marked_reasons ++ gate_unmarked(unmarked, bootstrap, read_timeout)
+  end
+
+  defp gate_unmarked([], _bootstrap, _read_timeout), do: []
+
+  defp gate_unmarked(unmarked, bootstrap, read_timeout) do
+    case universe(bootstrap) do
+      :unknown ->
+        [{:bootstrap_universe_unknown, count: length(unmarked)}]
+
+      extra ->
+        universes = Map.new(unmarked, fn {vnode_id, _token, nodes} -> {vnode_id, nodes ++ extra} end)
+        {verdicts, _failed} = VnodeRegistrations.verdicts_by(universes, read_timeout, bootstrap.probe)
+
+        Enum.flat_map(unmarked, fn {vnode_id, _token, nodes} ->
+          case Map.fetch!(verdicts, vnode_id) do
+            :none ->
+              _ = MetadataServer.start(vnode_id, nodes)
+              []
+
+            {:registered, holders} ->
+              [{:bootstrap_vnode_registered, vnode: vnode_id, nodes: holders}]
+
+            {:silent, silent} ->
+              [{:bootstrap_vnode_silent, vnode: vnode_id, nodes: silent}]
+          end
+        end)
+    end
+  end
+
+  defp universe(%{universe: universe}) do
+    universe.()
+  catch
+    :exit, _reason -> :unknown
+  end
+
+  defp warn_once({key, bindings} = reason, warned, previous) do
+    unless MapSet.member?(previous, reason) do
+      Logger.warning(I18n.t(key, Enum.map(bindings, fn {name, value} -> {name, inspect(value)} end)))
     end
 
-    :ok
+    MapSet.put(warned, reason)
   end
 
   # The readiness checks are independent and each can cost the whole `read_timeout`, so they run
@@ -2480,15 +2562,13 @@ defmodule Malachi.BrokerServer do
     {new_opts, single_cluster_refresh(server_id, read_timeout), nil}
   end
 
-  # Builds the sharded control plane's ReplicatedDSRSM as routing-only: every vnode points at a real
-  # placement member (the first) without starting its cluster. The reconcile loop starts the clusters
-  # on the current leader (see `bootstrap_missing_vnodes/2`), so exactly one node bootstraps each vnode
-  # and the role fails over with leadership.
+  # Builds the sharded control plane's ReplicatedDSRSM as routing-only: every vnode keeps its seed and is
+  # resolved on each call (`Malachi.Cluster.VnodeLocation`), without starting its cluster. The reconcile
+  # loop starts the clusters on the current leader (see `bootstrap_missing_vnodes/2`), so exactly one
+  # node bootstraps each vnode and the role fails over with leadership.
   defp build_replicated(vnodes) do
     Enum.reduce(vnodes, ReplicatedDSRSM.new(), fn {vnode_id, token, nodes}, replicated ->
-      {:ok, replicated} =
-        ReplicatedDSRSM.route_vnode(replicated, vnode_id, token, RingTopology.location(vnode_id, nodes))
-
+      {:ok, replicated} = ReplicatedDSRSM.route_vnode(replicated, vnode_id, token, nodes)
       replicated
     end)
   end
@@ -2531,7 +2611,7 @@ defmodule Malachi.BrokerServer do
   Rebuilds a sharded broker's metadata routing for a new ring `topology` (a vnode split adopted via
   gossip): the local read cache takes the new ring: existing vnodes keep their cached `Metadata`, a
   newly-added vnode starts **empty** until the next refresh from `ra`, and the write path is re-routed
-  over the topology's `%{vnode_id => nodes}` placements (`Malachi.Cluster.RingTopology.location/3`). Pure: the
+  over the topology's seeds, resolved on each call (`Malachi.Cluster.VnodeLocation.resolve/3`). Pure: the
   metadata catch-up for a new/changed vnode is the separate refresh side effect. Returns the new broker.
   """
   @spec adopt_topology(Broker.t(), RingTopology.t()) :: Broker.t()
@@ -2548,9 +2628,9 @@ defmodule Malachi.BrokerServer do
     }
   end
 
-  # The ReplicatedDSRSM (routing view) for a topology: its ring plus the vnode→server map.
+  # The ReplicatedDSRSM (routing view) for a topology: its ring plus each vnode's seed.
   defp replicated_of(%RingTopology{ring: ring} = topology) do
-    %ReplicatedDSRSM{ring: ring, vnodes: RingTopology.servers(topology)}
+    %ReplicatedDSRSM{ring: ring, vnodes: RingTopology.seeds(topology)}
   end
 
   # The bootstrap pass for an adopted `topology`. Every field of it that comes from the ring is rebuilt
@@ -2560,19 +2640,56 @@ defmodule Malachi.BrokerServer do
   # loop at boot and in `reconcile_now/2`, and in the task on every tick (#242). `orchestrator?` is the
   # one field that does not come from the ring, so it is kept.
   #
-  # The `nodes` of each vnode are the ring's recorded placement, and the pass starts a cluster over them
-  # for ANY vnode whose first recorded member did not answer in time, not only for one that was never
-  # formed. For a vnode a split added they are the nodes the split formed it on, but they are not the
-  # truth about membership once a rebalance has moved members (#243). And `MetadataServer.start/2`
-  # resumes only this node's own member: a remote member that is registered but stopped is started by
-  # `:ra.start_cluster` under a fresh uid, the amnesia `Malachi.Cluster.RaResume` describes. That
-  # exposure is the same for every vnode on this list, boot and split alike; adopting the ring only
-  # stops a split vnode from waiting for this node to restart before it is on the list.
+  # The `nodes` of each vnode are its seed, and the pass may form a cluster over them only under the rules
+  # of `bootstrap_missing_vnodes/2`: never for a vnode the ring marks as formed, and for any other only
+  # when every node that could hold it answered and none registers it. The marks come from the adopted
+  # ring, so a split's new vnode, published already marked, is never formed by this pass.
   defp adopt_bootstrap(nil, _topology, _replicated), do: nil
 
   defp adopt_bootstrap(bootstrap, topology, replicated) do
-    %{bootstrap | vnodes: RingTopology.vnode_placement(topology), replicated: replicated}
+    Map.merge(bootstrap, %{
+      vnodes: RingTopology.vnode_placement(topology),
+      replicated: replicated,
+      formed: RingTopology.formed(topology)
+    })
   end
+
+  # What the bootstrap pass may form, from the options the application hands in:
+  #
+  #   * `:metadata_topology` - the ring `Malachi.Application.boot_topology/3` resolved, and
+  #     `:metadata_topology_fn` the one the membership holds now; the marks come from whichever has the
+  #     higher version. Given as `nil`, no source is known and the pass forms nothing (`:unknown`). Not
+  #     given at all (a direct caller, a test) nothing is marked, and every vnode goes through the probe.
+  #   * `:bootstrap_universe` - `(-> [node] | :unknown)`, the nodes besides the seeds that could hold a
+  #     vnode: the configured ones and every node of the membership view. Default none.
+  #   * `:bootstrap_probe` - the registration probe (`Malachi.Cluster.VnodeRegistrations.probe/3`).
+  defp pop_bootstrap_gate(opts) do
+    {topology, opts} = Keyword.pop(opts, :metadata_topology, :not_given)
+    {topology_fn, opts} = Keyword.pop(opts, :metadata_topology_fn, fn -> nil end)
+    {universe, opts} = Keyword.pop(opts, :bootstrap_universe, fn -> [] end)
+    {probe, opts} = Keyword.pop(opts, :bootstrap_probe)
+
+    formed =
+      case topology do
+        :not_given -> MapSet.new()
+        boot -> formed_of(newest(boot, read_topology(topology_fn)))
+      end
+
+    {%{formed: formed, universe: universe, probe: probe, warned: MapSet.new()}, opts}
+  end
+
+  defp read_topology(topology_fn) do
+    topology_fn.()
+  catch
+    :exit, _reason -> nil
+  end
+
+  defp newest(%RingTopology{version: a} = boot, %RingTopology{version: b}) when a >= b, do: boot
+  defp newest(_boot, %RingTopology{} = live), do: live
+  defp newest(boot, _live), do: boot
+
+  defp formed_of(%RingTopology{} = topology), do: RingTopology.formed(topology)
+  defp formed_of(nil), do: :unknown
 
   # A command function over a single-vnode DSRSM whose lone vnode is an authoritative ra cluster:
   # route by topic to that vnode and apply the command through the Raft log (the deterministic apply

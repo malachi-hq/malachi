@@ -2,14 +2,10 @@ defmodule Malachi.Cluster.HashRingTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Cluster.HashRing
+  alias Malachi.Test.RingFixtures
 
   # Small ring (0..15) so token placement is easy to reason about.
-  defp ring(tokens) do
-    Enum.reduce(tokens, HashRing.new(ring_bits: 4), fn {vnode_id, token}, ring ->
-      {:ok, ring} = HashRing.add_vnode(ring, vnode_id, token)
-      ring
-    end)
-  end
+  defp ring(tokens), do: RingFixtures.ring(tokens, ring_bits: 4)
 
   # Whether `hash` falls in the arc (start_exclusive, end_inclusive], with wraparound.
   defp in_arc?(_hash, start, end_) when start == end_, do: true
