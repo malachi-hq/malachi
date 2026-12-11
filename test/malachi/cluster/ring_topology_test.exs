@@ -54,16 +54,30 @@ defmodule Malachi.Cluster.RingTopologyTest do
       assert grown.version == pending.version + 1
     end
 
-    test "a topology written before the marks reads as marking nothing, and every writer accepts it" do
-      old = without_marks(Topo.new(ring(v0: 0), %{v0: [:a]}))
+    test "a topology written before the marks marks every vnode on its ring, and every writer keeps that" do
+      old = without_marks(topology([v0: 0, v1: 100], []))
       refute Map.has_key?(old, :formed_vnodes)
+      all = MapSet.new([:v0, :v1])
 
-      refute Topo.formed?(old, :v0)
-      assert Topo.formed?(Topo.mark_formed(old, [:v0]), :v0)
-      assert Topo.formed(Topo.advance(old, ring(v0: 0), %{v0: [:a]})) == MapSet.new()
-      assert Topo.formed(Topo.begin_split(old, :v1, 100, [:a])) == MapSet.new()
-      assert Topo.formed(Topo.clear_pending(old)) == MapSet.new()
-      assert Topo.vnode_placement(old) == [{:v0, 0, [:a]}]
+      assert Topo.formed?(old, :v0) and Topo.formed?(old, :v1)
+      assert Topo.formed(old) == all
+      assert Topo.formed(Topo.mark_formed(old, [:v0])) == all
+      assert Topo.formed(Topo.begin_split(old, :v2, 500, [:a])) == all
+      assert Topo.formed(Topo.clear_pending(old)) == all
+      # a split completed over an old ring marks the vnode it formed as well
+      grown = Topo.advance(old, ring(v0: 0, v1: 100, v2: 500), %{v0: [:a], v1: [:a], v2: [:a]}, [:v2])
+      assert Topo.formed(grown) == MapSet.new([:v0, :v1, :v2])
+      assert Topo.vnode_placement(old) == [{:v0, 0, [node()]}, {:v1, 100, [node()]}]
+    end
+
+    test "a topology whose field is nil, as this release builds one, marks nothing" do
+      fresh = Topo.new(ring(v0: 0), %{v0: [:a]})
+      assert Map.fetch!(fresh, :formed_vnodes) == nil
+      refute Topo.formed?(fresh, :v0)
+    end
+
+    test "an old topology with no ring marks nothing" do
+      refute Topo.formed?(without_marks(%Topo{}), :v0)
     end
 
     test "the marks ride gossip: merge/2 keeps the marks of the higher version" do

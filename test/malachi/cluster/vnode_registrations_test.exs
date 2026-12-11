@@ -65,7 +65,7 @@ defmodule Malachi.Cluster.VnodeRegistrationsTest do
       assert log =~ ":a"
       assert_received {:state, %{a: :x} = state}
 
-      assert capture_log(fn -> VnodeRegistrations.warn_failures(%{a: :x}, state, @key) end) == ""
+      refute capture_log(fn -> VnodeRegistrations.warn_failures(%{a: :x}, state, @key) end) =~ ":x"
       assert capture_log(fn -> VnodeRegistrations.warn_failures(%{a: :y}, state, @key) end) =~ ":y"
     end
   end

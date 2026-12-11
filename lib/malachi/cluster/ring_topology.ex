@@ -25,8 +25,11 @@ defmodule Malachi.Cluster.RingTopology do
   It never decides whether a node hosts a vnode, nor who its members are.
 
   `formed_vnodes` is a one-way mark: once a vnode is in it, the boot path never forms that vnode again,
-  whatever answers. A ring written before the mark existed has no such key, and reads as having no vnode
-  marked (`formed?/2`), which keeps the boot path in its strictest regime rather than its loosest.
+  whatever answers. A ring written before the mark existed has no such key at all, and reads as marking
+  **every** vnode on it (`formed/1`): the release that wrote it formed every vnode of its ring at boot, and
+  a rebalance may since have moved any of them off its seed, where the boot path would otherwise form an
+  empty group in front of the members. A topology built by this release starts with the field `nil`, which
+  marks nothing: its vnodes go through the registration probe until the lease holder marks them.
 
   Convergence is a CRDT join: `merge/2` keeps the **higher version** (last-version-wins), with a
   deterministic term-order tiebreak on the rare same-version clash, so `merge` is commutative,
@@ -87,20 +90,27 @@ defmodule Malachi.Cluster.RingTopology do
   def seed_nodes(%__MODULE__{placements: placements}, vnode_id), do: Map.get(placements, vnode_id, [])
 
   @doc """
-  Whether `vnode_id` is marked as formed. A topology written before the mark existed has no
-  `formed_vnodes` key at all and marks nothing, as does one whose field is still `nil`.
+  Whether `vnode_id` is marked as formed (`formed/1`).
   """
   @spec formed?(t(), term()) :: boolean()
   def formed?(%__MODULE__{} = topology, vnode_id), do: MapSet.member?(formed(topology), vnode_id)
 
-  @doc "The vnodes marked as formed, empty for a topology written before the mark existed."
+  @doc """
+  The vnodes marked as formed. A topology written before the mark existed (no `formed_vnodes` key at all)
+  marks every vnode on its ring; one whose field is `nil` marks none. Every writer below keeps what this
+  answers, so the first mark written over an old ring keeps all of its vnodes marked.
+  """
   @spec formed(t()) :: MapSet.t()
   def formed(%__MODULE__{} = topology) do
-    case Map.get(topology, :formed_vnodes) do
-      %MapSet{} = formed -> formed
-      _absent_or_nil -> MapSet.new()
+    case Map.fetch(topology, :formed_vnodes) do
+      {:ok, %MapSet{} = formed} -> formed
+      {:ok, nil} -> MapSet.new()
+      :error -> ring_vnodes(topology.ring)
     end
   end
+
+  defp ring_vnodes(nil), do: MapSet.new()
+  defp ring_vnodes(%HashRing{} = ring), do: ring |> HashRing.vnode_ids() |> MapSet.new()
 
   @doc """
   Marks `vnode_ids` as formed at `version + 1`, keeping everything else (a pending split included). Only

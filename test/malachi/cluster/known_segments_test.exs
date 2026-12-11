@@ -196,16 +196,17 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
     end
 
     test "one deadline covers every node tried for an owner, never one per node" do
-      # a vnode no node hosts, behind a seed of three unreachable nodes: the call is bounded by its timeout
+      # a vnode behind a seed of three nodes that swallow the call (TEST-NET-1 addresses, where the
+      # connection attempt hangs rather than being refused): a bound per node would wait three timeouts
       silent = :"ks_deadline_#{System.unique_integer([:positive])}"
       {:ok, ring} = HashRing.add_vnode(HashRing.new(), silent, 0)
       id = {{topic_on(ring, silent, "deadline"), 0}, 1}
-      seed = [:"n1@127.0.0.1", :"n2@127.0.0.1", :"n3@127.0.0.1"]
+      seed = [:"n1@192.0.2.1", :"n2@192.0.2.2", :"n3@192.0.2.3"]
       lonely = RingTopology.new(ring, %{silent => seed})
 
       {elapsed_us, answer} = :timer.tc(fn -> ReplicatedDSRSM.known_segments(lonely, [id], 300) end)
       assert answer == {:error, {:vnodes_unreachable, [silent]}}
-      assert elapsed_us < 1_500_000, "took #{div(elapsed_us, 1000)} ms"
+      assert elapsed_us < 600_000, "took #{div(elapsed_us, 1000)} ms"
     end
 
     test "tries every node of a placement, since a rebalance moves members from where they were put" do

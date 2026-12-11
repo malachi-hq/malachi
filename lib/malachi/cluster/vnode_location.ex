@@ -19,13 +19,19 @@ defmodule Malachi.Cluster.VnodeLocation do
     4. last, the seed nodes the view does not count alive, so a view that has not converged yet (a cold
        restart) still tries them.
 
-  The local node comes first within the first group that holds it, since it answers whenever this node
-  does. A member `ra` lists but that was removed while its node was down can come back in pre_vote and
-  answer no leader; the next node is then asked, and a node that hosts nothing finds it once the orphan
-  sweeper removed that member. The seed only orders the attempts: it never decides who is a member.
+  Within the members, the leader the leaderboard records comes first. With no leader recorded, the local
+  node goes after the other members: a local member that knows no leader may be one removed while its
+  node was down and restarted in pre_vote, and `ra` holds every call to such a member until the caller's
+  timeout, which `Malachi.Cluster.RaCluster` does not step past (the command may have been applied). The
+  other members it lists answer with the leader or a redirect. That only narrows the window: until the
+  orphan sweeper removes such a member, a call that reaches it first (the other members unreachable, or a
+  node hosting nothing that tries it as an alive node) still waits out its timeout. In every later group
+  the local node comes first, since it answers whenever this node does. The seed only orders the
+  attempts: it never decides who is a member.
 
-  Pure given its two seams, `:members_fn` (the leaderboard lookup) and `:alive_fn` (the alive nodes, from
-  `Malachi.Cluster.MembershipServer.alive_nodes_local/1`), so the order is testable without `ra`.
+  Pure given its seams, `:members_fn` and `:leader_fn` (the leaderboard lookups) and `:alive_fn` (the
+  alive nodes, from `Malachi.Cluster.MembershipServer.alive_nodes_local/1`), so the order is testable
+  without `ra`.
   """
 
   alias Malachi.Cluster.MembershipServer
@@ -38,23 +44,25 @@ defmodule Malachi.Cluster.VnodeLocation do
 
   ## Options
     * `:members_fn` - `(vnode_id -> [server_id] | :undefined)`, default `:ra_leaderboard.lookup_members/1`.
+    * `:leader_fn` - `(vnode_id -> server_id | :undefined)`, default `:ra_leaderboard.lookup_leader/1`.
     * `:alive_fn` - `(-> [node()])`, default the alive nodes of the local membership view.
     * `:self` - this node, default `node()`.
   """
   @spec resolve(atom(), [node()], keyword()) :: RaCluster.location()
   def resolve(vnode_id, seed_nodes, opts \\ []) do
     members_fn = Keyword.get(opts, :members_fn, &:ra_leaderboard.lookup_members/1)
+    leader_fn = Keyword.get(opts, :leader_fn, &:ra_leaderboard.lookup_leader/1)
     alive_fn = Keyword.get(opts, :alive_fn, fn -> MembershipServer.alive_nodes_local(@membership) end)
     self = Keyword.get(opts, :self, node())
 
-    members = member_nodes(members_fn.(vnode_id))
+    members = vnode_id |> members_fn.() |> member_nodes() |> leader_first(leader_fn.(vnode_id), self)
     alive = alive_fn.()
     alive_set = MapSet.new(alive)
     {live_seed, dead_seed} = Enum.split_with(seed_nodes, &MapSet.member?(alive_set, &1))
 
-    [members, live_seed, Enum.sort(alive), dead_seed]
+    [live_seed, Enum.sort(alive), dead_seed]
     |> Enum.map(&local_first(&1, self))
-    |> Enum.concat()
+    |> then(&Enum.concat([members | &1]))
     |> Enum.uniq()
     |> case do
       [] -> [{vnode_id, self}]
@@ -66,6 +74,16 @@ defmodule Malachi.Cluster.VnodeLocation do
   # not exist yet) lists nothing.
   defp member_nodes(members) when is_list(members), do: for({_name, node} <- members, is_atom(node), do: node)
   defp member_nodes(_undefined), do: []
+
+  # The recorded leader first; with none, a local member is the one that may be stranded in pre_vote, so
+  # the other members are asked before it.
+  defp leader_first(members, {_name, leader}, _self) when is_atom(leader) do
+    if leader in members, do: [leader | List.delete(members, leader)], else: members
+  end
+
+  defp leader_first(members, _undefined, self) do
+    if self in members, do: List.delete(members, self) ++ [self], else: members
+  end
 
   defp local_first(nodes, self) do
     if self in nodes, do: [self | List.delete(nodes, self)], else: nodes

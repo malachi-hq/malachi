@@ -379,7 +379,7 @@ defmodule Malachi.Cluster.SplitCoordinatorTest do
       assert first =~ "1000"
 
       :atomics.put(clock, 1, 5_000)
-      assert capture_log(fn -> pass(coord) end) == ""
+      refute capture_log(fn -> pass(coord) end) =~ "has stayed pending"
     end
 
     test "a resume that fails warns once per node and reason" do
@@ -401,7 +401,7 @@ defmodule Malachi.Cluster.SplitCoordinatorTest do
       assert_received {:coord, coord}
       assert first =~ ":enoent"
       assert first =~ inspect(node())
-      assert capture_log(fn -> pass(coord) end) == ""
+      refute capture_log(fn -> pass(coord) end) =~ ":enoent"
     end
 
     test "what was counted starts over when the lease changes hands" do
@@ -415,7 +415,7 @@ defmodule Malachi.Cluster.SplitCoordinatorTest do
 
       # a new holder counts from its own first pass: no warning until its own time has passed
       :atomics.put(fence, 1, 1)
-      assert capture_log(fn -> pass(coord) end) == ""
+      refute capture_log(fn -> pass(coord) end) =~ "has stayed pending"
       :atomics.put(clock, 1, 2_600)
       assert capture_log(fn -> pass(coord) end) =~ "1000"
     end

@@ -79,8 +79,8 @@ defmodule Malachi.Consumer.CoordinatorRouter do
   """
   @spec resolve(atom(), term()) :: GenServer.server()
   def resolve(base_name, topic) do
-    with {:ok, vnode_id, server_id} <- route(topic, topology(), &VnodeLocation.resolve/2),
-         owner when is_atom(owner) and not is_nil(owner) <- leader_node(server_id) do
+    with {:ok, vnode_id, target} <- route(topic, topology(), &{:seed, &1, &2}),
+         owner when is_atom(owner) and not is_nil(owner) <- leader_node(target) do
       name = if vnode_id == nil, do: base_name, else: coordinator_name(base_name, vnode_id)
       if owner == node(), do: name, else: {name, owner}
     else
@@ -162,7 +162,15 @@ defmodule Malachi.Consumer.CoordinatorRouter do
 
   # ra server ids are `{name, node}`; the node leading the vnode's Raft cluster coordinates its topics. A
   # cluster this node is a member of has its leader in ra's local table, read with no round trip; another
-  # (a vnode placed elsewhere) is asked, briefly.
+  # (a vnode placed elsewhere) is asked, briefly. A vnode reached through its seed is resolved into a
+  # location only when the table does not know its leader: a hosting node never pays for it.
+  defp leader_node({:seed, vnode_id, seed}) do
+    case :ra_leaderboard.lookup_leader(vnode_id) do
+      {_name, owner_node} -> owner_node
+      :undefined -> ask_leader(VnodeLocation.resolve(vnode_id, seed))
+    end
+  end
+
   defp leader_node([{_name, _node} = server_id | _others] = location), do: leader_node(server_id, location)
   defp leader_node({_name, _node} = server_id), do: leader_node(server_id, server_id)
 

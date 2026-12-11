@@ -2102,11 +2102,14 @@ defmodule Malachi.BrokerServerRaTest do
         reconcile_read_timeout: 500
       ]
 
-      gate_opts = Keyword.take(opts, [:metadata_topology, :bootstrap_universe, :bootstrap_probe])
+      gate_opts =
+        Keyword.take(opts, [:metadata_topology, :bootstrap_universe, :bootstrap_probe, :brokers_refresh_interval])
 
       log =
         capture_log(fn ->
           {:ok, server} = BrokerServer.start_link("unused", Keyword.merge(base, gate_opts))
+          # the boot pass runs in handle_continue, after start_link returns: wait for it inside the capture
+          _ = :sys.get_state(server)
           send(self(), {:server, server})
         end)
 
@@ -2221,6 +2224,49 @@ defmodule Malachi.BrokerServerRaTest do
       changed = capture_log(fn -> BrokerServer.reconcile_now(ctx.server) end)
       assert changed =~ "did not answer"
       refute MetadataServer.ready?([{ctx.vnode, node()}])
+    end
+
+    test "the periodic passes, each in its own task, log a reason once as well" do
+      parent = self()
+      holder = :"holder@127.0.0.1"
+
+      probe = fn node, ids ->
+        case :persistent_term.get({__MODULE__, :periodic_answer}, :registered) do
+          :registered when node == holder -> {:ok, Map.new(ids, &{&1, "uid"})}
+          :silent when node == holder -> {:error, :nodedown}
+          _other -> answers(%{}).(node, ids)
+        end
+        |> tap(fn _ -> send(parent, :probed) end)
+      end
+
+      on_exit(fn -> :persistent_term.erase({__MODULE__, :periodic_answer}) end)
+
+      ctx = boot_gate(bootstrap_probe: probe, bootstrap_universe: fn -> [holder] end, brokers_refresh_interval: 30)
+
+      assert ctx.log =~ "register a member of it"
+
+      same = capture_log(fn -> await_passes(4) end)
+      refute same =~ "register a member of it"
+
+      :persistent_term.put({__MODULE__, :periodic_answer}, :silent)
+      changed = capture_log(fn -> await_passes(4) end)
+      assert length(String.split(changed, "did not answer")) == 2, changed
+    end
+
+    # Waits for `count` more probes (one per pass over a universe of one node), dropping the ones already
+    # received, then lets the last pass's reply reach the server.
+    defp await_passes(count) do
+      flush_probes()
+      for _ <- 1..count, do: assert_receive(:probed, 2_000)
+      Process.sleep(100)
+    end
+
+    defp flush_probes do
+      receive do
+        :probed -> flush_probes()
+      after
+        0 -> :ok
+      end
     end
   end
 end

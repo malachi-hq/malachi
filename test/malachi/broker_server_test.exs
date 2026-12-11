@@ -901,7 +901,7 @@ defmodule Malachi.BrokerServerTest do
 
       assert adopted.bootstrap.vnodes == [{:v0, 0, [node()]}]
       assert adopted.bootstrap.replicated.vnodes == %{v0: [node()]}
-      # a ring written before the marks marks nothing
+      # a ring this release built marks nothing until the lease holder marks it
       assert adopted.bootstrap.formed == MapSet.new()
     end
 

@@ -1338,6 +1338,81 @@ defmodule Malachi.ApplicationTest do
       assert App.parse_topology("n1@h=a,bogus,n2@h=b") == %{:n1@h => "a", :n2@h => "b"}
     end
   end
+
+  describe "the boot path's sources for the marks and the probe" do
+    import ExUnit.CaptureLog
+
+    alias Malachi.Cluster.Membership
+    alias Malachi.Cluster.MembershipServer
+    alias Malachi.Cluster.RingTopology
+    alias Malachi.Test.PollingHelper
+    alias Malachi.Test.RingFixtures
+
+    @timings [protocol_period: 15, ack_timeout: 15, suspicion_timeout: 90]
+
+    # A membership whose view holds `ghost`, a node that never answers, once it counts it dead.
+    defp membership_with_dead_peer do
+      name = :"app_boot_ms_#{System.unique_integer([:positive])}"
+      ghost = :"ghost_#{System.unique_integer([:positive])}@127.0.0.1"
+      start_supervised!({MembershipServer, [name: name, peers: [{name, ghost}]] ++ @timings}, id: name)
+
+      PollingHelper.wait_until!(fn -> Membership.status(MembershipServer.view(name), {name, ghost}) == :dead end)
+      {name, ghost}
+    end
+
+    test "a sharded node hands the broker the resolved ring, the live ring and the probe's universe" do
+      {membership, ghost} = membership_with_dead_peer()
+      resolved = RingFixtures.topology([vn_0: 0], formed: [:vn_0])
+      live = RingFixtures.topology([vn_0: 0, vn_1: 1], version: 3)
+      :ok = MembershipServer.set_topology(membership, live)
+      vnodes = RingTopology.vnode_placement(resolved)
+
+      opts = App.metadata_opts(:cluster, [:cfg@h], vnodes, resolved, membership)
+
+      assert opts[:metadata_vnodes] == vnodes
+      assert opts[:metadata_topology] == resolved
+      assert opts[:metadata_topology_fn].() == live
+      assert is_function(opts[:bootstrap_orchestrator], 0)
+
+      # the configured nodes and every node of the view, a dead one included: a dead node may hold a member
+      universe = opts[:bootstrap_universe].()
+      assert Enum.sort(universe) == Enum.sort([:cfg@h, node(), ghost])
+      refute ghost in MembershipServer.alive_nodes_local(membership)
+    end
+
+    test "with no membership to read, the universe is unknown and nothing can be formed from it" do
+      opts =
+        App.metadata_opts(:cluster, [:cfg@h], [{:vn_0, 0, [node()]}], nil, :"app_boot_none_#{System.unique_integer()}")
+
+      assert opts[:bootstrap_universe].() == :unknown
+    end
+
+    test "an unsharded control plane takes none of them" do
+      opts = App.metadata_opts(:cluster, [node()], nil, nil)
+      refute Keyword.has_key?(opts, :bootstrap_universe)
+      refute Keyword.has_key?(opts, :metadata_topology)
+    end
+
+    test "the rebalance reads its marks from the ring the membership holds" do
+      {membership, _ghost} = membership_with_dead_peer()
+      :ok = MembershipServer.set_topology(membership, RingFixtures.topology([vn_0: 0, vn_1: 1], formed: [:vn_1]))
+
+      assert App.current_formed(membership) == {:ok, MapSet.new([:vn_1])}
+
+      seams = moving_seams(fn -> App.current_formed(membership) end)
+      log = capture_log(fn -> send(self(), {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], seams)}) end)
+
+      assert_received {:plan, plan}
+      assert plan_vnodes(plan) == [:vn_1]
+      assert log =~ ":vn_0"
+    end
+
+    test "a membership that holds no ring, or none at all, gives no marks" do
+      {membership, _ghost} = membership_with_dead_peer()
+      assert App.current_formed(membership) == :error
+      assert App.current_formed(:"app_boot_none_#{System.unique_integer()}") == :error
+    end
+  end
 end
 
 defmodule Malachi.ApplicationLivePlacementTest do

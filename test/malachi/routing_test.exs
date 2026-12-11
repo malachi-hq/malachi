@@ -135,14 +135,21 @@ defmodule Malachi.RoutingTest do
   end
 
   describe "metadata_source/3" do
-    test "a sharded control plane reads the vnode that owns the topic" do
-      {:ok, ring} = HashRing.add_vnode(HashRing.new(), :vn_0, 0)
-      topology = %{ring: ring, seeds: %{vn_0: [:malachi@a]}}
+    test "a sharded control plane reads the vnode that owns the topic, from the members ra lists first" do
+      vnode = :"routing_vn_#{System.unique_integer([:positive])}"
+      {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
+      topology = %{ring: ring, seeds: %{vnode => [:malachi@a]}}
 
-      # the seed is resolved on the call, so it is one of the nodes tried, not the only one
-      assert {:ok, [_ | _] = location} = Routing.metadata_source("orders", topology, :malachi_log)
-      assert {:vn_0, :malachi@a} in location
-      assert Enum.all?(location, &match?({:vn_0, _node}, &1))
+      # a member the seed does not name, as a rebalance leaves one: ra's own record of the vnode
+      :ok = :ra_leaderboard.record(vnode, {vnode, :malachi@moved}, [{vnode, :malachi@moved}])
+      on_exit(fn -> :ra_leaderboard.clear(vnode) end)
+
+      # the seed is resolved on the call: what ra lists comes first, the seed is still tried after it
+      assert {:ok, [{^vnode, :malachi@moved} | _] = location} =
+               Routing.metadata_source("orders", topology, :malachi_log)
+
+      assert {vnode, :malachi@a} in location
+      assert Enum.all?(location, &match?({^vnode, _node}, &1))
     end
 
     test "a vnode missing from the seed map, or an empty ring, is unavailable" do

@@ -3,8 +3,13 @@ defmodule Malachi.Cluster.VnodeLocationTest do
 
   alias Malachi.Cluster.VnodeLocation
 
-  defp resolve(seed, members, alive, self \\ :me@h) do
-    VnodeLocation.resolve(:v0, seed, members_fn: fn :v0 -> members end, alive_fn: fn -> alive end, self: self)
+  defp resolve(seed, members, alive, self \\ :me@h, leader \\ :undefined) do
+    VnodeLocation.resolve(:v0, seed,
+      members_fn: fn :v0 -> members end,
+      leader_fn: fn :v0 -> leader end,
+      alive_fn: fn -> alive end,
+      self: self
+    )
   end
 
   defp nodes(location), do: Enum.map(location, fn {:v0, node} -> node end)
@@ -20,9 +25,25 @@ defmodule Malachi.Cluster.VnodeLocationTest do
     assert Enum.all?(location, &match?({:v0, _}, &1))
   end
 
-  test "the local node comes first in the group that holds it" do
-    assert nodes(resolve([:a@h], [{:v0, :a@h}, {:v0, :me@h}], [:a@h, :me@h])) == [:me@h, :a@h]
+  test "the local node comes first in every group after the members" do
     assert nodes(resolve([:a@h, :me@h], [], [:a@h, :me@h])) == [:me@h, :a@h]
+    assert nodes(resolve([:gone@h], [], [:a@h, :me@h])) == [:me@h, :a@h, :gone@h]
+  end
+
+  test "the leader the leaderboard records comes first among the members" do
+    members = [{:v0, :a@h}, {:v0, :me@h}, {:v0, :b@h}]
+    assert nodes(resolve([], members, [], :me@h, {:v0, :b@h})) == [:b@h, :a@h, :me@h]
+    assert nodes(resolve([], members, [], :me@h, {:v0, :me@h})) == [:me@h, :a@h, :b@h]
+  end
+
+  test "with no leader recorded, a local member that may be stranded in pre_vote is asked after the others" do
+    members = [{:v0, :me@h}, {:v0, :a@h}, {:v0, :b@h}]
+    assert nodes(resolve([:me@h], members, [:me@h, :a@h, :b@h])) == [:a@h, :b@h, :me@h]
+  end
+
+  test "a recorded leader that is not among the members leaves ra's order as it is" do
+    members = [{:v0, :a@h}, {:v0, :me@h}]
+    assert nodes(resolve([], members, [], :me@h, {:v0, :gone@h})) == [:a@h, :me@h]
   end
 
   test "a vnode the seed does not mention is found through what ra lists and what is alive" do

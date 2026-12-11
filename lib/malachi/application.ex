@@ -778,9 +778,9 @@ defmodule Malachi.Application do
   # `{:ok, nil}` (no topology published yet) is deliberately distinct from `:error` (could not be read):
   # a cluster genuinely has no ring before one is published, and a caller must be able to tell the two
   # apart before it acts on an absence.
-  @spec current_topology() :: {:ok, RingTopology.t() | nil} | :error
-  defp current_topology do
-    {:ok, MembershipServer.topology(Malachi.LogMembership, @topology_read_timeout_ms)}
+  @spec current_topology(GenServer.server()) :: {:ok, RingTopology.t() | nil} | :error
+  defp current_topology(membership \\ Malachi.LogMembership) do
+    {:ok, MembershipServer.topology(membership, @topology_read_timeout_ms)}
   catch
     # a membership that is not running, is restarting, or is too busy to answer in time
     :exit, _reason -> :error
@@ -1060,8 +1060,11 @@ defmodule Malachi.Application do
     keep
   end
 
-  defp current_formed do
-    case current_topology() do
+  @doc false
+  # The marks of the ring `membership` holds now: `:error` when it cannot be read or holds none.
+  @spec current_formed(GenServer.server()) :: {:ok, MapSet.t()} | :error
+  def current_formed(membership \\ Malachi.LogMembership) do
+    case current_topology(membership) do
       {:ok, %RingTopology{} = topology} -> {:ok, RingTopology.formed(topology)}
       _none_or_unreadable -> :error
     end
@@ -2073,24 +2076,28 @@ defmodule Malachi.Application do
   #
   # `vnodes` is resolved once in `log_children/0` and passed in, rather than recomputed here: it now
   # comes from a live `ra` read, and two reads can disagree.
-  defp metadata_opts(cluster, nodes, nil, _topology), do: metadata_cluster_opts(cluster, nodes)
+  @doc false
+  @spec metadata_opts(term(), [node()], list() | nil, RingTopology.t() | nil, atom()) :: keyword()
+  def metadata_opts(cluster, nodes, vnodes, topology, membership \\ Malachi.LogMembership)
+
+  def metadata_opts(cluster, nodes, nil, _topology, _membership), do: metadata_cluster_opts(cluster, nodes)
 
   # The bootstrap pass forms a vnode only under the marks of the ring and the registration probe (see
   # `Malachi.BrokerServer`): the marks come from the ring `boot_topology/3` resolved or the one the
   # membership holds now, whichever is newer, and the nodes that must answer the probe are the configured
   # ones plus every node of the view, whatever its status.
-  defp metadata_opts(_cluster, nodes, vnodes, topology) do
+  def metadata_opts(_cluster, nodes, vnodes, topology, membership) do
     [
       metadata_vnodes: vnodes,
-      bootstrap_orchestrator: membership_leader(Malachi.LogMembership),
+      bootstrap_orchestrator: membership_leader(membership),
       metadata_topology: topology,
-      metadata_topology_fn: fn -> MembershipServer.topology(Malachi.LogMembership, @topology_read_timeout_ms) end,
-      bootstrap_universe: fn -> bootstrap_universe(nodes) end
+      metadata_topology_fn: fn -> MembershipServer.topology(membership, @topology_read_timeout_ms) end,
+      bootstrap_universe: fn -> bootstrap_universe(nodes, membership) end
     ]
   end
 
-  defp bootstrap_universe(nodes) do
-    case MembershipServer.known_nodes(Malachi.LogMembership) do
+  defp bootstrap_universe(nodes, membership) do
+    case MembershipServer.known_nodes(membership) do
       :unknown -> :unknown
       known -> Enum.uniq(nodes ++ known)
     end
