@@ -104,6 +104,67 @@ defmodule Malachi.BrokerServerTest do
     end
   end
 
+  describe "a membership view below the replica floor" do
+    import ExUnit.CaptureLog
+
+    # Three replication servers, a factor of 3, and a membership view the test moves by hand.
+    defp three_with_view(directory, view) do
+      repls =
+        for n <- 1..3 do
+          dir = Path.join(directory, "repl#{n}")
+          {:ok, repl} = ReplicationServer.start_link(directory: dir)
+          on_exit(fn -> stop_quietly(repl) end)
+          repl
+        end
+
+      {:ok, live} = Agent.start_link(fn -> view.(repls) end)
+
+      server =
+        start(directory,
+          brokers: repls,
+          replication_factor: 3,
+          live_brokers: fn -> Agent.get(live, & &1) end,
+          brokers_refresh_interval: 3_600_000
+        )
+
+      {:ok, root} = BrokerServer.create_topic(server, "events", 4)
+      %{server: server, repls: repls, live: live, root: root}
+    end
+
+    defp refresh(%{server: server}) do
+      send(server, :refresh_brokers)
+      :sys.get_state(server)
+    end
+
+    test "refuses the range's first segment while the view holds one broker, and opens it once the view is back",
+         %{tmp_dir: directory} do
+      %{repls: [one | _] = repls, live: live} = cluster = three_with_view(directory, &Enum.take(&1, 1))
+
+      log = capture_log(fn -> refresh(cluster) end)
+      assert log =~ "fewer brokers than a new segment's floor of 2 replica(s)"
+      assert log =~ inspect([one])
+
+      assert {:error, :insufficient_replicas} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+
+      # the same view again says nothing more: the crossing was already reported
+      refute capture_log(fn -> refresh(cluster) end) =~ "floor"
+
+      Agent.update(live, fn _ -> repls end)
+      log = capture_log(fn -> refresh(cluster) end)
+      assert log =~ "is back at the floor of 2 replica(s)"
+
+      assert {:ok, _placements} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+      assert read_all(cluster.server, cluster.root) |> Enum.map(& &1.value) == ["a"]
+    end
+
+    test "a view with one broker of three out reports nothing and opens on the two left", %{tmp_dir: directory} do
+      cluster = three_with_view(directory, &Enum.take(&1, 2))
+
+      refute capture_log(fn -> refresh(cluster) end) =~ "floor"
+      assert {:ok, _placements} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+    end
+  end
+
   describe "durability" do
     test "records are durable on return: no explicit sync needed", %{tmp_dir: directory} do
       {server, root_id} = with_topic(directory)

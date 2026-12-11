@@ -607,6 +607,47 @@ defmodule Malachi.Loadtest.ProducerTest do
     end
   end
 
+  # `insufficient_replicas`: the broker would not open the range's next segment while its membership view held
+  # too few brokers. Nothing was stored and the routes did not change, so it is sent again the same way, but
+  # only after a fixed backoff, even the first time, the time a view takes to catch up.
+  test "an append refused insufficient_replicas goes out again after a backoff, acknowledged once, with no failure" do
+    stub = start_stub(%{27 => {:after, 1, {:refuse_append, "insufficient_replicas"}, :default}})
+    {:ok, p} = stub |> stub_router() |> Producer.new(stub_opts(stub), max_inflight: 4) |> Producer.prepare("t", 2_000)
+
+    started = System.monotonic_time(:millisecond)
+    {p, []} = Producer.produce(p, "t", entries(["a"]), now())
+    {p, events, :idle} = Producer.await(p, 5_000)
+    took = System.monotonic_time(:millisecond) - started
+
+    assert acked(events) == ["a"]
+    assert failed(events) == []
+    assert [{1, 0, ["a"]}, {2, 0, ["a"]}] = StreamStub.appends(stub)
+    # the fixed backoff of `Links.unadvertised/4`, where a refusal that is routing would go out at once
+    assert took >= 200
+    assert Producer.stats(p).redirects_by == %{"insufficient_replicas" => 1}
+    assert_reasons_add_up(p)
+  end
+
+  test "an open refused insufficient_replicas waits a backoff and opens again, with no failure" do
+    # the first open is refused, every later one taken
+    stub = start_stub(%{26 => {:cycle, [{:error, "insufficient_replicas"}, :default, :default, :default]}})
+    p = Producer.new(stub_router(stub), stub_opts(stub))
+
+    {p, []} = Producer.produce(p, "t", entries(["a"]), now())
+    {p, [], :idle} = Producer.await(p, 2_000, &(Producer.stats(&1).redirects == 1))
+    # a backoff from the first refusal, where an open refused `moved` would open again at once
+    assert %{retry_at: retry_at, stream: nil} = p.lanes[{"t", 0}]
+    assert is_integer(retry_at)
+
+    {p, events, :idle} = Producer.await(p, 5_000)
+
+    assert acked(events) == ["a"]
+    assert failed(events) == []
+    assert StreamStub.opened(stub) == 1
+    assert Producer.stats(p).redirects_by == %{"insufficient_replicas" => 1}
+    assert_reasons_add_up(p)
+  end
+
   test "routing refusals on several appends in flight resend them in the order they were sent, after the move" do
     stub = start_stub(%{27 => {:after, 3, {:refuse_append, "not_primary"}, :default}})
     {:ok, p} = stub |> stub_router() |> Producer.new(stub_opts(stub), max_inflight: 4) |> Producer.prepare("t", 2_000)

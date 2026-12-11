@@ -2070,8 +2070,35 @@ defmodule Malachi.BrokerServer do
 
   defp refresh_broker_set(broker, live_brokers) do
     case ask_membership(live_brokers, []) do
-      [] -> broker
-      live -> Broker.set_brokers(broker, live)
+      [] ->
+        broker
+
+      live ->
+        report_replica_floor(broker, live)
+        Broker.set_brokers(broker, live)
+    end
+  end
+
+  # Says once when the view new segments are placed by falls below the replica floor, and once when it is
+  # back, rather than on every produce refused meanwhile: those are counted
+  # (`Malachi.Metrics.increment_segment_refused_insufficient_replicas/0`).
+  defp report_replica_floor(broker, live) do
+    case {Broker.below_replica_floor?(broker, broker.brokers), Broker.below_replica_floor?(broker, live)} do
+      {false, true} ->
+        Logger.warning(
+          I18n.t(:replica_floor_unmet,
+            live: inspect(live),
+            floor: Broker.replica_floor(broker),
+            cluster_size: broker.cluster_size,
+            replication_factor: broker.replication_factor
+          )
+        )
+
+      {true, false} ->
+        Logger.info(I18n.t(:replica_floor_met, live: inspect(live), floor: Broker.replica_floor(broker)))
+
+      _unchanged ->
+        :ok
     end
   end
 

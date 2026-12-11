@@ -24,7 +24,10 @@ defmodule Malachi.Loadtest.Producer do
   the broker refused `not_primary` or `sealed` is routing too, with no event: the broker answers those only
   for an append it stored nothing of (`Malachi.BrokerServer.send_stream_produce/6`), so once the stream
   drains its records go back to the front of their range's buffer, in the order they were sent, and out on
-  the stream the routes name next, the range counted as redirected (`Malachi.Loadtest.Links.redirected/4`). An open refused `moved`, `stale_routes`,
+  the stream the routes name next, the range counted as redirected (`Malachi.Loadtest.Links.redirected/4`). So is
+  `insufficient_replicas`, the broker refusing to open the range's next segment while its membership view
+  holds too few brokers: an append or an open refused that is sent again the same way, but only after a fixed
+  backoff, the time the view takes to catch up. An open refused `moved`, `stale_routes`,
   `not_owner` or `migrating` reads the routes again and opens where they say, backing off once it has
   been redirected 5 times in a row; routes that name a range's primary with no address are a redirect too,
   read again after a backoff (`Malachi.Loadtest.Links.unadvertised/4`), and the range's records wait in
@@ -32,7 +35,7 @@ defmodule Malachi.Loadtest.Producer do
 
   `stats/1` counts what routing did: streams told `moved`, redirects, route reads, dropped connections and
   failed connects, and `:redirects_by`, the same redirects by the refusal that caused each (the open's
-  refusal, `unadvertised`, or an append's `not_primary` or `sealed`) plus the `moved` pushes under
+  refusal, `unadvertised`, or an append's `not_primary`, `sealed` or `insufficient_replicas`) plus the `moved` pushes under
   `moved_push`. So the redirects under any key but `moved_push` add up to `:redirects`, and `moved_push`
   equals `:moved`. Only this producer keeps `:redirects_by`; the consumer, the fetcher and the Node
   generator count redirects without a reason.
@@ -91,7 +94,12 @@ defmodule Malachi.Loadtest.Producer do
   @sequence_breaks ["sequence_gap", "sequence_repeat"]
   # The errors with which a broker refuses an append it stored nothing of because the range is written
   # elsewhere now: routing, sent again, not a failure (see the moduledoc).
-  @routing_refusals ["not_primary", "sealed"]
+  # Plus `insufficient_replicas`, a refusal to open the range's next segment while the broker's membership
+  # view is too small for one (`Malachi.Broker.replica_floor/1`): it stored nothing either, and the routes do
+  # not change, so it is sent again the same way after a fixed backoff (`Links.unadvertised/4`), the time a
+  # view takes to catch up, rather than at once.
+  @view_refusals ["insufficient_replicas"]
+  @routing_refusals ["not_primary", "sealed"] ++ @view_refusals
 
   @enforce_keys [:router, :conn_opts]
   defstruct [
@@ -676,8 +684,8 @@ defmodule Malachi.Loadtest.Producer do
     reason = Wire.decode_error_reason(payload)
     lane = %{Map.fetch!(p.lanes, key) | stream: nil}
 
-    if is_redirect(reason) do
-      {p |> Links.redirected(key, lane, now) |> count_by_reason(reason), events}
+    if is_redirect(reason) or reason in @view_refusals do
+      {p |> redirect_after(key, lane, reason, now) |> count_by_reason(reason), events}
     else
       {p, failed} = fail_buffer(p, key, lane, reason, now)
       {p, events ++ failed}
@@ -764,12 +772,20 @@ defmodule Malachi.Loadtest.Producer do
   defp count_rerouted(p, key, %{rerouted: rerouted, routing_reason: reason}) do
     if MapSet.size(rerouted) == 0,
       do: p,
-      else: p |> Links.redirected(key, Map.fetch!(p.lanes, key), mono_ms()) |> count_by_reason(reason)
+      else: p |> redirect_after(key, Map.fetch!(p.lanes, key), reason, mono_ms()) |> count_by_reason(reason)
   end
+
+  # A refusal that waits on a membership view waits a fixed backoff even the first time; the others only
+  # once the lane has been redirected several times in a row (`Links.redirected/4`).
+  defp redirect_after(p, key, lane, reason, now) when reason in @view_refusals,
+    do: Links.unadvertised(p, key, lane, now)
+
+  defp redirect_after(p, key, lane, _reason, now), do: Links.redirected(p, key, lane, now)
 
   # What routing did, by the reason that made it: each redirect (`:redirects`) under the refusal that
   # caused it (an open refused `moved`, `stale_routes`, `not_owner` or `migrating`, routes naming no
-  # address as `unadvertised`, an append refused `not_primary` or `sealed`), and each `moved` push
+  # address as `unadvertised`, an append refused `not_primary`, `sealed` or `insufficient_replicas`, an open
+  # refused `insufficient_replicas`), and each `moved` push
   # (`:moved`) under `moved_push`, apart from an open refused `moved`.
   defp count_by_reason(p, reason),
     do: %{p | stats: %{p.stats | redirects_by: Map.update(p.stats.redirects_by, reason, 1, &(&1 + 1))}}

@@ -26,14 +26,14 @@ defmodule Malachi.Test.StreamCluster do
 
   @doc """
   Starts three peers, each running a replication server and a broker over one replicated control plane
-  (replication factor 2, every peer counting all three as live), with segments that ask to roll once they
-  hold three records like `Record.new("r00", key: "k")`, and creates the topic `"events"` with a 4-bit
+  (replication factor 2 unless `:replication_factor` says otherwise, every peer counting all three as live),
+  with segments that ask to roll once they hold three records like `Record.new("r00", key: "k")`, and creates the topic `"events"` with a 4-bit
   keyspace. Must run in the test process: the peers are stopped and their directories removed when the
   test exits. Returns the nodes, the replication servers' references (in the nodes' order) and the
   topic's root range.
   """
-  @spec start() :: %{nodes: [node()], refs: [{atom(), node()}], root: Malachi.Metadata.range_id()}
-  def start do
+  @spec start(keyword()) :: %{nodes: [node()], refs: [{atom(), node()}], root: Malachi.Metadata.range_id()}
+  def start(opts \\ []) do
     peers = Enum.map(1..3, fn _ -> RaPeers.start(nil) end)
     ExUnit.Callbacks.on_exit(fn -> Enum.each(peers, &RaPeers.stop/1) end)
     nodes = Enum.map(peers, & &1.node)
@@ -58,7 +58,7 @@ defmodule Malachi.Test.StreamCluster do
     for node <- nodes do
       opts = [
         brokers: refs,
-        replication_factor: 2,
+        replication_factor: Keyword.get(opts, :replication_factor, 2),
         metadata_cluster: cluster,
         metadata_nodes: nodes,
         live_brokers: &__MODULE__.live_brokers/0,

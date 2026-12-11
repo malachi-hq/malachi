@@ -31,6 +31,7 @@ defmodule Malachi.Test.MetricsFixtures do
         connection_blocks: 3
       },
       connections: %{hand_off_failed: 11},
+      segments: %{refused_insufficient_replicas: 7},
       security: %{
         failed_auth_attempts: 7,
         account_lockouts: 2,

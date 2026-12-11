@@ -943,6 +943,20 @@ defmodule Malachi.I18n do
       "pt_BR" => "e mais %{count} candidato(s) a failover neste passe",
       "en_US" => "and %{count} more failover candidate(s) in this pass"
     },
+    replica_floor_unmet: %{
+      "pt_BR" =>
+        "a visão de membership %{live} tem menos brokers que o piso de %{floor} réplica(s) de um segmento " <>
+          "novo (fator de replicação %{replication_factor}, %{cluster_size} broker(s) configurado(s)): " <>
+          "segmentos novos são recusados com insufficient_replicas até a visão voltar",
+      "en_US" =>
+        "the membership view %{live} holds fewer brokers than a new segment's floor of %{floor} replica(s) " <>
+          "(replication factor %{replication_factor}, %{cluster_size} configured broker(s)): new segments " <>
+          "are refused insufficient_replicas until the view recovers"
+    },
+    replica_floor_met: %{
+      "pt_BR" => "a visão de membership %{live} voltou ao piso de %{floor} réplica(s): segmentos novos abrem de novo",
+      "en_US" => "the membership view %{live} is back at the floor of %{floor} replica(s): new segments open again"
+    },
     heal_failover_sealed: %{
       "pt_BR" =>
         "seal de failover do segmento %{segment_id} entregue ao control plane em %{length} registro(s), " <>
