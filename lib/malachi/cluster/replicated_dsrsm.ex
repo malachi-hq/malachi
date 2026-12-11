@@ -10,10 +10,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   per-vnode `Metadata` in memory and is what the property tests exercise). Here each vnode's
   `Metadata` lives in a Raft log instead.
 
-  The value threaded through calls holds only the ring and a `vnode_id => server_id` map
-  (both immutable); the metadata itself lives in the ra processes, so `command/3`/`query/3`
+  The value threaded through calls holds only the ring and each vnode's **seed** (`vnode_id => [node]`,
+  both immutable); the metadata itself lives in the ra processes, so `command/3`/`query/3`
   do not change it: only `add_vnode/3` does (and starts the vnode's cluster as a side
-  effect). `ra` must already be running (e.g. `:ra.start_in/1`), as with
+  effect). The seed is where the vnode was first formed, not where its members are now, so every call
+  resolves it into the nodes to try with `Malachi.Cluster.VnodeLocation.resolve/3`. `ra` must already be running (e.g. `:ra.start_in/1`), as with
   `Malachi.Cluster.MetadataServer`.
 
   Each vnode's cluster can span several nodes (`add_vnode/4`), so a vnode survives losing a member:
@@ -28,7 +29,9 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Cluster.VnodeLocation
   alias Malachi.Cluster.VnodeMember
+  alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Metadata
 
   @type vnode_id :: atom()
@@ -51,9 +54,16 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   """
   @type lease_step :: term()
 
+  @typedoc """
+  What `complete_split/6` reports when the new vnode's cluster could not be brought up this pass: it
+  answered not ready (a member still electing, registrations in a minority, or a node that did not
+  answer the probe), or a member registered on `node` failed to restart.
+  """
+  @type stuck :: {:not_ready, vnode_id()} | {:resume_failed, node(), term()}
+
   @type t :: %__MODULE__{
           ring: HashRing.t(),
-          vnodes: %{vnode_id() => RaCluster.location()}
+          vnodes: %{vnode_id() => [node()]}
         }
 
   defstruct ring: nil, vnodes: %{}
@@ -68,29 +78,29 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   @doc """
   Adds a vnode at `token` and starts its Raft cluster (named `vnode_id`) across `nodes` (default the
   local node). With several nodes the vnode is replicated and survives losing a member, HA per
-  vnode. The stored server id addresses a **real member** (see `MetadataServer.start/2`), so a vnode
-  placed on a subset of nodes is reachable even from a node that hosts no replica of it. Propagates
-  ring placement errors and `ra` start errors.
+  vnode. `nodes` is kept as the vnode's seed. Propagates ring placement errors and `ra` start errors.
+
+  Forms the cluster unconditionally, around every guard the boot path applies (the marks of
+  `Malachi.Cluster.RingTopology` and the registration probe), so it is for tests only: nothing in the
+  running broker calls it.
   """
   @spec add_vnode(t(), vnode_id(), HashRing.token(), [node()]) :: {:ok, t()} | {:error, term()}
   def add_vnode(%__MODULE__{} = state, vnode_id, token, nodes \\ [node()]) do
     with {:ok, ring} <- HashRing.add_vnode(state.ring, vnode_id, token),
-         {:ok, server_id} <- MetadataServer.start(vnode_id, nodes) do
-      {:ok, %{state | ring: ring, vnodes: Map.put(state.vnodes, vnode_id, server_id)}}
+         {:ok, _server_id} <- MetadataServer.start(vnode_id, nodes) do
+      {:ok, %{state | ring: ring, vnodes: Map.put(state.vnodes, vnode_id, nodes)}}
     end
   end
 
   @doc """
-  Places `vnode_id` at `token` on the ring pointing at `server_id`, **without** starting its ra cluster:
-  the routing-only counterpart of `add_vnode/4` for a node that is not the bootstrap orchestrator: the
-  orchestrator started the cluster (across the placement nodes), and this node only routes to it.
-  `server_id` must address real members of the vnode's placement. Propagates ring placement errors.
+  Places `vnode_id` at `token` on the ring with `seed_nodes` as its seed, **without** starting its ra
+  cluster: the routing-only counterpart of `add_vnode/4` for a node that is not the bootstrap
+  orchestrator. Propagates ring placement errors.
   """
-  @spec route_vnode(t(), vnode_id(), HashRing.token(), RaCluster.location()) ::
-          {:ok, t()} | {:error, term()}
-  def route_vnode(%__MODULE__{} = state, vnode_id, token, server_id) do
+  @spec route_vnode(t(), vnode_id(), HashRing.token(), [node()]) :: {:ok, t()} | {:error, term()}
+  def route_vnode(%__MODULE__{} = state, vnode_id, token, seed_nodes) when is_list(seed_nodes) do
     with {:ok, ring} <- HashRing.add_vnode(state.ring, vnode_id, token) do
-      {:ok, %{state | ring: ring, vnodes: Map.put(state.vnodes, vnode_id, server_id)}}
+      {:ok, %{state | ring: ring, vnodes: Map.put(state.vnodes, vnode_id, seed_nodes)}}
     end
   end
 
@@ -139,34 +149,123 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   def split_vnode(%__MODULE__{} = state, new_vnode_id, token, nodes \\ [node()], budget \\ &VnodeMember.no_budget/0) do
     with {:ok, new_ring} <- HashRing.add_vnode(state.ring, new_vnode_id, token),
          {:ok, _timeout} <- step_timeout(budget, :start),
-         {:ok, new_server_id} <- MetadataServer.start(new_vnode_id, nodes),
-         :ok <- migrate_displaced(state, new_ring, new_vnode_id, new_server_id, budget) do
-      {:ok, %{state | ring: new_ring, vnodes: Map.put(state.vnodes, new_vnode_id, new_server_id)}}
+         {:ok, _server_id} <- MetadataServer.start(new_vnode_id, nodes),
+         new_location = VnodeLocation.resolve(new_vnode_id, nodes),
+         :ok <- migrate_displaced(state, new_ring, new_vnode_id, new_location, budget) do
+      {:ok, %{state | ring: new_ring, vnodes: Map.put(state.vnodes, new_vnode_id, nodes)}}
     end
   end
 
   @doc """
   Resumes and **completes** a split whose coordinator crashed mid-way: the complete-forward counterpart of
   `abort_split/3` (the NorthGuard "carrying it out to the end"). Re-drives the same migration as
-  `split_vnode/4`, but idempotently and **without rolling back** on failure: `ensure_started/2` reuses the
-  new vnode's cluster if it is already up (a crash may have started it), and the migration re-drives only
-  what is left: a topic already moved off its source is skipped, and re-fencing / re-inserting are no-ops
-  (see `Malachi.Metadata.insert_topic/2`). `state` is the pre-split topology (a pending split never advanced
-  the ring). On success returns the grown state; on failure returns the error **leaving the partial state in
-  place** for the next resume to finish (keep-trying, so a transient outage does not undo progress).
-  Bounded by `budget` exactly as `split_vnode/5` is, so a holder that loses the lease while resuming
-  stops with `{:error, {:lost_lease, step}}` and leaves the rest to the next one.
+  `split_vnode/4`, but idempotently and **without rolling back** on failure: a topic already moved off its
+  source is skipped, and re-fencing / re-inserting are no-ops (see `Malachi.Metadata.insert_topic/2`).
+  `state` is the pre-split topology (a pending split never advanced the ring). On success returns the grown
+  state; on failure returns the error **leaving the partial state in place** for the next resume to finish
+  (keep-trying, so a transient outage does not undo progress). Bounded by `budget` exactly as
+  `split_vnode/5` is, so a holder that loses the lease while resuming stops with
+  `{:error, {:lost_lease, step}}` and leaves the rest to the next one.
+
+  ## Bringing the new vnode up
+
+  A crash may have left the new vnode's cluster started, in part or in whole, so before anything is
+  formed every node of its seed `nodes` is asked whether it registers a member of it
+  (`Malachi.Cluster.VnodeRegistrations`):
+
+    * none registers it and every one answered: the cluster is formed over `nodes`, as a fresh split does;
+    * some register it: each of those is restarted where it is (`Malachi.Cluster.RaCluster.resume/1` on
+      that node, which never forms), and the split goes on once the cluster answers ready. Forming
+      instead would register a fresh empty member next to one that holds the topics already moved;
+    * some did not answer and none registers it: nothing is formed this pass.
+
+  A pass that cannot bring the cluster up returns `{:error, {:not_ready, new_vnode_id}}`, or
+  `{:error, {:resume_failed, node, reason}}` when a registered member failed to restart, and the split
+  stays pending. So does a pass whose insert into the new vnode found its members unreachable after the
+  cluster answered ready. The migration addresses the new vnode by the nodes
+  `Malachi.Cluster.VnodeLocation.resolve/3` finds for it, never by its first seed node alone.
+
+  Seams in `opts`: `:probe` (see `Malachi.Cluster.VnodeRegistrations.probe/3`), `:resume`
+  (`(node, server_id, timeout) -> :ok | :not_hosted | {:error, reason}`), `:ready`
+  (`(location, timeout) -> boolean`) and `:location` (`(vnode_id, [node]) -> location`).
   """
-  @spec complete_split(t(), vnode_id(), HashRing.token(), [node()], VnodeMember.budget()) ::
+  @spec complete_split(t(), vnode_id(), HashRing.token(), [node()], VnodeMember.budget(), keyword()) ::
           {:ok, t()} | {:error, term()}
-  def complete_split(%__MODULE__{} = state, new_vnode_id, token, nodes \\ [node()], budget \\ &VnodeMember.no_budget/0) do
+  def complete_split(
+        %__MODULE__{} = state,
+        new_vnode_id,
+        token,
+        nodes \\ [node()],
+        budget \\ &VnodeMember.no_budget/0,
+        opts \\ []
+      ) do
+    locate = Keyword.get(opts, :location, &VnodeLocation.resolve/2)
+
     with {:ok, new_ring} <- HashRing.add_vnode(state.ring, new_vnode_id, token),
-         {:ok, _timeout} <- step_timeout(budget, :start),
-         {:ok, new_server_id} <- MetadataServer.ensure_started(new_vnode_id, nodes),
-         :ok <- do_migrate(state, new_ring, new_vnode_id, new_server_id, budget) do
-      {:ok, %{state | ring: new_ring, vnodes: Map.put(state.vnodes, new_vnode_id, new_server_id)}}
+         :ok <- bring_up(new_vnode_id, nodes, budget, locate, opts),
+         new_location = locate.(new_vnode_id, nodes),
+         migrated = do_migrate(state, new_ring, new_vnode_id, new_location, budget),
+         :ok <- unreached_new_vnode(migrated, new_vnode_id) do
+      {:ok, %{state | ring: new_ring, vnodes: Map.put(state.vnodes, new_vnode_id, nodes)}}
     end
   end
+
+  defp bring_up(new_vnode_id, nodes, budget, locate, opts) do
+    with {:ok, probe_timeout} <- step_timeout(budget, :probe) do
+      {verdicts, _failed} = VnodeRegistrations.verdicts(nodes, [new_vnode_id], probe_timeout, opts[:probe])
+
+      case Map.fetch!(verdicts, new_vnode_id) do
+        :none -> form_new_vnode(new_vnode_id, nodes, budget)
+        {:registered, holders} -> resume_new_vnode(new_vnode_id, nodes, holders, budget, locate, opts)
+        {:silent, _nodes} -> {:error, {:not_ready, new_vnode_id}}
+      end
+    end
+  end
+
+  defp form_new_vnode(new_vnode_id, nodes, budget) do
+    with {:ok, _timeout} <- step_timeout(budget, :start),
+         {:ok, _server_id} <- MetadataServer.start(new_vnode_id, nodes) do
+      :ok
+    end
+  end
+
+  defp resume_new_vnode(new_vnode_id, nodes, holders, budget, locate, opts) do
+    resume = Keyword.get(opts, :resume, &resume_on/3)
+    ready = Keyword.get(opts, :ready, &RaCluster.ready?/2)
+
+    with :ok <- resume_each(holders, new_vnode_id, budget, resume),
+         {:ok, ready_timeout} <- step_timeout(budget, :ready) do
+      if ready.(locate.(new_vnode_id, nodes), ready_timeout), do: :ok, else: {:error, {:not_ready, new_vnode_id}}
+    end
+  end
+
+  defp resume_each(holders, new_vnode_id, budget, resume) do
+    Enum.reduce_while(holders, :ok, fn holder, :ok ->
+      with {:ok, timeout} <- step_timeout(budget, :resume),
+           resumed when resumed in [:ok, :not_hosted] <- resume.(holder, {new_vnode_id, holder}, timeout) do
+        {:cont, :ok}
+      else
+        {:error, {:lost_lease, _step}} = lost -> {:halt, lost}
+        {:error, reason} -> {:halt, {:error, {:resume_failed, holder, reason}}}
+        other -> {:halt, {:error, {:resume_failed, holder, other}}}
+      end
+    end)
+  end
+
+  # `RaCluster.resume/1` run on the node that registers the member, since a restart is local to it. The
+  # `:erpc` bounds `ra`'s own restart, which waits without a timeout of its own.
+  defp resume_on(node, server_id, timeout) do
+    :erpc.call(node, RaCluster, :resume, [server_id], timeout)
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  # An insert into the new vnode whose members could not be reached at all, after it answered ready, is the
+  # new vnode not being ready, not a failed migration: the split stays pending and is driven again.
+  defp unreached_new_vnode({:error, {:migrate, _name, {:insert_unreached, _reason}}}, new_vnode_id),
+    do: {:error, {:not_ready, new_vnode_id}}
+
+  defp unreached_new_vnode(result, _new_vnode_id), do: result
 
   @doc """
   Aborts a split that a crashed coordinator left in flight, rolling it back to the pre-split state: moves
@@ -241,7 +340,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   @doc "How `vnode_id`'s cluster is reached: for routing a write to it."
   @spec server_for(t(), vnode_id()) :: RaCluster.location()
-  def server_for(%__MODULE__{} = state, vnode_id), do: Map.fetch!(state.vnodes, vnode_id)
+  def server_for(%__MODULE__{} = state, vnode_id),
+    do: VnodeLocation.resolve(vnode_id, Map.fetch!(state.vnodes, vnode_id))
 
   @doc """
   Reads every vnode's replicated `Metadata` into a local `Malachi.Cluster.DSRSM` cache sharing this
@@ -307,7 +407,9 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   An id that does not carry a topic cannot be routed and is returned as `unroutable`, never as unknown:
   the caller must treat it as explained. A vnode that does not answer within `timeout` on any node of
   its placement fails the whole call, because a vnode that did not answer knows nothing the caller can
-  act on. Returns `{:error, :no_topology}` when there is no ring to route by.
+  act on. Each vnode is addressed by the nodes `Malachi.Cluster.VnodeLocation.resolve/3` finds for it from
+  its seed, tried in turn within that one `timeout`. Returns `{:error, :no_topology}` when there is no
+  ring to route by.
   """
   @spec known_segments(RingTopology.t() | nil, [Metadata.segment_id()], pos_integer()) ::
           {:ok, found()} | {:error, :no_topology | {:vnodes_unreachable, [vnode_id()]}}
@@ -376,7 +478,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       owners can be listed by neither (extracted from the source, not yet inserted in the destination)
       and there is no id to recognise it by, as `known_segments/3` does with `moving?`.
 
-  A vnode that does not answer within `timeout` on any node of its placement fails the whole call, as
+  A vnode that does not answer within `timeout` on any node `Malachi.Cluster.VnodeLocation.resolve/3`
+  finds for it fails the whole call, as
   `{:error, {:vnodes_unreachable, ids}}`: what it would have said is exactly what the caller cannot do
   without.
   """
@@ -390,8 +493,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       placements
       |> Map.keys()
       |> BoundedFanout.map(
-        timeout * max_placement(placements),
-        fn vnode_id -> {vnode_id, topics_on(Map.get(placements, vnode_id, []), vnode_id, timeout)} end,
+        timeout,
+        fn vnode_id -> {vnode_id, topics_on(locate(vnode_id, placements), timeout)} end,
         fn vnode_id -> {vnode_id, :unreachable} end
       )
 
@@ -435,7 +538,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   @spec delete(t()) :: :ok
   def delete(%__MODULE__{} = state) do
     # Best-effort teardown: delete every vnode through its real member, ignoring individual failures.
-    Enum.each(state.vnodes, fn {_vnode_id, server_id} -> MetadataServer.delete(server_id) end)
+    Enum.each(state.vnodes, fn {vnode_id, seed} -> MetadataServer.delete(VnodeLocation.resolve(vnode_id, seed)) end)
     :ok
   end
 
@@ -460,8 +563,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     |> Map.to_list()
     |> BoundedFanout.map(
       timeout,
-      fn {vnode_id, server_id} -> {vnode_id, vnode_metadata(server_id, timeout)} end,
-      fn {vnode_id, _server_id} -> {vnode_id, :unreachable} end
+      fn {vnode_id, seed} -> {vnode_id, vnode_metadata(VnodeLocation.resolve(vnode_id, seed), timeout)} end,
+      fn {vnode_id, _seed} -> {vnode_id, :unreachable} end
     )
   end
 
@@ -486,8 +589,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       by_vnode
       |> Map.to_list()
       |> BoundedFanout.map(
-        timeout * max_placement(placements),
-        fn {vnode_id, ids} -> {vnode_id, known_on(Map.get(placements, vnode_id, []), vnode_id, ids, timeout)} end,
+        timeout,
+        fn {vnode_id, ids} -> {vnode_id, known_on(locate(vnode_id, placements), ids, timeout)} end,
         fn {vnode_id, _ids} -> {vnode_id, :unreachable} end
       )
 
@@ -521,28 +624,33 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   defp version(%RingTopology{version: version}), do: version
   defp version(nil), do: nil
 
-  # Every node of a placement may have to be tried, so the fan-out's bound covers all of them.
-  defp max_placement(placements),
-    do: placements |> Map.values() |> Enum.map(&length/1) |> Enum.max(fn -> 1 end) |> max(1)
+  defp locate(vnode_id, placements), do: VnodeLocation.resolve(vnode_id, Map.get(placements, vnode_id, []))
 
-  # A placement is where the vnode was put, not necessarily where its members are now (a rebalance moves
-  # them), so each node is tried in turn and the first answer wins. A vnode with no placement at all has
-  # nowhere to be asked and is as silent as one that does not answer.
-  defp known_on(nodes, vnode_id, ids, timeout) do
-    Enum.reduce_while(nodes, :unreachable, fn node, :unreachable ->
-      case MetadataServer.segments({vnode_id, node}, timeout) do
-        {:ok, segments} -> {:halt, {:ok, for(id <- ids, Map.has_key?(segments, id), into: MapSet.new(), do: id)}}
-        {:error, _reason} -> {:cont, :unreachable}
-      end
+  # A seed is where the vnode was put, not necessarily where its members are now (a rebalance moves them),
+  # so each node `locate/2` found is tried in turn and the first answer wins, all within one `timeout`:
+  # the caller's bound covers the vnode, not each node.
+  defp known_on(location, ids, timeout) do
+    first_answer(location, timeout, &MetadataServer.segments/2, fn segments ->
+      for(id <- ids, Map.has_key?(segments, id), into: MapSet.new(), do: id)
     end)
   end
 
-  # The vnode's topic records from the first node of its placement that answers, as in `known_on/4`.
-  defp topics_on(nodes, vnode_id, timeout) do
-    Enum.reduce_while(nodes, :unreachable, fn node, :unreachable ->
-      case MetadataServer.topics({vnode_id, node}, timeout) do
-        {:ok, topics} -> {:halt, {:ok, topics}}
-        {:error, _reason} -> {:cont, :unreachable}
+  # The vnode's topic records from the first node that answers, as in `known_on/3`.
+  defp topics_on(location, timeout), do: first_answer(location, timeout, &MetadataServer.topics/2, & &1)
+
+  defp first_answer(location, timeout, read, project) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    Enum.reduce_while(List.wrap(location), :unreachable, fn server_id, :unreachable ->
+      case deadline - System.monotonic_time(:millisecond) do
+        left when left > 0 ->
+          case read.(server_id, left) do
+            {:ok, answer} -> {:halt, {:ok, project.(answer)}}
+            {:error, _reason} -> {:cont, :unreachable}
+          end
+
+        _spent ->
+          {:halt, :unreachable}
       end
     end)
   end
@@ -556,7 +664,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   defp with_vnode(state, topic_name, fun) do
     case HashRing.route(state.ring, topic_name) do
       {:error, :empty} -> {:error, :no_vnode}
-      {:ok, vnode_id} -> fun.(Map.fetch!(state.vnodes, vnode_id))
+      {:ok, vnode_id} -> fun.(server_for(state, vnode_id))
     end
   end
 
@@ -575,8 +683,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # `do_migrate`, telling a source that could not even be read (`{:unread, source_id, error}`) from any
   # other failure: nothing of that source was fenced, which the rollback needs to know.
   defp migrate_sources(state, new_ring, new_vnode_id, new_server_id, budget) do
-    Enum.reduce_while(Enum.sort(state.vnodes), :ok, fn {source_id, source_server}, :ok ->
-      case migrate_from(source_id, source_server, new_server_id, new_ring, new_vnode_id, budget) do
+    Enum.reduce_while(Enum.sort(state.vnodes), :ok, fn {source_id, _seed}, :ok ->
+      case migrate_from(source_id, server_for(state, source_id), new_server_id, new_ring, new_vnode_id, budget) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -702,9 +810,14 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # next reconcile's insert merges that copy back over them: a deleted segment or topic would return. A
   # fence the source did not confirm does not stop the move: the extract is still sent, so the source's
   # copy, deleted or not, is the only one left. Only a lease that ran out stops it there.
+  #
+  # An insert whose destination members could not be reached at all (`RaCluster.unreached_errors/0`) is
+  # tagged `{:insert_unreached, reason}`, still under `{:migrate, name, _}`: the insert may have committed
+  # before the member went away, so the rollback keeps treating the topic as possibly on the new vnode,
+  # while a reconcile can tell a new vnode that is not up yet from a failed move (`complete_split/6`).
   defp move_topic(direction, from_server, to_server, export, name, timeout_for) do
     with {:ok, insert_timeout} <- timeout_for.({:insert, name}),
-         {:ok, :ok} <- MetadataServer.command(to_server, {:insert_topic, export}, insert_timeout),
+         :ok <- insert_topic(to_server, export, name, insert_timeout),
          :ok <- fence_moved_back(direction, to_server, name, timeout_for),
          {:ok, extract_timeout} <- timeout_for.({:extract, name}),
          {:ok, extracted} when is_map(extracted) or is_nil(extracted) <-
@@ -712,8 +825,27 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       :ok
     else
       {:error, {:lost_lease, _step}} = lost -> lost
+      {:error, {:migrate, ^name, _reason}} = failed -> failed
       {:ok, {:error, reason}} -> {:error, {:migrate, name, {:refused, reason}}}
       error -> {:error, {:migrate, name, error}}
+    end
+  end
+
+  defp insert_topic(to_server, export, name, timeout) do
+    case MetadataServer.command(to_server, {:insert_topic, export}, timeout) do
+      {:ok, :ok} ->
+        :ok
+
+      {:ok, {:error, reason}} ->
+        {:error, {:migrate, name, {:refused, reason}}}
+
+      {:error, reason} = error ->
+        if Enum.member?(RaCluster.unreached_errors(), reason),
+          do: {:error, {:migrate, name, {:insert_unreached, reason}}},
+          else: {:error, {:migrate, name, error}}
+
+      other ->
+        {:error, {:migrate, name, other}}
     end
   end
 
@@ -788,7 +920,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     case HashRing.route(state.ring, name) do
       {:ok, source_vnode} ->
         export = Metadata.export_topic(new_meta, name)
-        move_topic(:back, new_server_id, Map.fetch!(state.vnodes, source_vnode), export, name, timeout_for)
+        move_topic(:back, new_server_id, server_for(state, source_vnode), export, name, timeout_for)
 
       _unrouted ->
         :ok
@@ -800,8 +932,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   defp lift_fences(_state, :all, _unread, _timeout_for), do: {:ok, false}
 
   defp lift_fences(state, keep, unread, timeout_for) do
-    Enum.reduce_while(Enum.sort(state.vnodes), {:ok, true}, fn {source_id, source_server}, {:ok, all?} ->
-      case lift_source_fences(source_id, source_server, keep, source_id == unread, timeout_for) do
+    Enum.reduce_while(Enum.sort(state.vnodes), {:ok, true}, fn {source_id, _seed}, {:ok, all?} ->
+      case lift_source_fences(source_id, server_for(state, source_id), keep, source_id == unread, timeout_for) do
         {:ok, lifted?} -> {:cont, {:ok, all? and lifted?}}
         {:error, {:lost_lease, _step}} = lost -> {:halt, lost}
       end

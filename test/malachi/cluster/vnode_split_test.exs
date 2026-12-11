@@ -80,9 +80,10 @@ defmodule Malachi.Cluster.VnodeSplitTest do
     assert topo.pending == nil
     assert topo.ring |> HashRing.vnode_ids() |> Enum.sort() == Enum.sort([source, dest])
     assert topo.placements[dest] == [node()]
+    assert RingTopology.formed?(topo, dest)
 
     # and the migration happened over ra: "orders" now lives in the new vnode's cluster
-    grown = %ReplicatedDSRSM{ring: topo.ring, vnodes: RingTopology.servers(topo)}
+    grown = %ReplicatedDSRSM{ring: topo.ring, vnodes: RingTopology.seeds(topo)}
     assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, dest}
     {:ok, dest_meta} = ReplicatedDSRSM.query(grown, "orders", &Function.identity/1)
     assert Metadata.get_topic(dest_meta, "orders").name == "orders"
@@ -178,9 +179,11 @@ defmodule Malachi.Cluster.VnodeSplitTest do
     assert topo.pending == nil
     assert topo.ring |> HashRing.vnode_ids() |> Enum.sort() == Enum.sort([source, dest])
     assert topo.placements[dest] == [node()]
+    # the split formed the new vnode, so the ring it publishes marks it as formed
+    assert RingTopology.formed?(topo, dest)
 
     # "orders" now lives on the new vnode with its offsets, writable (the split finished, not rolled back)
-    grown = %ReplicatedDSRSM{ring: topo.ring, vnodes: RingTopology.servers(topo)}
+    grown = %ReplicatedDSRSM{ring: topo.ring, vnodes: RingTopology.seeds(topo)}
     assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, dest}
     {:ok, dest_meta} = ReplicatedDSRSM.query(grown, "orders", &Function.identity/1)
     assert Metadata.get_topic(dest_meta, "orders").name == "orders"
@@ -204,10 +207,12 @@ defmodule Malachi.Cluster.VnodeSplitTest do
     # a pending intent whose new vnode lives on an unreachable node: complete_split cannot start that vnode's
     # cluster, so it fails before migrating anything and reconcile must NOT clear the intent (retry later)
     base = RingTopology.new(replicated.ring, %{source => [node()]})
-    pending = RingTopology.begin_split(base, :"vsplit_unreach_dst_#{unique}", token, [:"nonexistent@127.0.0.1"])
+    dest = :"vsplit_unreach_dst_#{unique}"
+    pending = RingTopology.begin_split(base, dest, token, [:"nonexistent@127.0.0.1"])
     membership = start_membership(pending)
 
-    assert :ok = VnodeSplit.reconcile(membership, split_opts(membership))
+    # the seed is silent, so whether the new vnode exists cannot be told: it is reported, never formed
+    assert VnodeSplit.reconcile(membership, split_opts(membership)) == {:error, {:not_ready, dest}}
 
     # the intent is still pending (v1, unchanged) for a later reconcile; the source is untouched
     topo = MembershipServer.topology(membership)
@@ -437,7 +442,8 @@ defmodule Malachi.Cluster.VnodeSplitTest do
       {:ok, server} = RaCluster.start(Malachi.Test.RefusingInsertMachine, source, [node()])
       {:ok, ring} = HashRing.add_vnode(HashRing.new(), source, Integer.pow(2, 32) - 1)
       {:ok, ring} = HashRing.add_vnode(ring, down, 1)
-      replicated = %ReplicatedDSRSM{ring: ring, vnodes: %{source => server}}
+      {_source, source_node} = server
+      replicated = %ReplicatedDSRSM{ring: ring, vnodes: %{source => [source_node]}}
       {:ok, _root} = commit(replicated, "orders", {:create_topic, "orders", 4})
 
       membership = start_membership(RingTopology.new(ring, %{source => [node()], down => [:"nonexistent@127.0.0.1"]}))

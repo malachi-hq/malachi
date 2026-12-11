@@ -136,7 +136,7 @@ defmodule Malachi.Cluster.DurableRingRestartTest do
   end
 
   defp assert_every_topic_resolves(topology) do
-    routing = %ReplicatedDSRSM{ring: topology.ring, vnodes: RingTopology.servers(topology)}
+    routing = %ReplicatedDSRSM{ring: topology.ring, vnodes: RingTopology.seeds(topology)}
 
     Enum.each(@topics, fn topic ->
       assert {:ok, owner} = ReplicatedDSRSM.vnode_for(routing, topic)
@@ -198,7 +198,7 @@ defmodule Malachi.Cluster.DurableRingRestartTest do
     assert length(split_born) == 2, "the reshard must have created vnodes the environment cannot name"
 
     # a topic that a split actually moved, so reseeding from the environment would strand it
-    grown_routing = %ReplicatedDSRSM{ring: grown.ring, vnodes: RingTopology.servers(grown)}
+    grown_routing = %ReplicatedDSRSM{ring: grown.ring, vnodes: RingTopology.seeds(grown)}
 
     migrated =
       Enum.find(@topics, fn topic ->
@@ -216,7 +216,7 @@ defmodule Malachi.Cluster.DurableRingRestartTest do
     # the split-created vnodes are still on the ring; the environment's even geometry did not replace it
     assert Enum.all?(split_born, &(&1 in HashRing.vnode_ids(restored.ring)))
 
-    routing = %ReplicatedDSRSM{ring: restored.ring, vnodes: RingTopology.servers(restored)}
+    routing = %ReplicatedDSRSM{ring: restored.ring, vnodes: RingTopology.seeds(restored)}
     assert {:ok, owner} = ReplicatedDSRSM.vnode_for(routing, migrated)
     assert owner in split_born
 

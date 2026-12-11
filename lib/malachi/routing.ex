@@ -25,6 +25,7 @@ defmodule Malachi.Routing do
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.RaCluster
+  alias Malachi.Cluster.VnodeLocation
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.DataPlaneRouter
   alias Malachi.Metadata
@@ -197,16 +198,17 @@ defmodule Malachi.Routing do
     do: metadata_source(topic, CoordinatorRouter.topology(), Application.get_env(:malachi, :log_cluster))
 
   @doc """
-  Where `topic`'s metadata is read from: the ra server of the vnode that owns it when the control plane is
-  sharded (`topology`, as `Malachi.Consumer.CoordinatorRouter` publishes it), this node's member of the
-  single control-plane `cluster` otherwise, or the broker's in-memory metadata when there is no cluster.
+  Where `topic`'s metadata is read from: the nodes to try for the vnode that owns it when the control plane
+  is sharded (`topology`, as `Malachi.Consumer.CoordinatorRouter` publishes it, resolved from the vnode's
+  seed by `Malachi.Cluster.VnodeLocation.resolve/3`), this node's member of the single control-plane
+  `cluster` otherwise, or the broker's in-memory metadata when there is no cluster.
   """
   @spec metadata_source(Metadata.topic_name(), map() | nil, atom() | nil) ::
           {:ok, RaCluster.location()} | :in_memory | {:error, :unavailable}
-  def metadata_source(topic, %{ring: ring, servers: servers}, _cluster) do
+  def metadata_source(topic, %{ring: ring, seeds: seeds}, _cluster) do
     with {:ok, vnode_id} <- HashRing.route(ring, topic),
-         {:ok, server_id} <- Map.fetch(servers, vnode_id) do
-      {:ok, server_id}
+         {:ok, seed} <- Map.fetch(seeds, vnode_id) do
+      {:ok, VnodeLocation.resolve(vnode_id, seed)}
     else
       _unroutable -> {:error, :unavailable}
     end

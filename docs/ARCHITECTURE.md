@@ -466,6 +466,71 @@ fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 v
 These bounds are design choices, written down so the measurement has something to be compared against.
 Nothing measures any of them today.
 
+### The ring's placements are a seed
+
+The ring records, for each vnode, the nodes it was first formed on (`Malachi.Cluster.RingTopology`, field
+`placements`). That list changes only when a split adds a vnode. A rebalance, the repair of counted
+members and the orphan sweeper all change a vnode's membership in `ra` without touching the ring, so after
+the first of them the list names nodes that may host nothing of the vnode and misses the ones that do.
+`ra` is the authority on who hosts a vnode; the list is a **seed**, and it decides three things only:
+
+1. on which nodes the boot path forms a vnode that is not marked as formed and that no node registers;
+2. on which nodes a split forms its new vnode;
+3. the order in which addressing tries nodes, as a hint.
+
+Addressing resolves a vnode on every call (`Malachi.Cluster.VnodeLocation`): the members this node's `ra`
+lists for it, then the live seed nodes, then every other live node of the membership, then the seed nodes
+the membership does not count alive. Consumer-group routing, metadata commands, the reads asked before a
+destructive act and topic routes all go through it. `Malachi.Consumer.CoordinatorRouter.owns?/1` answers
+from this node's own `ra` view alone: only the vnode's leader owns its coordination.
+
+Forming is where a stale seed did harm: a group formed over its seed after the members moved away would
+stand empty in front of the data. So the ring also carries a durable mark per vnode, `formed_vnodes`,
+written by the lease holder's split coordinator once the vnode answers ready (and by a split for the
+vnode it formed). A ring written by a release before the marks has no such field and counts every vnode
+on it as marked, since that release formed them all at boot; the first mark written over it keeps them
+so. The boot path of this release never forms a marked vnode. An unmarked one is formed only when every
+node that could hold it (its seed, the configured nodes and every node of the membership view, whatever
+its status) answered the registration probe (`Malachi.Cluster.VnodeRegistrations`) and none registers a
+member of it; silence or any registration forms nothing. A rebalance leaves unmarked vnodes where they
+are, so no member leaves its seed before the mark records that it exists, and a split's reconcile goes
+through the same probe before it forms the new vnode, restarting registered members where they are
+instead.
+
+The seed and the marks live in the global ring. That is a divergence from NorthGuard's minimal global
+state (the meetup transcript, 610-613: vnodes, brokers alive and dead, hosts and ports): a vnode's
+members are not global state there, and they are not here either, but the seed and the one mark bit per
+vnode are.
+
+What this accepts, written down because each is a case where nothing is formed rather than the wrong
+thing:
+
+- a vnode whose members are all gone for good stays unavailable rather than being formed again empty, and
+  a marked one only comes back through an operator;
+- a vnode never formed, with a registration left behind by a `start_cluster` that timed out, stays
+  unavailable;
+- an unmarked vnode is not formed while any node that could hold it is silent, a dead node still in the
+  view included. On a **new** cluster nothing is formed until every configured node answers;
+- a vnode on a ring written before the marks that was never formed stays unavailable, as a marked one
+  does;
+- during a rolling upgrade a split completed by an old node builds a ring without the field, which then
+  counts every vnode on it as marked, the new one included: that split formed it;
+- during a rolling upgrade the boot pass of a node still on the old release forms every vnode that does
+  not answer ready over its seed, marked or not. Until every node runs this release no rebalance and no
+  split may run, so no marked vnode has left its seed while an old node can orchestrate the boot;
+- after a full restart, an unmarked vnode whose members sit on a node outside the configured list can be
+  formed empty until gossip brings that node into the view. Only a vnode that left its seed without a mark
+  can be there, which only the rule above being broken can cause;
+- a pending split stays pending, and new splits are refused, when a registered member of its new vnode
+  does not restart, when the registrations a cut `start_cluster` left are a minority, when a
+  registration survived an aborted split whose vnode id is reused, or when a seed node of the new vnode
+  stays silent while none registers it (a silent node may hold a member that topics already moved to).
+  The split coordinator logs it.
+
+There is no way out of the second and third cases, nor of a split left pending, in this release. The probe's log lines name the vnode,
+the node and the registration. Deleting a registration by hand (`force_delete_server`) is not supported:
+a registration can be a real member with data.
+
 ## Key design decisions
 
 Four choices shape everything above. Each is stated with its reason and the code that implements it.

@@ -9,20 +9,12 @@ defmodule Malachi.Cluster.RingBootTest do
 
   import ExUnit.CaptureLog
 
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.RingBoot
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.RingFixtures
 
-  defp topology(count, version \\ 0) do
-    ring =
-      Enum.reduce(0..(count - 1)//1, HashRing.new(), fn index, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, :"vn_#{index}", index * 1_000)
-        ring
-      end)
-
-    placements = Map.new(HashRing.vnode_ids(ring), &{&1, [node()]})
-    %{RingTopology.new(ring, placements) | version: version}
-  end
+  defp topology(count, version \\ 0),
+    do: RingFixtures.topology(for(index <- 0..(count - 1)//1, do: {:"vn_#{index}", index * 1_000}), version: version)
 
   describe "resolve/2 precedence" do
     test "a recorded ring wins and is adopted as is" do

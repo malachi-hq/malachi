@@ -11,7 +11,6 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.Rebalance
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.Consumer.CoordinatorRouterMultinodeFixtures, as: Fixtures
   alias Malachi.Consumer.GroupCoordinator
@@ -90,11 +89,11 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
     followers = nodes -- [leader]
     probe = hd(followers)
 
-    # the routing topology every broker consults: "t" hashes to this vnode; the server id lets ra resolve
-    # the live leader. Publish it on each node (as the sharded control plane does at boot).
+    # the routing topology every broker consults: "t" hashes to this vnode; its seed lets ra resolve the
+    # live leader. Publish it on each node (as the sharded control plane does at boot).
     {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
-    servers = %{vnode => {vnode, probe}}
-    for n <- nodes, do: :ok = :erpc.call(n, CoordinatorRouter, :put_topology, [ring, servers])
+    seeds = %{vnode => [probe]}
+    for n <- nodes, do: :ok = :erpc.call(n, CoordinatorRouter, :put_topology, [ring, seeds])
 
     # the topic's vnode owns a per-vnode coordinator on its leader; routing resolves to that name
     coord_name = CoordinatorRouter.coordinator_name(@coord, vnode)
@@ -155,14 +154,14 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
     {:ok, leader} = leader_via(vnode, node_a)
     followers = [node_a, node_b, node_c] -- [leader]
 
-    # what a node hosting no member of the vnode publishes (`RingTopology.servers/2`): every member, here
-    # with the leader first, so the leader's death leaves the first member of the location dead. This test
-    # node is that node: ra's local table has no leader for the vnode, so the location is asked.
+    # what a node hosting no member of the vnode publishes (`RingTopology.seeds/1`): the seed, here with
+    # the leader first, so the leader's death leaves the first node of the seed dead. This test node is
+    # that node: ra's local table has no leader for the vnode, so the resolved location is asked.
     key = {CoordinatorRouter, :topology}
     previous = :persistent_term.get(key, nil)
     on_exit(fn -> if previous, do: :persistent_term.put(key, previous), else: :persistent_term.erase(key) end)
     {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
-    :ok = CoordinatorRouter.put_topology(ring, %{vnode => RingTopology.location(vnode, [leader | followers])})
+    :ok = CoordinatorRouter.put_topology(ring, %{vnode => [leader | followers]})
     coord_name = CoordinatorRouter.coordinator_name(@coord, vnode)
 
     assert CoordinatorRouter.resolve(@coord, "t") == {coord_name, leader}

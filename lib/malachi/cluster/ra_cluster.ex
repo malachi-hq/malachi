@@ -35,7 +35,7 @@ defmodule Malachi.Cluster.RaCluster do
   @typedoc """
   How a cluster is reached: one member, or its members in the order to try them. A member that is gone
   answers nothing for the others, however healthy they are, so a caller that does not need one member in
-  particular holds them all (`Malachi.Cluster.RingTopology.location/3`).
+  particular holds them all (`Malachi.Cluster.VnodeLocation.resolve/3`).
   """
   @type location :: server_id() | [server_id(), ...]
 
@@ -203,11 +203,25 @@ defmodule Malachi.Cluster.RaCluster do
   Whether the cluster is formed and reachable (a member answers `:ra.members`) within `timeout`.
 
   An unreachable member costs the whole `timeout`, so a caller on a latency-sensitive path passes a
-  short one rather than ra's 5s default.
+  short one rather than ra's 5s default. A location of several servers is asked in turn within that one
+  `timeout` for all of them: `ra` itself would give every member that answers nothing (one without a
+  leader, the very case that is not ready) the whole `timeout` again.
   """
   @spec ready?(location(), timeout()) :: boolean()
-  def ready?(location, timeout \\ @default_timeout),
-    do: match?({:ok, _members, _leader}, :ra.members(location, timeout))
+  def ready?(location, timeout \\ @default_timeout)
+
+  def ready?(location, timeout) when is_list(location) and is_integer(timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    Enum.reduce_while(location, false, fn server_id, false ->
+      case deadline - System.monotonic_time(:millisecond) do
+        left when left > 0 -> if ready?(server_id, left), do: {:halt, true}, else: {:cont, false}
+        _spent -> {:halt, false}
+      end
+    end)
+  end
+
+  def ready?(location, timeout), do: match?({:ok, _members, _leader}, :ra.members(location, timeout))
 
   @doc """
   Whether `server_id` is currently its cluster's **leader**. Pass the local server id

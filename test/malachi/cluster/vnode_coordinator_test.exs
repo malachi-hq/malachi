@@ -130,13 +130,12 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Application, as: App
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.MetadataMachine
   alias Malachi.Cluster.MetadataServer
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeCoordinatorManager, as: Manager
   alias Malachi.Test.AppChildren
+  alias Malachi.Test.RingFixtures
 
   setup do
     AppChildren.suspend(Malachi.LogMembership)
@@ -154,15 +153,10 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
   end
 
   defp topology(placements) do
-    ring =
-      placements
-      |> Enum.with_index()
-      |> Enum.reduce(HashRing.new(), fn {{id, _nodes}, index}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, id, index * 1_000)
-        ring
-      end)
-
-    RingTopology.new(ring, Map.new(placements))
+    placements
+    |> Enum.with_index()
+    |> Enum.map(fn {{id, nodes}, index} -> {id, index * 1_000, nodes} end)
+    |> RingFixtures.topology()
   end
 
   defp start_membership(topology) do

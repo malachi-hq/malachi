@@ -3,6 +3,7 @@ defmodule Malachi.BrokerServerRaTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import Malachi.Test.RingFixtures, only: [topology: 2]
   import Malachi.Test.PollingHelper
   import Malachi.Test.TeardownHelper
 
@@ -10,7 +11,6 @@ defmodule Malachi.BrokerServerRaTest do
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.Cluster.DSRSM
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.ReplicationServer
@@ -1254,20 +1254,6 @@ defmodule Malachi.BrokerServerRaTest do
 
   # A ring as gossip would deliver it after a change: version 1, each vnode at `token` and placed on
   # this node alone.
-  defp ring_topology(vnodes) do
-    ring =
-      Enum.reduce(vnodes, HashRing.new(), fn {vnode_id, token}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, vnode_id, token)
-        ring
-      end)
-
-    %RingTopology{
-      version: 1,
-      ring: ring,
-      placements: Map.new(vnodes, fn {vnode_id, _token} -> {vnode_id, [node()]} end)
-    }
-  end
-
   # A topic name that routes to `vnode` on this broker's ring. Names split between the vnodes by hash,
   # and a name on the SILENT vnode would block the write itself, which is a different problem.
   defp topic_on(control, vnode, prefix) do
@@ -1612,7 +1598,11 @@ defmodule Malachi.BrokerServerRaTest do
     _ = await_boot(control)
     refute MetadataServer.ready?({adopted, node()}, 200)
 
-    GenServer.cast(control, {:adopt_topology, ring_topology([{booted, 0}, {adopted, div(Integer.pow(2, 32), 2)}])})
+    GenServer.cast(
+      control,
+      {:adopt_topology, topology([{booted, 0}, {adopted, div(Integer.pow(2, 32), 2)}], version: 1)}
+    )
+
     :ok = BrokerServer.reconcile_now(control)
 
     assert MetadataServer.ready?({adopted, node()}),
@@ -1650,7 +1640,7 @@ defmodule Malachi.BrokerServerRaTest do
     on_exit(fn -> stop_quietly(control) end)
     _ = await_boot(control)
 
-    GenServer.cast(control, {:adopt_topology, ring_topology([{kept, 0}])})
+    GenServer.cast(control, {:adopt_topology, topology([{kept, 0}], version: 1)})
     :counters.put(gate, 1, 1)
     :ok = BrokerServer.reconcile_now(control)
 
@@ -2093,6 +2083,190 @@ defmodule Malachi.BrokerServerRaTest do
 
       other ->
         flunk("the stream never opened: #{inspect(other)}")
+    end
+  end
+
+  describe "the bootstrap pass forms only a vnode nobody holds" do
+    # A vnode with no cluster anywhere, behind a broker that orchestrates. Whether the boot pass formed it
+    # is whether it answers afterwards; what it logged is in `log`.
+    defp boot_gate(opts) do
+      vnode = :"bs_gate_#{System.unique_integer([:positive])}"
+      on_exit(fn -> MetadataServer.delete(vnode) end)
+      topology = topology([{vnode, 0}], formed: if(opts[:marked], do: [vnode], else: []))
+
+      base = [
+        brokers: [start_replication()],
+        metadata_vnodes: [{vnode, 0, [node()]}],
+        bootstrap_orchestrator: fn -> true end,
+        metadata_topology: topology,
+        reconcile_read_timeout: 500
+      ]
+
+      gate_opts =
+        Keyword.take(opts, [:metadata_topology, :bootstrap_universe, :bootstrap_probe, :brokers_refresh_interval])
+
+      log =
+        capture_log(fn ->
+          {:ok, server} = BrokerServer.start_link("unused", Keyword.merge(base, gate_opts))
+          # the boot pass runs in handle_continue, after start_link returns: wait for it inside the capture
+          _ = :sys.get_state(server)
+          send(self(), {:server, server})
+        end)
+
+      assert_received {:server, server}
+      on_exit(fn -> stop_quietly(server) end)
+      %{vnode: vnode, server: server, log: log, formed?: MetadataServer.ready?([{vnode, node()}])}
+    end
+
+    defp answers(uids), do: fn _node, ids -> {:ok, Map.new(ids, &{&1, Map.get(uids, &1, :undefined)})} end
+
+    test "an unmarked vnode is formed when every node of its universe answers that none registers it" do
+      parent = self()
+
+      probe = fn node, ids ->
+        send(parent, {:probed, node})
+        answers(%{}).(node, ids)
+      end
+
+      ctx = boot_gate(bootstrap_probe: probe, bootstrap_universe: fn -> [:"peer@127.0.0.1"] end)
+      assert ctx.formed?
+      assert_received {:probed, :"peer@127.0.0.1"}
+    end
+
+    test "a vnode the ring marks as formed is never formed again, every node answering none or not" do
+      ctx = boot_gate(marked: true, bootstrap_probe: fn _n, _ids -> flunk("a marked vnode is never probed") end)
+      refute ctx.formed?
+      assert ctx.log =~ "vnode #{inspect(ctx.vnode)}"
+    end
+
+    test "a registration anywhere in the universe, a minority one included, keeps it from being formed" do
+      probe = fn
+        :"holder@127.0.0.1", ids -> {:ok, Map.new(ids, &{&1, "uid"})}
+        node, ids -> answers(%{}).(node, ids)
+      end
+
+      ctx = boot_gate(bootstrap_probe: probe, bootstrap_universe: fn -> [:"holder@127.0.0.1", :"b@127.0.0.1"] end)
+      refute ctx.formed?
+      assert ctx.log =~ "register a member of it"
+      assert ctx.log =~ "holder@127.0.0.1"
+    end
+
+    test "a configured node, or a dead node of the view, that does not answer keeps it from being formed" do
+      probe = fn
+        :"mute@127.0.0.1", _ids -> {:error, :nodedown}
+        node, ids -> answers(%{}).(node, ids)
+      end
+
+      ctx = boot_gate(bootstrap_probe: probe, bootstrap_universe: fn -> [:"mute@127.0.0.1"] end)
+      refute ctx.formed?
+      assert ctx.log =~ "did not answer"
+    end
+
+    test "with no source for the marks nothing is formed" do
+      ctx = boot_gate(metadata_topology: nil, bootstrap_probe: fn _n, _ids -> flunk("no probe without marks") end)
+      refute ctx.formed?
+      assert ctx.log =~ "could not read which vnodes the ring marks as formed"
+    end
+
+    test "a universe that cannot be read forms nothing" do
+      ctx =
+        boot_gate(
+          bootstrap_universe: fn -> exit(:membership_restarting) end,
+          bootstrap_probe: fn _n, _ids -> flunk("no probe without a universe") end
+        )
+
+      refute ctx.formed?
+    end
+
+    test "the boot pass takes the marks of the newer ring, the membership's when it is ahead" do
+      vnode = :"bs_gate_live_#{System.unique_integer([:positive])}"
+      on_exit(fn -> MetadataServer.delete(vnode) end)
+      boot = topology([{vnode, 0}], [])
+      live = RingTopology.mark_formed(boot, [vnode])
+
+      {:ok, server} =
+        BrokerServer.start_link("unused",
+          brokers: [start_replication()],
+          metadata_vnodes: [{vnode, 0, [node()]}],
+          bootstrap_orchestrator: fn -> true end,
+          metadata_topology: boot,
+          metadata_topology_fn: fn -> live end,
+          bootstrap_probe: answers(%{}),
+          reconcile_read_timeout: 500
+        )
+
+      on_exit(fn -> stop_quietly(server) end)
+      refute MetadataServer.ready?([{vnode, node()}])
+    end
+
+    test "a reason not to form is logged once across passes, and again once it changes" do
+      parent = self()
+      holder = :"holder@127.0.0.1"
+
+      probe = fn node, ids ->
+        case :persistent_term.get({__MODULE__, :gate_answer}, :registered) do
+          :registered when node == holder -> {:ok, Map.new(ids, &{&1, "uid"})}
+          :silent when node == holder -> {:error, :nodedown}
+          _other -> answers(%{}).(node, ids)
+        end
+        |> tap(fn _ -> send(parent, :probed) end)
+      end
+
+      on_exit(fn -> :persistent_term.erase({__MODULE__, :gate_answer}) end)
+      ctx = boot_gate(bootstrap_probe: probe, bootstrap_universe: fn -> [holder] end)
+      assert ctx.log =~ "register a member of it"
+
+      # each pass runs in a fresh task: what was logged survives them, a dropped one included
+      again = capture_log(fn -> BrokerServer.reconcile_now(ctx.server) end)
+      refute again =~ "register a member of it"
+
+      :persistent_term.put({__MODULE__, :gate_answer}, :silent)
+      changed = capture_log(fn -> BrokerServer.reconcile_now(ctx.server) end)
+      assert changed =~ "did not answer"
+      refute MetadataServer.ready?([{ctx.vnode, node()}])
+    end
+
+    test "the periodic passes, each in its own task, log a reason once as well" do
+      parent = self()
+      holder = :"holder@127.0.0.1"
+
+      probe = fn node, ids ->
+        case :persistent_term.get({__MODULE__, :periodic_answer}, :registered) do
+          :registered when node == holder -> {:ok, Map.new(ids, &{&1, "uid"})}
+          :silent when node == holder -> {:error, :nodedown}
+          _other -> answers(%{}).(node, ids)
+        end
+        |> tap(fn _ -> send(parent, :probed) end)
+      end
+
+      on_exit(fn -> :persistent_term.erase({__MODULE__, :periodic_answer}) end)
+
+      ctx = boot_gate(bootstrap_probe: probe, bootstrap_universe: fn -> [holder] end, brokers_refresh_interval: 30)
+
+      assert ctx.log =~ "register a member of it"
+
+      same = capture_log(fn -> await_passes(4) end)
+      refute same =~ "register a member of it"
+
+      :persistent_term.put({__MODULE__, :periodic_answer}, :silent)
+      changed = capture_log(fn -> await_passes(4) end)
+      assert length(String.split(changed, "did not answer")) == 2, changed
+    end
+
+    # Waits for `count` more probes (one per pass over a universe of one node), dropping the ones already
+    # received, then lets the last pass's reply reach the server.
+    defp await_passes(count) do
+      flush_probes()
+      for _ <- 1..count, do: assert_receive(:probed, 2_000)
+      Process.sleep(100)
+    end
+
+    defp flush_probes do
+      receive do
+        :probed -> flush_probes()
+      after
+        0 -> :ok
+      end
     end
   end
 end

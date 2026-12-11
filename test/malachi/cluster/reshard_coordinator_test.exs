@@ -3,15 +3,12 @@ defmodule Malachi.Cluster.ReshardCoordinatorTest do
 
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.ReshardCoordinator
+  alias Malachi.Test.RingFixtures
 
   @ring_size Integer.pow(2, 32)
 
-  defp even_ring(count) do
-    Enum.reduce(0..(count - 1), HashRing.new(), fn i, ring ->
-      {:ok, ring} = HashRing.add_vnode(ring, :"base_vn_#{i}", div(i * @ring_size, count))
-      ring
-    end)
-  end
+  defp even_ring(count),
+    do: RingFixtures.ring(for(i <- 0..(count - 1), do: {:"base_vn_#{i}", div(i * @ring_size, count)}))
 
   # Starts a coordinator over a ring held in an Agent. The `split` seam records the call and (unless
   # `split_result` says otherwise) applies the split to the held ring, simulating what a real split does.

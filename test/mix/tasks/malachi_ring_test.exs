@@ -6,9 +6,9 @@ defmodule Mix.Tasks.Malachi.RingTest do
   """
   use ExUnit.Case, async: true
 
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Ring
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.RingFixtures
   alias Mix.Tasks.Malachi.Ring, as: RingTask
 
   @node :"malachi@127.0.0.1"
@@ -24,15 +24,8 @@ defmodule Mix.Tasks.Malachi.RingTest do
   end
 
   defp stored(vnodes, version, fence, pending \\ nil) do
-    ring =
-      Enum.reduce(vnodes, HashRing.new(), fn {id, token}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, id, token)
-        ring
-      end)
-
-    placements = Map.new(vnodes, fn {id, _token} -> {id, [@node]} end)
-    topology = %{RingTopology.new(ring, placements) | version: version, pending: pending}
-    %Ring{topology: topology, fence: fence}
+    topology = RingFixtures.topology(vnodes, version: version, nodes: [@node])
+    %Ring{topology: %{topology | pending: pending}, fence: fence}
   end
 
   test "reads the ring store on the target node and renders version, fence and vnodes" do
@@ -46,6 +39,7 @@ defmodule Mix.Tasks.Malachi.RingTest do
     assert text =~ "vn_a"
     assert text =~ "2000\tvn_b"
     assert text =~ to_string(@node)
+    assert text =~ "token\tvnode\tseed\tformed"
 
     assert_received {:called, Malachi.Cluster.RingServer, :get, [{Malachi.LogRing, @node}]}
   end
@@ -55,6 +49,16 @@ defmodule Mix.Tasks.Malachi.RingTest do
 
     assert {:ok, text} = RingTask.execute([], @node, call)
     assert text =~ ~r/vn_early.*vn_late/s
+  end
+
+  test "each vnode says whether the ring marks it as formed" do
+    %Ring{topology: topology} = ring = stored([{:vn_a, 0}, {:vn_b, 2_000}], 4, 3)
+    marked = %{ring | topology: RingTopology.mark_formed(topology, [:vn_b])}
+    call = recording_call({:ok, {:ok, marked}})
+
+    assert {:ok, text} = RingTask.execute([], @node, call)
+    assert text =~ ~r/0\tvn_a\t[^\n]*\tno/
+    assert text =~ ~r/2000\tvn_b\t[^\n]*\tyes/
   end
 
   test "an interrupted split is reported, since it survives a restart and will be completed" do
