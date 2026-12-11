@@ -33,7 +33,8 @@ defmodule Malachi.Cluster.MembershipStallMonitorTest do
         settle(monitor)
       end)
 
-    assert log =~ "#{inspect(watched)} was held up (busy_dist_port, node #{inspect(port)})"
+    # a port that carries no node is said as itself, and the raw port always follows
+    assert log =~ "#{inspect(watched)} was held up (busy_dist_port, node #{inspect(port)}, port #{inspect(port)})"
     assert log =~ "0 line(s) suppressed since the last"
     assert log =~ "stack: [{"
     Port.close(port)

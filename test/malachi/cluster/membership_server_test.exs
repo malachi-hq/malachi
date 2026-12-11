@@ -151,6 +151,49 @@ defmodule Malachi.Cluster.MembershipServerTest do
            end)
   end
 
+  describe "a peer whose distribution buffer is full" do
+    test "is sent to without ever suspending this server, and the dropped messages are said once a period" do
+      name = :"msl_nosuspend_#{System.unique_integer([:positive])}"
+      test_pid = self()
+
+      # The send of a full buffer: what `:erlang.send/3` answers under `:nosuspend` instead of suspending.
+      send_fun = fn dest, message, options ->
+        send(test_pid, {:sent, dest, message, options})
+        :nosuspend
+      end
+
+      start_supervised!(
+        {MembershipServer, [name: name, peers: [:msl_full_peer], protocol_period: 100, send: send_fun]},
+        id: name
+      )
+
+      log =
+        capture_log(fn ->
+          assert_receive {:sent, :msl_full_peer, {:"$gen_cast", {:join, ^name, _payload}}, [:nosuspend]}
+          assert_receive {:sent, :msl_full_peer, {:"$gen_cast", {:ping, ^name, _payload}}, [:nosuspend]}, 1_000
+          Process.sleep(250)
+        end)
+
+      assert [_, dropped] = Regex.run(~r/membership dropped (\d+) message\(s\) in the last period/, log)
+      assert String.to_integer(dropped) >= 1
+      # still answering: a suspended server would not
+      assert is_list(MembershipServer.alive_members(name))
+    end
+
+    test "a send that goes through, or a destination that is gone, drops nothing and says nothing" do
+      name = :"msl_sent_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {MembershipServer, [name: name, peers: [:msl_nobody_registered], protocol_period: 50]},
+        id: name
+      )
+
+      log = capture_log(fn -> Process.sleep(300) end)
+      refute log =~ "dropped"
+      assert Process.alive?(Process.whereis(name))
+    end
+  end
+
   describe "a protocol period that runs late" do
     test "is said, with how late it ran, and an on-time period says nothing" do
       name = :"msl_late_#{System.unique_integer([:positive])}"

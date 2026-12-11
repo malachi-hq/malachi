@@ -975,6 +975,14 @@ defmodule Malachi.I18n do
         "the membership protocol period ran %{late_ms} ms late (limit %{allowed_ms} ms): the server was busy or " <>
           "suspended that long and answered no ping"
     },
+    membership_sends_dropped: %{
+      "pt_BR" =>
+        "o membership descartou %{dropped} mensagem(ns) no último período porque o buffer de distribuição " <>
+          "do par estava cheio: para o detector, é um ping ou ack perdido",
+      "en_US" =>
+        "membership dropped %{dropped} message(s) in the last period because a peer's distribution buffer " <>
+          "was full: to the detector, a lost ping or ack"
+    },
     membership_stalled: %{
       "pt_BR" =>
         "%{watched} ficou preso (%{kind}, %{about}), %{suppressed} linha(s) suprimida(s) desde a última; pilha: %{stack}",

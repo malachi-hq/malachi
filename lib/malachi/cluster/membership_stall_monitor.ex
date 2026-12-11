@@ -90,7 +90,7 @@ defmodule Malachi.Cluster.MembershipStallMonitor do
     end
   end
 
-  defp describe(:busy_dist_port, port), do: "node #{inspect(dist_node(port))}"
+  defp describe(:busy_dist_port, port), do: "node #{inspect(dist_node(port))}, port #{inspect(port)}"
   defp describe(:long_schedule, info), do: inspect(info)
 
   # The node a distribution port carries, or the port itself when it is no longer one.

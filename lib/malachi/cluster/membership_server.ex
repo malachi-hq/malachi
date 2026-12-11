@@ -70,6 +70,7 @@ defmodule Malachi.Cluster.MembershipServer do
     * `:indirect_timeout` - ms to wait for an indirect (relayed) ack (default `ack_timeout`).
     * `:indirect_fanout` - number of peers asked to relay a ping (default 3).
     * `:late_period_ms` - how late a protocol period may run before this server says so (default 1000).
+    * `:send` - `(dest, message, options -> term)`, how a message to a peer is sent (default `&:erlang.send/3`).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, gen_server_opts(opts))
@@ -210,6 +211,13 @@ defmodule Malachi.Cluster.MembershipServer do
       # answered no ping either: its peers may have suspected it, and the timers it set fired late too.
       period_due: nil,
       late_period_ms: Keyword.get(opts, :late_period_ms, @default_late_period_ms),
+      # The messages `cast/3` dropped since the last protocol period, because a peer's distribution buffer
+      # was full. A counter rather than a field, because the sends happen deep in handlers that do not
+      # return what they sent.
+      drops: :counters.new(1, []),
+      # How a message leaves this server (`cast/3`): `:erlang.send/3`, a seam because a full distribution
+      # buffer cannot be made to order in a test.
+      send: Keyword.get(opts, :send, &:erlang.send/3),
       awaiting: MapSet.new(),
       # The relays asked to probe each target whose direct ping went unanswered (`start_indirect/2`), kept
       # until the target answers or is suspected, so the suspicion can say whom it went through.
@@ -283,7 +291,7 @@ defmodule Malachi.Cluster.MembershipServer do
   @impl true
   def handle_cast({:ping, from, updates}, state) do
     state = merge_updates(state, updates, from)
-    cast(from, {:ack, state.self, gossip_payload(state)})
+    cast(state, from, {:ack, state.self, gossip_payload(state)})
     {:noreply, state}
   end
 
@@ -295,21 +303,21 @@ defmodule Malachi.Cluster.MembershipServer do
   # A peer asks us to probe `target` on behalf of `requester` (indirect ping).
   def handle_cast({:ping_req, target, requester, updates}, state) do
     state = merge_updates(state, updates, requester)
-    cast(target, {:ping_relay, state.self, requester, gossip_payload(state)})
+    cast(state, target, {:ping_relay, state.self, requester, gossip_payload(state)})
     {:noreply, state}
   end
 
   # We are the target of a relayed probe; ack back to the relay so it can forward to the requester.
   def handle_cast({:ping_relay, relay, requester, updates}, state) do
     state = merge_updates(state, updates, relay)
-    cast(relay, {:ack_relay, state.self, requester, gossip_payload(state)})
+    cast(state, relay, {:ack_relay, state.self, requester, gossip_payload(state)})
     {:noreply, state}
   end
 
   # The relay heard back from the target; forward an ack to the requester as if from the target.
   def handle_cast({:ack_relay, target, requester, updates}, state) do
     state = merge_updates(state, updates, target)
-    cast(requester, {:ack, target, gossip_payload(state)})
+    cast(state, requester, {:ack, target, gossip_payload(state)})
     {:noreply, state}
   end
 
@@ -319,7 +327,7 @@ defmodule Malachi.Cluster.MembershipServer do
     state = merge_updates(state, updates, joiner)
     {view, _effect} = Membership.apply_update(state.view, {joiner, :alive, 0, %{}})
     state = state |> report_transitions(view, [joiner], {:gossip, joiner}) |> put_view(view)
-    cast(joiner, {:join_ok, state.self, gossip_payload(state)})
+    cast(state, joiner, {:join_ok, state.self, gossip_payload(state)})
     {:noreply, state}
   end
 
@@ -336,6 +344,7 @@ defmodule Malachi.Cluster.MembershipServer do
   @impl true
   def handle_info(:protocol_period, state) do
     report_late_period(state)
+    report_drops(state)
     state = ping_random_peer(state)
     {:noreply, schedule_period(state)}
   end
@@ -388,7 +397,7 @@ defmodule Malachi.Cluster.MembershipServer do
 
       peers ->
         target = Enum.random(peers)
-        cast(target, {:ping, state.self, gossip_payload(state)})
+        cast(state, target, {:ping, state.self, gossip_payload(state)})
         Process.send_after(self(), {:ack_timeout, target}, state.ack_timeout)
         %{state | awaiting: MapSet.put(state.awaiting, target)}
     end
@@ -402,7 +411,7 @@ defmodule Malachi.Cluster.MembershipServer do
       |> Enum.take_random(state.indirect_fanout)
 
     Enum.each(relays, fn relay ->
-      cast(relay, {:ping_req, target, state.self, gossip_payload(state)})
+      cast(state, relay, {:ping_req, target, state.self, gossip_payload(state)})
     end)
 
     # Even with no relays available, schedule the timeout so an unreachable target is still suspected.
@@ -617,7 +626,7 @@ defmodule Malachi.Cluster.MembershipServer do
   # Best-effort join: ask each seed (the initially known peers) for its view of the cluster.
   defp send_joins(state) do
     Enum.each(alive_peers(state), fn seed ->
-      cast(seed, {:join, state.self, gossip_payload(state)})
+      cast(state, seed, {:join, state.self, gossip_payload(state)})
     end)
   end
 
@@ -638,9 +647,29 @@ defmodule Malachi.Cluster.MembershipServer do
 
   # Fire-and-forget, and never crash this server if the destination is gone (an unregistered name
   # would otherwise raise): a missing peer just produces no ack, which the detector handles.
-  defp cast(ref, message) do
-    GenServer.cast(ref, message)
+  #
+  # Never suspended, either. A plain send to a peer whose distribution buffer is full suspends the sender
+  # until the buffer drains, and the upgrade drill measured this server held there for 3.8 to 6.2 s after a
+  # node stopped: long enough for every peer to suspect THIS node, and for its own timers to fire late. With
+  # `:nosuspend` the message is dropped instead, which is what a lost ping or ack already is to the
+  # detector. Each drop is counted, and `report_drops/1` says how many once per protocol period.
+  defp cast(state, ref, message) do
+    case state.send.(ref, {:"$gen_cast", message}, [:nosuspend]) do
+      :nosuspend -> :counters.add(state.drops, 1, 1)
+      _sent -> :ok
+    end
   catch
     _kind, _reason -> :ok
+  end
+
+  defp report_drops(state) do
+    case :counters.get(state.drops, 1) do
+      0 ->
+        :ok
+
+      dropped ->
+        :counters.sub(state.drops, 1, dropped)
+        Logger.warning(I18n.t(:membership_sends_dropped, dropped: dropped))
+    end
   end
 end
