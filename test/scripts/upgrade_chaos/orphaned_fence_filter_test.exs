@@ -22,7 +22,7 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
         label: ":malachi_log_vn_0",
         count: 1,
         segments: inspect([{{"chaos_upgrade_p3", 0}, 4}]),
-        read_age_ms: 40,
+        reread_ms: 40,
         probe_ms: 30,
         pass_ms: 90
       )
@@ -31,7 +31,7 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
       I18n.t(:heal_orphaned_fence_unrecorded,
         count: 1,
         segments: inspect([{{"chaos_upgrade_p1", 2}, 7}]),
-        read_age_ms: 40,
+        reread_ms: 40,
         probe_ms: 30,
         pass_ms: 90
       )

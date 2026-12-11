@@ -282,9 +282,8 @@ defmodule Malachi.Cluster.HealCoordinator do
     started = System.monotonic_time(:millisecond)
 
     with {:metadata, {:ok, metadata}} <- {:metadata, PeriodicWorker.ask(state.metadata_source)},
-         read_at = System.monotonic_time(:millisecond),
          {:membership, {:ok, live}} <- {:membership, PeriodicWorker.ask(state.live_brokers)} do
-      run(state, metadata, live, %{started: started, read_at: read_at})
+      run(state, metadata, live, %{started: started})
     else
       {:metadata, {:error, reason}} -> skipped(state, :heal_metadata_unavailable, reason, started)
       {:membership, {:error, reason}} -> skipped(state, :heal_membership_unavailable, reason, started)
@@ -308,8 +307,8 @@ defmodule Malachi.Cluster.HealCoordinator do
     {%{applied: [], below_min_domains: [], failed: [], repaired: []}, PeriodicWorker.skip(state, message, reason)}
   end
 
-  # `clock` holds the monotonic times the pass started and finished its metadata read, so an orphan line can
-  # say how old the view it judged by was by the time the fence probe answered.
+  # `clock` holds the monotonic times of the pass's start and of its fence probe, so an orphan line can say
+  # when the read it judged by was taken.
   defp run(state, metadata, live, %{started: started} = clock) do
     now_ms = System.system_time(:millisecond)
 
@@ -333,11 +332,8 @@ defmodule Malachi.Cluster.HealCoordinator do
     probe_started = System.monotonic_time(:millisecond)
     fences = probe_fences(state, metadata, live)
     clock = Map.merge(clock, %{probe_started: probe_started, probed_at: System.monotonic_time(:millisecond)})
-
-    orphans =
-      metadata
-      |> OrphanedFence.plan(fences, now_ms)
-      |> Enum.reject(&(Metadata.sealed_segment_id(&1) in sealed_here))
+    {orphans, clock} = plan_orphans(state, metadata, fences, now_ms, clock)
+    orphans = Enum.reject(orphans, &(Metadata.sealed_segment_id(&1) in sealed_here))
 
     applied = healed.applied ++ seals ++ orphans
     state = apply_commands(state, seals ++ orphans ++ healed.applied)
@@ -560,11 +556,33 @@ defmodule Malachi.Cluster.HealCoordinator do
   # that did not land is found again by the next pass, and one that did is left uncounted, which undercounts
   # `fence_reconciled` rather than inverting it. A vnode's source answers an empty metadata instead, so there
   # every orphan of that pass is reported as unrecorded, landed or not.
+  # A fence answered against the view this pass read at its start, which can be a minute old by then: the
+  # probes before it wait out their timeouts while a node is down. A roll that fences and seals its segment in
+  # between leaves the store fenced and the control plane sealed, and judged by the old view that is an orphan
+  # that never was. So a pass that found a candidate reads the control plane again and plans from that read,
+  # which leaves only the moment between a roll's fence and its record (the window `Malachi.Cluster.OrphanedFence`
+  # already accepts). A re-read that fails plans nothing: the next pass probes again.
+  defp plan_orphans(state, metadata, fences, now_ms, clock) do
+    case OrphanedFence.plan(metadata, fences, now_ms) do
+      [] ->
+        {[], clock}
+
+      _stale_candidates ->
+        orphans =
+          case PeriodicWorker.ask(state.metadata_source) do
+            {:ok, fresh} -> OrphanedFence.plan(fresh, fences, now_ms)
+            {:error, _reason} -> []
+          end
+
+        {orphans, Map.put(clock, :reread_at, System.monotonic_time(:millisecond))}
+    end
+  end
+
   defp report_orphans([], _state, _clock), do: :ok
 
   defp report_orphans(orphans, state, clock) do
     timing = [
-      read_age_ms: clock.probed_at - clock.read_at,
+      reread_ms: clock.reread_at - clock.probed_at,
       probe_ms: clock.probed_at - clock.probe_started,
       pass_ms: System.monotonic_time(:millisecond) - clock.started
     ]

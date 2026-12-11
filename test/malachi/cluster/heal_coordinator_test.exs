@@ -757,6 +757,38 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert Enum.sort(asked) == Enum.sort([{ctx.b, 2}, {ctx.c, 2}])
     end
 
+    test "a segment its roll sealed while the pass ran is no orphan: the pass judges by a read after the probe", ctx do
+      # The pass reads the control plane at its start, and its fence probe answers only after the other probes,
+      # which wait out their timeouts while a node is down. A roll that fences and records its seal in between
+      # leaves the store fenced and the control plane sealed: an orphan only to the read taken before it.
+      {metadata, segment_id} = active_segment([ctx.primary, ctx.b], [ctx.primary, ctx.b], ["x"])
+      {:ok, 1, bytes} = ReplicationServer.seal(ctx.primary, segment_id, 0)
+      segment = Metadata.get_segment(metadata, segment_id)
+      {sealed, _reply} = Metadata.apply(metadata, Metadata.seal_command(segment, 1, bytes, 0))
+
+      {:ok, reads} = start_supervised({Agent, fn -> 0 end}, id: :reads)
+      # the first read is the pass's own, from before the roll; every read after it sees the seal
+      source = fn -> if Agent.get_and_update(reads, &{&1, &1 + 1}) == 0, do: metadata, else: sealed end
+      test_pid = self()
+      apply = fn command -> send(test_pid, {:applied, command}) end
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [ctx.primary] end,
+          metadata_source: source,
+          apply_command: apply,
+          probe_timeout: 500
+        )
+
+      log = ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+
+      refute log =~ "reconciled"
+      refute log =~ "could not record the seal"
+      refute Enum.any?(drain(), &match?({:applied, command} when elem(command, 0) == :seal_segment, &1))
+      # it did read again, which is what told the two apart
+      assert Agent.get(reads, & &1) >= 2
+    end
+
     test "a fenced primary alone does not keep it: that is the orphaned-fence pass's, which reports it", ctx do
       # Two replicas, the follower lost by the view but answering, the primary fenced by a roll whose seal
       # never landed. Failover leaves it, and the orphaned-fence pass seals it and counts it.
@@ -777,9 +809,9 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert Metadata.get_segment(source.(), segment_id).state == :sealed
       # named by the healer that saw it, which says which view it judged by
       assert log =~ "[node-wide] reconciled 1 segment"
-      # and how old the view it judged by was, which tells a seal that landed during the pass from one that never did
+      # and when it re-read the control plane it judged by
       assert log =~
-               ~r/the pass read the control plane \d+ ms before its fence probe answered, the probe took \d+ ms, the pass started \d+ ms ago/
+               ~r/the pass re-read the control plane \d+ ms after its fence probe answered, the probe took \d+ ms, the pass started \d+ ms ago/
 
       assert ReplicationServer.fenced_segments(ctx.b, [{segment_id, 0}]) == {:ok, %{}}
     end
@@ -1431,7 +1463,8 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       coordinator =
         start_coordinator(
           live_brokers: fn -> [primary, :b, :c] end,
-          metadata_source: answers_once(source),
+          # the pass's read and its re-read after the fence probe answer; the read-back after the seal does not
+          metadata_source: answers(source, 2),
           apply_command: apply,
           probe_timeout: 500
         )
@@ -1443,6 +1476,29 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       assert Metadata.get_segment(source.(), segment_id).state == :sealed
       refute log =~ "reconciled 1 segment"
+      refute log =~ "could not record the seal"
+      assert Process.alive?(coordinator)
+    end
+
+    test "an orphan whose re-read after the fence probe times out is left for the next pass" do
+      primary = start_broker()
+      {metadata, segment_id} = active_segment([primary, :b, :c], [primary], ["x"])
+      {source, apply} = metadata_store(metadata)
+      {:ok, 1, _bytes} = ReplicationServer.seal(primary, segment_id, 0)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [primary, :b, :c] end,
+          metadata_source: answers_once(source),
+          apply_command: apply,
+          probe_timeout: 500
+        )
+
+      log = capture_log(fn -> assert HealCoordinator.heal_now(coordinator).applied == [] end)
+
+      # nothing sealed on a read the pass could not repeat, and nothing said: the next pass probes again
+      assert Metadata.get_segment(source.(), segment_id).state == :active
+      refute log =~ "reconciled"
       refute log =~ "could not record the seal"
       assert Process.alive?(coordinator)
     end
@@ -1541,14 +1597,17 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
   end
 
   # Answers the pass's first read from `source`, then times out like a broker busy with a restarting peer.
-  defp answers_once(source) do
+  defp answers_once(source), do: answers(source, 1)
+
+  # A source that answers its first `times` reads and then times out, as the node-wide coordinator's call to
+  # a busy broker does.
+  defp answers(source, times) do
     {:ok, reads} = Agent.start_link(fn -> 0 end)
 
     fn ->
-      case Agent.get_and_update(reads, &{&1, &1 + 1}) do
-        0 -> source.()
-        _later -> exit({:timeout, {GenServer, :call, [Malachi.LogBroker, :metadata, 5000]}})
-      end
+      if Agent.get_and_update(reads, &{&1, &1 + 1}) < times,
+        do: source.(),
+        else: exit({:timeout, {GenServer, :call, [Malachi.LogBroker, :metadata, 5000]}})
     end
   end
 
