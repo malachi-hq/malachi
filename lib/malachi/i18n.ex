@@ -852,11 +852,11 @@ defmodule Malachi.I18n do
       "pt_BR" =>
         "[%{label}] %{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
           "os chamava de ativos: %{segments}. Os ranges deles recusavam toda escrita até agora, então " <>
-          "um seal de cerca que não persiste merece investigação a montante",
+          "um seal de cerca que não persiste merece investigação a montante (a passagem leu o control plane %{read_age_ms} ms antes de a sonda de cerca responder, a sonda levou %{probe_ms} ms, a passagem começou há %{pass_ms} ms)",
       "en_US" =>
         "[%{label}] reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
           "them active: %{segments}. Their ranges were refusing every write until now, so a fence's " <>
-          "seal failing to land is worth investigating upstream"
+          "seal failing to land is worth investigating upstream (the pass read the control plane %{read_age_ms} ms before its fence probe answered, the probe took %{probe_ms} ms, the pass started %{pass_ms} ms ago)"
     },
     heal_sealed_copy_confirm_failed: %{
       "pt_BR" =>
@@ -905,10 +905,10 @@ defmodule Malachi.I18n do
       "pt_BR" =>
         "não foi possível registrar o seal de %{count} segmento(s) cercado(s): %{segments}. Os ranges " <>
           "deles não aceitam escrita até uma passagem posterior conseguir, então o control plane é o " <>
-          "lugar a olhar",
+          "lugar a olhar (a passagem leu o control plane %{read_age_ms} ms antes de a sonda de cerca responder, a sonda levou %{probe_ms} ms, a passagem começou há %{pass_ms} ms)",
       "en_US" =>
         "could not record the seal for %{count} fenced segment(s): %{segments}. Their ranges take no " <>
-          "write until a later pass succeeds, so the control plane is the thing to look at"
+          "write until a later pass succeeds, so the control plane is the thing to look at (the pass read the control plane %{read_age_ms} ms before its fence probe answered, the probe took %{probe_ms} ms, the pass started %{pass_ms} ms ago)"
     },
     heal_seal_no_quorum: %{
       "pt_BR" =>

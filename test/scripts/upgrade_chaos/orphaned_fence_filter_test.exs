@@ -21,10 +21,21 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
       I18n.t(:heal_orphaned_fence_reconciled,
         label: ":malachi_log_vn_0",
         count: 1,
-        segments: inspect([{{"chaos_upgrade_p3", 0}, 4}])
+        segments: inspect([{{"chaos_upgrade_p3", 0}, 4}]),
+        read_age_ms: 40,
+        probe_ms: 30,
+        pass_ms: 90
       )
 
-    unrecorded = I18n.t(:heal_orphaned_fence_unrecorded, count: 1, segments: inspect([{{"chaos_upgrade_p1", 2}, 7}]))
+    unrecorded =
+      I18n.t(:heal_orphaned_fence_unrecorded,
+        count: 1,
+        segments: inspect([{{"chaos_upgrade_p1", 2}, 7}]),
+        read_age_ms: 40,
+        probe_ms: 30,
+        pass_ms: 90
+      )
+
     seal_failed = I18n.t(:seal_record_failed, segment_id: inspect({{"chaos_upgrade_p3", 0}, 4}), reason: ":timeout")
 
     %{

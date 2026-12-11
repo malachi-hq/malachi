@@ -282,8 +282,9 @@ defmodule Malachi.Cluster.HealCoordinator do
     started = System.monotonic_time(:millisecond)
 
     with {:metadata, {:ok, metadata}} <- {:metadata, PeriodicWorker.ask(state.metadata_source)},
+         read_at = System.monotonic_time(:millisecond),
          {:membership, {:ok, live}} <- {:membership, PeriodicWorker.ask(state.live_brokers)} do
-      run(state, metadata, live, started)
+      run(state, metadata, live, %{started: started, read_at: read_at})
     else
       {:metadata, {:error, reason}} -> skipped(state, :heal_metadata_unavailable, reason, started)
       {:membership, {:error, reason}} -> skipped(state, :heal_membership_unavailable, reason, started)
@@ -307,7 +308,9 @@ defmodule Malachi.Cluster.HealCoordinator do
     {%{applied: [], below_min_domains: [], failed: [], repaired: []}, PeriodicWorker.skip(state, message, reason)}
   end
 
-  defp run(state, metadata, live, started) do
+  # `clock` holds the monotonic times the pass started and finished its metadata read, so an orphan line can
+  # say how old the view it judged by was by the time the fence probe answered.
+  defp run(state, metadata, live, %{started: started} = clock) do
     now_ms = System.system_time(:millisecond)
 
     # Asked first, because both halves below act on it: a failed copy of an active segment is a failover
@@ -327,9 +330,13 @@ defmodule Malachi.Cluster.HealCoordinator do
     # probe below would find fenced and seal a second time, counting a divergence that never existed.
     sealed_here = MapSet.new(seals, &Metadata.sealed_segment_id/1)
 
+    probe_started = System.monotonic_time(:millisecond)
+    fences = probe_fences(state, metadata, live)
+    clock = Map.merge(clock, %{probe_started: probe_started, probed_at: System.monotonic_time(:millisecond)})
+
     orphans =
       metadata
-      |> OrphanedFence.plan(probe_fences(state, metadata, live), now_ms)
+      |> OrphanedFence.plan(fences, now_ms)
       |> Enum.reject(&(Metadata.sealed_segment_id(&1) in sealed_here))
 
     applied = healed.applied ++ seals ++ orphans
@@ -337,7 +344,7 @@ defmodule Malachi.Cluster.HealCoordinator do
     state = report_pass(state, metadata, live, candidates, seals, started)
 
     discard_replaced_copies(state, replaced_copies(healed.applied, failed))
-    report_orphans(orphans, state)
+    report_orphans(orphans, state, clock)
     state = settle_sealed_copies(state, metadata, healed.unsettled)
 
     # A heal that cannot complete leaves the cluster under-replicated; the periodic tick used to
@@ -549,32 +556,37 @@ defmodule Malachi.Cluster.HealCoordinator do
   # reconciled one would put `fence_reconciled` above `orphaned_fence` while the range was still
   # refusing every write, inverting the one signal this pair exists to give. The extra read costs a
   # round trip only on the passes that found something, which is the rare case.
-  defp report_orphans([], _state), do: :ok
-
   # A re-read that exits (only the node-wide coordinator's source can, see `run/1`) reports nothing: a seal
   # that did not land is found again by the next pass, and one that did is left uncounted, which undercounts
   # `fence_reconciled` rather than inverting it. A vnode's source answers an empty metadata instead, so there
   # every orphan of that pass is reported as unrecorded, landed or not.
-  defp report_orphans(orphans, state) do
+  defp report_orphans([], _state, _clock), do: :ok
+
+  defp report_orphans(orphans, state, clock) do
+    timing = [
+      read_age_ms: clock.probed_at - clock.read_at,
+      probe_ms: clock.probed_at - clock.probe_started,
+      pass_ms: System.monotonic_time(:millisecond) - clock.started
+    ]
+
     case PeriodicWorker.ask(state.metadata_source) do
-      {:ok, metadata} -> report_orphans_landed(orphans, metadata, state.label)
+      {:ok, metadata} -> report_orphans_landed(orphans, metadata, state.label, timing)
       {:error, _reason} -> :ok
     end
   end
 
   # The label says which healer saw the orphan, and so which view it judged by: the node-wide healer reads this
   # node's broker cache, a vnode's healer reads the vnode's control plane linearizably.
-  defp report_orphans_landed(orphans, metadata, label) do
+  defp report_orphans_landed(orphans, metadata, label, timing) do
     {landed, pending} = Enum.split_with(orphans, &sealed_now?(metadata, &1))
 
     if landed != [] do
       Telemetry.fence_reconciled(length(landed))
 
       Logger.warning(
-        I18n.t(:heal_orphaned_fence_reconciled,
-          label: label,
-          count: length(landed),
-          segments: inspect(Enum.map(landed, &elem(&1, 1)))
+        I18n.t(
+          :heal_orphaned_fence_reconciled,
+          [label: label, count: length(landed), segments: inspect(Enum.map(landed, &elem(&1, 1)))] ++ timing
         )
       )
     end
@@ -583,9 +595,9 @@ defmodule Malachi.Cluster.HealCoordinator do
     # unnoticed, so a seal this pass could not land says so.
     if pending != [] do
       Logger.error(
-        I18n.t(:heal_orphaned_fence_unrecorded,
-          count: length(pending),
-          segments: inspect(Enum.map(pending, &elem(&1, 1)))
+        I18n.t(
+          :heal_orphaned_fence_unrecorded,
+          [count: length(pending), segments: inspect(Enum.map(pending, &elem(&1, 1)))] ++ timing
         )
       )
     end

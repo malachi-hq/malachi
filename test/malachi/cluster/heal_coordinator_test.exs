@@ -777,6 +777,10 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert Metadata.get_segment(source.(), segment_id).state == :sealed
       # named by the healer that saw it, which says which view it judged by
       assert log =~ "[node-wide] reconciled 1 segment"
+      # and how old the view it judged by was, which tells a seal that landed during the pass from one that never did
+      assert log =~
+               ~r/the pass read the control plane \d+ ms before its fence probe answered, the probe took \d+ ms, the pass started \d+ ms ago/
+
       assert ReplicationServer.fenced_segments(ctx.b, [{segment_id, 0}]) == {:ok, %{}}
     end
 
