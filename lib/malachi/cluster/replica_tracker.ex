@@ -70,6 +70,31 @@ defmodule Malachi.Cluster.ReplicaTracker do
   def quorum_size(replicas) when is_integer(replicas) and replicas > 0, do: div(replicas, 2) + 1
 
   @doc """
+  The fewest replicas a new ACTIVE segment may be placed on, or `nil` when there is no floor: the
+  acknowledgement quorum of the effective replication factor, which is `replication_factor` capped by the
+  number of brokers the cluster is configured with. Only from an effective factor of three: at one or two a
+  segment placed on a single broker is what the configuration asks for whenever a broker is out.
+
+  A segment placed below it acknowledges each write from a single broker, so that broker stopping blocks
+  its range, which is what the floor exists to prevent (`Malachi.Broker.replica_floor/1` refuses to open
+  one, and `Malachi.Cluster.Failover` seals one that exists anyway).
+
+      iex> for rf <- 1..5, do: Malachi.Cluster.ReplicaTracker.replica_floor(rf, 5)
+      [nil, nil, 2, 3, 3]
+      iex> Malachi.Cluster.ReplicaTracker.replica_floor(3, 2)
+      nil
+      iex> Malachi.Cluster.ReplicaTracker.replica_floor(5, 3)
+      2
+  """
+  @spec replica_floor(pos_integer(), pos_integer()) :: pos_integer() | nil
+  def replica_floor(replication_factor, cluster_size) do
+    case min(replication_factor, cluster_size) do
+      effective when effective >= 3 -> quorum_size(effective)
+      _below_three -> nil
+    end
+  end
+
+  @doc """
   Records that `broker` has durably stored up to `offset`. Monotonic: a stale report (lower than
   what was already recorded) is ignored. `{:error, :unknown_replica}` if `broker` is not in the
   replica set.

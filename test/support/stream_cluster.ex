@@ -113,4 +113,15 @@ defmodule Malachi.Test.StreamCluster do
   @doc "The broker on `node`'s view of the metadata."
   @spec metadata_on(node()) :: Malachi.Metadata.t()
   def metadata_on(node), do: BrokerServer.metadata({@broker, node})
+
+  @doc """
+  Sets the replication factor the broker on this node places new segments with, as a node of a release with
+  another rule would. Run on the node (`:erpc`), since a closure defined in a test module is not on a peer's
+  code path.
+  """
+  @spec set_replication_factor(pos_integer()) :: :ok
+  def set_replication_factor(replication_factor) do
+    _state = :sys.replace_state(@broker, &put_in(&1.broker.replication_factor, replication_factor))
+    :ok
+  end
 end

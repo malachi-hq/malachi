@@ -15,6 +15,9 @@ defmodule Malachi.Cluster.HealCoordinator do
     * `:apply_command` - `(Malachi.Metadata.command() -> any)`, applies a `:set_segment_replicas`
       command to the control plane;
     * `:replication_factor` - the target replica count;
+    * `:replica_floor` - the fewest replicas an active segment may hold
+      (`Malachi.Cluster.ReplicaTracker.replica_floor/2`); one placed on fewer is a failover candidate while the
+      live set holds that many brokers (see `Malachi.Cluster.Failover`). Default `nil`, no floor;
     * `:interval` - the healing period in ms (default 5000). No environment variable sets it, which is
       why the warning about a value that cannot be a period names the option rather than a setting an
       operator could look for;
@@ -194,6 +197,7 @@ defmodule Malachi.Cluster.HealCoordinator do
         metadata_source: Keyword.fetch!(opts, :metadata_source),
         apply_command: Keyword.fetch!(opts, :apply_command),
         replication_factor: Keyword.fetch!(opts, :replication_factor),
+        replica_floor: Keyword.get(opts, :replica_floor),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
         heal_opts: Keyword.get(opts, :heal_opts, []),
         # The brokers the cluster is configured with, and the name its pass reports are logged under. A pass whose
@@ -318,7 +322,7 @@ defmodule Malachi.Cluster.HealCoordinator do
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
     {probes, candidates} = probe_candidates(state, metadata, live, failed)
-    seals = Failover.plan(metadata, live, probes, now_ms, failed)
+    seals = Failover.plan(metadata, live, probes, now_ms, failed, state.replica_floor)
     # A segment this pass seals for failover may have a primary it just fenced, which the orphaned-fence
     # probe below would find fenced and seal a second time, counting a divergence that never existed.
     sealed_here = MapSet.new(seals, &Metadata.sealed_segment_id/1)
@@ -458,10 +462,11 @@ defmodule Malachi.Cluster.HealCoordinator do
   defp report_candidates(candidates) do
     candidates
     |> Enum.take(@candidates_sample)
-    |> Enum.each(fn {segment, statuses, answered} ->
+    |> Enum.each(fn {segment, statuses, answered, reason} ->
       Logger.info(
         I18n.t(:heal_failover_candidate,
           segment_id: inspect(segment.id),
+          reason: reason,
           replicas: short_inspect(Enum.map(statuses, fn {r, status} -> {broker_name(r), replica_outcome(status)} end)),
           outcome: if(Failover.seal_quorum?(answered, segment.replica_set), do: :will_seal, else: :below_quorum)
         )
@@ -788,9 +793,13 @@ defmodule Malachi.Cluster.HealCoordinator do
   # except a copy latched as failed.
   defp probe_candidates(state, metadata, live, failed) do
     live_set = MapSet.new(live)
-    candidates = Enum.map(Failover.candidates(metadata, live, failed), &Map.fetch!(metadata.segments, elem(&1, 0)))
+    floor = state.replica_floor
+
+    candidates =
+      Enum.map(Failover.candidates(metadata, live, failed, floor), &Map.fetch!(metadata.segments, elem(&1, 0)))
+
     reachable = MapSet.union(live_set, answering_absent(state, candidates, live_set))
-    {still, rescued} = Enum.split_with(candidates, &Failover.candidate?(&1, reachable, failed))
+    {still, rescued} = Enum.split_with(candidates, &Failover.candidate?(&1, reachable, failed, floor))
     fenced = fenced_followers(state, rescued, reachable)
 
     {probes, statuses} =
@@ -800,7 +809,9 @@ defmodule Malachi.Cluster.HealCoordinator do
         answers = for {r, {:ok, stats}} <- statuses, into: %{}, do: {r, stats}
 
         warn_if_blocked(segment.id, answers, segment.replica_set)
-        {{segment.id, fence_answered(state, segment, answers)}, {segment, statuses, map_size(answers)}}
+        # A rescued segment is probed only for a follower an earlier pass fenced, and so is no candidate now.
+        reason = Failover.candidate_reason(segment, reachable, failed, floor) || :fenced_follower
+        {{segment.id, fence_answered(state, segment, answers)}, {segment, statuses, map_size(answers), reason}}
       end)
       |> Enum.unzip()
 

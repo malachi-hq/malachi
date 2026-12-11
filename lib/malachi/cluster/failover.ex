@@ -67,6 +67,21 @@ defmodule Malachi.Cluster.Failover do
   The probing itself lives in the caller: `candidates/3` names the segments to probe, and `plan/5`
   turns the probe results into commands, so the policy stays pure and testable without processes.
 
+  ## A segment placed below the floor
+
+  A segment placed on fewer brokers than the replica floor (`Malachi.Cluster.ReplicaTracker.replica_floor/2`)
+  acknowledges each write from fewer brokers than the configuration promises, and the next one of them to stop
+  blocks its range. The broker refuses to open one, but a node running an older release, or a view that lost a
+  live broker, may have opened it already. It is a candidate too, NorthGuard's "seal it, make a new one" again:
+  the seal quorum of its own replica set is what its acknowledgements needed, so every replica that answers
+  covers every acknowledged record, and the next produce opens the successor at the floor.
+
+  Only while the view holds at least the floor of brokers, though. With fewer, the successor could not be
+  placed, and sealing would take the range out of service instead of keeping it on a weaker segment.
+
+  This narrows the window rather than closing it. A node that keeps opening segments below the floor (an
+  older release under the same wrong view) gets each one sealed by the next pass, until it stops.
+
   ## A copy that failed
 
   A replica does not have to die for its copy to be lost to a segment. When a storage operation fails,
@@ -104,18 +119,22 @@ defmodule Malachi.Cluster.Failover do
   @typedoc "Copies that failed in storage, as `{segment_id, replica}` pairs."
   @type failed :: MapSet.t()
 
+  @typedoc "The fewest replicas an active segment may hold (`Malachi.Cluster.ReplicaTracker.replica_floor/2`), or `nil` for none."
+  @type floor :: pos_integer() | nil
+
   @doc """
-  The active segments whose primary is dead, that have a failed copy, or whose live, non-failed replicas
-  are below the acknowledgement quorum, each with the live, non-failed replicas worth probing. The caller
-  probes these and feeds the results to `plan/5`. Sorted, so a pass is deterministic.
+  The active segments whose primary is dead, that have a failed copy, whose live, non-failed replicas
+  are below the acknowledgement quorum, or that were placed below the replica `floor` (see "A segment
+  placed below the floor"), each with the live, non-failed replicas worth probing. The caller probes these
+  and feeds the results to `plan/6`. Sorted, so a pass is deterministic.
   """
-  @spec candidates(Metadata.t(), [Metadata.broker()], failed()) :: [{term(), [Metadata.broker()]}]
-  def candidates(%Metadata{} = metadata, live_brokers, failed \\ MapSet.new()) do
+  @spec candidates(Metadata.t(), [Metadata.broker()], failed(), floor()) :: [{term(), [Metadata.broker()]}]
+  def candidates(%Metadata{} = metadata, live_brokers, failed \\ MapSet.new(), floor \\ nil) do
     live = MapSet.new(live_brokers)
 
     metadata.segments
     |> Map.values()
-    |> Enum.filter(&candidate?(&1, live, failed))
+    |> Enum.filter(&candidate?(&1, live, failed, floor))
     |> Enum.map(&{&1.id, probeable_replicas(&1, live, failed)})
     |> Enum.reject(fn {_id, replicas} -> replicas == [] end)
     |> Enum.sort()
@@ -127,12 +146,12 @@ defmodule Malachi.Cluster.Failover do
   seal quorum of its replica set is skipped: see the moduledoc on why that leaves the range blocked rather
   than risking acknowledged data. Returns a sorted (deterministic) list.
   """
-  @spec plan(Metadata.t(), [Metadata.broker()], probes(), integer(), failed()) :: [Metadata.command()]
-  def plan(%Metadata{} = metadata, live_brokers, probes, now_ms, failed \\ MapSet.new()) do
+  @spec plan(Metadata.t(), [Metadata.broker()], probes(), integer(), failed(), floor()) :: [Metadata.command()]
+  def plan(%Metadata{} = metadata, live_brokers, probes, now_ms, failed \\ MapSet.new(), floor \\ nil) do
     # `candidates/3` is already sorted, and the per-segment pair must stay in the order it is built
     # (seal, then head), so the list is not re-sorted here.
     metadata
-    |> candidates(live_brokers, failed)
+    |> candidates(live_brokers, failed, floor)
     |> Enum.flat_map(&seal(&1, metadata, probes, now_ms, failed, MapSet.new(live_brokers)))
   end
 
@@ -184,10 +203,23 @@ defmodule Malachi.Cluster.Failover do
   rule `candidates/3` applies to every segment, for a caller that has to decide again about one after
   learning more than the membership view said (a replica it thought gone answered after all).
   """
-  @spec candidate?(Metadata.segment_meta(), MapSet.t(), failed()) :: boolean()
-  def candidate?(segment, live, failed) do
-    active_primary_dead?(segment, live) or active_copy_failed?(segment, failed) or
-      active_below_quorum?(segment, live, failed)
+  @spec candidate?(Metadata.segment_meta(), MapSet.t(), failed(), floor()) :: boolean()
+  def candidate?(segment, live, failed, floor \\ nil), do: candidate_reason(segment, live, failed, floor) != nil
+
+  @doc """
+  Why `segment` is a failover candidate (the first reason that applies, in this order), or `nil` when it is
+  not one: the same rule as `candidate?/4`, for a caller that says why it fenced.
+  """
+  @spec candidate_reason(Metadata.segment_meta(), MapSet.t(), failed(), floor()) ::
+          :primary_dead | :copy_failed | :below_quorum | :below_replica_floor | nil
+  def candidate_reason(segment, live, failed, floor \\ nil) do
+    cond do
+      active_primary_dead?(segment, live) -> :primary_dead
+      active_copy_failed?(segment, failed) -> :copy_failed
+      active_below_quorum?(segment, live, failed) -> :below_quorum
+      active_below_floor?(segment, live, floor) -> :below_replica_floor
+      true -> nil
+    end
   end
 
   defp active_primary_dead?(%{state: :active, replica_set: [primary | _]}, live) do
@@ -219,6 +251,15 @@ defmodule Malachi.Cluster.Failover do
   end
 
   defp active_below_quorum?(_segment, _live, _failed), do: false
+
+  # Placed on fewer distinct brokers than the floor, while the view holds enough of them that the successor
+  # can be placed at the floor. With fewer live than that, sealing would only take the range out of service:
+  # its successor would be refused `:insufficient_replicas` until the view recovers.
+  defp active_below_floor?(%{state: :active, replica_set: [_ | _] = replica_set}, live, floor) when is_integer(floor) do
+    length(Enum.uniq(replica_set)) < floor and MapSet.size(live) >= floor
+  end
+
+  defp active_below_floor?(_segment, _live, _floor), do: false
 
   defp probeable_replicas(segment, live, failed) do
     Enum.filter(segment.replica_set, &(MapSet.member?(live, &1) and not MapSet.member?(failed, {segment.id, &1})))

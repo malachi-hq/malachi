@@ -509,6 +509,51 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     end
   end
 
+  describe "an active segment placed below the replica floor" do
+    # What a node of an older release opens under a view that lost a live broker: one replica of three, its
+    # primary alive. Every write it acknowledged needed only that replica, and the next stop of it blocks the
+    # range, so the pass seals it and the next produce opens the successor at the floor.
+    defp lonely_segment(live, floor) do
+      primary = start_broker()
+      {metadata, segment_id} = active_segment([primary], [primary], ["x", "y"])
+      {source, apply} = metadata_store(metadata)
+
+      coordinator =
+        start_coordinator(
+          live_brokers: fn -> [primary | live] end,
+          metadata_source: source,
+          apply_command: apply,
+          probe_timeout: 500,
+          replica_floor: floor
+        )
+
+      {coordinator, source, primary, segment_id}
+    end
+
+    test "with the cluster live it is fenced and sealed on its replica, and the pass says why" do
+      {coordinator, source, primary, segment_id} = lonely_segment([:b, :c], 2)
+
+      log = ExUnit.CaptureLog.capture_log([level: :info], fn -> HealCoordinator.heal_now(coordinator) end)
+
+      assert log =~ "failover candidate #{inspect(segment_id)} (below_replica_floor)"
+      sealed = Metadata.get_segment(source.(), segment_id)
+      assert sealed.state == :sealed
+      assert sealed.length == 2
+      assert read_values(primary, segment_id) == ["x", "y"]
+      assert {:error, {:sealed, 2}} = ReplicationServer.replicate(primary, segment_id, [primary], 0, records(["late"]))
+    end
+
+    test "with fewer live brokers than the floor, or no floor, it is left writable" do
+      for {live, floor} <- [{[], 2}, {[:b, :c], nil}] do
+        {coordinator, source, primary, segment_id} = lonely_segment(live, floor)
+
+        assert HealCoordinator.heal_now(coordinator).applied == []
+        assert Metadata.get_segment(source.(), segment_id).state == :active
+        assert ReplicationServer.fenced_segments(primary, [{segment_id, 0}]) == {:ok, %{}}
+      end
+    end
+  end
+
   describe "a broker the membership view has lost but that answers (a suspicion, not a failure)" do
     # SWIM suspects a broker after one missed ack, well before it confirms a failure, and the live set
     # holds only the members it calls alive. The pass asks the ones the view left out, read-only, and
@@ -1750,7 +1795,10 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
                |> String.split("MS")
                |> hd()
 
-      refute log =~ t(:heal_failover_candidate, segment_id: "", replicas: "", outcome: "") |> String.split(":") |> hd()
+      refute log =~
+               t(:heal_failover_candidate, segment_id: "SEG", reason: "", replicas: "", outcome: "")
+               |> String.split("SEG")
+               |> hd()
     end
 
     test "a candidate below the seal quorum names why each replica gave no answer" do
@@ -1779,6 +1827,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert log =~
                t(:heal_failover_candidate,
                  segment_id: inspect(segment_id),
+                 reason: :primary_dead,
                  replicas: inspect([{:gone, :not_live}, {b, {:end_offset, 1}}, {:silent, {:error, :timeout}}]),
                  outcome: :below_quorum
                )
@@ -1829,6 +1878,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert log =~
                t(:heal_failover_candidate,
                  segment_id: inspect(segment_id),
+                 reason: :primary_dead,
                  replicas: inspect([{:gone, :not_live}, {b, {:end_offset, 1}}, {c, :not_live}]),
                  outcome: :below_quorum
                )
@@ -1848,6 +1898,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert log =~
                t(:heal_failover_candidate,
                  segment_id: inspect(segment_id),
+                 reason: :primary_dead,
                  replicas: inspect([{:gone, :not_live}, {b, {:end_offset, 2}}, {c, {:end_offset, 2}}]),
                  outcome: :will_seal
                )
@@ -1908,7 +1959,9 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       log = pass_log(coordinator)
 
       candidate_head =
-        t(:heal_failover_candidate, segment_id: "SEG", replicas: "", outcome: "") |> String.split("SEG") |> hd()
+        t(:heal_failover_candidate, segment_id: "SEG", reason: "", replicas: "", outcome: "")
+        |> String.split("SEG")
+        |> hd()
 
       assert length(String.split(log, candidate_head)) - 1 == 10
       assert log =~ t(:heal_failover_candidates_more, count: 2)

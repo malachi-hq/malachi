@@ -112,6 +112,75 @@ defmodule Malachi.Cluster.FailoverTest do
     end
   end
 
+  describe "a segment placed below the replica floor" do
+    # Three brokers at replication factor 3: the floor is the ack quorum, 2 (ReplicaTracker.replica_floor/2).
+    @floor 2
+    @none MapSet.new()
+
+    test "one replica with the whole cluster live: a candidate, sealed at what its replica answered" do
+      {metadata, segment_id} = segment([:a], false)
+      live = [:a, :b, :c]
+
+      assert Failover.candidates(metadata, live, @none, @floor) == [{segment_id, [:a]}]
+
+      assert Failover.candidate_reason(metadata.segments[segment_id], MapSet.new(live), @none, @floor) ==
+               :below_replica_floor
+
+      assert Failover.plan(metadata, live, probes(segment_id, %{a: {9, 900}}), @now, @none, @floor) == [
+               {:seal_segment, segment_id, 9, 900, @now},
+               {:set_segment_replicas, segment_id, [:a]}
+             ]
+    end
+
+    test "with exactly the floor of brokers live it is still a candidate" do
+      {metadata, segment_id} = segment([:a], false)
+      assert Failover.candidates(metadata, [:a, :b], @none, @floor) == [{segment_id, [:a]}]
+    end
+
+    test "with fewer live brokers than the floor it is left alone: its successor could not be placed" do
+      {metadata, _segment_id} = segment([:a], false)
+
+      assert Failover.candidates(metadata, [:a], @none, @floor) == []
+      assert Failover.plan(metadata, [:a], %{}, @now, @none, @floor) == []
+    end
+
+    test "a segment at the floor, a sealed one, and one with a duplicated replica are judged by distinct brokers" do
+      {at_floor, _} = segment([:a, :b], false)
+      assert Failover.candidates(at_floor, [:a, :b, :c], @none, @floor) == []
+
+      {sealed, _} = segment([:a], true)
+      assert Failover.candidates(sealed, [:a, :b, :c], @none, @floor) == []
+
+      dup = %{state: :active, id: :dup, replica_set: [:a, :a]}
+      assert Failover.candidate_reason(dup, MapSet.new([:a, :b, :c]), @none, @floor) == :below_replica_floor
+    end
+
+    test "no floor (effective factor below three) and the default arity leave a one-replica segment alone" do
+      {metadata, _segment_id} = segment([:a], false)
+
+      assert Failover.candidates(metadata, [:a, :b, :c], @none, nil) == []
+      assert Failover.candidates(metadata, [:a, :b, :c]) == []
+      assert Failover.plan(metadata, [:a, :b, :c], %{}, @now) == []
+      refute Failover.candidate?(metadata.segments |> Map.values() |> hd(), MapSet.new([:a, :b, :c]), @none)
+    end
+
+    test "the other reasons come first, in order" do
+      live = MapSet.new([:b, :c])
+      dead_primary = %{state: :active, id: :s, replica_set: [:a]}
+      assert Failover.candidate_reason(dead_primary, live, @none, @floor) == :primary_dead
+
+      failed_copy = %{state: :active, id: :s, replica_set: [:b]}
+      assert Failover.candidate_reason(failed_copy, live, MapSet.new([{:s, :b}]), @floor) == :copy_failed
+
+      below_quorum = %{state: :active, id: :s, replica_set: [:b, :x, :y]}
+      assert Failover.candidate_reason(below_quorum, live, @none, @floor) == :below_quorum
+
+      healthy = %{state: :active, id: :s, replica_set: [:b, :c]}
+      assert Failover.candidate_reason(healthy, live, @none, @floor) == nil
+      assert Failover.candidate_reason(%{state: :sealed, id: :s, replica_set: [:b]}, live, @none, @floor) == nil
+    end
+  end
+
   describe "the seal quorum" do
     # Each replica's log is contiguous, so a replica's end says which offsets it holds. The acknowledged
     # end is the highest offset at least `quorum_size(n)` replicas hold: exactly what the tracker commits.

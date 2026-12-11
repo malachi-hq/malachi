@@ -50,6 +50,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.RebalanceCoordinator
   alias Malachi.Cluster.ReplicatedDSRSM
+  alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.ReshardCoordinator
   alias Malachi.Cluster.RetentionCoordinator
   alias Malachi.Cluster.RingBoot
@@ -1359,6 +1360,9 @@ defmodule Malachi.Application do
       metadata_source: metadata_source,
       apply_command: fn command -> BrokerServer.apply_heal(Malachi.LogBroker, [command]) end,
       replication_factor: replication_factor(),
+      # The same floor the broker refuses to open an active segment below (`Malachi.Broker.replica_floor/1`),
+      # over the same configured brokers, so a segment opened below it anyway is sealed by the next pass.
+      replica_floor: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes()))),
       leader?: leader?,
       # What a pass compares its live set with to tell it runs during an outage, when it logs what it did.
       expected_brokers: fn -> live_replication_refs(for n <- configured_nodes(), do: {Malachi.LogMembership, n}) end,

@@ -936,8 +936,8 @@ defmodule Malachi.I18n do
       "en_US" => "heal pass (%{label}) skipped while the cluster is short of a broker: %{skip}, %{reason}; %{ms} ms"
     },
     heal_failover_candidate: %{
-      "pt_BR" => "candidato a failover %{segment_id}: réplicas %{replicas}; %{outcome}",
-      "en_US" => "failover candidate %{segment_id}: replicas %{replicas}; %{outcome}"
+      "pt_BR" => "candidato a failover %{segment_id} (%{reason}): réplicas %{replicas}; %{outcome}",
+      "en_US" => "failover candidate %{segment_id} (%{reason}): replicas %{replicas}; %{outcome}"
     },
     heal_failover_candidates_more: %{
       "pt_BR" => "e mais %{count} candidato(s) a failover neste passe",

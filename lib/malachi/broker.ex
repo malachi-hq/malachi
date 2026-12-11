@@ -1684,12 +1684,8 @@ defmodule Malachi.Broker do
   with 2 brokers the quorum is both of them, and refusing would stop every write while one is down.
   """
   @spec replica_floor(t()) :: pos_integer() | nil
-  def replica_floor(%__MODULE__{} = broker) do
-    case min(broker.replication_factor, broker.cluster_size) do
-      effective when effective >= 3 -> ReplicaTracker.quorum_size(effective)
-      _below_three -> nil
-    end
-  end
+  def replica_floor(%__MODULE__{} = broker),
+    do: ReplicaTracker.replica_floor(broker.replication_factor, broker.cluster_size)
 
   @doc """
   Whether `brokers`, a membership view, is too small for a new active segment (`replica_floor/1`): a
