@@ -832,6 +832,14 @@ defmodule Malachi.MetadataTest do
       refute Map.has_key?(topic, :ranges)
     end
 
+    test "a group whose name is not text renders as text, so the summary encodes" do
+      {state, _root} = create_topic(Metadata.new(), "events", 4)
+      {state, :ok} = apply!(state, {:commit_offset, <<"g", 0xFF>>, "events", %{}})
+
+      assert [%{groups: ["g\uFFFD"]}] = overview = Metadata.overview(state)
+      assert {:ok, _json} = overview |> Enum.map(&Map.take(&1, [:name, :groups])) |> Jason.encode()
+    end
+
     test "sorts topics by name and returns [] for empty metadata" do
       assert Metadata.overview(Metadata.new()) == []
 

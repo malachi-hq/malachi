@@ -29,6 +29,7 @@ defmodule Malachi.Metadata do
 
   alias Malachi.Cluster.Policy
   alias Malachi.Keyspace
+  alias Malachi.Text
 
   @type topic_name :: String.t()
   # Range ids are {topic, seq}: globally unique (topic names are cluster-unique), so a range
@@ -1017,6 +1018,7 @@ defmodule Malachi.Metadata do
     |> Enum.filter(fn {_group, topic} -> topic == topic_name end)
     |> Enum.map(fn {group, _topic} -> group end)
     |> Enum.sort()
+    |> Enum.map(&Text.printable/1)
   end
 
   defp bind_policy(state, topic, policy_name) do

@@ -14,6 +14,7 @@ defmodule Malachi.Console.AccessView do
   """
 
   alias Malachi.IPAddress
+  alias Malachi.Text
 
   @doc "A session as JSON. Its times are Unix seconds in the store, rendered as ISO 8601."
   @spec render_session(map()) :: map()
@@ -21,7 +22,7 @@ defmodule Malachi.Console.AccessView do
     %{
       "session" => session.session,
       "node" => session.node,
-      "username" => session.username,
+      "username" => Text.printable(session.username),
       "ip" => session.ip,
       "ip_binding" => not session.ip_binding_disabled,
       "created_at" => iso8601(session.created_at, :second),
@@ -34,7 +35,7 @@ defmodule Malachi.Console.AccessView do
   @spec render_lockout(map()) :: map()
   def render_lockout(lockout) do
     %{
-      "username" => lockout.username,
+      "username" => Text.printable(lockout.username),
       "ip" => IPAddress.format(lockout.ip),
       "attempts" => lockout.attempt_count,
       "locked_until" => iso8601(lockout.locked_until, :millisecond),

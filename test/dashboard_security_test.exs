@@ -1293,6 +1293,54 @@ defmodule Malachi.DashboardSecurityTest do
       assert after_body["acls"] == []
     end
 
+    test "a username in the path is percent-decoded on every route that takes one", %{admin_token: token} do
+      id = System.unique_integer([:positive])
+
+      for name <- ["billing team #{id}", "jo\u00E3o #{id}", "a/b#{id}", "50%25 #{id}"] do
+        on_exit(fn -> Malachi.Auth.remove_user(name) end)
+        :ok = Malachi.Auth.add_user(name, "Old-Pass-111", [:consume])
+        path = "/users/" <> URI.encode(name, &URI.char_unreserved?/1)
+
+        assert status_code(acl_req(:PUT, path <> "/password", token, %{password: "New-Pass-222"})) == 200
+        assert {:ok, _token} = Malachi.Auth.authenticate(name, "New-Pass-222", {127, 0, 0, 1})
+
+        assert status_code(acl_req(:PUT, path <> "/role", token, %{role: "viewer"})) == 200
+        assert {:ok, %{role: :viewer}} = UserStore.get_principal(name)
+
+        assert status_code(acl_req(:POST, path <> "/acls", token, %{operation: "produce", pattern: "t.*"})) == 201
+        assert [%{operation: :produce, resource: "t.*"}] = Malachi.Auth.list_acls(name)
+        {:ok, %{"acls" => acls}} = json_body(acl_req(:GET, path <> "/acls", token))
+        assert acls == [%{"operation" => "produce", "resource" => "t.*"}]
+        assert status_code(acl_req(:DELETE, path <> "/acls", token, %{operation: "produce", pattern: "t.*"})) == 200
+        assert Malachi.Auth.list_acls(name) == []
+
+        assert status_code(acl_req(:DELETE, path, token)) == 200
+        assert {:error, :user_not_found} = UserStore.get_user(name)
+      end
+    end
+
+    test "a path with no username is a 404", %{admin_token: token} do
+      for {method, path, body} <- [
+            {:DELETE, "/users/", nil},
+            {:GET, "/users//acls", nil},
+            {:PUT, "/users//password", %{password: "p"}},
+            {:PUT, "/users//role", %{role: "viewer"}}
+          ],
+          do: assert(status_code(acl_req(method, path, token, body)) == 404, path)
+    end
+
+    test "a user stored under a name that is not text is listed, and deleted by it", %{admin_token: token} do
+      name = <<0xFF>> <> "old_#{System.unique_integer([:positive])}"
+      on_exit(fn -> Malachi.Auth.remove_user(name) end)
+      :ok = UserStore.insert_user(name, "hash", [:consume])
+
+      {:ok, %{"users" => users}} = json_body(acl_req(:GET, "/users", token))
+      assert String.replace_invalid(name) in Enum.map(users, & &1["username"])
+
+      assert status_code(acl_req(:DELETE, "/users/%FF" <> binary_part(name, 1, byte_size(name) - 1), token)) == 200
+      assert {:error, :user_not_found} = UserStore.get_user(name)
+    end
+
     test "an invalid operation is a 400", %{admin_token: token, acl_user: user} do
       response = acl_req(:POST, "/users/#{user}/acls", token, %{operation: "superuser", pattern: "t.*"})
       assert status_code(response) == 400
