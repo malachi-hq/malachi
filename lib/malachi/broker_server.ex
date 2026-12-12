@@ -167,7 +167,7 @@ defmodule Malachi.BrokerServer do
   end
 
   @doc "Creates a topic (and its root range); returns `{:ok, root_range_id}` or an error."
-  @spec create_topic(GenServer.server(), Malachi.Metadata.topic_name(), pos_integer()) :: term()
+  @spec create_topic(GenServer.server(), Malachi.Metadata.topic_name(), non_neg_integer()) :: term()
   def create_topic(server, name, keyspace_bits),
     do: GenServer.call(server, {:create_topic, name, keyspace_bits})
 
@@ -472,14 +472,6 @@ defmodule Malachi.BrokerServer do
   @spec open_group(GenServer.server(), Malachi.Metadata.group(), Malachi.Metadata.topic_name()) :: term()
   def open_group(server, group, topic), do: GenServer.call(server, {:open_group, group, topic})
 
-  @doc """
-  Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`), or `{:error,
-  :metadata_unavailable}` while this node has not yet heard from the topic's vnode.
-  """
-  @spec group_known(GenServer.server(), Malachi.Metadata.group(), Malachi.Metadata.topic_name()) ::
-          {:ok, boolean()} | {:error, :metadata_unavailable}
-  def group_known(server, group, topic), do: GenServer.call(server, {:group_known, group, topic})
-
   @doc "Stops the server (and its replication storage)."
   @spec stop(GenServer.server()) :: :ok
   def stop(server), do: GenServer.stop(server)
@@ -743,14 +735,6 @@ defmodule Malachi.BrokerServer do
   def handle_call({:topic_policy_name, topic}, _from, state) do
     if topic_metadata_ready?(state, topic) do
       {:reply, Broker.topic_policy_name(state.broker, topic), state}
-    else
-      {:reply, {:error, :metadata_unavailable}, state}
-    end
-  end
-
-  def handle_call({:group_known, group, topic}, _from, state) do
-    if topic_metadata_ready?(state, topic) do
-      {:reply, {:ok, Broker.group_known?(state.broker, group, topic)}, state}
     else
       {:reply, {:error, :metadata_unavailable}, state}
     end

@@ -158,7 +158,7 @@ defmodule Malachi.Metadata do
         }
 
   @type command ::
-          {:create_topic, topic_name(), pos_integer()}
+          {:create_topic, topic_name(), non_neg_integer()}
           | {:seal_topic, topic_name()}
           | {:delete_topic, topic_name()}
           | {:split_range, range_id()}

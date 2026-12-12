@@ -272,7 +272,7 @@ defmodule Malachi.Broker do
   Creates a topic (and its root range) in the control plane. Returns the updated broker and
   `{:ok, root_range_id}` or a `Metadata` error.
   """
-  @spec create_topic(t(), Metadata.topic_name(), pos_integer()) :: {t(), term()}
+  @spec create_topic(t(), Metadata.topic_name(), non_neg_integer()) :: {t(), term()}
   def create_topic(%__MODULE__{} = broker, name, keyspace_bits) do
     apply_metadata(broker, {:create_topic, name, keyspace_bits})
   end
@@ -1658,10 +1658,6 @@ defmodule Malachi.Broker do
   def delete_segment(%__MODULE__{} = broker, segment_id) do
     apply_metadata(broker, {:delete_segment, segment_id})
   end
-
-  @doc "Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`)."
-  @spec group_known?(t(), Metadata.group(), Metadata.topic_name()) :: boolean()
-  def group_known?(%__MODULE__{} = broker, group, topic), do: DSRSM.group_known?(broker.dsrsm, group, topic)
 
   @doc "A consumer group's committed offsets for `topic` (empty if it never committed)."
   @spec committed_offsets(t(), Metadata.group(), Metadata.topic_name()) :: Metadata.offsets()
