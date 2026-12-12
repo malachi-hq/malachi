@@ -1305,7 +1305,8 @@ invalid:  "my topic" (space)   api/v1/events (slash)   user:session (colon)   ""
 **Names of users, groups and members**: 1 to 255 bytes of UTF-8 text with no control, format, line separator
 or paragraph separator character (spaces are fine). `create_user` answers `invalid_request` to any other, and
 `join_group` answers `invalid_group` or `invalid_member`. A group that already exists under another name goes
-on joining and committing under it. In a path of the HTTP API a name is percent-encoded
+on joining and committing under it; while a vnode split moves its topic, a join may answer `invalid_group`
+until the node has the new ring. In a path of the HTTP API a name is percent-encoded
 (`/users/billing%20team`).
 
 **Frame size**. The binary protocol rejects a frame whose declared length exceeds `:max_frame_size`

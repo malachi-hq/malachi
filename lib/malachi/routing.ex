@@ -43,7 +43,9 @@ defmodule Malachi.Routing do
   # per consume open and per `fetch_range`, never per append, and what it costs has not been measured.
   @route_keys [:topics, :ranges, :segments, :topic_ranges, :range_segments]
   # What says whether a consumer group exists (`Malachi.Metadata.group_known?/3`): every group's fence and
-  # positions in the vnode, projected for the same reason.
+  # positions in the vnode, projected for the same reason. The copy grows with every group the vnode holds,
+  # and is made on each join under a name a new group may not take, a refused one included, when the
+  # coordinator holds no epoch for the group; a join under any other name reads nothing.
   @group_keys [:group_fences, :committed_offsets]
 
   @typedoc "A member as the membership view holds it."
@@ -126,6 +128,9 @@ defmodule Malachi.Routing do
   `read_topic_routes/1` reads, or `{:error, :metadata_unavailable}` when the vnode does not answer. This
   node's cache would not do: a coordinator that just took the topic's vnode over can trail the one that
   opened the group, and would refuse a group that exists.
+
+  The vnode is the one this node's ring names. Once a split has moved the topic and until this node adopts
+  the new ring, that is the one the topic left, which knows no group of it: the answer is `{:ok, false}`.
   """
   @spec read_group_known(Metadata.group(), Metadata.topic_name()) ::
           {:ok, boolean()} | {:error, :metadata_unavailable}
