@@ -13,9 +13,9 @@ defmodule Malachi.Wire do
   (the on-disk frame, which includes the offset); a consume batch puts each record's position beside it
   (`Malachi.Wire.Batch`). Keys, topics and names are length-prefixed byte strings with a presence flag (`nil`
   vs empty are distinct). An absent one is malformed in a record header, in the topic, group and member of a
-  group request, in the username and password of `create_user` and `change_password`, and in the username of
-  `delete_user` and of the ACL requests. Any other field decodes to `nil`, which the request's own checks
-  answer. Pure, this module only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and
+  group request, in the username and password of `create_user` and `change_password`, in the username of
+  `delete_user` and of the ACL requests, and in the position or group of a purge point. Any other field
+  decodes to `nil`, and what that means is up to the request that carries it. Pure, this module only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and
   `Malachi.TCPProtocol`.
 
   `decode_frame/1` is tolerant (returns `:incomplete` for a partial frame), but the payload decoders
