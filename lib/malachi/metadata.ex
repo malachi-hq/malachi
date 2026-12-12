@@ -246,6 +246,14 @@ defmodule Malachi.Metadata do
   @spec normalize(t()) :: t()
   def normalize(%__MODULE__{} = state), do: struct(__MODULE__, Map.from_struct(state))
 
+  @doc """
+  `state`, read from a vnode, as a node keeps it in its cache: without the arcs the vnode ceded. Those decide
+  whether the log takes a command, and a cache only follows what the log took: one read while a split held an
+  arc would otherwise refuse, once the split is undone, a command the log accepted.
+  """
+  @spec as_cache(t()) :: t()
+  def as_cache(%__MODULE__{} = state), do: %{state | ceded_arcs: []}
+
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion
   def command_versions do

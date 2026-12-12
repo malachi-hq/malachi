@@ -32,7 +32,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   @spec start(MetadataServer.cluster_name()) :: {:ok, t()} | {:error, term()}
   def start(cluster_name) do
     with {:ok, server_id} <- MetadataServer.start(cluster_name),
-         {:ok, cache} <- MetadataServer.query(server_id, & &1) do
+         {:ok, cache} <- MetadataServer.query(server_id, &Metadata.as_cache/1) do
       {:ok, %__MODULE__{server_id: server_id, cache: cache}}
     end
   end
@@ -186,7 +186,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   @doc "Re-reads the replicated state into the cache (multi-writer or post-recovery)."
   @spec refresh(t()) :: {:ok, t()} | {:error, term()}
   def refresh(%__MODULE__{} = replicated) do
-    case MetadataServer.query(replicated.server_id, & &1) do
+    case MetadataServer.query(replicated.server_id, &Metadata.as_cache/1) do
       {:ok, cache} -> {:ok, %{replicated | cache: cache}}
       {:error, _reason} = error -> error
     end

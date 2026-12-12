@@ -12,6 +12,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
+  alias Malachi.Cluster.ReplicatedMetadata
   alias Malachi.Metadata
   alias Malachi.Test.Distribution
   alias Malachi.Test.TmpDir
@@ -871,6 +872,18 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       assert {:ok, ^split} = ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()])
       assert state_of(ctx.source) == left
       assert Metadata.committed_offsets(state_of(ctx.dest), "workers", "orders") == %{ctx.root => {0, 9}}
+    end
+
+    test "a snapshot read while the arc is ceded follows the log once the split is undone" do
+      ctx = arc_setup(:rd_ars, &MetadataServer.start(&1, [node()]))
+      {:ok, _split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+      {:ok, cache, []} = ReplicatedDSRSM.snapshot(ctx.old)
+      assert ReplicatedDSRSM.abort_split(ctx.old, ctx.dest, {ctx.dest, node()}) == :ok
+      :ok = commit(ctx.old, "orders", {:delete_topic, "orders"})
+
+      create = &ReplicatedMetadata.apply_command({ctx.source, node()}, &1, {:create_topic, "orders", 4})
+      assert {cache, {:ok, _root}} = DSRSM.update_vnode(cache, "orders", create)
+      assert DSRSM.get_topic(cache, "orders").name == "orders"
     end
 
     test "only the vnode the arc is taken from cedes it" do

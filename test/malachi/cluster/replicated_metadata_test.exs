@@ -81,6 +81,18 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     end
   end
 
+  test "a command the log accepts reaches a cache read while the vnode had ceded the arc" do
+    replicated = start()
+    at = :erlang.phash2("events", 4_294_967_296)
+    arc = {at - 1, at, 4_294_967_296}
+    assert {:ok, :ok} = MetadataServer.command(replicated.server_id, {:cede_arc, arc})
+    {:ok, replicated} = ReplicatedMetadata.refresh(replicated)
+    assert {:ok, :ok} = MetadataServer.command(replicated.server_id, {:reclaim_arc, arc})
+
+    assert {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    assert Metadata.get_topic(ReplicatedMetadata.metadata(replicated), "events").name == "events"
+  end
+
   # The refusals a member makes under a machine version pin: a newer member knows the command and refuses it
   # at the pinned version, an older one does not know it at all. Either way no replica applied it.
   defp version_refusing_server do

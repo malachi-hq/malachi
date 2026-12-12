@@ -667,7 +667,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # The placeholder keeps the cache shape total (every vnode on the ring has an entry). It is only a
   # placeholder: the caller is told which entries it stands for, and decides whether to keep its own
   # previous view instead.
-  defp metadata_or_empty({:ok, metadata}), do: metadata
+  defp metadata_or_empty({:ok, metadata}), do: Metadata.as_cache(metadata)
   defp metadata_or_empty(:unreachable), do: Metadata.new()
 
   defp with_vnode(state, topic_name, fun) do
