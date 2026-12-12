@@ -32,6 +32,13 @@ defmodule Malachi.AuthTest do
       assert {:error, :invalid_password} = Malachi.Auth.verify_credentials("admin", "wrongpass")
       assert {:error, :user_not_found} = Malachi.Auth.verify_credentials("nonexistent", "pass")
     end
+
+    test "a password that is absent or not text is a wrong one" do
+      for password <- [nil, 42, %{}, ["admin123"]] do
+        assert {:error, :invalid_password} = Malachi.Auth.verify_credentials("admin", password), inspect(password)
+        assert {:error, :user_not_found} = Malachi.Auth.verify_credentials("nonexistent", password), inspect(password)
+      end
+    end
   end
 
   describe "authenticate/2" do

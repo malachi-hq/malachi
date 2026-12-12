@@ -63,10 +63,11 @@ defmodule Malachi.Auth do
   `{:error, :invalid_password | :user_not_found}`.
 
   Runs a dummy hash (`Argon2.no_user_verify/0`) for an unknown user so the response time does not reveal
-  whether the username exists (timing-attack mitigation). The caller mints the session and maps both error
+  whether the username exists (timing-attack mitigation). A password that is absent or not text, which a
+  request can carry, is a wrong one at the same cost. The caller mints the session and maps both error
   reasons to a single client-facing `:invalid_credentials`.
   """
-  @spec verify_credentials(String.t(), String.t()) ::
+  @spec verify_credentials(String.t(), term()) ::
           {:ok, [atom()]} | {:error, :invalid_password | :user_not_found}
   def verify_credentials(username, password) do
     case UserStore.get_user(username) do
@@ -503,9 +504,8 @@ defmodule Malachi.Auth do
     Argon2.hash_pwd_salt(password)
   end
 
-  defp verify_password(password, stored_hash) do
-    Argon2.verify_pass(password, stored_hash)
-  end
+  defp verify_password(password, stored_hash) when is_binary(password), do: Argon2.verify_pass(password, stored_hash)
+  defp verify_password(_not_a_password, _stored_hash), do: Argon2.no_user_verify()
 
   # Session management moved to Malachi.Auth.SessionManager
   # Sessions table kept for backward compatibility but SessionManager is primary

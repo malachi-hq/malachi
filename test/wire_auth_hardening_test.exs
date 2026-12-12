@@ -117,6 +117,25 @@ defmodule Malachi.WireAuthHardeningTest do
       assert login(username, @password) == {:error, "account_locked"}
     end
 
+    test "a login without a password is a wrong password: the same answer for any username, and counted" do
+      username = user!([:produce])
+      absent = "absent_#{System.unique_integer([:positive])}"
+      on_exit(fn -> LockoutManager.unlock_account(absent) end)
+
+      for name <- [username, absent] do
+        {:ok, socket} = TCPHelper.connect()
+        request = Wire.encode_request(Wire.auth_key(), 7, Wire.encode_auth_req(name, nil))
+        :ok = :gen_tcp.send(socket, request)
+        {:ok, frame} = TCPHelper.recv_frame(socket)
+        :gen_tcp.close(socket)
+
+        {correlation_id, code, payload} = Wire.decode_response(frame)
+        assert {correlation_id, code} == {7, Wire.error_code()}, name
+        assert Wire.decode_error_reason(payload) == "invalid_credentials", name
+        wait_until!(fn -> LockoutManager.get_failed_attempts(name, @loopback) == 1 end)
+      end
+    end
+
     test "the lockout is per account: another user from the same address still logs in" do
       locked = user!([:produce])
       other = user!([:produce])
