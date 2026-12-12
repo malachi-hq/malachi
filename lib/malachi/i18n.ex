@@ -1269,6 +1269,16 @@ defmodule Malachi.I18n do
         "⚠️ The ring store refused the publication while clearing an aborted split for vnode %{vnode} " <>
           "(%{reason}); the intent stays recorded and a later lease takeover will retry"
     },
+    split_arc_not_ceded: %{
+      "pt_BR" =>
+        "⚠️ O split para o vnode %{vnode} segue sem que o vnode %{source} ceda o arco: o upgrade em andamento " <>
+          "não foi finalizado. Até cada nó adotar o anel novo, um commit de posição ou um tópico novo enviado " <>
+          "pelo anel antigo pode ser confirmado e se perder. Finalize o upgrade antes do próximo split",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} goes on without vnode %{source} ceding the arc: the rolling upgrade is " <>
+          "not finalized. Until every node adopts the new ring, a position commit or a new topic sent by the " <>
+          "old one may be acknowledged and lost. Finalize the upgrade before the next split"
+    },
     split_stopped_lease_lost: %{
       "pt_BR" =>
         "⚠️ O split do vnode %{vnode} parou em %{step}: o lease deste nó expirou. Nada foi desfeito; " <>

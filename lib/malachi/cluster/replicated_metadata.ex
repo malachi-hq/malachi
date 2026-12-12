@@ -71,10 +71,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
         # A compare-and-swap the log refused was decided against a view this cache may not hold (the set moved, or the
         # segment is gone from the log), and so was a group member's fenced commit; the cache must not apply either.
         # So was a legal hold's refusal (#307): the hold may have committed through another node, and a cache that
-        # has not seen it would delete, purge or drop what the log kept. Other refusals from the metadata are
+        # has not seen it would delete, purge or drop what the log kept. And so was a command on a topic a vnode
+        # split is moving or has moved: the fence, or the arc the vnode ceded, may not be in this cache, which
+        # would hold a topic or a position the log does not. Other refusals from the metadata are
         # deterministic and still applied, so a stale cache converges on them.
         if MachineVersion.refusal?(reply) or cas_refused?(command, reply) or refused_commit?(command, reply) or
-             reply == {:error, :legal_hold},
+             reply in [{:error, :legal_hold}, {:error, :migrating}],
            do: {metadata, reply},
            else: {elem(Metadata.apply(metadata, command, System.system_time(:millisecond)), 0), reply}
 

@@ -1119,4 +1119,107 @@ defmodule Malachi.MetadataTest do
       assert Metadata.command_target_topic({:split_range, "not-a-tuple"}) == nil
     end
   end
+
+  describe "an arc ceded to a vnode split" do
+    # An arc that holds "moved" and not "kept", cut just below and at the position of "moved".
+    @size 4_294_967_296
+    defp arc_of(topic), do: {:erlang.phash2(topic, @size) - 1, :erlang.phash2(topic, @size), @size}
+
+    defp topic_commands(topic) do
+      range = {topic, 0}
+      segment = {range, 0}
+
+      [
+        {:create_topic, topic, 4},
+        {:seal_topic, topic},
+        {:delete_topic, topic},
+        {:bind_topic_policy, topic, "p"},
+        {:set_range_starts, topic, %{range => 1}},
+        {:set_topic_hold, topic, %{reason: "r", actor: "a"}},
+        {:commit_offset, "g", topic, %{range => {0, 1}}},
+        {:commit_offset, "g", topic, %{range => {0, 1}}, Bitwise.bsl(1, 32) + 1},
+        {:open_group, "g", topic},
+        {:split_range, range},
+        {:merge_ranges, range, {topic, 1}},
+        {:register_segment, range, segment, [:a], 0},
+        {:register_segment, range, segment, [:a], 0, :batch},
+        {:seal_segment, segment, 1, 1, 0},
+        {:seal_segment, segment, 1, 1, 1, 0},
+        {:delete_segment, segment},
+        {:set_segment_replicas, segment, [:a]},
+        {:set_segment_replicas, segment, [:a], [:b]}
+      ]
+    end
+
+    test "every command on a topic of it this vnode does not hold is refused, and changes nothing" do
+      {state, :ok} = apply!(Metadata.new(), {:cede_arc, arc_of("moved")})
+
+      for command <- topic_commands("moved"),
+          do: assert(Metadata.apply(state, command, 1_700_000_000_000) == {state, {:error, :migrating}})
+    end
+
+    test "a topic outside it, and one of it this vnode still holds, take commands as before" do
+      {held, _root} = create_topic(Metadata.new(), "moved", 4)
+      {state, :ok} = apply!(held, {:cede_arc, arc_of("moved")})
+
+      assert {_state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "moved"})
+      assert {_state, {:error, :already_exists}} = Metadata.apply(state, {:create_topic, "moved", 4})
+      assert {_state, {:ok, _root}} = Metadata.apply(state, {:create_topic, "kept", 4})
+      assert {_state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "kept"})
+    end
+
+    test "a split moves a topic out of it, and a rollback back into it" do
+      {held, _root} = create_topic(Metadata.new(), "moved", 4)
+      {state, :ok} = apply!(held, {:cede_arc, arc_of("moved")})
+      {state, :ok} = apply!(state, {:begin_migration, "moved"})
+      {state, export} = apply!(state, {:extract_topic, "moved"})
+
+      assert {^state, {:error, :migrating}} = Metadata.apply(state, {:commit_offset, "g", "moved", %{}})
+
+      # what a rollback asks for a topic that is gone is answered as it always was
+      assert {^state, {:error, :no_such_topic}} = Metadata.apply(state, {:begin_migration, "moved"})
+      assert {^state, :ok} = Metadata.apply(state, {:end_migration, "moved"})
+
+      {state, :ok} = apply!(state, {:insert_topic, export})
+      assert {_state, :ok} = Metadata.apply(state, {:commit_offset, "g", "moved", %{}})
+    end
+
+    test "ceding twice records it once, and giving it back, once or twice, takes commands again" do
+      arc = arc_of("moved")
+      {once, :ok} = apply!(Metadata.new(), {:cede_arc, arc})
+      assert Metadata.apply(once, {:cede_arc, arc}) == {once, :ok}
+
+      {other, :ok} = apply!(once, {:cede_arc, arc_of("kept")})
+      {state, :ok} = apply!(other, {:reclaim_arc, arc})
+      assert Metadata.apply(state, {:reclaim_arc, arc}) == {state, :ok}
+      assert {_state, {:ok, _root}} = Metadata.apply(state, {:create_topic, "moved", 4})
+      assert {_state, {:error, :migrating}} = Metadata.apply(state, {:create_topic, "kept", 4})
+    end
+
+    test "an arc that wraps past the end of the ring holds the topics on both sides of it" do
+      [low, high] = Enum.sort_by(["moved", "kept"], &:erlang.phash2(&1, @size))
+      # everything above the higher position less one, round to the lower
+      arc = {:erlang.phash2(high, @size) - 1, :erlang.phash2(low, @size), @size}
+      {state, :ok} = apply!(Metadata.new(), {:cede_arc, arc})
+
+      for topic <- [low, high],
+          do: assert({^state, {:error, :migrating}} = Metadata.apply(state, {:create_topic, topic, 4}))
+    end
+
+    test "what is no arc is refused, and changes nothing" do
+      state = Metadata.new()
+
+      for arc <- [{2, 2, 8}, {-1, 2, 8}, {0, 8, 8}, {0, 1, 0}, {0, 1, 2 * @size}, {0.0, 1, 8}, {0, 1}, nil],
+          do: assert(Metadata.apply(state, {:cede_arc, arc}) == {state, {:error, :invalid_arc}})
+    end
+
+    test "both commands are introduced at machine version 13, and an older state reads as having ceded nothing" do
+      versions = Metadata.command_versions()
+      assert versions[{:cede_arc, 2}] == 13
+      assert versions[{:reclaim_arc, 2}] == 13
+
+      older = Map.delete(Metadata.new(), :ceded_arcs)
+      assert Metadata.normalize(older) == Metadata.new()
+    end
+  end
 end

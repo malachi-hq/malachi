@@ -199,7 +199,9 @@ successor is a separate, unimplemented operation.
 
 ### While a reshard runs
 
-Clients see `:migrating` on metadata writes touching a fenced topic. This is transient and the correct
+Clients see `:migrating` on metadata writes touching a topic that is being moved, and on any for a topic of the
+new vnode's arc (a create, a group's join, a position commit) sent through a node that does not have the new
+ring yet. This is transient and the correct
 response is retry, which the bundled scripts already do. See
 [Produce and consume](produce-and-consume.md#errors-a-correct-client-retries).
 

@@ -431,6 +431,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       refute holds_orders?(ctx.source)
     end
 
+    defp ceded_by(vnode) do
+      {:ok, meta} = MetadataServer.query({vnode, node()}, &Function.identity/1)
+      meta.ceded_arcs
+    end
+
     defp fenced_on(vnode) do
       {:ok, meta} = MetadataServer.query({vnode, node()}, &Function.identity/1)
       meta.migrating |> Map.keys() |> Enum.sort()
@@ -723,26 +728,30 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       assert holds_orders?(ctx.source)
     end
 
-    test "a complete rollback keeps the emptied new vnode when deleting it would outlive the lease" do
-      ctx = broken_split_setup(:rd_rbd, &MetadataServer.start(&1, [node()]))
+    # Plenty of lease until the rollback has "orders" back on its source, unfenced, and gone from the new vnode,
+    # and, with `arc_back?`, the source's arc given back; then less than one request timeout, from the
+    # `spare + 1`th step after that.
+    defp lease_until_home(ctx, arc_back?, spare) do
       {:ok, left} = Agent.start_link(fn -> false end)
+      {:ok, steps_after} = Agent.start_link(fn -> 0 end)
 
-      {:ok, reads_after} = Agent.start_link(fn -> 0 end)
-
-      # plenty of lease until the rollback is done with the source: "orders" back on it, unfenced, and the
-      # new vnode empty. One read follows, of the unreachable vnode's fences, and then less than one
-      # request timeout is left, which the delete is the first step to need
-      budget = fn ->
+      fn ->
         on_source = holds_orders?(ctx.source)
         unless on_source, do: Agent.update(left, fn _ -> true end)
-        done = on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == [] and not holds_orders?(ctx.dest)
+        home = on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == [] and not holds_orders?(ctx.dest)
 
-        if done and Agent.get_and_update(reads_after, &{&1 + 1, &1 + 1}) > 1,
-          do: {:ok, 1_000},
-          else: {:ok, 60_000}
+        if home and (not arc_back? or ceded_by(ctx.source) == []) and
+             Agent.get_and_update(steps_after, &{&1 + 1, &1 + 1}) > spare,
+           do: {:ok, 1_000},
+           else: {:ok, 60_000}
       end
+    end
 
-      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget) ==
+    test "a complete rollback keeps the emptied new vnode when deleting it would outlive the lease" do
+      ctx = broken_split_setup(:rd_rbd, &MetadataServer.start(&1, [node()]))
+
+      # the delete is the first step once the arc is back
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], lease_until_home(ctx, true, 0)) ==
                {:error, {:lost_lease, {:roll_back, :delete}}}
 
       # rolled back, and the empty cluster is still there for the next holder's reconcile to complete into
@@ -754,6 +763,22 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       assert ReplicatedDSRSM.vnode_for(grown, "orders") == {:ok, ctx.dest}
       assert holds_orders?(ctx.dest)
       refute holds_orders?(ctx.source)
+    end
+
+    test "a rollback the lease runs out on before the arc goes back leaves it ceded, for the reconcile" do
+      ctx = broken_split_setup(:rd_rba, &MetadataServer.start(&1, [node()]))
+
+      # one read follows the lifted fence, of the unreachable vnode's, and then the arc goes back
+      assert ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], lease_until_home(ctx, false, 1)) ==
+               {:error, {:lost_lease, {:roll_back, {:reclaim, ctx.source}}}}
+
+      # the topic is home and takes writes: the arc refuses only what the source does not hold
+      assert [arc] = ceded_by(ctx.source)
+      assert {:ok, 1} = commit(ctx.replicated, "orders", {:open_group, "g", "orders"})
+
+      assert {:ok, _grown} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert holds_orders?(ctx.dest)
+      assert ceded_by(ctx.source) == [arc]
     end
 
     test "each split request waits no longer than what is left of the lease" do
@@ -796,6 +821,167 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
 
       assert {:error, _not_started} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
       assert holds_orders?(ctx.source)
+    end
+  end
+
+  describe "the arc a split takes" do
+    # A source vnode holding "orders" with group "workers" open and at 5, and the token that displaces it.
+    defp arc_setup(prefix, start_source) do
+      unique = System.unique_integer([:positive])
+      source = :"#{prefix}_src_#{unique}"
+      dest = :"#{prefix}_dst_#{unique}"
+      on_exit(fn -> Enum.each([source, dest], &MetadataServer.delete/1) end)
+
+      {:ok, server} = start_source.(source)
+      {:ok, replicated} = ReplicatedDSRSM.route_vnode(ReplicatedDSRSM.new(), source, 0, [node_of(server)])
+      {:ok, root} = commit(replicated, "orders", {:create_topic, "orders", 4})
+      {:ok, 1} = commit(replicated, "orders", {:open_group, "workers", "orders"})
+      :ok = commit(replicated, "orders", position(root, 5))
+
+      %{source: source, dest: dest, old: replicated, root: root, token: :erlang.phash2("orders", Integer.pow(2, 32))}
+    end
+
+    defp position(root, offset),
+      do: {:commit_offset, "workers", "orders", %{root => {0, offset}}, Bitwise.bsl(1, 32) + 1}
+
+    defp state_of(vnode) do
+      {:ok, meta} = MetadataServer.query({vnode, node()}, &Function.identity/1)
+      meta
+    end
+
+    test "a node still on the old ring is refused, and what it sends again by the new one is kept" do
+      ctx = arc_setup(:rd_arc, &MetadataServer.start(&1, [node()]))
+      {:ok, split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+      left = state_of(ctx.source)
+
+      for command <- [
+            position(ctx.root, 9),
+            {:open_group, "workers", "orders"},
+            {:open_group, "new", "orders"},
+            {:create_topic, "orders", 4}
+          ],
+          do: assert(commit(ctx.old, "orders", command) == {:error, :migrating})
+
+      assert state_of(ctx.source) == left
+
+      assert commit(split, "orders", position(ctx.root, 9)) == :ok
+      assert Metadata.committed_offsets(state_of(ctx.dest), "workers", "orders") == %{ctx.root => {0, 9}}
+
+      # a resumed split cedes the same arc again and leaves the position alone
+      assert {:ok, ^split} = ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()])
+      assert state_of(ctx.source) == left
+      assert Metadata.committed_offsets(state_of(ctx.dest), "workers", "orders") == %{ctx.root => {0, 9}}
+    end
+
+    test "only the vnode the arc is taken from cedes it" do
+      ctx = arc_setup(:rd_aro, &MetadataServer.start(&1, [node()]))
+      other = :"rd_aro_other_#{System.unique_integer([:positive])}"
+      on_exit(fn -> MetadataServer.delete(other) end)
+
+      # the second vnode's arc ends just past the one the split then takes from the first
+      {:ok, two} = ReplicatedDSRSM.add_vnode(ctx.old, other, ctx.token + 1, [node()])
+      {:ok, _split} = ReplicatedDSRSM.split_vnode(two, ctx.dest, ctx.token, [node()])
+
+      assert state_of(other).ceded_arcs == [{0, ctx.token, Integer.pow(2, 32)}]
+      assert state_of(ctx.source).ceded_arcs == []
+    end
+
+    test "a split rolled back gives the arc back" do
+      ctx = arc_setup(:rd_arb, &MetadataServer.start(&1, [node()]))
+      down = :"rd_arb_zz_down_#{System.unique_integer([:positive])}"
+      broken = %{ctx.old | vnodes: Map.put(ctx.old.vnodes, down, [:"nonexistent@127.0.0.1"])}
+
+      assert {:error, _reason} = ReplicatedDSRSM.split_vnode(broken, ctx.dest, ctx.token, [node()])
+      assert state_of(ctx.source).ceded_arcs == []
+      assert commit(ctx.old, "orders", position(ctx.root, 9)) == :ok
+    end
+
+    test "a split aborted gives the arc back" do
+      ctx = arc_setup(:rd_ara, &MetadataServer.start(&1, [node()]))
+
+      {:ok, _split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+      assert [_arc] = state_of(ctx.source).ceded_arcs
+      assert ReplicatedDSRSM.abort_split(ctx.old, ctx.dest, {ctx.dest, node()}) == :ok
+      assert state_of(ctx.source).ceded_arcs == []
+
+      # the source owns the arc again: a topic of it can be deleted and created there
+      assert commit(ctx.old, "orders", {:delete_topic, "orders"}) == :ok
+      assert {:ok, _root} = commit(ctx.old, "orders", {:create_topic, "orders", 4})
+    end
+
+    test "an aborted split leaves the arcs of the splits before it ceded" do
+      ctx = arc_setup(:rd_arp, &MetadataServer.start(&1, [node()]))
+      next = :"rd_arp_next_#{System.unique_integer([:positive])}"
+      on_exit(fn -> MetadataServer.delete(next) end)
+
+      {:ok, split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+      first = state_of(ctx.source).ceded_arcs
+      {:ok, _twice} = ReplicatedDSRSM.split_vnode(split, next, ctx.token + 1_000, [node()])
+      assert length(state_of(ctx.source).ceded_arcs) == 2
+
+      assert ReplicatedDSRSM.abort_split(split, next, {next, node()}) == :ok
+      assert state_of(ctx.source).ceded_arcs == first
+    end
+
+    test "a ceding the source recorded but did not confirm is undone" do
+      ctx = arc_setup(:rd_aru, &RaCluster.start(Malachi.Test.RefusingCedeMachine, &1, [node()]))
+
+      # this source commits the ceding and answers a refusal that is not the version's
+      assert {:error, {:cede, {source, _arc}, {:ok, {:error, :refused}}}} =
+               ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+
+      assert source == ctx.source
+      assert state_of(ctx.source).ceded_arcs == []
+      assert commit(ctx.old, "orders", position(ctx.root, 9)) == :ok
+    end
+
+    test "a ceding the source did not confirm is given back even when the source shows no arc" do
+      ctx = arc_setup(:rd_arz, &RaCluster.start(Malachi.Test.RefusingArcMachine, &1, [node()]))
+
+      # the return was sent, since it is what this source refused: the ceding may still land before it
+      assert {:error, {:rollback_incomplete, {:cede, {_source, _arc}, {:ok, {:error, :refused}}}}} =
+               ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+    end
+
+    test "a rollback that cannot give the arc back is not reported complete" do
+      ctx = arc_setup(:rd_arn, &RaCluster.start(Malachi.Test.RefusingReclaimMachine, &1, [node()]))
+      {:ok, _split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+
+      assert ReplicatedDSRSM.abort_split(ctx.old, ctx.dest, {ctx.dest, node()}) == {:error, :incomplete}
+
+      # the new vnode is kept, so the split can still be completed forward
+      assert {:ok, _split} = ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()])
+      assert holds_orders?(ctx.dest)
+    end
+
+    test "a source below the command's version splits without ceding, and says so" do
+      ctx = arc_setup(:rd_arv, &RaCluster.start(Malachi.Test.OlderCedeMachine, &1, [node()]))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+          assert ReplicatedDSRSM.vnode_for(split, "orders") == {:ok, ctx.dest}
+        end)
+
+      assert log =~ Malachi.I18n.t(:split_arc_not_ceded, source: inspect(ctx.source), vnode: inspect(ctx.dest))
+      assert holds_orders?(ctx.dest)
+      assert ReplicatedDSRSM.abort_split(ctx.old, ctx.dest, {ctx.dest, node()}) == :ok
+      assert holds_orders?(ctx.source)
+    end
+
+    test "a split whose lease ran out before the ceding sends nothing, and the next one completes it" do
+      ctx = arc_setup(:rd_arl, &MetadataServer.start(&1, [node()]))
+      {:ok, steps} = Agent.start_link(fn -> 0 end)
+
+      # the start of the new vnode and the read of the source are the first two steps
+      budget = fn -> if Agent.get_and_update(steps, &{&1, &1 + 1}) < 2, do: {:ok, 60_000}, else: :expired end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:cede, ctx.source}}}
+
+      assert state_of(ctx.source).ceded_arcs == []
+      assert {:ok, _split} = ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()])
+      assert commit(ctx.old, "orders", position(ctx.root, 9)) == {:error, :migrating}
     end
   end
 

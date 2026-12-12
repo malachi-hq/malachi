@@ -179,21 +179,25 @@ seconds, so a vnode this node gains after boot, whether a rebalance added it as 
 created it, starts coordinating without the node restarting. A ring it cannot read leaves the
 coordinators it already runs alone, because stopping them all is worse than waiting for the next read.
 
-### Known divergence: a vnode accepts metadata outside its arc
+### A vnode refuses the arc it gave away
 
-In NorthGuard the vnode that owns a region of the ring is the one responsible for its metadata. Malachi
-does not yet enforce that on write: a vnode applies whatever command reaches it, without checking the
-command's topic against its own arc. A broker whose gossiped ring lags behind a vnode split can
-therefore create a topic, and register its segments, on the vnode that owned the arc before the split.
-Nothing moves that metadata afterwards, so a reader routing by the current ring does not find it.
+In NorthGuard the vnode that owns a region of the ring is the one responsible for its metadata. A vnode
+split enforces that on the vnode it takes an arc from: before any topic is listed to move, the arc is
+recorded in that vnode's own Raft log (`{:cede_arc, arc}` in `Malachi.Metadata`), and from then on the vnode
+answers `{:error, :migrating}` to a command on a topic of the arc that it does not hold. A broker whose
+gossiped ring lags behind the split therefore cannot create a topic there, open a group or commit a
+position: the client retries until the broker has the new ring. A split that is undone gives the arc back.
 
-The destructive consumer is guarded against it rather than the cause being fixed. Before the orphan
+Two things it does not cover. A vnode knows only the arcs it ceded, not the one it owns, so a command sent to
+a vnode that never owned the topic is still applied. And a vnode ceded nothing in a split made before
+machine version 13, or while an upgrade to it was not finalized (the split logs a warning then).
+
+The destructive consumer is guarded against what is left. Before the orphan
 sweep (`Malachi.Retention.OrphanSweeper`) removes a directory whose segment the owner does not list, it
 asks every vnode on the ring (`Malachi.Cluster.ReplicatedDSRSM.known_segments/3`); a segment another
 vnode lists is held, never removed. That read can only prevent a removal, never cause one, and it costs
-liveness: while any vnode is silent, a pass with a real orphan to decide is skipped. The fix in
-NorthGuard's shape is for the owning vnode to refuse a command whose topic its arc does not cover; until
-that exists, this read is what keeps a misrouted topic's acknowledged data on disk.
+liveness: while any vnode is silent, a pass with a real orphan to decide is skipped. It is what keeps the
+acknowledged data of a topic misrouted in one of those two ways on disk.
 
 The metadata state machine is `Malachi.Cluster.MetadataMachine` (`@behaviour :ra_machine`). It is a pure
 function of its input: it never reads the wall clock, configuration, or `node()`. Anything time- or

@@ -46,8 +46,9 @@ defmodule Malachi.Cluster.MachineVersion do
   `{:open_group, group, topic}`), and version 9 is where `Malachi.Metadata` introduced the manual purge
   (`{:set_range_starts, topic, starts}`), and version 10 is where it introduced the batch storage format, and
   version 11 is where it introduced the legal hold (`{:set_topic_hold, topic, request}`), and version 12 is
-  where `Malachi.Cluster.Policy` introduced the `retention.max_records` field, so each time the others
-  moved with nothing but that no-op.
+  where `Malachi.Cluster.Policy` introduced the `retention.max_records` field, and version 13 is where
+  `Malachi.Metadata` introduced the arc a vnode cedes in a split (`{:cede_arc, arc}` and
+  `{:reclaim_arc, arc}`), so each time the others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -113,7 +114,9 @@ defmodule Malachi.Cluster.MachineVersion do
   # 12 introduces the `retention.max_records` policy field in `Malachi.Cluster.Policy`, which
   # `{:define_policy, name, policy}` validates against the effective version, at the next version since 11 is
   # released.
-  @code_version 12
+  # 13 introduces the arc a vnode cedes in a split in `Malachi.Metadata`: `{:cede_arc, arc}` and
+  # `{:reclaim_arc, arc}`, at the next version since 12 is released.
+  @code_version 13
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}
