@@ -49,6 +49,14 @@ defmodule Malachi.LogApiTest do
     assert LogApi.create_topic(server, longer <> "t") == {:error, :invalid_topic_name}
   end
 
+  test "a name longer than any directory's is refused without asking the control plane" do
+    # no server to ask: asking would exit
+    for size <- [256, 1_000_000],
+        do: assert(LogApi.create_topic(:no_such_server, String.duplicate("t", size)) == {:error, :invalid_topic_name})
+
+    assert {:noproc, _call} = catch_exit(LogApi.create_topic(:no_such_server, String.duplicate("t", 255)))
+  end
+
   test "a topic is created once: a second create is the broker's refusal", %{server: server} do
     :ok = LogApi.create_topic(server, "events")
     assert LogApi.create_topic(server, "events") == {:error, :already_exists}

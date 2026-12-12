@@ -1294,7 +1294,8 @@ error, never a crash.
 name): allowed characters `A-Z a-z 0-9 . _ -`, non-empty, and never `.` or `..`. Enforced
 deterministically in the control plane (`Malachi.Metadata`), so it holds identically on every replica.
 `create_topic` also refuses a new topic whose name is over 200 bytes, which leaves room in the directory
-name for the range and the segment; for one that exists it answers `already_exists`, as for any other.
+name for the range and the segment; for one that exists it answers `already_exists`, as for any other, up to
+255 bytes. No topic can hold a record under a longer name, and it is refused without asking the control plane.
 
 ```
 valid:    orders   user.events   app-logs_v2   api.v1.payments
