@@ -11,9 +11,10 @@ defmodule Malachi.Wire do
   `correlation_id` lets a client pipeline (match each response to its request). A record on the wire
   (`encode_record/1`) carries no offset, so it is a distinct encoding from `Malachi.Log.Record.encode/1`
   (the on-disk frame, which includes the offset); a consume batch puts each record's position beside it
-  (`Malachi.Wire.Batch`). Keys, topics and names are
-  length-prefixed byte strings with a presence flag (`nil` vs empty are distinct). Pure, this module
-  only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and `Malachi.TCPProtocol`.
+  (`Malachi.Wire.Batch`). Keys, topics and names are length-prefixed byte strings with a presence flag (`nil`
+  vs empty are distinct); where `nil` is not a value the field can hold, an absent one is malformed. Pure,
+  this module only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and
+  `Malachi.TCPProtocol`.
 
   `decode_frame/1` is tolerant (returns `:incomplete` for a partial frame), but the payload decoders
   (`decode_request/1`, `decode_open_stream_req/1`, …) assume a **well-formed** body and raise on a malformed
@@ -1189,7 +1190,10 @@ defmodule Malachi.Wire do
   defp put_str(s) when is_binary(s), do: <<1::8, byte_size(s)::32, s::binary>>
 
   defp take_str(<<0::8, rest::binary>>), do: {nil, rest}
-  defp take_str(<<1::8, len::32, s::binary-size(len), rest::binary>>), do: {s, rest}
+  defp take_str(present), do: take_present_str(present)
+
+  # The same string where nil is not a value the field can hold: an absent one matches no clause.
+  defp take_present_str(<<1::8, len::32, s::binary-size(len), rest::binary>>), do: {s, rest}
 
   # permission list: <<count::32, put_str(perm)*>>. Encoding accepts atoms or strings (each -> byte string);
   # decoding yields strings, which the handler maps back to the allowed permission atoms.
@@ -1273,9 +1277,10 @@ defmodule Malachi.Wire do
   defp take_headers(<<count::32, rest::binary>>), do: take_headers(rest, count, [])
   defp take_headers(rest, 0, acc), do: {Enum.reverse(acc), rest}
 
+  # A header's name and value are both strings (`t:Malachi.Log.Record.t/0`): only a record's key may be nil.
   defp take_headers(rest, n, acc) do
-    {k, rest} = take_str(rest)
-    {v, rest} = take_str(rest)
+    {k, rest} = take_present_str(rest)
+    {v, rest} = take_present_str(rest)
     take_headers(rest, n - 1, [{k, v} | acc])
   end
 end

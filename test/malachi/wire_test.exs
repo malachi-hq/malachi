@@ -67,6 +67,16 @@ defmodule Malachi.WireTest do
       refute Wire.encode_record(nil_key) == Wire.encode_record(empty_key)
     end
 
+    test "a header's name and value are never nil: only the key may be" do
+      record = %Record{key: nil, value: "v", timestamp: 1, headers: [{"h", ""}], offset: nil}
+      assert {^record, ""} = Wire.decode_record(Wire.encode_record(record))
+
+      for header <- [{nil, "x"}, {"h", nil}, {nil, nil}] do
+        bytes = Wire.encode_record(%{record | headers: [{"ok", "1"}, header]})
+        assert_raise FunctionClauseError, fn -> Wire.decode_record(bytes) end
+      end
+    end
+
     test "carries arbitrary (non-UTF-8) value bytes" do
       record = %Record{key: "k", value: <<0, 255, 1, 254>>, timestamp: 1, headers: [], offset: nil}
       assert {%Record{value: <<0, 255, 1, 254>>}, ""} = Wire.decode_record(Wire.encode_record(record))

@@ -12,9 +12,11 @@ defmodule Malachi.ProducerStreamsTest do
   import Malachi.Test.QuotaForensics, only: [within_one_window: 2, snapshot: 2, assert_refused: 4]
 
   alias Malachi.BrokerServer
+  alias Malachi.Log.Record
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
+  alias Malachi.Wire.Batch
 
   @quota_window_ms 60_000
 
@@ -184,6 +186,24 @@ defmodule Malachi.ProducerStreamsTest do
       {_ack, errors} = acked_through(ctx.socket, 1)
       assert errors == [%{sequence: 0, reason: "tombstone_unsupported"}, %{sequence: 1, reason: "malformed_batch"}]
       assert values(ctx.socket, ctx.topic) == []
+    end
+
+    test "a record with a null header name or value is refused at its sequence, and the stream goes on", ctx do
+      broker = GenServer.whereis(Malachi.DataPlaneRouter.shard_for(ctx.topic))
+      {:ok, %{stream_id: id}} = open(ctx.socket, ctx.topic)
+
+      for {header, seq} <- Enum.with_index([{nil, "x"}, {"h", nil}]) do
+        bad = %{Record.new("bad") | headers: [header]}
+        send_append(ctx.socket, id, seq, Batch.encode([{Record.new("with it"), false}, {bad, false}], :none))
+        assert {_ack, [%{sequence: ^seq, reason: "malformed_batch"}]} = acked_through(ctx.socket, seq)
+      end
+
+      # a null key and a header with an empty value are a good record
+      good = Record.new("good", key: nil, headers: [{"h", ""}])
+      send_append(ctx.socket, id, 2, Batch.encode([{good, false}], :none))
+      assert {%{acked_sequence: 3}, []} = acked_through(ctx.socket, 2)
+      assert values(ctx.socket, ctx.topic) == ["good"]
+      assert GenServer.whereis(Malachi.DataPlaneRouter.shard_for(ctx.topic)) == broker
     end
 
     test "a key outside the stream's range is refused whole", ctx do
