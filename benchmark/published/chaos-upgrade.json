@@ -1,9 +1,9 @@
 {
   "meta": {
-    "timestamp": "2026-12-11T20:37:07Z",
+    "timestamp": "2026-12-12T19:27:03Z",
     "command": "scripts/docker-upgrade-chaos.sh",
-    "git_ref": "947153f",
-    "git_ref_date": "2026-12-10T19:27:06Z",
+    "git_ref": "3fdc5aa",
+    "git_ref_date": "2026-12-11T20:37:38Z",
     "malachi_version": "0.29.1",
     "hardware": {
       "cpu": "x86_64",
@@ -12,7 +12,7 @@
     }
   },
   "certification": "UPGRADE AND ROLLBACK CERTIFICATION",
-  "verdict": "passed",
+  "verdict": "failed",
   "replication_factor": 3,
   "events": [
     "p1: rolling every node from OLD to NEW (pin 12)",
@@ -25,11 +25,13 @@
     "p3: node 3 started on OLD after the flip must refuse its data directory"
   ],
   "invariants": {
-    "acked_writes": 72676,
-    "post_chaos_records_per_s": 13257
+    "acked_writes": 75475,
+    "post_chaos_records_per_s": 12630
   },
-  "failures": [],
-  "evidence_dir": null,
+  "failures": [
+    "no produce was acknowledged through p3: node 2 without the pin, while malachi2 was down (stuck at 5787)"
+  ],
+  "evidence_dir": "/home/runner/work/_temp/chaos/evidence/20261212T185128Z-3fdc5aa",
   "details": {
     "old_ref": "v0.29.1",
     "old_rule": "the newest release, whose code this tree changes",
@@ -45,9 +47,9 @@
     "new_patch": null,
     "negative_control": false,
     "acked_writes_by_phase": {
-      "phase1": 21559,
-      "phase2": 15719,
-      "phase3": 35398
+      "phase1": 21495,
+      "phase2": 16153,
+      "phase3": 37827
     },
     "vnodes": 4,
     "vnode_rule": "sharded: v0.29.1 resumes its vnode members after a restart",
