@@ -5,6 +5,7 @@ defmodule KubernetesManifestTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Cluster.DistGuard
+  alias Malachi.Test.DistOptions
 
   @manifest Path.expand("../../deploy/kubernetes/malachi.yaml", __DIR__)
 
@@ -23,14 +24,10 @@ defmodule KubernetesManifestTest do
     assert text =~ ~r{- name: MALACHI_DIST_TLS_OPTFILE\n\s+value: /etc/malachi/dist/dist_tls.conf}
   end
 
-  test "the options file verifies the peers both ways", %{docs: docs} do
+  test "the options file verifies the peers both ways over TLS 1.3 only", %{docs: docs} do
     conf = doc(docs, "Secret", "malachi-dist-tls")
-    [server] = Regex.run(~r/\{server, \[[^\n]*\]\}/, conf)
-    [client] = Regex.run(~r/\{client, \[[^\n]*\]\}/, conf)
-    assert server =~ "{verify, verify_peer}"
-    assert server =~ "{fail_if_no_peer_cert, true}"
-    assert client =~ "{verify, verify_peer}"
-    for side <- [server, client], do: assert(side =~ "{versions, ['tlsv1.3']}")
+    [_, options] = Regex.run(~r/^  dist_tls\.conf: \|\n(.*?\]\.)$/ms, conf)
+    options |> DistOptions.parse() |> DistOptions.assert_options()
   end
 
   test "epmd and distribution bind to the pod IP", %{text: text} do
