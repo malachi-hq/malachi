@@ -6,6 +6,7 @@ defmodule Malachi.LogApiTest do
   import Malachi.Test.TeardownHelper
 
   alias Malachi.BrokerServer
+  alias Malachi.Log.Record
   alias Malachi.LogApi
   alias Malachi.Metadata
 
@@ -24,6 +25,18 @@ defmodule Malachi.LogApiTest do
     metadata = BrokerServer.metadata(server)
     assert Metadata.get_topic(metadata, "events").keyspace_size == 256
     assert %{key_start: 0, key_end: 256} = Metadata.get_range(metadata, root)
+  end
+
+  test "a name takes up to 200 bytes, and at that length the topic's segments are written", %{server: server} do
+    longest = String.duplicate("t", 200)
+    assert LogApi.create_topic(server, longest) == :ok
+    assert {:ok, _placed} = BrokerServer.produce(server, longest, [Record.new("v", key: "k")])
+
+    for name <- [longest <> "t", String.duplicate("t", 5_000), "a/b", "", nil] do
+      assert LogApi.create_topic(server, name) == {:error, :invalid_topic_name}, inspect(name)
+    end
+
+    assert Map.keys(BrokerServer.metadata(server).topics) == [longest]
   end
 
   test "a topic is created once: a second create is the broker's refusal", %{server: server} do

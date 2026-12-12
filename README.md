@@ -1293,6 +1293,8 @@ error, never a crash.
 **Topic names**: an allowlist that is path-traversal safe (a topic name becomes an on-disk directory
 name): allowed characters `A-Z a-z 0-9 . _ -`, non-empty, and never `.` or `..`. Enforced
 deterministically in the control plane (`Malachi.Metadata`), so it holds identically on every replica.
+`create_topic` also refuses a name over 200 bytes, which leaves room in the directory name for the range
+and the segment.
 
 ```
 valid:    orders   user.events   app-logs_v2   api.v1.payments

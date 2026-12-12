@@ -14,8 +14,20 @@ defmodule Malachi.LogApi do
   # does not choose this (no "partition count" leaks to it).
   @default_keyspace_bits 8
 
-  @doc "Creates `topic`. The client does not specify partitions: the keyspace is internal."
+  # A topic's name starts the name of every segment directory (`Malachi.Storage.Layout`), which a file system
+  # caps at 255 bytes: what is left is for the range and the segment numbers after it.
+  @max_topic_bytes 200
+
+  @doc """
+  Creates `topic`. The client does not specify partitions: the keyspace is internal. A name over
+  #{@max_topic_bytes} bytes is `{:error, :invalid_topic_name}`, as one outside the control plane's allowlist
+  (`Malachi.Metadata.valid_topic_name?/1`) is. The length is checked here rather than in the control plane,
+  whose rule every replica replays over the topics that already exist.
+  """
   @spec create_topic(GenServer.server(), Metadata.topic_name()) :: :ok | {:error, term()}
+  def create_topic(_server, topic) when is_binary(topic) and byte_size(topic) > @max_topic_bytes,
+    do: {:error, :invalid_topic_name}
+
   def create_topic(server, topic) do
     case BrokerServer.create_topic(server, topic, @default_keyspace_bits) do
       {:ok, _root_id} -> :ok
