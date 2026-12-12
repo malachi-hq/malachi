@@ -5,6 +5,7 @@ defmodule Malachi.DashboardSecurityTest do
 
   import ExUnit.CaptureLog
 
+  alias Malachi.Auth.AclStore
   alias Malachi.Auth.UserStore
   alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.Test.DashboardHelper
@@ -1339,6 +1340,16 @@ defmodule Malachi.DashboardSecurityTest do
 
       assert status_code(acl_req(:DELETE, "/users/%FF" <> binary_part(name, 1, byte_size(name) - 1), token)) == 200
       assert {:error, :user_not_found} = UserStore.get_user(name)
+    end
+
+    test "a grant stored under a pattern that is not text is listed as text", %{admin_token: token, acl_user: user} do
+      # as one granted before the pattern was checked: a new one is refused
+      pattern = {:literal, <<"old", 0xFF>>}
+      on_exit(fn -> AclStore.revoke(user, :produce, pattern) end)
+      :ok = AclStore.grant(user, :produce, pattern)
+
+      {:ok, body} = json_body(acl_req(:GET, "/users/#{user}/acls", token))
+      assert body["acls"] == [%{"operation" => "produce", "resource" => "old\uFFFD"}]
     end
 
     test "an invalid operation is a 400", %{admin_token: token, acl_user: user} do
