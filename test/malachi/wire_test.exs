@@ -104,6 +104,33 @@ defmodule Malachi.WireTest do
       assert Wire.decode_leave_group_req(Wire.encode_leave_group_req("t", "grp", "m1")) == {"t", "grp", "m1"}
     end
 
+    test "a group request names its topic, group and member: none of them may be nil" do
+      position = %{range: 0, position: "token"}
+
+      for field <- [:topic, :group, :member] do
+        req =
+          Map.put(%{topic: "t", group: "g", member: "m", generation: 1, positions: [position]}, field, nil)
+
+        for {decode, payload} <- [
+              {&Wire.decode_join_group_req/1, Wire.encode_join_group_req(req)},
+              {&Wire.decode_group_heartbeat_req/1, Wire.encode_group_heartbeat_req(req)},
+              {&Wire.decode_commit_offsets_req/1, Wire.encode_commit_offsets_req(req)},
+              {&Wire.decode_leave_group_req/1, Wire.encode_leave_group_req(req.topic, req.group, req.member)}
+            ],
+            do: assert_raise(FunctionClauseError, fn -> decode.(payload) end)
+      end
+    end
+
+    test "a user is created, and a password changed, with a username and a password: neither may be nil" do
+      for {username, password} <- [{nil, "pass"}, {"user", nil}] do
+        create = Wire.encode_create_user_req(username, password, [:produce])
+        assert_raise FunctionClauseError, fn -> Wire.decode_create_user_req(create) end
+
+        change = Wire.encode_change_password_req(username, password)
+        assert_raise FunctionClauseError, fn -> Wire.decode_change_password_req(change) end
+      end
+    end
+
     test "auth req/resp round-trip" do
       assert Wire.decode_auth_req(Wire.encode_auth_req("user", "pass")) == {"user", "pass"}
       assert Wire.decode_auth_resp(Wire.encode_auth_resp("token123")) == "token123"

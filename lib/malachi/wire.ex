@@ -319,9 +319,7 @@ defmodule Malachi.Wire do
   end
 
   def decode_leave_group_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<>>} = take_str(rest)
+    {topic, group, member, <<>>} = take_group_member(payload)
     {topic, group, member}
   end
 
@@ -332,8 +330,8 @@ defmodule Malachi.Wire do
   end
 
   def decode_create_user_req(payload) do
-    {username, rest} = take_str(payload)
-    {password, rest} = take_str(rest)
+    {username, rest} = take_present_str(payload)
+    {password, rest} = take_present_str(rest)
     {permissions, <<>>} = take_perms(rest)
     {username, password, permissions}
   end
@@ -350,8 +348,8 @@ defmodule Malachi.Wire do
   end
 
   def decode_change_password_req(payload) do
-    {username, rest} = take_str(payload)
-    {new_password, <<>>} = take_str(rest)
+    {username, rest} = take_present_str(payload)
+    {new_password, <<>>} = take_present_str(rest)
     {username, new_password}
   end
 
@@ -1001,9 +999,7 @@ defmodule Malachi.Wire do
 
   @spec decode_join_group_req(binary()) :: map()
   def decode_join_group_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<>>} = take_str(rest)
+    {topic, group, member, <<>>} = take_group_member(payload)
     %{topic: topic, group: group, member: member}
   end
 
@@ -1014,9 +1010,7 @@ defmodule Malachi.Wire do
 
   @spec decode_group_heartbeat_req(binary()) :: map()
   def decode_group_heartbeat_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<generation::64>>} = take_str(rest)
+    {topic, group, member, <<generation::64>>} = take_group_member(payload)
     %{topic: topic, group: group, member: member, generation: generation}
   end
 
@@ -1048,9 +1042,7 @@ defmodule Malachi.Wire do
 
   @spec decode_commit_offsets_req(binary()) :: map()
   def decode_commit_offsets_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<generation::64, rest::binary>>} = take_str(rest)
+    {topic, group, member, <<generation::64, rest::binary>>} = take_group_member(payload)
 
     {positions, <<>>} =
       take_list(rest, fn <<range::32, rest::binary>> ->
@@ -1194,6 +1186,14 @@ defmodule Malachi.Wire do
 
   # The same string where nil is not a value the field can hold: an absent one matches no clause.
   defp take_present_str(<<1::8, len::32, s::binary-size(len), rest::binary>>), do: {s, rest}
+
+  # What every group request opens with: the topic, the group and the member it is about, none of them nil.
+  defp take_group_member(binary) do
+    {topic, rest} = take_present_str(binary)
+    {group, rest} = take_present_str(rest)
+    {member, rest} = take_present_str(rest)
+    {topic, group, member, rest}
+  end
 
   # permission list: <<count::32, put_str(perm)*>>. Encoding accepts atoms or strings (each -> byte string);
   # decoding yields strings, which the handler maps back to the allowed permission atoms.
