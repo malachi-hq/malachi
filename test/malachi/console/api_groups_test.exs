@@ -11,6 +11,10 @@ defmodule Malachi.Console.ApiGroupsTest do
   alias Malachi.Consumer.GroupCoordinator
   alias Malachi.Test.AccessHelper
 
+  # The join below asks the node's own group coordinator, which refuses with `:not_owner` under a router
+  # topology a sharded broker of another test left behind.
+  setup {Malachi.Test.RouterTopology, :clear}
+
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
     Sampler.clear()
