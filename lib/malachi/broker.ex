@@ -1659,6 +1659,10 @@ defmodule Malachi.Broker do
     apply_metadata(broker, {:delete_segment, segment_id})
   end
 
+  @doc "Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`)."
+  @spec group_known?(t(), Metadata.group(), Metadata.topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = broker, group, topic), do: DSRSM.group_known?(broker.dsrsm, group, topic)
+
   @doc "A consumer group's committed offsets for `topic` (empty if it never committed)."
   @spec committed_offsets(t(), Metadata.group(), Metadata.topic_name()) :: Metadata.offsets()
   def committed_offsets(%__MODULE__{} = broker, group, topic) do

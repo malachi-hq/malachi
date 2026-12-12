@@ -15,7 +15,6 @@ defmodule Malachi.TCPProtocol do
   the connection.
   """
 
-  alias Malachi.AdminCall
   alias Malachi.Auth.AclStore
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
@@ -531,15 +530,8 @@ defmodule Malachi.TCPProtocol do
     end
   end
 
-  # A join is what brings a group and a member into being, so it is where their names are checked: every
-  # other group request names ones that joined, or is refused as unknown.
-  defp group_answer({:join, req}, correlation_id, session) do
-    cond do
-      not AdminCall.name?(req.group) -> Wire.encode_error(correlation_id, :invalid_group)
-      not AdminCall.name?(req.member) -> Wire.encode_error(correlation_id, :invalid_member)
-      true -> group_assignment(correlation_id, req, session, &GroupCoordinator.join_group/4)
-    end
-  end
+  defp group_answer({:join, req}, correlation_id, session),
+    do: group_assignment(correlation_id, req, session, &GroupCoordinator.join_group/4)
 
   defp group_answer({:heartbeat, req}, correlation_id, session),
     do: group_assignment(correlation_id, req, session, &GroupCoordinator.heartbeat_group/4)

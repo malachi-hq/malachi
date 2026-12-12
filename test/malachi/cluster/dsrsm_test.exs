@@ -231,6 +231,17 @@ defmodule Malachi.Cluster.DSRSMTest do
     end
   end
 
+  describe "group_known?/3" do
+    test "asks the topic's own vnode, and knows no group on an empty ring" do
+      dsrsm = with_vnodes(a: 4, b: 12)
+      {dsrsm, {:ok, 1}} = DSRSM.command(dsrsm, "events", {:open_group, "g", "events"})
+
+      assert DSRSM.group_known?(dsrsm, "g", "events")
+      refute DSRSM.group_known?(dsrsm, "other", "events")
+      refute DSRSM.group_known?(DSRSM.new(ring_bits: 4), "g", "events")
+    end
+  end
+
   describe "topics_bound_to/2 across shards" do
     test "collects the topics bound to a policy from every vnode, sorted" do
       dsrsm = with_vnodes([{:a, 4}, {:b, 8}, {:c, 12}, {:d, 15}])

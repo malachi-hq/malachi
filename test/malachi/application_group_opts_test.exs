@@ -45,11 +45,12 @@ defmodule Malachi.ApplicationGroupOptsTest do
     assert session_ms() == 0xFFFFFFFF
   end
 
-  test "every coordinator gets the ranges, the ownership guard and the epoch opener" do
+  test "every coordinator gets the ranges, the ownership guard, the epoch opener and the group lookup" do
     opts = App.group_coordinator_opts(:any_name)
     assert is_function(opts[:ranges_fun], 1)
     assert is_function(opts[:owns_fun], 1)
     assert is_function(opts[:open_fun], 2)
+    assert is_function(opts[:known_fun], 2)
   end
 
   test "a control plane below the group fence's version is unsupported to the group keys" do

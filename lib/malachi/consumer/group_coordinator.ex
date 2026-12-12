@@ -14,6 +14,10 @@ defmodule Malachi.Consumer.GroupCoordinator do
   so it is testable without a cluster; which node coordinates which group (or replicating the membership)
   is a separate wiring concern. Member state is soft: a coordinator restart just makes members re-join.
 
+  A join is what brings a group and a member into being, so it is where their names are checked
+  (`Malachi.AdminCall.name?/1`). A group the control plane already knows (`:known_fun`) joins under the
+  name it has: it may be older than the rule.
+
   ## Generations and the commit fence
 
   What the group keys hand a member (`join_group/4`, `heartbeat_group/4`) is a generation: the group's
@@ -37,6 +41,8 @@ defmodule Malachi.Consumer.GroupCoordinator do
     * `:ranges_fun` - `(topic -> [range_id])`, the topic's current ranges (default `fn _ -> [] end`)
     * `:open_fun`   - `(group, topic -> {:ok, epoch} | {:error, reason})`, opens a group's next epoch
       (default `fn _, _ -> {:ok, 0} end`)
+    * `:known_fun`  - `(group, topic -> {:ok, boolean} | {:error, reason})`, whether the control plane knows
+      the group, asked only for a name a new group may not take (default `fn _, _ -> {:ok, false} end`)
     * `:open_deadline_ms` - how long an opening may take before its callers are answered `timeout`
       (default 2_000)
     * `:clock`      - `(-> integer_ms)` monotonic clock (default `System.monotonic_time(:millisecond)`)
@@ -48,6 +54,7 @@ defmodule Malachi.Consumer.GroupCoordinator do
 
   use GenServer
 
+  alias Malachi.AdminCall
   alias Malachi.Consumer.Assignment
 
   @default_session_ms 30_000
@@ -71,7 +78,8 @@ defmodule Malachi.Consumer.GroupCoordinator do
   Joins `member` to `{group, topic}`, triggering a rebalance, as the group keys answer it (`Malachi.Wire`
   32): the generation, the member's ranges, and the session it must heartbeat within. Opens the group's
   epoch first if this coordinator has none for it yet, and answers the control plane's error if it cannot
-  (the member asks again).
+  (the member asks again). `{:error, :invalid_member}` for a member whose name is not one, and `{:error,
+  :invalid_group}` for a new group whose name is not one.
   """
   @spec join_group(GenServer.server(), term(), term(), member()) :: group_reply()
   def join_group(server, group, topic, member), do: GenServer.call(server, {:join_group, group, topic, member})
@@ -148,6 +156,7 @@ defmodule Malachi.Consumer.GroupCoordinator do
       session_ms: session_ms,
       tick_ms: Keyword.get_lazy(opts, :tick_ms, fn -> tick_ms(session_ms) end),
       open_fun: Keyword.get(opts, :open_fun, fn _group, _topic -> {:ok, 0} end),
+      known_fun: Keyword.get(opts, :known_fun, fn _group, _topic -> {:ok, false} end),
       open_deadline_ms: Keyword.get(opts, :open_deadline_ms, @default_open_deadline_ms),
       # each group's epoch, once the control plane opened it, and the openings under way, with the group
       # key calls that wait for them
@@ -234,6 +243,9 @@ defmodule Malachi.Consumer.GroupCoordinator do
       not state.owns_fun.(topic) ->
         {:reply, {:error, :not_owner}, state}
 
+      elem(request, 0) == :join_group and not AdminCall.name?(elem(request, 3)) ->
+        {:reply, {:error, :invalid_member}, state}
+
       is_map_key(state.epochs, key) ->
         serve(request, state)
 
@@ -250,7 +262,8 @@ defmodule Malachi.Consumer.GroupCoordinator do
 
   defp request_key(request), do: {elem(request, 1), elem(request, 2)}
 
-  # Parks `waiter` on the group's opening, starting one if none is under way.
+  # Parks `waiter` on the group's opening, starting one if none is under way. A group is admitted there, so
+  # asking the control plane about it does not hold the coordinator either.
   defp await_epoch(state, key, waiter) do
     case Map.fetch(state.opening, key) do
       {:ok, opening} ->
@@ -258,11 +271,25 @@ defmodule Malachi.Consumer.GroupCoordinator do
 
       :error ->
         {group, topic} = key
-        open_fun = state.open_fun
-        {pid, ref} = spawn_monitor(fn -> exit({:shutdown, {:opened, open_fun.(group, topic)}}) end)
+        %{open_fun: open_fun, known_fun: known_fun} = state
+
+        open = fn -> with :ok <- admit(group, topic, known_fun), do: open_fun.(group, topic) end
+        {pid, ref} = spawn_monitor(fn -> exit({:shutdown, {:opened, open.()}}) end)
         timer = Process.send_after(self(), {:open_deadline, key, ref}, state.open_deadline_ms)
         state = put_in(state.opening_keys[ref], key)
         put_in(state.opening[key], %{pid: pid, ref: ref, timer: timer, waiting: [waiter]})
+    end
+  end
+
+  defp admit(group, topic, known_fun) do
+    if AdminCall.name?(group) do
+      :ok
+    else
+      case known_fun.(group, topic) do
+        {:ok, true} -> :ok
+        {:ok, false} -> {:error, :invalid_group}
+        {:error, _reason} = error -> error
+      end
     end
   end
 

@@ -893,6 +893,14 @@ defmodule Malachi.Metadata do
   def group_fence(%__MODULE__{} = state, group, topic),
     do: Map.get(state.group_fences, {group, topic}, %{epoch: 0, generations: %{}})
 
+  @doc """
+  Whether a consumer group exists for a topic: one a coordinator opened, or that committed a position
+  (before groups were opened, a commit was all that recorded one).
+  """
+  @spec group_known?(t(), group(), topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = state, group, topic),
+    do: is_map_key(state.group_fences, {group, topic}) or is_map_key(state.committed_offsets, {group, topic})
+
   @doc "A consumer group's committed offsets for a topic, or `%{}` if it has never committed."
   @spec committed_offsets(t(), group(), topic_name()) :: offsets()
   def committed_offsets(%__MODULE__{} = state, group, topic) do

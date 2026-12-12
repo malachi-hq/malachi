@@ -811,6 +811,22 @@ defmodule Malachi.MetadataTest do
     {state, left_id}
   end
 
+  describe "group_known?/3" do
+    test "a group is known once opened, or once it committed, for its own topic" do
+      {state, _root} = create_topic(Metadata.new(), "events", 4)
+      refute Metadata.group_known?(state, "g", "events")
+
+      {opened, {:ok, 1}} = apply!(state, {:open_group, "g", "events"})
+      {committed, :ok} = apply!(state, {:commit_offset, "g", "events", %{}})
+
+      for state <- [opened, committed] do
+        assert Metadata.group_known?(state, "g", "events")
+        refute Metadata.group_known?(state, "g", "other")
+        refute Metadata.group_known?(state, "other", "events")
+      end
+    end
+  end
+
   describe "overview/1" do
     test "summarizes each topic with counts, bytes, and consumer groups (no per-range detail)" do
       {state, _left_id} = events_with_segments()

@@ -1303,8 +1303,8 @@ defmodule Malachi.Application do
   @doc false
   # What every group coordinator is started with, the node-wide one and each vnode's: the topic's ranges,
   # the ownership guard, the group epochs the control plane opens (on the broker that owns the topic, as a
-  # commit goes) and the session (`MALACHI_GROUP_SESSION_MS`, a positive count of milliseconds that fits
-  # the wire's 32 bits, or the 30_000 default).
+  # commit goes), whether it already knows a group, and the session (`MALACHI_GROUP_SESSION_MS`, a positive
+  # count of milliseconds that fits the wire's 32 bits, or the 30_000 default).
   @spec group_coordinator_opts(atom()) :: keyword()
   def group_coordinator_opts(name) do
     [
@@ -1314,6 +1314,7 @@ defmodule Malachi.Application do
       open_fun: fn group, topic ->
         group_command_reply(BrokerServer.open_group(DataPlaneRouter.shard_for(topic), group, topic))
       end,
+      known_fun: fn group, topic -> BrokerServer.group_known(DataPlaneRouter.shard_for(topic), group, topic) end,
       session_ms:
         Malachi.Config.checked(
           Application.get_env(:malachi, :group_session_ms, 30_000),

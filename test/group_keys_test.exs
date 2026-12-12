@@ -131,6 +131,29 @@ defmodule Malachi.GroupKeysTest do
     assert Enum.sort(ranges) == Enum.sort(ctx.ranges)
   end
 
+  test "a group that exists under a name no new one takes joins, and resumes and commits its positions", ctx do
+    shard = DataPlaneRouter.shard_for(ctx.topic)
+    [range, other] = ctx.ranges
+
+    # one that a coordinator opened, and one that only ever committed
+    opened = %{ctx | group: "opened\t#{ctx.group}"}
+    committed = %{ctx | group: <<0xFF>> <> ctx.group}
+    assert join(opened, "m1") == {:error, "invalid_group"}
+    assert join(committed, "m1") == {:error, "invalid_group"}
+
+    {:ok, _epoch} = BrokerServer.open_group(shard, opened.group, ctx.topic)
+    :ok = BrokerServer.commit_offset(shard, committed.group, ctx.topic, %{{ctx.topic, range} => {0, 1}}, 0)
+
+    for group_ctx <- [opened, committed] do
+      assert {:ok, %{generation: generation, ranges: ranges}} = join(group_ctx, "m1")
+      assert Enum.sort(ranges) == Enum.sort(ctx.ranges)
+      assert commit(group_ctx, "m1", generation, [{other, {0, 2}}]) == {:ok, :ok}
+      assert committed_start(group_ctx, other) == {0, 2}
+    end
+
+    assert committed_start(committed, range) == {0, 1}
+  end
+
   test "a request without its topic, group or member is malformed_request, and the group goes on", ctx do
     coordinator = Process.whereis(Malachi.LogGroupCoordinator)
     {:ok, _assignment} = join(ctx, "m1")

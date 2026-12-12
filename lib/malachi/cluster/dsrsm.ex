@@ -217,6 +217,11 @@ defmodule Malachi.Cluster.DSRSM do
     query(dsrsm, topic_name, &Metadata.segments_of_range(&1, range_id)) || []
   end
 
+  @doc "Whether consumer `group` exists for `topic_name` (`Malachi.Metadata.group_known?/3`)."
+  @spec group_known?(t(), Metadata.group(), Metadata.topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = dsrsm, group, topic_name),
+    do: query(dsrsm, topic_name, &Metadata.group_known?(&1, group, topic_name)) || false
+
   @doc "A consumer group's committed offsets for `topic_name` (empty if it never committed)."
   @spec committed_offsets(t(), Metadata.group(), Metadata.topic_name()) :: Metadata.offsets()
   def committed_offsets(%__MODULE__{} = dsrsm, group, topic_name) do
