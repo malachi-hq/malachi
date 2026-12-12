@@ -370,6 +370,9 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
 
     # deleting the new vnode would have lost "orders": it is still there
     assert {:ok, %{topics: %{"orders" => _topic}}} = MetadataServer.query({dest, node()}, &Function.identity/1)
+
+    # and the source, which does not hold it, keeps the arc ceded rather than take a second "orders"
+    assert commit(replicated, "orders", {:create_topic, "orders", 4}) == {:error, :migrating}
   end
 
   test "abort_split lifts no fence when the new vnode does not answer" do
@@ -872,6 +875,92 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       assert {:ok, ^split} = ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()])
       assert state_of(ctx.source) == left
       assert Metadata.committed_offsets(state_of(ctx.dest), "workers", "orders") == %{ctx.root => {0, 9}}
+    end
+
+    # A budget that runs `action` at the split's third step, the ceding, and gives that step `timeout_ms`. The
+    # two before it are the start of the new vnode and the first read of the source.
+    defp at_ceding(action, timeout_ms \\ 60_000) do
+      {:ok, steps} = Agent.start_link(fn -> 0 end)
+
+      fn ->
+        if Agent.get_and_update(steps, &{&1, &1 + 1}) == 2 do
+          action.()
+          {:ok, timeout_ms}
+        else
+          {:ok, 60_000}
+        end
+      end
+    end
+
+    test "a topic created after the source was first read and before it ceded the arc moves with the others" do
+      ctx = arc_setup(:rd_arm, &MetadataServer.start(&1, [node()]))
+      # the arc is everything up to the position of "orders"
+      late = Enum.find(Stream.map(1..1_000, &"late-#{&1}"), &(:erlang.phash2(&1, Integer.pow(2, 32)) < ctx.token))
+      budget = at_ceding(fn -> {:ok, _root} = commit(ctx.old, late, {:create_topic, late, 4}) end)
+
+      assert {:ok, split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()], budget)
+      assert ReplicatedDSRSM.vnode_for(split, late) == {:ok, ctx.dest}
+      assert Metadata.get_topic(state_of(ctx.dest), late).name == late
+      assert Metadata.get_topic(state_of(ctx.source), late) == nil
+    end
+
+    # The ceding times out on a source that stops for a moment, and reaches the log after the split gave up on it.
+    defp split_with_late_ceding(ctx) do
+      source_pid = Process.whereis(ctx.source)
+      on_exit(fn -> if Process.alive?(source_pid), do: :sys.resume(source_pid) end)
+
+      budget =
+        at_ceding(
+          fn ->
+            :ok = :sys.suspend(source_pid)
+            spawn(fn -> Process.sleep(1_000) && :sys.resume(source_pid) end)
+          end,
+          200
+        )
+
+      ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()], budget)
+    end
+
+    for {name, prefix, machine} <- [
+          {"a ceding that timed out and landed late is given back", :rd_art, Malachi.Cluster.MetadataMachine},
+          {"a ceding that timed out on a source below its version leaves nothing to give back", :rd_arw,
+           Malachi.Test.OlderCedeMachine}
+        ] do
+      test name do
+        ctx = arc_setup(unquote(prefix), &RaCluster.start(unquote(machine), &1, [node()]))
+
+        assert {:error, {:cede, {source, _arc}, {:error, _reason}}} = split_with_late_ceding(ctx)
+        assert source == ctx.source
+        assert state_of(ctx.source).ceded_arcs == []
+        assert commit(ctx.old, "orders", position(ctx.root, 9)) == :ok
+      end
+    end
+
+    test "a source that stops answering at the return of the arc leaves the rollback incomplete" do
+      ctx = broken_split_setup(:rd_arx, &MetadataServer.start(&1, [node()]))
+      {:ok, left} = Agent.start_link(fn -> false end)
+      {:ok, steps_after} = Agent.start_link(fn -> 0 end)
+
+      # once "orders" is home and unfenced, one read follows, of the unreachable vnode, and then the return
+      budget = fn ->
+        on_source = holds_orders?(ctx.source)
+        unless on_source, do: Agent.update(left, fn _ -> true end)
+        home = on_source and Agent.get(left, & &1) and fenced_on(ctx.source) == [] and not holds_orders?(ctx.dest)
+
+        if home and Agent.get_and_update(steps_after, &{&1, &1 + 1}) == 1,
+          do: :ra.stop_server(:default, {ctx.source, node()})
+
+        {:ok, 60_000}
+      end
+
+      assert {:error, {:rollback_incomplete, _reason}} =
+               ReplicatedDSRSM.split_vnode(ctx.broken, ctx.dest, ctx.token, [node()], budget)
+
+      # the new vnode is kept for the split to be completed into once the source is back
+      assert {:ok, _meta} = MetadataServer.query({ctx.dest, node()}, &Function.identity/1)
+      :ok = :ra.restart_server(:default, {ctx.source, node()})
+      assert {:ok, _split} = ReplicatedDSRSM.complete_split(ctx.replicated, ctx.dest, ctx.token, [node()])
+      assert holds_orders?(ctx.dest)
     end
 
     test "a snapshot read while the arc is ceded follows the log once the split is undone" do

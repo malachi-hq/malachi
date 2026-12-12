@@ -8,11 +8,18 @@ defmodule Malachi.Test.RefusingInsertMachine do
 
   @behaviour :ra_machine
 
+  alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.MetadataMachine
   alias Malachi.Metadata
 
   @impl true
   def init(_config), do: Metadata.new()
+
+  @impl true
+  def version, do: MachineVersion.version()
+
+  @impl true
+  def which_module(_version), do: __MODULE__
 
   @impl true
   def apply(_meta, {:insert_topic, _export}, state), do: {state, {:error, {:unsupported_export_format, 1, 0}}}
