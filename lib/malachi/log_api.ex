@@ -19,14 +19,21 @@ defmodule Malachi.LogApi do
   @max_topic_bytes 200
 
   @doc """
-  Creates `topic`. The client does not specify partitions: the keyspace is internal. A name over
-  #{@max_topic_bytes} bytes is `{:error, :invalid_topic_name}`, as one outside the control plane's allowlist
-  (`Malachi.Metadata.valid_topic_name?/1`) is. The length is checked here rather than in the control plane,
-  whose rule every replica replays over the topics that already exist.
+  Creates `topic`. The client does not specify partitions: the keyspace is internal. A topic that exists is
+  `{:error, :already_exists}`, whatever the length of its name. A new one over #{@max_topic_bytes} bytes is
+  `{:error, :invalid_topic_name}`, as one outside the control plane's allowlist
+  (`Malachi.Metadata.valid_topic_name?/1`) is, or `{:error, :metadata_unavailable}` while this node cannot
+  tell whether it exists. The length is checked here rather than in the control plane, whose rule every
+  replica replays over the topics that already exist.
   """
   @spec create_topic(GenServer.server(), Metadata.topic_name()) :: :ok | {:error, term()}
-  def create_topic(_server, topic) when is_binary(topic) and byte_size(topic) > @max_topic_bytes,
-    do: {:error, :invalid_topic_name}
+  def create_topic(server, topic) when is_binary(topic) and byte_size(topic) > @max_topic_bytes do
+    case BrokerServer.topic_policy_name(server, topic) do
+      {:ok, _policy} -> {:error, :already_exists}
+      {:error, :no_such_topic} -> {:error, :invalid_topic_name}
+      {:error, _reason} = error -> error
+    end
+  end
 
   def create_topic(server, topic) do
     case BrokerServer.create_topic(server, topic, @default_keyspace_bits) do

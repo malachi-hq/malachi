@@ -39,6 +39,16 @@ defmodule Malachi.LogApiTest do
     assert Map.keys(BrokerServer.metadata(server).topics) == [longest]
   end
 
+  test "a topic that exists under a longer name is already_exists, as any other", %{server: server} do
+    longer = String.duplicate("t", 201)
+    assert LogApi.create_topic(server, longer) == {:error, :invalid_topic_name}
+
+    # as one created before the length was checked
+    {:ok, _root} = BrokerServer.create_topic(server, longer, 8)
+    assert LogApi.create_topic(server, longer) == {:error, :already_exists}
+    assert LogApi.create_topic(server, longer <> "t") == {:error, :invalid_topic_name}
+  end
+
   test "a topic is created once: a second create is the broker's refusal", %{server: server} do
     :ok = LogApi.create_topic(server, "events")
     assert LogApi.create_topic(server, "events") == {:error, :already_exists}
