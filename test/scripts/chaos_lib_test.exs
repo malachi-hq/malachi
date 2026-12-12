@@ -85,7 +85,7 @@ defmodule ChaosLibTest do
       assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "20"}])
       assert output =~ "failed after 3 sleeps"
       {after_s, _wait_start, _wait_end} = waited(output, "the roll (stuck at 1)")
-      assert after_s == 21
+      assert after_s in on_clock(21)
     end
 
     test "takes a drill's outage snapshot once, in the background, after OUTAGE_SNAPSHOT_AFTER_S", ctx do
@@ -99,11 +99,18 @@ defmodule ChaosLibTest do
       """
 
       assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "20"}, {"OUTAGE_SNAPSHOT_AFTER_S", "6"}])
-      assert [_one] = Regex.scan(~r/no ack 6s into the roll: snapshot of the survivors taken in the background/, output)
-      assert [_one] = Regex.scan(~r/^== the roll, 6s without an ack, at_epoch=\d+ ==$/m, output)
+
+      assert [[_, at_s]] =
+               Regex.scan(~r/no ack (\d+)s into the roll: snapshot of the survivors taken in the background/, output)
+
+      assert String.to_integer(at_s) in on_clock(6)
+      assert [_one] = Regex.scan(~r/^== the roll, #{at_s}s without an ack, at_epoch=\d+ ==$/m, output)
       assert output =~ "snapshot of the roll"
       # the snapshot changes nothing about the wait's own verdict
-      assert output =~ "FAIL: no produce was acknowledged through the roll (stuck at 1) after 20s"
+      {after_s, _wait_start, _wait_end} =
+        waited(output, "FAIL: no produce was acknowledged through the roll (stuck at 1)")
+
+      assert after_s in on_clock(20)
     end
 
     test "never takes it on a wait that served before the threshold, nor in a drill without one", ctx do
@@ -168,7 +175,7 @@ defmodule ChaosLibTest do
     test "says how long the step waited and when, at once and after several polls", ctx do
       assert {output, 0} = drive(ctx, "printf 'a\\nb\\n' > \"$WORK/acked.log\"; require_progress 1 'the step'")
       {after_s, wait_start, wait_end} = waited(output, "the step (1 -> 2)")
-      assert after_s == 0
+      assert after_s in on_clock(0)
       assert wait_start <= wait_end
 
       # each poll's sleep stands for two seconds of the step's clock
@@ -181,7 +188,7 @@ defmodule ChaosLibTest do
 
       assert {output, 0} = drive(ctx, script)
       {after_s, wait_start, wait_end} = waited(output, "the roll (1 -> 2)")
-      assert after_s == 6
+      assert after_s in on_clock(6)
       assert wait_start <= wait_end
     end
 
@@ -193,9 +200,11 @@ defmodule ChaosLibTest do
       """
 
       assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "10"}])
-      assert output =~ "FAIL: no produce was acknowledged through the roll (stuck at 1) after 10s wait_start="
-      {after_s, _wait_start, _wait_end} = waited(output, "the roll (stuck at 1)")
-      assert after_s == 10
+
+      {after_s, _wait_start, _wait_end} =
+        waited(output, "FAIL: no produce was acknowledged through the roll (stuck at 1)")
+
+      assert after_s in on_clock(10)
     end
 
     test "counts the wait from the mark it is given, the stop of a node, rather than from the call", ctx do
@@ -208,7 +217,7 @@ defmodule ChaosLibTest do
 
       assert {output, 0} = drive(ctx, script)
       {after_s, wait_start, wait_end} = waited(output, "the roll (1 -> 2)")
-      assert after_s == 7
+      assert after_s in on_clock(7)
       # the wait began 7 seconds of the step's clock before the call, so before the wall clock read at it
       assert wait_start <= wait_end - 7
     end
@@ -891,6 +900,10 @@ defmodule ChaosLibTest do
 
     {String.to_integer(after_s), String.to_integer(wait_start), String.to_integer(wait_end)}
   end
+
+  # What a step that put `seconds` on its clock may report: that, or one more. Bash's SECONDS goes on counting the
+  # real time under what a stubbed sleep adds to it, so it can cross a second while the script runs.
+  defp on_clock(seconds), do: seconds..(seconds + 1)
 
   defp drive(ctx, body, env \\ []) do
     base = [
