@@ -79,8 +79,8 @@ stringData:
   node.key: "REPLACE_WITH_NODE_KEY_PEM"
   dist_tls.conf: |
     [
-      {server, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {fail_if_no_peer_cert, true}, {secure_renegotiate, true}, {versions, ['tlsv1.3', 'tlsv1.2']}]},
-      {client, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {secure_renegotiate, true}, {versions, ['tlsv1.3', 'tlsv1.2']}]}
+      {server, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {fail_if_no_peer_cert, true}, {versions, ['tlsv1.3']}]},
+      {client, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {versions, ['tlsv1.3']}]}
     ].
 ---
 # Headless service: stable per-pod DNS (malachi-0.malachi-headless.<ns>.svc.cluster.local) for Erlang

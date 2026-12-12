@@ -60,7 +60,8 @@ defmodule GenerateDistCertsTest do
       assert side[:keyfile] == ~c"/dist/node.key"
       assert side[:cacertfile] == ~c"/dist/ca.crt"
       assert side[:verify] == :verify_peer
-      assert side[:versions] == [:"tlsv1.3", :"tlsv1.2"]
+      # no TLS 1.2, so no renegotiation between nodes
+      assert side[:versions] == [:"tlsv1.3"]
     end
 
     assert server[:fail_if_no_peer_cert] == true

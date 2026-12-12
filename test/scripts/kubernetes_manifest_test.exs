@@ -30,6 +30,7 @@ defmodule KubernetesManifestTest do
     assert server =~ "{verify, verify_peer}"
     assert server =~ "{fail_if_no_peer_cert, true}"
     assert client =~ "{verify, verify_peer}"
+    for side <- [server, client], do: assert(side =~ "{versions, ['tlsv1.3']}")
   end
 
   test "epmd and distribution bind to the pod IP", %{text: text} do
