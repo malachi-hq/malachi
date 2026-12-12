@@ -269,6 +269,22 @@ defmodule Malachi.LogProtocolTest do
       end)
     end
 
+    test "deleting a user, or an ACL request, without a username is malformed_request and stores nothing" do
+      with_session("admin", "admin123", fn socket ->
+        for {code, payload} <- [
+              TCPHelper.request(socket, Wire.delete_user_key(), 1, Wire.encode_delete_user_req(nil)),
+              grant_acl(socket, nil, "produce", "orders.*"),
+              revoke_acl(socket, nil, "produce", "orders.*"),
+              list_acls(socket, nil)
+            ] do
+          refute ok?(code)
+          assert reason(payload) == "malformed_request"
+        end
+
+        assert Malachi.Auth.list_acls(nil) == []
+      end)
+    end
+
     test "a non-admin cannot manage ACLs, and an invalid operation is rejected" do
       with_session("producer", "producer123", fn socket ->
         assert {code, payload} = grant_acl(socket, "x", "produce", "t.*")

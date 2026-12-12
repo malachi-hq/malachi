@@ -131,6 +131,15 @@ defmodule Malachi.WireTest do
       end
     end
 
+    test "deleting a user and the ACL requests name a user: it may not be nil" do
+      for {decode, payload} <- [
+            {&Wire.decode_delete_user_req/1, Wire.encode_delete_user_req(nil)},
+            {&Wire.decode_acl_req/1, Wire.encode_acl_req(nil, :produce, "orders.*")},
+            {&Wire.decode_list_acls_req/1, Wire.encode_list_acls_req(nil)}
+          ],
+          do: assert_raise(FunctionClauseError, fn -> decode.(payload) end)
+    end
+
     test "auth req/resp round-trip" do
       assert Wire.decode_auth_req(Wire.encode_auth_req("user", "pass")) == {"user", "pass"}
       assert Wire.decode_auth_resp(Wire.encode_auth_resp("token123")) == "token123"

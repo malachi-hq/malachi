@@ -12,8 +12,10 @@ defmodule Malachi.Wire do
   (`encode_record/1`) carries no offset, so it is a distinct encoding from `Malachi.Log.Record.encode/1`
   (the on-disk frame, which includes the offset); a consume batch puts each record's position beside it
   (`Malachi.Wire.Batch`). Keys, topics and names are length-prefixed byte strings with a presence flag (`nil`
-  vs empty are distinct); where `nil` is not a value the field can hold, an absent one is malformed. Pure,
-  this module only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and
+  vs empty are distinct). An absent one is malformed in a record header, in the topic, group and member of a
+  group request, in the username and password of `create_user` and `change_password`, and in the username of
+  `delete_user` and of the ACL requests. Any other field decodes to `nil`, which the request's own checks
+  answer. Pure, this module only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and
   `Malachi.TCPProtocol`.
 
   `decode_frame/1` is tolerant (returns `:incomplete` for a partial frame), but the payload decoders
@@ -339,7 +341,7 @@ defmodule Malachi.Wire do
   def encode_delete_user_req(username), do: put_str(username)
 
   def decode_delete_user_req(payload) do
-    {username, <<>>} = take_str(payload)
+    {username, <<>>} = take_present_str(payload)
     username
   end
 
@@ -414,7 +416,7 @@ defmodule Malachi.Wire do
   end
 
   def decode_acl_req(payload) do
-    {username, rest} = take_str(payload)
+    {username, rest} = take_present_str(payload)
     {operation, rest} = take_str(rest)
     {pattern, <<>>} = take_str(rest)
     {username, operation, pattern}
@@ -423,7 +425,7 @@ defmodule Malachi.Wire do
   def encode_list_acls_req(username), do: put_str(username)
 
   def decode_list_acls_req(payload) do
-    {username, <<>>} = take_str(payload)
+    {username, <<>>} = take_present_str(payload)
     username
   end
 
