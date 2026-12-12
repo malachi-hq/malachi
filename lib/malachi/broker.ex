@@ -33,12 +33,16 @@ defmodule Malachi.Broker do
   wires the real `ReplicationServer`-backed effects and serializes access.
   """
 
+  require Logger
+
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.Placement
   alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Cluster.ReplicaTracker
+  alias Malachi.I18n
   alias Malachi.Keyspace
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -66,14 +70,15 @@ defmodule Malachi.Broker do
   A map of rolls rather than a set of range ids, because `record_seal/5` can fail (an ra timeout) after
   the cached segment is already gone, and the retry needs the segment id, its primary and its start
   offset. A set would lose them. `fence_sent_at` is when its fence was last sent (`fences_to_send/3`), in
-  monotonic milliseconds, or `nil` before the first send.
+  monotonic milliseconds, or `nil` before the first send, and `fence_sends` how many times it was.
   """
   @type roll :: %{
           range_id: Metadata.range_id(),
           segment_id: Metadata.segment_id(),
           primary: Metadata.broker(),
           start_offset: non_neg_integer(),
-          fence_sent_at: integer() | nil
+          fence_sent_at: integer() | nil,
+          fence_sends: non_neg_integer()
         }
 
   @typedoc "Appends/replicates a batch to a segment, returning the last offset stored."
@@ -103,6 +108,7 @@ defmodule Malachi.Broker do
           dsrsm: DSRSM.t(),
           command_fun: command_fun(),
           brokers: [Metadata.broker()],
+          cluster_size: pos_integer(),
           replication_factor: pos_integer(),
           segment_max_bytes: pos_integer(),
           segment_format: Malachi.Log.Frames.format(),
@@ -136,6 +142,10 @@ defmodule Malachi.Broker do
             # a re-seed from undoing a local write. See `take_journal/1`.
             journal: nil,
             brokers: nil,
+            # How many brokers the cluster is configured with: the `:brokers` this frontend opened with,
+            # which `set_brokers/2` never changes, as it does `brokers` with every membership view. A new
+            # segment's replica floor (`replica_floor/1`) is measured against it, never against the view.
+            cluster_size: 1,
             replication_factor: 1,
             segment_max_bytes: @default_segment_max_bytes,
             # The format this frontend registers new segments with (`Malachi.Metadata.register_command/5`). The
@@ -228,6 +238,7 @@ defmodule Malachi.Broker do
        dsrsm: Keyword.get(opts, :dsrsm) || DSRSM.single(),
        command_fun: Keyword.get(opts, :command_fun, &DSRSM.command/3),
        brokers: brokers,
+       cluster_size: brokers |> Enum.uniq() |> length(),
        replication_factor: replication_factor,
        segment_max_bytes: segment_max_bytes,
        segment_format: Keyword.get(opts, :segment_format, :record),
@@ -1112,7 +1123,7 @@ defmodule Malachi.Broker do
     {broker, due} =
       Enum.reduce(broker.rolling, {broker, []}, fn {range_id, roll}, {acc, due} ->
         if roll.fence_sent_at == nil or now_ms - roll.fence_sent_at >= retry_after_ms do
-          sent = %{roll | fence_sent_at: now_ms}
+          sent = %{roll | fence_sent_at: now_ms, fence_sends: roll.fence_sends + 1}
           fencing = Map.put(acc.fencing, range_id, %{segment_id: roll.segment_id, sent_at: now_ms})
           {%{acc | rolling: Map.put(acc.rolling, range_id, sent), fencing: fencing}, [sent | due]}
         else
@@ -1154,13 +1165,22 @@ defmodule Malachi.Broker do
 
       nil ->
         case record_seal(broker, roll, end_offset, byte_size, sealed_at) do
-          {_unchanged, {:error, :no_such_segment}} -> {settle_cleared(broker, roll), :ok}
+          {_unchanged, {:error, :no_such_segment}} -> {settle_unrecorded(broker, roll, :no_such_segment), :ok}
           recorded -> recorded
         end
 
       _sealed ->
-        {settle_cleared(broker, roll), :ok}
+        {settle_unrecorded(broker, roll, :already_sealed_here), :ok}
     end
+  end
+
+  # The fence landed and no seal is recorded for it here, because this frontend's metadata says there is
+  # nothing to record. Right when the metadata is right; when it is behind the control plane's, the store is
+  # fenced while the control plane still calls the segment active, which is an orphaned fence, so the case
+  # is said rather than cleared in silence.
+  defp settle_unrecorded(broker, roll, why) do
+    Logger.warning(I18n.t(:roll_fence_unrecorded, segment_id: inspect(roll.segment_id), why: why))
+    settle_cleared(broker, roll)
   end
 
   defp settle_cleared(broker, roll),
@@ -1651,6 +1671,34 @@ defmodule Malachi.Broker do
   """
   @spec set_brokers(t(), [Metadata.broker()]) :: t()
   def set_brokers(%__MODULE__{} = broker, [_ | _] = brokers), do: %{broker | brokers: brokers}
+
+  @doc """
+  The fewest replicas a new active segment may be placed on, or `nil` when there is no floor.
+
+  The replication factor a segment can actually get is `min(replication_factor, cluster_size)`, the
+  configured broker count rather than the live view, so a single node with the default factor of 3 has
+  an effective factor of 1. From an effective factor of 3 up, a new segment needs the acknowledgement
+  quorum of it (2 of 3): a set below that cannot acknowledge a write on a majority of the factor, and the
+  next stop of one of its brokers leaves the range with no replica to seal it on. The view a broker
+  places by can be briefly wrong (a peer suspected while another one stops), so placing by it alone is
+  how such a set is born. Below an effective factor of 3 a smaller set stays allowed, as it always was:
+  with 2 brokers the quorum is both of them, and refusing would stop every write while one is down.
+  """
+  @spec replica_floor(t()) :: pos_integer() | nil
+  def replica_floor(%__MODULE__{} = broker),
+    do: ReplicaTracker.replica_floor(broker.replication_factor, broker.cluster_size)
+
+  @doc """
+  Whether `brokers`, a membership view, is too small for a new active segment (`replica_floor/1`): a
+  segment the frontend opens while it holds this view is refused `:insufficient_replicas`.
+  """
+  @spec below_replica_floor?(t(), [Metadata.broker()]) :: boolean()
+  def below_replica_floor?(%__MODULE__{} = broker, brokers) do
+    case replica_floor(broker) do
+      nil -> false
+      floor -> brokers |> Enum.uniq() |> length() < floor
+    end
+  end
 
   @doc """
   Replaces the per-broker attributes used for rack/DC-aware placement (refreshed from membership).
@@ -2212,9 +2260,21 @@ defmodule Malachi.Broker do
 
     # Under a :hard placement policy, a segment that cannot span :min_domains failure domains is rejected;
     # surface it so the produce fails fast instead of silently placing a non-HA replica set.
-    case Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)) do
-      {:ok, replica_set} -> register_segment(broker, range_id, segment_id, replica_set, start_offset, seq)
-      {:error, reason} -> {:error, reason}
+    # Below the replica floor the segment is refused rather than placed on what the view holds: it stored
+    # nothing, so the client sends it again, by when the view has usually caught up.
+    with {:ok, replica_set} <-
+           Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)),
+         :ok <- check_replica_floor(broker, replica_set) do
+      register_segment(broker, range_id, segment_id, replica_set, start_offset, seq)
+    end
+  end
+
+  defp check_replica_floor(broker, replica_set) do
+    if below_replica_floor?(broker, replica_set) do
+      Malachi.Metrics.increment_segment_refused_insufficient_replicas()
+      {:error, :insufficient_replicas}
+    else
+      :ok
     end
   end
 
@@ -2331,7 +2391,8 @@ defmodule Malachi.Broker do
       segment_id: active.id,
       primary: primary(active),
       start_offset: active.start_offset,
-      fence_sent_at: nil
+      fence_sent_at: nil,
+      fence_sends: 0
     }
   end
 

@@ -15,6 +15,9 @@ defmodule Malachi.Cluster.HealCoordinator do
     * `:apply_command` - `(Malachi.Metadata.command() -> any)`, applies a `:set_segment_replicas`
       command to the control plane;
     * `:replication_factor` - the target replica count;
+    * `:replica_floor` - the fewest replicas an active segment may hold
+      (`Malachi.Cluster.ReplicaTracker.replica_floor/2`); one placed on fewer is a failover candidate while the
+      live set holds that many brokers (see `Malachi.Cluster.Failover`). Default `nil`, no floor;
     * `:interval` - the healing period in ms (default 5000). No environment variable sets it, which is
       why the warning about a value that cannot be a period names the option rather than a setting an
       operator could look for;
@@ -194,8 +197,18 @@ defmodule Malachi.Cluster.HealCoordinator do
         metadata_source: Keyword.fetch!(opts, :metadata_source),
         apply_command: Keyword.fetch!(opts, :apply_command),
         replication_factor: Keyword.fetch!(opts, :replication_factor),
+        replica_floor: Keyword.get(opts, :replica_floor),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
         heal_opts: Keyword.get(opts, :heal_opts, []),
+        # The brokers the cluster is configured with, and the name its pass reports are logged under. A pass whose
+        # live set lacks one of them is a pass during an outage, which is when what the pass did is worth a line:
+        # see `report_pass/6`. No brokers configured (discovery, or a test) leaves only a pass with a failover
+        # candidate to report.
+        expected_brokers: Keyword.get(opts, :expected_brokers, fn -> [] end),
+        label: Keyword.get(opts, :label, "node-wide"),
+        # Whether the last pass that ran was one during an outage: a pass that is skipped then says so every time,
+        # where `PeriodicWorker.skip/3` logs only the first of a run.
+        degraded?: false,
         # Two seams, not one, because the two calls differ in consequence: `:probe` measures and leaves
         # the replica writable, `:fence` closes it. Injectable separately so a test can watch a pass
         # measure without fencing, which is exactly the case that must hold below the seal quorum.
@@ -266,20 +279,37 @@ defmodule Malachi.Cluster.HealCoordinator do
   # the read. A vnode's coordinator is gated on leading its ra group, which never asks the membership server,
   # so for it this is the only membership read of the pass, and every tick of a silence is skipped here.
   defp run(state) do
+    started = System.monotonic_time(:millisecond)
+
     with {:metadata, {:ok, metadata}} <- {:metadata, PeriodicWorker.ask(state.metadata_source)},
          {:membership, {:ok, live}} <- {:membership, PeriodicWorker.ask(state.live_brokers)} do
-      run(state, metadata, live)
+      run(state, metadata, live, %{started: started})
     else
-      {:metadata, {:error, reason}} -> skipped(state, :heal_metadata_unavailable, reason)
-      {:membership, {:error, reason}} -> skipped(state, :heal_membership_unavailable, reason)
+      {:metadata, {:error, reason}} -> skipped(state, :heal_metadata_unavailable, reason, started)
+      {:membership, {:error, reason}} -> skipped(state, :heal_membership_unavailable, reason, started)
     end
   end
 
-  defp skipped(state, message, reason) do
+  # During an outage a skipped pass is the healer not acting while a range may be blocked, so it is said on every
+  # pass, not only the first of a run.
+  defp skipped(state, message, reason, started) do
+    if state.degraded? do
+      Logger.info(
+        I18n.t(:heal_pass_skipped_during_outage,
+          label: state.label,
+          skip: message,
+          reason: short_inspect(reason),
+          ms: System.monotonic_time(:millisecond) - started
+        )
+      )
+    end
+
     {%{applied: [], below_min_domains: [], failed: [], repaired: []}, PeriodicWorker.skip(state, message, reason)}
   end
 
-  defp run(state, metadata, live) do
+  # `clock` holds the monotonic times of the pass's start and of its fence probe, so an orphan line can say
+  # when the read it judged by was taken.
+  defp run(state, metadata, live, %{started: started} = clock) do
     now_ms = System.system_time(:millisecond)
 
     # Asked first, because both halves below act on it: a failed copy of an active segment is a failover
@@ -293,21 +323,24 @@ defmodule Malachi.Cluster.HealCoordinator do
       |> Keyword.put(:settled_confirmed, state.settled_confirmed)
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
-    seals = Failover.plan(metadata, live, probe_candidates(state, metadata, live, failed), now_ms, failed)
+    {probes, candidates} = probe_candidates(state, metadata, live, failed)
+    seals = Failover.plan(metadata, live, probes, now_ms, failed, state.replica_floor)
     # A segment this pass seals for failover may have a primary it just fenced, which the orphaned-fence
     # probe below would find fenced and seal a second time, counting a divergence that never existed.
     sealed_here = MapSet.new(seals, &Metadata.sealed_segment_id/1)
 
-    orphans =
-      metadata
-      |> OrphanedFence.plan(probe_fences(state, metadata, live), now_ms)
-      |> Enum.reject(&(Metadata.sealed_segment_id(&1) in sealed_here))
+    probe_started = System.monotonic_time(:millisecond)
+    fences = probe_fences(state, metadata, live)
+    clock = Map.merge(clock, %{probe_started: probe_started, probed_at: System.monotonic_time(:millisecond)})
+    {orphans, clock} = plan_orphans(state, metadata, fences, now_ms, clock)
+    orphans = Enum.reject(orphans, &(Metadata.sealed_segment_id(&1) in sealed_here))
 
     applied = healed.applied ++ seals ++ orphans
     state = apply_commands(state, seals ++ orphans ++ healed.applied)
+    state = report_pass(state, metadata, live, candidates, seals, started)
 
     discard_replaced_copies(state, replaced_copies(healed.applied, failed))
-    report_orphans(orphans, state)
+    report_orphans(orphans, state, clock)
     state = settle_sealed_copies(state, metadata, healed.unsettled)
 
     # A heal that cannot complete leaves the cluster under-replicated; the periodic tick used to
@@ -383,6 +416,104 @@ defmodule Malachi.Cluster.HealCoordinator do
     end
   end
 
+  # The most failover candidates one pass describes line by line; the rest are counted. A whole broker lost puts
+  # every active segment it led in the list at once.
+  @candidates_sample 10
+
+  # What a pass did while the cluster is short of a broker, or while it had a failover candidate: one summary line
+  # (the live set, how many active segments have their primary outside it, how many were candidates and sealed,
+  # how long the pass took), one line for each of the first `@candidates_sample` candidates (what each replica
+  # answered and whether the seal quorum was reached), and one for each failover seal handed to the control plane
+  # with whether the control plane took this pass's commands. Nothing otherwise: a healthy cluster logs no line.
+  # Without it, a range blocked during an outage left no trace of whether the healer saw the broker gone, asked
+  # the survivors, or sealed at all.
+  defp report_pass(state, metadata, live, candidates, seals, started) do
+    degraded? = short_of_a_broker?(state, live) or candidates != []
+
+    if degraded? do
+      live_set = MapSet.new(live)
+      active = for {_id, %{state: :active} = segment} <- metadata.segments, do: segment
+      sealed = Enum.filter(seals, &Metadata.sealed_segment_id/1)
+
+      Logger.info(
+        I18n.t(:heal_pass_during_outage,
+          label: state.label,
+          live: short_inspect(Enum.map(live, &broker_name/1)),
+          active: length(active),
+          primary_down: Enum.count(active, &primary_outside?(&1, live_set)),
+          candidates: length(candidates),
+          sealed: length(sealed),
+          ms: System.monotonic_time(:millisecond) - started
+        )
+      )
+
+      report_candidates(candidates)
+      report_seals(seals, sealed, state.skipping)
+    end
+
+    %{state | degraded?: degraded?}
+  end
+
+  defp short_of_a_broker?(state, live) do
+    live_set = MapSet.new(live)
+    Enum.any?(state.expected_brokers.(), &(not MapSet.member?(live_set, &1)))
+  end
+
+  defp primary_outside?(%{replica_set: replica_set}, live_set),
+    do: replica_set != [] and not MapSet.member?(live_set, hd(replica_set))
+
+  defp report_candidates(candidates) do
+    candidates
+    |> Enum.take(@candidates_sample)
+    |> Enum.each(fn {segment, statuses, answered, reason} ->
+      Logger.info(
+        I18n.t(:heal_failover_candidate,
+          segment_id: inspect(segment.id),
+          reason: reason,
+          replicas: short_inspect(Enum.map(statuses, fn {r, status} -> {broker_name(r), replica_outcome(status)} end)),
+          outcome: if(Failover.seal_quorum?(answered, segment.replica_set), do: :will_seal, else: :below_quorum)
+        )
+      )
+    end)
+
+    if length(candidates) > @candidates_sample do
+      Logger.info(I18n.t(:heal_failover_candidates_more, count: length(candidates) - @candidates_sample))
+    end
+  end
+
+  defp replica_outcome({:ok, {end_offset, _sizes}}), do: {:end_offset, end_offset}
+  defp replica_outcome(other), do: other
+
+  # A seal and the head it moves come in pairs from `Failover.plan/5`; the head is found by id rather than by
+  # position. `skipping` is what `apply_commands/2` left: a refusal or an unanswered command means the control
+  # plane may not hold this seal, and the next pass plans it again.
+  defp report_seals(seals, sealed, skipping) do
+    heads = for {:set_segment_replicas, id, [head | _]} <- seals, into: %{}, do: {id, head}
+
+    applied =
+      if skipping in [:heal_commands_refused, :heal_commands_unapplied], do: skipping, else: :heal_commands_applied
+
+    for seal <- sealed do
+      id = Metadata.sealed_segment_id(seal)
+
+      Logger.info(
+        I18n.t(:heal_failover_sealed,
+          segment_id: inspect(id),
+          length: elem(seal, 2),
+          head: inspect(broker_name(Map.get(heads, id))),
+          applied: applied
+        )
+      )
+    end
+
+    :ok
+  end
+
+  defp broker_name({_name, node}) when is_atom(node), do: node
+  defp broker_name(other), do: other
+
+  defp short_inspect(term), do: inspect(term, limit: 20, printable_limit: 200)
+
   # The most segment ids one below-min-domains warning names. Losing a whole zone puts every segment it held
   # below the target at once, and one line per segment would flood the log with the same fact.
   @below_min_domains_sample 10
@@ -421,29 +552,59 @@ defmodule Malachi.Cluster.HealCoordinator do
   # reconciled one would put `fence_reconciled` above `orphaned_fence` while the range was still
   # refusing every write, inverting the one signal this pair exists to give. The extra read costs a
   # round trip only on the passes that found something, which is the rare case.
-  defp report_orphans([], _state), do: :ok
-
   # A re-read that exits (only the node-wide coordinator's source can, see `run/1`) reports nothing: a seal
   # that did not land is found again by the next pass, and one that did is left uncounted, which undercounts
   # `fence_reconciled` rather than inverting it. A vnode's source answers an empty metadata instead, so there
   # every orphan of that pass is reported as unrecorded, landed or not.
-  defp report_orphans(orphans, state) do
+  # A fence answered against the view this pass read at its start, which can be a minute old by then: the
+  # probes before it wait out their timeouts while a node is down. A roll that fences and seals its segment in
+  # between leaves the store fenced and the control plane sealed, and judged by the old view that is an orphan
+  # that never was. So a pass that found a candidate reads the control plane again and plans from that read,
+  # which leaves only the moment between a roll's fence and its record (the window `Malachi.Cluster.OrphanedFence`
+  # already accepts). A re-read that fails plans nothing: the next pass probes again.
+  defp plan_orphans(state, metadata, fences, now_ms, clock) do
+    case OrphanedFence.plan(metadata, fences, now_ms) do
+      [] ->
+        {[], clock}
+
+      _stale_candidates ->
+        orphans =
+          case PeriodicWorker.ask(state.metadata_source) do
+            {:ok, fresh} -> OrphanedFence.plan(fresh, fences, now_ms)
+            {:error, _reason} -> []
+          end
+
+        {orphans, Map.put(clock, :reread_at, System.monotonic_time(:millisecond))}
+    end
+  end
+
+  defp report_orphans([], _state, _clock), do: :ok
+
+  defp report_orphans(orphans, state, clock) do
+    timing = [
+      reread_ms: clock.reread_at - clock.probed_at,
+      probe_ms: clock.probed_at - clock.probe_started,
+      pass_ms: System.monotonic_time(:millisecond) - clock.started
+    ]
+
     case PeriodicWorker.ask(state.metadata_source) do
-      {:ok, metadata} -> report_orphans_landed(orphans, metadata)
+      {:ok, metadata} -> report_orphans_landed(orphans, metadata, state.label, timing)
       {:error, _reason} -> :ok
     end
   end
 
-  defp report_orphans_landed(orphans, metadata) do
+  # The label says which healer saw the orphan, and so which view it judged by: the node-wide healer reads this
+  # node's broker cache, a vnode's healer reads the vnode's control plane linearizably.
+  defp report_orphans_landed(orphans, metadata, label, timing) do
     {landed, pending} = Enum.split_with(orphans, &sealed_now?(metadata, &1))
 
     if landed != [] do
       Telemetry.fence_reconciled(length(landed))
 
       Logger.warning(
-        I18n.t(:heal_orphaned_fence_reconciled,
-          count: length(landed),
-          segments: inspect(Enum.map(landed, &elem(&1, 1)))
+        I18n.t(
+          :heal_orphaned_fence_reconciled,
+          [label: label, count: length(landed), segments: inspect(Enum.map(landed, &elem(&1, 1)))] ++ timing
         )
       )
     end
@@ -452,9 +613,9 @@ defmodule Malachi.Cluster.HealCoordinator do
     # unnoticed, so a seal this pass could not land says so.
     if pending != [] do
       Logger.error(
-        I18n.t(:heal_orphaned_fence_unrecorded,
-          count: length(pending),
-          segments: inspect(Enum.map(pending, &elem(&1, 1)))
+        I18n.t(
+          :heal_orphaned_fence_unrecorded,
+          [count: length(pending), segments: inspect(Enum.map(pending, &elem(&1, 1)))] ++ timing
         )
       )
     end
@@ -665,24 +826,40 @@ defmodule Malachi.Cluster.HealCoordinator do
   # except a copy latched as failed.
   defp probe_candidates(state, metadata, live, failed) do
     live_set = MapSet.new(live)
-    candidates = Enum.map(Failover.candidates(metadata, live, failed), &Map.fetch!(metadata.segments, elem(&1, 0)))
+    floor = state.replica_floor
+
+    candidates =
+      Enum.map(Failover.candidates(metadata, live, failed, floor), &Map.fetch!(metadata.segments, elem(&1, 0)))
+
     reachable = MapSet.union(live_set, answering_absent(state, candidates, live_set))
-    {still, rescued} = Enum.split_with(candidates, &Failover.candidate?(&1, reachable, failed))
+    {still, rescued} = Enum.split_with(candidates, &Failover.candidate?(&1, reachable, failed, floor))
     fenced = fenced_followers(state, rescued, reachable)
 
-    (still ++ Enum.filter(rescued, &MapSet.member?(fenced, &1.id)))
-    |> Map.new(fn segment ->
-      answers =
-        for r <- segment.replica_set,
-            MapSet.member?(reachable, r),
-            not MapSet.member?(failed, {segment.id, r}),
-            stats = probe(state, r, segment.id, segment.start_offset),
-            into: %{},
-            do: {r, stats}
+    {probes, statuses} =
+      (still ++ Enum.filter(rescued, &MapSet.member?(fenced, &1.id)))
+      |> Enum.map(fn segment ->
+        statuses = for r <- segment.replica_set, do: {r, replica_status(state, r, segment, reachable, failed)}
+        answers = for {r, {:ok, stats}} <- statuses, into: %{}, do: {r, stats}
 
-      warn_if_blocked(segment.id, answers, segment.replica_set)
-      {segment.id, fence_answered(state, segment, answers)}
-    end)
+        warn_if_blocked(segment.id, answers, segment.replica_set)
+        # A rescued segment is probed only for a follower an earlier pass fenced, and so is no candidate now.
+        reason = Failover.candidate_reason(segment, reachable, failed, floor) || :fenced_follower
+        {{segment.id, fence_answered(state, segment, answers)}, {segment, statuses, map_size(answers), reason}}
+      end)
+      |> Enum.unzip()
+
+    {Map.new(probes), statuses}
+  end
+
+  # What one replica of a candidate told this pass: its measurement, why it gave none, or why it was not asked.
+  # A copy latched as failed and a broker that is neither in the view nor answered `answering_absent/3` are not
+  # asked; the second is what leaves a survivor out of a seal when the view has lost it too.
+  defp replica_status(state, replica, segment, reachable, failed) do
+    cond do
+      MapSet.member?(failed, {segment.id, replica}) -> :failed_copy
+      not MapSet.member?(reachable, replica) -> :not_live
+      true -> probe_status(state.probe, replica, segment.id, segment.start_offset)
+    end
   end
 
   # The brokers the view leaves out of some candidate's replica set that answer a read-only probe, each
@@ -737,11 +914,36 @@ defmodule Malachi.Cluster.HealCoordinator do
   defp fence_answered(state, segment, answers) do
     if Failover.seal_quorum?(map_size(answers), segment.replica_set) do
       for {replica, _measured} <- answers,
-          fenced = probe_with(state.fence, replica, segment.id, segment.start_offset),
+          fenced = fence(state, replica, segment),
           into: %{},
           do: {replica, fenced}
     else
       answers
+    end
+  end
+
+  # One fence, said either way. A fence whose call did not answer in time may still land on the replica
+  # afterwards, closing it to writes under a segment this pass does not seal: that is an orphaned fence
+  # (`Malachi.Cluster.OrphanedFence`), and this line is what ties it to the pass.
+  defp fence(state, replica, segment) do
+    case probe_status(state.fence, replica, segment.id, segment.start_offset) do
+      {:ok, {end_offset, _sizes} = stats} ->
+        Logger.info(
+          I18n.t(:heal_fenced, segment_id: inspect(segment.id), replica: inspect(replica), end_offset: end_offset)
+        )
+
+        stats
+
+      {:error, reason} ->
+        Logger.warning(
+          I18n.t(:heal_fence_failed,
+            segment_id: inspect(segment.id),
+            replica: inspect(replica),
+            reason: inspect(reason)
+          )
+        )
+
+        nil
     end
   end
 
@@ -751,12 +953,23 @@ defmodule Malachi.Cluster.HealCoordinator do
   defp probe(state, replica, segment_id, base_offset), do: probe_with(state.probe, replica, segment_id, base_offset)
 
   defp probe_with(fun, replica, segment_id, base_offset) do
-    case fun.(replica, segment_id, base_offset) do
-      {end_offset, sizes} when is_integer(end_offset) ->
-        if Metadata.sizes?(sizes), do: {end_offset, sizes}, else: nil
+    case probe_status(fun, replica, segment_id, base_offset) do
+      {:ok, stats} -> stats
+      {:error, _reason} -> nil
+    end
+  end
 
-      _other ->
-        nil
+  # The answer with the reason kept, for the log: the decision above only ever sees the measurement or `nil`.
+  defp probe_status(fun, replica, segment_id, base_offset) do
+    case fun.(replica, segment_id, base_offset) do
+      {end_offset, sizes} = stats when is_integer(end_offset) ->
+        if Metadata.sizes?(sizes), do: {:ok, stats}, else: {:error, {:unexpected_answer, stats}}
+
+      {:error, reason} ->
+        {:error, reason}
+
+      other ->
+        {:error, other}
     end
   end
 
@@ -843,7 +1056,7 @@ defmodule Malachi.Cluster.HealCoordinator do
     fn replica, segment_id, base_offset ->
       case call.(replica, segment_id, base_offset, timeout) do
         {:ok, end_offset, byte_size} -> {end_offset, byte_size}
-        {:error, _reason} -> :error
+        {:error, reason} -> {:error, reason}
       end
     end
   end

@@ -11,7 +11,13 @@ name: Rolling upgrade certification
 # It does not gate a release: release.yml publishes releases on its own. What it gives is a published record,
 # every night, of rolling the release before main's code to main's code and back, which the operations guide
 # tells an operator to check before deploying. `old_ref` takes the drill to another release by hand; such a run
-# certifies a different pair, so it is not published.
+# certifies a different pair, so it is not published. Nor is a run given its own `phase3_window_s`: a longer
+# window is for a batch of runs that measures something (a run that waits out more outages than one phase holds),
+# and the nightly record is the one window everybody reads.
+#
+# Every run keeps its evidence (the logs of every container it replaced and each checker window's log), passing
+# or not: a failure is read against the passing runs before it, and a pass keeps nothing otherwise. Kept 30 days,
+# about 2 MB a run.
 #
 # Not a required check yet, like the storage drill: promote it once it has been green on its own.
 on:
@@ -21,6 +27,10 @@ on:
     inputs:
       old_ref:
         description: Release the cluster starts on (default, the newest release whose code differs from the commit's)
+        required: false
+        default: ''
+      phase3_window_s:
+        description: Phase 3 checker window in seconds (default, the drill's 900; at most 1080). Such a run is not published
         required: false
         default: ''
 
@@ -33,7 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     # The three checker windows alone are 29 minutes (480 + 360 + 900 s, and each phase waits out its window),
     # before three image builds, the cluster start and a verify per phase: estimated at 40 to 55 minutes, to be
-    # replaced by the first measured run. Well past that is stuck rather than slow.
+    # replaced by the first measured run. Well past that is stuck rather than slow. A `phase3_window_s` adds what
+    # it raises the window by, three minutes at most.
     timeout-minutes: 75
 
     steps:
@@ -55,9 +66,22 @@ jobs:
           LT_CPUSET: '0'
           CHAOS_COMMAND: scripts/docker-upgrade-chaos.sh
           CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
+          CHAOS_KEEP_EVIDENCE: always
           OLD_REF: ${{ inputs.old_ref }}
+          # Only through the environment, never written into the script below: an input is text anyone who can
+          # dispatch the workflow chooses.
+          PHASE3_WINDOW_S_INPUT: ${{ inputs.phase3_window_s }}
         run: |
           set -uo pipefail
+          # The drill reads the window as a number only once phase 3 is over, so a bad one is refused here, before
+          # any of the run; above 1080 the run no longer fits the job's timeout. Empty leaves the drill's default.
+          if [ -n "${PHASE3_WINDOW_S_INPUT:-}" ]; then
+            if ! [[ "$PHASE3_WINDOW_S_INPUT" =~ ^[1-9][0-9]*$ ]] || [ "$PHASE3_WINDOW_S_INPUT" -gt 1080 ]; then
+              echo "phase3_window_s must be a whole number of seconds from 1 to 1080, not: $PHASE3_WINDOW_S_INPUT"
+              exit 2
+            fi
+            export PHASE3_WINDOW_S="$PHASE3_WINDOW_S_INPUT"
+          fi
           mkdir -p "$RUNNER_TEMP/results"
           CHAOS_RESULT_FILE="$RUNNER_TEMP/results/chaos-upgrade.json" scripts/docker-upgrade-chaos.sh
 
@@ -72,14 +96,16 @@ jobs:
             ${{ runner.temp }}/results/*.json
             ${{ runner.temp }}/chaos/evidence/
           if-no-files-found: warn
+          retention-days: 30
 
   publish:
     name: Publish
     runs-on: ubuntu-latest
     needs: upgrade-chaos
     # A failed certification is published too, the same way the node-fault drill's is: the page says it failed.
-    # Only from main, and never from a run taken to another release by hand, which certifies a different pair.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.old_ref == '' }}
+    # Only from main, and never from a run taken to another release by hand, which certifies a different pair, or
+    # given a window of its own, which is not the nightly's.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.old_ref == '' && inputs.phase3_window_s == '' }}
     # main takes changes only through a reviewed pull request, so the commit is pushed by the malachi-release
     # GitHub App, whose key is readable only in the release environment (only main may use it).
     environment: release

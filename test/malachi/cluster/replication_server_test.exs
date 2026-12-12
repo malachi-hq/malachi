@@ -644,15 +644,43 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       name = start_broker()
       assert {:ok, 1} = ReplicationServer.replicate(name, @segment, [name], 0, records(["a", "b"]))
 
-      :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :first)
-      assert_receive {:seal_result, :first, {:ok, 2, bytes}}, @fence_answer_ms
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :first)
+          assert_receive {:seal_result, :first, {:ok, 2, _bytes}}, @fence_answer_ms
+        end)
+
+      # the first fence says who asked for it
+      assert log =~ "segment #{inspect(@segment)} fenced at 2 record(s), asked by #{inspect(node())} via seal_async"
+      {:ok, 2, bytes} = ReplicationServer.seal(name, @segment, 0)
       assert bytes > 0
 
-      # The same numbers again: the resend a caller makes after an unanswered fence is harmless.
-      :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :again)
-      assert_receive {:seal_result, :again, {:ok, 2, ^bytes}}, @fence_answer_ms
+      # The same numbers again: the resend a caller makes after an unanswered fence is harmless, and says nothing.
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :again)
+          assert_receive {:seal_result, :again, {:ok, 2, ^bytes}}, @fence_answer_ms
+        end)
+
+      refute log =~ "fenced at"
 
       assert {:error, {:sealed, 2}} = ReplicationServer.replicate(name, @segment, [name], 0, records(["late"]))
+    end
+
+    test "the first fence says which request closed it: a call, or a trim to a length" do
+      name = start_broker()
+      other = {elem(@segment, 0), 99}
+      assert {:ok, 2} = ReplicationServer.replicate(name, @segment, [name], 0, records(["a", "b", "c"]))
+      assert {:ok, 1} = ReplicationServer.replicate(name, other, [name], 0, records(["a", "b"]))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, 3, _bytes} = ReplicationServer.seal(name, @segment, 0)
+          assert {:ok, 1, _sizes, 1} = ReplicationServer.seal_at(name, other, 0, 1)
+        end)
+
+      assert log =~ "segment #{inspect(@segment)} fenced at 3 record(s), asked by #{inspect(node())} via seal\n"
+      assert log =~ "segment #{inspect(other)} fenced at 1 record(s), asked by #{inspect(node())} via seal_at"
     end
 
     test "answers a failed copy's storage error instead of a seal" do

@@ -162,6 +162,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
       {"PHASE2_WINDOW_S", nil},
       {"PHASE3_WINDOW_S", nil},
       {"PROGRESS_TIMEOUT_S", nil},
+      {"OUTAGE_SNAPSHOT_AFTER_S", nil},
+      {"CHAOS_KEEP_EVIDENCE", nil},
       {"COMPOSE_PROJECT_NAME", nil},
       {"MALACHI_RA_MACHINE_VERSION", nil},
       {"MALACHI_SEGMENT_PREALLOC_BYTES", nil},
@@ -241,6 +243,9 @@ defmodule Malachi.Test.UpgradeChaosCase do
   #                       {:apply_heal, ...} call timing out; old_membership_timeout / new_membership_timeout:
   #                       node 2's first log from that build carries the heal coordinator's :alive_members
   #                       call to the membership server timing out
+  #   STUB_FENCE          new / old: every log of node 1 from that build carries a heal pass reconciling a
+  #                       segment fenced but never recorded sealed (the same segment each time);
+  #                       seal_failed: every log of node 1 carries a roll's seal that failed to record
   #   STUB_CACHE_NOTE     what node 3's broker cache holds as the canary note (default nil)
   #   STUB_BUILD_FAILS    old or new: that image does not build
   #   STUB_SPLIT          refused: the reshard is refused
@@ -322,6 +327,11 @@ defmodule Malachi.Test.UpgradeChaosCase do
       exec)
         case "$*" in
           *"malachi.flag enable producer_streams"*) echo "cluster flag enabled: producer_streams" ;;
+          *"--sname chaossnap"*)
+            # The outage snapshot: what it asked is kept for the test to read, and it answers as a node would.
+            printf '%s\n' "$*" > "$STUB_LOG.snapshot.${2##*-}"
+            echo "alive_members: [{Malachi.LogMembership, :\"malachi@malachi${2##*-}\"}]"
+            echo "routes: {:ok, %{}}" ;;
           *"malachi.flag enable"*)
             if [ "$2" = malachi-cluster-3 ] && [ "${STUB_MIXED_FLAG:-}" != accepted ]; then
               echo "these nodes are not alive or do not support that flag: malachi@malachi1, malachi@malachi2. Upgrade them"
@@ -408,6 +418,16 @@ defmodule Malachi.Test.UpgradeChaosCase do
               echo "12:00:00.000 [error] GenServer #PID<0.2896.0> terminating"
               echo "** (stop) exited in: GenServer.call(Malachi.LogMembership, :alive_members, 5000)"
               echo "    ** (EXIT) time out"
+            fi ;;
+        esac
+        case "${STUB_FENCE:-}" in
+          new | old)
+            if [ "$2" = malachi-cluster-1 ] && [ "${running##*:}" = "$STUB_FENCE" ]; then
+              echo '12:00:00.000 [warning] reconciled 1 segment(s) whose store was fenced while the control plane still called them active: [{{"chaos_upgrade_p3", 0}, 4}]. Their ranges were refusing every write until now, so a fence'"'"'s seal failing to land is worth investigating upstream'
+            fi ;;
+          seal_failed)
+            if [ "$2" = malachi-cluster-1 ]; then
+              echo '12:00:00.000 [error] ❌ Segment {{"chaos_upgrade_p3", 0}, 4} was fenced but recording its seal failed: :timeout; the range takes no write until a heal pass reconciles it'
             fi ;;
         esac ;;
       run)

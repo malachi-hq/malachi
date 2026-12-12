@@ -104,6 +104,67 @@ defmodule Malachi.BrokerServerTest do
     end
   end
 
+  describe "a membership view below the replica floor" do
+    import ExUnit.CaptureLog
+
+    # Three replication servers, a factor of 3, and a membership view the test moves by hand.
+    defp three_with_view(directory, view) do
+      repls =
+        for n <- 1..3 do
+          dir = Path.join(directory, "repl#{n}")
+          {:ok, repl} = ReplicationServer.start_link(directory: dir)
+          on_exit(fn -> stop_quietly(repl) end)
+          repl
+        end
+
+      {:ok, live} = Agent.start_link(fn -> view.(repls) end)
+
+      server =
+        start(directory,
+          brokers: repls,
+          replication_factor: 3,
+          live_brokers: fn -> Agent.get(live, & &1) end,
+          brokers_refresh_interval: 3_600_000
+        )
+
+      {:ok, root} = BrokerServer.create_topic(server, "events", 4)
+      %{server: server, repls: repls, live: live, root: root}
+    end
+
+    defp refresh(%{server: server}) do
+      send(server, :refresh_brokers)
+      :sys.get_state(server)
+    end
+
+    test "refuses the range's first segment while the view holds one broker, and opens it once the view is back",
+         %{tmp_dir: directory} do
+      %{repls: [one | _] = repls, live: live} = cluster = three_with_view(directory, &Enum.take(&1, 1))
+
+      log = capture_log(fn -> refresh(cluster) end)
+      assert log =~ "fewer brokers than a new segment's floor of 2 replica(s)"
+      assert log =~ inspect([one])
+
+      assert {:error, :insufficient_replicas} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+
+      # the same view again says nothing more: the crossing was already reported
+      refute capture_log(fn -> refresh(cluster) end) =~ "floor"
+
+      Agent.update(live, fn _ -> repls end)
+      log = capture_log(fn -> refresh(cluster) end)
+      assert log =~ "is back at the floor of 2 replica(s)"
+
+      assert {:ok, _placements} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+      assert read_all(cluster.server, cluster.root) |> Enum.map(& &1.value) == ["a"]
+    end
+
+    test "a view with one broker of three out reports nothing and opens on the two left", %{tmp_dir: directory} do
+      cluster = three_with_view(directory, &Enum.take(&1, 2))
+
+      refute capture_log(fn -> refresh(cluster) end) =~ "floor"
+      assert {:ok, _placements} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+    end
+  end
+
   describe "durability" do
     test "records are durable on return: no explicit sync needed", %{tmp_dir: directory} do
       {server, root_id} = with_topic(directory)
@@ -535,6 +596,37 @@ defmodule Malachi.BrokerServerTest do
       assert elapsed_us < 500_000
     end
 
+    test "a roll says when its fence first goes and what it answered, and a resend says nothing", %{tmp_dir: directory} do
+      one_record = Record.encoded_size(record("v0", "k0"))
+      primary = start_unfenceable(:say_fence, fence: :hold)
+      {server, _root_id} = with_topic(directory, brokers: [primary], segment_max_bytes: one_record)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:ok, _} = BrokerServer.produce(server, "events", [record("v0", "k0")])
+          # held past a retry window, then the periodic pass sends the fence again
+          Process.sleep(1_100)
+          send(server, :reconcile)
+
+          wait_until!(fn ->
+            match?([%{fence_sends: 2}], Broker.due_rolls(:sys.get_state(server).broker))
+          end)
+
+          [roll] = Broker.due_rolls(:sys.get_state(server).broker)
+          send(server, {:seal_result, {:roll_fence, roll}, {:ok, 1, 7}})
+          wait_until!(fn -> Broker.due_rolls(:sys.get_state(server).broker) == [] end)
+          send(self(), {:sends, roll.fence_sends, roll.segment_id})
+        end)
+
+      assert_received {:sends, sends, segment_id}
+      assert length(Regex.scan(~r/roll of segment .*: fence sent to its primary/, log)) == 1
+      assert log =~ "roll of segment #{inspect(segment_id)}: fence sent to its primary #{inspect(primary)}"
+      assert log =~ "roll of segment #{inspect(segment_id)}: the fence answered 1 after #{sends} send(s)"
+      # and what the cache holds once the seal is recorded
+      assert log =~
+               ~r/roll of segment #{Regex.escape(inspect(segment_id))}: seal recorded through vnode \S+; the cache now says \{:sealed, 1\}/
+    end
+
     test "a failed fence holds nothing", %{tmp_dir: directory} do
       # A fence that answers with an error leaves the segment open, so a produce refused meanwhile was not
       # refused by it: nothing is held, and the roll stays owed.
@@ -680,7 +772,12 @@ defmodule Malachi.BrokerServerTest do
       replication = BrokerServer.replication_ref(server)
       [segment] = BrokerServer.metadata(server) |> Metadata.segments_of_range(root_id)
 
-      assert {:ok, _left, _right} = BrokerServer.split_range(server, root_id)
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:ok, _left, _right} = BrokerServer.split_range(server, root_id)
+        end)
+
+      assert log =~ "a split or merge fenced segment #{inspect(segment.id)} at 1 record(s)"
 
       # Fenced before either child existed: a node that has not seen the split can no longer get a
       # record into the parent, which is the write half of the split gap.

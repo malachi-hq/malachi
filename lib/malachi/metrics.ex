@@ -74,6 +74,19 @@ defmodule Malachi.Metrics do
     :ok
   end
 
+  @doc """
+  Increment the counter of new active segments a frontend refused to open because the membership view it
+  placed them by held fewer brokers than the replica floor (`Malachi.Broker.replica_floor/1`). Each one is a
+  produce answered `insufficient_replicas`, which stored nothing and is sent again by the client. A broker
+  can run where the metrics server does not (a peer node of the multinode tests): the refusal is then not
+  counted, rather than failing the produce over a counter.
+  """
+  def increment_segment_refused_insufficient_replicas do
+    key = :segment_refused_insufficient_replicas
+    if :ets.whereis(@metrics_table) != :undefined, do: :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
   # --- operation counters (fed by the telemetry -> metrics reporter, O4) ---
 
   @doc "Records `count` records and `bytes` value bytes produced (from the produce telemetry event)."
@@ -719,6 +732,9 @@ defmodule Malachi.Metrics do
       },
       connections: %{
         hand_off_failed: get_counter(:socket_hand_off_failed)
+      },
+      segments: %{
+        refused_insufficient_replicas: get_counter(:segment_refused_insufficient_replicas)
       },
       security: %{
         failed_auth_attempts: get_counter(:failed_auth_attempts),

@@ -1681,8 +1681,12 @@ defmodule ChaosChecker do
 
   Every `:progress_ms` (#{@progress_ms} unless given), and once at the end, it hands `:report` (`IO.puts/1`
   unless given) a `PRODUCE` line: the values handed out and acknowledged so far, those waiting to be sent
-  again, and what routing did (`Malachi.Loadtest.Producer.stats/1`), so a drill whose acknowledgements
-  stopped shows when and how.
+  again, what routing did (`Malachi.Loadtest.Producer.stats/1`, counted from the start), the records
+  refused since the last line by reason (`refused=`, the reason the broker or the client named) and in all
+  (`refused_total=`), and the wall clock in epoch seconds (`at_epoch=`), so a drill whose acknowledgements
+  stopped shows when and how, against the drill's own epoch stamps. The last line also carries when the
+  window began (`started_epoch=`) and when it was due to end (`deadline_epoch=`), both in epoch seconds
+  and taken once at the start, so a drill can tell whether a wait of its own fell inside the window.
   """
   @spec produce_window(Router.t(), String.t(), integer(), (String.t() -> any()), keyword()) :: non_neg_integer()
   def produce_window(router, topic, deadline, acked, opts \\ []) do
@@ -1691,6 +1695,18 @@ defmodule ChaosChecker do
     producer = Producer.new(router, @conn_opts, max_inflight: @inflight, label: "malachi-chaos-checker")
     # the first value is due at once (monotonic time can be negative, so not at 0)
     now = System.monotonic_time(:millisecond)
+    # the window's ends in wall-clock seconds, converted once with a single rounding: the OS clock read
+    # first, so the deadline it gives is never later than the monotonic one the loop stops at
+    os = System.os_time()
+    mono = System.monotonic_time()
+    started_epoch = System.convert_time_unit(os, :native, :second)
+
+    deadline_epoch =
+      System.convert_time_unit(
+        os + (System.convert_time_unit(deadline, :millisecond, :native) - mono),
+        :native,
+        :second
+      )
 
     state = %{
       producer: producer,
@@ -1704,24 +1720,34 @@ defmodule ChaosChecker do
       started: now,
       next_report: now + progress_ms,
       progress_ms: progress_ms,
-      report: report
+      report: report,
+      refused: %{},
+      refused_total: 0
     }
 
     state = produce_loop(state)
     {producer, events, _idle_or_timeout} = Producer.await(state.producer, @final_acks_ms)
     state = take_events(%{state | producer: producer}, events)
-    report_progress(state, System.monotonic_time(:millisecond))
+
+    report_progress(
+      state,
+      System.monotonic_time(:millisecond),
+      " started_epoch=#{started_epoch} deadline_epoch=#{deadline_epoch}"
+    )
+
     Producer.close(producer)
     state.next - 1
   end
 
-  defp report_progress(state, now) do
+  defp report_progress(state, now, tail \\ "") do
     state.report.(
       "PRODUCE t=#{div(now - state.started, 1000)}s handed=#{state.next - 1} acked=#{state.acked_count} " <>
-        "resend=#{length(state.pending)} routing=#{inspect(Producer.stats(state.producer))}"
+        "resend=#{length(state.pending)} routing=#{inspect(Producer.stats(state.producer))} " <>
+        "refused=#{inspect(state.refused)} refused_total=#{state.refused_total} " <>
+        "at_epoch=#{System.os_time(:second)}" <> tail
     )
 
-    %{state | next_report: now + state.progress_ms}
+    %{state | next_report: now + state.progress_ms, refused: %{}}
   end
 
   defp produce_loop(state) do
@@ -1777,8 +1803,16 @@ defmodule ChaosChecker do
         Enum.each(entries, fn {value, _record} -> state.acked.(value) end)
         %{state | acked_count: state.acked_count + length(entries)}
 
-      {:failed, entries, _reason}, state ->
-        %{state | pending: entries ++ state.pending}
+      # Refused, or in flight on a dropped connection: sent again, and counted by the reason it came with.
+      {:failed, entries, reason}, state ->
+        n = length(entries)
+
+        %{
+          state
+          | pending: entries ++ state.pending,
+            refused: Map.update(state.refused, reason, n, &(&1 + n)),
+            refused_total: state.refused_total + n
+        }
     end)
   end
 

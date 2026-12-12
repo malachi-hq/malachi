@@ -50,6 +50,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.RebalanceCoordinator
   alias Malachi.Cluster.ReplicatedDSRSM
+  alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.ReshardCoordinator
   alias Malachi.Cluster.RetentionCoordinator
   alias Malachi.Cluster.RingBoot
@@ -497,6 +498,8 @@ defmodule Malachi.Application do
         [
           ring_reconciler_child(nodes),
           membership_child(nodes, topology),
+          # Says what held the membership server up, from the VM's own system monitor.
+          Malachi.Cluster.MembershipStallMonitor,
           replication_child(),
           skip_reporter_child(Malachi.LogBroker),
           log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)
@@ -1372,7 +1375,12 @@ defmodule Malachi.Application do
       metadata_source: metadata_source,
       apply_command: fn command -> BrokerServer.apply_heal(Malachi.LogBroker, [command]) end,
       replication_factor: replication_factor(),
+      # The same floor the broker refuses to open an active segment below (`Malachi.Broker.replica_floor/1`),
+      # over the same configured brokers, so a segment opened below it anyway is sealed by the next pass.
+      replica_floor: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes()))),
       leader?: leader?,
+      # What a pass compares its live set with to tell it runs during an outage, when it logs what it did.
+      expected_brokers: fn -> live_replication_refs(for n <- configured_nodes(), do: {Malachi.LogMembership, n}) end,
       # A healed replica set spreads over the attribute its topic's placement uses, the same settings the
       # broker places a new segment with (`data_plane_opts/2`). The attributes are read only by a pass that
       # has a segment to heal under a spread. :min_domains is never a refusal here: healing prioritises
@@ -2027,7 +2035,7 @@ defmodule Malachi.Application do
 
   # A single vnode's heal coordinator (per-vnode analogue of healer_child/0).
   defp heal_vnode_child(vnode_id) do
-    opts = heal_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
+    opts = [label: inspect(vnode_id)] ++ heal_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogHealer, start: {HealCoordinator, :start_link, [opts]}}
   end
 
