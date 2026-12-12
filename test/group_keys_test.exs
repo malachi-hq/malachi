@@ -121,6 +121,16 @@ defmodule Malachi.GroupKeysTest do
     position_at(position, ctx.topic, range)
   end
 
+  test "a join under a group or a member name that is not a name is refused, and registers no one", ctx do
+    for bad <- ["", <<0xFF>>, "a\nb", String.duplicate("g", 256)] do
+      assert join(%{ctx | group: bad}, "m1") == {:error, "invalid_group"}
+      assert join(ctx, bad) == {:error, "invalid_member"}
+    end
+
+    assert {:ok, %{ranges: ranges}} = join(ctx, "membro um")
+    assert Enum.sort(ranges) == Enum.sort(ctx.ranges)
+  end
+
   test "a request without its topic, group or member is malformed_request, and the group goes on", ctx do
     coordinator = Process.whereis(Malachi.LogGroupCoordinator)
     {:ok, _assignment} = join(ctx, "m1")

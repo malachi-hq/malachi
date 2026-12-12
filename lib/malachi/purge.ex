@@ -42,7 +42,7 @@ defmodule Malachi.Purge do
   ## What is checked before anything is written
 
   The request (`Malachi.Purge.Request`), the topic (`Malachi.AdminCall.check_topic/1`) and the point (a
-  group name of at most 255 bytes of `Malachi.Purge.Request.safe_text?/1` text, a position token of at most
+  group name `Malachi.AdminCall.name?/1` takes, a position token of at most
   1024 bytes) are checked before any audit entry or log line is written. A request that is not valid is
   refused with no request recorded. A valid request is recorded even when its topic or point is refused,
   and the refusal carries its id. A refused field is recorded by its size only, never by its bytes, and a
@@ -95,7 +95,6 @@ defmodule Malachi.Purge do
   alias Malachi.Metadata
   alias Malachi.Purge.Request
 
-  @max_group_bytes 255
   @max_token_bytes 1024
 
   @typedoc "Each range's logical start before and after the purge."
@@ -331,7 +330,7 @@ defmodule Malachi.Purge do
   def reason_string(:invalid_purge_point),
     do:
       "invalid_purge_point: give exactly one point: a time of at least 0, a position token of 1 to " <>
-        "#{@max_token_bytes} bytes, or a consumer group name of 1 to #{@max_group_bytes} bytes of UTF-8 text " <>
+        "#{@max_token_bytes} bytes, or a consumer group name of 1 to #{AdminCall.max_name_bytes()} bytes of UTF-8 text " <>
         "without control, format, line separator or paragraph separator characters; a group whose name is outside that can still be " <>
         "purged by time or by position"
 
@@ -369,8 +368,8 @@ defmodule Malachi.Purge do
   defp check_point({:before, time_ms}) when is_integer(time_ms) and time_ms >= 0, do: :ok
   defp check_point({:position, token}) when is_binary(token) and byte_size(token) in 1..@max_token_bytes, do: :ok
 
-  defp check_point({:group, group}) when is_binary(group) and byte_size(group) in 1..@max_group_bytes,
-    do: if(Request.safe_text?(group), do: :ok, else: {:error, :invalid_purge_point})
+  defp check_point({:group, group}),
+    do: if(AdminCall.name?(group), do: :ok, else: {:error, :invalid_purge_point})
 
   defp check_point(_point), do: {:error, :invalid_purge_point}
 

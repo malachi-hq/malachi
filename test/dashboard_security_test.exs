@@ -1170,6 +1170,32 @@ defmodule Malachi.DashboardSecurityTest do
       assert {:ok, _token} = Malachi.Auth.authenticate(username, "Dash-Pass-123", {127, 0, 0, 1})
     end
 
+    test "a username or a password that is not a string, or a username that is not a name, is a 400",
+         %{admin_token: token} do
+      auth = Process.whereis(Malachi.Auth)
+      username = "dashbad_#{System.unique_integer([:positive])}"
+
+      refused =
+        for(bad <- [nil, 42, true, ["p"], %{"p" => 1}], do: {:POST, "/users", %{username: username, password: bad}}) ++
+          for(bad <- [nil, 42, ["u"], "", "a\nb"], do: {:POST, "/users", %{username: bad, password: "Dash-Pass-123"}}) ++
+          for bad <- [nil, 42, ["p"]], do: {:PUT, "/users/app/password", %{password: bad}}
+
+      for {method, path, body} <- refused do
+        {:ok, socket} = DashboardHelper.connect()
+
+        {:ok, response} =
+          DashboardHelper.authenticated_request(socket, method, path, token, body: Jason.encode!(body))
+
+        :gen_tcp.close(socket)
+        assert status_code(response) == 400, inspect({method, path, body})
+        assert response =~ "errors.http.invalid_request"
+      end
+
+      assert Process.whereis(Malachi.Auth) == auth
+      assert {:error, :user_not_found} = UserStore.get_user(username)
+      assert {:ok, _token} = Malachi.Auth.authenticate("app", "app123", {127, 0, 0, 1})
+    end
+
     test "admin rotates a password: the new one works, the old does not", %{admin_token: token} do
       username = "dashpw_#{System.unique_integer([:positive])}"
       on_exit(fn -> Malachi.Auth.remove_user(username) end)

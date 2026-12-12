@@ -146,6 +146,28 @@ defmodule Malachi.AdminCall do
   def safe_text?(text) when is_binary(text),
     do: String.valid?(text) and not Regex.match?(~r/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u, text)
 
+  # The longest name `name?/1` takes.
+  @max_name_bytes 255
+
+  @doc "The longest name `name?/1` takes, in bytes."
+  @spec max_name_bytes() :: pos_integer()
+  def max_name_bytes, do: @max_name_bytes
+
+  @doc """
+  Whether `name` can name something a client creates and an operator reads (a user, a consumer group, a
+  member): 1 to 255 bytes of `safe_text?/1` text, which every surface can print and a JSON body can carry.
+
+      iex> Malachi.AdminCall.name?("billing team")
+      true
+      iex> Malachi.AdminCall.name?("")
+      false
+      iex> Malachi.AdminCall.name?(<<0xFF>>)
+      false
+  """
+  @spec name?(term()) :: boolean()
+  def name?(name) when is_binary(name) and byte_size(name) in 1..@max_name_bytes//1, do: safe_text?(name)
+  def name?(_name), do: false
+
   @doc "Logs the I18n line `key` for a request that succeeded; a refusal is in the audit log and the reply."
   @spec log(result, atom(), keyword()) :: :ok
   def log({:error, _reason}, _key, _bindings), do: :ok

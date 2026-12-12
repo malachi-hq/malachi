@@ -5,6 +5,7 @@ defmodule Malachi.Auth do
   """
   use GenServer
   require Logger
+  alias Malachi.AdminCall
   alias Malachi.Auth.AclRegistry
   alias Malachi.Auth.AclStore
   alias Malachi.Auth.Authorization
@@ -163,11 +164,15 @@ defmodule Malachi.Auth do
   Adds a new user with wire `permissions` (`:admin`, `:produce`, `:consume`) and an optional console
   `role` (`Malachi.Auth.ConsoleRole`). Returns `:ok`, `{:error, :user_exists}`, `{:error, :invalid_role}`,
   a version refusal (`Malachi.Cluster.MachineVersion.refusal?/1`) when a role is given on a cluster still
-  below machine version 5, or `{:error, :persist_failed}`.
+  below machine version 5, or `{:error, :persist_failed}`. A username `Malachi.AdminCall.name?/1` does not
+  take, or a password that is not a string, is `{:error, :invalid_request}`: checked here, in the caller, so
+  no surface that takes them from a client has to.
   """
   @spec add_user(String.t(), String.t(), [atom()], ConsoleRole.t() | nil) :: :ok | {:error, term()}
   def add_user(username, password, permissions \\ [:produce, :consume], role \\ nil) do
-    GenServer.call(__MODULE__, {:add_user, username, password, permissions, role})
+    if AdminCall.name?(username) and is_binary(password),
+      do: GenServer.call(__MODULE__, {:add_user, username, password, permissions, role}),
+      else: {:error, :invalid_request}
   end
 
   @doc """
@@ -192,11 +197,13 @@ defmodule Malachi.Auth do
   end
 
   @doc """
-  Changes user password.
+  Changes user password. A username or a password that is not a string is `{:error, :invalid_request}`.
   """
-  def change_password(username, new_password) do
-    GenServer.call(__MODULE__, {:change_password, username, new_password})
-  end
+  @spec change_password(String.t(), String.t()) :: :ok | {:error, term()}
+  def change_password(username, new_password) when is_binary(username) and is_binary(new_password),
+    do: GenServer.call(__MODULE__, {:change_password, username, new_password})
+
+  def change_password(_username, _new_password), do: {:error, :invalid_request}
 
   @doc """
   Lists all users (without passwords).
@@ -207,11 +214,14 @@ defmodule Malachi.Auth do
 
   @doc """
   Grants `username` a per-topic ACL: `operation` (`:produce`/`:consume`) on `pattern` (an exact topic, or a
-  `*`-suffixed prefix like `\"orders.*\"`). Returns `:ok`, or `{:error, :invalid_acl}` for a bad operation/pattern.
+  `*`-suffixed prefix like `\"orders.*\"`). Returns `:ok`, or `{:error, :invalid_acl}` for a bad
+  operation, or a pattern that is not text (`Malachi.AdminCall.name?/1`).
   """
   @spec grant_acl(String.t(), atom(), String.t()) :: :ok | {:error, term()}
   def grant_acl(username, operation, pattern) when operation in @acl_operations and is_binary(pattern) do
-    AclStore.grant(username, operation, AclRegistry.parse_resource(pattern))
+    if AdminCall.name?(pattern),
+      do: AclStore.grant(username, operation, AclRegistry.parse_resource(pattern)),
+      else: {:error, :invalid_acl}
   end
 
   def grant_acl(_username, _operation, _pattern), do: {:error, :invalid_acl}

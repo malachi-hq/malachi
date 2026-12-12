@@ -396,7 +396,7 @@ The readers:
   counted once, however often a group re-reads it before committing. `reader` says which kind of reader
   it was: `group` names it in `group`, `none` is a fetch outside a group and `other` a group folded by
   the label cap, both with an empty `group`. Nothing reserves a group name, so `reader` is what keeps a
-  group that calls itself `__other__` or `""` apart from those two buckets. **`origin="cursor"` is the
+  group that calls itself `__other__` apart from those two buckets. **`origin="cursor"` is the
   one to alert on**: a group that held a position and fell behind retention. `origin="start"` is a
   reader that had no position, a new group or a range's children after a split, which start over the
   range's history; retention reaching them is expected.

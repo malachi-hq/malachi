@@ -1301,6 +1301,10 @@ valid:    orders   user.events   app-logs_v2   api.v1.payments
 invalid:  "my topic" (space)   api/v1/events (slash)   user:session (colon)   ""   .   ..
 ```
 
+**Names of users, groups and members**: 1 to 255 bytes of UTF-8 text with no control, format, line separator
+or paragraph separator character (spaces are fine). `create_user` answers `invalid_request` to any other, and
+`join_group` answers `invalid_group` or `invalid_member`.
+
 **Frame size**. The binary protocol rejects a frame whose declared length exceeds `:max_frame_size`
 (application config, default 16 MiB) **at the 4-byte length prefix**, before the body is buffered, so a
 hostile length prefix cannot exhaust memory.
