@@ -3,6 +3,113 @@
 Every release of Malachi, newest first. The release workflow writes each section from
 `scripts/release-notes.sh --changes-only` in the commit that bumps the version.
 
+## v0.29.2 (2026-12-13)
+
+### Upgrading
+
+A node with a sharded control plane now refuses to start (exit 78) when `MALACHI_LEASE_DURATION_MS`, `MALACHI_LEASE_RENEW_DEADLINE_MS` and `MALACHI_LEASE_RETRY_PERIOD_MS` do not satisfy duration > renew deadline > retry period > 0, and warns when the gap between the duration and the renew deadline is under 5000 ms. The defaults (15000, 10000, 2000) pass. Stopping a node can take up to 8 s longer while the lease holder finishes a renewal and hands the lease back; keep the termination grace period above the drain window plus that.
+
+(#437)
+
+A script that logged in with `POST /login` and read the token from the body moves to `POST /token`, same JSON body (`{"username": ..., "password": ...}`), same answer. The repository's scripts (the Prometheus token sidecar, metrics scrape, chaos checker, upgrade drill, dashboard benchmark) already did, and the drills fall back to `/login` against an older node.
+
+A client whose first frame is over 64 KiB (a very large JWT, say) gets `frame_too_large` at the handshake; raise `MALACHI_MAX_AUTH_FRAME_SIZE` for it. A client that took longer than `MALACHI_AUTH_TIMEOUT_MS` to send its whole auth frame, in however many reads, is now disconnected.
+
+(#452)
+
+- **`GET /api/v1/ring/vnodes`** gains `seed_nodes` (the nodes each vnode was first formed on) and `formed`
+  (whether the ring marks it as formed). `nodes` stays as a copy of `seed_nodes` and is deprecated: read
+  `seed_nodes` instead. `mix malachi.ring` and the console label the list as the seed and show the mark.
+- **Durable per-vnode marks.** The ring now records which vnodes are known to be formed. The lease
+  holder's split coordinator writes them on its own tick (no shorter than a broker's reconcile deadline),
+  in one ring publication per batch, and a split marks the vnode it forms. A ring written by an earlier
+  release has no marks at all and counts **every** vnode on it as formed (that release formed them all at
+  boot), so a full restart after the upgrade never forms a vnode an earlier rebalance moved off its seed.
+  The cost: a vnode on such a ring that was never formed stays unavailable, as a marked one does.
+- **The rebalance skips unmarked vnodes.** The plan (operator commit and `AutoRebalancer`) leaves out every
+  vnode the ring does not mark yet, and moves nothing at all when the marks cannot be read. With
+  `max_skew`, the plan still assumes the skipped vnode moved, so the real load can exceed the skew until it
+  is marked.
+- **A new cluster waits for every configured node.** A vnode not marked yet is formed only when every node
+  that could hold it (its seed, the configured nodes and every node of the membership view, in any status)
+  answered the registration probe and none registers a member of it. A new cluster therefore forms nothing
+  until all configured nodes answer; before, the lowest live node formed at once.
+- **A dead node left in the view blocks unmarked vnodes** the same way: its silence never counts as "no
+  member". A marked vnode is never formed again by the boot pass.
+- **`CoordinatorRouter.owns?/1` is local**: in sharded mode a node owns a topic's coordination only when its
+  own ra leaderboard says it leads the vnode. Unchanged with no topology (always true) and for the single
+  Raft group control plane.
+- **With `MALACHI_AUTO_REBALANCE=true`**, upgrade in this order (it is only read at boot, and an old lease
+  holder moves vnodes when a node stays out for 3 x 30 s):
+  1. Rolling restart **on the old release** with `MALACHI_AUTO_REBALANCE=false`, each node back in under
+     90 s (`MALACHI_AUTO_REBALANCE_STABILIZATION` x interval).
+  2. Rolling upgrade, with no split and no manual rebalance.
+  3. Wait until `mix malachi.ring` shows the marks.
+  4. Rolling restart with `MALACHI_AUTO_REBALANCE=true`.
+  5. Check the marks before any full restart.
+
+  With auto-rebalance off (the default), only steps 2, 3 and 5 apply.
+- **Nodes still on v0.29.1 count as silent** during the rolling upgrade: they lack the registration read, so
+  until every node runs this release no unmarked vnode is formed and no pending split forms its new vnode.
+  This is the safe side. **No split or rebalance until every node runs this release**: a node still on
+  the old release that orchestrates the boot pass forms every vnode that does not answer ready over its
+  seed, marked or not, so no marked vnode may have left its seed while such a node can run it.
+- **Known limitation**: a never-formed vnode stuck behind an orphan registration (left by a timed-out
+  `start_cluster`), and a new cluster with a configured node that never answers, have no way out in this
+  release. The probe logs name the vnode, the node and the registration. Deleting a registration by hand
+  (`force_delete_server`) is not supported: a registration may belong to a real member with data. A
+  guarded operator command is a follow-up. The same holds for a pending split whose new vnode cannot come up
+  (a registered member that does not restart, registrations left in a minority, or a seed node of the new
+  vnode that stays silent while none registers it, since a silent node may hold a member topics already
+  moved to): it stays pending with a warning, and new splits are refused until it is resolved. The
+  guarded way out is tracked in #460.
+- **Measurement pending**: the number of hops a node that hosts no member of a vnode pays to reach it
+  (live seed, then every alive node in order, each non-member a `noproc` round trip) is not measured yet.
+
+(#458)
+
+- `create_user` answers `invalid_request`, and `join_group` answers `invalid_group` or `invalid_member`, to a name that is not 1 to 255 bytes of UTF-8 text with no control, format or separator character. A group that already exists keeps its name; a member under such a name picks another.
+- `create_topic` answers `invalid_topic_name` to a new topic with a name over 200 bytes; one that exists answers `already_exists`. A name over 255 bytes is refused without asking the control plane, even if an empty topic has it.
+- The control plane's machine version goes from 12 to 13. After an upgrade to it is finalized, a node cannot go back to v0.29.1 or earlier. Pin `MALACHI_RA_MACHINE_VERSION=12` while rolling out, as the operations guide says, and finalize before resharding: until then a vnode split completes as it did before, with a warning.
+- During a vnode split, a create, a group join or a position commit for a topic of the moving arc answers `migrating` on a node that does not have the new ring yet. Retry it. The Node consumers retry a join and leave a refused commit to the next one; no bundled client retries a create.
+- `delete_user`, `grant_acl`, `revoke_acl` and `list_acls` answer `malformed_request` to an absent username.
+- The dashboard's `/users/:username` routes percent-decode the username: a name with a literal `%` is sent as `%25`.
+- The generated and example options files for TLS distribution offer TLS 1.3 only. Nodes with the old file and the new one connect to each other, so your own file can change at any time.
+
+(#463)
+
+### Fixes
+
+- close socket on failed hand off (#435)
+- lease holder release and timing check (#437)
+- rebalance join as promotable voter (#438)
+- dashboard curl broken pipe (#443)
+- flush window property first bucket (#447)
+- preflight security headers (#446)
+- start counted members and clean orphans (#449)
+- split stops when its lease is lost (#455)
+- **cluster:** ring placements as seed (#458)
+- upgrade unpin node3 outage (#457)
+- record header fields are never null (#463)
+
+### Documentation
+
+- **blog:** v0.29.1 release post (#424)
+- **kit:** center the LinkedIn cover (#426)
+- **release:** Elixir Forum releases go to News & Updates (#427)
+
+### Other
+
+- release: v0.29.2 (#462)
+- deps npm site checks 2026 12 05 (#434)
+- deps hex 2026 12 05 (#436)
+- deps terraform oci 2026 12 05 (#444)
+- deps actions 2026 12 05 (#445)
+- deps hex auth 2026 12 05 (#448)
+- deps ra 2026 12 05 (#451)
+- cluster container pentest (#452)
+- deps docker alpine 2026 12 09 (#454)
+
 ## v0.29.1 (2026-12-04)
 
 ### Fixes
