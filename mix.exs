@@ -49,9 +49,10 @@ defmodule Malachi.MixProject do
       # `Mix.Tasks.*` admin tasks (Mix.Task/Mix.shell/Mix.raise), `:ex_unit` by the helpers under
       # `test/support`, which are compiled in the test environment and analysed there, and `:earmark_parser`
       # (a dev and test dependency, `runtime: false`) by the blog's Malachi.Site.Markdown (#373), and `:yamerl`
-      # (reached through mix_audit's yaml_elixir) by the workflow reader in test/support/workflow_text.ex (#390).
+      # (reached through mix_audit's yaml_elixir) by the workflow reader in test/support/workflow_text.ex (#390),
+      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex.
       # Without them every such call is reported as an unknown function.
-      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl]]
+      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data]]
     ]
   end
 
@@ -353,7 +354,7 @@ defmodule Malachi.MixProject do
       {:argon2_elixir, "~> 4.1.3"},
       # JWT/JWS validation for the OIDC auth provider. Built on erlang-jose; handles the algorithm
       # pitfalls (alg:none, RS256/HS256 confusion) that hand-rolled JWT verification gets wrong.
-      {:joken, "~> 2.7.0"},
+      {:joken, "~> 2.8.0"},
       {:inet_cidr, "~> 1.0.9"},
       # Observability: emit telemetry events on the hot paths (produce/consume/auth/replication).
       {:telemetry, "~> 1.3"},
@@ -372,16 +373,16 @@ defmodule Malachi.MixProject do
       {:opentelemetry_exporter, "~> 1.8"},
       {:opentelemetry, "~> 1.5"},
       # Raft (RabbitMQ's): replicates the Metadata state machine (DS-RSM vnodes)
-      {:ra, "~> 3.1"},
+      {:ra, "~> 3.3"},
       # Automatic node discovery + connection (Erlang distribution) for a multi-node deploy; opt-in via
       # MALACHI_CLUSTER_STRATEGY (gossip/kubernetes/epmd). Absent => single-node, no distribution.
-      {:libcluster, "~> 3.5"},
+      {:libcluster, "~> 3.6.1"},
       # HTTP server for the operator console (Malachi.Console.Endpoint). The legacy dashboard parses
       # HTTP by hand on :gen_tcp and closes the socket after every response; a bundled single page
       # application needs keep alive, conditional requests and content negotiation, which Bandit and
       # Plug provide with bounded, configurable parsing. Pinned to patch level because this is the
       # first dependency that parses bytes straight off an untrusted socket.
-      {:bandit, "~> 1.14.1"},
+      {:bandit, "~> 1.15.0"},
       {:plug, "~> 1.20.3"},
 
       # Development and test dependencies - PINNED to patch-level
@@ -395,7 +396,7 @@ defmodule Malachi.MixProject do
       {:earmark_parser, "~> 1.4.46", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.18.5", only: :test},
       {:mix_audit, "~> 2.1.5", only: [:dev, :test], runtime: false},
-      {:sobelow, "~> 0.18.1", only: [:dev, :test], runtime: false},
+      {:sobelow, "~> 0.19.0", only: [:dev, :test], runtime: false},
       {:benchee, "~> 1.5.0", only: :dev, runtime: false},
       {:benchee_html, "~> 1.0", only: :dev, runtime: false},
       {:stream_data, "~> 1.1", only: [:dev, :test], runtime: false}

@@ -37,6 +37,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.LeaseMachine
   alias Malachi.Cluster.LeaseReconciler
   alias Malachi.Cluster.LeaseServer
+  alias Malachi.Cluster.LeaseWork
   alias Malachi.Cluster.MemberIncarnation
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
@@ -49,6 +50,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.RebalanceCoordinator
   alias Malachi.Cluster.ReplicatedDSRSM
+  alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.ReshardCoordinator
   alias Malachi.Cluster.RetentionCoordinator
   alias Malachi.Cluster.RingBoot
@@ -60,6 +62,12 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Topology
   alias Malachi.Cluster.TopologyPublisher
   alias Malachi.Cluster.VnodeCoordinatorManager
+  alias Malachi.Cluster.VnodeLocation
+  alias Malachi.Cluster.VnodeMember
+  alias Malachi.Cluster.VnodeMemberRepair
+  alias Malachi.Cluster.VnodeRegistrations
+  alias Malachi.Cluster.VnodeStraySweeper
+  alias Malachi.Config
   alias Malachi.Console.Endpoint
   alias Malachi.Console.HeaderDeadline
   alias Malachi.Consumer.CoordinatorRouter
@@ -71,6 +79,7 @@ defmodule Malachi.Application do
   alias Malachi.Retention.Orphans
   alias Malachi.Retention.OrphanSweeper
   alias Malachi.Retention.SkipReporter
+  alias Malachi.Routing
   alias Malachi.StartupRefusal
   alias Malachi.Storage.DataDirGuard
   alias Malachi.Storage.FormatMarker
@@ -490,9 +499,11 @@ defmodule Malachi.Application do
         [
           ring_reconciler_child(nodes),
           membership_child(nodes, topology),
+          # Says what held the membership server up, from the VM's own system monitor.
+          Malachi.Cluster.MembershipStallMonitor,
           replication_child(),
           skip_reporter_child(Malachi.LogBroker),
-          log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes)
+          log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)
         ] ++
           metadata_version_watcher_children(cluster, vnodes) ++
           scrubber_children() ++ orphan_sweeper_children(cluster, nodes, vnodes)
@@ -668,14 +679,46 @@ defmodule Malachi.Application do
 
   defp rebalance_children(nodes, _vnodes) do
     _ = LeaseServer.start(@log_lease, nodes)
+    # before the coordinators start: their work under the lease is what holds the lease back on shutdown
+    _ = LeaseWork.init()
 
     [
       lease_reconciler_child(nodes),
       lease_holder_child(),
       rebalance_coordinator_child(nodes),
       split_coordinator_child(nodes),
-      reshard_coordinator_child()
+      reshard_coordinator_child(),
+      vnode_member_repair_child(),
+      vnode_stray_sweeper_child(nodes)
     ] ++ auto_rebalancer_children()
+  end
+
+  # Repairs, on the lease holder, the counted vnode members whose server is not the one their group
+  # expects, through the rebalance coordinator, which it must follow in the list.
+  defp vnode_member_repair_child do
+    opts = [
+      name: Malachi.LogVnodeMemberRepair,
+      repair_fun: fn -> RebalanceCoordinator.repair(@log_rebalance_coordinator) end,
+      leader?: fn -> LeaseHolder.leader?(@log_lease_holder) end,
+      interval: Application.get_env(:malachi, :vnode_member_repair_interval_ms, 10_000)
+    ]
+
+    %{id: Malachi.LogVnodeMemberRepair, start: {VnodeMemberRepair, :start_link, [opts]}}
+  end
+
+  # Clears, on this node, the vnode servers running outside their group and the directories of uids ra
+  # replaced. The group reads go through every configured node.
+  defp vnode_stray_sweeper_child(nodes) do
+    opts = [
+      name: Malachi.LogVnodeStraySweeper,
+      vnodes: fn -> Enum.map(current_vnode_configs(), fn {vnode_id, _token} -> vnode_id end) end,
+      peers: fn -> nodes end,
+      enabled?: fn -> Application.get_env(:malachi, :vnode_stray_sweep_enabled, true) end,
+      interval: Application.get_env(:malachi, :vnode_stray_sweep_interval_ms, 60_000),
+      min_dir_age_ms: Application.get_env(:malachi, :vnode_stray_dir_min_age_ms, 600_000)
+    ]
+
+    %{id: Malachi.LogVnodeStraySweeper, start: {VnodeStraySweeper, :start_link, [opts]}}
   end
 
   # The vnode-split coordinator (operator-driven, lease-gated): only the lease holder splits, one at a time.
@@ -687,7 +730,11 @@ defmodule Malachi.Application do
       # persist-then-gossip: the ring is recorded durably before it is disseminated, so a reshard
       # survives a full-cluster restart (issue #32)
       publish: TopologyPublisher.seam({@log_ring, RaCluster.member_node(nodes)}, Malachi.LogMembership),
-      lease: fn -> LeaseHolder.lease(@log_lease_holder) end
+      # the deadline, not just the token: the migration is not fenced by a store, so it stops in time
+      lease: fn -> LeaseHolder.lease_deadline(@log_lease_holder) end,
+      # one ring publication per tick at most, and never more often than a broker's reconcile can finish:
+      # each one makes every broker drop its reconcile in flight
+      mark_interval_ms: Malachi.BrokerServer.default_reconcile_deadline_ms()
     ]
 
     %{id: Malachi.LogSplitCoordinator, start: {SplitCoordinator, :start_link, [opts]}}
@@ -735,9 +782,9 @@ defmodule Malachi.Application do
   # `{:ok, nil}` (no topology published yet) is deliberately distinct from `:error` (could not be read):
   # a cluster genuinely has no ring before one is published, and a caller must be able to tell the two
   # apart before it acts on an absence.
-  @spec current_topology() :: {:ok, RingTopology.t() | nil} | :error
-  defp current_topology do
-    {:ok, MembershipServer.topology(Malachi.LogMembership, @topology_read_timeout_ms)}
+  @spec current_topology(GenServer.server()) :: {:ok, RingTopology.t() | nil} | :error
+  defp current_topology(membership \\ Malachi.LogMembership) do
+    {:ok, MembershipServer.topology(membership, @topology_read_timeout_ms)}
   catch
     # a membership that is not running, is restarting, or is too busy to answer in time
     :exit, _reason -> :error
@@ -801,27 +848,155 @@ defmodule Malachi.Application do
     %{id: Malachi.LogLeaseReconciler, start: {LeaseReconciler, :start_link, [opts]}}
   end
 
-  defp lease_holder_child do
+  @doc """
+  The rebalancing lease's timings, from `:lease_duration_ms`, `:lease_renew_deadline_ms` and
+  `:lease_retry_period_ms`, each falling back to `Malachi.Config.default_lease_timings/0`, and checked by
+  `Malachi.Config.lease_timings/3`, which raises on timings that break
+  `duration > renew deadline > retry period > 0`.
+
+  The one place the lease timings are read: anything that must stay inside the lease's margins (the
+  holder here, a rebalance step's deadline) reads them through this, never from the config on its own.
+  Logs nothing, so it can be called at any time.
+  """
+  @spec lease_timings() :: %{
+          duration_ms: pos_integer(),
+          renew_deadline_ms: pos_integer(),
+          retry_period_ms: pos_integer()
+        }
+  def lease_timings do
+    defaults = Config.default_lease_timings()
+
+    Config.lease_timings(
+      Application.get_env(:malachi, :lease_duration_ms, defaults.duration_ms),
+      Application.get_env(:malachi, :lease_renew_deadline_ms, defaults.renew_deadline_ms),
+      Application.get_env(:malachi, :lease_retry_period_ms, defaults.retry_period_ms)
+    )
+  end
+
+  @doc """
+  Warns, once at boot, when the gap between the lease's duration and its renew deadline is shorter than
+  one rebalance membership request (`Malachi.Cluster.Rebalance.membership_timeout_ms/0`), and answers
+  `:warned`; answers `:ok` otherwise.
+
+  That gap is all the time a join or leave sent just before the renew deadline has to land in before the
+  store can grant the lease to another node. `lease_timings/0` refuses a gap of zero or less; a gap that
+  is merely short is legal and still worth a line.
+  """
+  @spec warn_short_lease_margin(%{duration_ms: pos_integer(), renew_deadline_ms: pos_integer()}) :: :warned | :ok
+  def warn_short_lease_margin(%{duration_ms: duration, renew_deadline_ms: renew_deadline}) do
+    margin = duration - renew_deadline
+    request = Rebalance.membership_timeout_ms()
+
+    if margin < request do
+      Logger.warning(
+        I18n.t(:lease_margin_below_request_timeout,
+          margin: margin,
+          duration: duration,
+          renew_deadline: renew_deadline,
+          request: request
+        )
+      )
+
+      :warned
+    else
+      :ok
+    end
+  end
+
+  @doc """
+  The startup gate over the lease timings: answers `lease_timings/0`'s map, or refuses the start through
+  `Malachi.StartupRefusal` with the settings named, rather than leaving the reason inside an
+  application-start crash report. `timings_fun` and `halt_fun` are seams for tests.
+  """
+  @spec ensure_lease_timings((-> map()), (non_neg_integer() -> any())) :: map() | any()
+  def ensure_lease_timings(timings_fun \\ &lease_timings/0, halt_fun \\ &System.halt/1) do
+    timings_fun.()
+  rescue
+    error in RuntimeError -> StartupRefusal.refuse!(I18n.t(:lease_timings_invalid, reason: error.message), halt_fun)
+  end
+
+  # How long the holder waits on the lease cluster for a renewal (ra's own default) and for the release on
+  # shutdown. The supervisor's shutdown message waits behind a renewal already in flight, then the release
+  # runs, so the holder's shutdown time covers both and a second more. A renewal that follows a redirect to
+  # the lease leader can take longer: the holder is then killed before it releases, and the lease expires
+  # as if there had been no early release.
+  @lease_renew_timeout_ms 5_000
+  @lease_release_timeout_ms 2_000
+  @lease_holder_shutdown_ms @lease_renew_timeout_ms + @lease_release_timeout_ms + 1_000
+
+  @doc false
+  @spec lease_holder_timeouts() :: %{renew_ms: pos_integer(), release_ms: pos_integer(), shutdown_ms: pos_integer()}
+  def lease_holder_timeouts,
+    do: %{
+      renew_ms: @lease_renew_timeout_ms,
+      release_ms: @lease_release_timeout_ms,
+      shutdown_ms: @lease_holder_shutdown_ms
+    }
+
+  @doc false
+  @spec lease_holder_child(keyword()) :: Supervisor.child_spec()
+  def lease_holder_child(overrides \\ []) do
     lease_server = {@log_lease, node()}
-    duration = Application.get_env(:malachi, :lease_duration_ms, 15_000)
+    timings = ensure_lease_timings()
+    _ = warn_short_lease_margin(timings)
 
     opts = [
       name: @log_lease_holder,
-      renew: fn -> renew_lease(lease_server, duration) end,
-      release: fn fence -> LeaseServer.release(lease_server, node(), fence) end,
+      renew: fn -> renew_lease(lease_server, timings.duration_ms) end,
+      # :release and :lease_work replace LeaseServer.release/4 and the node's marker, for tests only
+      release:
+        lease_release_seam(
+          lease_server,
+          Keyword.get(overrides, :release, &LeaseServer.release/4),
+          Keyword.get(overrides, :lease_work, [])
+        ),
       # on becoming leader, reconcile any split a previously-crashed coordinator left in flight. Async
       # cast (never blocks the election loop); a no-op if the split coordinator is absent or nothing pends.
       on_acquired: fn _fence -> SplitCoordinator.reconcile(Malachi.LogSplitCoordinator) end,
-      retry_period_ms: Application.get_env(:malachi, :lease_retry_period_ms, 2_000),
-      renew_deadline_ms: Application.get_env(:malachi, :lease_renew_deadline_ms, 10_000)
+      retry_period_ms: timings.retry_period_ms,
+      renew_deadline_ms: timings.renew_deadline_ms
     ]
 
-    %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}}
+    %{id: @log_lease_holder, start: {LeaseHolder, :start_link, [opts]}, shutdown: lease_holder_timeouts().shutdown_ms}
+  end
+
+  @doc false
+  # The holder's release seam over `lease_server`: `release_lease/3` through `release` (`LeaseServer.release/4`
+  # in production), bounded by the release timeout. `release` and `lease_work` are for tests.
+  @spec lease_release_seam(term(), (term(), node(), non_neg_integer(), timeout() -> term()), [LeaseWork.option()]) ::
+          (non_neg_integer() -> :released | :failed | :skipped)
+  def lease_release_seam(lease_server, release \\ &LeaseServer.release/4, lease_work \\ []) do
+    timeout = lease_holder_timeouts().release_ms
+    fn fence -> release_lease(fence, &release.(lease_server, node(), &1, timeout), lease_work) end
+  end
+
+  @doc """
+  The holder's release seam: hands the lease back at `fence` through `release` (`fence -> result`) only
+  when `Malachi.Cluster.LeaseWork.release_allowed?/1` says no lease work of this node can still land,
+  and otherwise leaves it to expire. Answers `:released`, `:failed` (the release did not answer
+  `{:ok, :ok}`) or `:skipped`, logging the last two. `lease_work` takes a test's own marker options.
+  """
+  @spec release_lease(non_neg_integer(), (non_neg_integer() -> term()), [LeaseWork.option()]) ::
+          :released | :failed | :skipped
+  def release_lease(fence, release, lease_work \\ []) do
+    if LeaseWork.release_allowed?(lease_work) do
+      case release.(fence) do
+        {:ok, :ok} ->
+          :released
+
+        other ->
+          Logger.warning(I18n.t(:lease_release_failed, fence: fence, reason: inspect(other)))
+          :failed
+      end
+    else
+      Logger.info(I18n.t(:lease_release_skipped_lease_work, fence: fence))
+      :skipped
+    end
   end
 
   # Normalizes a LeaseServer.acquire_or_renew result into the holder's renew seam contract.
   defp renew_lease(lease_server, duration) do
-    case LeaseServer.acquire_or_renew(lease_server, node(), duration) do
+    case LeaseServer.acquire_or_renew(lease_server, node(), duration, lease_holder_timeouts().renew_ms) do
       {:ok, {:ok, fence}} -> {:ok, fence}
       {:ok, {:error, {:held, _holder}}} -> {:error, :held}
       {:error, _reason} -> {:error, :unavailable}
@@ -831,17 +1006,174 @@ defmodule Malachi.Application do
   defp rebalance_coordinator_child(nodes) do
     rf = Application.get_env(:malachi, :log_vnode_replication_factor, 3)
     place_opts = vnode_place_opts()
-    members_of = fn vnode_id -> try_members(nodes, &ra_member_nodes({vnode_id, &1})) end
 
     opts = [
       name: @log_rebalance_coordinator,
-      plan_fun: fn -> live_rebalance_plan(current_vnode_configs(), members_of, alive_nodes(), rf, place_opts) end,
+      plan_fun: fn -> rebalance_plan_now(nodes, rf, place_opts) end,
       add_member: rebalance_member_op(nodes, &Rebalance.ra_add_member/4),
       remove_member: rebalance_member_op(nodes, &Rebalance.ra_remove_member/4),
+      repair_plan_fun: fn -> repair_plan_now(nodes) end,
+      repair_member: rebalance_member_op(nodes, &VnodeMember.repair_member/4),
       lease: fn -> LeaseHolder.lease_deadline(@log_lease_holder) end
     ]
 
     %{id: @log_rebalance_coordinator, start: {RebalanceCoordinator, :start_link, [opts]}}
+  end
+
+  @doc """
+  The live rebalancing plan, the coordinator's `:plan_fun`: placed over the live cluster members, each
+  vnode's roles read through `nodes` with the live ones first (`rebalance_members_of/2`), and the vnodes
+  left out for an unknown role logged in one warning (`warn_unknown_roles/1`).
+
+  A vnode the ring does not mark as formed yet (`Malachi.Cluster.RingTopology.formed?/2`) is left out of
+  the plan, and logged: its members must not leave its seed before the mark says they exist, since the
+  boot path may still form it over that seed. The placement is still computed over every readable vnode,
+  so leaving one out does not change what the others move to; with `max_skew`, the load the plan assumes
+  includes the vnode it did not move. A ring whose marks cannot be read moves nothing at all.
+
+  Seams, defaulting to the live cluster: `:alive` (`(-> [node()])`), `:configs` (`(-> [{vnode_id,
+  token}]`, `current_vnode_configs/0`), `:read_roles` (as on `rebalance_members_of/2`) and `:formed`
+  (`(-> {:ok, MapSet.t()} | :error)`, the marks of the ring this node adopted).
+  """
+  @spec rebalance_plan_now([node()], pos_integer(), keyword(), keyword()) :: [Rebalance.change()]
+  def rebalance_plan_now(nodes, rf, place_opts, seams \\ []) do
+    alive = Keyword.get(seams, :alive, &alive_nodes/0).()
+    configs = Keyword.get(seams, :configs, &current_vnode_configs/0).()
+
+    members_of =
+      rebalance_members_of(alive_first(nodes, alive), Keyword.get(seams, :read_roles, &Rebalance.member_roles(&1, &2)))
+
+    configs
+    |> live_rebalance_plan(members_of, alive, rf, place_opts, &warn_unknown_roles/1)
+    |> keep_formed(Keyword.get(seams, :formed, &current_formed/0).())
+  end
+
+  defp keep_formed(_plan, :error) do
+    Logger.warning(I18n.t(:rebalance_ring_unreadable))
+    []
+  end
+
+  defp keep_formed(plan, {:ok, formed}) do
+    {keep, skipped} = Enum.split_with(plan, &MapSet.member?(formed, &1.vnode_id))
+
+    if skipped != [] do
+      vnodes = skipped |> Enum.map(& &1.vnode_id) |> Enum.uniq()
+      Logger.warning(I18n.t(:rebalance_skipped_unformed, count: length(vnodes), vnodes: inspect(vnodes)))
+    end
+
+    keep
+  end
+
+  @doc false
+  # The marks of the ring `membership` holds now: `:error` when it cannot be read or holds none.
+  @spec current_formed(GenServer.server()) :: {:ok, MapSet.t()} | :error
+  def current_formed(membership \\ Malachi.LogMembership) do
+    case current_topology(membership) do
+      {:ok, %RingTopology{} = topology} -> {:ok, RingTopology.formed(topology)}
+      _none_or_unreadable -> :error
+    end
+  end
+
+  @doc """
+  The `members_of` seam of the live plan (`live_rebalance_plan/6`): a vnode's members and their roles,
+  read through `entries` in order with no lease to bound the reads, each bounded by five seconds per
+  member asked (`Malachi.Cluster.Rebalance.member_roles/3`, or `read_roles` with the same contract).
+  """
+  @spec rebalance_members_of(
+          [node()],
+          ([RaCluster.server_id()], Rebalance.budget() ->
+             {:ok, Rebalance.roles(), RaCluster.server_id()} | {:error, term()})
+        ) :: (atom() -> {:ok, Rebalance.roles()} | {:error, term()})
+  def rebalance_members_of(entries, read_roles \\ &Rebalance.member_roles(&1, &2)) do
+    fn vnode_id ->
+      case read_roles.(Enum.map(entries, &{vnode_id, &1}), &Rebalance.no_budget/0) do
+        {:ok, roles, _leader} -> {:ok, roles}
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  # How long the repair waits on one node for the uids its vnode servers are registered under: a local
+  # read there, so far below a repair tick.
+  @repair_probe_timeout_ms 3_000
+
+  @doc """
+  The counted vnode members to repair (`Malachi.Cluster.Rebalance.apply_repairs/4`): every member a
+  vnode's group counts, as a voter or as promotable, whose node has no server registered for that vnode,
+  or one registered under another uid than the group's. Sorted by vnode and node, so the order of the
+  repairs is stable from one pass to the next.
+
+  Each vnode's roles are read through `nodes`, the live ones first (`rebalance_members_of/2`); a vnode
+  whose roles cannot be read, or whose role for a member is unknown, lists nothing for that member. Then
+  every member node is asked once for all its vnodes (`Malachi.Cluster.VnodeMember.registered_uids/2`, a
+  local read there), at once and bounded; a node that does not answer, cut off or still on an older
+  release, lists nothing this pass and is logged. Nothing here changes anything: the repair itself reads
+  the member's role again, settled, before it acts.
+
+  Seams, defaulting to the live cluster: `:alive`, `:configs` and `:read_roles` as on
+  `rebalance_plan_now/4`, and `:probe` (`(node, [vnode_id]) -> {:ok, %{vnode_id => uid | :undefined}} |
+  {:error, reason}`).
+  """
+  @spec repair_plan_now([node()], keyword()) :: [Rebalance.repair()]
+  def repair_plan_now(nodes, seams \\ []) do
+    alive = Keyword.get(seams, :alive, &alive_nodes/0).()
+    configs = Keyword.get(seams, :configs, &current_vnode_configs/0).()
+    probe = Keyword.get(seams, :probe)
+
+    members_of =
+      rebalance_members_of(alive_first(nodes, alive), Keyword.get(seams, :read_roles, &Rebalance.member_roles(&1, &2)))
+
+    counted =
+      for {vnode_id, _token} <- configs,
+          {:ok, roles} <- [members_of.(vnode_id)],
+          {node, %{membership: membership, uid: uid}} <- roles,
+          membership in [:voter, :promotable],
+          do: {vnode_id, node, uid}
+
+    registered = registered_by_node(counted, probe)
+
+    counted
+    |> Enum.filter(fn {vnode_id, node, uid} ->
+      case registered do
+        %{^node => %{^vnode_id => found}} -> not_expected_server?(found, uid)
+        _unprobed -> false
+      end
+    end)
+    |> Enum.map(fn {vnode_id, node, _uid} -> {vnode_id, node} end)
+    |> Enum.sort()
+  end
+
+  # Nothing registered, or registered under another uid than the group's; an initial member (no uid in
+  # the group) accepts any.
+  defp not_expected_server?(:undefined, _uid), do: true
+  defp not_expected_server?(_found, nil), do: false
+  defp not_expected_server?(found, uid), do: found != uid
+
+  # A node that cannot be probed (down, cut off, or still on a release without the probe) is warned about
+  # once per reason, not on every pass: the failures of the last pass are kept in the dictionary of the
+  # process running the passes, the rebalance coordinator.
+  @repair_probe_failures {__MODULE__, :repair_probe_failures}
+
+  defp registered_by_node(counted, probe) do
+    by_node = Enum.group_by(counted, fn {_vnode_id, node, _uid} -> node end, fn {vnode_id, _node, _uid} -> vnode_id end)
+    {registered, failed} = VnodeRegistrations.probe(by_node, @repair_probe_timeout_ms, probe)
+    previous = Process.get(@repair_probe_failures, %{})
+
+    Process.put(
+      @repair_probe_failures,
+      VnodeRegistrations.warn_failures(failed, previous, :vnode_member_repair_probe_failed)
+    )
+
+    registered
+  end
+
+  @doc """
+  Logs, in one warning, the vnodes a plan left out because a member's role is unknown
+  (`readable_placement/3`'s `on_unknown`).
+  """
+  @spec warn_unknown_roles([atom()]) :: :ok
+  def warn_unknown_roles(vnode_ids) do
+    Logger.warning(I18n.t(:rebalance_roles_unknown, count: length(vnode_ids), vnodes: inspect(vnode_ids)))
   end
 
   @doc """
@@ -866,32 +1198,54 @@ defmodule Malachi.Application do
 
   @doc """
   A rebalance member op (`t:Malachi.Cluster.Rebalance.member_op/0`) for `op`, `Rebalance.ra_add_member/4`
-  or `Rebalance.ra_remove_member/4`: it reads the vnode's current members through `nodes`, then runs `op`
-  over them with the step's budget, which bounds every request `op` sends.
+  or `Rebalance.ra_remove_member/4`: it reads the vnode's members and their roles through `nodes`, the
+  live ones first, then runs `op` over those members, the leader that answered the read first and then
+  the live ones, with the step's budget, which bounds every request `op` sends, and the roles it read
+  (`roles:`). A membership server that cannot say which nodes are alive only costs the order: the
+  members are then asked in their own order.
 
-  The membership read is bounded by the same budget: each entry node is asked with what remains of it as
-  the timeout, and no node is asked once it has expired, which answers `{:error, :lease_expired}` as `op`
-  itself would. `member_nodes` (`(server_id, timeout) -> {:ok, nodes} | :error`, default `:ra.members/2`)
-  is the read.
+  The read is bounded by the same budget: each entry node is asked with what remains of it as the
+  timeout, and no node is asked once it has expired, which answers `{:error, :lease_expired}` as `op`
+  itself would; a read no entry node answered is `{:error, :unreachable}`. Seams: `read_roles`
+  (`(server_ids, budget) -> {:ok, roles, leader} | {:error, reason}`, default
+  `Malachi.Cluster.Rebalance.member_roles/3`) and `alive` (`(-> [node()])`, the live cluster members).
   """
   @spec rebalance_member_op(
           [node()],
           (atom(), node(), [node()], keyword() -> :ok | {:error, term()}),
-          (RaCluster.server_id(), timeout() -> {:ok, [node()]} | :error)
+          ([RaCluster.server_id()], Rebalance.budget() ->
+             {:ok, Rebalance.roles(), RaCluster.server_id()} | {:error, term()}),
+          (-> [node()])
         ) :: Rebalance.member_op()
-  def rebalance_member_op(nodes, op, member_nodes \\ &ra_member_nodes/2) do
+  def rebalance_member_op(nodes, op, read_roles \\ &Rebalance.member_roles(&1, &2), alive \\ &alive_nodes/0) do
     fn vnode_id, node, budget ->
-      members_fun = fn entry ->
-        with {:ok, timeout} <- Rebalance.request_timeout(budget, @rebalance_members_timeout_ms) do
-          member_nodes.({vnode_id, entry}, timeout)
-        end
-      end
+      alive_now = alive_or_none(alive)
+      entries = nodes |> alive_first(alive_now) |> Enum.map(&{vnode_id, &1})
 
-      case try_members(nodes, members_fun) do
-        {:ok, members} -> op.(vnode_id, node, members, budget: budget)
-        {:error, :unreachable} -> unreachable_or_expired(budget)
+      case read_roles.(entries, budget) do
+        {:ok, roles, {_vnode_id, leader_node}} ->
+          members = roles |> Map.keys() |> Enum.sort() |> alive_first(alive_now) |> leader_node_first(leader_node)
+          op.(vnode_id, node, members, budget: budget, roles: roles)
+
+        {:error, :lease_expired} = expired ->
+          expired
+
+        {:error, _unread} ->
+          unreachable_or_expired(budget)
       end
     end
+  end
+
+  # The live members, or none when the membership server does not answer: the order of a step's requests
+  # is all they decide, never what the step does.
+  defp alive_or_none(alive) do
+    alive.()
+  catch
+    :exit, _reason -> []
+  end
+
+  defp leader_node_first(members, leader_node) do
+    if leader_node in members, do: [leader_node | List.delete(members, leader_node)], else: members
   end
 
   # No entry node answered: because the budget ran out before every one could be asked, or because none
@@ -904,24 +1258,17 @@ defmodule Malachi.Application do
   end
 
   @doc """
-  Tries each node in `nodes` as an entry point, returning the first `{:ok, members}` from `members_fun`
-  (`node -> {:ok, members} | :error | {:error, reason}`), or `{:error, :unreachable}` if none answers, how the rebalancing
-  coordinator finds a live member of a vnode it may not host locally. Pure given `members_fun`.
+  `nodes` with the ones in `alive` first, each group in its order in `nodes`: the order a vnode's members
+  are asked in, so a request reaches a live member before waiting out a dead one. Pure.
   """
-  @spec try_members([node()], (node() -> {:ok, [node()]} | :error | {:error, term()})) ::
-          {:ok, [node()]} | {:error, :unreachable}
-  def try_members(nodes, members_fun) do
-    Enum.find_value(nodes, {:error, :unreachable}, fn node ->
-      case members_fun.(node) do
-        {:ok, _members} = ok -> ok
-        _unreadable -> false
-      end
-    end)
+  @spec alive_first([node()], [node()]) :: [node()]
+  def alive_first(nodes, alive) do
+    {live, others} = Enum.split_with(nodes, &(&1 in alive))
+    live ++ others
   end
 
-  # `:ra.members/2` without a timeout waits ra's default of five seconds, which is what the rebalancing
-  # coordinator has always used; a caller on a reconcile loop passes its own, far below its tick.
-  defp ra_member_nodes(server_id, timeout \\ 5_000) do
+  # The member nodes of a vnode's group, asked with a timeout far below a reconcile tick.
+  defp ra_member_nodes(server_id, timeout) do
     case :ra.members(server_id, timeout) do
       {:ok, members, _leader} -> {:ok, Enum.map(members, fn {_name, node} -> node end)}
       _unreachable -> :error
@@ -957,8 +1304,9 @@ defmodule Malachi.Application do
   @doc false
   # What every group coordinator is started with, the node-wide one and each vnode's: the topic's ranges,
   # the ownership guard, the group epochs the control plane opens (on the broker that owns the topic, as a
-  # commit goes) and the session (`MALACHI_GROUP_SESSION_MS`, a positive count of milliseconds that fits
-  # the wire's 32 bits, or the 30_000 default).
+  # commit goes), whether it already knows a group (read from the topic's vnode), and the session
+  # (`MALACHI_GROUP_SESSION_MS`, a positive count of milliseconds that fits the wire's 32 bits, or the
+  # 30_000 default).
   @spec group_coordinator_opts(atom()) :: keyword()
   def group_coordinator_opts(name) do
     [
@@ -968,6 +1316,7 @@ defmodule Malachi.Application do
       open_fun: fn group, topic ->
         group_command_reply(BrokerServer.open_group(DataPlaneRouter.shard_for(topic), group, topic))
       end,
+      known_fun: &Routing.read_group_known/2,
       session_ms:
         Malachi.Config.checked(
           Application.get_env(:malachi, :group_session_ms, 30_000),
@@ -1029,7 +1378,12 @@ defmodule Malachi.Application do
       metadata_source: metadata_source,
       apply_command: fn command -> BrokerServer.apply_heal(Malachi.LogBroker, [command]) end,
       replication_factor: replication_factor(),
+      # The same floor the broker refuses to open an active segment below (`Malachi.Broker.replica_floor/1`),
+      # over the same configured brokers, so a segment opened below it anyway is sealed by the next pass.
+      replica_floor: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes()))),
       leader?: leader?,
+      # What a pass compares its live set with to tell it runs during an outage, when it logs what it did.
+      expected_brokers: fn -> live_replication_refs(for n <- configured_nodes(), do: {Malachi.LogMembership, n}) end,
       # A healed replica set spreads over the attribute its topic's placement uses, the same settings the
       # broker places a new segment with (`data_plane_opts/2`). The attributes are read only by a pass that
       # has a segment to heal under a spread. :min_domains is never a refusal here: healing prioritises
@@ -1161,7 +1515,7 @@ defmodule Malachi.Application do
   # covered from the other side, by VnodeCoordinatorManager's topology_changed/1.
   defp adopt_ring_topology(%RingTopology{ring: ring} = topology) do
     # consumer-group routing adopts the new ring inline (persistent_term, fast)
-    CoordinatorRouter.put_topology(ring, RingTopology.servers(topology))
+    CoordinatorRouter.put_topology(ring, RingTopology.seeds(topology))
     # the broker adopts the same ring change for metadata routing, async (a cast) so this inline hook stays
     # fast and never blocks the membership server; a no-op if the broker is not running (single-node).
     GenServer.cast(Malachi.LogBroker, {:adopt_topology, topology})
@@ -1684,7 +2038,7 @@ defmodule Malachi.Application do
 
   # A single vnode's heal coordinator (per-vnode analogue of healer_child/0).
   defp heal_vnode_child(vnode_id) do
-    opts = heal_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
+    opts = [label: inspect(vnode_id)] ++ heal_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogHealer, start: {HealCoordinator, :start_link, [opts]}}
   end
 
@@ -1706,13 +2060,13 @@ defmodule Malachi.Application do
     %{id: name, start: {SkipReporter, :start_link, [[name: name]]}}
   end
 
-  defp log_broker_child(cluster, nodes, name, dir, vnodes) do
+  defp log_broker_child(cluster, nodes, name, dir, vnodes, topology \\ nil) do
     # log_roll_opts reaches the single-node broker too: without an external broker set it starts its own
     # replication server, and the roll thresholds are what make sidecars exist there as well.
     opts =
       [name: name] ++
         segment_opts() ++
-        log_roll_opts() ++ metadata_opts(cluster, nodes, vnodes) ++ data_plane_opts(cluster, nodes)
+        log_roll_opts() ++ metadata_opts(cluster, nodes, vnodes, topology) ++ data_plane_opts(cluster, nodes)
 
     %{id: name, start: {Malachi.BrokerServer, :start_link, [dir, opts]}}
   end
@@ -1733,10 +2087,31 @@ defmodule Malachi.Application do
   #
   # `vnodes` is resolved once in `log_children/0` and passed in, rather than recomputed here: it now
   # comes from a live `ra` read, and two reads can disagree.
-  defp metadata_opts(cluster, nodes, nil), do: metadata_cluster_opts(cluster, nodes)
+  @doc false
+  @spec metadata_opts(term(), [node()], list() | nil, RingTopology.t() | nil, atom()) :: keyword()
+  def metadata_opts(cluster, nodes, vnodes, topology, membership \\ Malachi.LogMembership)
 
-  defp metadata_opts(_cluster, _nodes, vnodes) do
-    [metadata_vnodes: vnodes, bootstrap_orchestrator: membership_leader(Malachi.LogMembership)]
+  def metadata_opts(cluster, nodes, nil, _topology, _membership), do: metadata_cluster_opts(cluster, nodes)
+
+  # The bootstrap pass forms a vnode only under the marks of the ring and the registration probe (see
+  # `Malachi.BrokerServer`): the marks come from the ring `boot_topology/3` resolved or the one the
+  # membership holds now, whichever is newer, and the nodes that must answer the probe are the configured
+  # ones plus every node of the view, whatever its status.
+  def metadata_opts(_cluster, nodes, vnodes, topology, membership) do
+    [
+      metadata_vnodes: vnodes,
+      bootstrap_orchestrator: membership_leader(membership),
+      metadata_topology: topology,
+      metadata_topology_fn: fn -> MembershipServer.topology(membership, @topology_read_timeout_ms) end,
+      bootstrap_universe: fn -> bootstrap_universe(nodes, membership) end
+    ]
+  end
+
+  defp bootstrap_universe(nodes, membership) do
+    case MembershipServer.known_nodes(membership) do
+      :unknown -> :unknown
+      known -> Enum.uniq(nodes ++ known)
+    end
   end
 
   # The sharded-control-plane vnode placement (`[{vnode_id, token, nodes}]`), or `nil` when the control
@@ -1888,60 +2263,96 @@ defmodule Malachi.Application do
   @doc """
   The **rebalancing plan**: the per-vnode membership changes to move from the `current` placement to
   the `desired` one (from `desired_placement/5`), *staged*: it computes what to change without applying
-  anything. For each vnode whose node set differs it yields `%{vnode_id:, add:, remove:}`, where `add`
-  are the nodes to join that vnode's ra cluster and `remove` the ones to drop; vnodes that already match
-  are omitted (so an empty plan means "nothing to do"). R3 executes each change **add-before-remove**, so
-  a vnode never drops below its replica count mid-move (when the replication factor is unchanged, `add`
-  and `remove` are equal-sized).
+  anything. For each vnode whose membership differs it yields `%{vnode_id:, add:, remove:}`; vnodes that
+  already match are omitted (so an empty plan means "nothing to do"). R3 executes each change
+  **add-before-remove**, so a vnode never drops below its replica count mid-move.
+
+  `current` gives each vnode's members with their role in the group (`t:Malachi.Cluster.Rebalance.roles/0`),
+  and the plan counts **voters only** as placed: `add` are the desired nodes that are not voters yet (a
+  promotable member included, whose add waits for its promotion), `remove` every member, voter or
+  promotable, that is not desired, in node order. A promotable member that is no longer wanted is
+  removed like any other, and never waited on. A vnode with a member whose role is `:unknown` is left out:
+  nothing is planned for a vnode whose membership cannot be read for sure.
+
+  Ordering follows `desired`, except that vnodes whose only adds are members already promotable go last,
+  in the same relative order: their add mostly waits for a promotion, and a plan stops at the first
+  change that fails, so they do not hold up the rest.
 
   Assumes `current` and `desired` cover the **same vnode ids** (rebalancing follows membership; changing
-  the vnode count is re-sharding, out of scope). Deterministic: the plan follows `desired`'s order. Pure.
+  the vnode count is re-sharding, out of scope). Deterministic. Pure.
   """
-  @spec rebalance_plan([{atom(), non_neg_integer(), [node()]}], [{atom(), non_neg_integer(), [node()]}]) ::
+  @spec rebalance_plan([{atom(), non_neg_integer(), Rebalance.roles()}], [{atom(), non_neg_integer(), [node()]}]) ::
           [%{vnode_id: atom(), add: [node()], remove: [node()]}]
   def rebalance_plan(current, desired) do
-    current_nodes_by_id = Map.new(current, fn {vnode_id, _token, nodes} -> {vnode_id, nodes} end)
+    roles_by_id = Map.new(current, fn {vnode_id, _token, roles} -> {vnode_id, roles} end)
 
-    desired
-    |> Enum.map(fn {vnode_id, _token, desired_nodes} ->
-      current_nodes = Map.get(current_nodes_by_id, vnode_id, [])
-      %{vnode_id: vnode_id, add: desired_nodes -- current_nodes, remove: current_nodes -- desired_nodes}
-    end)
-    |> Enum.reject(fn %{add: add, remove: remove} -> add == [] and remove == [] end)
+    {waiting, ready} =
+      for {vnode_id, _token, desired_nodes} <- desired,
+          roles = Map.get(roles_by_id, vnode_id, %{}),
+          known_roles?(roles),
+          change = vnode_change(vnode_id, roles, desired_nodes),
+          change.add != [] or change.remove != [] do
+        {change, awaiting_promotion?(change, roles)}
+      end
+      |> Enum.split_with(fn {_change, waiting?} -> waiting? end)
+
+    Enum.map(ready ++ waiting, fn {change, _waiting?} -> change end)
+  end
+
+  defp vnode_change(vnode_id, roles, desired_nodes) do
+    voters = for {node, %{membership: :voter}} <- roles, do: node
+    members = roles |> Map.keys() |> Enum.sort()
+    %{vnode_id: vnode_id, add: desired_nodes -- voters, remove: members -- desired_nodes}
+  end
+
+  defp known_roles?(roles), do: Enum.all?(roles, fn {_node, role} -> role.membership != :unknown end)
+
+  defp awaiting_promotion?(%{add: add}, roles) do
+    add != [] and Enum.all?(add, &match?(%{membership: :promotable}, Map.get(roles, &1)))
   end
 
   @doc """
   The **current** placement read from the vnodes' live ra memberships: for each `{vnode_id, token}` in
-  `vnode_configs`, `members_of.(vnode_id)` returns `{:ok, nodes}` (its current member nodes) or
-  `{:error, _}`. A vnode whose membership cannot be read is **omitted**, conservative: we never plan a
-  change for a vnode we cannot currently see. Returns `[{vnode_id, token, nodes}]`. Pure given the seam.
+  `vnode_configs`, `members_of.(vnode_id)` returns `{:ok, roles}` (its members and their roles,
+  `t:Malachi.Cluster.Rebalance.roles/0`) or `{:error, _}`. A vnode whose membership cannot be read, or
+  that has a member whose role is `:unknown`, is **omitted**, conservative: we never plan a change for a
+  vnode we cannot currently see. The ids of the vnodes left out for an `:unknown` role are handed, once
+  and only when there are any, to `on_unknown`, so a caller can report them in one line. Returns
+  `[{vnode_id, token, roles}]`. Pure given the seams.
   """
-  @spec readable_placement([{atom(), non_neg_integer()}], (atom() -> {:ok, [node()]} | {:error, term()})) ::
-          [{atom(), non_neg_integer(), [node()]}]
-  def readable_placement(vnode_configs, members_of) do
-    for {vnode_id, token} <- vnode_configs, {:ok, nodes} <- [members_of.(vnode_id)] do
-      {vnode_id, token, nodes}
-    end
+  @spec readable_placement(
+          [{atom(), non_neg_integer()}],
+          (atom() -> {:ok, Rebalance.roles()} | {:error, term()}),
+          ([atom()] -> term())
+        ) :: [{atom(), non_neg_integer(), Rebalance.roles()}]
+  def readable_placement(vnode_configs, members_of, on_unknown \\ fn _vnode_ids -> :ok end) do
+    read = for {vnode_id, token} <- vnode_configs, {:ok, roles} <- [members_of.(vnode_id)], do: {vnode_id, token, roles}
+    {known, unknown} = Enum.split_with(read, fn {_vnode_id, _token, roles} -> known_roles?(roles) end)
+
+    if unknown != [], do: on_unknown.(Enum.map(unknown, fn {vnode_id, _token, _roles} -> vnode_id end))
+    known
   end
 
   @doc """
   The rebalancing plan for the **live** cluster (R3-b-i): diffs the current placement, read from the
-  vnodes' ra memberships via `members_of` (`readable_placement/2`), against the placement **desired**
-  over `alive_nodes` (the live members), for the **readable** vnodes only, so an unreachable vnode is
-  neither planned for nor recomputed. `rf`/`place_opts` are the replication factor and spread options.
-  Reads the world through the `members_of` seam (real: `:ra.members`); pure otherwise. The result feeds
+  vnodes' ra memberships via `members_of` (`readable_placement/3`, which `on_unknown` is handed to),
+  against the placement **desired** over `alive_nodes` (the live members), for the **readable** vnodes
+  only, so an unreachable vnode is neither planned for nor recomputed. `rf`/`place_opts` are the
+  replication factor and spread options. Reads the world through the `members_of` seam (real:
+  `Malachi.Cluster.Rebalance.member_roles/3`); pure otherwise. The result feeds
   `Malachi.Cluster.Rebalance.apply_plan/5` (the commit), run under the lease.
   """
   @spec live_rebalance_plan(
           [{atom(), non_neg_integer()}],
-          (atom() -> {:ok, [node()]} | {:error, term()}),
+          (atom() -> {:ok, Rebalance.roles()} | {:error, term()}),
           [node()],
           pos_integer(),
-          keyword()
+          keyword(),
+          ([atom()] -> term())
         ) :: [%{vnode_id: atom(), add: [node()], remove: [node()]}]
-  def live_rebalance_plan(vnode_configs, members_of, alive_nodes, rf, place_opts \\ []) do
-    current = readable_placement(vnode_configs, members_of)
-    readable_configs = Enum.map(current, fn {vnode_id, token, _nodes} -> {vnode_id, token} end)
+  def live_rebalance_plan(vnode_configs, members_of, alive_nodes, rf, place_opts \\ [], on_unknown \\ fn _ -> :ok end) do
+    current = readable_placement(vnode_configs, members_of, on_unknown)
+    readable_configs = Enum.map(current, fn {vnode_id, token, _roles} -> {vnode_id, token} end)
     desired = place_vnodes(readable_configs, alive_nodes, rf, place_opts)
     rebalance_plan(current, desired)
   end
@@ -2000,9 +2411,10 @@ defmodule Malachi.Application do
     * a member that is running is left alone, and nothing is asked;
     * a vnode this node never registered a member of is left alone too, without a remote call, which is
       most of the ring on a large cluster;
-    * otherwise the group is asked whether it still counts this node, through every other node of the
-      cluster and of the ring's placement. Not the placement alone: it changes only on a split, never on
-      a rebalance, so a vnode moved to other nodes still lists the old ones. A rebalance deletes the
+    * otherwise the group is asked whether it still counts this node, through every other node
+      `Malachi.Cluster.VnodeLocation.resolve/3` finds for it and every configured node. Not the seed alone:
+      it changes only on a split, never on a rebalance, so a vnode moved to other nodes still lists the
+      old ones. A rebalance deletes the
       member it removes once the leave commits (`Malachi.Cluster.Rebalance.ra_remove_member/4`), but a
       member whose leave outlasted the call is only stopped, and one removed before rebalances deleted,
       or whose delete could not reach its node, is still registered too: for each of them the group as it
@@ -2019,7 +2431,7 @@ defmodule Malachi.Application do
   Seams, all defaulting to live `ra` and this node's configuration: `:peers` (the nodes to ask through,
   default the configured cluster), `:running?` and `:registered?` (`server_id -> boolean`), `:members`
   (`server_id -> {:ok, [node]} | :error`, bounded well below a reconcile tick) and `:resume` (`server_id
-  -> :ok | :not_hosted | {:error, reason}`).
+  -> :ok | :not_hosted | {:error, reason}`), and `:location` (`(vnode_id, seed) -> location`).
   """
   @spec resume_local_vnodes([{atom(), non_neg_integer(), [node()]}], node(), keyword()) ::
           [{atom(), :ok | {:error, term()}}]
@@ -2029,13 +2441,14 @@ defmodule Malachi.Application do
     registered? = Keyword.get(opts, :registered?, &vnode_member_registered?/1)
     members = Keyword.get(opts, :members, &ra_member_nodes(&1, @vnode_leader_poll_timeout_ms))
     resume = Keyword.get(opts, :resume, &RaCluster.resume/1)
+    locate = Keyword.get(opts, :location, &VnodeLocation.resolve/2)
 
     # Local lookups first, so a vnode whose member runs, or that never had one here, costs no remote call.
     stopped =
-      for {vnode_id, _token, nodes} <- vnodes,
+      for {vnode_id, _token, seed} <- vnodes,
           not running?.({vnode_id, this_node}),
           registered?.({vnode_id, this_node}),
-          do: {vnode_id, List.delete(Enum.uniq(peers ++ nodes), this_node)}
+          do: {vnode_id, List.delete(Enum.uniq(location_nodes(locate.(vnode_id, seed)) ++ peers), this_node)}
 
     counted = counted_by_group(stopped, this_node, members)
 
@@ -2048,6 +2461,8 @@ defmodule Malachi.Application do
       end
     end)
   end
+
+  defp location_nodes(location), do: for({_name, node} <- List.wrap(location), do: node)
 
   # Whether each stopped member's group still counts `this_node`, every group asked through each of its
   # nodes at once (see `resume_local_vnodes/3`). The first node in order that answers decides, as asked in

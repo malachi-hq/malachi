@@ -230,6 +230,37 @@ defmodule Malachi.Wire.BatchTest do
       end
     end
 
+    for codec <- [:none, :zstd] do
+      test "a header with a null name or a null value is malformed, in either layout, #{codec}" do
+        for header <- [{nil, "x"}, {"h", nil}, {nil, nil}] do
+          # behind a good header and a good record, so nothing before it decides the answer
+          bad = %{Record.new("v", key: "k") | headers: [{"ok", "1"}, header]}
+
+          plain = Batch.encode([{Record.new("first"), false}, {bad, false}], unquote(codec))
+          assert {:error, :malformed_batch} = Batch.decode(plain, max_inflated_bytes: @mib)
+          assert {:error, :malformed_batch} = Batch.validate(plain, @mib)
+
+          positioned =
+            Batch.encode([{{0, 5}, Record.new("first"), false}, {{0, 6}, bad, false}], unquote(codec), :positioned)
+
+          assert {:error, :malformed_batch} =
+                   Batch.decode(positioned, max_inflated_bytes: @mib, layout: :positioned)
+        end
+      end
+
+      test "a null key, and headers with an empty name or value, are records like any other, #{codec}" do
+        record = Record.new("v", key: nil, headers: [{"", "x"}, {"h", ""}, {"", ""}])
+        plain = Batch.encode([{record, false}], unquote(codec))
+        assert {:ok, [{^record, false}]} = Batch.decode(plain, max_inflated_bytes: @mib)
+        assert {:ok, _validated, [{^record, false}]} = Batch.validate(plain, @mib)
+
+        positioned = Batch.encode([{{0, 5}, record, false}], unquote(codec), :positioned)
+
+        assert {:ok, [{{0, 5}, ^record, false}]} =
+                 Batch.decode(positioned, max_inflated_bytes: @mib, layout: :positioned)
+      end
+    end
+
     test "a positioned entry cut short in its position, or in its record" do
       entry = Batch.encode([{{0, 5}, Record.new("v"), false}], :none, :positioned)
       {_header, <<>>} = Batch.split(entry)

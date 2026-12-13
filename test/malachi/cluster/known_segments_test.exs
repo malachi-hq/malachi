@@ -7,7 +7,6 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Application, as: App
-  alias Malachi.BrokerServer
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
@@ -15,11 +14,9 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
   alias Malachi.Cluster.RingMachine
   alias Malachi.Cluster.RingServer
   alias Malachi.Cluster.RingTopology
-  alias Malachi.Log.Record
   alias Malachi.Storage.Layout
   alias Malachi.Test.AppChildren
   alias Malachi.Test.SilentRaMember
-  alias Malachi.Test.TmpDir
 
   @timeout 500
 
@@ -52,9 +49,9 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
     test "returns the vnode's segment map and nothing else" do
       {state, _topology, a, _b} = start_vnodes()
       topic = topic_on(state.ring, a, "seg")
-      segment_id = register_segment!(state.vnodes[a], topic)
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic)
 
-      assert {:ok, segments} = MetadataServer.segments(state.vnodes[a])
+      assert {:ok, segments} = MetadataServer.segments(ReplicatedDSRSM.server_for(state, a))
       assert Map.keys(segments) == [segment_id]
     end
 
@@ -79,8 +76,8 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
   describe "known_segments/3" do
     test "reports the ids their owners list, and only those" do
       {state, topology, a, b} = start_vnodes()
-      on_a = register_segment!(state.vnodes[a], topic_on(state.ring, a, "live"))
-      on_b = register_segment!(state.vnodes[b], topic_on(state.ring, b, "live"))
+      on_a = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "live"))
+      on_b = register_segment!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, b, "live"))
       {{topic_a, range}, _seq} = on_a
       unlisted = {{topic_a, range}, 99}
 
@@ -107,7 +104,7 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
 
       {:ok, ring} = HashRing.add_vnode(topology.ring, silent, 8)
       topology = RingTopology.new(ring, Map.put(topology.placements, silent, [node()]))
-      segment_id = register_segment!(state.vnodes[a], topic_on(ring, a, "owned"))
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(ring, a, "owned"))
 
       assert {:ok, %{known: known}} = ReplicatedDSRSM.known_segments(topology, [segment_id], @timeout)
       assert known == MapSet.new([segment_id])
@@ -148,7 +145,7 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
       # A broker routing by a ring gossip had not updated yet can create a topic on the old owner of
       # its arc. Nothing moves it afterwards, but its segments are real and their replicas are on disk.
       {state, topology, a, b} = start_vnodes()
-      stray = register_segment!(state.vnodes[b], topic_on(state.ring, a, "stray"))
+      stray = register_segment!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, a, "stray"))
 
       assert {:ok, %{known: known, misplaced: misplaced}} = ReplicatedDSRSM.known_segments(topology, [stray], @timeout)
       assert known == MapSet.new()
@@ -179,17 +176,42 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
       assert ReplicatedDSRSM.known_segments(topology, [gone], 200) == {:error, {:vnodes_unreachable, [silent]}}
     end
 
-    test "an owner with no placement has nowhere to be asked and is as silent as one that does not answer" do
+    test "an owner its seed does not mention is still asked where ra says its members are" do
+      # a rebalance moved every member off the seed: the members this node's ra lists answer for it
       {state, topology, a, _b} = start_vnodes()
-      topology = %{topology | placements: Map.delete(topology.placements, a)}
-      id = {{topic_on(state.ring, a, "nowhere"), 0}, 1}
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "moved_off"))
+      topology = %{topology | placements: Map.put(topology.placements, a, [:"gone@127.0.0.1"])}
 
-      assert ReplicatedDSRSM.known_segments(topology, [id], 200) == {:error, {:vnodes_unreachable, [a]}}
+      assert {:ok, %{known: known}} = ReplicatedDSRSM.known_segments(topology, [segment_id], @timeout)
+      assert known == MapSet.new([segment_id])
+    end
+
+    test "an owner whose seed names a member ra no longer has is asked through the members it has" do
+      {state, topology, a, _b} = start_vnodes()
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "stale_seed"))
+      topology = %{topology | placements: Map.put(topology.placements, a, [:"gone@127.0.0.1", :"gone2@127.0.0.1"])}
+
+      assert {:ok, %{known: known}} = ReplicatedDSRSM.known_segments(topology, [segment_id], @timeout)
+      assert known == MapSet.new([segment_id])
+    end
+
+    test "one deadline covers every node tried for an owner, never one per node" do
+      # a vnode behind a seed of three nodes that swallow the call (TEST-NET-1 addresses, where the
+      # connection attempt hangs rather than being refused): a bound per node would wait three timeouts
+      silent = :"ks_deadline_#{System.unique_integer([:positive])}"
+      {:ok, ring} = HashRing.add_vnode(HashRing.new(), silent, 0)
+      id = {{topic_on(ring, silent, "deadline"), 0}, 1}
+      seed = [:"n1@192.0.2.1", :"n2@192.0.2.2", :"n3@192.0.2.3"]
+      lonely = RingTopology.new(ring, %{silent => seed})
+
+      {elapsed_us, answer} = :timer.tc(fn -> ReplicatedDSRSM.known_segments(lonely, [id], 300) end)
+      assert answer == {:error, {:vnodes_unreachable, [silent]}}
+      assert elapsed_us < 600_000, "took #{div(elapsed_us, 1000)} ms"
     end
 
     test "tries every node of a placement, since a rebalance moves members from where they were put" do
       {state, topology, a, _b} = start_vnodes()
-      segment_id = register_segment!(state.vnodes[a], topic_on(state.ring, a, "moved"))
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "moved"))
       topology = %{topology | placements: Map.put(topology.placements, a, [:"gone@127.0.0.1", node()])}
 
       assert {:ok, %{known: known}} = ReplicatedDSRSM.known_segments(topology, [segment_id], @timeout)
@@ -239,7 +261,7 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
 
     test "a pending split whose token is already on the ring routes by the ring alone" do
       {state, topology, a, _b} = start_vnodes()
-      segment_id = register_segment!(state.vnodes[a], topic_on(state.ring, a, "done"))
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "done"))
       pending = RingTopology.begin_split(topology, a, 4, [node()])
 
       assert {:ok, %{known: known}} = ReplicatedDSRSM.known_segments(pending, [segment_id], @timeout)
@@ -257,7 +279,7 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
   describe "known_segments_stable/3" do
     test "answers when the topology did not move while the owners were asked" do
       {state, topology, a, _b} = start_vnodes()
-      segment_id = register_segment!(state.vnodes[a], topic_on(state.ring, a, "stable"))
+      segment_id = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "stable"))
 
       assert {:ok, %{known: known}} =
                ReplicatedDSRSM.known_segments_stable(fn -> {:ok, topology} end, [segment_id], @timeout)
@@ -322,7 +344,7 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
       # broker's metadata) or a gossip-backed topology fails here, because the segment below exists
       # only on its owner and the only topology is the one in the ring store.
       {state, topology, a, _b} = start_vnodes()
-      live = register_segment!(state.vnodes[a], topic_on(state.ring, a, "wired"))
+      live = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "wired"))
       AppChildren.borrow_ring()
       AppChildren.start_ring!(topology)
 
@@ -345,7 +367,7 @@ defmodule Malachi.Cluster.KnownSegmentsTest do
   describe "Malachi.Application.durable_orphan_authority/1" do
     test "routes by the topology of record" do
       {state, topology, a, _b} = start_vnodes()
-      live = register_segment!(state.vnodes[a], topic_on(state.ring, a, "record"))
+      live = register_segment!(ReplicatedDSRSM.server_for(state, a), topic_on(state.ring, a, "record"))
       ring = start_ring!(:"ks_ring_#{System.unique_integer([:positive])}", topology)
 
       live_name = Path.basename(Layout.segment_directory("/", live))

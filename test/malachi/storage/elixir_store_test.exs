@@ -11,6 +11,7 @@ defmodule Malachi.Storage.ElixirStoreTest do
   alias Malachi.Storage.ElixirStore
   alias Malachi.Test.StorageFaults
   alias Malachi.Test.TmpDir
+  alias Malachi.Test.WireGenerators
 
   @moduletag :tmp_dir
 
@@ -1688,19 +1689,7 @@ defmodule Malachi.Storage.ElixirStoreTest do
 
   # -------- property-based --------
 
-  defp record_gen do
-    gen all(
-          value <- StreamData.binary(max_length: 64),
-          key <- StreamData.one_of([StreamData.constant(nil), StreamData.binary(max_length: 16)]),
-          headers <-
-            StreamData.list_of(
-              StreamData.tuple({StreamData.binary(max_length: 8), StreamData.binary(max_length: 8)}),
-              max_length: 3
-            )
-        ) do
-      Record.new(value, key: key, headers: headers)
-    end
-  end
+  defp record_gen, do: WireGenerators.record_gen(timestamp: :now)
 
   property "append + sync + read preserves the full sequence and assigns sequential offsets, in every format" do
     check all(

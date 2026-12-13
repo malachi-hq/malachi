@@ -50,6 +50,41 @@ defmodule Malachi.Cluster.AutoRebalancerTest do
     refute_received :committed
   end
 
+  test "a plan call that times out skips the tick, keeping the worker and its stabilization count" do
+    import ExUnit.CaptureLog
+
+    # the coordinator, busy with a long repair pass or commit, does not answer the plan call in time
+    busy = spawn_link(fn -> Process.sleep(:infinity) end)
+    {:ok, answer} = Agent.start_link(fn -> :plan end)
+
+    plan_fun = fn ->
+      case Agent.get(answer, & &1) do
+        :plan -> [:plan_a]
+        :busy -> GenServer.call(busy, :plan, 50)
+      end
+    end
+
+    ar = start(plan_fun: plan_fun, stabilization: 3)
+    assert {[:plan_a], 1} = AutoRebalancer.reconcile_now(ar)
+    assert {[:plan_a], 2} = AutoRebalancer.reconcile_now(ar)
+
+    Agent.update(answer, fn _ -> :busy end)
+
+    log =
+      capture_log(fn ->
+        assert {[:plan_a], 2} = AutoRebalancer.reconcile_now(ar)
+        assert {[:plan_a], 2} = AutoRebalancer.reconcile_now(ar)
+      end)
+
+    assert length(String.split(log, "the plan did not answer in time")) == 2
+    refute_received :committed
+
+    # the coordinator answers again: the same plan completes its window
+    Agent.update(answer, fn _ -> :plan end)
+    assert {[], 0} = AutoRebalancer.reconcile_now(ar)
+    assert_received :committed
+  end
+
   test "an empty plan never commits and keeps the counter at zero" do
     ar = start(plan_fun: fn -> [] end, stabilization: 1)
 

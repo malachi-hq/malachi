@@ -170,24 +170,82 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
+  # Every node a voter of the group's initial membership (no uid), the roles a placement starts from.
+  defp voters(nodes), do: Map.new(nodes, &{&1, %{membership: :voter, uid: nil}})
+
+  defp as_roles(placement), do: Enum.map(placement, fn {vnode_id, token, nodes} -> {vnode_id, token, voters(nodes)} end)
+
   describe "rebalance_plan/2" do
     test "is empty when the current placement already matches the desired one" do
       placement = [{:vn_0, 0, [:a@h, :b@h]}, {:vn_1, 1, [:b@h, :c@h]}]
-      assert App.rebalance_plan(placement, placement) == []
+      assert App.rebalance_plan(as_roles(placement), placement) == []
     end
 
     test "yields add/remove per changed vnode and omits unchanged ones" do
-      current = [{:vn_0, 0, [:a@h, :b@h]}, {:vn_1, 1, [:b@h, :c@h]}]
+      current = as_roles([{:vn_0, 0, [:a@h, :b@h]}, {:vn_1, 1, [:b@h, :c@h]}])
       desired = [{:vn_0, 0, [:a@h, :d@h]}, {:vn_1, 1, [:b@h, :c@h]}]
 
       assert App.rebalance_plan(current, desired) ==
                [%{vnode_id: :vn_0, add: [:d@h], remove: [:b@h]}]
     end
 
+    test "a desired member that is only promotable is still added, so its add waits for the promotion" do
+      roles = %{a@h: %{membership: :voter, uid: nil}, d@h: %{membership: :promotable, uid: "D1"}}
+
+      assert App.rebalance_plan([{:vn_0, 0, roles}], [{:vn_0, 0, [:a@h, :d@h]}]) ==
+               [%{vnode_id: :vn_0, add: [:d@h], remove: []}]
+    end
+
+    test "a promotable member that is not desired is removed, and nothing waits on it" do
+      roles = %{
+        a@h: %{membership: :voter, uid: nil},
+        b@h: %{membership: :voter, uid: nil},
+        d@h: %{membership: :promotable, uid: "D1"}
+      }
+
+      assert App.rebalance_plan([{:vn_0, 0, roles}], [{:vn_0, 0, [:a@h, :b@h]}]) ==
+               [%{vnode_id: :vn_0, add: [], remove: [:d@h]}]
+    end
+
+    test "removes in node order, whatever the order of the roles read" do
+      roles = voters([:c@h, :a@h, :b@h])
+
+      assert App.rebalance_plan([{:vn_0, 0, roles}], [{:vn_0, 0, [:d@h]}]) ==
+               [%{vnode_id: :vn_0, add: [:d@h], remove: [:a@h, :b@h, :c@h]}]
+    end
+
+    test "never plans for a vnode with a member whose role is unknown" do
+      roles = Map.put(voters([:a@h]), :b@h, %{membership: :unknown, uid: nil})
+      assert App.rebalance_plan([{:vn_0, 0, roles}], [{:vn_0, 0, [:a@h, :c@h]}]) == []
+    end
+
+    test "vnodes waiting only on promotions go last, each group in the desired order" do
+      waiting = %{a@h: %{membership: :voter, uid: nil}, d@h: %{membership: :promotable, uid: "D1"}}
+
+      current = [
+        {:vn_0, 0, waiting},
+        {:vn_1, 1, voters([:a@h])},
+        {:vn_2, 2, waiting},
+        {:vn_3, 3, voters([:a@h])}
+      ]
+
+      desired = for {vnode_id, token, _roles} <- current, do: {vnode_id, token, [:a@h, :d@h]}
+
+      assert App.rebalance_plan(current, desired) |> Enum.map(& &1.vnode_id) == [:vn_1, :vn_3, :vn_0, :vn_2]
+    end
+
+    test "a vnode adding a promotable member and a new one is not counted as only waiting" do
+      roles = %{a@h: %{membership: :voter, uid: nil}, d@h: %{membership: :promotable, uid: "D1"}}
+      current = [{:vn_0, 0, roles}, {:vn_1, 1, voters([:a@h])}]
+      desired = [{:vn_0, 0, [:a@h, :d@h, :e@h]}, {:vn_1, 1, [:a@h, :e@h]}]
+
+      assert App.rebalance_plan(current, desired) |> Enum.map(& &1.vnode_id) == [:vn_0, :vn_1]
+    end
+
     test "a join keeps every vnode's replica count constant (add and remove balance, so add-before-remove never drops below quorum)" do
       current = App.desired_placement(:log_meta, 12, [:a@h, :b@h, :c@h], 2)
       desired = App.desired_placement(:log_meta, 12, [:a@h, :b@h, :c@h, :d@h], 2)
-      plan = App.rebalance_plan(current, desired)
+      plan = App.rebalance_plan(as_roles(current), desired)
 
       refute plan == []
       for %{add: add, remove: remove} <- plan, do: assert(length(add) == length(remove))
@@ -196,7 +254,7 @@ defmodule Malachi.ApplicationTest do
     test "a leave plans to add the same node it removes for exactly the vnodes that held the departed node" do
       current = App.desired_placement(:log_meta, 12, [:a@h, :b@h, :c@h, :d@h], 2)
       desired = App.desired_placement(:log_meta, 12, [:a@h, :b@h, :c@h], 2)
-      plan = App.rebalance_plan(current, desired)
+      plan = App.rebalance_plan(as_roles(current), desired)
 
       # every planned vnode is one that held the departed node
       for %{remove: remove} <- plan, do: assert(:d@h in remove)
@@ -208,31 +266,82 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
-  describe "readable_placement/2" do
-    test "reads each vnode's current members, omitting ones that cannot be read" do
+  describe "readable_placement/3" do
+    test "reads each vnode's current roles, omitting ones that cannot be read" do
       configs = [{:vn_0, 0}, {:vn_1, 1}, {:vn_2, 2}]
 
       members_of = fn
-        :vn_0 -> {:ok, [:a@h, :b@h]}
+        :vn_0 -> {:ok, voters([:a@h, :b@h])}
         :vn_1 -> {:error, :noproc}
-        :vn_2 -> {:ok, [:b@h, :c@h]}
+        :vn_2 -> {:ok, voters([:b@h, :c@h])}
       end
 
       # vn_1 is unreachable, so it is left out of the current placement
       assert App.readable_placement(configs, members_of) ==
-               [{:vn_0, 0, [:a@h, :b@h]}, {:vn_2, 2, [:b@h, :c@h]}]
+               [{:vn_0, 0, voters([:a@h, :b@h])}, {:vn_2, 2, voters([:b@h, :c@h])}]
+    end
+
+    test "omits a vnode with an unknown role, and reports every such vnode once, in one call" do
+      test_pid = self()
+      unknown = Map.put(voters([:a@h]), :b@h, %{membership: :unknown, uid: nil})
+
+      members_of = fn
+        :vn_0 -> {:ok, unknown}
+        :vn_1 -> {:ok, voters([:a@h])}
+        :vn_2 -> {:ok, unknown}
+      end
+
+      on_unknown = fn vnode_ids -> send(test_pid, {:unknown, vnode_ids}) end
+
+      assert App.readable_placement([{:vn_0, 0}, {:vn_1, 1}, {:vn_2, 2}], members_of, on_unknown) ==
+               [{:vn_1, 1, voters([:a@h])}]
+
+      assert_received {:unknown, [:vn_0, :vn_2]}
+      refute_received {:unknown, _}
+    end
+
+    test "reports nothing when every role is known" do
+      on_unknown = fn _vnode_ids -> flunk("nothing to report") end
+      assert App.readable_placement([{:vn_0, 0}], fn _ -> {:ok, voters([:a@h])} end, on_unknown) != []
     end
   end
 
-  describe "rebalance_member_op/3" do
-    # A member read that reports each ask to the test and answers from `answers` (entry node => answer).
-    defp member_read(answers) do
+  describe "alive_first/2" do
+    test "puts the live nodes first, each group keeping its order" do
+      assert App.alive_first([:a@h, :b@h, :c@h, :d@h], [:d@h, :b@h]) == [:b@h, :d@h, :a@h, :c@h]
+    end
+
+    test "keeps the order when every node, or none, is alive" do
+      assert App.alive_first([:b@h, :a@h], [:a@h, :b@h]) == [:b@h, :a@h]
+      assert App.alive_first([:b@h, :a@h], []) == [:b@h, :a@h]
+      assert App.alive_first([], [:a@h]) == []
+    end
+  end
+
+  describe "rebalance_member_op/4" do
+    # A role read through `Rebalance.member_roles/3`, whose every ask is reported to the test and answered
+    # from `answers` (entry node => the group's members as voters, or an error).
+    defp role_read(answers) do
       test_pid = self()
 
-      fn {vnode_id, entry}, timeout ->
+      members_info = fn {vnode_id, entry} = server_id, timeout ->
         send(test_pid, {:members_asked, vnode_id, entry, timeout})
-        Map.get(answers, entry, :error)
+
+        case Map.get(answers, entry, {:error, :noproc}) do
+          {:ok, nodes} -> {:ok, leader_info(vnode_id, entry, nodes), server_id}
+          error -> error
+        end
       end
+
+      fn server_ids, budget -> Rebalance.member_roles(server_ids, budget, members_info: members_info) end
+    end
+
+    # The shape of a leader's `members_info` answer: its own entry carries `status`.
+    defp leader_info(vnode_id, leader, nodes) do
+      Map.new(nodes, fn node ->
+        peer = %{voter_status: %{membership: :voter}, next_index: 1}
+        {{vnode_id, node}, if(node == leader, do: Map.put(peer, :status, :normal), else: peer)}
+      end)
     end
 
     defp recording_op do
@@ -244,26 +353,60 @@ defmodule Malachi.ApplicationTest do
       end
     end
 
-    test "reads the members through the first entry node that answers, then runs the op with the step's budget" do
+    defp nobody_alive, do: fn -> [] end
+
+    test "reads the roles through the first entry node that answers, then runs the op with the step's budget and those roles" do
       budget = fn -> {:ok, 8_000} end
-      read = member_read(%{b@h: {:ok, [:a@h, :b@h, :c@h]}})
-      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read)
+      read = role_read(%{b@h: {:ok, [:a@h, :b@h, :c@h]}})
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read, nobody_alive())
 
       assert op.(:vn_0, :d@h, budget) == :ok
       assert_received {:members_asked, :vn_0, :a@h, 5_000}
       assert_received {:members_asked, :vn_0, :b@h, 5_000}
-      assert_received {:op, :vn_0, :d@h, [:a@h, :b@h, :c@h], [budget: ^budget]}
+      roles = voters([:a@h, :b@h, :c@h])
+      # b answered as the group's leader, so it leads the members the op asks
+      assert_received {:op, :vn_0, :d@h, [:b@h, :a@h, :c@h], [budget: ^budget, roles: ^roles]}
     end
 
-    test "bounds each membership read by what remains of the budget" do
-      op = App.rebalance_member_op([:a@h], recording_op(), member_read(%{a@h: {:ok, [:a@h]}}))
+    test "asks the live entry nodes first, and hands the op the live members first" do
+      read = role_read(%{c@h: {:ok, [:a@h, :b@h, :c@h]}})
+      op = App.rebalance_member_op([:a@h, :b@h, :c@h], recording_op(), read, fn -> [:c@h, :b@h] end)
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == :ok
+      # the live entry nodes are asked first, in their order in `nodes`: b (no answer), then c
+      assert_received {:members_asked, :vn_0, :b@h, _}
+      assert_received {:members_asked, :vn_0, :c@h, _}
+      refute_received {:members_asked, :vn_0, :a@h, _}
+      # c, the leader that answered, first; then the live members, then the others
+      assert_received {:op, :vn_0, :d@h, [:c@h, :b@h, :a@h], _opts}
+    end
+
+    test "hands the op the leader that answered the read first, whatever its name sorts as" do
+      read = fn _ids, _budget -> {:ok, voters([:a@h, :b@h, :z@h]), {:vn_0, :z@h}} end
+      op = App.rebalance_member_op([:a@h], recording_op(), read, fn -> [:a@h, :b@h, :z@h] end)
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == :ok
+      assert_received {:op, :vn_0, :d@h, [:z@h, :a@h, :b@h], _opts}
+    end
+
+    test "a membership server that does not answer only costs the order" do
+      read = role_read(%{a@h: {:ok, [:a@h, :b@h]}})
+      silent = fn -> exit({:timeout, {GenServer, :call, [Malachi.LogMembership, :alive_members, 5_000]}}) end
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read, silent)
+
+      assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == :ok
+      assert_received {:op, :vn_0, :d@h, [:a@h, :b@h], _opts}
+    end
+
+    test "bounds each role read by what remains of the budget" do
+      op = App.rebalance_member_op([:a@h], recording_op(), role_read(%{a@h: {:ok, [:a@h]}}), nobody_alive())
 
       assert op.(:vn_0, :d@h, fn -> {:ok, 1_300} end) == :ok
       assert_received {:members_asked, :vn_0, :a@h, 1_300}
     end
 
     test "a spent budget reads nothing and runs nothing" do
-      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), member_read(%{a@h: {:ok, [:a@h]}}))
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), role_read(%{a@h: {:ok, [:a@h]}}), nobody_alive())
 
       assert op.(:vn_0, :d@h, fn -> :expired end) == {:error, :lease_expired}
       refute_received {:members_asked, _, _, _}
@@ -275,13 +418,14 @@ defmodule Malachi.ApplicationTest do
       test_pid = self()
 
       # the first entry node takes the rest of the lease and does not answer
-      read = fn {_vnode_id, entry}, _timeout ->
+      members_info = fn {_vnode_id, entry}, _timeout ->
         send(test_pid, {:members_asked, entry})
         Agent.update(budget_left, fn _ -> :expired end)
-        :error
+        {:error, :noproc}
       end
 
-      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read)
+      read = fn ids, budget -> Rebalance.member_roles(ids, budget, members_info: members_info) end
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), read, nobody_alive())
 
       assert op.(:vn_0, :d@h, fn -> Agent.get(budget_left, & &1) end) == {:error, :lease_expired}
       assert_received {:members_asked, :a@h}
@@ -290,63 +434,267 @@ defmodule Malachi.ApplicationTest do
     end
 
     test "no entry node answering within the budget is unreachable, not the lease lost" do
-      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), member_read(%{}))
+      op = App.rebalance_member_op([:a@h, :b@h], recording_op(), role_read(%{}), nobody_alive())
 
       assert op.(:vn_0, :d@h, fn -> {:ok, 8_000} end) == {:error, :unreachable}
       refute_received {:op, _, _, _, _}
     end
 
     test "the budget reaches the real ra ops, which send nothing once it has expired" do
-      read = member_read(%{a@h: {:ok, [:a@h, :b@h]}})
+      read = role_read(%{a@h: {:ok, [:a@h, :b@h]}})
 
-      # a budget that holds for the membership read and is spent by the time the op reads it
-      {:ok, reads} = Agent.start_link(fn -> [{:ok, 8_000}, :expired] end)
+      # a budget that holds for the role read and is spent by the time the op reads it
+      spent_after_read = fn ->
+        {:ok, reads} = Agent.start_link(fn -> [{:ok, 8_000}, :expired] end)
 
-      budget = fn ->
-        Agent.get_and_update(reads, fn
-          [last] -> {last, [last]}
-          [next | rest] -> {next, rest}
-        end)
+        fn ->
+          Agent.get_and_update(reads, fn
+            [last] -> {last, [last]}
+            [next | rest] -> {next, rest}
+          end)
+        end
       end
 
-      add = App.rebalance_member_op([:a@h], &Rebalance.ra_add_member/4, read)
-      assert add.(:vn_0, :d@h, budget) == {:error, :lease_expired}
+      add = App.rebalance_member_op([:a@h], &Rebalance.ra_add_member/4, read, nobody_alive())
+      assert add.(:vn_0, :d@h, spent_after_read.()) == {:error, :lease_expired}
 
-      {:ok, reads} = Agent.start_link(fn -> [{:ok, 8_000}, :expired] end)
-
-      budget = fn ->
-        Agent.get_and_update(reads, fn
-          [last] -> {last, [last]}
-          [next | rest] -> {next, rest}
-        end)
-      end
-
-      remove = App.rebalance_member_op([:a@h], &Rebalance.ra_remove_member/4, read)
-      assert remove.(:vn_0, :b@h, budget) == {:error, :lease_expired}
+      remove = App.rebalance_member_op([:a@h], &Rebalance.ra_remove_member/4, read, nobody_alive())
+      assert remove.(:vn_0, :b@h, spent_after_read.()) == {:error, :lease_expired}
     end
   end
 
-  describe "live_rebalance_plan/5" do
+  describe "rebalance_members_of/2" do
+    test "reads a vnode's roles through the entries, in order, with no lease bounding them" do
+      test_pid = self()
+
+      read = fn server_ids, budget ->
+        send(test_pid, {:read, server_ids, budget.()})
+        {:ok, voters([:a@h]), {:vn_0, :a@h}}
+      end
+
+      assert App.rebalance_members_of([:b@h, :a@h], read).(:vn_0) == {:ok, voters([:a@h])}
+      assert_received {:read, [{:vn_0, :b@h}, {:vn_0, :a@h}], {:ok, :infinity}}
+    end
+
+    test "answers the read's error" do
+      assert App.rebalance_members_of([:a@h], fn _, _ -> {:error, :noproc} end).(:vn_0) == {:error, :noproc}
+    end
+  end
+
+  describe "warn_unknown_roles/1" do
+    import ExUnit.CaptureLog
+
+    test "logs every vnode left out, in one warning" do
+      log = capture_log(fn -> assert App.warn_unknown_roles([:vn_a, :vn_b]) == :ok end)
+      assert log =~ ~r/ 2 vnode/
+      assert log =~ ":vn_a"
+      assert log =~ ":vn_b"
+    end
+  end
+
+  describe "rebalance_plan_now/4" do
+    import ExUnit.CaptureLog
+
+    test "places over the live members, reads through the live nodes first, and warns of what it left out" do
+      test_pid = self()
+
+      read = fn [{vnode_id, _} | _] = server_ids, budget ->
+        send(test_pid, {:read, server_ids, budget.()})
+
+        case vnode_id do
+          :vn_0 -> {:ok, %{a@h: %{membership: :unknown, uid: nil}}, {:vn_0, :a@h}}
+          :vn_1 -> {:ok, voters([:a@h]), {:vn_1, :a@h}}
+        end
+      end
+
+      seams = [
+        alive: fn -> [:b@h] end,
+        configs: fn -> [{:vn_0, 0}, {:vn_1, 1}] end,
+        read_roles: read,
+        formed: fn -> {:ok, MapSet.new([:vn_0, :vn_1])} end
+      ]
+
+      log = capture_log(fn -> send(test_pid, {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], seams)}) end)
+
+      assert_received {:plan, [%{vnode_id: :vn_1, add: [:b@h], remove: [:a@h]}]}
+      assert_received {:read, [{:vn_0, :b@h}, {:vn_0, :a@h}], {:ok, :infinity}}
+      assert log =~ ~r/ 1 vnode/
+      assert log =~ ":vn_0"
+    end
+
+    # Three vnodes on a@h, each a voter there; b@h is the only live node, so each one would move.
+    defp moving_seams(formed) do
+      read = fn [{vnode_id, _} | _], _budget -> {:ok, voters([:a@h]), {vnode_id, :a@h}} end
+
+      [
+        alive: fn -> [:b@h] end,
+        configs: fn -> [{:vn_0, 0}, {:vn_1, 1}, {:vn_2, 2}] end,
+        read_roles: read,
+        formed: formed
+      ]
+    end
+
+    defp plan_vnodes(plan), do: plan |> Enum.map(& &1.vnode_id) |> Enum.sort()
+
+    test "a vnode the ring does not mark as formed is left out of the plan, and logged" do
+      all =
+        App.rebalance_plan_now([:a@h, :b@h], 1, [], moving_seams(fn -> {:ok, MapSet.new([:vn_0, :vn_1, :vn_2])} end))
+
+      assert plan_vnodes(all) == [:vn_0, :vn_1, :vn_2]
+
+      log =
+        capture_log(fn ->
+          plan = App.rebalance_plan_now([:a@h, :b@h], 1, [], moving_seams(fn -> {:ok, MapSet.new([:vn_0, :vn_2])} end))
+          send(self(), {:plan, plan})
+        end)
+
+      assert_received {:plan, plan}
+      assert plan_vnodes(plan) == [:vn_0, :vn_2]
+      # the vnodes still moved move exactly where they would have with nothing left out
+      assert Enum.sort(plan) == Enum.sort(Enum.reject(all, &(&1.vnode_id == :vn_1)))
+      assert log =~ ":vn_1"
+      assert log =~ "does not mark as formed"
+    end
+
+    test "with max_skew, leaving a vnode out does not change what the others move to" do
+      place = [max_skew: 1]
+
+      all =
+        App.rebalance_plan_now([:a@h, :b@h], 1, place, moving_seams(fn -> {:ok, MapSet.new([:vn_0, :vn_1, :vn_2])} end))
+
+      some = App.rebalance_plan_now([:a@h, :b@h], 1, place, moving_seams(fn -> {:ok, MapSet.new([:vn_0])} end))
+
+      assert some == Enum.filter(all, &(&1.vnode_id == :vn_0))
+    end
+
+    test "a ring whose marks cannot be read moves nothing" do
+      log =
+        capture_log(fn ->
+          send(self(), {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], moving_seams(fn -> :error end))})
+        end)
+
+      assert_received {:plan, []}
+      assert log =~ "the rebalance moves nothing"
+    end
+
+    test "by default the marks are those of the ring this node adopted, and none adopted moves nothing" do
+      seams = Keyword.delete(moving_seams(nil), :formed)
+      assert capture_log(fn -> assert App.rebalance_plan_now([:a@h, :b@h], 1, [], seams) == [] end) =~ "moves nothing"
+    end
+  end
+
+  describe "repair_plan_now/2" do
+    import ExUnit.CaptureLog
+
+    defp role(membership, uid), do: %{membership: membership, uid: uid}
+
+    # Group roles: vn_0 counts a (initial voter), b (voter U0b) and c (promotable P0c); vn_1 counts a
+    # (voter U1a) and d (voter U1d); vn_2 cannot be read; vn_3 has an unknown role on a.
+    defp repair_roles do
+      fn [{vnode_id, _} | _], _budget ->
+        case vnode_id do
+          :vn_0 ->
+            {:ok, %{a@h: role(:voter, nil), b@h: role(:voter, "U0b"), c@h: role(:promotable, "P0c")}, {:vn_0, :a@h}}
+
+          :vn_1 ->
+            {:ok, %{a@h: role(:voter, "U1a"), d@h: role(:voter, "U1d")}, {:vn_1, :a@h}}
+
+          :vn_2 ->
+            {:error, :timeout}
+
+          :vn_3 ->
+            {:ok, %{a@h: role(:unknown, nil)}, {:vn_3, :a@h}}
+        end
+      end
+    end
+
+    defp repair_seams(probe) do
+      [
+        alive: fn -> [:a@h, :b@h, :c@h, :d@h] end,
+        configs: fn -> [{:vn_0, 0}, {:vn_1, 1}, {:vn_2, 2}, {:vn_3, 3}] end,
+        read_roles: repair_roles(),
+        probe: probe
+      ]
+    end
+
+    test "lists the counted members whose node has no server, or one under another uid, sorted" do
+      test_pid = self()
+
+      registered = %{
+        a@h: %{vn_0: "ANY", vn_1: "U1a"},
+        b@h: %{vn_0: :undefined},
+        c@h: %{vn_0: "RUNNING"},
+        d@h: %{vn_1: "U1d"}
+      }
+
+      probe = fn node, vnode_ids ->
+        send(test_pid, {:probe, node, Enum.sort(vnode_ids)})
+        {:ok, Map.fetch!(registered, node)}
+      end
+
+      assert App.repair_plan_now([:a@h, :b@h, :c@h, :d@h], repair_seams(probe)) == [{:vn_0, :b@h}, {:vn_0, :c@h}]
+
+      # every member node is asked once, for all its vnodes
+      assert_received {:probe, :a@h, [:vn_0, :vn_1]}
+      assert_received {:probe, :b@h, [:vn_0]}
+      assert_received {:probe, :d@h, [:vn_1]}
+    end
+
+    test "a node that cannot be probed lists nothing, warned about once per reason" do
+      probe = fn
+        :b@h, _vnode_ids -> {:error, {:error, {:exception, :undef, [:stack]}}}
+        _node, vnode_ids -> {:ok, Map.new(vnode_ids, &{&1, :undefined})}
+      end
+
+      plan = fn -> App.repair_plan_now([:a@h, :b@h, :c@h, :d@h], repair_seams(probe)) end
+      log = capture_log(fn -> send(self(), {:plan, plan.()}) end)
+
+      assert_received {:plan, [{:vn_0, :a@h}, {:vn_0, :c@h}, {:vn_1, :a@h}, {:vn_1, :d@h}]}
+      assert log =~ "could not read the servers registered on node :b@h for the repair: :undef"
+      refute capture_log(fn -> plan.() end) =~ "could not read"
+    end
+
+    test "a probe that does not answer in time lists nothing for its node" do
+      probe = fn
+        :b@h, _vnode_ids -> Process.sleep(:infinity)
+        _node, vnode_ids -> {:ok, Map.new(vnode_ids, &{&1, :undefined})}
+      end
+
+      log = capture_log(fn -> send(self(), {:plan, App.repair_plan_now([:a@h, :b@h], repair_seams(probe))}) end)
+      assert_received {:plan, plan}
+      refute {:vn_0, :b@h} in plan
+      assert log =~ "node :b@h"
+    end
+
+    test "with the live probe, a node that is not connected lists nothing" do
+      seams = repair_seams(nil) |> Keyword.delete(:probe)
+      capture_log(fn -> assert App.repair_plan_now([:a@h], seams) == [] end)
+    end
+  end
+
+  describe "live_rebalance_plan/6" do
+    defp roles_from(placement) do
+      fn id -> {:ok, placement |> Enum.find(&(elem(&1, 0) == id)) |> elem(2) |> voters()} end
+    end
+
     test "plans the moves from current ra memberships to the placement desired over live members" do
       configs = App.sharded_vnodes(:log_meta, 12)
       # current: every vnode lives on {a,b,c}; desired: recomputed over {a,b,c,d} (d joined)
       current = App.desired_placement(:log_meta, 12, [:a@h, :b@h, :c@h], 2)
-      members_of = fn id -> {:ok, current |> Enum.find(&(elem(&1, 0) == id)) |> elem(2)} end
 
-      plan = App.live_rebalance_plan(configs, members_of, [:a@h, :b@h, :c@h, :d@h], 2)
+      plan = App.live_rebalance_plan(configs, roles_from(current), [:a@h, :b@h, :c@h, :d@h], 2)
 
       # equivalent to diffing the current against the desired-over-live directly
       desired = App.desired_placement(:log_meta, 12, [:a@h, :b@h, :c@h, :d@h], 2)
-      assert plan == App.rebalance_plan(current, desired)
+      assert plan == App.rebalance_plan(as_roles(current), desired)
       refute plan == []
     end
 
     test "is empty when the live membership already matches the current placement" do
       configs = App.sharded_vnodes(:log_meta, 6)
       current = App.desired_placement(:log_meta, 6, [:a@h, :b@h, :c@h], 2)
-      members_of = fn id -> {:ok, current |> Enum.find(&(elem(&1, 0) == id)) |> elem(2)} end
 
-      assert App.live_rebalance_plan(configs, members_of, [:a@h, :b@h, :c@h], 2) == []
+      assert App.live_rebalance_plan(configs, roles_from(current), [:a@h, :b@h, :c@h], 2) == []
     end
 
     test "never plans for an unreadable vnode (it is excluded from both current and desired)" do
@@ -354,28 +702,28 @@ defmodule Malachi.ApplicationTest do
       # vn 3 is unreadable; every other vnode currently lives on {a,b}
       members_of = fn
         :log_meta_vn_3 -> {:error, :noproc}
-        _other -> {:ok, [:a@h, :b@h]}
+        _other -> {:ok, voters([:a@h, :b@h])}
       end
 
       plan = App.live_rebalance_plan(configs, members_of, [:a@h, :b@h, :c@h, :d@h], 2)
 
       refute Enum.any?(plan, &(&1.vnode_id == :log_meta_vn_3))
     end
-  end
 
-  describe "try_members/2" do
-    test "returns the members of the first node that answers, skipping ones that cannot be reached" do
-      members_fun = fn
-        :a@h -> :error
-        :b@h -> {:ok, [:b@h, :c@h]}
-        :c@h -> {:ok, [:should_not_reach]}
+    test "never plans for a vnode with an unknown role, and hands its id to on_unknown" do
+      test_pid = self()
+      configs = App.sharded_vnodes(:log_meta, 6)
+
+      members_of = fn
+        :log_meta_vn_3 -> {:ok, Map.put(voters([:a@h]), :b@h, %{membership: :unknown, uid: nil})}
+        _other -> {:ok, voters([:a@h, :b@h])}
       end
 
-      assert App.try_members([:a@h, :b@h, :c@h], members_fun) == {:ok, [:b@h, :c@h]}
-    end
+      on_unknown = &send(test_pid, {:unknown, &1})
+      plan = App.live_rebalance_plan(configs, members_of, [:a@h, :b@h, :c@h, :d@h], 2, [], on_unknown)
 
-    test "returns {:error, :unreachable} when no node answers" do
-      assert App.try_members([:a@h, :b@h], fn _node -> :error end) == {:error, :unreachable}
+      refute Enum.any?(plan, &(&1.vnode_id == :log_meta_vn_3))
+      assert_received {:unknown, [:log_meta_vn_3]}
     end
   end
 
@@ -445,10 +793,27 @@ defmodule Malachi.ApplicationTest do
           resume: fn server ->
             send(test_pid, {:resumed, server})
             :ok
-          end
+          end,
+          # the seed as it is, as `VnodeLocation.resolve/2` with nothing in ra and nothing alive
+          location: fn vnode_id, seed -> Enum.map(seed, &{vnode_id, &1}) end
         ],
         overrides
       )
+    end
+
+    test "a group is asked through where its seed resolves to, a node the seed does not mention included" do
+      test_pid = self()
+
+      members = fn {:vn_a, node} = server ->
+        send(test_pid, {:asked, server})
+        if node == :moved@h, do: {:ok, [:moved@h, :n3@h]}, else: :error
+      end
+
+      # the rebalance moved the group off its seed: n1 and n2 hold nothing, moved@h holds a member
+      opts = resume_opts(members: members, peers: [], location: fn v, _seed -> [{v, :moved@h}, {v, :n1@h}] end)
+
+      assert App.resume_local_vnodes([{:vn_a, 0, [:n1@h, :n2@h, :n3@h]}], :n3@h, opts) == [{:vn_a, :ok}]
+      assert_received {:asked, {:vn_a, :moved@h}}
     end
 
     test "resumes this node's stopped member of every vnode the group still counts it in" do
@@ -973,6 +1338,81 @@ defmodule Malachi.ApplicationTest do
       assert App.parse_topology("n1@h=a,bogus,n2@h=b") == %{:n1@h => "a", :n2@h => "b"}
     end
   end
+
+  describe "the boot path's sources for the marks and the probe" do
+    import ExUnit.CaptureLog
+
+    alias Malachi.Cluster.Membership
+    alias Malachi.Cluster.MembershipServer
+    alias Malachi.Cluster.RingTopology
+    alias Malachi.Test.PollingHelper
+    alias Malachi.Test.RingFixtures
+
+    @timings [protocol_period: 15, ack_timeout: 15, suspicion_timeout: 90]
+
+    # A membership whose view holds `ghost`, a node that never answers, once it counts it dead.
+    defp membership_with_dead_peer do
+      name = :"app_boot_ms_#{System.unique_integer([:positive])}"
+      ghost = :"ghost_#{System.unique_integer([:positive])}@127.0.0.1"
+      start_supervised!({MembershipServer, [name: name, peers: [{name, ghost}]] ++ @timings}, id: name)
+
+      PollingHelper.wait_until!(fn -> Membership.status(MembershipServer.view(name), {name, ghost}) == :dead end)
+      {name, ghost}
+    end
+
+    test "a sharded node hands the broker the resolved ring, the live ring and the probe's universe" do
+      {membership, ghost} = membership_with_dead_peer()
+      resolved = RingFixtures.topology([vn_0: 0], formed: [:vn_0])
+      live = RingFixtures.topology([vn_0: 0, vn_1: 1], version: 3)
+      :ok = MembershipServer.set_topology(membership, live)
+      vnodes = RingTopology.vnode_placement(resolved)
+
+      opts = App.metadata_opts(:cluster, [:cfg@h], vnodes, resolved, membership)
+
+      assert opts[:metadata_vnodes] == vnodes
+      assert opts[:metadata_topology] == resolved
+      assert opts[:metadata_topology_fn].() == live
+      assert is_function(opts[:bootstrap_orchestrator], 0)
+
+      # the configured nodes and every node of the view, a dead one included: a dead node may hold a member
+      universe = opts[:bootstrap_universe].()
+      assert Enum.sort(universe) == Enum.sort([:cfg@h, node(), ghost])
+      refute ghost in MembershipServer.alive_nodes_local(membership)
+    end
+
+    test "with no membership to read, the universe is unknown and nothing can be formed from it" do
+      opts =
+        App.metadata_opts(:cluster, [:cfg@h], [{:vn_0, 0, [node()]}], nil, :"app_boot_none_#{System.unique_integer()}")
+
+      assert opts[:bootstrap_universe].() == :unknown
+    end
+
+    test "an unsharded control plane takes none of them" do
+      opts = App.metadata_opts(:cluster, [node()], nil, nil)
+      refute Keyword.has_key?(opts, :bootstrap_universe)
+      refute Keyword.has_key?(opts, :metadata_topology)
+    end
+
+    test "the rebalance reads its marks from the ring the membership holds" do
+      {membership, _ghost} = membership_with_dead_peer()
+      :ok = MembershipServer.set_topology(membership, RingFixtures.topology([vn_0: 0, vn_1: 1], formed: [:vn_1]))
+
+      assert App.current_formed(membership) == {:ok, MapSet.new([:vn_1])}
+
+      seams = moving_seams(fn -> App.current_formed(membership) end)
+      log = capture_log(fn -> send(self(), {:plan, App.rebalance_plan_now([:a@h, :b@h], 1, [], seams)}) end)
+
+      assert_received {:plan, plan}
+      assert plan_vnodes(plan) == [:vn_1]
+      assert log =~ ":vn_0"
+    end
+
+    test "a membership that holds no ring, or none at all, gives no marks" do
+      {membership, _ghost} = membership_with_dead_peer()
+      assert App.current_formed(membership) == :error
+      assert App.current_formed(:"app_boot_none_#{System.unique_integer()}") == :error
+    end
+  end
 end
 
 defmodule Malachi.ApplicationLivePlacementTest do
@@ -987,10 +1427,11 @@ defmodule Malachi.ApplicationLivePlacementTest do
   """
   use ExUnit.Case, async: false
 
+  import Malachi.Test.RingFixtures, only: [topology: 2]
+
   alias Malachi.Application, as: App
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MembershipServer
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Test.AppChildren
 
   setup do
@@ -1012,16 +1453,6 @@ defmodule Malachi.ApplicationLivePlacementTest do
     def handle_call(_message, _from, state), do: {:noreply, state}
   end
 
-  defp topology(vnodes, placements) do
-    ring =
-      Enum.reduce(vnodes, HashRing.new(), fn {id, token}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, id, token)
-        ring
-      end)
-
-    RingTopology.new(ring, placements)
-  end
-
   defp start_membership(opts \\ []) do
     {:ok, pid} = MembershipServer.start_link([name: @membership, self_ref: {@membership, node()}] ++ opts)
     on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
@@ -1029,17 +1460,17 @@ defmodule Malachi.ApplicationLivePlacementTest do
   end
 
   test "reads the vnodes the gossiped ring names, in token order" do
-    start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], %{vn_a: [:n1@h], vn_b: [:n2@h]}))
+    start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], placements: %{vn_a: [:n1@h], vn_b: [:n2@h]}))
 
     assert App.current_vnodes() == {:ok, [{:vn_a, 100, [:n1@h]}, {:vn_b, 900, [:n2@h]}]}
   end
 
   test "a ring change is visible to the very next read" do
-    membership = start_membership(topology: topology([{:vn_a, 100}], %{vn_a: [:n1@h]}))
+    membership = start_membership(topology: topology([{:vn_a, 100}], placements: %{vn_a: [:n1@h]}))
     assert {:ok, [{:vn_a, 100, [:n1@h]}]} = App.current_vnodes()
 
     # what a split publishes: a higher version carrying the new vnode
-    grown = topology([{:vn_a, 100}, {:vn_new, 700}], %{vn_a: [:n1@h], vn_new: [:n2@h]})
+    grown = topology([{:vn_a, 100}, {:vn_new, 700}], placements: %{vn_a: [:n1@h], vn_new: [:n2@h]})
     :ok = MembershipServer.set_topology(membership, %{grown | version: 1})
 
     assert {:ok, [{:vn_a, 100, [:n1@h]}, {:vn_new, 700, [:n2@h]}]} = App.current_vnodes()
@@ -1070,7 +1501,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   describe "current_ring/0" do
     test "is the gossiped ring" do
-      start_membership(topology: topology([{:vn_a, 100}], %{vn_a: [:n1@h]}))
+      start_membership(topology: topology([{:vn_a, 100}], placements: %{vn_a: [:n1@h]}))
 
       assert %HashRing{} = ring = App.current_ring()
       assert {:ok, :vn_a} = HashRing.route(ring, "anything")
@@ -1088,7 +1519,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   describe "current_vnode_configs/0" do
     test "is the live ring's vnodes and tokens, which is what a rebalancing plan moves" do
-      start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], %{vn_a: [:n1@h], vn_b: [:n2@h]}))
+      start_membership(topology: topology([{:vn_b, 900}, {:vn_a, 100}], placements: %{vn_a: [:n1@h], vn_b: [:n2@h]}))
 
       assert App.current_vnode_configs() == [{:vn_a, 100}, {:vn_b, 900}]
     end
@@ -1102,12 +1533,12 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   describe "vnode_coordinator_manager_opts/0" do
     test "resolves the placement on every call instead of capturing one" do
-      membership = start_membership(topology: topology([{:vn_a, 100}], %{vn_a: [:n1@h]}))
+      membership = start_membership(topology: topology([{:vn_a, 100}], placements: %{vn_a: [:n1@h]}))
       opts = App.vnode_coordinator_manager_opts()
 
       assert {:ok, [{:vn_a, 100, [:n1@h]}]} = opts[:placement].()
 
-      grown = topology([{:vn_a, 100}, {:vn_new, 700}], %{vn_a: [:n1@h], vn_new: [:n2@h]})
+      grown = topology([{:vn_a, 100}, {:vn_new, 700}], placements: %{vn_a: [:n1@h], vn_new: [:n2@h]})
       :ok = MembershipServer.set_topology(membership, %{grown | version: 1})
 
       assert {:ok, [{:vn_a, 100, [:n1@h]}, {:vn_new, 700, [:n2@h]}]} = opts[:placement].()
@@ -1260,5 +1691,203 @@ defmodule Malachi.ApplicationDistributionSafeTest do
     {output, _} = gate(DistGuard.check(facts))
     assert_received {:halted, 78}
     assert output =~ "does not run over TLS"
+  end
+end
+
+defmodule Malachi.ApplicationLeaseTimingsTest do
+  @moduledoc """
+  The rebalancing lease's timings as the application reads them: `lease_timings/0`, the startup gate
+  `ensure_lease_timings/2`, the margin warning and the holder's child spec.
+
+  `async: false`: these tests set the application environment the timings are read from, and the gate's
+  refusal goes to standard error (see `Malachi.ApplicationAdvertisedAddressTest`).
+  """
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
+
+  alias Malachi.Application, as: App
+  alias Malachi.Cluster.LeaseWork
+  alias Malachi.Cluster.RaCluster
+  alias Malachi.Cluster.Rebalance
+  alias Malachi.Config
+
+  @tail Rebalance.request_tail_ms()
+
+  @keys [:lease_duration_ms, :lease_renew_deadline_ms, :lease_retry_period_ms]
+
+  setup do
+    saved = Map.new(@keys, &{&1, Application.fetch_env(:malachi, &1)})
+
+    on_exit(fn ->
+      Enum.each(saved, fn
+        {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
+        {key, :error} -> Application.delete_env(:malachi, key)
+      end)
+    end)
+
+    Enum.each(@keys, &Application.delete_env(:malachi, &1))
+    :ok
+  end
+
+  defp put_timings(duration, renew_deadline, retry_period) do
+    Application.put_env(:malachi, :lease_duration_ms, duration)
+    Application.put_env(:malachi, :lease_renew_deadline_ms, renew_deadline)
+    Application.put_env(:malachi, :lease_retry_period_ms, retry_period)
+  end
+
+  describe "lease_timings/0" do
+    test "falls back to the defaults when nothing is configured" do
+      assert App.lease_timings() == Config.default_lease_timings()
+    end
+
+    test "reads the configured timings" do
+      put_timings(30_000, 20_000, 3_000)
+      assert App.lease_timings() == %{duration_ms: 30_000, renew_deadline_ms: 20_000, retry_period_ms: 3_000}
+    end
+
+    test "refuses a renew deadline at or above the configured duration" do
+      put_timings(15_000, 20_000, 2_000)
+
+      assert_raise RuntimeError, ~r/MALACHI_LEASE_RENEW_DEADLINE_MS \(20000\) must be less than/, fn ->
+        App.lease_timings()
+      end
+    end
+  end
+
+  describe "ensure_lease_timings/2" do
+    defp gate(timings_fun) do
+      test = self()
+      halt = fn status -> send(test, {:halted, status}) end
+
+      output =
+        capture_io(:stderr, fn ->
+          capture_log(fn -> send(test, {:result, App.ensure_lease_timings(timings_fun, halt)}) end)
+        end)
+
+      {output, receive(do: ({:result, result} -> result))}
+    end
+
+    test "valid timings let the node start and come back as they were read" do
+      put_timings(30_000, 20_000, 3_000)
+      assert {"", %{renew_deadline_ms: 20_000}} = gate(&App.lease_timings/0)
+      refute_received {:halted, _status}
+    end
+
+    test "timings that break the triangle refuse the start with the settings named" do
+      put_timings(15_000, 20_000, 2_000)
+      {output, _} = gate(&App.lease_timings/0)
+
+      assert_received {:halted, 78}
+      assert output =~ "REFUSING TO START (exit 78)"
+      assert output =~ "MALACHI_LEASE_RENEW_DEADLINE_MS (20000) must be less than MALACHI_LEASE_DURATION_MS (15000)"
+    end
+  end
+
+  describe "warn_short_lease_margin/1" do
+    test "warns when the margin is shorter than one membership request" do
+      log =
+        capture_log(fn ->
+          assert App.warn_short_lease_margin(%{duration_ms: 14_999, renew_deadline_ms: 10_000}) == :warned
+        end)
+
+      assert log =~ "leaves 4999 ms, less than one membership request (5000 ms)"
+    end
+
+    test "is quiet at exactly one membership request, the defaults' margin" do
+      log =
+        capture_log(fn ->
+          assert App.warn_short_lease_margin(Config.default_lease_timings()) == :ok
+        end)
+
+      refute log =~ "membership request"
+    end
+  end
+
+  describe "lease_holder_child/0" do
+    test "hands the holder the checked timings" do
+      put_timings(30_000, 20_000, 3_000)
+      %{start: {_module, :start_link, [opts]}} = App.lease_holder_child()
+
+      assert opts[:retry_period_ms] == 3_000
+      assert opts[:renew_deadline_ms] == 20_000
+    end
+
+    test "gives the holder time to finish a renewal in flight and then release, on shutdown" do
+      %{renew_ms: renewal, release_ms: release, shutdown_ms: budget} = App.lease_holder_timeouts()
+      assert %{shutdown: ^budget} = App.lease_holder_child()
+
+      assert budget >= renewal + release
+      # each wait is bounded below ra's default, which a call without its own timeout would get
+      assert renewal <= RaCluster.default_timeout()
+      assert release < RaCluster.default_timeout()
+    end
+
+    test "the release seam hands the lease back with the release timeout, so it fits the shutdown" do
+      test_pid = self()
+
+      release = fn server, candidate, fence, timeout ->
+        send(test_pid, {:release, server, candidate, fence, timeout})
+        {:ok, :ok}
+      end
+
+      %{start: {_module, :start_link, [opts]}} = App.lease_holder_child(release: release, lease_work: marker(@tail))
+
+      assert opts[:release].(9) == :released
+      %{release_ms: timeout} = App.lease_holder_timeouts()
+      assert_received {:release, {Malachi.LogLease, candidate}, candidate, 9, ^timeout}
+      assert candidate == node()
+    end
+  end
+
+  describe "release_lease/3" do
+    defp marker(ended_ago_ms) do
+      key = {__MODULE__, make_ref()}
+      on_exit(fn -> :persistent_term.erase(key) end)
+      ref = LeaseWork.init(key: key)
+      :atomics.put(ref, 2, System.monotonic_time(:millisecond) - ended_ago_ms)
+      [ref: ref]
+    end
+
+    test "hands the lease back when no lease work can still land, and logs nothing" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      log = capture_log(fn -> assert App.release_lease(7, release, marker(@tail)) == :released end)
+
+      assert_received {:released, 7}
+      refute log =~ "rebalancing lease"
+    end
+
+    test "says so when the release does not go through, which leaves the lease to expire" do
+      log =
+        capture_log(fn ->
+          assert App.release_lease(7, fn _fence -> {:error, :timeout} end, marker(@tail)) == :failed
+        end)
+
+      assert log =~ "the rebalancing lease was not handed back at fence 7 ({:error, :timeout})"
+    end
+
+    test "does not release when the node has no marker to tell whether lease work may still land" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      absent = [key: {__MODULE__, make_ref()}]
+      log = capture_log([level: :info], fn -> assert App.release_lease(7, release, absent) == :skipped end)
+
+      refute_received {:released, _fence}
+      assert log =~ "rebalancing lease not handed back at fence 7"
+    end
+
+    test "does not release while lease work of this node may still land" do
+      test_pid = self()
+      release = fn fence -> send(test_pid, {:released, fence}) && {:ok, :ok} end
+
+      log = capture_log([level: :info], fn -> assert App.release_lease(7, release, marker(0)) == :skipped end)
+
+      refute_received {:released, _fence}
+      assert log =~ "rebalancing lease not handed back at fence 7"
+    end
   end
 end

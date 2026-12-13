@@ -14,13 +14,12 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementMultinodeTest do
 
   @moduletag :multinode
 
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.Rebalance
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeCoordinatorManager, as: Manager
   alias Malachi.Test.Distribution
   alias Malachi.Test.RaPeers
+  alias Malachi.Test.RingFixtures
   alias Malachi.Test.TmpDir
   alias Malachi.Test.VnodeCoordinatorProbe, as: Probe
 
@@ -42,10 +41,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementMultinodeTest do
   end
 
   # The ring as the cluster published it: one vnode, placed on the two nodes that formed it.
-  defp topology(vnode, nodes) do
-    {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
-    RingTopology.new(ring, %{vnode => nodes})
-  end
+  defp topology(vnode, nodes), do: RingFixtures.topology([{vnode, 0, nodes}])
 
   test "a node added to a vnode's ra cluster runs its coordinators once it leads, with no restart" do
     node_a = start_peer()

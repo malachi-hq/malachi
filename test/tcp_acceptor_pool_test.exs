@@ -4,6 +4,7 @@ defmodule Malachi.TCPAcceptorPoolTest do
   alias Malachi.TCPAcceptorPool
   alias Malachi.Test.CertFixtures
   alias Malachi.Test.TmpDir
+  alias Malachi.Wire
 
   # Every pool started here is registered under its own name, so it runs beside the application's pool
   # (which holds the module name) and its bound port is recorded under that name, never over the
@@ -13,6 +14,25 @@ defmodule Malachi.TCPAcceptorPoolTest do
   defp start_pool(port) do
     name = pool_name()
     {start_supervised({TCPAcceptorPool, {port, name: name}}, id: name), name}
+  end
+
+  # The TLS listener on, with a throwaway certificate, for the pools this test starts.
+  defp enable_tls do
+    dir = TmpDir.path("malachi_pool_tls")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    %{certfile: certfile, keyfile: keyfile} = CertFixtures.server_cert!(dir)
+
+    for {key, value} <- [enable_tls: true, tls_certfile: certfile, tls_keyfile: keyfile] do
+      previous = Application.fetch_env(:malachi, key)
+      Application.put_env(:malachi, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, old} -> Application.put_env(:malachi, key, old)
+          :error -> Application.delete_env(:malachi, key)
+        end
+      end)
+    end
   end
 
   defp acceptor_ports(pool) do
@@ -94,21 +114,7 @@ defmodule Malachi.TCPAcceptorPoolTest do
     end
 
     test "over TLS reads the bound port from the ssl socket" do
-      dir = TmpDir.path("malachi_pool_tls")
-      on_exit(fn -> File.rm_rf!(dir) end)
-      %{certfile: certfile, keyfile: keyfile} = CertFixtures.server_cert!(dir)
-
-      for {key, value} <- [enable_tls: true, tls_certfile: certfile, tls_keyfile: keyfile] do
-        previous = Application.fetch_env(:malachi, key)
-        Application.put_env(:malachi, key, value)
-
-        on_exit(fn ->
-          case previous do
-            {:ok, old} -> Application.put_env(:malachi, key, old)
-            :error -> Application.delete_env(:malachi, key)
-          end
-        end)
-      end
+      enable_tls()
 
       {{:ok, pool}, name} = start_pool(0)
       port = TCPAcceptorPool.port(name)
@@ -118,6 +124,26 @@ defmodule Malachi.TCPAcceptorPoolTest do
       client_opts = [:binary, active: false, verify: :verify_none, versions: [:"tlsv1.3", :"tlsv1.2"]]
       assert {:ok, client} = :ssl.connect(~c"127.0.0.1", port, client_opts, 5_000)
       :ssl.close(client)
+    end
+  end
+
+  describe "a TLS 1.2 client" do
+    test "is refused a renegotiation, and its connection goes on" do
+      enable_tls()
+      {{:ok, _pool}, name} = start_pool(0)
+
+      client_opts = [:binary, active: false, verify: :verify_none, versions: [:"tlsv1.2"]]
+      assert {:ok, client} = :ssl.connect(~c"127.0.0.1", TCPAcceptorPool.port(name), client_opts, 5_000)
+      on_exit(fn -> :ssl.close(client) end)
+      assert {:ok, [protocol: :"tlsv1.2"]} = :ssl.connection_information(client, [:protocol])
+
+      assert :ssl.renegotiate(client) == {:error, :renegotiation_rejected}
+
+      :ok = :ssl.send(client, Wire.encode_request(Wire.auth_key(), 1, Wire.encode_auth_req("app", "app123")))
+      assert {:ok, <<length::32>>} = :ssl.recv(client, 4, 5_000)
+      assert {:ok, body} = :ssl.recv(client, length, 5_000)
+      assert {1, code, _token} = Wire.decode_response(body)
+      assert code == Wire.ok_code()
     end
   end
 

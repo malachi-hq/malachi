@@ -280,6 +280,17 @@ defmodule DepsCheckTest do
       assert MapSet.disjoint?(MapSet.new(gates), MapSet.new(@drills))
     end
 
+    test "every test path a gate names exists, so no gate passes by running nothing" do
+      # mix test exits 0 when one of the paths it is given is gone, which made the tracing gate pass on a file
+      # deleted long before. Each path a tier names must still be there.
+      for tier <- DepsCheck.tier_names(),
+          "mix test " <> args <- DepsCheck.gates_for([tier]),
+          path <- String.split(args),
+          String.starts_with?(path, "test/") do
+        assert File.exists?(path), "#{tier} names #{path}, which does not exist"
+      end
+    end
+
     test "the non-Hex tiers are the only ones without the base Hex gates" do
       assert Enum.sort(DepsCheck.non_hex_tiers()) == [:actions, :docker]
 
@@ -951,6 +962,12 @@ defmodule DepsCheckTest do
         "mix deps.audit" => %{"evidence" => run_url, "sha" => @head, "workflow" => "security.yml"},
         "scripts/docker-upgrade-chaos.sh" => %{"evidence" => run_url, "sha" => @head, "workflow" => "upgrade-chaos.yml"},
         "scripts/docker-chaos-test.sh" => %{"evidence" => run_url, "sha" => @head, "workflow" => "results.yml"},
+        "scripts/docker-config-chaos.sh" => %{"evidence" => run_url, "sha" => @head, "workflow" => "config-chaos.yml"},
+        "scripts/docker-reshard-restart-chaos.sh" => %{
+          "evidence" => run_url,
+          "sha" => @head,
+          "workflow" => "reshard-chaos.yml"
+        },
         "mix test --only multinode" => %{"evidence" => run_url, "sha" => @head, "workflow" => "ci.yml"}
       }
 
@@ -964,6 +981,37 @@ defmodule DepsCheckTest do
 
       assert {["NOT VERIFIED consensus", "  mix deps.audit: a run of ci.yml does not prove it" <> _], 3} =
                DepsCheck.run(["verdict", "consensus", wrong, @head, @main, @tree])
+    end
+
+    test "takes a drill's run only from that drill's own workflow", %{dir: dir} do
+      run_url = "https://github.com/HectorIFC/malachi/actions/runs/8"
+
+      drills = %{
+        "scripts/docker-chaos-test.sh" => "results.yml",
+        "scripts/docker-config-chaos.sh" => "config-chaos.yml",
+        "scripts/docker-reshard-restart-chaos.sh" => "reshard-chaos.yml",
+        "scripts/docker-storage-chaos.sh" => "storage-chaos.yml",
+        "scripts/docker-upgrade-chaos.sh" => "upgrade-chaos.yml"
+      }
+
+      for {gate, own} <- drills, {_, workflow} <- drills do
+        file =
+          results(dir, DepsCheck.gates_for([:consensus]), %{
+            gate => %{"evidence" => run_url, "sha" => @head, "workflow" => workflow}
+          })
+
+        expected =
+          if workflow == own,
+            do: {["VERIFIED consensus"], 0},
+            else:
+              {[
+                 "NOT VERIFIED consensus",
+                 "  #{gate}: a run of #{workflow} does not prove it: keep the log of a run on Linux"
+               ], 3}
+
+        assert DepsCheck.run(["verdict", "consensus", file, @head, @main, @tree]) == expected,
+               "#{gate} from a run of #{workflow}"
+      end
     end
 
     test "takes several tiers for a group that mixes them", %{dir: dir} do

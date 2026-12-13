@@ -520,9 +520,11 @@ defmodule Malachi.Console.Api do
 
   # A path segment arrives percent-encoded (`path_info` is not decoded); a topic name is the decoded text.
   # `URI.decode/1` leaves a malformed escape such as `%zz` as it is, which would then be looked up as a name,
-  # so a `%` not followed by two hex digits is refused here.
+  # so a `%` not followed by two hex digits is refused here. So is a name that is not UTF-8, which no answer
+  # could carry back.
   defp decode_segment(raw) do
-    if raw =~ ~r/%(?![0-9A-Fa-f]{2})/, do: :error, else: {:ok, URI.decode(raw)}
+    name = URI.decode(raw)
+    if raw =~ ~r/%(?![0-9A-Fa-f]{2})/ or not String.valid?(name), do: :error, else: {:ok, name}
   end
 
   defp replication_factor, do: Application.get_env(:malachi, :log_replication_factor, 3)

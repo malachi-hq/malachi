@@ -933,7 +933,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   @impl true
-  def handle_call({:seal, segment_id, base_offset}, _from, state) do
+  def handle_call({:seal, segment_id, base_offset}, {caller, _tag}, state) do
     # `Log.seal/1` fsyncs before it writes its marker, so the numbers below describe records that can
     # actually be READ back. A log's next offset counts buffered records too, and the store serves only
     # committed ones, so answering unflushed would seal a segment at a length its own replicas cannot
@@ -942,7 +942,7 @@ defmodule Malachi.Cluster.ReplicationServer do
     # The sealed log goes back into the state (inside `run_log/4`) BEFORE the byte count is taken: the
     # count comes from the open log rather than from stat, and the copy that was in the state is the
     # pre-seal one, whose committed byte count predates the flush that sealing just did.
-    {reply, state} = seal_segment(state, segment_id, base_offset, :whole)
+    {reply, state} = seal_segment(state, segment_id, base_offset, :whole, node(caller), :seal)
     {:reply, without_dropped(reply), state}
   end
 
@@ -951,8 +951,8 @@ defmodule Malachi.Cluster.ReplicationServer do
     {:reply, {:error, :below_base_offset}, state}
   end
 
-  def handle_call({:seal_at, segment_id, base_offset, end_offset}, _from, state) do
-    {reply, state} = seal_segment(state, segment_id, base_offset, end_offset)
+  def handle_call({:seal_at, segment_id, base_offset, end_offset}, {caller, _tag}, state) do
+    {reply, state} = seal_segment(state, segment_id, base_offset, end_offset, node(caller), :seal_at)
     {:reply, reply, state}
   end
 
@@ -1038,8 +1038,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   # The asynchronous fence (`seal_async/5`): the same seal as the call, answered as a message.
 
   @impl true
-  def handle_cast({:seal_async, segment_id, base_offset, notify}, state) do
-    {reply, state} = seal_segment(state, segment_id, base_offset, :whole)
+  def handle_cast({:seal_async, segment_id, base_offset, {notify_pid, _tag} = notify}, state) do
+    {reply, state} = seal_segment(state, segment_id, base_offset, :whole, node(notify_pid), :seal_async)
     notify_seal(notify, without_dropped(reply))
     {:noreply, state}
   end
@@ -1737,11 +1737,29 @@ defmodule Malachi.Cluster.ReplicationServer do
   # The write fence behind `seal/4`, `seal_async/5` and `seal_at/5`, answering what the sealed log
   # holds. `target` is `:whole` for the plain fence and an end offset for the one that first brings the
   # copy down to a length the control plane recorded.
-  defp seal_segment(state, segment_id, base_offset, target) do
+  # `requester` is the node that asked and `via` the request it sent, named in the line a segment's first
+  # fence logs: a fence that never reaches the control plane leaves the range refusing writes until a heal
+  # pass reconciles it, and this line is what says who closed it. The three requests have one caller kind
+  # each but one: `:seal_async` is a produce roll, `:seal_at` a sealed copy trimmed to its length, and
+  # `:seal` a failover, a split or merge, or a scrubbed copy, which those callers name in their own lines.
+  # A fence of a segment already fenced logs nothing.
+  defp seal_segment(state, segment_id, base_offset, target, requester, via) do
     with {:ok, state, log} <- open_segment(state, segment_id, base_offset),
+         was_fenced = Log.sealed?(log),
          held = log.next_offset,
          {:ok, state, log} <- trim_copy(state, segment_id, log, target, held, base_offset),
          {:ok, state, log} <- run_log(state, segment_id, log, &Log.seal/1) do
+      unless was_fenced do
+        Logger.info(
+          I18n.t(:segment_fenced,
+            segment_id: inspect(segment_id),
+            end_offset: log.next_offset,
+            requester: inspect(requester),
+            via: via
+          )
+        )
+      end
+
       {{:ok, log.next_offset, segment_sizes(state, segment_id), max(held - log.next_offset, 0)}, state}
     else
       {:error, reason, state} -> {{:error, reason}, state}

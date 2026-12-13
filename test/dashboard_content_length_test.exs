@@ -7,7 +7,9 @@ defmodule Malachi.DashboardContentLengthTest do
   # Every response is read by its framing (DashboardHelper.recv_framed/2): exactly Content-Length bytes of
   # body, and then nothing but the server closing the socket. A byte after the declared body is harmless
   # while the socket closes after each response, and becomes the first byte of the next response the moment
-  # a connection is reused, so each route that answers with a body has its own row here.
+  # a connection is reused, so each route that answers with a body has its own row here. Two responses are
+  # framed otherwise and have tests of their own: the SSE stream, framed by its events, and the preflight
+  # 204, which has no body and must not declare a Content-Length.
 
   @admin "content_length_admin"
   @password "content_length_pass_123"
@@ -53,9 +55,13 @@ defmodule Malachi.DashboardContentLengthTest do
   # asks for a non-negative integer. The cookies expect the Secure policy off, which setup pins.
   @framed [
     {"serve_login_page", :GET, "/login", :none, %{}, nil, 200, @html},
-    {"send_login_success", :POST, "/login", :none, %{}, :valid_login, 200,
+    {"send_login_success, browser", :POST, "/login", :login_form, %{}, :valid_login, 200,
      Map.put(@json, "set-cookie", {:wraps, "malachi_token=", "; HttpOnly; Path=/; SameSite=Strict"})},
-    {"send_problem, wrong password", :POST, "/login", :none, %{}, :wrong_login, 401, @problem_401},
+    {"send_login_success, token", :POST, "/token", :none, %{}, :valid_login, 200, @json},
+    {"send_problem, wrong password", :POST, "/login", :login_form, %{}, :wrong_login, 401, @problem_401},
+    {"send_problem, no login token", :POST, "/login", :none, %{}, :valid_login, 403, @problem},
+    {"send_problem, form-encoded login", :POST, "/token", :none, %{"Content-Type" => "text/plain"}, :valid_login, 415,
+     @problem},
     {"send_problem, invalid token", :GET, "/metrics", :bogus_bearer, %{}, nil, 401, @problem_401},
     {"send_problem, no credentials", :GET, "/metrics", :none, %{}, nil, 401, @problem_401},
     {"serve_html", :GET, "/", :cookie, %{}, nil, 200, @html},
@@ -71,7 +77,6 @@ defmodule Malachi.DashboardContentLengthTest do
     {"redirect to login", :GET, "/", :none, %{}, nil, 302, @to_login},
     {"cookie clearing redirect", :GET, "/logout", :none, %{}, nil, 302,
      Map.put(@to_login, "set-cookie", "malachi_token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0")},
-    {"CORS preflight", :OPTIONS, "/metrics", :none, %{"Origin" => "https://app.example"}, nil, 204, %{}},
     {"serve_logo", :GET, "/logo.svg", :none, %{}, nil, 200,
      %{"content-type" => "image/svg+xml; charset=utf-8", "cache-control" => "public, max-age=86400"}},
     {"serve_asset, stylesheet", :GET, Assets.versioned_path("/app.css"), :none, %{}, nil, 200, @asset_css},
@@ -107,6 +112,20 @@ defmodule Malachi.DashboardContentLengthTest do
     refute List.keymember?(response.headers, "content-length", 0)
   end
 
+  test "OPTIONS /metrics (CORS preflight) is a 204 with no Content-Length and nothing after the head" do
+    {:ok, socket} = DashboardHelper.connect()
+
+    :ok =
+      DashboardHelper.send_request(socket, :OPTIONS, "/metrics", headers: %{"Origin" => "https://app.example"})
+
+    {:ok, response} = DashboardHelper.recv_bodyless(socket)
+    :gen_tcp.close(socket)
+
+    assert response.status == 204
+    refute List.keymember?(response.headers, "content-length", 0)
+    assert response.trailing == ""
+  end
+
   @tag :slow
   test "a 429 sends exactly the Content-Length it declares, as does every 401 before it" do
     limit = Application.get_env(:malachi, :dashboard_auth_rate_limit, 10)
@@ -122,14 +141,20 @@ defmodule Malachi.DashboardContentLengthTest do
     assert_headers(rate_limited, Map.put(@problem, "retry-after", :integer))
   end
 
-  defp request(method, path, credentials, headers, body, token) do
-    {:ok, socket} = DashboardHelper.connect()
+  # :login_form loads the login page first, as a browser does, and sends its token in the body and its cookie
+  # back, which is what POST /login asks of a browser (Malachi.Dashboard.LoginGuard).
+  defp request(method, path, :login_form, headers, body, _token) do
+    form = DashboardHelper.login_form()
+    body = body |> request_body() |> Jason.decode!() |> Map.put("csrf_token", form.token) |> Jason.encode!()
+    send_and_read(method, path, Map.put(headers, "Cookie", form.cookie), body)
+  end
 
-    :ok =
-      DashboardHelper.send_request(socket, method, path,
-        headers: Map.merge(headers, credential_headers(credentials, token)),
-        body: request_body(body)
-      )
+  defp request(method, path, credentials, headers, body, token),
+    do: send_and_read(method, path, Map.merge(credential_headers(credentials, token), headers), request_body(body))
+
+  defp send_and_read(method, path, headers, body) do
+    {:ok, socket} = DashboardHelper.connect()
+    :ok = DashboardHelper.send_request(socket, method, path, headers: headers, body: body)
 
     {:ok, response} = DashboardHelper.recv_framed(socket)
     :gen_tcp.close(socket)

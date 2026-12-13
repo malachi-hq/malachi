@@ -21,6 +21,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
 
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Metadata
 
   @type t :: %__MODULE__{server_id: MetadataServer.server_id(), cache: Metadata.t()}
@@ -31,7 +32,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   @spec start(MetadataServer.cluster_name()) :: {:ok, t()} | {:error, term()}
   def start(cluster_name) do
     with {:ok, server_id} <- MetadataServer.start(cluster_name),
-         {:ok, cache} <- MetadataServer.query(server_id, & &1) do
+         {:ok, cache} <- MetadataServer.query(server_id, &Metadata.as_cache/1) do
       {:ok, %__MODULE__{server_id: server_id, cache: cache}}
     end
   end
@@ -55,13 +56,14 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp cas_refused?(_command, _reply), do: false
 
   @doc """
-  Stateless form: submit `command` to the Raft cluster `server_id` and apply it to the **caller's**
+  Stateless form: submit `command` to the Raft cluster at `server_id` (a server id, or a location listing
+  several to try in order) and apply it to the **caller's**
   `metadata` cache, returning `{metadata, reply}` (the same shape as `Malachi.Metadata.apply/3`, so
   it is a drop-in metadata command function). The caller threads the cache, which lets a single
   operation perform several mutations with read-your-writes between them (e.g. a produce that opens
   and seals a segment). On a transport failure the cache is left unchanged.
   """
-  @spec apply_command(MetadataServer.server_id(), Metadata.t(), Metadata.command()) ::
+  @spec apply_command(RaCluster.location(), Metadata.t(), Metadata.command()) ::
           {Metadata.t(), term()}
   def apply_command(server_id, metadata, command) do
     case submit(server_id, command) do
@@ -69,10 +71,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
         # A compare-and-swap the log refused was decided against a view this cache may not hold (the set moved, or the
         # segment is gone from the log), and so was a group member's fenced commit; the cache must not apply either.
         # So was a legal hold's refusal (#307): the hold may have committed through another node, and a cache that
-        # has not seen it would delete, purge or drop what the log kept. Other refusals from the metadata are
+        # has not seen it would delete, purge or drop what the log kept. And so was a command on a topic a vnode
+        # split is moving or has moved: the fence, or the arc the vnode ceded, may not be in this cache, which
+        # would hold a topic or a position the log does not. Other refusals from the metadata are
         # deterministic and still applied, so a stale cache converges on them.
         if MachineVersion.refusal?(reply) or cas_refused?(command, reply) or refused_commit?(command, reply) or
-             reply == {:error, :legal_hold},
+             reply in [{:error, :legal_hold}, {:error, :migrating}],
            do: {metadata, reply},
            else: {elem(Metadata.apply(metadata, command, System.system_time(:millisecond)), 0), reply}
 
@@ -182,7 +186,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   @doc "Re-reads the replicated state into the cache (multi-writer or post-recovery)."
   @spec refresh(t()) :: {:ok, t()} | {:error, term()}
   def refresh(%__MODULE__{} = replicated) do
-    case MetadataServer.query(replicated.server_id, & &1) do
+    case MetadataServer.query(replicated.server_id, &Metadata.as_cache/1) do
       {:ok, cache} -> {:ok, %{replicated | cache: cache}}
       {:error, _reason} = error -> error
     end

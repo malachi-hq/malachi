@@ -492,7 +492,7 @@ defmodule DockerClusterTest do
       end
 
       logins =
-        indices.(~r/^exec -i malachi-cluster-\d wget .*--post-file \/dev\/stdin http:\/\/127\.0\.0\.1:4041\/login$/)
+        indices.(~r/^exec -i malachi-cluster-\d wget .*--post-file \/dev\/stdin http:\/\/127\.0\.0\.1:4041\/token$/)
 
       scrapes = indices.(~r/^exec -i malachi-cluster-\d nc -w 5 127\.0\.0\.1 4041$/)
       generator = index.(~r/^run --rm --name malachi-cluster-loadtest-/)

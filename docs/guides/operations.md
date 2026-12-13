@@ -96,6 +96,15 @@ Worth alerting on:
 - **`malachi_domain_violations`**: segments that cannot meet their placement spread requirement. Non-zero
   means replicas are concentrating where they should not be, which is a real availability risk that is
   otherwise silent.
+- **`malachi_segments_refused_insufficient_replicas_total`**: new segments a node refused to open because
+  its membership view held fewer brokers than the acknowledgement quorum of the effective replication
+  factor (`min(replication factor, configured brokers)`, from 3 up: 2 of 3, 3 of 5). Placed on what such a
+  view holds, a segment could end up on a single broker, and the next stop of that broker would leave its
+  range with no replica to seal it on. Each refusal stored nothing and is answered `insufficient_replicas`,
+  which the load generators send again after a short backoff. A few during a node stop are the window a
+  view takes to catch up; a count that keeps growing means a node's view is stuck below the floor, which
+  the `membership view ... holds fewer brokers than a new segment's floor` warning names. With an
+  effective factor of 1 or 2 there is no floor and a smaller set stays allowed.
 - **`malachi_storage_integrity_failures_total{reason}`**: a stored segment failed checksum verification.
   Non-zero means data at rest is damaged on that node, and the condition is otherwise invisible: a
   damaged copy serves short reads with no error, so a consumer either stalls at the damaged offset or
@@ -387,7 +396,7 @@ The readers:
   counted once, however often a group re-reads it before committing. `reader` says which kind of reader
   it was: `group` names it in `group`, `none` is a fetch outside a group and `other` a group folded by
   the label cap, both with an empty `group`. Nothing reserves a group name, so `reader` is what keeps a
-  group that calls itself `__other__` or `""` apart from those two buckets. **`origin="cursor"` is the
+  group that calls itself `__other__` apart from those two buckets. **`origin="cursor"` is the
   one to alert on**: a group that held a position and fell behind retention. `origin="start"` is a
   reader that had no position, a new group or a range's children after a split, which start over the
   range's history; retention reaching them is expected.
@@ -443,7 +452,7 @@ topic already left.
 
 A directory whose owner does not list its segment is asked of **every** vnode before it can go, because a
 broker routing by a stale ring can write a topic to a vnode that does not own it (see
-`docs/ARCHITECTURE.md`, "a vnode accepts metadata outside its arc"). So while any vnode is silent, a pass
+`docs/ARCHITECTURE.md`, "a vnode refuses the arc it gave away"). So while any vnode is silent, a pass
 with a real orphan to decide is skipped, even when the silent vnode owns none of this node's directories.
 
 Some directories are held without counting a sighting: one whose segment id carries no topic (no owner
@@ -699,7 +708,10 @@ upgrade" message (a wire client whose api key 35 request is from the other side 
 fields gets `malformed_request` instead, see [Purging a topic](purging-a-topic.md#upgrades)), and a vnode split
 cannot move a purged topic to a vnode below 9. Version **11** adds the legal hold
 (`set_topic_hold`, [Legal hold](legal-hold.md)): until the cluster reaches 11, `mix malachi.hold` and api keys
-36 and 37 are refused the same way, and a vnode split cannot move a held topic to a vnode below 11. Each time, the machines
+36 and 37 are refused the same way, and a vnode split cannot move a held topic to a vnode below 11. Version
+**13** adds the arc a vnode cedes in a split (`cede_arc`): until the cluster reaches 13 a split still completes,
+with a warning in the log, but a position commit or a new topic sent by a node that does not have the new ring
+yet may be acknowledged and lost, so finalize the upgrade before resharding. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 

@@ -48,7 +48,7 @@ json_escape() {
 }
 
 fetch_token() {
-  curl -sf -X POST "${1}/login" \
+  curl -sf -X POST "${1}/token" \
     -H 'Content-Type: application/json' \
     -d "{\"username\":\"$(json_escape "$MALACHI_METRICS_USER")\",\"password\":\"$(json_escape "$MALACHI_METRICS_PASS")\"}" \
     2>/dev/null | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'

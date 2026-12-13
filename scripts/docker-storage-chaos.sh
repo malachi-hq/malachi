@@ -258,7 +258,7 @@ keep_copies_evidence() {
 
 build_images
 start_cluster
-start_checker "$CHECKER_WINDOW_S"
+start_checker "$CHECKER_WINDOW_S" phase1
 sleep 25
 
 event "e: torn write on a follower's active-segment copy (cut to 3/4 + garbage tail)"
@@ -407,7 +407,7 @@ COMPOSE="$COMPOSE -f docker-compose.storage-full.yml"
 say "phase 2: a fresh cluster whose $FULL_NODE has a small log volume"
 rm -f "$WORK/acked.log"
 start_cluster
-start_checker "$FULL_WINDOW_S"
+start_checker "$FULL_WINDOW_S" phase2
 sleep 25
 
 event "j: fill $FULL_NODE's log volume until its writes fail with ENOSPC"

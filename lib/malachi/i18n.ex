@@ -26,6 +26,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "Falha no handshake TLS: %{reason}",
       "en_US" => "TLS handshake failed: %{reason}"
     },
+    socket_hand_off_failed: %{
+      "pt_BR" => "Falha ao entregar o socket aceito ao processo de conexão: %{reason}",
+      "en_US" => "Failed to hand the accepted socket to its connection process: %{reason}"
+    },
     # TLS Validator translations
     tls_validation_started: %{
       "pt_BR" => "🔒 Iniciando validação TLS...",
@@ -164,18 +168,22 @@ defmodule Malachi.I18n do
     dashboard_cookie_secure: %{
       "pt_BR" =>
         "Cookie de sessão do dashboard marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
-          "frente: alcançado direto por HTTP, o navegador descarta o cookie e o login falha sem erro",
+          "frente: alcançado direto por HTTP, o navegador descarta os cookies e todo login é recusado como " <>
+          "se a página tivesse expirado",
       "en_US" =>
         "Dashboard session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
-          "reached directly over HTTP, the browser drops the cookie and login fails with no error"
+          "reached directly over HTTP, the browser drops the cookies and every login is refused as if the " <>
+          "page had expired"
     },
     dashboard_cookie_secure_over_plain: %{
       "pt_BR" =>
         "Cookie Secure emitido, mas a requisição chegou com X-Forwarded-Proto: %{proto}. Se o navegador " <>
-          "alcança o dashboard por HTTP puro, ele descarta o cookie e o login falha sem erro",
+          "alcança o dashboard por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
+          "página tivesse expirado",
       "en_US" =>
         "Issued a Secure cookie, but the request arrived with X-Forwarded-Proto: %{proto}. If the browser " <>
-          "reaches the dashboard over plain HTTP it drops the cookie and login fails with no error"
+          "reaches the dashboard over plain HTTP it drops the cookies and every login is refused as if the " <>
+          "page had expired"
     },
     dashboard_cookie_plain_over_https: %{
       "pt_BR" =>
@@ -722,6 +730,41 @@ defmodule Malachi.I18n do
       "pt_BR" => "⚠️ %{setting} não aceita o valor %{value}; usando o padrão %{default}",
       "en_US" => "⚠️ %{setting} does not accept the value %{value}; using the default %{default}"
     },
+    # The rebalancing lease's timings break duration > renew deadline > retry period > 0
+    # (`Malachi.Application.ensure_lease_timings/2`)
+    lease_timings_invalid: %{
+      "pt_BR" => "tempos do lease de rebalanceamento inválidos: %{reason}",
+      "en_US" => "invalid rebalancing lease timings: %{reason}"
+    },
+    # The lease's margin is shorter than one membership request (`Malachi.Application.warn_short_lease_margin/1`)
+    lease_margin_below_request_timeout: %{
+      "pt_BR" =>
+        "⚠️ MALACHI_LEASE_DURATION_MS (%{duration}) menos MALACHI_LEASE_RENEW_DEADLINE_MS (%{renew_deadline}) " <>
+          "deixa %{margin} ms, menos que um pedido de membership (%{request} ms): uma mudança de membros " <>
+          "enviada pouco antes do prazo pode ser aplicada depois que outro nó receber o lease",
+      "en_US" =>
+        "⚠️ MALACHI_LEASE_DURATION_MS (%{duration}) minus MALACHI_LEASE_RENEW_DEADLINE_MS (%{renew_deadline}) " <>
+          "leaves %{margin} ms, less than one membership request (%{request} ms): a member change sent just " <>
+          "before the deadline can be applied after another node has been granted the lease"
+    },
+    # The lease could not be handed back on shutdown (`Malachi.Application.release_lease/3`)
+    lease_release_failed: %{
+      "pt_BR" =>
+        "⚠️ o lease de rebalanceamento não foi devolvido na fence %{fence} (%{reason}); o próximo líder " <>
+          "espera ele expirar. Esperado quando o cluster inteiro para",
+      "en_US" =>
+        "⚠️ the rebalancing lease was not handed back at fence %{fence} (%{reason}); the next leader waits " <>
+          "for it to expire. Expected when the whole cluster stops"
+    },
+    # The release was skipped: lease work of this node may still land (`Malachi.Cluster.LeaseWork`)
+    lease_release_skipped_lease_work: %{
+      "pt_BR" =>
+        "lease de rebalanceamento não devolvido na fence %{fence}: um rebalance ou split deste nó ainda pode " <>
+          "ser aplicado, então o lease expira normalmente",
+      "en_US" =>
+        "rebalancing lease not handed back at fence %{fence}: a rebalance or split of this node may still " <>
+          "land, so the lease expires instead"
+    },
     unexpected_messages_log_limit: %{
       "pt_BR" =>
         "processo %{server} já registrou %{limit} formatos de mensagem inesperada; os próximos são só " <>
@@ -807,13 +850,13 @@ defmodule Malachi.I18n do
     },
     heal_orphaned_fence_reconciled: %{
       "pt_BR" =>
-        "%{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
+        "[%{label}] %{count} segmento(s) reconciliado(s) cujo store estava cercado enquanto o control plane ainda " <>
           "os chamava de ativos: %{segments}. Os ranges deles recusavam toda escrita até agora, então " <>
-          "um seal de cerca que não persiste merece investigação a montante",
+          "um seal de cerca que não persiste merece investigação a montante (a passagem releu o control plane %{reread_ms} ms depois de a sonda de cerca responder, a sonda levou %{probe_ms} ms, a passagem começou há %{pass_ms} ms)",
       "en_US" =>
-        "reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
+        "[%{label}] reconciled %{count} segment(s) whose store was fenced while the control plane still called " <>
           "them active: %{segments}. Their ranges were refusing every write until now, so a fence's " <>
-          "seal failing to land is worth investigating upstream"
+          "seal failing to land is worth investigating upstream (the pass re-read the control plane %{reread_ms} ms after its fence probe answered, the probe took %{probe_ms} ms, the pass started %{pass_ms} ms ago)"
     },
     heal_sealed_copy_confirm_failed: %{
       "pt_BR" =>
@@ -862,10 +905,10 @@ defmodule Malachi.I18n do
       "pt_BR" =>
         "não foi possível registrar o seal de %{count} segmento(s) cercado(s): %{segments}. Os ranges " <>
           "deles não aceitam escrita até uma passagem posterior conseguir, então o control plane é o " <>
-          "lugar a olhar",
+          "lugar a olhar (a passagem releu o control plane %{reread_ms} ms depois de a sonda de cerca responder, a sonda levou %{probe_ms} ms, a passagem começou há %{pass_ms} ms)",
       "en_US" =>
         "could not record the seal for %{count} fenced segment(s): %{segments}. Their ranges take no " <>
-          "write until a later pass succeeds, so the control plane is the thing to look at"
+          "write until a later pass succeeds, so the control plane is the thing to look at (the pass re-read the control plane %{reread_ms} ms after its fence probe answered, the probe took %{probe_ms} ms, the pass started %{pass_ms} ms ago)"
     },
     heal_seal_no_quorum: %{
       "pt_BR" =>
@@ -878,6 +921,144 @@ defmodule Malachi.I18n do
           "answered, and %{needed} are needed to cover every acknowledged write. Its range is blocked for " <>
           "writes until they return, because sealing on fewer could discard acknowledged writes"
     },
+    heal_pass_during_outage: %{
+      "pt_BR" =>
+        "passe de heal (%{label}) com o cluster desfalcado: vivos %{live}; %{active} segmento(s) ativo(s), " <>
+          "%{primary_down} com o primário fora dos vivos, %{candidates} candidato(s) a failover, %{sealed} " <>
+          "selado(s); %{ms} ms",
+      "en_US" =>
+        "heal pass (%{label}) while the cluster is short of a broker: live %{live}; %{active} active " <>
+          "segment(s), %{primary_down} with their primary outside the live set, %{candidates} failover " <>
+          "candidate(s), %{sealed} sealed; %{ms} ms"
+    },
+    heal_pass_skipped_during_outage: %{
+      "pt_BR" => "passe de heal (%{label}) pulado com o cluster desfalcado: %{skip}, %{reason}; %{ms} ms",
+      "en_US" => "heal pass (%{label}) skipped while the cluster is short of a broker: %{skip}, %{reason}; %{ms} ms"
+    },
+    heal_failover_candidate: %{
+      "pt_BR" => "candidato a failover %{segment_id} (%{reason}): réplicas %{replicas}; %{outcome}",
+      "en_US" => "failover candidate %{segment_id} (%{reason}): replicas %{replicas}; %{outcome}"
+    },
+    heal_failover_candidates_more: %{
+      "pt_BR" => "e mais %{count} candidato(s) a failover neste passe",
+      "en_US" => "and %{count} more failover candidate(s) in this pass"
+    },
+    membership_peer_left: %{
+      "pt_BR" => "membership: %{peer} saiu do live set deste nó como %{status} (incarnation %{incarnation}): %{source}",
+      "en_US" => "membership: %{peer} left this node's live set as %{status} (incarnation %{incarnation}): %{source}"
+    },
+    membership_peer_back: %{
+      "pt_BR" =>
+        "membership: %{peer} voltou ao live set deste nó depois de %{down_ms} ms fora " <>
+          "(incarnation %{incarnation}): %{source}",
+      "en_US" =>
+        "membership: %{peer} is back in this node's live set after %{down_ms} ms out " <>
+          "(incarnation %{incarnation}): %{source}"
+    },
+    membership_source_probe: %{
+      "pt_BR" => "sem ack a um ping direto em %{ack_ms} ms nem por meio dos relays %{relays} em %{indirect_ms} ms",
+      "en_US" => "no ack to a direct ping in %{ack_ms} ms, nor through the relays %{relays} in %{indirect_ms} ms"
+    },
+    membership_source_suspicion_timeout: %{
+      "pt_BR" => "ainda suspeito depois de %{suspicion_ms} ms",
+      "en_US" => "still suspected after %{suspicion_ms} ms"
+    },
+    membership_source_gossip: %{
+      "pt_BR" => "pelo gossip de %{sender}",
+      "en_US" => "from the gossip of %{sender}"
+    },
+    membership_period_late: %{
+      "pt_BR" =>
+        "o período de protocolo do membership rodou %{late_ms} ms atrasado (limite %{allowed_ms} ms): o servidor " <>
+          "ficou ocupado ou suspenso esse tempo e não respondeu ping nenhum",
+      "en_US" =>
+        "the membership protocol period ran %{late_ms} ms late (limit %{allowed_ms} ms): the server was busy or " <>
+          "suspended that long and answered no ping"
+    },
+    membership_sends_dropped: %{
+      "pt_BR" =>
+        "o membership descartou %{dropped} mensagem(ns) no último período porque o buffer de distribuição " <>
+          "do par estava cheio: para o detector, é um ping ou ack perdido",
+      "en_US" =>
+        "membership dropped %{dropped} message(s) in the last period because a peer's distribution buffer " <>
+          "was full: to the detector, a lost ping or ack"
+    },
+    membership_stalled: %{
+      "pt_BR" =>
+        "%{watched} ficou preso (%{kind}, %{about}), %{suppressed} linha(s) suprimida(s) desde a última; pilha: %{stack}",
+      "en_US" =>
+        "%{watched} was held up (%{kind}, %{about}), %{suppressed} line(s) suppressed since the last; stack: %{stack}"
+    },
+    segment_fenced: %{
+      "pt_BR" => "segmento %{segment_id} cercado em %{end_offset} registro(s) a pedido de %{requester} via %{via}",
+      "en_US" => "segment %{segment_id} fenced at %{end_offset} record(s), asked by %{requester} via %{via}"
+    },
+    roll_fence_sent: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: cerca enviada ao primário %{primary}",
+      "en_US" => "roll of segment %{segment_id}: fence sent to its primary %{primary}"
+    },
+    roll_seal_recorded: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: selo gravado pelo vnode %{vnode}; o cache agora diz %{cached}",
+      "en_US" => "roll of segment %{segment_id}: seal recorded through vnode %{vnode}; the cache now says %{cached}"
+    },
+    roll_fence_answered: %{
+      "pt_BR" => "rolagem do segmento %{segment_id}: a cerca respondeu %{end_offset} depois de %{sends} envio(s)",
+      "en_US" => "roll of segment %{segment_id}: the fence answered %{end_offset} after %{sends} send(s)"
+    },
+    heal_fenced: %{
+      "pt_BR" => "failover cercou o segmento %{segment_id} em %{replica}: %{end_offset} registro(s)",
+      "en_US" => "failover fenced segment %{segment_id} on %{replica} at %{end_offset} record(s)"
+    },
+    heal_fence_failed: %{
+      "pt_BR" =>
+        "o fence de failover do segmento %{segment_id} em %{replica} não respondeu: %{reason}; " <>
+          "ele ainda pode pousar depois, e a resposta não conta para o selo",
+      "en_US" =>
+        "the failover fence of segment %{segment_id} on %{replica} did not answer: %{reason}; it may still " <>
+          "land later, and the answer does not count toward the seal"
+    },
+    split_merge_fenced: %{
+      "pt_BR" => "split ou merge cercou o segmento %{segment_id} em %{end_offset} registro(s)",
+      "en_US" => "a split or merge fenced segment %{segment_id} at %{end_offset} record(s)"
+    },
+    scrub_rebuilt_sealed: %{
+      "pt_BR" => "o scrubber cercou a cópia reconstruída do segmento %{segment_id} em %{end_offset} registro(s)",
+      "en_US" => "the scrubber fenced the rebuilt copy of segment %{segment_id} at %{end_offset} record(s)"
+    },
+    roll_fence_unrecorded: %{
+      "pt_BR" =>
+        "o fence da rolagem do segmento %{segment_id} pousou e nenhum selo foi registrado para ele (%{why}): " <>
+          "se o control plane ainda o chama de ativo, é um fence órfão que um passe de heal reconcilia",
+      "en_US" =>
+        "the roll fence of segment %{segment_id} landed and no seal was recorded for it (%{why}): if the " <>
+          "control plane still calls it active, it is an orphaned fence a heal pass reconciles"
+    },
+    replica_floor_unmet: %{
+      "pt_BR" =>
+        "a visão de membership %{live} tem menos brokers que o piso de %{floor} réplica(s) de um segmento " <>
+          "novo (fator de replicação %{replication_factor}, %{cluster_size} broker(s) configurado(s)): " <>
+          "segmentos novos são recusados com insufficient_replicas até a visão voltar",
+      "en_US" =>
+        "the membership view %{live} holds fewer brokers than a new segment's floor of %{floor} replica(s) " <>
+          "(replication factor %{replication_factor}, %{cluster_size} configured broker(s)): new segments " <>
+          "are refused insufficient_replicas until the view recovers"
+    },
+    replica_floor_met: %{
+      "pt_BR" => "a visão de membership %{live} voltou ao piso de %{floor} réplica(s): segmentos novos abrem de novo",
+      "en_US" => "the membership view %{live} is back at the floor of %{floor} replica(s): new segments open again"
+    },
+    heal_failover_sealed: %{
+      "pt_BR" =>
+        "seal de failover do segmento %{segment_id} entregue ao control plane em %{length} registro(s), " <>
+          "nova cabeça %{head}: %{applied}",
+      "en_US" =>
+        "failover seal of segment %{segment_id} handed to the control plane at %{length} record(s), new " <>
+          "head %{head}: %{applied}"
+    },
+    auto_rebalance_plan_unavailable: %{
+      "pt_BR" => "rebalanceamento automático pulou este ciclo: o plano não respondeu a tempo: %{reason}",
+      "en_US" => "automatic rebalancing skipped this tick: the plan did not answer in time: %{reason}"
+    },
     auto_rebalance_committed: %{
       "pt_BR" => "rebalanceamento automático aplicado: %{applied}",
       "en_US" => "auto-rebalance committed: %{applied}"
@@ -885,6 +1066,10 @@ defmodule Malachi.I18n do
     auto_rebalance_partial: %{
       "pt_BR" => "rebalanceamento automático parcial: aplicado=%{applied} falha=%{failure}",
       "en_US" => "auto-rebalance partial: applied=%{applied} failure=%{failure}"
+    },
+    rebalance_roles_unknown: %{
+      "pt_BR" => "rebalanceamento deixou de fora %{count} vnode(s) com um membro de papel desconhecido: %{vnodes}",
+      "en_US" => "rebalance left out %{count} vnode(s) with a member whose role is unknown: %{vnodes}"
     },
     vnode_coordinators_down: %{
       "pt_BR" => "coordenadores do vnode %{vnode} caíram (%{reason}); reiniciando no próximo reconcile",
@@ -919,6 +1104,97 @@ defmodule Malachi.I18n do
     retention_metadata_unavailable: %{
       "pt_BR" => "varredura de retenção pulada: não foi possível ler a metadata (%{reason})",
       "en_US" => "retention sweep skipped: the metadata could not be read (%{reason})"
+    },
+    vnode_member_repaired: %{
+      "pt_BR" => "membro do vnode %{vnode} no nó %{node} reparado: o grupo volta a contar o servidor que espera",
+      "en_US" => "repaired the member of vnode %{vnode} on node %{node}: its group counts the server it expects again"
+    },
+    vnode_member_repair_failed: %{
+      "pt_BR" =>
+        "não foi possível reparar o membro do vnode %{vnode} no nó %{node}: %{reason}; nova tentativa no próximo ciclo",
+      "en_US" => "could not repair the member of vnode %{vnode} on node %{node}: %{reason}; retrying on the next pass"
+    },
+    vnode_member_repair_unavailable: %{
+      "pt_BR" => "reparo dos membros dos vnodes pulado: %{reason}",
+      "en_US" => "skipped repairing the vnodes' members: %{reason}"
+    },
+    bootstrap_marks_unknown: %{
+      "pt_BR" =>
+        "%{count} vnode(s) sem cluster pronto não formados: não foi possível ler quais vnodes o ring marca como formados",
+      "en_US" =>
+        "did not form %{count} vnode(s) whose cluster is not ready: could not read which vnodes the ring marks as formed"
+    },
+    bootstrap_vnode_formed_not_ready: %{
+      "pt_BR" =>
+        "vnode %{vnode} não está pronto e não é formado de novo: o ring o marca como formado, então seus membros existem em algum nó",
+      "en_US" =>
+        "vnode %{vnode} is not ready and is not formed again: the ring marks it as formed, so its members exist on some node"
+    },
+    bootstrap_vnode_registered: %{
+      "pt_BR" => "vnode %{vnode} não está pronto e não é formado: os nós %{nodes} registram um membro dele",
+      "en_US" => "vnode %{vnode} is not ready and is not formed: nodes %{nodes} register a member of it"
+    },
+    bootstrap_vnode_silent: %{
+      "pt_BR" =>
+        "vnode %{vnode} não está pronto e não é formado: os nós %{nodes} não responderam se registram um membro dele",
+      "en_US" =>
+        "vnode %{vnode} is not ready and is not formed: nodes %{nodes} did not answer whether they register a member of it"
+    },
+    bootstrap_universe_unknown: %{
+      "pt_BR" =>
+        "%{count} vnode(s) sem cluster pronto não formados: não foi possível ler os nós da membership que precisam responder",
+      "en_US" =>
+        "did not form %{count} vnode(s) whose cluster is not ready: could not read the membership nodes that must answer first"
+    },
+    split_new_vnode_resume_failed: %{
+      "pt_BR" =>
+        "o split pendente do vnode %{vnode} continua pendente: o membro registrado no nó %{node} não reiniciou: %{reason}",
+      "en_US" =>
+        "the pending split of vnode %{vnode} stays pending: the member registered on node %{node} did not restart: %{reason}"
+    },
+    split_new_vnode_stuck: %{
+      "pt_BR" =>
+        "o split pendente do vnode %{vnode} continua pendente há mais de %{ms} ms: o cluster do vnode novo não fica pronto",
+      "en_US" =>
+        "the pending split of vnode %{vnode} has stayed pending for more than %{ms} ms: the new vnode's cluster does not become ready"
+    },
+    ring_marks_unreadable: %{
+      "pt_BR" => "marcas de vnodes formados não gravadas neste ciclo: %{reason}",
+      "en_US" => "did not record the vnodes formed this pass: %{reason}"
+    },
+    rebalance_skipped_unformed: %{
+      "pt_BR" => "rebalance deixou de fora %{count} vnode(s) que o ring ainda não marca como formados: %{vnodes}",
+      "en_US" => "the rebalance left out %{count} vnode(s) the ring does not mark as formed yet: %{vnodes}"
+    },
+    rebalance_ring_unreadable: %{
+      "pt_BR" => "rebalance sem movimentos: não foi possível ler quais vnodes o ring marca como formados",
+      "en_US" => "the rebalance moves nothing: could not read which vnodes the ring marks as formed"
+    },
+    vnode_member_repair_probe_failed: %{
+      "pt_BR" => "não foi possível ler os servidores registrados no nó %{node} para o reparo: %{reason}",
+      "en_US" => "could not read the servers registered on node %{node} for the repair: %{reason}"
+    },
+    vnode_stray_server_removed: %{
+      "pt_BR" => "servidor do vnode %{vnode} sob o uid %{uid}, que o grupo não conta mais, apagado deste nó",
+      "en_US" => "deleted this node's server of vnode %{vnode} under uid %{uid}, which its group no longer counts"
+    },
+    vnode_stray_server_kept: %{
+      "pt_BR" => "servidor do vnode %{vnode} sob o uid %{uid} mantido: %{reason}",
+      "en_US" => "kept this node's server of vnode %{vnode} under uid %{uid}: %{reason}"
+    },
+    vnode_stray_dir_removed: %{
+      "pt_BR" => "diretório %{dir} do uid %{uid}, substituído no vnode %{vnode}, removido",
+      "en_US" => "removed directory %{dir} of uid %{uid}, replaced in vnode %{vnode}"
+    },
+    vnode_stray_dir_kept: %{
+      "pt_BR" => "diretório %{dir} do uid %{uid}, substituído no vnode %{vnode}, mantido: %{reason}",
+      "en_US" => "kept directory %{dir} of uid %{uid}, replaced in vnode %{vnode}: %{reason}"
+    },
+    vnode_stray_dir_unregistered: %{
+      "pt_BR" =>
+        "diretório %{dir} do vnode %{vnode} não pertence a nenhum servidor registrado neste nó; mantido para o operador",
+      "en_US" =>
+        "directory %{dir} of vnode %{vnode} belongs to no server registered on this node; kept for the operator"
     },
     vnode_member_resumed: %{
       "pt_BR" => "membro deste nó no vnode %{vnode} retomado a partir do log persistido",
@@ -992,6 +1268,40 @@ defmodule Malachi.I18n do
       "en_US" =>
         "⚠️ The ring store refused the publication while clearing an aborted split for vnode %{vnode} " <>
           "(%{reason}); the intent stays recorded and a later lease takeover will retry"
+    },
+    split_arc_not_ceded: %{
+      "pt_BR" =>
+        "⚠️ O split para o vnode %{vnode} segue sem que o vnode %{source} ceda o arco: o upgrade em andamento " <>
+          "não foi finalizado. Até cada nó adotar o anel novo, um commit de posição ou um tópico novo enviado " <>
+          "pelo anel antigo pode ser confirmado e se perder. Finalize o upgrade antes do próximo split",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} goes on without vnode %{source} ceding the arc: the rolling upgrade is " <>
+          "not finalized. Until every node adopts the new ring, a position commit or a new topic sent by the " <>
+          "old one may be acknowledged and lost. Finalize the upgrade before the next split"
+    },
+    split_stopped_lease_lost: %{
+      "pt_BR" =>
+        "⚠️ O split do vnode %{vnode} parou em %{step}: o lease deste nó expirou. Nada foi desfeito; " <>
+          "a intenção segue registrada e o dono do lease conclui o split",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} stopped at %{step}: this node's lease ran out. Nothing was undone; " <>
+          "the intent stays recorded and the lease holder completes the split"
+    },
+    split_paused_lease_short: %{
+      "pt_BR" =>
+        "⚠️ O split do vnode %{vnode} parou em %{step}: o lease deste nó segue válido, mas restava menos " <>
+          "do que as requisições desse passo precisam. Nada foi desfeito; o coordenador tenta concluir o split de novo",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} stopped at %{step}: this node still holds the lease, but less of it " <>
+          "was left than that step's requests need. Nothing was undone; the coordinator retries completing the split"
+    },
+    split_rollback_incomplete: %{
+      "pt_BR" =>
+        "⚠️ O split do vnode %{vnode} falhou (%{reason}) e o rollback deixou tópicos no vnode novo; " <>
+          "a intenção segue registrada e o coordenador tenta concluir o split de novo",
+      "en_US" =>
+        "⚠️ The split for vnode %{vnode} failed (%{reason}) and its rollback left topics on the new vnode; " <>
+          "the intent stays recorded and the coordinator retries completing the split"
     },
     ring_unseeded: %{
       "pt_BR" =>
@@ -1220,6 +1530,14 @@ defmodule Malachi.I18n do
     "errors.auth.unavailable" => %{
       "pt_BR" => "Não foi possível ler sua conta agora. Tente de novo em instantes.",
       "en_US" => "Your account could not be read right now. Try again shortly."
+    },
+    "errors.auth.csrf_rejected" => %{
+      "pt_BR" => "Este login não veio da página de login do painel. Recarregue a página e entre de novo.",
+      "en_US" => "This login did not come from the dashboard's login page. Reload the page and sign in again."
+    },
+    "errors.http.unsupported_media_type" => %{
+      "pt_BR" => "Este endereço só aceita um corpo application/json.",
+      "en_US" => "This address only takes an application/json body."
     },
     "errors.http.invalid_request" => %{
       "pt_BR" => "A requisição não é válida.",

@@ -104,6 +104,30 @@ defmodule Malachi.Console.EndpointTest do
       # Closed unanswered at the deadline, as the dashboard does.
       assert :gen_tcp.recv(socket, 0, 2_000) == {:error, :closed}
     end
+
+    test "a hibernated connection keeps its watchdog, serves its next request and still stops at the deadline",
+         %{dir: dir} do
+      # Bandit hibernates a connection idle for 15 s by default, past the 5 s deadline, so this only happens when
+      # an operator raises the deadline. Hibernating after 50 ms reaches the same state inside a 1 s deadline.
+      Application.put_env(:malachi, :dashboard_recv_timeout_ms, 1_000)
+      {:ok, socket} = dir |> start_hibernating!() |> HttpClient.connect()
+
+      # Not before the first request: until its first bytes arrive, Bandit waits in a blocking read, outside
+      # the gen_server loop that hibernates.
+      assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
+      [{connection, watchdog}] = await_connection(socket)
+      assert await_hibernated(connection)
+      assert connections_of(socket) == [{connection, watchdog}]
+
+      assert {:ok, %{status: 200} = second} = HttpClient.request(socket, "GET", "/assets/app-3f2aB9x1.js")
+      assert byte_size(second.body) == declared_length(second)
+      assert second.body == ConsoleFixture.script_body()
+
+      assert await_hibernated(connection)
+      ref = Process.monitor(connection)
+      assert_receive {:DOWN, ^ref, :process, ^connection, reason}, 3_000
+      assert reason == {:shutdown, :header_deadline}
+    end
   end
 
   describe "header deadline" do
@@ -209,6 +233,40 @@ defmodule Malachi.Console.EndpointTest do
   end
 
   defp sleep_until(deadline), do: Process.sleep(max(deadline - System.monotonic_time(:millisecond), 0))
+
+  # The console's own Bandit options, bound to loopback, with connections hibernated after 50 ms idle instead
+  # of Bandit's 15 s. Started directly because Endpoint.start_link/1 takes no extra options.
+  defp start_hibernating!(dir) do
+    opts =
+      0
+      |> Endpoint.bandit_options(Assets.build(dir))
+      |> Keyword.put(:ip, :loopback)
+      |> Keyword.update!(:thousand_island_options, &Keyword.put(&1, :genserver_options, hibernate_after: 50))
+
+    {:ok, {_address, port}} = {Bandit, opts} |> start_supervised!() |> ThousandIsland.listener_info()
+    port
+  end
+
+  # Where a hibernated gen_server shows as its current function. On OTP 28 (.github/beam-versions) gen_server
+  # calls erlang:hibernate/0 in place and reports gen_server:loop_hibernate/4, as measured on 28.5. A process
+  # that hibernates through erlang:hibernate/3 reports that function instead, so a runtime that goes back to
+  # it still passes.
+  @hibernated [{:gen_server, :loop_hibernate, 4}, {:erlang, :hibernate, 3}]
+
+  # Polls `pid` every 10 ms for up to 2 s until it hibernates. Process.info/2 does not wake it.
+  defp await_hibernated(pid, attempts \\ 200) do
+    case Process.info(pid, :current_function) do
+      {:current_function, function} when function in @hibernated ->
+        true
+
+      {:current_function, _} when attempts > 0 ->
+        Process.sleep(10)
+        await_hibernated(pid, attempts - 1)
+
+      _ ->
+        false
+    end
+  end
 
   # The {connection, watchdog} pairs registered for the server side of our client `socket`.
   defp connections_of(socket) do

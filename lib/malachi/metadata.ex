@@ -27,8 +27,10 @@ defmodule Malachi.Metadata do
   # Kernel.apply/3.
   import Kernel, except: [apply: 2, apply: 3]
 
+  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Policy
   alias Malachi.Keyspace
+  alias Malachi.Text
 
   @type topic_name :: String.t()
   # Range ids are {topic, seq}: globally unique (topic names are cluster-unique), so a range
@@ -139,8 +141,19 @@ defmodule Malachi.Metadata do
           # Topics currently **fenced for migration** (a vnode split copying them to another vnode), a set
           # kept as a `%{name => true}` map: every mutating command targeting one is rejected with
           # `{:error, :migrating}`, so the split's snapshot is not raced. Cleared on extract/`:end_migration`.
-          migrating: %{topic_name() => true}
+          migrating: %{topic_name() => true},
+          # The arcs of the ring this vnode gave to another in a split: a command on a topic of one that this
+          # vnode does not hold is answered `{:error, :migrating}`, since the topic is, or will be created, on
+          # the vnode that took the arc, whatever ring the node that sent it still routes by. One per split
+          # of this vnode, kept for good: the ring only grows.
+          ceded_arcs: [ceded_arc()]
         }
+
+  @typedoc """
+  An arc of the ring a vnode ceded: `{start_exclusive, end_inclusive, ring_size}`, the bounds as
+  `Malachi.Cluster.HashRing.boundaries/2` gives them and the size the positions are hashed into.
+  """
+  @type ceded_arc :: {non_neg_integer(), non_neg_integer(), pos_integer()}
 
   @typedoc """
   A topic's complete metadata, extracted for migration between vnodes. `export_format` is the machine
@@ -157,7 +170,7 @@ defmodule Malachi.Metadata do
         }
 
   @type command ::
-          {:create_topic, topic_name(), pos_integer()}
+          {:create_topic, topic_name(), non_neg_integer()}
           | {:seal_topic, topic_name()}
           | {:delete_topic, topic_name()}
           | {:split_range, range_id()}
@@ -179,6 +192,8 @@ defmodule Malachi.Metadata do
           | {:insert_topic, topic_export()}
           | {:begin_migration, topic_name()}
           | {:end_migration, topic_name()}
+          | {:cede_arc, ceded_arc()}
+          | {:reclaim_arc, ceded_arc()}
 
   defstruct topics: %{},
             ranges: %{},
@@ -187,7 +202,11 @@ defmodule Malachi.Metadata do
             group_fences: %{},
             topic_ranges: %{},
             range_segments: %{},
-            migrating: %{}
+            migrating: %{},
+            ceded_arcs: []
+
+  # The largest size a position is hashed into (`Malachi.Keyspace.size_for_bits/1`).
+  @max_ring_size 4_294_967_296
 
   # Shared empty MapSet returned for an absent index key (no allocation on the miss path).
   @empty_set MapSet.new()
@@ -226,6 +245,14 @@ defmodule Malachi.Metadata do
   """
   @spec normalize(t()) :: t()
   def normalize(%__MODULE__{} = state), do: struct(__MODULE__, Map.from_struct(state))
+
+  @doc """
+  `state`, read from a vnode, as a node keeps it in its cache: without the arcs the vnode ceded. Those decide
+  whether the log takes a command, and a cache only follows what the log took: one read while a split held an
+  arc would otherwise refuse, once the split is undone, a command the log accepted.
+  """
+  @spec as_cache(t()) :: t()
+  def as_cache(%__MODULE__{} = state), do: %{state | ceded_arcs: []}
 
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion
@@ -267,7 +294,11 @@ defmodule Malachi.Metadata do
       {:extract_topic, 2} => 0,
       {:insert_topic, 2} => 0,
       {:begin_migration, 2} => 0,
-      {:end_migration, 2} => 0
+      {:end_migration, 2} => 0,
+      # The arc a vnode split takes from this vnode, and its return when the split is undone. A member below
+      # 13 would go on taking commands for topics that left, so it refuses the command.
+      {:cede_arc, 2} => 13,
+      {:reclaim_arc, 2} => 13
     }
   end
 
@@ -467,6 +498,25 @@ defmodule Malachi.Metadata do
     # migration fence, so it reuses the topic the fence already resolved and every other command pays one
     # tag comparison. Only a v11 command places a hold, so a log written before holds existed replays
     # exactly as it did.
+    #
+    # ceded arc: a topic a split took from this vnode is not here, and the fence left with it. A node still
+    # routing by the ring from before the split sends its commands here all the same, and one that needs no
+    # topic to exist (a commit, a group's opening, a create) would be acknowledged where nothing reads it.
+    # Only a v13 command cedes an arc, so an older log replays exactly as it did.
+    if ceded?(state, command), do: {state, {:error, :migrating}}, else: apply_owned(state, command, at_ms)
+  end
+
+  defp ceded?(%__MODULE__{ceded_arcs: []}, _command), do: false
+
+  defp ceded?(%__MODULE__{} = state, command) do
+    topic = command_target_topic(command)
+    is_binary(topic) and not is_map_key(state.topics, topic) and Enum.any?(state.ceded_arcs, &in_arc?(&1, topic))
+  end
+
+  defp in_arc?({from, to, ring_size}, topic),
+    do: HashRing.in_arc?({from, to}, Keyspace.position_of(topic, ring_size))
+
+  defp apply_owned(state, command, at_ms) do
     case command_topic(state, command) do
       topic when is_binary(topic) ->
         cond do
@@ -750,6 +800,17 @@ defmodule Malachi.Metadata do
     {%{state | migrating: Map.delete(state.migrating, name)}, :ok}
   end
 
+  # A vnode split takes `arc` from this vnode (`:cede_arc`), or is undone and gives it back (`:reclaim_arc`).
+  # Both are idempotent, since a split that was interrupted is driven again from the start.
+  defp do_apply(%__MODULE__{} = state, {:cede_arc, arc}) do
+    if arc?(arc),
+      do: {%{state | ceded_arcs: Enum.uniq([arc | state.ceded_arcs])}, :ok},
+      else: {state, {:error, :invalid_arc}}
+  end
+
+  defp do_apply(%__MODULE__{} = state, {:reclaim_arc, arc}),
+    do: {%{state | ceded_arcs: List.delete(state.ceded_arcs, arc)}, :ok}
+
   # Defensive catch-all for callers outside ra (the in-memory `Malachi.Cluster.DSRSM`, tests): an
   # unknown command must not raise. Inside ra, `Malachi.Cluster.MachineVersion` refuses an unknown or
   # not-yet-effective command before it gets here, so an older replica never skips a command that a
@@ -892,6 +953,14 @@ defmodule Malachi.Metadata do
   def group_fence(%__MODULE__{} = state, group, topic),
     do: Map.get(state.group_fences, {group, topic}, %{epoch: 0, generations: %{}})
 
+  @doc """
+  Whether a consumer group exists for a topic: one a coordinator opened, or that committed a position
+  (before groups were opened, a commit was all that recorded one).
+  """
+  @spec group_known?(t(), group(), topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = state, group, topic),
+    do: is_map_key(state.group_fences, {group, topic}) or is_map_key(state.committed_offsets, {group, topic})
+
   @doc "A consumer group's committed offsets for a topic, or `%{}` if it has never committed."
   @spec committed_offsets(t(), group(), topic_name()) :: offsets()
   def committed_offsets(%__MODULE__{} = state, group, topic) do
@@ -1017,6 +1086,7 @@ defmodule Malachi.Metadata do
     |> Enum.filter(fn {_group, topic} -> topic == topic_name end)
     |> Enum.map(fn {group, _topic} -> group end)
     |> Enum.sort()
+    |> Enum.map(&Text.printable/1)
   end
 
   defp bind_policy(state, topic, policy_name) do
@@ -1152,6 +1222,12 @@ defmodule Malachi.Metadata do
   defp change_hold(_current, _request, _at_ms), do: {:error, :invalid_hold}
 
   # --- migration (vnode split) ---
+
+  # A part of the ring: equal bounds would be the whole of it, which no split takes.
+  defp arc?({from, to, ring_size}) when is_integer(from) and is_integer(to) and is_integer(ring_size),
+    do: from != to and from in 0..(ring_size - 1)//1 and to in 0..(ring_size - 1)//1 and ring_size <= @max_ring_size
+
+  defp arc?(_other), do: false
 
   @doc """
   A **read-only** snapshot of a topic's full metadata: topic + all its ranges/segments + its consumer

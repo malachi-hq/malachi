@@ -9,8 +9,12 @@ defmodule Malachi.Loadtest.FlushWindowTest do
   alias Malachi.Test.MetricsFixtures
 
   # Four buckets per octave: an interpolated quantile is within this factor of the flush it stands for,
-  # above the lowest edge (8us). The first bucket runs from 0 to that edge.
+  # between the lowest edge (8us) and the highest. `bounds/1` below says what holds outside them.
   @bucket_ratio :math.pow(2, 0.25)
+
+  @edges_us Histogram.edges()
+  @first_edge hd(@edges_us) / 1_000_000
+  @last_edge List.last(@edges_us) / 1_000_000
 
   defp record_all(histogram, samples), do: Enum.each(samples, &Histogram.record(histogram, &1))
 
@@ -262,9 +266,25 @@ defmodule Malachi.Loadtest.FlushWindowTest do
     end
   end
 
-  # Latencies spread log-uniformly over the histogram's finite range above its first bucket, from 2^3.1us
-  # (9us) to 2^23us. A flush of 8us or less is answered from inside (0, 8us], which the test above pins.
-  defp latency, do: map(integer(31..230), fn tenth_power -> round(:math.pow(2, tenth_power / 10)) end)
+  # Latencies spread log-uniformly from 1us to 2^26us, past both ends of the exported edges, plus zero
+  # (a flush the clock did not see) and the two edges themselves, which are inclusive (`le`).
+  defp latency do
+    frequency([
+      {9, map(integer(0..260), fn tenth_power -> round(:math.pow(2, tenth_power / 10)) end)},
+      {1, member_of([0, round(hd(@edges_us)), round(List.last(@edges_us))])}
+    ])
+  end
+
+  # What a histogram with these edges can say about a flush of `exact` seconds. The first bucket runs
+  # from 0, so it has no finite ratio: anything in (0, first edge]. Past the last edge the answer is that
+  # edge, the most the histogram can say. In between, within one bucket ratio either way.
+  defp bounds(exact) do
+    cond do
+      exact <= @first_edge -> {:first_bucket, 0.0, @first_edge}
+      exact > @last_edge -> {:past_last_edge, @last_edge, @last_edge}
+      true -> {:within_ratio, exact / @bucket_ratio, exact * @bucket_ratio}
+    end
+  end
 
   property "the window's quantiles are within one bucket of the exact quantiles of the flushes in it" do
     check all(
@@ -281,15 +301,22 @@ defmodule Malachi.Loadtest.FlushWindowTest do
       sorted = Enum.sort(measured)
 
       assert summary.flushes == length(measured)
-      assert_in_delta summary.mean * 1_000_000, Enum.sum(measured) / length(measured), 1.0e-6
+
+      # Each scrape's _sum is a float, so the window's mean carries their rounding, which grows with the
+      # total recorded (setup included), not with the window.
+      total_us = Enum.sum(setup) + Enum.sum(measured)
+      tolerance = max(1.0e-6, total_us * 1.0e-15)
+      assert_in_delta summary.mean * 1_000_000, Enum.sum(measured) / length(measured), tolerance
 
       for {key, q} <- [p50: 0.5, p99: 0.99, p999: 0.999] do
         # The flush the rank stands for: the ceil(q * n)-th smallest, the first whose count reaches q * n.
         exact = Enum.at(sorted, ceil(q * length(sorted)) - 1) / 1_000_000
         estimate = Map.fetch!(summary, key)
+        {regime, low, high} = bounds(exact)
 
-        assert estimate >= exact / @bucket_ratio * 0.999_999, "#{key} #{estimate} is too far below #{exact}"
-        assert estimate <= exact * @bucket_ratio * 1.000_001, "#{key} #{estimate} is too far above #{exact}"
+        assert estimate > 0, "#{key} #{estimate} is not positive (#{regime})"
+        assert estimate >= low * 0.999_999, "#{key} #{estimate} is too far below #{exact} (#{regime})"
+        assert estimate <= high * 1.000_001, "#{key} #{estimate} is too far above #{exact} (#{regime})"
       end
     end
   end

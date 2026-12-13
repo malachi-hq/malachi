@@ -24,7 +24,7 @@ defmodule ChaosLibTest do
     root = Path.join(dir, "tree")
     File.mkdir_p!(Path.join(root, "scripts"))
 
-    for script <- ~w(chaos_lib.sh cluster_dist_lib.sh generate-dist-certs.sh),
+    for script <- ~w(chaos_lib.sh cluster_lib.sh cluster_dist_lib.sh generate-dist-certs.sh),
         do: File.cp!(Path.join(@scripts, script), Path.join([root, "scripts", script]))
 
     File.cp!(Path.join(@scripts, "../mix.exs"), Path.join(root, "mix.exs"))
@@ -72,6 +72,96 @@ defmodule ChaosLibTest do
       assert output =~ "slept=5 failed=1"
     end
 
+    test "ends PROGRESS_TIMEOUT_S after the call by the clock, however long each poll took", ctx do
+      # Every poll costs five seconds of clock beside its two-second sleep, as a slow acked_count would (counted in
+      # the sleep, since acked_count runs in a subshell): the wait ends on time rather than after ten sleeps.
+      script = """
+      n=0
+      echo 1 > "$WORK/acked.log"
+      sleep() { SECONDS=$((SECONDS + 7)); n=$((n + 1)); return 0; }
+      require_progress 1 'the roll' || echo "failed after $n sleeps"
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "20"}])
+      assert output =~ "failed after 3 sleeps"
+      {after_s, _wait_start, _wait_end} = waited(output, "the roll (stuck at 1)")
+      assert after_s in on_clock(21)
+    end
+
+    test "takes a drill's outage snapshot once, in the background, after OUTAGE_SNAPSHOT_AFTER_S", ctx do
+      script = """
+      outage_snapshot() { echo "snapshot of $1"; echo "pid $$ args $#"; }
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll' || echo failed
+      wait
+      cat "$WORK/snapshots.log"
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "20"}, {"OUTAGE_SNAPSHOT_AFTER_S", "6"}])
+
+      assert [[_, at_s]] =
+               Regex.scan(~r/no ack (\d+)s into the roll: snapshot of the survivors taken in the background/, output)
+
+      assert String.to_integer(at_s) in on_clock(6)
+      assert [_one] = Regex.scan(~r/^== the roll, #{at_s}s without an ack, at_epoch=\d+ ==$/m, output)
+      assert output =~ "snapshot of the roll"
+      # the snapshot changes nothing about the wait's own verdict
+      {after_s, _wait_start, _wait_end} =
+        waited(output, "FAIL: no produce was acknowledged through the roll (stuck at 1)")
+
+      assert after_s in on_clock(20)
+    end
+
+    test "never takes it on a wait that served before the threshold, nor in a drill without one", ctx do
+      script = """
+      outage_snapshot() { echo taken; }
+      n=0
+      sleep() { SECONDS=$((SECONDS + 2)); n=$((n + 1)); [ "$n" -ge 2 ] && echo late >> "$WORK/acked.log"; return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll'
+      wait
+      test -e "$WORK/snapshots.log" && echo has-snapshots || echo no-snapshots
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"OUTAGE_SNAPSHOT_AFTER_S", "25"}])
+      assert output =~ "no-snapshots"
+      refute output =~ "snapshot of the survivors"
+
+      script = """
+      set -u
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll' || echo failed
+      test -e "$WORK/snapshots.log" && echo has-snapshots || echo no-snapshots
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "40"}])
+      assert output =~ "no-snapshots"
+      assert output =~ "failed"
+    end
+
+    test "a snapshot slower than the wait does not hold it up, and its evidence is kept whole", ctx do
+      script = """
+      outage_snapshot() { command sleep 2; echo "late snapshot line"; }
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      start=$(date +%s)
+      require_progress 1 'the roll' || echo failed
+      echo "wait took $(( $(date +%s) - start ))s"
+      FAILED=1
+      EVIDENCE_DIR="$WORK/evidence"
+      keep_evidence
+      cat "$WORK"/evidence/*-outage-snapshots/snapshots.log
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "30"}, {"OUTAGE_SNAPSHOT_AFTER_S", "4"}])
+      assert [_, took] = Regex.run(~r/wait took (\d+)s/, output)
+      assert String.to_integer(took) < 2
+      assert output =~ "outage snapshots kept in"
+      assert output =~ "late snapshot line"
+    end
+
     test "counts a missing acked file as zero acks", ctx do
       assert {output, 0} =
                drive(ctx, "sleep() { :; }; require_progress 0 'the start'; echo \"failed=$FAILED\"", [
@@ -80,6 +170,100 @@ defmodule ChaosLibTest do
 
       assert output =~ "FAIL: no produce was acknowledged through the start (stuck at 0)"
       assert output =~ "failed=1"
+    end
+
+    test "says how long the step waited and when, at once and after several polls", ctx do
+      assert {output, 0} = drive(ctx, "printf 'a\\nb\\n' > \"$WORK/acked.log\"; require_progress 1 'the step'")
+      {after_s, wait_start, wait_end} = waited(output, "the step (1 -> 2)")
+      assert after_s in on_clock(0)
+      assert wait_start <= wait_end
+
+      # each poll's sleep stands for two seconds of the step's clock
+      script = """
+      n=0
+      sleep() { SECONDS=$((SECONDS + 2)); n=$((n + 1)); [ "$n" -ge 3 ] && echo late >> "$WORK/acked.log"; return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll'
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      {after_s, wait_start, wait_end} = waited(output, "the roll (1 -> 2)")
+      assert after_s in on_clock(6)
+      assert wait_start <= wait_end
+    end
+
+    test "says how long a step that never served waited, on its FAIL line", ctx do
+      script = """
+      sleep() { SECONDS=$((SECONDS + 2)); return 0; }
+      echo first > "$WORK/acked.log"
+      require_progress 1 'the roll' || echo failed
+      """
+
+      assert {output, 0} = drive(ctx, script, [{"PROGRESS_TIMEOUT_S", "10"}])
+
+      {after_s, _wait_start, _wait_end} =
+        waited(output, "FAIL: no produce was acknowledged through the roll (stuck at 1)")
+
+      assert after_s in on_clock(10)
+    end
+
+    test "counts the wait from the mark it is given, the stop of a node, rather than from the call", ctx do
+      script = """
+      mark=$SECONDS
+      SECONDS=$((SECONDS + 7))
+      printf 'a\\nb\\n' > "$WORK/acked.log"
+      require_progress 1 'the roll' "$mark"
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      {after_s, wait_start, wait_end} = waited(output, "the roll (1 -> 2)")
+      assert after_s in on_clock(7)
+      # the wait began 7 seconds of the step's clock before the call, so before the wall clock read at it
+      assert wait_start <= wait_end - 7
+    end
+  end
+
+  describe "print_survivors" do
+    test "names each node still up by the tag of its image, leaving out the one down", ctx do
+      script = "NODE_IMAGES=(drill:new drill:old drill:data); print_survivors malachi1; print_survivors malachi3"
+      assert {output, 0} = drive(ctx, script)
+      assert output =~ ~r/^survivors: malachi2=OLD malachi3=DATA$/m
+      assert output =~ ~r/^survivors: malachi1=NEW malachi2=OLD$/m
+    end
+
+    test "prints nothing, under set -u too, for a drill that runs one build", ctx do
+      assert {output, 0} = drive(ctx, "set -u; print_survivors malachi2; echo \"status=$?\"")
+      refute output =~ "survivors:"
+      assert output =~ "status=0"
+    end
+  end
+
+  describe "start_checker and close_window" do
+    test "keep each labelled window's log apart, and read the last one opened", ctx do
+      script = """
+      checker_run() { echo "checker output for $*"; }
+      echo a > "$WORK/acked.log"
+      start_checker 30 p1; close_window
+      start_checker 40 p2; close_window
+      start_checker 50; close_window
+      ls "$WORK" | grep checker-
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      assert output =~ ~r/^checker-p1\.log$/m
+      assert output =~ ~r/^checker-p2\.log$/m
+      assert output =~ ~r/^checker-window\.log$/m
+      # each close reads the log of the window it closes, which ran for its own number of seconds
+      tails = Regex.scan(~r/^checker output for produce \S+ chaos_acked (\d+) /m, output, capture: :all_but_first)
+      assert tails == [["30"], ["40"], ["50"]]
+    end
+  end
+
+  describe "CHAOS_KEEP_EVIDENCE" do
+    test "anything but empty or always is refused before the run starts", ctx do
+      assert {output, 2} = drive(ctx, "echo started", [{"CHAOS_KEEP_EVIDENCE", "yes"}])
+      assert output =~ "CHAOS_KEEP_EVIDENCE must be empty or always, not: yes"
+      refute output =~ "started"
     end
   end
 
@@ -122,6 +306,9 @@ defmodule ChaosLibTest do
 
       assert {output, 0} = drive(ctx, script)
       assert output =~ "status=0 failed=0"
+      assert output =~ ~r/^malachi2 stopped in \d+s \(phase 1 roll of malachi2\)$/m
+      # one build for every node: nothing to tell the survivors apart by
+      refute output =~ "survivors:"
       assert output =~ "01 malachi-cluster-2 phase 1 roll of malachi2"
       assert output =~ "acks kept flowing through phase 1 roll of malachi2, while malachi2 was down ("
       assert output =~ "acks kept flowing through phase 1 roll of malachi2, after the node rejoined"
@@ -133,6 +320,25 @@ defmodule ChaosLibTest do
       logs_at = Enum.find_index(calls, &(&1 == "logs malachi-cluster-2"))
       up_at = Enum.find_index(calls, &(&1 == "up -d malachi2"))
       assert (stop_at && logs_at && up_at && stop_at < logs_at) and logs_at < up_at
+    end
+
+    test "names the survivors' builds, and counts the outage from the stop rather than from the log read", ctx do
+      # reading the log takes 5 seconds of the step's clock, and acks come only then
+      script = """
+      docker() {
+        command docker "$@"
+        if [ "$1" = logs ]; then SECONDS=$((SECONDS + 5)); echo more >> "$WORK/acked.log"; fi
+      }
+      sleep() { echo more >> "$WORK/acked.log"; }
+      NODE_IMAGES=(drill:new drill:old drill:new)
+      echo first > "$WORK/acked.log"
+      roll_node malachi2 'p1: node 2 to NEW'
+      """
+
+      assert {output, 0} = drive(ctx, script)
+      assert output =~ ~r/^survivors: malachi1=NEW malachi3=NEW$/m
+      {after_s, _wait_start, _wait_end} = waited(output, "p1: node 2 to NEW, while malachi2 was down (1 -> 2)")
+      assert after_s >= 5
     end
 
     test "fails a step whose acks stopped while the node was down, whatever comes after", ctx do
@@ -269,6 +475,22 @@ defmodule ChaosLibTest do
       refute Enum.any?(calls, &(&1 =~ "malachi.flag enable producer_streams"))
       refute output =~ "the stream keys are on"
     end
+
+    # The config and reshard drills run only on a workstation and source this library the same way, so this is
+    # what stands in for running them: the generic helpers now live in scripts/cluster_lib.sh, and the drills'
+    # cluster must still be found by its own prefix, three nodes, recreated from nothing.
+    test "goes through cluster_lib with the drills' own prefix, node count and compose file", ctx do
+      assert {output, 0} = drive(ctx, "start_cluster; wait_healthy && echo healthy")
+      assert output =~ "cluster healthy"
+      assert output =~ "healthy"
+      assert output =~ ~r/host load: load average/
+      calls = docker_calls(ctx)
+      assert "ps --filter name=malachi-cluster- --format {{.Names}}" in calls
+      assert "ps --filter name=malachi-cluster --filter health=healthy --format {{.Names}}" in calls
+
+      assert ["down -v", "up -d --force-recreate malachi1 malachi2 malachi3" | _] =
+               Enum.drop_while(calls, &(&1 != "down -v"))
+    end
   end
 
   describe "enable_stream_keys" do
@@ -396,8 +618,67 @@ defmodule ChaosLibTest do
     end
 
     test "keeps nothing on a passing run", ctx do
-      assert {output, 0} = drive(ctx, "capture_logs malachi-cluster-1 'before'; finish 'LIB TEST'")
+      script = "capture_logs malachi-cluster-1 'before'; echo x > \"$WORK/checker-p1.log\"; finish 'LIB TEST'"
+      assert {output, 0} = drive(ctx, script)
       assert output =~ "LIB TEST PASSED"
+      refute File.exists?(Path.join(ctx.work_root, "evidence"))
+    end
+
+    test "keeps the checker logs beside the container logs on a failed run, and names them in the result", ctx do
+      script = """
+      capture_logs malachi-cluster-1 'before'
+      echo 'PRODUCE t=1s' > "$WORK/checker-p1.log"
+      echo 'PRODUCE t=2s' > "$WORK/checker-p2.log"
+      fail 'something broke'
+      finish 'LIB TEST'
+      """
+
+      result = Path.join(ctx.work_root, "result.json")
+      assert {_output, 1} = drive(ctx, script, [{"CHAOS_RESULT_FILE", result}])
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) |> Enum.sort() == ["01-node-logs", "02-checker-logs"]
+      assert File.ls!(Path.join(dir, "02-checker-logs")) |> Enum.sort() == ["checker-p1.log", "checker-p2.log"]
+      assert File.read!(Path.join([dir, "02-checker-logs", "checker-p2.log"])) =~ "PRODUCE t=2s"
+      assert %{"evidence_dir" => ^dir} = result |> File.read!() |> Jason.decode!()
+    end
+
+    test "with CHAOS_KEEP_EVIDENCE=always keeps them on a passing run too, and names none in the result", ctx do
+      script = """
+      capture_logs malachi-cluster-1 'before'
+      echo 'PRODUCE t=1s' > "$WORK/checker-p1.log"
+      finish 'LIB TEST'
+      """
+
+      result = Path.join(ctx.work_root, "result.json")
+      env = [{"CHAOS_KEEP_EVIDENCE", "always"}, {"CHAOS_RESULT_FILE", result}]
+      assert {output, 0} = drive(ctx, script, env)
+      assert output =~ "LIB TEST PASSED"
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) |> Enum.sort() == ["01-node-logs", "02-checker-logs"]
+      assert File.read!(Path.join([dir, "01-node-logs", "01-malachi-cluster-1.log"])) =~ "log line"
+      assert %{"evidence_dir" => nil} = result |> File.read!() |> Jason.decode!()
+      # the scratch dir holds the run's cookie and distribution certificates, and none of that is kept
+      kept = Path.wildcard(Path.join([dir, "**", "*"]))
+      assert kept != []
+      refute Enum.any?(kept, &(&1 =~ ~r/dist|cookie|\.pem$|\.key$/))
+    end
+
+    test "keeps only what a run has: no container logs, no checker logs, and never the cookie", ctx do
+      assert {_output, 0} =
+               drive(ctx, "echo x > \"$WORK/checker-p1.log\"; finish 'LIB TEST'", [{"CHAOS_KEEP_EVIDENCE", "always"}])
+
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) == ["01-checker-logs"]
+      File.rm_rf!(Path.join(ctx.work_root, "evidence"))
+
+      assert {_output, 0} =
+               drive(ctx, "capture_logs malachi-cluster-1 'x'; finish 'LIB TEST'", [{"CHAOS_KEEP_EVIDENCE", "always"}])
+
+      assert [dir] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*"]))
+      assert File.ls!(dir) == ["01-node-logs"]
+      File.rm_rf!(Path.join(ctx.work_root, "evidence"))
+
+      assert {_output, 0} = drive(ctx, "finish 'LIB TEST'", [{"CHAOS_KEEP_EVIDENCE", "always"}])
       refute File.exists?(Path.join(ctx.work_root, "evidence"))
     end
   end
@@ -612,6 +893,18 @@ defmodule ChaosLibTest do
   end
 
   # Sources the library in the tree, the way a drill does, then runs `body` in the same shell.
+  # The seconds a require_progress line says its step waited, and that wait in epoch seconds.
+  defp waited(output, what) do
+    [_, after_s, wait_start, wait_end] =
+      Regex.run(~r/#{Regex.escape(what)} after (\d+)s wait_start=(\d+) wait_end=(\d+)/, output)
+
+    {String.to_integer(after_s), String.to_integer(wait_start), String.to_integer(wait_end)}
+  end
+
+  # What a step that put `seconds` on its clock may report: that, or one more. Bash's SECONDS goes on counting the
+  # real time under what a stubbed sleep adds to it, so it can cross a second while the script runs.
+  defp on_clock(seconds), do: seconds..(seconds + 1)
+
   defp drive(ctx, body, env \\ []) do
     base = [
       {"PATH", "#{ctx.stubs}:#{System.get_env("PATH")}"},
@@ -619,6 +912,7 @@ defmodule ChaosLibTest do
       {"CHAOS_WORK_ROOT", ctx.work_root},
       {"CHAOS_RESULT_FILE", nil},
       {"PROGRESS_TIMEOUT_S", nil},
+      {"CHAOS_KEEP_EVIDENCE", nil},
       {"RF", "3"},
       {"CHAOS_TOPIC", "chaos_acked"},
       {"TREE", ctx.root}

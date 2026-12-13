@@ -80,16 +80,17 @@ defmodule Malachi.Cluster.MachineVersioningMultinodeTest do
 
   defp setting(%{path: path, type: :attribute}), do: put_in(%{}, Enum.map(path, &Access.key(&1, %{})), "rack")
 
-  # Every policy field this release introduces, against a group caught mid rolling upgrade:
-  # one member pinned a version below plays the member still on older code. A pinned member runs this
+  # The newest policy fields, against a group caught mid rolling upgrade to the version that introduced them:
+  # one member pinned just below it plays the member still on older code. A pinned member runs this
   # code, so this proves what every member decides from the replicated version, which is all an older
   # binary decides from too (`Malachi.Cluster.MachineVersion`).
-  test "a policy field this release introduces is refused alike by every member until the pin is lifted" do
+  test "the newest policy field is refused alike by every member until the pin is lifted" do
     current = MachineVersion.code_version()
-    fields = for %{since: ^current} = field <- Policy.fields(), do: field
-    assert fields != [], "this release introduces no policy field: retarget the test at the next one that does"
+    introduced = Policy.fields() |> Enum.map(& &1.since) |> Enum.max()
+    fields = for %{since: ^introduced} = field <- Policy.fields(), do: field
+    older = introduced - 1
 
-    pinned = RaPeers.start(current - 1)
+    pinned = RaPeers.start(older)
     peers = [pinned | for(_ <- 1..2, do: RaPeers.start(nil))]
     {:ok, handles} = Agent.start(fn -> peers |> Enum.with_index() |> Map.new(fn {peer, index} -> {index, peer} end) end)
 
@@ -101,17 +102,17 @@ defmodule Malachi.Cluster.MachineVersioningMultinodeTest do
     nodes = Enum.map(peers, & &1.node)
     cluster = :"mv_policy_field_#{System.unique_integer([:positive])}"
     {:ok, _member} = RaCluster.start(PolicyMachine, cluster, nodes)
-    await_converged([cluster], nodes, current - 1)
+    await_converged([cluster], nodes, older)
 
     for %{name: name, since: since} = field <- fields do
       define = {:define_policy, "new-#{name}", setting(field)}
 
       assert {:ok, {:error, {:unsupported_policy_field, ^name, ^since, effective}}} = command(cluster, nodes, define)
-      assert effective == current - 1
+      assert effective == older
     end
 
     # Nothing stored, on any member: the refusal left every replica where it was.
-    await_converged([cluster], nodes, current - 1)
+    await_converged([cluster], nodes, older)
     assert RaPeers.local_state(hd(nodes), cluster) == PolicyMachine.init(%{})
 
     # Lifting the pin is the end of the upgrade: the group moves up and the field is stored. Under a name of

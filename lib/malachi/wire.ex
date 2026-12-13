@@ -11,9 +11,12 @@ defmodule Malachi.Wire do
   `correlation_id` lets a client pipeline (match each response to its request). A record on the wire
   (`encode_record/1`) carries no offset, so it is a distinct encoding from `Malachi.Log.Record.encode/1`
   (the on-disk frame, which includes the offset); a consume batch puts each record's position beside it
-  (`Malachi.Wire.Batch`). Keys, topics and names are
-  length-prefixed byte strings with a presence flag (`nil` vs empty are distinct). Pure, this module
-  only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and `Malachi.TCPProtocol`.
+  (`Malachi.Wire.Batch`). Keys, topics and names are length-prefixed byte strings with a presence flag (`nil`
+  vs empty are distinct). An absent one is malformed in a record header, in the topic, group and member of a
+  group request, in the username and password of `create_user` and `change_password`, in the username of
+  `delete_user` and of the ACL requests, and in the position or group of a purge point. Any other field
+  decodes to `nil`, and what that means is up to the request that carries it. Pure, this module only encodes/decodes binaries; the socket wiring is `Malachi.TCPAcceptor` and
+  `Malachi.TCPProtocol`.
 
   `decode_frame/1` is tolerant (returns `:incomplete` for a partial frame), but the payload decoders
   (`decode_request/1`, `decode_open_stream_req/1`, …) assume a **well-formed** body and raise on a malformed
@@ -318,9 +321,7 @@ defmodule Malachi.Wire do
   end
 
   def decode_leave_group_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<>>} = take_str(rest)
+    {topic, group, member, <<>>} = take_group_member(payload)
     {topic, group, member}
   end
 
@@ -331,8 +332,8 @@ defmodule Malachi.Wire do
   end
 
   def decode_create_user_req(payload) do
-    {username, rest} = take_str(payload)
-    {password, rest} = take_str(rest)
+    {username, rest} = take_present_str(payload)
+    {password, rest} = take_present_str(rest)
     {permissions, <<>>} = take_perms(rest)
     {username, password, permissions}
   end
@@ -340,7 +341,7 @@ defmodule Malachi.Wire do
   def encode_delete_user_req(username), do: put_str(username)
 
   def decode_delete_user_req(payload) do
-    {username, <<>>} = take_str(payload)
+    {username, <<>>} = take_present_str(payload)
     username
   end
 
@@ -349,8 +350,8 @@ defmodule Malachi.Wire do
   end
 
   def decode_change_password_req(payload) do
-    {username, rest} = take_str(payload)
-    {new_password, <<>>} = take_str(rest)
+    {username, rest} = take_present_str(payload)
+    {new_password, <<>>} = take_present_str(rest)
     {username, new_password}
   end
 
@@ -415,7 +416,7 @@ defmodule Malachi.Wire do
   end
 
   def decode_acl_req(payload) do
-    {username, rest} = take_str(payload)
+    {username, rest} = take_present_str(payload)
     {operation, rest} = take_str(rest)
     {pattern, <<>>} = take_str(rest)
     {username, operation, pattern}
@@ -424,7 +425,7 @@ defmodule Malachi.Wire do
   def encode_list_acls_req(username), do: put_str(username)
 
   def decode_list_acls_req(payload) do
-    {username, <<>>} = take_str(payload)
+    {username, <<>>} = take_present_str(payload)
     username
   end
 
@@ -1000,9 +1001,7 @@ defmodule Malachi.Wire do
 
   @spec decode_join_group_req(binary()) :: map()
   def decode_join_group_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<>>} = take_str(rest)
+    {topic, group, member, <<>>} = take_group_member(payload)
     %{topic: topic, group: group, member: member}
   end
 
@@ -1013,9 +1012,7 @@ defmodule Malachi.Wire do
 
   @spec decode_group_heartbeat_req(binary()) :: map()
   def decode_group_heartbeat_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<generation::64>>} = take_str(rest)
+    {topic, group, member, <<generation::64>>} = take_group_member(payload)
     %{topic: topic, group: group, member: member, generation: generation}
   end
 
@@ -1047,9 +1044,7 @@ defmodule Malachi.Wire do
 
   @spec decode_commit_offsets_req(binary()) :: map()
   def decode_commit_offsets_req(payload) do
-    {topic, rest} = take_str(payload)
-    {group, rest} = take_str(rest)
-    {member, <<generation::64, rest::binary>>} = take_str(rest)
+    {topic, group, member, <<generation::64, rest::binary>>} = take_group_member(payload)
 
     {positions, <<>>} =
       take_list(rest, fn <<range::32, rest::binary>> ->
@@ -1189,7 +1184,18 @@ defmodule Malachi.Wire do
   defp put_str(s) when is_binary(s), do: <<1::8, byte_size(s)::32, s::binary>>
 
   defp take_str(<<0::8, rest::binary>>), do: {nil, rest}
-  defp take_str(<<1::8, len::32, s::binary-size(len), rest::binary>>), do: {s, rest}
+  defp take_str(present), do: take_present_str(present)
+
+  # The same string where nil is not a value the field can hold: an absent one matches no clause.
+  defp take_present_str(<<1::8, len::32, s::binary-size(len), rest::binary>>), do: {s, rest}
+
+  # What every group request opens with: the topic, the group and the member it is about, none of them nil.
+  defp take_group_member(binary) do
+    {topic, rest} = take_present_str(binary)
+    {group, rest} = take_present_str(rest)
+    {member, rest} = take_present_str(rest)
+    {topic, group, member, rest}
+  end
 
   # permission list: <<count::32, put_str(perm)*>>. Encoding accepts atoms or strings (each -> byte string);
   # decoding yields strings, which the handler maps back to the allowed permission atoms.
@@ -1273,9 +1279,10 @@ defmodule Malachi.Wire do
   defp take_headers(<<count::32, rest::binary>>), do: take_headers(rest, count, [])
   defp take_headers(rest, 0, acc), do: {Enum.reverse(acc), rest}
 
+  # A header's name and value are both strings (`t:Malachi.Log.Record.t/0`): only a record's key may be nil.
   defp take_headers(rest, n, acc) do
-    {k, rest} = take_str(rest)
-    {v, rest} = take_str(rest)
+    {k, rest} = take_present_str(rest)
+    {v, rest} = take_present_str(rest)
     take_headers(rest, n - 1, [{k, v} | acc])
   end
 end

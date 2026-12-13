@@ -4,16 +4,13 @@ defmodule Malachi.Cluster.ReshardPlanTest do
 
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.ReshardPlan
+  alias Malachi.Test.RingFixtures
 
   @ring_size Integer.pow(2, 32)
 
   # A ring of `count` evenly-spaced vnodes (the boot geometry from Application.sharded_vnodes/2).
-  defp even_ring(count) do
-    Enum.reduce(0..(count - 1), HashRing.new(), fn i, ring ->
-      {:ok, ring} = HashRing.add_vnode(ring, :"base_vn_#{i}", div(i * @ring_size, count))
-      ring
-    end)
-  end
+  defp even_ring(count),
+    do: RingFixtures.ring(for(i <- 0..(count - 1), do: {:"base_vn_#{i}", div(i * @ring_size, count)}))
 
   defp apply_steps(ring, steps) do
     Enum.reduce(steps, ring, fn %{new_vnode_id: id, token: token}, r ->

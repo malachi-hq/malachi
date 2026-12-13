@@ -133,12 +133,36 @@ the variable, nothing changes (single-node, no distribution required). A cluster
 or more than one `MALACHI_LOG_NODES`, needs its own `RELEASE_COOKIE` and TLS distribution: see
 [Inter-node TLS](#inter-node-tls-erlang-distribution).
 
-- `gossip`: UDP multicast, near-zero config (dev/LAN). Tune with `MALACHI_CLUSTER_GOSSIP_PORT`,
-  `MALACHI_CLUSTER_GOSSIP_SECRET`, `MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR`.
+- `gossip`: UDP multicast, near-zero config, **trusted network only**. Tune with `MALACHI_CLUSTER_GOSSIP_PORT`,
+  `MALACHI_CLUSTER_GOSSIP_SECRET`, `MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR`. Read the
+  [gossip trust model](#gossip-trust-model) before using it anywhere other hosts can reach.
 - `kubernetes`: pod discovery via the Kubernetes API. Requires `MALACHI_CLUSTER_KUBERNETES_SELECTOR`
   and `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME`; optional `MALACHI_CLUSTER_KUBERNETES_NAMESPACE` and
   `MALACHI_CLUSTER_KUBERNETES_MODE` (`hostname`/`ip`/`dns`).
 - `epmd`: a static host list, reusing `MALACHI_LOG_NODES`, that libcluster keeps connected.
+
+### Gossip trust model
+
+The `gossip` strategy discovers peers from UDP datagrams, so whoever can send to its port takes part in
+discovery. What it does and does not protect:
+
+- The port listens on every IPv4 interface; `MALACHI_DIST_INTERFACE` does not apply to it. The multicast TTL only
+  limits what the node sends: the port accepts unicast datagrams from any sender that can route to it. Block
+  `MALACHI_CLUSTER_GOSSIP_PORT` at the firewall for every host outside the cluster.
+- Without `MALACHI_CLUSTER_GOSSIP_SECRET`, anyone who reaches the port can announce node names. The node dials each
+  announced `name@host`, resolving the host, and anyone who reaches the port can spend the allowance of 10,000
+  new names, after which names the node has not seen before are ignored until discovery restarts.
+- `MALACHI_CLUSTER_GOSSIP_SECRET` encrypts heartbeats but does not authenticate them: AES-256-CBC with no MAC and a
+  key that is one unsalted SHA-256 of the secret. One captured packet is enough to test guesses offline, so use a
+  long random secret. Recorded heartbeats can be replayed, which only announces a real node again, but a captured
+  heartbeat can also be altered without the key: some altered copies decode to new node names, so a secret makes
+  forging harder without preventing it, and anyone who reaches the port can still spend the 10,000 allowance and
+  make the node dial hosts that do not exist.
+- What refuses a node that should not join is the Erlang cookie, and mutual TLS when `MALACHI_DIST_TLS=true`.
+  With `MALACHI_DIST_TLS=false` only the cookie does, and dialing an announced host hands that host a response
+  to the cookie challenge.
+
+Where hosts you do not control can reach the network, use `epmd` (a fixed host list) or `kubernetes` instead.
 
 For a full multi-node deploy, [`deploy/kubernetes/`](deploy/kubernetes/README.md) ships a worked example: a 3-node
 CP cluster as a StatefulSet with stable Raft identities, zone-aware placement (`min_domains`), and the
@@ -272,7 +296,7 @@ per-topic gauges
 scrape_configs:
   - job_name: malachi
     scheme: http
-    authorization: { credentials: "<token from POST /login>" }
+    authorization: { credentials: "<token from POST /token>" }
     static_configs: [{ targets: ["malachi-host:4041"] }]
 ```
 
@@ -396,6 +420,13 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_AUTO_REBALANCE` | false | Auto-commit vnode rebalancing on membership change (else operator-driven) |
 | `MALACHI_AUTO_REBALANCE_INTERVAL_MS` | 30000 | Reconcile interval for auto-rebalancing |
 | `MALACHI_AUTO_REBALANCE_STABILIZATION` | 3 | Consecutive stable reconciles before an auto-commit (absorbs flaps) |
+| `MALACHI_VNODE_MEMBER_REPAIR_INTERVAL_MS` | 10000 | How often the lease holder repairs vnode members their group counts but whose server is gone |
+| `MALACHI_VNODE_STRAY_SWEEP_ENABLED` | true | Sweep, on every node, vnode servers running outside their group and directories of uids ra replaced |
+| `MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS` | 60000 | Interval of that sweep |
+| `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` | 600000 | How long a replaced uid's directory must be unchanged before the sweep removes it |
+| `MALACHI_LEASE_DURATION_MS` | 15000 | How long the rebalancing lease lasts once granted (sharded control plane only). Must be greater than `MALACHI_LEASE_RENEW_DEADLINE_MS`, or a node with a sharded control plane refuses to start; a node warns when the gap between the two is under 5000 ms, the time a member change sent just before the deadline has to land |
+| `MALACHI_LEASE_RENEW_DEADLINE_MS` | 10000 | How long a leader that cannot renew keeps the lease before giving it up. Must be less than `MALACHI_LEASE_DURATION_MS` and greater than `MALACHI_LEASE_RETRY_PERIOD_MS` |
+| `MALACHI_LEASE_RETRY_PERIOD_MS` | 2000 | How often a node tries to acquire or renew the lease. Must be greater than 0 and less than `MALACHI_LEASE_RENEW_DEADLINE_MS` |
 | `MALACHI_SHUTDOWN_GRACE_MS` | 5000 | Drain window on shutdown after the acceptor quiesces, before closing connections |
 | `MALACHI_CLUSTER_STRATEGY` | _(unset)_ | Node discovery: `gossip`, `kubernetes`, or `epmd` (see below) |
 | `RELEASE_COOKIE` | _(drawn once per node on a single node)_ | Erlang distribution cookie; required on a clustered node, a random secret of at least 20 bytes |
@@ -406,6 +437,8 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CLUSTER_KUBERNETES_SELECTOR` | _(unset)_ | k8s pod selector, e.g. `app=malachi` (kubernetes strategy) |
 | `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME` | _(unset)_ | k8s node basename, e.g. `malachi` (kubernetes strategy) |
 | `MALACHI_MAX_FRAME_SIZE` | 16777216 | Max request frame bytes (also `:max_frame_size` app env) |
+| `MALACHI_MAX_AUTH_FRAME_SIZE` | 65536 | Max bytes of the first frame, before the client has authenticated; never more than `MALACHI_MAX_FRAME_SIZE` |
+| `MALACHI_AUTH_TIMEOUT_MS` | 10000 | Budget of the whole auth handshake, however the client splits its frame |
 | `MALACHI_AUDIT_LOG_OUTPUT` | both (`stdout` in the Docker image) | Audit log output (file/stdout/both/ets_only) |
 | `MALACHI_AUDIT_LOG_FILE` | /var/log/malachi/audit.log | Audit log file path |
 | `MALACHI_AUDIT_LOG_MAX_SIZE_MB` | 1 | Max audit log file size (MB) |
@@ -580,14 +613,18 @@ docker run \
 
 1. Navigate to `http://localhost:4041/login`
 2. Enter your credentials
-3. Token is stored in browser localStorage
+3. The session is kept in an `HttpOnly` cookie, which no script on the page can read
 4. Auto-redirect on token expiry
+
+`POST /login` is the browser's login only. It takes a JSON body carrying the `csrf_token` of the login page,
+checks it against the cookie the page set, refuses a browser that says the request came from another site
+(`Sec-Fetch-Site`), and answers with the session cookie alone. Scripts and API clients log in on `POST /token`.
 
 #### API Access with Bearer Token
 
 ```bash
-# Get token via login endpoint
-TOKEN=$(curl -X POST http://localhost:4041/login \
+# Get a Bearer token from the scripts' login endpoint (JSON only; it sets no cookie)
+TOKEN=$(curl -X POST http://localhost:4041/token \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"your_password"}' \
   | jq -r '.token')
@@ -654,7 +691,7 @@ a console `admin`. See [console roles](docs/guides/authentication.md#console-rol
 - **`/`**, **`/stream`**, **`/metrics`**, **`/topic`** and **`/rate_limits`**: `viewer`
 - **Storage policy writes**: `editor`
 - **Users and ACLs**: `admin`
-- **`/login`**, **`/health`**, **`/ready`**: public
+- **`/login`**, **`/token`**, **`/health`**, **`/ready`**: public
 
 ### Security Headers
 
@@ -682,7 +719,7 @@ docker run \
 With an explicit list, the request's own `Origin` is echoed back when it is on the list, and nothing is sent
 when it is not: `Access-Control-Allow-Origin` carries a single origin, never the whole list. The default `*`
 answers every origin. The `OPTIONS` preflight applies the same rules, so it never advertises access the real
-request would be denied.
+request would be denied, and it carries the same security headers as every other dashboard response.
 
 Only `/metrics` and `/stream` are cross-origin endpoints, and a preflight for any other path is refused. Note
 what that does and does not buy: CORS decides whether a browser lets a page **read** a response, not what
@@ -805,10 +842,11 @@ Malachi.AuditLog.get_stats()
 
 ### Content Security Policy (CSP)
 
-The default policy allows no inline script or style:
+The default policy allows no inline script or style, no framing, no form posting elsewhere, no `<base>` and no
+plugins:
 
 ```
-default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'
+default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
 ```
 
 The dashboard's script and stylesheet are files of their own (`/app.js`, `/login.js`, `/app.css`), public
@@ -828,7 +866,7 @@ since it reopens the dashboard to injected script. An empty value counts as unse
 Dashboard authentication is rate-limited to prevent brute-force attacks:
 - Default: 10 attempts per 60 seconds per IP
 - Failed attempts trigger account lockout (configurable)
-- The limit applies to the `/login` endpoint and to tokens (cookie or Bearer) that do not validate
+- The limit applies to the `/login` and `/token` endpoints and to tokens (cookie or Bearer) that do not validate
 
 Requests with a valid session spend a separate budget, 300 per 60 seconds per session by default, so
 operators behind one address do not share a limit and a busy console never locks anyone out of logging
@@ -1255,11 +1293,21 @@ error, never a crash.
 **Topic names**: an allowlist that is path-traversal safe (a topic name becomes an on-disk directory
 name): allowed characters `A-Z a-z 0-9 . _ -`, non-empty, and never `.` or `..`. Enforced
 deterministically in the control plane (`Malachi.Metadata`), so it holds identically on every replica.
+`create_topic` also refuses a new topic whose name is over 200 bytes, which leaves room in the directory
+name for the range and the segment; for one that exists it answers `already_exists`, as for any other, up to
+255 bytes. No topic can hold a record under a longer name, and it is refused without asking the control plane.
 
 ```
 valid:    orders   user.events   app-logs_v2   api.v1.payments
 invalid:  "my topic" (space)   api/v1/events (slash)   user:session (colon)   ""   .   ..
 ```
+
+**Names of users, groups and members**: 1 to 255 bytes of UTF-8 text with no control, format, line separator
+or paragraph separator character (spaces are fine). `create_user` answers `invalid_request` to any other, and
+`join_group` answers `invalid_group` or `invalid_member`. A group that already exists under another name goes
+on joining and committing under it; while a vnode split moves its topic, a join may answer `invalid_group`
+until the node has the new ring. In a path of the HTTP API a name is percent-encoded
+(`/users/billing%20team`).
 
 **Frame size**. The binary protocol rejects a frame whose declared length exceeds `:max_frame_size`
 (application config, default 16 MiB) **at the 4-byte length prefix**, before the body is buffered, so a

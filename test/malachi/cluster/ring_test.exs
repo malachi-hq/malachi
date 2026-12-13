@@ -10,20 +10,10 @@ defmodule Malachi.Cluster.RingTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Ring
-  alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.RingFixtures
 
-  defp topology(vnodes, version \\ 0) do
-    ring =
-      Enum.reduce(vnodes, HashRing.new(), fn {id, token}, ring ->
-        {:ok, ring} = HashRing.add_vnode(ring, id, token)
-        ring
-      end)
-
-    placements = Map.new(vnodes, fn {id, _token} -> {id, [:"n1@127.0.0.1"]} end)
-    %{RingTopology.new(ring, placements) | version: version}
-  end
+  defp topology(vnodes, version \\ 0), do: RingFixtures.topology(vnodes, version: version, nodes: [:"n1@127.0.0.1"])
 
   describe "init" do
     test "seeds a store that has never held a ring" do

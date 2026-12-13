@@ -3,5 +3,5 @@
 # ships on linux/amd64, so the tests run the runtime that ships; scripts/check-image-runtime.sh fails the
 # Docker Build Test when a digest bump in either Dockerfile moves its image away from them. Not named
 # .tool-versions on purpose: asdf would read it and take over every local checkout.
-erlang 28.5.0.2
-elixir 1.19.5-otp-28
+erlang 28.5.0.9
+elixir 1.19.7-otp-28

@@ -59,7 +59,9 @@ defmodule Malachi.UnexpectedMessage do
     :skip_reporter,
     :rebalance,
     :orphan_sweeper,
-    :vnode_coordinator
+    :vnode_coordinator,
+    :vnode_member_repair,
+    :vnode_stray_sweeper
   ]
   @kinds [:cast, :info, :call]
 
@@ -79,6 +81,8 @@ defmodule Malachi.UnexpectedMessage do
           | :rebalance
           | :orphan_sweeper
           | :vnode_coordinator
+          | :vnode_member_repair
+          | :vnode_stray_sweeper
 
   @typedoc "How the message arrived."
   @type kind :: :cast | :info | :call

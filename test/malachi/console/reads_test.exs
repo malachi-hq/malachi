@@ -245,6 +245,10 @@ defmodule Malachi.Console.ReadsTest do
   end
 
   describe "groups" do
+    # The join asks the node's own group coordinator, which refuses with `:not_owner` under a router
+    # topology a sharded broker of another test left behind.
+    setup {Malachi.Test.RouterTopology, :clear}
+
     setup do
       Sampler.clear()
       on_exit(fn -> Sampler.clear() end)

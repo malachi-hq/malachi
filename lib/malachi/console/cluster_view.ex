@@ -162,15 +162,23 @@ defmodule Malachi.Console.ClusterView do
   end
 
   @doc """
-  The vnodes of a ring as the listing pages them: `{token, vnode, nodes}` in token order, which is the
-  ring's own order. Empty without a topology.
+  The vnodes of a ring as the listing pages them: `{token, vnode, seed_nodes, formed}` in token order, which
+  is the ring's own order. `seed_nodes` is where the vnode was first formed, not where its members are now
+  (see `Malachi.Cluster.RingTopology`), and `formed` whether the ring marks it as formed. Empty without a
+  topology.
   """
   @spec vnodes(Ring.t()) :: [map()]
   def vnodes(%Ring{topology: nil}), do: []
 
   def vnodes(%Ring{topology: topology}) do
-    for {vnode, token, nodes} <- RingTopology.vnode_placement(topology),
-        do: %{token: token, vnode: to_text(vnode), nodes: Enum.map(nodes, &Atom.to_string/1)}
+    for {vnode, token, nodes} <- RingTopology.vnode_placement(topology) do
+      %{
+        token: token,
+        vnode: to_text(vnode),
+        seed_nodes: Enum.map(nodes, &Atom.to_string/1),
+        formed: RingTopology.formed?(topology, vnode)
+      }
+    end
   end
 
   @doc "The vnodes of a gathered ring (`gather_ring/0`): none when there is no ring or it could not be read."
@@ -178,10 +186,13 @@ defmodule Malachi.Console.ClusterView do
   def vnodes_of({:ok, %{value: %Ring{} = ring}}), do: vnodes(ring)
   def vnodes_of(_none_or_unavailable), do: []
 
-  @doc "One vnode of `vnodes/1` as JSON."
+  @doc """
+  One vnode of `vnodes/1` as JSON. `nodes` repeats `seed_nodes` and is deprecated: it reads as the nodes
+  hosting the vnode, which a seed is not.
+  """
   @spec render_vnode(map()) :: map()
-  def render_vnode(%{token: token, vnode: vnode, nodes: nodes}),
-    do: %{"token" => token, "vnode" => vnode, "nodes" => nodes}
+  def render_vnode(%{token: token, vnode: vnode, seed_nodes: seed_nodes, formed: formed}),
+    do: %{"token" => token, "vnode" => vnode, "seed_nodes" => seed_nodes, "nodes" => seed_nodes, "formed" => formed}
 
   @doc "The ring's state for the vnode listing: `sampled_at` and whether it is stale, or why there is none."
   @spec ring_state({:ok, Sampler.sample()} | {:error, :unavailable} | :none) :: map()

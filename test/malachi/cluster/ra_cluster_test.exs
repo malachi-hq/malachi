@@ -170,6 +170,28 @@ defmodule Malachi.Cluster.RaClusterTest do
     assert ready_us < 2_000_000, "ready?/2 waited #{div(ready_us, 1000)}ms with a 150ms bound"
   end
 
+  test "ready?/2 over a location asks every server within the one timeout" do
+    servers =
+      for _ <- 1..3 do
+        name = :"racluster_silent_#{System.unique_integer([:positive])}"
+        {:ok, _pid} = SilentRaMember.start_link(name)
+        on_exit(fn -> SilentRaMember.stop(name) end)
+        {name, node()}
+      end
+
+    {ready_us, ready_result} = :timer.tc(fn -> RaCluster.ready?(servers, 300) end)
+
+    refute ready_result
+    # ra's own walk over a list gives each silent member the whole bound again, 900ms here
+    assert ready_us < 600_000, "ready?/2 waited #{div(ready_us, 1000)}ms over three silent members"
+  end
+
+  test "ready?/2 over a location answers true from the first server that answers" do
+    {name, server_id} = start_cluster()
+    assert RaCluster.ready?([{name, :"gone@127.0.0.1"}, server_id], 1_000)
+    refute RaCluster.ready?([], 1_000)
+  end
+
   test "the arities without a timeout keep ra's own default" do
     # The 14 existing call sites must not change behaviour, so the default is pinned here rather than
     # left implicit. 5s is ra's `?DEFAULT_TIMEOUT`.

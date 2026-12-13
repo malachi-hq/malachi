@@ -9,21 +9,12 @@ defmodule Malachi.Log.BatchFrameTest do
   alias Malachi.BatchCodec
   alias Malachi.Log.BatchFrame
   alias Malachi.Log.Record
+  alias Malachi.Test.WireGenerators
 
   @header 18
 
-  defp record_gen do
-    gen all(
-          value <- binary(max_length: 48),
-          key <- one_of([constant(nil), binary(max_length: 8)]),
-          headers <- list_of({binary(max_length: 4), binary(max_length: 4)}, max_length: 2),
-          timestamp <- integer(0..4_000_000_000_000)
-        ) do
-      %Record{value: value, key: key, headers: headers, timestamp: timestamp}
-    end
-  end
-
-  defp entries_gen, do: list_of(tuple({record_gen(), boolean()}), min_length: 1, max_length: 12)
+  defp entries_gen,
+    do: WireGenerators.entries_gen(max_length: 12, value_max: 48, key_max: 8, header_max: 4, headers_max: 2)
 
   defp frame(entries, codec, base), do: entries |> BatchCodec.build(codec) |> BatchFrame.encode(base)
 

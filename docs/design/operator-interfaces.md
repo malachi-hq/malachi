@@ -262,7 +262,7 @@ token) against a sources list whose shape changes on every split, and the range'
 | Membership (SWIM) | `Malachi.Cluster.Membership` | `GET /api/v1/cluster` (#230): every member with status, incarnation, attributes, capabilities, advertised address |
 | Ring topology | `RingTopology`, version plus placements plus pending split | `GET /api/v1/cluster` (version, fence, vnode count, pending split) and `GET /api/v1/ring/vnodes`; also `mix malachi.ring --show` |
 | Lease | `Malachi.Cluster.Lease`, holder plus fence | `GET /api/v1/cluster` |
-| Vnodes | `DSRSM`, `ReplicatedDSRSM` | `GET /api/v1/ring/vnodes`, with the nodes holding each |
+| Vnodes | `DSRSM`, `ReplicatedDSRSM` | `GET /api/v1/ring/vnodes`, with the seed of each (where it was first formed, not where its members are now) and whether it is marked as formed |
 | Machine version | `MachineVersion`, eight machines | `GET /api/v1/cluster`, per member on every node (read from `ra`'s counters), and the Prometheus gauges `malachi_ra_machine_version{machine,kind}` and `malachi_ra_machine_version_stuck{machine}` |
 | Format marker | `malachi.format`, `format=` / `written_by=` / `requires=` | `GET /api/v1/cluster`, per node |
 
@@ -774,8 +774,9 @@ SOURCE (#230): `GET /api/v1/cluster` gives each member's SWIM status, incarnatio
 capabilities and advertised address, and for each alive node that answered its uptime, binary version,
 format marker and the effective and supported machine version of every member it hosts; with the ring
 (version, fence, vnode count, pending split) and the lease (holder, fence, renewal) on a sharded control
-plane, each with the time it was sampled. `GET /api/v1/ring/vnodes` pages the vnodes with the nodes
-holding each. A node that does not answer, or runs a release without the read, is named rather than left
+plane, each with the time it was sampled. `GET /api/v1/ring/vnodes` pages the vnodes with the seed of
+each (`seed_nodes`: the nodes it was first formed on, which `ra` membership changes leave behind) and
+whether the ring marks it as formed (`formed`). `nodes` repeats `seed_nodes` and is deprecated. A node that does not answer, or runs a release without the read, is named rather than left
 out. GAP: segments held and disk per node (vnodes per node the client counts from `/ring/vnodes`), the
 leader, term, commit index and unreachable members of each state machine (the API serves only its
 versions), the compatibility page's feature flag states, the upgrade status and failure tolerance, and
@@ -1169,7 +1170,8 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 
 | Route | Auth | Shape |
 |---|---|---|
-| `POST /login` | Public, rate limited | `{"s":"ok","token":"<43 chars>"}` plus a `malachi_token` cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
+| `POST /login` | Public, rate limited | The browser's login: JSON with the login page's `csrf_token`, refused cross-site (`Malachi.Dashboard.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
+| `POST /token` | Public, rate limited | The scripts' login: JSON in, `{"s":"ok","token":"<43 chars>"}` out, no cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
 | `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives the dashboard JSON |
 | `GET /stream` | Viewer | SSE, the identical JSON payload, once a second, **no `event:`, no `id:`, no `retry:`, no heartbeat** |
 | `GET /topic?name=` | Viewer | Ranges and segments, unpaged |
@@ -1198,7 +1200,7 @@ The split is the first item of work in this whole document:
 
 | Route class | Bucket |
 |---|---|
-| `POST /login` | `:dashboard_auth`, unchanged, because brute force is real |
+| `POST /login`, `POST /token` | `:dashboard_auth`, unchanged, because brute force is real |
 | `/api/v1/*` | `:dashboard_api`, keyed by session rather than IP |
 | `/stream` | No bucket. One long lived connection |
 

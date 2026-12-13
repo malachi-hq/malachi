@@ -149,6 +149,10 @@ Current assessments:
   with the `latest` tag, which Scout matches against; for reliable matching across every published tag or a
   specific digest, attach this VEX to the image as an in-toto attestation during the release build.
 
+## Pentest of a Running Cluster
+
+Every release pull request runs a grey-box pentest of a three-node cluster of the release image, in its default and hardened configurations, with a canary that proves the probes see a breach; see [docs/SECURITY_DEVELOPMENT.md](docs/SECURITY_DEVELOPMENT.md#grey-box-pentest-of-a-running-cluster).
+
 ## Security Advisories
 
 Security advisories are published at:

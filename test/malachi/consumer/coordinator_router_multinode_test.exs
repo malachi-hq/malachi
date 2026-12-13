@@ -11,7 +11,6 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.Rebalance
-  alias Malachi.Cluster.RingTopology
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.Consumer.CoordinatorRouterMultinodeFixtures, as: Fixtures
   alias Malachi.Consumer.GroupCoordinator
@@ -90,11 +89,11 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
     followers = nodes -- [leader]
     probe = hd(followers)
 
-    # the routing topology every broker consults: "t" hashes to this vnode; the server id lets ra resolve
-    # the live leader. Publish it on each node (as the sharded control plane does at boot).
+    # the routing topology every broker consults: "t" hashes to this vnode; its seed lets ra resolve the
+    # live leader. Publish it on each node (as the sharded control plane does at boot).
     {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
-    servers = %{vnode => {vnode, probe}}
-    for n <- nodes, do: :ok = :erpc.call(n, CoordinatorRouter, :put_topology, [ring, servers])
+    seeds = %{vnode => [probe]}
+    for n <- nodes, do: :ok = :erpc.call(n, CoordinatorRouter, :put_topology, [ring, seeds])
 
     # the topic's vnode owns a per-vnode coordinator on its leader; routing resolves to that name
     coord_name = CoordinatorRouter.coordinator_name(@coord, vnode)
@@ -114,17 +113,17 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
     start_coordinator_on(leader, coord_name)
 
     ref = {coord_name, leader}
-    {:ok, _} = GroupCoordinator.join_group(ref, "g", "t", :m1)
-    {:ok, _} = GroupCoordinator.join_group(ref, "g", "t", :m2)
-    {:ok, %{ranges: r1}} = GroupCoordinator.heartbeat_group(ref, "g", "t", :m1)
-    {:ok, %{ranges: r2}} = GroupCoordinator.heartbeat_group(ref, "g", "t", :m2)
+    {:ok, _} = GroupCoordinator.join_group(ref, "g", "t", "m1")
+    {:ok, _} = GroupCoordinator.join_group(ref, "g", "t", "m2")
+    {:ok, %{ranges: r1}} = GroupCoordinator.heartbeat_group(ref, "g", "t", "m1")
+    {:ok, %{ranges: r2}} = GroupCoordinator.heartbeat_group(ref, "g", "t", "m2")
     assert Enum.sort(r1 ++ r2) == [:r0, :r1]
     assert r1 -- r2 == r1
 
     # a follower must not accept coordination for "t" (defense against stale routing): the guard rejects
     guard_follower = hd(followers)
     start_coordinator_on(guard_follower, coord_name)
-    assert GroupCoordinator.join_group({coord_name, guard_follower}, "g", "t", :mx) == {:error, :not_owner}
+    assert GroupCoordinator.join_group({coord_name, guard_follower}, "g", "t", "mx") == {:error, :not_owner}
 
     # failover: the leader dies; the remaining two elect a new leader, and routing reconverges on it
     :ok = :erpc.call(leader, :ra, :stop_server, [:default, {vnode, leader}])
@@ -155,14 +154,14 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
     {:ok, leader} = leader_via(vnode, node_a)
     followers = [node_a, node_b, node_c] -- [leader]
 
-    # what a node hosting no member of the vnode publishes (`RingTopology.servers/2`): every member, here
-    # with the leader first, so the leader's death leaves the first member of the location dead. This test
-    # node is that node: ra's local table has no leader for the vnode, so the location is asked.
+    # what a node hosting no member of the vnode publishes (`RingTopology.seeds/1`): the seed, here with
+    # the leader first, so the leader's death leaves the first node of the seed dead. This test node is
+    # that node: ra's local table has no leader for the vnode, so the resolved location is asked.
     key = {CoordinatorRouter, :topology}
     previous = :persistent_term.get(key, nil)
     on_exit(fn -> if previous, do: :persistent_term.put(key, previous), else: :persistent_term.erase(key) end)
     {:ok, ring} = HashRing.add_vnode(HashRing.new(), vnode, 0)
-    :ok = CoordinatorRouter.put_topology(ring, %{vnode => RingTopology.location(vnode, [leader | followers])})
+    :ok = CoordinatorRouter.put_topology(ring, %{vnode => [leader | followers]})
     coord_name = CoordinatorRouter.coordinator_name(@coord, vnode)
 
     assert CoordinatorRouter.resolve(@coord, "t") == {coord_name, leader}
@@ -219,14 +218,14 @@ defmodule Malachi.Consumer.CoordinatorRouterMultinodeTest do
     [via_a, via_b] = Enum.take(nodes, 2)
     ref_a = :erpc.call(via_a, CoordinatorRouter, :resolve, [@coord, "t"])
     ref_b = :erpc.call(via_b, CoordinatorRouter, :resolve, [@coord, "t"])
-    {:ok, _} = :erpc.call(via_a, GroupCoordinator, :join_group, [ref_a, "g", "t", :m1])
-    {:ok, _} = :erpc.call(via_b, GroupCoordinator, :join_group, [ref_b, "g", "t", :m2])
-    {:ok, %{ranges: r1}} = :erpc.call(via_a, GroupCoordinator, :heartbeat_group, [ref_a, "g", "t", :m1])
-    {:ok, %{ranges: r2}} = :erpc.call(via_b, GroupCoordinator, :heartbeat_group, [ref_b, "g", "t", :m2])
+    {:ok, _} = :erpc.call(via_a, GroupCoordinator, :join_group, [ref_a, "g", "t", "m1"])
+    {:ok, _} = :erpc.call(via_b, GroupCoordinator, :join_group, [ref_b, "g", "t", "m2"])
+    {:ok, %{ranges: r1}} = :erpc.call(via_a, GroupCoordinator, :heartbeat_group, [ref_a, "g", "t", "m1"])
+    {:ok, %{ranges: r2}} = :erpc.call(via_b, GroupCoordinator, :heartbeat_group, [ref_b, "g", "t", "m2"])
     assert Enum.sort(r1 ++ r2) == [:r0, :r1]
 
     # a follower's own coordinator refuses, rather than coordinate the group a second time
     follower = hd(nodes -- [leader])
-    assert GroupCoordinator.join_group({@coord, follower}, "g", "t", :mx) == {:error, :not_owner}
+    assert GroupCoordinator.join_group({@coord, follower}, "g", "t", "mx") == {:error, :not_owner}
   end
 end

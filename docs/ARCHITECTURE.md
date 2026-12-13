@@ -179,21 +179,25 @@ seconds, so a vnode this node gains after boot, whether a rebalance added it as 
 created it, starts coordinating without the node restarting. A ring it cannot read leaves the
 coordinators it already runs alone, because stopping them all is worse than waiting for the next read.
 
-### Known divergence: a vnode accepts metadata outside its arc
+### A vnode refuses the arc it gave away
 
-In NorthGuard the vnode that owns a region of the ring is the one responsible for its metadata. Malachi
-does not yet enforce that on write: a vnode applies whatever command reaches it, without checking the
-command's topic against its own arc. A broker whose gossiped ring lags behind a vnode split can
-therefore create a topic, and register its segments, on the vnode that owned the arc before the split.
-Nothing moves that metadata afterwards, so a reader routing by the current ring does not find it.
+In NorthGuard the vnode that owns a region of the ring is the one responsible for its metadata. A vnode
+split enforces that on the vnode it takes an arc from: before any topic is listed to move, the arc is
+recorded in that vnode's own Raft log (`{:cede_arc, arc}` in `Malachi.Metadata`), and from then on the vnode
+answers `{:error, :migrating}` to a command on a topic of the arc that it does not hold. A broker whose
+gossiped ring lags behind the split therefore cannot create a topic there, open a group or commit a
+position: the client retries until the broker has the new ring. A split that is undone gives the arc back.
 
-The destructive consumer is guarded against it rather than the cause being fixed. Before the orphan
+Two things it does not cover. A vnode knows only the arcs it ceded, not the one it owns, so a command sent to
+a vnode that never owned the topic is still applied. And a vnode ceded nothing in a split made before
+machine version 13, or while an upgrade to it was not finalized (the split logs a warning then).
+
+The destructive consumer is guarded against what is left. Before the orphan
 sweep (`Malachi.Retention.OrphanSweeper`) removes a directory whose segment the owner does not list, it
 asks every vnode on the ring (`Malachi.Cluster.ReplicatedDSRSM.known_segments/3`); a segment another
 vnode lists is held, never removed. That read can only prevent a removal, never cause one, and it costs
-liveness: while any vnode is silent, a pass with a real orphan to decide is skipped. The fix in
-NorthGuard's shape is for the owning vnode to refuse a command whose topic its arc does not cover; until
-that exists, this read is what keeps a misrouted topic's acknowledged data on disk.
+liveness: while any vnode is silent, a pass with a real orphan to decide is skipped. It is what keeps the
+acknowledged data of a topic misrouted in one of those two ways on disk.
 
 The metadata state machine is `Malachi.Cluster.MetadataMachine` (`@behaviour :ra_machine`). It is a pure
 function of its input: it never reads the wall clock, configuration, or `node()`. Anything time- or
@@ -369,38 +373,167 @@ Any node can compute a plan; only the commit is gated. Three limits apply, each 
   of a split, a member change cannot carry the lease's fencing token into a store that refuses a stale one:
   `ra` orders two holders' membership changes, one per group at a time, but refuses neither. So a commit
   runs its plan under the token it was computed under, and before every step, and every request a step
-  sends (the start, each join or leave, each retry, the membership read), it reads the lease again and
+  sends (each role read, the start, each join or leave, each retry, the barrier), it reads the lease again and
   gives the request what remains until the renew deadline as its timeout. A holder whose lease was lost,
   taken back under a new token, or past its renew deadline stops at the next step with `{:lost_lease, step}`
   and undoes nothing, so a change cut short leaves its vnode with an extra member that the next holder's
   plan removes. What stays open is the tail of the last request sent: `ra` follows a redirect to the leader
   with a fresh timeout and appends a request whose caller already timed out, so one join or leave sent
   before the deadline can still commit after it. The margin for that tail is the gap between the lease's
-  duration and its renew deadline (five seconds by default), and both are settings nothing compares.
-- **Add-before-remove keeps quorum only while the current members are alive.** The new member joins as a
-  voter before its server starts. Replacing a member on a dead node, a vnode of three with one dead becomes
-  four voters with two alive, below the quorum of three, until the new member runs and catches up; if it
-  never starts, the commit stops before removing the dead member and the vnode stays without quorum until
-  the commit is run again or the dead node returns (#364).
+  duration and its renew deadline (five seconds by default). A node with a sharded control plane refuses
+  to start unless `duration > renew deadline > retry period > 0`, and warns when that gap is shorter than
+  one membership request (`Malachi.Cluster.Rebalance.membership_timeout_ms/0`). A holder stopped by its
+  supervisor hands the lease back at once rather than letting it expire, but only when no rebalance commit,
+  member repair or split of its node is running and the last one ended more than two request timeouts ago
+  (`Malachi.Cluster.LeaseWork`); otherwise the lease expires, and the expiry still covers the tail. A repair
+  pass that finds nothing to repair is not counted: listing the members reads, and sends nothing.
+- **Add-before-remove leaves one entry's window.** The new member's server starts first, and it joins as a
+  promotable non-voter: `ra` counts only voters in the quorum, so while it catches up on the vnode's
+  snapshot and log the quorum stays with the members there were, and a new member that dies in that window
+  costs the vnode nothing. The group's leader promotes it once its log reaches the join, and the add answers
+  only once a settled read (a barrier and a second read, both from the same leader) shows it as a voter,
+  within what is left of the lease; only then is the leaving member removed. What stays open is the window
+  of that removal: replacing a member on a dead node, from the promotion until the dead member's leave
+  commits, the vnode needs three of its four members, one of them the member just caught up, so the window
+  lasts as long as committing one entry. A server the group no longer counts that is still registered on
+  the new member's node (a member removed while that node was down or cut off) is deleted and created anew
+  once a settled read confirms it is not counted, never restarted. A member the group counts as a voter
+  with no server on its node, or with a server under another uid, is refused by the plan, and repaired
+  outside it (below).
 - **It is one process.** The cost is below.
 
+**Members the group counts but whose server is gone.** A node that lost its data keeps being counted by
+every group it was a member of, and a counted member with no server takes each of those groups' quorum
+down by one. It is never brought back as an empty voter: a server created empty starts at term 0 with no
+vote cast and grants its vote to any candidate, since every log is at least as complete as an empty one,
+so it could vote twice in a term it voted in before its data was lost and elect a candidate missing
+entries the group acknowledged through it. No reading of the group's commit state rules that out, since
+the vote it cast is not part of it. The repair (`Malachi.Cluster.VnodeMemberRepair`, on the lease holder,
+every `MALACHI_VNODE_MEMBER_REPAIR_INTERVAL_MS`, 10 s by default) goes through the group's commit instead:
+it demotes the member with a promotable join under a fresh uid, an entry that commits only with a quorum of
+the remaining voters, then creates its server as promotable under that uid, and the group's leader
+promotes it once its log reaches the join (`Malachi.Cluster.VnodeMember.repair_member/4`). Without a quorum
+of the remaining voters nothing settles and nothing is created, which is the case where no recreation
+would be safe either. A counted voter whose server runs under another uid (it acknowledges entries but
+never votes) is announced under its own uid the same way. Every member node is asked once per pass which
+uids its vnode servers are registered under, a local read there. The repairs run in the rebalance
+coordinator's process, under the lease and its fence, so a repair never runs while a plan is committed,
+and the member's role is read again, settled, right before the join, so a member a rebalance removed is
+never joined back.
+
+**Servers and directories left outside their group.** A member removed while its node was down keeps its
+server there, calling elections nobody grants. Every node sweeps its own vnode servers
+(`Malachi.Cluster.VnodeStraySweeper`, every `MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS`, 60 s by default):
+one that ra's counters show electing, or promotable, on two sweeps in a row is stopped, the group is read
+again, settled, and it is deleted only if the group still does not count its uid
+(`Malachi.Cluster.VnodeMember.remove_uncounted/4`). The same sweep looks at the data directory of a uid ra
+replaced, one whose vnode name is registered under another uid and under which no server runs, once it has
+not changed for `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` (10 minutes). ra replaces a name in two cases only the
+group can tell apart: after a repair, whose demotion the group committed, the old log is needed by nobody;
+after a start that formed the group over a stopped member (a restart that reached the group before the
+member was resumed), the group counts this node as it did and the old directory may hold the only copy of
+what it acknowledged. So the directory is removed only when a settled read of the group shows this node not
+counted, or counted under the uid its name is registered under now
+(`Malachi.Cluster.VnodeMember.remove_replaced_dir/5`); otherwise it is kept and reported, for the
+operator. A directory whose name is registered under no uid at all is only reported too, since a lost
+directory of names looks the same. `MALACHI_VNODE_STRAY_SWEEP_ENABLED=false` turns the sweep off;
+the repair of counted members stays on.
+
+During a rolling upgrade, a node still on an older release cannot answer the repair's probe, which is
+warned about once and lists nothing for that node until it is upgraded.
+
 What it costs: the plan reads every vnode's membership one vnode at a time on the lease holder, and the
-commit applies one member change at a time, so both grow with the vnode count rather than spreading across
-the vnode leaders. With automatic rebalancing off, the default, a vnode that lost a member stays one member
-short until an operator commits.
+commit applies one member change at a time, each add waiting until its member has caught up and been
+promoted, so both grow with the vnode count rather than spreading across the vnode leaders. The repair of
+counted members costs the same read on every pass, every 10 s by default and whether automatic rebalancing
+is on or not, plus one probe per member node; a vnode with no leader adds up to one membership timeout
+(5 s) per node asked. Its repairs run in the rebalance coordinator's process, so a commit waits behind a
+pass that is repairing, and the automatic rebalancer skips a tick whose plan does not answer in time
+rather than failing. An add whose
+member does not catch up within what is left of the lease stops the commit (`:promotion_timeout`); the
+leader keeps catching the member up meanwhile, and the next plan orders that vnode last. With automatic rebalancing off, the default, a vnode that lost a member stays one member
+short until an operator commits; a member whose node is back but lost its data is repaired without one.
 
 What would reopen it, with the per-vnode decision of NorthGuard or with per-vnode proposals admitted by one
-fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 vnodes, in which either
+fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 vnodes, in which any of
 
 - the 99th percentile wall time of one plan exceeds 10% of the automatic rebalancing interval (3 s at the
   30 s default), or
 - after a node is killed with automatic rebalancing on, the serial commit that brings every vnode back to
   its replication factor takes longer than the stabilization wait before it (two intervals after the plan
   first appears, 60 s at the defaults), so that the single coordinator, rather than the protection against
-  membership flaps, dominates the time to repair.
+  membership flaps, dominates the time to repair, or
+- the 99th percentile wall time of one repair pass that finds nothing to repair exceeds 10% of the repair
+  interval (1 s at the 10 s default), or a node that comes back without its data is not fully repaired
+  within three repair intervals.
 
-Both bounds are design choices, written down so the measurement has something to be compared against.
-Nothing measures either one today.
+These bounds are design choices, written down so the measurement has something to be compared against.
+Nothing measures any of them today.
+
+### The ring's placements are a seed
+
+The ring records, for each vnode, the nodes it was first formed on (`Malachi.Cluster.RingTopology`, field
+`placements`). That list changes only when a split adds a vnode. A rebalance, the repair of counted
+members and the orphan sweeper all change a vnode's membership in `ra` without touching the ring, so after
+the first of them the list names nodes that may host nothing of the vnode and misses the ones that do.
+`ra` is the authority on who hosts a vnode; the list is a **seed**, and it decides three things only:
+
+1. on which nodes the boot path forms a vnode that is not marked as formed and that no node registers;
+2. on which nodes a split forms its new vnode;
+3. the order in which addressing tries nodes, as a hint.
+
+Addressing resolves a vnode on every call (`Malachi.Cluster.VnodeLocation`): the members this node's `ra`
+lists for it, then the live seed nodes, then every other live node of the membership, then the seed nodes
+the membership does not count alive. Consumer-group routing, metadata commands, the reads asked before a
+destructive act and topic routes all go through it. `Malachi.Consumer.CoordinatorRouter.owns?/1` answers
+from this node's own `ra` view alone: only the vnode's leader owns its coordination.
+
+Forming is where a stale seed did harm: a group formed over its seed after the members moved away would
+stand empty in front of the data. So the ring also carries a durable mark per vnode, `formed_vnodes`,
+written by the lease holder's split coordinator once the vnode answers ready (and by a split for the
+vnode it formed). A ring written by a release before the marks has no such field and counts every vnode
+on it as marked, since that release formed them all at boot; the first mark written over it keeps them
+so. The boot path of this release never forms a marked vnode. An unmarked one is formed only when every
+node that could hold it (its seed, the configured nodes and every node of the membership view, whatever
+its status) answered the registration probe (`Malachi.Cluster.VnodeRegistrations`) and none registers a
+member of it; silence or any registration forms nothing. A rebalance leaves unmarked vnodes where they
+are, so no member leaves its seed before the mark records that it exists, and a split's reconcile goes
+through the same probe before it forms the new vnode, restarting registered members where they are
+instead.
+
+The seed and the marks live in the global ring. That is a divergence from NorthGuard's minimal global
+state (the meetup transcript, 610-613: vnodes, brokers alive and dead, hosts and ports): a vnode's
+members are not global state there, and they are not here either, but the seed and the one mark bit per
+vnode are.
+
+What this accepts, written down because each is a case where nothing is formed rather than the wrong
+thing:
+
+- a vnode whose members are all gone for good stays unavailable rather than being formed again empty, and
+  a marked one only comes back through an operator;
+- a vnode never formed, with a registration left behind by a `start_cluster` that timed out, stays
+  unavailable;
+- an unmarked vnode is not formed while any node that could hold it is silent, a dead node still in the
+  view included. On a **new** cluster nothing is formed until every configured node answers;
+- a vnode on a ring written before the marks that was never formed stays unavailable, as a marked one
+  does;
+- during a rolling upgrade a split completed by an old node builds a ring without the field, which then
+  counts every vnode on it as marked, the new one included: that split formed it;
+- during a rolling upgrade the boot pass of a node still on the old release forms every vnode that does
+  not answer ready over its seed, marked or not. Until every node runs this release no rebalance and no
+  split may run, so no marked vnode has left its seed while an old node can orchestrate the boot;
+- after a full restart, an unmarked vnode whose members sit on a node outside the configured list can be
+  formed empty until gossip brings that node into the view. Only a vnode that left its seed without a mark
+  can be there, which only the rule above being broken can cause;
+- a pending split stays pending, and new splits are refused, when a registered member of its new vnode
+  does not restart, when the registrations a cut `start_cluster` left are a minority, when a
+  registration survived an aborted split whose vnode id is reused, or when a seed node of the new vnode
+  stays silent while none registers it (a silent node may hold a member that topics already moved to).
+  The split coordinator logs it.
+
+There is no way out of the second and third cases, nor of a split left pending, in this release. The probe's log lines name the vnode,
+the node and the registration. Deleting a registration by hand (`force_delete_server`) is not supported:
+a registration can be a real member with data.
 
 ## Key design decisions
 

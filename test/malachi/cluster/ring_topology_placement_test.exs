@@ -5,15 +5,10 @@ defmodule Malachi.Cluster.RingTopologyPlacementTest do
   """
   use ExUnit.Case, async: true
 
-  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.RingFixtures
 
-  defp ring_with(vnodes) do
-    Enum.reduce(vnodes, HashRing.new(), fn {id, token}, ring ->
-      {:ok, ring} = HashRing.add_vnode(ring, id, token)
-      ring
-    end)
-  end
+  defp ring_with(vnodes), do: RingFixtures.ring(vnodes)
 
   test "returns {vnode_id, token, nodes} ordered by token" do
     ring = ring_with([{:vn_b, 900}, {:vn_a, 100}, {:vn_c, 500}])

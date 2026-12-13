@@ -159,8 +159,9 @@ When you do put a proxy in front, set `MALACHI_DASHBOARD_SECURE_COOKIE=true`. Th
 the server cannot work out for itself: it only ever sees a plain-HTTP connection from the proxy, so
 whether the browser reached it over HTTPS is a fact about your deployment. Leave it off for a
 dashboard reached directly, because a browser refuses to store a `Secure` cookie served over plain
-HTTP, and the resulting login answers 200 and simply does nothing. The boot log states which of the
-two is in effect. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
+HTTP: the login page's CSRF cookie is dropped with the session one, and every login is refused with
+"This login page expired", however often the page is reloaded. The boot log states which of the two
+is in effect, and a proxy that forwards `X-Forwarded-Proto: http` gets a warning on each such login. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
 and made every production build mark the cookie `Secure` over plain HTTP; if you run behind a proxy
 and login worked before without setting anything, that is the setting you now need.
 
@@ -350,13 +351,13 @@ endpoint.
 
 | Property | Value |
 |----------|-------|
-| **Base Image** | `alpine:3.24` |
+| **Base Image** | `alpine`, release and digest pinned in the [Dockerfile](https://github.com/malachi-hq/malachi/blob/main/Dockerfile) |
 | **Runtime** | Erlang/OTP 28, Elixir 1.19 |
 | **Architecture** | `linux/amd64`, `linux/arm64` |
 | **User** | `malachi` (UID 1000) |
 | **Workdir** | `/app` |
 | **JIT Compilation** | Enabled (`+JPperf true`) |
-| **Runtime Dependencies** | `libssl3` and `libcrypto3` `>=3.5.9-r1` (copied from the builder), `zlib>=1.4-r0`, `libstdc++`, `libgcc`, `ncurses-libs` |
+| **Runtime Dependencies** | `libssl3` and `libcrypto3` (copied from the builder), `zlib`, `busybox`, `busybox-binsh`, `ssl_client`, `libstdc++`, `libgcc`, `ncurses-libs`; the minimum versions live in the [Dockerfile](https://github.com/malachi-hq/malachi/blob/main/Dockerfile) |
 
 ---
 

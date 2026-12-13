@@ -334,6 +334,55 @@ defmodule Malachi.ConfigTest do
     end
   end
 
+  describe "lease_timings/3" do
+    @duration "MALACHI_LEASE_DURATION_MS"
+    @renew_deadline "MALACHI_LEASE_RENEW_DEADLINE_MS"
+    @retry_period "MALACHI_LEASE_RETRY_PERIOD_MS"
+
+    test "the defaults satisfy the triangle they are checked against" do
+      %{duration_ms: d, renew_deadline_ms: r, retry_period_ms: p} = defaults = Malachi.Config.default_lease_timings()
+      assert Malachi.Config.lease_timings(d, r, p) == defaults
+    end
+
+    test "the tightest triangle that still holds is accepted" do
+      assert Malachi.Config.lease_timings(3, 2, 1) == %{duration_ms: 3, renew_deadline_ms: 2, retry_period_ms: 1}
+    end
+
+    test "a renew deadline at or above the duration is refused, naming both settings" do
+      for renew_deadline <- [15_000, 20_000] do
+        error = assert_raise RuntimeError, fn -> Malachi.Config.lease_timings(15_000, renew_deadline, 2_000) end
+        assert error.message =~ "#{@renew_deadline} (#{renew_deadline}) must be less than #{@duration} (15000)"
+      end
+    end
+
+    test "a retry period at or above the renew deadline is refused, naming both settings" do
+      for retry_period <- [10_000, 12_000] do
+        error = assert_raise RuntimeError, fn -> Malachi.Config.lease_timings(15_000, 10_000, retry_period) end
+        assert error.message =~ "#{@retry_period} (#{retry_period}) must be less than #{@renew_deadline} (10000)"
+      end
+    end
+
+    test "a retry period of zero or less is refused before the other rules" do
+      for retry_period <- [0, -1] do
+        error = assert_raise RuntimeError, fn -> Malachi.Config.lease_timings(15_000, 10_000, retry_period) end
+        assert error.message =~ "#{@retry_period} (#{retry_period}) must be greater than 0"
+      end
+    end
+
+    test "a value that is not a whole number is refused, naming its setting" do
+      cases = [
+        {[nil, 10_000, 2_000], @duration},
+        {[15_000, "10000", 2_000], @renew_deadline},
+        {[15_000, 10_000, 2.0], @retry_period}
+      ]
+
+      for {args, var} <- cases do
+        error = assert_raise RuntimeError, fn -> apply(Malachi.Config, :lease_timings, args) end
+        assert error.message =~ "#{var} must be a whole number of milliseconds"
+      end
+    end
+  end
+
   describe "cluster_identity/3" do
     test "trims, and turns blank into nil" do
       assert Malachi.Config.cluster_identity("  ", " #00ff00 ", "a-1") == %{name: nil, color: "#00ff00", icon: "a-1"}

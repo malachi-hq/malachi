@@ -5,6 +5,7 @@ defmodule Malachi.Auth do
   """
   use GenServer
   require Logger
+  alias Malachi.AdminCall
   alias Malachi.Auth.AclRegistry
   alias Malachi.Auth.AclStore
   alias Malachi.Auth.Authorization
@@ -62,10 +63,11 @@ defmodule Malachi.Auth do
   `{:error, :invalid_password | :user_not_found}`.
 
   Runs a dummy hash (`Argon2.no_user_verify/0`) for an unknown user so the response time does not reveal
-  whether the username exists (timing-attack mitigation). The caller mints the session and maps both error
+  whether the username exists (timing-attack mitigation). A password that is absent or not text, which a
+  request can carry, is a wrong one at the same cost. The caller mints the session and maps both error
   reasons to a single client-facing `:invalid_credentials`.
   """
-  @spec verify_credentials(String.t(), String.t()) ::
+  @spec verify_credentials(String.t(), term()) ::
           {:ok, [atom()]} | {:error, :invalid_password | :user_not_found}
   def verify_credentials(username, password) do
     case UserStore.get_user(username) do
@@ -163,11 +165,15 @@ defmodule Malachi.Auth do
   Adds a new user with wire `permissions` (`:admin`, `:produce`, `:consume`) and an optional console
   `role` (`Malachi.Auth.ConsoleRole`). Returns `:ok`, `{:error, :user_exists}`, `{:error, :invalid_role}`,
   a version refusal (`Malachi.Cluster.MachineVersion.refusal?/1`) when a role is given on a cluster still
-  below machine version 5, or `{:error, :persist_failed}`.
+  below machine version 5, or `{:error, :persist_failed}`. A username `Malachi.AdminCall.name?/1` does not
+  take, or a password that is not a string, is `{:error, :invalid_request}`: checked here, in the caller, so
+  no surface that takes them from a client has to.
   """
   @spec add_user(String.t(), String.t(), [atom()], ConsoleRole.t() | nil) :: :ok | {:error, term()}
   def add_user(username, password, permissions \\ [:produce, :consume], role \\ nil) do
-    GenServer.call(__MODULE__, {:add_user, username, password, permissions, role})
+    if AdminCall.name?(username) and is_binary(password),
+      do: GenServer.call(__MODULE__, {:add_user, username, password, permissions, role}),
+      else: {:error, :invalid_request}
   end
 
   @doc """
@@ -192,11 +198,13 @@ defmodule Malachi.Auth do
   end
 
   @doc """
-  Changes user password.
+  Changes user password. A username or a password that is not a string is `{:error, :invalid_request}`.
   """
-  def change_password(username, new_password) do
-    GenServer.call(__MODULE__, {:change_password, username, new_password})
-  end
+  @spec change_password(String.t(), String.t()) :: :ok | {:error, term()}
+  def change_password(username, new_password) when is_binary(username) and is_binary(new_password),
+    do: GenServer.call(__MODULE__, {:change_password, username, new_password})
+
+  def change_password(_username, _new_password), do: {:error, :invalid_request}
 
   @doc """
   Lists all users (without passwords).
@@ -207,11 +215,14 @@ defmodule Malachi.Auth do
 
   @doc """
   Grants `username` a per-topic ACL: `operation` (`:produce`/`:consume`) on `pattern` (an exact topic, or a
-  `*`-suffixed prefix like `\"orders.*\"`). Returns `:ok`, or `{:error, :invalid_acl}` for a bad operation/pattern.
+  `*`-suffixed prefix like `\"orders.*\"`). Returns `:ok`, or `{:error, :invalid_acl}` for a bad
+  operation, or a pattern that is not text (`Malachi.AdminCall.name?/1`).
   """
   @spec grant_acl(String.t(), atom(), String.t()) :: :ok | {:error, term()}
   def grant_acl(username, operation, pattern) when operation in @acl_operations and is_binary(pattern) do
-    AclStore.grant(username, operation, AclRegistry.parse_resource(pattern))
+    if AdminCall.name?(pattern),
+      do: AclStore.grant(username, operation, AclRegistry.parse_resource(pattern)),
+      else: {:error, :invalid_acl}
   end
 
   def grant_acl(_username, _operation, _pattern), do: {:error, :invalid_acl}
@@ -493,9 +504,8 @@ defmodule Malachi.Auth do
     Argon2.hash_pwd_salt(password)
   end
 
-  defp verify_password(password, stored_hash) do
-    Argon2.verify_pass(password, stored_hash)
-  end
+  defp verify_password(password, stored_hash) when is_binary(password), do: Argon2.verify_pass(password, stored_hash)
+  defp verify_password(_not_a_password, _stored_hash), do: Argon2.no_user_verify()
 
   # Session management moved to Malachi.Auth.SessionManager
   # Sessions table kept for backward compatibility but SessionManager is primary

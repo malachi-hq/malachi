@@ -26,7 +26,7 @@ flowchart LR
 > (joining the Erlang cluster) does not put you to work, only the roster (`MALACHI_LOG_NODES`) does.
 
 ```bash
-MALACHI_CLUSTER_STRATEGY=gossip     # or kubernetes, epmd. Absent = single node
+MALACHI_CLUSTER_STRATEGY=epmd       # or kubernetes, gossip. Absent = single node
 MALACHI_LOG_CLUSTER=true
 MALACHI_LOG_NODES=malachi@10.0.0.1,malachi@10.0.0.2,malachi@10.0.0.3
 MALACHI_LOG_REPLICATION_FACTOR=3
@@ -35,7 +35,7 @@ MALACHI_ADVERTISED_HOST=10.0.0.1    # this node as clients reach it: required wi
 
 | strategy | for |
 |---|---|
-| `gossip` | UDP multicast, good on a flat network |
+| `gossip` | UDP multicast, trusted network only: see the [gossip trust model](../../README.md#gossip-trust-model) |
 | `kubernetes` | queries the API for pods matching a selector |
 | `epmd` | a fixed list of known hosts |
 
@@ -178,8 +178,19 @@ Three properties worth knowing:
 - **No existing token moves.** Growth only subdivides, so no topic is relocated except those displaced by
   the one split that covers them.
 - **Splits run one at a time**, driven only by the node holding the cluster lease. (The lease is the single
-  key to a room: only its holder may act, and a node that loses the key stops immediately, so two nodes
-  never reshard at once.)
+  key to a room: only its holder may start a split or write the ring.) Every ring write carries the
+  lease's fencing token, and the store refuses a token older than one it has already seen, so a node that
+  lost the lease in the middle of a split is refused as soon as the next holder has written the ring.
+  The topic moves themselves are not written through that store, so a split also stops on its own once
+  its lease's renew deadline has passed. It undoes nothing then: the split stays pending, and the next
+  holder completes it. A split that fails for another reason rolls itself back, one step at a time and
+  only while the lease has room for that step's requests (five seconds each, so ten for moving a topic
+  back, whose insert must be followed by its fence). With less left, or when a topic cannot be moved
+  back or a fence lifted, the split stays pending instead, and the split coordinator keeps retrying to
+  complete it while its node holds the lease. A new split is refused while another one is pending,
+  re-running a reshard included, until that one completes. What remains is the tail of the last move
+  sent before the deadline, which can still land after it; the margin between the lease's duration and
+  its renew deadline is what covers it.
 - **It is resumable.** The plan is a pure function of the live ring and the target, so if a reshard is
   interrupted, re-run the same `--to` and it continues from where the ring actually is.
 
@@ -188,8 +199,11 @@ successor is a separate, unimplemented operation.
 
 ### While a reshard runs
 
-Clients see `:migrating` on metadata writes touching a fenced topic. This is transient and the correct
-response is retry, which the bundled scripts already do. See
+Clients see `:migrating` on metadata writes touching a topic that is being moved, and on any for a topic of the
+new vnode's arc (a create, a group's join, a position commit) sent through a node that does not have the new
+ring yet. This is transient and the correct response is retry. The Node consumers retry a join, and leave a
+refused commit to the next one, so a run that ends on a refused commit has its last records read again by the
+group. No bundled client retries a create: it reports the refusal, and is run again. See
 [Produce and consume](produce-and-consume.md#errors-a-correct-client-retries).
 
 ### A reshard survives a restart

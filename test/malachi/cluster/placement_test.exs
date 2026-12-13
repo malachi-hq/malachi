@@ -480,7 +480,9 @@ defmodule Malachi.Cluster.PlacementTest do
     defp zone_attributes(zone_count),
       do: one_of([constant(%{}), map(integer(1..zone_count), fn zone -> %{"zone" => zone} end)])
 
-    defp replenish_input do
+    # `spread` is a generator of whether to spread over zones, so a property about spreading asks for it
+    # rather than filtering out the half of the inputs without it, which StreamData can give up on.
+    defp replenish_input(spread \\ boolean()) do
       gen all(
             available <- uniq_list_of(broker(), min_length: 1, max_length: 8),
             outsiders <- list_of(integer(101..110), max_length: 2),
@@ -489,7 +491,7 @@ defmodule Malachi.Cluster.PlacementTest do
             zone_count <- integer(1..4),
             zones <-
               fixed_map(Map.new(available, fn broker -> {broker, zone_attributes(zone_count)} end)),
-            spread? <- boolean(),
+            spread? <- spread,
             segment_id <- segment_id()
           ) do
         opts = if spread?, do: [spread: {"zone", zones}], else: []
@@ -517,7 +519,7 @@ defmodule Malachi.Cluster.PlacementTest do
     end
 
     property "each slot goes to a domain covered least at that point, among the domains with a broker left" do
-      check all({segment_id, survivors, available, rf, opts} <- replenish_input(), opts != []) do
+      check all({segment_id, survivors, available, rf, opts} <- replenish_input(constant(true))) do
         [spread: {"zone", zones}] = opts
         {:ok, set} = Placement.replenish(segment_id, survivors, available, rf, opts)
         kept = survivors |> Enum.uniq() |> Enum.filter(&(&1 in available))

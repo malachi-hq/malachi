@@ -103,6 +103,8 @@ config :malachi,
   tcp_send_timeout: String.to_integer(System.get_env("MALACHI_TCP_SEND_TIMEOUT") || "30000"),
   # Largest request frame the binary protocol accepts (bytes); rejected at the length prefix.
   max_frame_size: parse_int.("MALACHI_MAX_FRAME_SIZE", 16_777_216),
+  # Largest frame before authentication (bytes), never more than max_frame_size.
+  max_auth_frame_size: parse_int.("MALACHI_MAX_AUTH_FRAME_SIZE", 65_536),
   enable_tls: enable_tls,
   require_tls: require_tls,
   tls_certfile: System.get_env("MALACHI_TLS_CERTFILE"),
@@ -348,10 +350,15 @@ config :malachi,
   retention_orphan_max_per_pass: parse_int.("MALACHI_RETENTION_ORPHAN_MAX_PER_PASS", 50),
   retention_orphan_max_tracked: parse_int.("MALACHI_RETENTION_ORPHAN_MAX_TRACKED", 10_000),
   # Rebalancing lease (only used by a sharded control plane). The k8s-style timer triangle must satisfy
-  # lease_duration_ms > lease_renew_deadline_ms > lease_retry_period_ms.
-  lease_duration_ms: parse_int.("MALACHI_LEASE_DURATION_MS", 15_000),
-  lease_renew_deadline_ms: parse_int.("MALACHI_LEASE_RENEW_DEADLINE_MS", 10_000),
-  lease_retry_period_ms: parse_int.("MALACHI_LEASE_RETRY_PERIOD_MS", 2_000),
+  # lease_duration_ms > lease_renew_deadline_ms > lease_retry_period_ms > 0: a node that starts with a
+  # sharded control plane refuses any other values (Malachi.Config.lease_timings/3), and warns when the
+  # gap between the duration and the renew deadline is under five seconds, the margin a rebalance
+  # member change still in flight relies on.
+  lease_duration_ms: parse_int.("MALACHI_LEASE_DURATION_MS", Malachi.Config.default_lease_timings().duration_ms),
+  lease_renew_deadline_ms:
+    parse_int.("MALACHI_LEASE_RENEW_DEADLINE_MS", Malachi.Config.default_lease_timings().renew_deadline_ms),
+  lease_retry_period_ms:
+    parse_int.("MALACHI_LEASE_RETRY_PERIOD_MS", Malachi.Config.default_lease_timings().retry_period_ms),
   # How often each node reconciles itself into the lease cluster (self-join, so a staggered boot converges
   # to a fully-replicated lease). Idempotent once joined.
   lease_reconcile_interval_ms: parse_int.("MALACHI_LEASE_RECONCILE_INTERVAL_MS", 30_000),
@@ -363,7 +370,13 @@ config :malachi,
   shutdown_grace_ms: parse_int.("MALACHI_SHUTDOWN_GRACE_MS", 5_000),
   auto_rebalance: System.get_env("MALACHI_AUTO_REBALANCE") == "true",
   auto_rebalance_interval_ms: parse_int.("MALACHI_AUTO_REBALANCE_INTERVAL_MS", 30_000),
-  auto_rebalance_stabilization: parse_int.("MALACHI_AUTO_REBALANCE_STABILIZATION", 3)
+  auto_rebalance_stabilization: parse_int.("MALACHI_AUTO_REBALANCE_STABILIZATION", 3),
+  # Repair of counted vnode members whose server is gone (on the lease holder, always on), and the sweep,
+  # on every node, of vnode servers running outside their group and of directories of replaced uids.
+  vnode_member_repair_interval_ms: parse_int.("MALACHI_VNODE_MEMBER_REPAIR_INTERVAL_MS", 10_000),
+  vnode_stray_sweep_enabled: System.get_env("MALACHI_VNODE_STRAY_SWEEP_ENABLED", "true") != "false",
+  vnode_stray_sweep_interval_ms: parse_int.("MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS", 60_000),
+  vnode_stray_dir_min_age_ms: parse_int.("MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS", 600_000)
 
 # Everything in this block is owned by config/test.exs when running tests. runtime.exs is evaluated after
 # the environment file, so setting any of it unconditionally would silently overwrite the test values,

@@ -40,7 +40,7 @@ defmodule Malachi.Test.DashboardHelper do
 
       {:ok, response} = DashboardHelper.request(socket, :GET, "/")
       {:ok, response} = DashboardHelper.request(socket, :GET, "/", headers: %{"Cookie" => "malachi_token=abc"})
-      {:ok, response} = DashboardHelper.request(socket, :POST, "/login", body: body)
+      {:ok, response} = DashboardHelper.request(socket, :POST, "/token", body: body)
   """
   def request(socket, method, path, opts \\ []) do
     :ok = send_request(socket, method, path, opts)
@@ -60,10 +60,10 @@ defmodule Malachi.Test.DashboardHelper do
 
     headers =
       if body do
-        Map.merge(headers, %{
-          "Content-Type" => "application/json",
-          "Content-Length" => to_string(byte_size(body))
-        })
+        # A caller's own Content-Type wins, so a test can send a body the server must refuse for its type.
+        headers
+        |> Map.put_new("Content-Type", "application/json")
+        |> Map.put("Content-Length", to_string(byte_size(body)))
       else
         headers
       end
@@ -101,9 +101,46 @@ defmodule Malachi.Test.DashboardHelper do
   end
 
   @doc """
-  Performs a login via POST /login and returns the token.
+  Loads the login page the way a browser does and returns what its form carries against login CSRF
+  (`Malachi.Dashboard.LoginGuard`): the `csrf_token` of the form and the `Cookie` header value that sends
+  the matching cookie back. Takes `:port`.
+  """
+  def login_form(opts \\ []) do
+    {:ok, socket} = connect(Keyword.take(opts, [:port]))
+    :ok = send_request(socket, :GET, "/login")
+    {:ok, page} = recv_framed(socket)
+    :gen_tcp.close(socket)
 
-  Extracts the token from both the Set-Cookie header and the JSON body.
+    [_, token] = Regex.run(~r/name="csrf_token" value="([A-Za-z0-9_-]+)"/, page.body)
+
+    [cookie] =
+      for {"set-cookie", value} <- page.headers,
+          String.contains?(value, "malachi_csrf="),
+          do: value |> String.split(";") |> hd()
+
+    %{token: token, cookie: cookie}
+  end
+
+  @doc """
+  Logs in the way the dashboard's login page does: loads the page for its token and cookie (`login_form/1`),
+  then sends POST /login with both, and returns the raw response. `:headers` adds request headers and
+  `:port` picks the dashboard.
+  """
+  def browser_login(username, password, opts \\ []) do
+    form = login_form(opts)
+    body = Jason.encode!(%{"username" => username, "password" => password, "csrf_token" => form.token})
+    headers = Map.put(Keyword.get(opts, :headers, %{}), "Cookie", form.cookie)
+
+    {:ok, socket} = connect(Keyword.take(opts, [:port]))
+    result = request(socket, :POST, "/login", body: body, headers: headers)
+    :gen_tcp.close(socket)
+    result
+  end
+
+  @doc """
+  Logs in via POST /token, the scripts' login, and returns the Bearer token.
+
+  Reads the token from the JSON body; /token sets no cookie.
 
   ## Examples
 
@@ -115,7 +152,7 @@ defmodule Malachi.Test.DashboardHelper do
       {:ok, socket} ->
         body = Jason.encode!(%{"username" => username, "password" => password})
 
-        case request(socket, :POST, "/login", body: body) do
+        case request(socket, :POST, "/token", body: body) do
           {:ok, response} ->
             :gen_tcp.close(socket)
             parse_login_response(response)
@@ -162,16 +199,7 @@ defmodule Malachi.Test.DashboardHelper do
   """
   def recv_framed(socket, timeout \\ 2000) do
     with {:ok, head, rest} <- recv_head(socket, "", timeout) do
-      [status_line | header_lines] = String.split(head, "\r\n")
-      [_version, code | _reason] = String.split(status_line, " ", parts: 3)
-
-      headers =
-        Enum.map(header_lines, fn line ->
-          [name, value] = String.split(line, ":", parts: 2)
-          {String.downcase(name), String.trim(value)}
-        end)
-
-      response = %{status: String.to_integer(code), headers: headers}
+      %{headers: headers} = response = parse_head(head)
 
       case List.keyfind(headers, "content-length", 0) do
         nil ->
@@ -184,6 +212,35 @@ defmodule Malachi.Test.DashboardHelper do
           end
       end
     end
+  end
+
+  @doc """
+  Reads a response that has no body by definition (a 204), where `recv_framed/2` cannot help: with no
+  `Content-Length` it returns at the blank line and never looks at what follows. This one reads the head,
+  then everything until the server closes the socket, and returns it as `trailing`, which must be empty.
+
+  Returns `{:ok, %{status: integer, headers: [{lowercase_name, value}], trailing: binary}}`. A server that
+  neither closes nor finishes within `timeout` is an `{:error, {reason, bytes_read}}`, never a short read
+  passed off as a complete response.
+  """
+  def recv_bodyless(socket, timeout \\ 2000) do
+    with {:ok, head, rest} <- recv_head(socket, "", timeout),
+         {:ok, trailing} <- drain(socket, rest, timeout) do
+      {:ok, Map.put(parse_head(head), :trailing, trailing)}
+    end
+  end
+
+  defp parse_head(head) do
+    [status_line | header_lines] = String.split(head, "\r\n")
+    [_version, code | _reason] = String.split(status_line, " ", parts: 3)
+
+    headers =
+      Enum.map(header_lines, fn line ->
+        [name, value] = String.split(line, ":", parts: 2)
+        {String.downcase(name), String.trim(value)}
+      end)
+
+    %{status: String.to_integer(code), headers: headers}
   end
 
   defp recv_head(socket, acc, timeout) do

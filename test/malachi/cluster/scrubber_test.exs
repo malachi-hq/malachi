@@ -285,7 +285,9 @@ defmodule Malachi.Cluster.ScrubberTest do
         peer_scrubber: fn _node -> peer_scrubber end
       )
 
-    result = Scrubber.scrub_now(scrubber)
+    log = ExUnit.CaptureLog.capture_log([level: :info], fn -> send(self(), {:result, Scrubber.scrub_now(scrubber)}) end)
+    assert_received {:result, result}
+    assert log =~ "the scrubber fenced the rebuilt copy of segment #{inspect(@segment)} at 4 record(s)"
 
     assert [{@segment, %{reason: :bad_crc}}] = result.damaged
     assert result.repaired == [@segment]

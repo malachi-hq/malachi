@@ -16,6 +16,7 @@ defmodule PublishWorkflowsTest do
 
     %{
       results: results,
+      upgrade: upgrade,
       results_jobs: WorkflowText.jobs(results),
       upgrade_jobs: WorkflowText.jobs(upgrade)
     }
@@ -102,11 +103,68 @@ defmodule PublishWorkflowsTest do
   end
 
   describe "upgrade-chaos.yml" do
-    test "publishes from main only, never from a run taken to another release, and pushes as the App",
+    test "publishes from main only, never from a run taken to another release or window, and pushes as the App",
          %{upgrade_jobs: jobs} do
       job = jobs["publish"]
-      assert job =~ "if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.old_ref == '' }}"
+
+      assert job =~
+               "if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.old_ref == '' && " <>
+                 "inputs.phase3_window_s == '' }}"
+
       assert_pushes_as_the_app(job, "upgrade-chaos publish")
+    end
+
+    test "takes an optional phase 3 window, read only through the environment and checked before the run",
+         %{upgrade: upgrade, upgrade_jobs: jobs} do
+      assert upgrade =~
+               ~r/      phase3_window_s:\n        description: [^\n]+\n        required: false\n        default: ''\n/
+
+      job = jobs["upgrade-chaos"]
+      assert job =~ "PHASE3_WINDOW_S_INPUT: ${{ inputs.phase3_window_s }}"
+
+      # anywhere but an `env:` value or the publish condition, an input expression is spliced into the script
+      for line <- String.split(upgrade, "\n"), line =~ "inputs.phase3_window_s" do
+        assert line =~ ~r/^\s+PHASE3_WINDOW_S_INPUT: \$\{\{ inputs\.phase3_window_s \}\}$/ or
+                 line =~ ~r/^    if: /,
+               "the input reaches more than the environment: #{line}"
+      end
+
+      [_, run] = Regex.run(~r/PHASE3_WINDOW_S_INPUT: [^\n]+\n        run: \|\n(.*?)\n\n/s, job)
+      assert run =~ ~s(if [ -n "${PHASE3_WINDOW_S_INPUT:-}" ]; then)
+      assert run =~ ~s([[ "$PHASE3_WINDOW_S_INPUT" =~ ^[1-9][0-9]*$ ]])
+      assert run =~ ~s([ "$PHASE3_WINDOW_S_INPUT" -gt 1080 ])
+      # the step runs without -e, so a refusal has to exit on its own
+      assert run =~ ~r/exit 2\n/
+      assert run =~ ~s(export PHASE3_WINDOW_S="$PHASE3_WINDOW_S_INPUT")
+    end
+
+    test "the guard on the window refuses what is not a number of seconds up to 1080, and exports the rest",
+         %{upgrade_jobs: jobs} do
+      [_, run] =
+        Regex.run(~r/PHASE3_WINDOW_S_INPUT: [^\n]+\n        run: \|\n(.*?)\n          mkdir/s, jobs["upgrade-chaos"])
+
+      guard = run |> String.split("\n") |> Enum.map_join("\n", &String.replace_prefix(&1, "          ", ""))
+      script = guard <> "\necho \"window=${PHASE3_WINDOW_S:-unset}\""
+
+      cases = [{"", 0, "window=unset"}, {"1080", 0, "window=1080"}, {"960", 0, "window=960"}]
+      refused = ["1081", "0", "09", "-5", "abc", "900; rm -rf /", "$(id)", " 900"]
+
+      for {value, status, out} <- cases ++ Enum.map(refused, &{&1, 2, "must be a whole number"}) do
+        {output, code} =
+          System.cmd("bash", ["-c", script],
+            env: [{"PHASE3_WINDOW_S_INPUT", value}, {"PHASE3_WINDOW_S", nil}],
+            stderr_to_stdout: true
+          )
+
+        assert code == status, "#{inspect(value)}: #{output}"
+        assert output =~ out, "#{inspect(value)}: #{output}"
+      end
+    end
+
+    test "keeps every run's evidence, passing or not, for 30 days", %{upgrade_jobs: jobs} do
+      job = jobs["upgrade-chaos"]
+      assert job =~ ~r/^          CHAOS_KEEP_EVIDENCE: always$/m
+      assert job =~ ~r/if-no-files-found: warn\n          retention-days: 30\n/
     end
 
     test "the drill itself holds no App token and no environment", %{upgrade_jobs: jobs} do

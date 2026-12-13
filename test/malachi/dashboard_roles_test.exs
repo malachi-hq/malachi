@@ -217,7 +217,7 @@ defmodule Malachi.DashboardRolesTest do
   end
 
   # The login page reads the problem body the dashboard now sends: it has a message for exactly the types
-  # POST /login can answer with (its own three, and the header limit every request meets before routing),
+  # POST /login can answer with (its own five, and the header limit every request meets before routing),
   # no dead ones, and no longer looks for the reason member the old body carried.
   # The mapping lives in the script the page loads (/login.js, #38), so that is what is read, as served.
   test "the login page maps exactly the problem types the login can answer with" do
@@ -227,6 +227,8 @@ defmodule Malachi.DashboardRolesTest do
 
     login_types = [
       "errors.auth.invalid_credentials",
+      "errors.auth.csrf_rejected",
+      "errors.http.unsupported_media_type",
       "errors.http.rate_limited",
       "errors.http.invalid_request",
       "errors.http.header_fields_too_large"

@@ -2,19 +2,35 @@ defmodule Malachi.Cluster.HashRingTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Cluster.HashRing
+  alias Malachi.Test.RingFixtures
 
   # Small ring (0..15) so token placement is easy to reason about.
-  defp ring(tokens) do
-    Enum.reduce(tokens, HashRing.new(ring_bits: 4), fn {vnode_id, token}, ring ->
-      {:ok, ring} = HashRing.add_vnode(ring, vnode_id, token)
-      ring
-    end)
-  end
+  defp ring(tokens), do: RingFixtures.ring(tokens, ring_bits: 4)
 
   # Whether `hash` falls in the arc (start_exclusive, end_inclusive], with wraparound.
   defp in_arc?(_hash, start, end_) when start == end_, do: true
   defp in_arc?(hash, start, end_) when start < end_, do: hash > start and hash <= end_
   defp in_arc?(hash, start, end_), do: hash > start or hash <= end_
+
+  doctest HashRing, only: [in_arc?: 2]
+
+  test "a position is in exactly the arc of the vnode that owns it" do
+    ring = ring(a: 4, b: 8, c: 12)
+
+    for position <- 0..15 do
+      {:ok, owner} = HashRing.owner_at(ring, position)
+
+      inside =
+        for id <- HashRing.vnode_ids(ring),
+            {:ok, arc} = HashRing.boundaries(ring, id),
+            HashRing.in_arc?(arc, position),
+            do: id
+
+      assert inside == [owner]
+    end
+
+    assert HashRing.owner_at(HashRing.new(ring_bits: 4), 3) == {:error, :empty}
+  end
 
   describe "membership" do
     test "new ring is empty and routes to an error" do

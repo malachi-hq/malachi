@@ -29,14 +29,6 @@ defmodule Malachi.BinaryProtocolSecurityTest do
   # decodes an error response payload (the reason travels as a length-prefixed string)
   defp reason(payload), do: Wire.decode_auth_resp(payload)
 
-  # a valid request on a fresh authenticated connection must still succeed, proof the server survived
-  defp assert_server_alive do
-    socket = connect_auth()
-    {code, _} = TCPHelper.request(socket, Wire.create_topic_key(), 1, Wire.encode_create_topic_req("surv_#{uniq()}", 8))
-    assert code == Wire.ok_code()
-    :gen_tcp.close(socket)
-  end
-
   describe "authentication" do
     test "rejects invalid credentials" do
       socket = connect()
@@ -64,7 +56,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       _ = TCPHelper.recv_frame(socket, timeout: 500)
       :gen_tcp.close(socket)
 
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
   end
 
@@ -129,7 +121,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       :ok = :gen_tcp.send(socket, <<1_000_000::32, 1, 2, 3>>)
       :gen_tcp.close(socket)
 
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
   end
 
@@ -147,7 +139,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       assert reason(payload) == "frame_too_large"
 
       :gen_tcp.close(socket)
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
 
     test "an oversized first (auth) frame is rejected at the handshake" do
@@ -158,7 +150,7 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       _ = TCPHelper.recv_frame(socket, timeout: 1_000)
       :gen_tcp.close(socket)
 
-      assert_server_alive()
+      TCPHelper.assert_server_alive()
     end
 
     test "the boundary: a frame at the cap is processed, one over is rejected" do
@@ -187,6 +179,107 @@ defmodule Malachi.BinaryProtocolSecurityTest do
       assert reason(payload) == "frame_too_large"
 
       :gen_tcp.close(socket)
+    end
+  end
+
+  # Before a client has authenticated it has proved nothing, so what it can make the server hold is bounded:
+  # the handshake has one budget however its bytes are split, and its frame a size of its own.
+  describe "the auth handshake's bounds" do
+    setup do
+      keys = [:auth_timeout_ms, :max_auth_frame_size, :max_frame_size]
+      prior = Map.new(keys, &{&1, Application.get_env(:malachi, &1)})
+
+      on_exit(fn ->
+        for {key, value} <- prior,
+            do: if(value, do: Application.put_env(:malachi, key, value), else: Application.delete_env(:malachi, key))
+      end)
+
+      :ok
+    end
+
+    test "bytes dripped slower than the budget do not keep the connection open past it" do
+      Application.put_env(:malachi, :auth_timeout_ms, 400)
+      socket = connect()
+      frame = Wire.encode_request(Wire.auth_key(), 1, Wire.encode_auth_req("app", "app123"))
+      started = System.monotonic_time(:millisecond)
+
+      # one byte every 100 ms: each read arrives well inside 400 ms, the whole frame would take seconds
+      closed_at =
+        Enum.reduce_while(:binary.bin_to_list(frame), nil, fn byte, nil ->
+          Process.sleep(100)
+
+          case :gen_tcp.send(socket, <<byte>>) do
+            :ok -> if closed?(socket), do: {:halt, System.monotonic_time(:millisecond)}, else: {:cont, nil}
+            {:error, _} -> {:halt, System.monotonic_time(:millisecond)}
+          end
+        end)
+
+      assert closed_at, "the server read the whole dripped frame, #{byte_size(frame)} bytes over seconds"
+      assert closed_at - started < 2_000
+      TCPHelper.assert_server_alive()
+    end
+
+    test "a frame split into one read a byte, inside the budget, still authenticates" do
+      socket = connect()
+      frame = Wire.encode_request(Wire.auth_key(), 1, Wire.encode_auth_req("app", "app123"))
+      :ok = :inet.setopts(socket, nodelay: true)
+      for byte <- :binary.bin_to_list(frame), do: :ok = :gen_tcp.send(socket, <<byte>>)
+
+      assert {:ok, body} = TCPHelper.recv_frame(socket, timeout: 2_000)
+      assert {1, code, _payload} = Wire.decode_response(body)
+      assert code == Wire.ok_code()
+      :gen_tcp.close(socket)
+    end
+
+    test "a first frame over the auth cap is refused at its length prefix, under a far larger frame cap" do
+      Application.put_env(:malachi, :max_auth_frame_size, 1_024)
+      socket = connect()
+      :ok = :gen_tcp.send(socket, <<1_025::32, 0, 1, 2>>)
+
+      assert {:ok, body} = TCPHelper.recv_frame(socket, timeout: 1_000)
+      assert {0, code, payload} = Wire.decode_response(body)
+      assert code == Wire.error_code()
+      assert reason(payload) == "frame_too_large"
+      :gen_tcp.close(socket)
+    end
+
+    test "a first frame at the auth cap is read whole" do
+      Application.put_env(:malachi, :max_auth_frame_size, 1_024)
+      socket = connect()
+      # a 1024-byte body: an auth request for a user that does not exist, its name long enough to fill the
+      # frame, answered under its own correlation id (a refusal, read from a whole frame)
+      fixed = byte_size(Wire.encode_auth_req("", "x"))
+      name = "ghost_" <> String.duplicate("g", 1_024 - 6 - fixed - 6)
+      body = <<Wire.auth_key()::16, 5::32, Wire.encode_auth_req(name, "x")::binary>>
+      assert byte_size(body) == 1_024
+      :ok = :gen_tcp.send(socket, Wire.encode_frame(body))
+
+      assert {:ok, answer} = TCPHelper.recv_frame(socket, timeout: 1_000)
+      assert {5, code, payload} = Wire.decode_response(answer)
+      assert code == Wire.error_code()
+      assert reason(payload) == "invalid_credentials"
+      :gen_tcp.close(socket)
+    end
+
+    test "the auth cap is never larger than the frame cap" do
+      Application.put_env(:malachi, :max_auth_frame_size, 1_000_000)
+      Application.put_env(:malachi, :max_frame_size, 512)
+      socket = connect()
+      :ok = :gen_tcp.send(socket, <<513::32, 0>>)
+
+      assert {:ok, body} = TCPHelper.recv_frame(socket, timeout: 1_000)
+      assert {0, _code, payload} = Wire.decode_response(body)
+      assert reason(payload) == "frame_too_large"
+      :gen_tcp.close(socket)
+    end
+  end
+
+  # true once the server has closed its end: a read sees the close at once, or nothing within 20 ms
+  defp closed?(socket) do
+    case :gen_tcp.recv(socket, 0, 20) do
+      {:error, :closed} -> true
+      {:error, :timeout} -> false
+      {:ok, _bytes} -> closed?(socket)
     end
   end
 end

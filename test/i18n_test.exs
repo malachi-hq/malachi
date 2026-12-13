@@ -65,6 +65,14 @@ defmodule Malachi.I18nTest do
       assert I18n.t(:tls_handshake_failed, reason: "timeout") =~ "Falha no handshake TLS"
     end
 
+    test "socket_hand_off_failed translation works" do
+      I18n.set_locale("en_US")
+      assert I18n.t(:socket_hand_off_failed, reason: ":badarg") =~ "Failed to hand the accepted socket"
+
+      I18n.set_locale("pt_BR")
+      assert I18n.t(:socket_hand_off_failed, reason: ":badarg") =~ "Falha ao entregar o socket aceito"
+    end
+
     test "all translation keys are present" do
       keys = I18n.keys()
 

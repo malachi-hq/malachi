@@ -5,10 +5,12 @@ defmodule Malachi.DashboardSecurityTest do
 
   import ExUnit.CaptureLog
 
+  alias Malachi.Auth.AclStore
   alias Malachi.Auth.UserStore
   alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.PollingHelper
+  alias Malachi.Test.SecurityHeadersFixture
 
   # These tests require dashboard authentication and rate limiting enabled in config/test.exs
 
@@ -174,50 +176,22 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   describe "login endpoint" do
-    test "POST /login with valid credentials returns token and Set-Cookie" do
-      case DashboardHelper.connect() do
-        {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
+    # The browser's login answers with the HttpOnly cookie alone: the session never reaches a script.
+    test "POST /login with valid credentials sets the session cookie and returns no token" do
+      {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123")
 
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
-
-          assert String.contains?(response, "200 OK") or
-                   String.contains?(response, "200")
-
-          assert String.contains?(response, "token")
-          assert String.contains?(response, "Set-Cookie: malachi_token=")
-          assert String.contains?(response, "HttpOnly")
-
-          :gen_tcp.close(socket)
-
-        {:error, _} ->
-          :ok
-      end
+      assert status_code(response) == 200
+      assert String.contains?(response, "Set-Cookie: malachi_token=")
+      assert String.contains?(response, "HttpOnly")
+      [_head, body] = String.split(response, "\r\n\r\n", parts: 2)
+      assert Jason.decode!(body) == %{"s" => "ok"}
     end
 
     test "POST /login with invalid credentials returns 401" do
-      case DashboardHelper.connect() do
-        {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "wrong_password"})
+      {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "wrong_password")
 
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
-
-          assert String.contains?(response, "401 Unauthorized")
-          assert String.contains?(response, "errors.auth.invalid_credentials")
-
-          :gen_tcp.close(socket)
-
-        {:error, _} ->
-          :ok
-      end
+      assert String.contains?(response, "401 Unauthorized")
+      assert String.contains?(response, "errors.auth.invalid_credentials")
     end
 
     test "GET /login returns HTML login page" do
@@ -410,17 +384,7 @@ defmodule Malachi.DashboardSecurityTest do
 
   describe "configured header bounds" do
     setup do
-      keys = [:dashboard_max_header_count, :dashboard_max_header_line_size, :dashboard_max_header_size]
-      originals = Map.new(keys, &{&1, Application.fetch_env(:malachi, &1)})
-
-      on_exit(fn ->
-        Enum.each(originals, fn
-          {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
-          {key, :error} -> Application.delete_env(:malachi, key)
-        end)
-      end)
-
-      :ok
+      restore_env_on_exit([:dashboard_max_header_count, :dashboard_max_header_line_size, :dashboard_max_header_size])
     end
 
     test "each configured limit is served at its value and refused one past it" do
@@ -646,6 +610,62 @@ defmodule Malachi.DashboardSecurityTest do
       assert log =~ "X-Forwarded-Proto"
     end
 
+    # With the cookie Secure and the page reached over plain HTTP, the browser drops the login page's CSRF
+    # cookie, so the login is refused before it could succeed: the warning has to come from the refusal.
+    test "warns on a login refused for a CSRF cookie a Secure policy over plain HTTP would have dropped" do
+      forget_csrf_warning()
+
+      log =
+        capture_log(fn ->
+          response = with_cookie_policy(true, false, fn -> csrf_refused_login("http") end)
+          assert response =~ "403"
+          assert response =~ "errors.auth.csrf_rejected"
+        end)
+
+      assert log =~ "X-Forwarded-Proto: http"
+    end
+
+    # A plain cookie over HTTPS is kept, so it never causes this refusal: a client claiming https cannot make
+    # the refusal say anything.
+    test "a refusal says nothing when the policy could not have caused it" do
+      forget_csrf_warning()
+
+      log =
+        capture_log(fn ->
+          with_cookie_policy(false, false, fn -> csrf_refused_login("https") end)
+          with_cookie_policy(true, false, fn -> csrf_refused_login("https") end)
+          with_cookie_policy(true, false, fn -> csrf_refused_login(nil) end)
+        end)
+
+      refute log =~ "X-Forwarded-Proto"
+    end
+
+    # The refusal is anonymous and comes before the login rate limit, so a loop of them must not flood the log.
+    test "refusals warn once an interval, not once a request" do
+      forget_csrf_warning()
+
+      log =
+        capture_log(fn ->
+          with_cookie_policy(true, false, fn -> for _ <- 1..5, do: csrf_refused_login("http") end)
+        end)
+
+      assert length(String.split(log, "X-Forwarded-Proto: http")) == 2
+
+      forget_csrf_warning()
+      Application.put_env(:malachi, :dashboard_csrf_warning_interval_ms, 0)
+
+      try do
+        log =
+          capture_log(fn ->
+            with_cookie_policy(true, false, fn -> for _ <- 1..2, do: csrf_refused_login("http") end)
+          end)
+
+        assert length(String.split(log, "X-Forwarded-Proto: http")) == 3
+      after
+        Application.delete_env(:malachi, :dashboard_csrf_warning_interval_ms)
+      end
+    end
+
     test "stays quiet when the forwarded protocol agrees, and when there is none" do
       # A proxy that does not forward the header is ordinary, so its absence cannot be a warning without
       # becoming noise. Silence here is what keeps the two warnings above worth reading.
@@ -663,70 +683,77 @@ defmodule Malachi.DashboardSecurityTest do
 
   # CORS is off by default, so each test sets exactly the configuration it exercises. The preflight must
   # agree with what a real request would get: it answers from the same builder.
+  # The preflight is held to the same rule as every other dashboard response: exactly the set
+  # SecurityHeaders.headers/3 builds for its path and origin, CORS included once, nothing else. Comparing with
+  # headers/3 alone would let a broken headers/3 pass on both sides, so each case also pins the base headers
+  # by value (assert_base_security_headers/2).
   describe "CORS preflight" do
-    setup do
-      original_enabled = Application.get_env(:malachi, :dashboard_cors_enabled, false)
-      original_origins = Application.get_env(:malachi, :dashboard_cors_origins, ["*"])
+    setup :pin_security_header_env
 
-      on_exit(fn ->
-        Application.put_env(:malachi, :dashboard_cors_enabled, original_enabled)
-        Application.put_env(:malachi, :dashboard_cors_origins, original_origins)
-      end)
+    # {label, CORS enabled, whitelist, path, Origin, the allow-origin expected (nil: none), Vary: origin expected}
+    @preflight_cases [
+      {"CORS disabled", false, ["*"], "/metrics", "https://example.com", nil, false},
+      {"a whitelisted origin on /metrics", true, ["https://a.example", "https://b.example"], "/metrics",
+       "https://b.example", "https://b.example", true},
+      {"a whitelisted origin on /stream", true, ["https://a.example", "https://b.example"], "/stream",
+       "https://a.example", "https://a.example", true},
+      # Without Vary a cache could replay this denial to the whitelisted origin.
+      {"an origin outside the whitelist", true, ["https://allowed.example"], "/metrics", "https://evil.example", nil,
+       true},
+      {"the wildcard whitelist", true, ["*"], "/metrics", "https://anything.example", "*", false},
+      {"a non-CORS path", true, ["https://example.com"], "/", "https://example.com", nil, false},
+      {"the asterisk-form target", true, ["*"], "*", "https://example.com", nil, false}
+    ]
 
-      :ok
+    for {label, enabled, origins, path, origin, allowed, vary?} <- @preflight_cases do
+      test "#{label}: the 204 carries exactly the dashboard header set" do
+        Application.put_env(:malachi, :dashboard_cors_enabled, unquote(enabled))
+        Application.put_env(:malachi, :dashboard_cors_origins, unquote(origins))
+
+        response = preflight_response(unquote(path), unquote(origin))
+
+        assert response.status == 204
+        assert response.trailing == ""
+        assert response.headers == SecurityHeaders.headers(unquote(path), unquote(origin))
+        assert_base_security_headers(response.headers)
+        assert_cors_answer(response.headers, unquote(allowed), unquote(vary?))
+      end
     end
 
-    test "sends no CORS headers when CORS is disabled" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, false)
+    test "an operator CSP is the policy the preflight sends" do
+      csp = "default-src 'none'; connect-src 'self'"
+      Application.put_env(:malachi, :dashboard_csp, csp)
 
       response = preflight_response("/metrics", "https://example.com")
 
-      assert String.contains?(response, "204 No Content")
-      refute String.downcase(response) =~ "access-control-allow-origin"
+      assert response.status == 204
+      assert {"content-security-policy", csp} in response.headers
+      assert response.headers == SecurityHeaders.headers("/metrics", "https://example.com")
     end
+  end
 
-    test "echoes a whitelisted origin and varies on it" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["https://a.example", "https://b.example"])
+  describe "security headers on the logo" do
+    setup :pin_security_header_env
 
-      lower = String.downcase(preflight_response("/metrics", "https://b.example"))
+    test "GET /logo.svg carries the dashboard header set around its own three" do
+      logo = File.read!(Path.join(:code.priv_dir(:malachi), "static/logo.svg"))
+      {:ok, socket} = DashboardHelper.connect()
+      :ok = DashboardHelper.send_request(socket, :GET, "/logo.svg")
+      {:ok, response} = DashboardHelper.recv_framed(socket)
+      :gen_tcp.close(socket)
 
-      assert lower =~ "access-control-allow-origin: https://b.example"
-      # Exactly the requesting origin, never the whole whitelist joined into one invalid header.
-      refute lower =~ "https://a.example"
-      assert lower =~ "vary: origin"
-    end
+      assert response.status == 200
+      assert response.body == logo
+      assert response.trailing == ""
 
-    test "refuses an origin outside the whitelist but still varies" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["https://allowed.example"])
+      own = [
+        {"content-type", "image/svg+xml; charset=utf-8"},
+        {"cache-control", "public, max-age=86400"},
+        {"content-length", Integer.to_string(byte_size(logo))}
+      ]
 
-      lower = String.downcase(preflight_response("/metrics", "https://evil.example"))
-
-      assert lower =~ "204 no content"
-      refute lower =~ "access-control-allow-origin"
-      # Without Vary a cache could replay this denial to the whitelisted origin.
-      assert lower =~ "vary: origin"
-    end
-
-    test "answers the wildcard when the whitelist is *" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["*"])
-
-      lower = String.downcase(preflight_response("/metrics", "https://anything.example"))
-
-      assert lower =~ "access-control-allow-origin: *"
-      refute lower =~ "vary: origin"
-    end
-
-    test "sends no CORS headers on a non-CORS path even when enabled" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["https://example.com"])
-
-      response = preflight_response("/", "https://example.com")
-
-      assert String.contains?(response, "204 No Content")
-      refute String.downcase(response) =~ "access-control-allow-origin"
+      assert Enum.sort(response.headers) == Enum.sort(SecurityHeaders.headers("/logo.svg") ++ own)
+      assert_base_security_headers(response.headers, Enum.map(own, &elem(&1, 0)))
     end
   end
 
@@ -907,7 +934,7 @@ defmodule Malachi.DashboardSecurityTest do
               body = Jason.encode!(%{"username" => "nonexistent", "password" => "wrong"})
 
               request =
-                "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
+                "POST /token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
 
               :gen_tcp.send(socket, request)
 
@@ -1046,14 +1073,8 @@ defmodule Malachi.DashboardSecurityTest do
       # Step 1: Login and capture Set-Cookie
       case DashboardHelper.connect() do
         {:ok, socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
-          request =
-            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
-
-          :gen_tcp.send(socket, request)
-          {:ok, login_response} = :gen_tcp.recv(socket, 0, 2000)
           :gen_tcp.close(socket)
+          {:ok, login_response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123")
 
           assert String.contains?(login_response, "Set-Cookie: malachi_token=")
 
@@ -1148,6 +1169,32 @@ defmodule Malachi.DashboardSecurityTest do
 
       assert status_code(response) == 201
       assert {:ok, _token} = Malachi.Auth.authenticate(username, "Dash-Pass-123", {127, 0, 0, 1})
+    end
+
+    test "a username or a password that is not a string, or a username that is not a name, is a 400",
+         %{admin_token: token} do
+      auth = Process.whereis(Malachi.Auth)
+      username = "dashbad_#{System.unique_integer([:positive])}"
+
+      refused =
+        for(bad <- [nil, 42, true, ["p"], %{"p" => 1}], do: {:POST, "/users", %{username: username, password: bad}}) ++
+          for(bad <- [nil, 42, ["u"], "", "a\nb"], do: {:POST, "/users", %{username: bad, password: "Dash-Pass-123"}}) ++
+          for bad <- [nil, 42, ["p"]], do: {:PUT, "/users/app/password", %{password: bad}}
+
+      for {method, path, body} <- refused do
+        {:ok, socket} = DashboardHelper.connect()
+
+        {:ok, response} =
+          DashboardHelper.authenticated_request(socket, method, path, token, body: Jason.encode!(body))
+
+        :gen_tcp.close(socket)
+        assert status_code(response) == 400, inspect({method, path, body})
+        assert response =~ "errors.http.invalid_request"
+      end
+
+      assert Process.whereis(Malachi.Auth) == auth
+      assert {:error, :user_not_found} = UserStore.get_user(username)
+      assert {:ok, _token} = Malachi.Auth.authenticate("app", "app123", {127, 0, 0, 1})
     end
 
     test "admin rotates a password: the new one works, the old does not", %{admin_token: token} do
@@ -1247,6 +1294,64 @@ defmodule Malachi.DashboardSecurityTest do
       assert after_body["acls"] == []
     end
 
+    test "a username in the path is percent-decoded on every route that takes one", %{admin_token: token} do
+      id = System.unique_integer([:positive])
+
+      for name <- ["billing team #{id}", "jo\u00E3o #{id}", "a/b#{id}", "50%25 #{id}"] do
+        on_exit(fn -> Malachi.Auth.remove_user(name) end)
+        :ok = Malachi.Auth.add_user(name, "Old-Pass-111", [:consume])
+        path = "/users/" <> URI.encode(name, &URI.char_unreserved?/1)
+
+        assert status_code(acl_req(:PUT, path <> "/password", token, %{password: "New-Pass-222"})) == 200
+        assert {:ok, _token} = Malachi.Auth.authenticate(name, "New-Pass-222", {127, 0, 0, 1})
+
+        assert status_code(acl_req(:PUT, path <> "/role", token, %{role: "viewer"})) == 200
+        assert {:ok, %{role: :viewer}} = UserStore.get_principal(name)
+
+        assert status_code(acl_req(:POST, path <> "/acls", token, %{operation: "produce", pattern: "t.*"})) == 201
+        assert [%{operation: :produce, resource: "t.*"}] = Malachi.Auth.list_acls(name)
+        {:ok, %{"acls" => acls}} = json_body(acl_req(:GET, path <> "/acls", token))
+        assert acls == [%{"operation" => "produce", "resource" => "t.*"}]
+        assert status_code(acl_req(:DELETE, path <> "/acls", token, %{operation: "produce", pattern: "t.*"})) == 200
+        assert Malachi.Auth.list_acls(name) == []
+
+        assert status_code(acl_req(:DELETE, path, token)) == 200
+        assert {:error, :user_not_found} = UserStore.get_user(name)
+      end
+    end
+
+    test "a path with no username is a 404", %{admin_token: token} do
+      for {method, path, body} <- [
+            {:DELETE, "/users/", nil},
+            {:GET, "/users//acls", nil},
+            {:PUT, "/users//password", %{password: "p"}},
+            {:PUT, "/users//role", %{role: "viewer"}}
+          ],
+          do: assert(status_code(acl_req(method, path, token, body)) == 404, path)
+    end
+
+    test "a user stored under a name that is not text is listed, and deleted by it", %{admin_token: token} do
+      name = <<0xFF>> <> "old_#{System.unique_integer([:positive])}"
+      on_exit(fn -> Malachi.Auth.remove_user(name) end)
+      :ok = UserStore.insert_user(name, "hash", [:consume])
+
+      {:ok, %{"users" => users}} = json_body(acl_req(:GET, "/users", token))
+      assert String.replace_invalid(name) in Enum.map(users, & &1["username"])
+
+      assert status_code(acl_req(:DELETE, "/users/%FF" <> binary_part(name, 1, byte_size(name) - 1), token)) == 200
+      assert {:error, :user_not_found} = UserStore.get_user(name)
+    end
+
+    test "a grant stored under a pattern that is not text is listed as text", %{admin_token: token, acl_user: user} do
+      # as one granted before the pattern was checked: a new one is refused
+      pattern = {:literal, <<"old", 0xFF>>}
+      on_exit(fn -> AclStore.revoke(user, :produce, pattern) end)
+      :ok = AclStore.grant(user, :produce, pattern)
+
+      {:ok, body} = json_body(acl_req(:GET, "/users/#{user}/acls", token))
+      assert body["acls"] == [%{"operation" => "produce", "resource" => "old\uFFFD"}]
+    end
+
     test "an invalid operation is a 400", %{admin_token: token, acl_user: user} do
       response = acl_req(:POST, "/users/#{user}/acls", token, %{operation: "superuser", pattern: "t.*"})
       assert status_code(response) == 400
@@ -1307,13 +1412,8 @@ defmodule Malachi.DashboardSecurityTest do
       # token is minted over HTTP with a User-Agent, so a hardcoded "" at login would make this fail.
       case DashboardHelper.connect() do
         {:ok, login_socket} ->
-          body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
           {:ok, login_resp} =
-            DashboardHelper.request(login_socket, :POST, "/login",
-              body: body,
-              headers: %{"User-Agent" => "AgentX/1.0"}
-            )
+            DashboardHelper.browser_login("dashboard_admin", "admin_pass_123", headers: %{"User-Agent" => "AgentX/1.0"})
 
           :gen_tcp.close(login_socket)
           token = DashboardHelper.extract_set_cookie(login_resp)
@@ -1343,16 +1443,76 @@ defmodule Malachi.DashboardSecurityTest do
     end
   end
 
-  # Sends an OPTIONS preflight for `path` carrying `origin` and returns the raw response. Deliberately
-  # strict: the dashboard runs for this suite, so a connect or recv failure is a real failure, not a reason
-  # to skip the assertions and report green.
+  # Sends an OPTIONS preflight for `path` carrying `origin` and returns it parsed, read until the server
+  # closes (DashboardHelper.recv_bodyless/2), so `trailing` holds anything sent after the head. Deliberately
+  # strict: the dashboard runs for this suite, so a connect, send or recv failure is a real failure, not a
+  # reason to skip the assertions and report green.
   defp preflight_response(path, origin) do
     {:ok, socket} = DashboardHelper.connect()
-    :gen_tcp.send(socket, "OPTIONS #{path} HTTP/1.1\r\nHost: localhost\r\nOrigin: #{origin}\r\n\r\n")
-    {:ok, response} = :gen_tcp.recv(socket, 0, 2000)
+    :ok = :gen_tcp.send(socket, "OPTIONS #{path} HTTP/1.1\r\nHost: localhost\r\nOrigin: #{origin}\r\n\r\n")
+    {:ok, response} = DashboardHelper.recv_bodyless(socket)
     :gen_tcp.close(socket)
 
     response
+  end
+
+  # The values the expected header sets depend on. config/runtime.exs reads MALACHI_ENABLE_TLS and
+  # MALACHI_DASHBOARD_CSP from the shell even under test, so both are pinned here rather than inherited: TLS
+  # off (no HSTS) and no operator policy (the default CSP). CORS is restored too, since the tests set it.
+  defp pin_security_header_env(_context) do
+    restore_env_on_exit([:dashboard_cors_enabled, :dashboard_cors_origins, :enable_tls, :dashboard_csp])
+    Application.put_env(:malachi, :enable_tls, false)
+    Application.delete_env(:malachi, :dashboard_csp)
+    :ok
+  end
+
+  # Restores each key to what it was before the test, deleting the ones that were unset, including when an
+  # assertion fails: a leaked value would silently change what the rest of the suite tests.
+  defp restore_env_on_exit(keys) do
+    originals = Map.new(keys, &{&1, Application.fetch_env(:malachi, &1)})
+
+    on_exit(fn ->
+      Enum.each(originals, fn
+        {key, {:ok, value}} -> Application.put_env(:malachi, key, value)
+        {key, :error} -> Application.delete_env(:malachi, key)
+      end)
+    end)
+
+    :ok
+  end
+
+  # The headers every dashboard response carries, by value, with the environment pin_security_header_env/1
+  # sets: four fixed guards, the deny-all Permissions-Policy (the literal in SecurityHeadersFixture) and the
+  # default CSP, no HSTS, and each name once. `own` names the headers the response sets itself (Content-Type,
+  # Content-Length and the like), which are left out of the count of six.
+  defp assert_base_security_headers(headers, own \\ []) do
+    names = Enum.map(headers, &elem(&1, 0))
+    assert names == Enum.uniq(names), "a header is repeated: #{inspect(names)}"
+
+    assert {"x-content-type-options", "nosniff"} in headers
+    assert {"x-frame-options", "DENY"} in headers
+    assert {"x-xss-protection", "1; mode=block"} in headers
+    assert {"referrer-policy", "no-referrer"} in headers
+    assert {"content-security-policy", SecurityHeaders.default_csp()} in headers
+    assert {"permissions-policy", SecurityHeadersFixture.permissions_policy()} in headers
+    refute List.keymember?(headers, "strict-transport-security", 0)
+
+    security = Enum.reject(names, &(String.starts_with?(&1, "access-control-") or &1 in ["vary" | own]))
+    assert length(security) == 6, "expected the 6 security headers, got #{inspect(security)}"
+  end
+
+  # The CORS part of an answer: the allowed origin echoed (nil: no allow header at all) and Vary only under
+  # an explicit whitelist.
+  defp assert_cors_answer(headers, nil, vary?) do
+    refute Enum.any?(headers, fn {name, _value} -> String.starts_with?(name, "access-control-") end)
+    assert List.keymember?(headers, "vary", 0) == vary?
+  end
+
+  defp assert_cors_answer(headers, allowed, vary?) do
+    assert {"access-control-allow-origin", allowed} in headers
+    assert {"access-control-allow-methods", "GET, OPTIONS"} in headers
+    assert {"access-control-max-age", "86400"} in headers
+    assert List.keymember?(headers, "vary", 0) == vary?
   end
 
   # Applies a cookie policy for the duration of `fun` and restores both settings afterwards, including on
@@ -1380,15 +1540,24 @@ defmodule Malachi.DashboardSecurityTest do
   # Both of these bind the socket with a match rather than a case: a connection that fails has to fail the
   # test, not pass it quietly.
   defp login_response(extra_headers \\ %{}) do
+    {:ok, response} = DashboardHelper.browser_login("dashboard_admin", "admin_pass_123", headers: extra_headers)
+    response
+  end
+
+  # A login with the page's token but without its cookie, as a browser that dropped it sends, with
+  # `X-Forwarded-Proto: proto` (none when nil). Answers the raw response.
+  defp csrf_refused_login(proto) do
+    form = DashboardHelper.login_form()
+    body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123", "csrf_token" => form.token})
+    headers = if proto, do: %{"X-Forwarded-Proto" => proto}, else: %{}
     {:ok, socket} = DashboardHelper.connect()
-    body = Jason.encode!(%{"username" => "dashboard_admin", "password" => "admin_pass_123"})
-
-    {:ok, response} =
-      DashboardHelper.request(socket, :POST, "/login", body: body, headers: extra_headers)
-
+    {:ok, response} = DashboardHelper.request(socket, :POST, "/login", body: body, headers: headers)
     :gen_tcp.close(socket)
     response
   end
+
+  # The refusal's warning is said once an interval, process-wide: each test starts from none said.
+  defp forget_csrf_warning, do: :persistent_term.erase({Malachi.Dashboard, :csrf_proto_warning})
 
   defp clearing_response do
     {:ok, socket} = DashboardHelper.connect()

@@ -256,6 +256,91 @@ defmodule Malachi.BrokerTest do
     end
   end
 
+  describe "the replica floor of a new active segment" do
+    # A cluster of `configured` brokers whose membership view is now `view`, as `Malachi.BrokerServer`
+    # leaves it after a refresh.
+    defp viewing(configured, view, replication_factor) do
+      {broker, root} = broker_with_topic("events", 4, brokers: configured, replication_factor: replication_factor)
+      {Broker.set_brokers(broker, view), root}
+    end
+
+    defp open_on(broker), do: Broker.produce_primaries(broker, "events", [record("a", "k")])
+
+    defp refused_so_far, do: Malachi.Metrics.get_system_metrics().segments.refused_insufficient_replicas
+
+    test "a view of one broker out of three is refused, opening nothing and spending no seq" do
+      {broker, root} = viewing([:b1, :b2, :b3], [:b1], 3)
+      before = refused_so_far()
+
+      assert {broker, {:error, :insufficient_replicas}} = open_on(broker)
+      assert segments(broker, root) == []
+      assert refused_so_far() >= before + 1
+
+      # once the view is back, the same range opens its first segment, seq 0
+      assert {broker, {:ok, _primaries}} = broker |> Broker.set_brokers([:b1, :b2, :b3]) |> open_on()
+      assert [%{id: {^root, 0}, replica_set: replicas}] = segments(broker, root)
+      assert Enum.sort(replicas) == [:b1, :b2, :b3]
+    end
+
+    test "with one broker of three out, a segment still opens on the two left" do
+      {broker, root} = viewing([:b1, :b2, :b3], [:b1, :b3], 3)
+
+      assert {broker, {:ok, _primaries}} = open_on(broker)
+      assert [%{replica_set: replicas}] = segments(broker, root)
+      assert Enum.sort(replicas) == [:b1, :b3]
+    end
+
+    test "a stale view that still names a stopped broker passes the floor: the floor counts the view" do
+      {broker, root} = viewing([:b1, :b2, :b3], [:b1, :gone], 3)
+
+      assert {broker, {:ok, _primaries}} = open_on(broker)
+      assert [%{replica_set: replicas}] = segments(broker, root)
+      assert Enum.sort(replicas) == [:b1, :gone]
+    end
+
+    test "the floor is measured against the configured brokers: a single node with a factor of 3 opens" do
+      {broker, root} = viewing([:b1], [:b1], 3)
+
+      assert Broker.replica_floor(broker) == nil
+      assert {broker, {:ok, _primaries}} = open_on(broker)
+      assert [%{replica_set: [:b1]}] = segments(broker, root)
+    end
+
+    test "below an effective factor of 3 a smaller set stays allowed, as it was" do
+      for {configured, factor} <- [{[:b1, :b2], 3}, {[:b1, :b2, :b3], 2}] do
+        {broker, root} = viewing(configured, [:b1], factor)
+
+        assert Broker.replica_floor(broker) == nil
+        refute Broker.below_replica_floor?(broker, [:b1])
+        assert {broker, {:ok, _primaries}} = open_on(broker)
+        assert [%{replica_set: [:b1]}] = segments(broker, root)
+      end
+    end
+
+    test "the floor is the acknowledgement quorum of the effective factor" do
+      assert {broker, _root} = viewing([:b1, :b2, :b3, :b4, :b5], [:b1], 5)
+      assert Broker.replica_floor(broker) == 3
+      assert Broker.below_replica_floor?(broker, [:b1, :b2])
+      refute Broker.below_replica_floor?(broker, [:b1, :b2, :b3])
+      # a broker named twice counts once
+      assert Broker.below_replica_floor?(broker, [:b1, :b1, :b2])
+
+      assert {broker, _root} = viewing([:b1, :b2, :b3, :b4, :b5], [:b1], 3)
+      assert Broker.replica_floor(broker) == 2
+    end
+
+    test "a produce and a stream's open are refused the same way, and leave no segment behind", %{store: store} do
+      {broker, root} = viewing([:b1, :b2, :b3], [:b1], 3)
+
+      assert {broker, {:error, :insufficient_replicas}} = produce(broker, store, "events", [record("v", "k")])
+      assert segments(broker, root) == []
+
+      assert {broker, {:error, :insufficient_replicas}} = Broker.stream_segment(broker, root)
+      assert segments(broker, root) == []
+      assert Broker.stream_target(broker, root) == :none
+    end
+  end
+
   describe "keys_in_range?/3 (whether a producer stream's append belongs to its range)" do
     test "a range holding the whole keyspace holds every key; a child only the keys of its slice" do
       {broker, root} = broker_with_topic()
@@ -1991,9 +2076,35 @@ defmodule Malachi.BrokerTest do
       broker = Broker.apply_heal(broker, [{:seal_segment, {root_id, 0}, 1, 3, 500}])
       broker = %{broker | rolling: %{root_id => roll}}
 
-      assert {broker, :ok} = Broker.record_fence(broker, roll, 4, 99, 1_000)
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {broker, :ok} = Broker.record_fence(broker, roll, 4, 99, 1_000)
+          send(self(), {:recorded, broker})
+        end)
+
+      assert_received {:recorded, broker}
+      # cleared without a seal of its own, and said, since a view behind the control plane's would leave an
+      # orphaned fence here
+      assert log =~ "the roll fence of segment #{inspect({root_id, 0})} landed and no seal was recorded for it"
+      assert log =~ "already_sealed_here"
       assert Broker.due_rolls(broker) == []
       assert [%{state: :sealed, length: 1, byte_size: 3, sealed_at: 500}] = segments(broker, root_id)
+    end
+
+    test "record_fence/5 on a view that does not hold the segment clears the roll and says so", %{store: store} do
+      {before, root_id, store} = one_record_topic(store)
+      {broker, {:ok, _placements}} = produce_only(before, store, "events", [record("v0", "k0")])
+      {_broker, [roll]} = Broker.fences_to_send(broker, 0, 1_000)
+
+      # the view from before the segment was registered: the control plane it applies to answers no_such_segment
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {cleared, :ok} = Broker.record_fence(before, roll, 1, 3, 1_000)
+          assert Broker.due_rolls(cleared) == []
+        end)
+
+      assert log =~ "the roll fence of segment #{inspect({root_id, 0})} landed and no seal was recorded for it"
+      assert log =~ "no_such_segment"
     end
 
     test "awaiting_fence?/5 holds from the send until the answer is recorded or the window passes", %{store: store} do

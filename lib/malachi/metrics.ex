@@ -4,8 +4,8 @@ defmodule Malachi.Metrics do
   periodically-sampled system snapshot and its recent history.
 
   The `increment_*`/`record_*` functions bump counters on the hot path (fast, lock-free), rate-limit and
-  connection-limit blocks, auth failures and account lockouts, audit events, dashboard-auth outcomes, and
-  TLS handshakes; `get_system_metrics/0` reads the live BEAM snapshot
+  connection-limit blocks, failed socket hand-offs, auth failures and account lockouts, audit events,
+  dashboard-auth outcomes, and TLS handshakes; `get_system_metrics/0` reads the live BEAM snapshot
   (memory, processes, io) folded together with those counters, and `get_history/1` returns the recent
   snapshots. A counter is created on first touch, so callers never need to initialize one.
   """
@@ -60,6 +60,30 @@ defmodule Malachi.Metrics do
   """
   def increment_connection_limit_blocked do
     :ets.update_counter(@metrics_table, :connection_limit_blocked, {2, 1}, {:connection_limit_blocked, 0})
+    :ok
+  end
+
+  @doc """
+  Increment the counter of accepted sockets whose ownership hand-off to their connection process failed
+  (see `Malachi.TCPAcceptor`). For `:gen_tcp` that is any `controlling_process/2` error; for `:ssl` it
+  is only the case where the TLS connection process was already gone, since an ssl hand-off to a dead
+  process returns `:ok` and the socket ends on its own.
+  """
+  def increment_socket_hand_off_failed do
+    :ets.update_counter(@metrics_table, :socket_hand_off_failed, {2, 1}, {:socket_hand_off_failed, 0})
+    :ok
+  end
+
+  @doc """
+  Increment the counter of new active segments a frontend refused to open because the membership view it
+  placed them by held fewer brokers than the replica floor (`Malachi.Broker.replica_floor/1`). Each one is a
+  produce answered `insufficient_replicas`, which stored nothing and is sent again by the client. A broker
+  can run where the metrics server does not (a peer node of the multinode tests): the refusal is then not
+  counted, rather than failing the produce over a counter.
+  """
+  def increment_segment_refused_insufficient_replicas do
+    key = :segment_refused_insufficient_replicas
+    if :ets.whereis(@metrics_table) != :undefined, do: :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
     :ok
   end
 
@@ -705,6 +729,12 @@ defmodule Malachi.Metrics do
         subscribe_blocked: get_counter({:rate_limit_blocked, :subscribe}),
         dashboard_api_blocked: get_counter({:rate_limit_blocked, :dashboard_api}),
         connection_blocks: get_counter(:connection_limit_blocked)
+      },
+      connections: %{
+        hand_off_failed: get_counter(:socket_hand_off_failed)
+      },
+      segments: %{
+        refused_insufficient_replicas: get_counter(:segment_refused_insufficient_replicas)
       },
       security: %{
         failed_auth_attempts: get_counter(:failed_auth_attempts),

@@ -17,6 +17,7 @@ const { MalachiClient } = require('./client');
 const { Router } = require('./router');
 const { Producer, recordBytes, entryBytes } = require('./producer');
 const { FakeBroker } = require('./testing/fake_broker');
+const { monoMs } = require('./links');
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 const entries = (values, key = (v) => v) => values.map((v) => ({ tag: v, record: { key: key(v), value: v } }));
@@ -311,6 +312,53 @@ for (const reason of ['not_primary', 'sealed']) {
     }),
   );
 }
+
+// `insufficient_replicas`: the broker would not open the range's next segment while its membership view held too
+// few brokers. Nothing was stored and the routes did not change, so it is sent again the same way, but only after
+// a fixed backoff, even the first time, the time a view takes to catch up.
+check('an append refused insufficient_replicas goes out again after a backoff, acknowledged once, with no failure', () =>
+  withBroker(async (broker, make) => {
+    broker.appendPolicy = () => 'silent';
+    const p = make({ maxInflight: 4 });
+    await p.produce('t', entries(['a']));
+    await untilTrue(() => broker.appends.length === 1);
+    const first = broker.appends[0].stream;
+    let resentAt = null;
+    broker.appendPolicy = () => {
+      resentAt ??= monoMs();
+      return 'ack';
+    };
+    const refusedAt = monoMs();
+    broker.ack(first, 1, [{ sequence: 0, reason: 'insufficient_replicas' }]);
+    assert.strictEqual(await p.wait(3000), 'idle');
+    const events = p.takeEvents();
+    assert.deepStrictEqual(tags(events, 'acked'), ['a']);
+    assert.deepStrictEqual(tags(events, 'failed'), []);
+    assert.deepStrictEqual(broker.appends.map((a) => [a.stream === first, a.sequence, a.values]), [
+      [true, 0, ['a']],
+      [false, 0, ['a']],
+    ]);
+    // the fixed backoff of `Links.unadvertised`, where a refusal that is routing would go out at once
+    assert.ok(resentAt - refusedAt >= 190, 'sent again only after the backoff');
+    assert.strictEqual(p.statsNow().redirects, 1);
+  }),
+);
+
+check('an open refused insufficient_replicas waits a backoff and opens again, with no failure', () =>
+  withBroker(async (broker, make) => {
+    let refused = 0;
+    broker.openPolicy = () => (refused++ === 0 ? { refuse: 'insufficient_replicas' } : 'ok');
+    const p = make({});
+    await p.produce('t', entries(['a']));
+    await untilTrue(() => p.statsNow().redirects === 1);
+    const lane = [...p.lanes.values()][0];
+    assert.ok(typeof lane.retryAt === 'number', 'a backoff from the first refusal');
+    assert.strictEqual(await p.wait(3000), 'idle');
+    const events = p.takeEvents();
+    assert.deepStrictEqual(tags(events, 'acked'), ['a']);
+    assert.deepStrictEqual(tags(events, 'failed'), []);
+  }),
+);
 
 check('routing refusals on several appends in flight resend them in the order they were sent, after the move', () =>
   withBroker(async (broker, make) => {

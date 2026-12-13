@@ -58,6 +58,18 @@ defmodule Malachi.Metrics.Prometheus do
       metric("malachi_connection_limit_blocked_total", :counter, "Connections blocked by limits", [
         {[], system.rate_limiting.connection_blocks}
       ]),
+      metric(
+        "malachi_socket_hand_off_failed_total",
+        :counter,
+        "Accepted sockets whose ownership hand-off to their connection process failed",
+        [{[], system.connections.hand_off_failed}]
+      ),
+      metric(
+        "malachi_segments_refused_insufficient_replicas_total",
+        :counter,
+        "New active segments refused because the membership view held fewer brokers than the replica floor",
+        [{[], system.segments.refused_insufficient_replicas}]
+      ),
       metric("malachi_failed_auth_total", :counter, "Failed authentication attempts", [
         {[], system.security.failed_auth_attempts}
       ]),

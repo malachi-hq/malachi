@@ -1,0 +1,71 @@
+name: Reshard restart certification
+
+# Runs scripts/docker-reshard-restart-chaos.sh on a real Linux host: the metadata ring grown from 4 to 6 vnodes
+# on a live cluster, then every node stopped together and started again, with the acked-durability checker
+# producing throughout.
+#
+# On pull requests that change mix.lock, the drill or the harness, and on demand. A dependency update's gates
+# include this drill (scripts/deps_check.exs), and a run of the update's head is the evidence of that gate.
+# The pull request trigger is what makes that possible before the workflow reaches main, since a dispatch
+# only finds workflows the default branch has. Not a required check and nothing publishes its result.
+on:
+  pull_request:
+    paths:
+      - mix.lock
+      - scripts/docker-reshard-restart-chaos.sh
+      - scripts/chaos_lib.sh
+      - scripts/cluster_dist_lib.sh
+      - scripts/generate-dist-certs.sh
+      - scripts/chaos_checker.exs
+      - docker-compose.cluster.yml
+      - benchmark/Dockerfile.loadtest
+      - .github/workflows/reshard-chaos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reshard-chaos:
+    name: Reshard restart certification
+    runs-on: ubuntu-latest
+    # One cluster, one checker window (240s) covering the reshard's migrations and a stop and start of all
+    # three nodes: estimated at 10 to 15 minutes, to be replaced by the first measured run. Twice that is
+    # stuck rather than slow.
+    timeout-minutes: 30
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same cpuset split as the other drills: a runner has four cores, and the harness defaults assume a
+      # workstation's eight. The scratch and evidence directories go under the runner's temp dir so the upload
+      # below finds them whatever the drill decided to keep.
+      - name: 💥 Run the reshard restart certification
+        env:
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          CHAOS_COMMAND: scripts/docker-reshard-restart-chaos.sh
+          CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          CHAOS_RESULT_FILE="$RUNNER_TEMP/results/chaos-reshard.json" scripts/docker-reshard-restart-chaos.sh
+
+      # if: always() because a failed certification is the run whose record matters most: the harness writes
+      # its JSON and keeps the evidence before exiting non-zero.
+      - name: 📤 Upload result and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-reshard
+          path: |
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/chaos/evidence/
+          if-no-files-found: warn
