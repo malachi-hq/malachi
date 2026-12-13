@@ -213,14 +213,15 @@ All of these are transient and mean retry, not fail:
 | `moved` | a stream's range moved on (its segment sealed by a roll or a failover, or the range split or merged), or an open reached a node that does not lead the range | read the topic's routes again and open where they say |
 | `stale_routes` | an open named routes older than the ones the vnode holds | read the routes again |
 | `not_primary`, `sealed` | an append reached a broker that does not lead the segment, or one the seal closed after it was sent; nothing of it was stored | send it again on the stream the routes now name |
-| `:migrating` | a metadata write hit a topic whose range is being split or migrated | back off and retry; the fence lifts in milliseconds |
+| `:migrating` | a metadata write hit a topic being moved by a vnode split, or one that moved, through a node that does not have the new ring yet | back off and retry; it ends when that node has the new ring, or when the split is undone |
 | `:not_owner` | the read reached a node that no longer owns that range, after a failover or rebalance | re-resolve the owner and retry |
 | `:metadata_unavailable` | the node has not yet heard from the topic's metadata vnode, or does not yet know where the range's records end (after a restart or a join, before a recovery reached the range's primary) | back off and retry |
 
 > **Analogy.** They mean "the shop is briefly rearranging, come back in a moment", not "gone for good".
 > Treating them as fatal is like seeing a "back in 5 minutes" sign and concluding the store closed forever.
 
-The bundled clients handle all of them, the Node scripts and the Elixir ones in `Malachi.Loadtest` alike.
+The bundled clients handle them as they read and produce, the Node scripts and the Elixir ones in
+`Malachi.Loadtest` alike; a create refused with `:migrating` is reported, not retried.
 A read or an open refused with `moved`, `stale_routes`, `:migrating` or `:not_owner` reads the topic's
 routes again and goes to the broker they name
 ([`scripts/lib/links.js`](https://github.com/malachi-hq/malachi/blob/main/scripts/lib/links.js)); a group

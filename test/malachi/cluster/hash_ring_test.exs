@@ -12,6 +12,26 @@ defmodule Malachi.Cluster.HashRingTest do
   defp in_arc?(hash, start, end_) when start < end_, do: hash > start and hash <= end_
   defp in_arc?(hash, start, end_), do: hash > start or hash <= end_
 
+  doctest HashRing, only: [in_arc?: 2]
+
+  test "a position is in exactly the arc of the vnode that owns it" do
+    ring = ring(a: 4, b: 8, c: 12)
+
+    for position <- 0..15 do
+      {:ok, owner} = HashRing.owner_at(ring, position)
+
+      inside =
+        for id <- HashRing.vnode_ids(ring),
+            {:ok, arc} = HashRing.boundaries(ring, id),
+            HashRing.in_arc?(arc, position),
+            do: id
+
+      assert inside == [owner]
+    end
+
+    assert HashRing.owner_at(HashRing.new(ring_bits: 4), 3) == {:error, :empty}
+  end
+
   describe "membership" do
     test "new ring is empty and routes to an error" do
       ring = HashRing.new(ring_bits: 4)

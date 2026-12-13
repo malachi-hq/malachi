@@ -18,11 +18,13 @@ defmodule Malachi.BrokerServerRaTest do
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.ConsumeStreams
   alias Malachi.Log.Record
+  alias Malachi.LogApi
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
   alias Malachi.Test.AliveMembersStub
   alias Malachi.Test.FaultySegmentStore
   alias Malachi.Test.ReadBack
+  alias Malachi.Test.RouterTopology
   alias Malachi.Test.SilentRaMember
   alias Malachi.Test.TmpDir
   alias Malachi.Test.UnknownMessages
@@ -106,6 +108,35 @@ defmodule Malachi.BrokerServerRaTest do
     assert length(all) == 6
 
     :ok = BrokerServer.stop(second)
+  end
+
+  test "creating a topic under a long name is answered by the Raft log, whatever this node's cache holds" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    RouterTopology.clear()
+
+    {:ok, control} =
+      BrokerServer.start_link("unused",
+        brokers: [start_replication()],
+        metadata_cluster: cluster,
+        brokers_refresh_interval: 3_600_000
+      )
+
+    on_exit(fn -> stop_quietly(control) end)
+    vnode = {cluster, node()}
+    longer = String.duplicate("t", 201)
+    assert LogApi.create_topic(control, longer) == {:error, :invalid_topic_name}
+
+    # created, then deleted, through another node: this one's cache hears of neither
+    {:ok, {:ok, _root}} = MetadataServer.command(vnode, {:create_topic, longer, 8})
+    assert BrokerServer.topic_policy_name(control, longer) == {:error, :no_such_topic}
+    assert LogApi.create_topic(control, longer) == {:error, :already_exists}
+
+    {:ok, _deleted} = MetadataServer.command(vnode, {:delete_topic, longer})
+    assert LogApi.create_topic(control, longer) == {:error, :invalid_topic_name}
+
+    {:ok, replicated} = MetadataServer.query(vnode, & &1)
+    assert replicated.topics == %{}
   end
 
   describe "a range whose end the recovery could not learn (#273)" do

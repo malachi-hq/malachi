@@ -619,7 +619,9 @@ defmodule Malachi.BrokerServerTest do
         end)
 
       assert_received {:sends, sends, segment_id}
-      assert length(Regex.scan(~r/roll of segment .*: fence sent to its primary/, log)) == 1
+      # counted by this test's own primary: the capture also holds what servers of other tests log meanwhile
+      sent_here = ~r/fence sent to its primary #{Regex.escape(inspect(primary))}/
+      assert length(Regex.scan(sent_here, log)) == 1
       assert log =~ "roll of segment #{inspect(segment_id)}: fence sent to its primary #{inspect(primary)}"
       assert log =~ "roll of segment #{inspect(segment_id)}: the fence answered 1 after #{sends} send(s)"
       # and what the cache holds once the seal is recorded

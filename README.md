@@ -1293,11 +1293,21 @@ error, never a crash.
 **Topic names**: an allowlist that is path-traversal safe (a topic name becomes an on-disk directory
 name): allowed characters `A-Z a-z 0-9 . _ -`, non-empty, and never `.` or `..`. Enforced
 deterministically in the control plane (`Malachi.Metadata`), so it holds identically on every replica.
+`create_topic` also refuses a new topic whose name is over 200 bytes, which leaves room in the directory
+name for the range and the segment; for one that exists it answers `already_exists`, as for any other, up to
+255 bytes. No topic can hold a record under a longer name, and it is refused without asking the control plane.
 
 ```
 valid:    orders   user.events   app-logs_v2   api.v1.payments
 invalid:  "my topic" (space)   api/v1/events (slash)   user:session (colon)   ""   .   ..
 ```
+
+**Names of users, groups and members**: 1 to 255 bytes of UTF-8 text with no control, format, line separator
+or paragraph separator character (spaces are fine). `create_user` answers `invalid_request` to any other, and
+`join_group` answers `invalid_group` or `invalid_member`. A group that already exists under another name goes
+on joining and committing under it; while a vnode split moves its topic, a join may answer `invalid_group`
+until the node has the new ring. In a path of the HTTP API a name is percent-encoded
+(`/users/billing%20team`).
 
 **Frame size**. The binary protocol rejects a frame whose declared length exceeds `:max_frame_size`
 (application config, default 16 MiB) **at the 4-byte length prefix**, before the body is buffered, so a

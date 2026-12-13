@@ -145,6 +145,8 @@ defmodule Malachi.TCPAcceptorPool do
       versions: versions,
       ciphers: :ssl.cipher_suites(:default, :"tlsv1.3") ++ :ssl.cipher_suites(:default, :"tlsv1.2"),
       secure_renegotiate: true,
+      # TLS 1.2 only, as 1.3 has no renegotiation: a client that wants new keys opens a new connection
+      client_renegotiation: false,
       reuse_sessions: true,
       honor_cipher_order: true
     ]

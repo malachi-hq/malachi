@@ -108,6 +108,15 @@ defmodule Malachi.Console.GroupsViewTest do
     assert GroupsView.unanswered_coordinators(fanout(answers)) == 3
   end
 
+  test "a group or a member whose name is not text renders as text, and the listing encodes" do
+    held = [coordinator("g" <> <<0xFF>>, 1, [member(<<0xFE>>, [{"orders", 1}])])]
+    gathered = %{fanout: fanout([{:a@h, %{groups: held, unanswered: 0}}]), metadata: Metadata.new()}
+    [group] = GroupsView.groups(gathered)
+
+    assert %{"group" => "g\uFFFD", "members" => [%{"member" => "\uFFFD"}]} = detail = GroupsView.render_detail(group)
+    assert {:ok, _json} = Jason.encode(detail)
+  end
+
   test "a range or member that is not the usual shape still renders" do
     held = [coordinator("odd", 1, [member({:pid, 1}, [:r0])])]
     gathered = %{fanout: fanout([{:a@h, %{groups: held, unanswered: 0}}]), metadata: Metadata.new()}

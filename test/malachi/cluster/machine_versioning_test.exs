@@ -66,10 +66,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # introduced `retention.segment_max_age_ms`, 7 where `Malachi.Metadata` made `{:set_segment_replicas, ...}`
         # a compare-and-swap on the expected replica set, 8 where `Malachi.Metadata` introduced the group
         # fence, 9 where `Malachi.Metadata` introduced the manual purge, 10 where `Malachi.Metadata`
-        # introduced the batch storage format, 11 where `Malachi.Metadata` introduced the legal hold, and 12
-        # where `Malachi.Cluster.Policy` introduced `retention.max_records`; each time the others moved with
-        # it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 12
+        # introduced the batch storage format, 11 where `Malachi.Metadata` introduced the legal hold, 12
+        # where `Malachi.Cluster.Policy` introduced `retention.max_records`, and 13 where `Malachi.Metadata`
+        # introduced the arc a vnode cedes in a split; each time the others moved with it, paying nothing but
+        # a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 13
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -243,6 +244,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       StreamData.tuple({StreamData.constant(:begin_migration), topic}),
       StreamData.tuple({StreamData.constant(:end_migration), topic}),
       StreamData.tuple({StreamData.constant(:extract_topic), topic}),
+      # Introduced at version 13: arcs that hold one topic, both, or neither, and one that is no arc.
+      StreamData.tuple(
+        {StreamData.member_of([:cede_arc, :reclaim_arc]),
+         StreamData.member_of([{0, 7, 8}, {3, 1, 8}, {1, 3, 8}, {2, 2, 8}, {0, 9, 8}, :not_an_arc])}
+      ),
       StreamData.tuple(
         {StreamData.constant(:commit_offset), StreamData.constant("g"), topic, StreamData.constant(%{})}
       ),

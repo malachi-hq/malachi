@@ -67,6 +67,16 @@ defmodule Malachi.WireTest do
       refute Wire.encode_record(nil_key) == Wire.encode_record(empty_key)
     end
 
+    test "a header's name and value are never nil: only the key may be" do
+      record = %Record{key: nil, value: "v", timestamp: 1, headers: [{"h", ""}], offset: nil}
+      assert {^record, ""} = Wire.decode_record(Wire.encode_record(record))
+
+      for header <- [{nil, "x"}, {"h", nil}, {nil, nil}] do
+        bytes = Wire.encode_record(%{record | headers: [{"ok", "1"}, header]})
+        assert_raise FunctionClauseError, fn -> Wire.decode_record(bytes) end
+      end
+    end
+
     test "carries arbitrary (non-UTF-8) value bytes" do
       record = %Record{key: "k", value: <<0, 255, 1, 254>>, timestamp: 1, headers: [], offset: nil}
       assert {%Record{value: <<0, 255, 1, 254>>}, ""} = Wire.decode_record(Wire.encode_record(record))
@@ -92,6 +102,42 @@ defmodule Malachi.WireTest do
 
     test "leave_group req round-trip" do
       assert Wire.decode_leave_group_req(Wire.encode_leave_group_req("t", "grp", "m1")) == {"t", "grp", "m1"}
+    end
+
+    test "a group request names its topic, group and member: none of them may be nil" do
+      position = %{range: 0, position: "token"}
+
+      for field <- [:topic, :group, :member] do
+        req =
+          Map.put(%{topic: "t", group: "g", member: "m", generation: 1, positions: [position]}, field, nil)
+
+        for {decode, payload} <- [
+              {&Wire.decode_join_group_req/1, Wire.encode_join_group_req(req)},
+              {&Wire.decode_group_heartbeat_req/1, Wire.encode_group_heartbeat_req(req)},
+              {&Wire.decode_commit_offsets_req/1, Wire.encode_commit_offsets_req(req)},
+              {&Wire.decode_leave_group_req/1, Wire.encode_leave_group_req(req.topic, req.group, req.member)}
+            ],
+            do: assert_raise(FunctionClauseError, fn -> decode.(payload) end)
+      end
+    end
+
+    test "a user is created, and a password changed, with a username and a password: neither may be nil" do
+      for {username, password} <- [{nil, "pass"}, {"user", nil}] do
+        create = Wire.encode_create_user_req(username, password, [:produce])
+        assert_raise FunctionClauseError, fn -> Wire.decode_create_user_req(create) end
+
+        change = Wire.encode_change_password_req(username, password)
+        assert_raise FunctionClauseError, fn -> Wire.decode_change_password_req(change) end
+      end
+    end
+
+    test "deleting a user and the ACL requests name a user: it may not be nil" do
+      for {decode, payload} <- [
+            {&Wire.decode_delete_user_req/1, Wire.encode_delete_user_req(nil)},
+            {&Wire.decode_acl_req/1, Wire.encode_acl_req(nil, :produce, "orders.*")},
+            {&Wire.decode_list_acls_req/1, Wire.encode_list_acls_req(nil)}
+          ],
+          do: assert_raise(FunctionClauseError, fn -> decode.(payload) end)
     end
 
     test "auth req/resp round-trip" do

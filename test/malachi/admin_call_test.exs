@@ -22,6 +22,18 @@ defmodule Malachi.AdminCallTest do
     end
   end
 
+  describe "name?/1" do
+    test "takes 1 to 255 bytes of text, spaces and accents included" do
+      for good <- ["a", "billing team", "cobrança", String.duplicate("a", 255)], do: assert(AdminCall.name?(good), good)
+      assert AdminCall.max_name_bytes() == 255
+    end
+
+    test "refuses what is empty, too long, not text or not a string" do
+      for bad <- ["", String.duplicate("a", 256), <<0xFF>>, "a\nb", "a\u202Eb", "a\u2028b", nil, 42, ["a"], %{}, :a],
+          do: refute(AdminCall.name?(bad), inspect(bad))
+    end
+  end
+
   describe "check_topic/1" do
     test "accepts a name the control plane accepts and refuses anything else" do
       assert AdminCall.check_topic("events") == :ok

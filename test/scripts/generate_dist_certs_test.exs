@@ -5,6 +5,8 @@ defmodule GenerateDistCertsTest do
   # the directory may let a reader mint another certificate the cluster trusts.
   use ExUnit.Case, async: true
 
+  alias Malachi.Test.DistOptions
+
   @moduletag :tmp_dir
 
   @script Path.expand("../../scripts/generate-dist-certs.sh", __DIR__)
@@ -50,20 +52,14 @@ defmodule GenerateDistCertsTest do
 
   test "the options file verifies both ways, under the given prefix", %{tmp_dir: dir} do
     assert {_out, 0} = run(dir, [{"DIST_CONF_PREFIX", "/dist"}])
-    {:ok, [conf]} = :file.consult(String.to_charlist(Path.join(dir, "dist_tls.conf")))
-
-    server = Keyword.fetch!(conf, :server)
-    client = Keyword.fetch!(conf, :client)
+    {server, client} = options = dir |> Path.join("dist_tls.conf") |> File.read!() |> DistOptions.parse()
+    DistOptions.assert_options(options)
 
     for side <- [server, client] do
       assert side[:certfile] == ~c"/dist/node.crt"
       assert side[:keyfile] == ~c"/dist/node.key"
       assert side[:cacertfile] == ~c"/dist/ca.crt"
-      assert side[:verify] == :verify_peer
-      assert side[:versions] == [:"tlsv1.3", :"tlsv1.2"]
     end
-
-    assert server[:fail_if_no_peer_cert] == true
   end
 
   test "names the files under the directory's own absolute path by default", %{tmp_dir: dir} do

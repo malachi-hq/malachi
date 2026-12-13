@@ -167,7 +167,7 @@ defmodule Malachi.BrokerServer do
   end
 
   @doc "Creates a topic (and its root range); returns `{:ok, root_range_id}` or an error."
-  @spec create_topic(GenServer.server(), Malachi.Metadata.topic_name(), pos_integer()) :: term()
+  @spec create_topic(GenServer.server(), Malachi.Metadata.topic_name(), non_neg_integer()) :: term()
   def create_topic(server, name, keyspace_bits),
     do: GenServer.call(server, {:create_topic, name, keyspace_bits})
 

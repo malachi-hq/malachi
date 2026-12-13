@@ -32,6 +32,13 @@ defmodule Malachi.AuthTest do
       assert {:error, :invalid_password} = Malachi.Auth.verify_credentials("admin", "wrongpass")
       assert {:error, :user_not_found} = Malachi.Auth.verify_credentials("nonexistent", "pass")
     end
+
+    test "a password that is absent or not text is a wrong one" do
+      for password <- [nil, 42, %{}, ["admin123"]] do
+        assert {:error, :invalid_password} = Malachi.Auth.verify_credentials("admin", password), inspect(password)
+        assert {:error, :user_not_found} = Malachi.Auth.verify_credentials("nonexistent", password), inspect(password)
+      end
+    end
   end
 
   describe "authenticate/2" do
@@ -118,6 +125,37 @@ defmodule Malachi.AuthTest do
       username = "duplicate_#{:rand.uniform(10000)}"
       assert :ok = Malachi.Auth.add_user(username, "pass1", [:produce])
       assert {:error, :user_exists} = Malachi.Auth.add_user(username, "pass2", [:consume])
+    end
+
+    test "a username that is not a name, or a password that is not a string, creates nobody" do
+      auth = Process.whereis(Malachi.Auth)
+      before = Enum.sort(Malachi.Auth.list_users())
+
+      for {username, password} <- [
+            {nil, "pass"},
+            {"", "pass"},
+            {<<0xFF>>, "pass"},
+            {"a\nb", "pass"},
+            {"u", nil},
+            {"u", 1}
+          ] do
+        assert Malachi.Auth.add_user(username, password, [:produce]) == {:error, :invalid_request}
+      end
+
+      for {username, password} <- [{nil, "pass"}, {"app", nil}, {"app", 1}] do
+        assert Malachi.Auth.change_password(username, password) == {:error, :invalid_request}
+      end
+
+      assert Enum.sort(Malachi.Auth.list_users()) == before
+      assert Process.whereis(Malachi.Auth) == auth
+    end
+
+    test "an ACL pattern that is not text is granted to nobody" do
+      for pattern <- ["", <<0xFF>>, "a\nb", nil] do
+        assert Malachi.Auth.grant_acl("acl_pattern_user", :produce, pattern) == {:error, :invalid_acl}
+      end
+
+      assert Malachi.Auth.list_acls("acl_pattern_user") == []
     end
 
     test "creates user with custom permissions" do

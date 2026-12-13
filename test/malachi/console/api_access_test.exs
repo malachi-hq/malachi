@@ -111,6 +111,43 @@ defmodule Malachi.Console.ApiAccessTest do
     assert %{status: 400} = get("/api/v1/lockouts?page_token=" <> b64.("v1.lockouts.0." <> b64.("only")), token)
   end
 
+  test "a username that is not text is listed as text, among sessions and lockouts", %{token: token} do
+    username = <<0x00, 0xFF>> <> "locked_#{System.unique_integer([:positive])}"
+    shown = String.replace_invalid(username)
+
+    for name <- [username, "locked_after_#{System.unique_integer([:positive])}"] do
+      on_exit(fn -> LockoutManager.unlock_account(name) end)
+      for _attempt <- 1..10, do: LockoutManager.record_failed_attempt(name, "10.1.2.5")
+      assert eventually(fn -> match?({:locked, _ms}, LockoutManager.locked?(name, "10.1.2.5")) end)
+    end
+
+    Sampler.clear()
+
+    assert %{status: 200, json: body} = get("/api/v1/lockouts?page_size=1000", token)
+    assert shown in Enum.map(body["lockouts"], & &1["username"])
+
+    # its page token carries the stored name, so the walk goes past it
+    assert %{status: 200, json: first} = get("/api/v1/lockouts?page_size=1", token)
+    assert [%{"username" => ^shown}] = first["lockouts"]
+    next_page = "/api/v1/lockouts?page_size=1&page_token=" <> first["next_page_token"]
+    assert %{status: 200, json: %{"lockouts" => [%{"username" => second}]}} = get(next_page, token)
+    assert second != shown
+
+    session = %{
+      session: "d",
+      node: "n",
+      username: <<0xFF>>,
+      ip: "10.0.0.1",
+      ip_binding_disabled: false,
+      created_at: 1,
+      last_activity: 1,
+      expires_at: 1
+    }
+
+    assert %{"username" => "\uFFFD"} = AccessView.render_session(session)
+    assert %{"username" => nil} = AccessView.render_session(%{session | username: nil})
+  end
+
   defp eventually(check, attempts \\ 100) do
     cond do
       check.() ->

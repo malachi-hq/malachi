@@ -17,7 +17,7 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       tick_ms: 3_600_000
     ]
 
-    child = base ++ Keyword.take(opts, [:owns_fun, :open_fun])
+    child = base ++ Keyword.take(opts, [:owns_fun, :open_fun, :known_fun])
     coord = start_supervised!({GroupCoordinator, child})
 
     %{coord: coord, clock: clock, ranges: ranges}
@@ -41,114 +41,114 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
 
   test "a lone member is assigned all ranges at generation 1" do
     %{coord: c} = start(ranges: [:r0, :r1])
-    assert {:ok, %{generation: 1, ranges: ranges}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+    assert {:ok, %{generation: 1, ranges: ranges}} = GroupCoordinator.join_group(c, "g", "t", "m1")
     assert Enum.sort(ranges) == [:r0, :r1]
   end
 
   test "two members partition the ranges (disjoint, complete) and the generation advances" do
     %{coord: c} = start(ranges: [:r0, :r1, :r2, :r3])
-    {:ok, %{generation: g1, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-    {:ok, %{generation: g2, ranges: m2}} = GroupCoordinator.join_group(c, "g", "t", :m2)
+    {:ok, %{generation: g1, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+    {:ok, %{generation: g2, ranges: m2}} = GroupCoordinator.join_group(c, "g", "t", "m2")
     assert g2 > g1
 
-    {:ok, %{generation: ^g2, ranges: m1}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    {:ok, %{generation: ^g2, ranges: m1}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
     assert Enum.sort(m1 ++ m2) == [:r0, :r1, :r2, :r3]
     assert m1 -- m2 == m1
   end
 
   test "leave gives the ranges back to the survivor and advances the generation" do
     %{coord: c} = start(ranges: [:r0, :r1])
-    {:ok, %{generation: _, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-    {:ok, %{generation: g2, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", :m2)
+    {:ok, %{generation: _, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+    {:ok, %{generation: g2, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", "m2")
 
-    :ok = GroupCoordinator.leave(c, "g", "t", :m2)
+    :ok = GroupCoordinator.leave(c, "g", "t", "m2")
 
-    {:ok, %{generation: g3, ranges: ranges}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    {:ok, %{generation: g3, ranges: ranges}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
     assert g3 > g2
     assert Enum.sort(ranges) == [:r0, :r1]
   end
 
   test "a member silent past the session window is evicted on reconcile and must rejoin" do
     %{coord: c, clock: clock} = start(ranges: [:r0, :r1], session_ms: 100)
-    GroupCoordinator.join_group(c, "g", "t", :m1)
-    GroupCoordinator.join_group(c, "g", "t", :m2)
+    GroupCoordinator.join_group(c, "g", "t", "m1")
+    GroupCoordinator.join_group(c, "g", "t", "m2")
 
     set_clock(clock, 50)
-    GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
     # cutoff = 120 - 100 = 20: m2 (hb 0) is evicted, m1 (hb 50) survives
     set_clock(clock, 120)
     :ok = GroupCoordinator.reconcile_now(c)
 
-    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "g", "t", :m2)
-    {:ok, %{generation: _, ranges: ranges}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "g", "t", "m2")
+    {:ok, %{generation: _, ranges: ranges}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
     assert Enum.sort(ranges) == [:r0, :r1]
   end
 
   test "a group with no members is dropped" do
     %{coord: c} = start(ranges: [:r0])
-    GroupCoordinator.join_group(c, "g", "t", :m1)
-    :ok = GroupCoordinator.leave(c, "g", "t", :m1)
-    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    GroupCoordinator.join_group(c, "g", "t", "m1")
+    :ok = GroupCoordinator.leave(c, "g", "t", "m1")
+    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
   end
 
   test "a change in the topic's ranges rebalances on reconcile" do
     %{coord: c, ranges: ranges} = start(ranges: [:r0])
-    {:ok, %{generation: g1, ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+    {:ok, %{generation: g1, ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
     set_ranges(ranges, [:r0, :r1, :r2])
     :ok = GroupCoordinator.reconcile_now(c)
 
-    {:ok, %{generation: g2, ranges: rs}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    {:ok, %{generation: g2, ranges: rs}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
     assert g2 > g1
     assert Enum.sort(rs) == [:r0, :r1, :r2]
   end
 
   test "reconcile is idempotent: no membership or range change leaves the generation put" do
     %{coord: c} = start(ranges: [:r0])
-    {:ok, %{generation: g1, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+    {:ok, %{generation: g1, ranges: _}} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
     :ok = GroupCoordinator.reconcile_now(c)
 
-    {:ok, %{generation: g2, ranges: _}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    {:ok, %{generation: g2, ranges: _}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
     assert g2 == g1
   end
 
   test "heartbeat for an unknown group or member is rejected" do
     %{coord: c} = start()
-    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "nope", "t", :m1)
+    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "nope", "t", "m1")
   end
 
   test "a member that had been evicted joins again and is handed its ranges" do
     %{coord: c, clock: clock} = start(ranges: [:r0], session_ms: 100)
-    {:ok, _} = GroupCoordinator.join_group(c, "g", "t", :m1)
+    {:ok, _} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
     set_clock(clock, 200)
     :ok = GroupCoordinator.reconcile_now(c)
-    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+    assert {:error, :unknown_member} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
-    assert {:ok, %{ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+    assert {:ok, %{ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", "m1")
   end
 
   describe "ownership guard (owns_fun)" do
     test "a join and a heartbeat are rejected with :not_owner when this node does not own the topic" do
       %{coord: c} = start(ranges: [:r0, :r1], owns_fun: fn _topic -> false end)
-      assert {:error, :not_owner} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      assert {:error, :not_owner} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      assert {:error, :not_owner} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      assert {:error, :not_owner} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
     end
 
     test "a rejected join registers no member (no phantom assignment)" do
       %{coord: c} = start(ranges: [:r0, :r1], owns_fun: fn _topic -> false end)
-      assert {:error, :not_owner} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      assert {:error, :not_owner} = GroupCoordinator.join_group(c, "g", "t", "m1")
       # the group must not exist: no member rather than a stale registration
       assert assigned(c, "g", "t") == %{}
     end
 
     test "owns_fun is consulted per topic, so a node can own some topics and reject others" do
       %{coord: c} = start(ranges: [:r0, :r1], owns_fun: fn topic -> topic == "mine" end)
-      assert {:ok, %{generation: 1, ranges: ranges}} = GroupCoordinator.join_group(c, "g", "mine", :m1)
+      assert {:ok, %{generation: 1, ranges: ranges}} = GroupCoordinator.join_group(c, "g", "mine", "m1")
       assert Enum.sort(ranges) == [:r0, :r1]
-      assert {:error, :not_owner} = GroupCoordinator.join_group(c, "g", "theirs", :m1)
+      assert {:error, :not_owner} = GroupCoordinator.join_group(c, "g", "theirs", "m1")
     end
   end
 
@@ -173,12 +173,12 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       gen2 = gen(7, 2)
 
       assert {:ok, %{generation: ^gen1, session_ms: 250, ranges: [_, _]}} =
-               GroupCoordinator.join_group(c, "g", "t", :m1)
+               GroupCoordinator.join_group(c, "g", "t", "m1")
 
-      assert {:ok, %{generation: ^gen2, ranges: [mine]}} = GroupCoordinator.join_group(c, "g", "t", :m2)
-      assert {:ok, %{generation: ^gen2, ranges: [theirs]}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      assert {:ok, %{generation: ^gen2, ranges: [mine]}} = GroupCoordinator.join_group(c, "g", "t", "m2")
+      assert {:ok, %{generation: ^gen2, ranges: [theirs]}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
       assert Enum.sort([mine, theirs]) == [:r0, :r1]
-      assert GroupCoordinator.heartbeat_group(c, "g", "t", :ghost) == {:error, :unknown_member}
+      assert GroupCoordinator.heartbeat_group(c, "g", "t", "ghost") == {:error, :unknown_member}
     end
 
     test "the epoch is opened once per group" do
@@ -186,14 +186,14 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       %{coord: c} = start(ranges: [:r0], open_fun: open_fun)
 
       gen1 = gen(1, 1)
-      assert {:ok, %{generation: ^gen1}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      assert {:ok, %{generation: ^gen1}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
-      assert :ok = GroupCoordinator.validate_commit(c, "g", "t", :m1, gen1, [:r0])
+      assert {:ok, %{generation: ^gen1}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      assert {:ok, %{generation: ^gen1}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
+      assert :ok = GroupCoordinator.validate_commit(c, "g", "t", "m1", gen1, [:r0])
       assert Agent.get(opened, & &1) == 1
 
       # another group opens its own
       gen2 = gen(2, 1)
-      assert {:ok, %{generation: ^gen2}} = GroupCoordinator.join_group(c, "other", "t", :m1)
+      assert {:ok, %{generation: ^gen2}} = GroupCoordinator.join_group(c, "other", "t", "m1")
       assert Agent.get(opened, & &1) == 2
     end
 
@@ -208,11 +208,11 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       end
 
       %{coord: c} = start(ranges: [:r0], open_fun: open_fun)
-      assert GroupCoordinator.join_group(c, "g", "t", :m1) == {:error, :unsupported}
-      assert GroupCoordinator.join_group(c, "g", "t", :m1) == {:error, :timeout}
-      assert GroupCoordinator.join_group(c, "g", "t", :m1) == {:error, {:open_group, :garbage}}
+      assert GroupCoordinator.join_group(c, "g", "t", "m1") == {:error, :unsupported}
+      assert GroupCoordinator.join_group(c, "g", "t", "m1") == {:error, :timeout}
+      assert GroupCoordinator.join_group(c, "g", "t", "m1") == {:error, {:open_group, :garbage}}
       gen = gen(4, 1)
-      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", "m1")
     end
 
     test "an opening runs beside the coordinator: other groups are served meanwhile, and one opening serves every call waiting" do
@@ -226,12 +226,12 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       end
 
       %{coord: c} = start(ranges: [:r0, :r1], open_fun: open_fun)
-      first = Task.async(fn -> GroupCoordinator.join_group(c, "slow", "t", :m1) end)
+      first = Task.async(fn -> GroupCoordinator.join_group(c, "slow", "t", "m1") end)
       assert_receive {:opening, opener}
-      second = Task.async(fn -> GroupCoordinator.join_group(c, "slow", "t", :m2) end)
+      second = Task.async(fn -> GroupCoordinator.join_group(c, "slow", "t", "m2") end)
 
       # the coordinator answers another group while the opening is under way
-      assert GroupCoordinator.heartbeat_group(c, "other", "t", :m1) == {:error, :unknown_member}
+      assert GroupCoordinator.heartbeat_group(c, "other", "t", "m1") == {:error, :unknown_member}
       refute Task.yield(first, 50)
 
       send(opener, :go)
@@ -255,12 +255,12 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       {:ok, c} =
         GroupCoordinator.start_link(ranges_fun: fn _topic -> [:r0] end, open_fun: open_fun, open_deadline_ms: 50)
 
-      assert GroupCoordinator.join_group(c, "g", "t", :m1) == {:error, :timeout}
+      assert GroupCoordinator.join_group(c, "g", "t", "m1") == {:error, :timeout}
       # nothing changed: the member was not registered
       assert assigned(c, "g", "t") == %{}
 
       gen = gen(2, 1)
-      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", "m1")
       GenServer.stop(c)
     end
 
@@ -276,38 +276,76 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       end
 
       %{coord: c} = start(ranges: [:r0, :r1], open_fun: open_fun)
-      assert {:ok, %{ranges: [_, _]}} = GroupCoordinator.join_group(c, "g", "t", :old)
+      assert {:ok, %{ranges: [_, _]}} = GroupCoordinator.join_group(c, "g", "t", "old")
       :ok = GroupCoordinator.drop_epoch(c, "g", "t", 1)
 
-      for new <- [:n1, :n2, :n3] do
+      for new <- ["n1", "n2", "n3"] do
         assert GroupCoordinator.join_group(c, "g", "t", new) == {:error, :unsupported}
       end
 
-      assert assigned(c, "g", "t") == %{old: [:r0, :r1]}
+      assert assigned(c, "g", "t") == %{"old" => [:r0, :r1]}
+    end
+
+    test "a new group and a member take a name, and a refused join opens nothing and registers no one" do
+      {opened, open_fun} = epochs()
+      %{coord: c} = start(ranges: [:r0], open_fun: open_fun)
+
+      for bad <- ["", <<0xFF>>, "a\nb", String.duplicate("g", 256), nil] do
+        assert GroupCoordinator.join_group(c, bad, "t", "m1") == {:error, :invalid_group}
+        assert GroupCoordinator.join_group(c, "g", "t", bad) == {:error, :invalid_member}
+        assert assigned(c, bad, "t") == %{}
+      end
+
+      assert assigned(c, "g", "t") == %{}
+      assert Agent.get(opened, & &1) == 0
+    end
+
+    test "a group the control plane knows joins under the name it has, and only a name is not asked about" do
+      parent = self()
+
+      known_fun = fn group, topic ->
+        send(parent, {:asked, group, topic})
+        if topic == "down", do: {:error, :metadata_unavailable}, else: {:ok, group == "old\tname"}
+      end
+
+      %{coord: c} = start(ranges: [:r0], known_fun: known_fun)
+
+      assert {:ok, %{generation: generation, ranges: [:r0]}} = GroupCoordinator.join_group(c, "old\tname", "t", "m1")
+      assert_received {:asked, "old\tname", "t"}
+      assert {:ok, _} = GroupCoordinator.heartbeat_group(c, "old\tname", "t", "m1")
+      assert GroupCoordinator.validate_commit(c, "old\tname", "t", "m1", generation, [:r0]) == :ok
+
+      assert GroupCoordinator.join_group(c, "new\tname", "t", "m1") == {:error, :invalid_group}
+      assert_received {:asked, "new\tname", "t"}
+      assert GroupCoordinator.join_group(c, "old\tname", "down", "m1") == {:error, :metadata_unavailable}
+      assert_received {:asked, "old\tname", "down"}
+
+      assert {:ok, _} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      refute_received {:asked, _group, _topic}
     end
 
     test "a member the coordinator does not know opens nothing" do
       {opened, open_fun} = epochs()
       %{coord: c} = start(ranges: [:r0], open_fun: open_fun)
 
-      assert GroupCoordinator.heartbeat_group(c, "none", "t", :ghost) == {:error, :unknown_member}
-      assert GroupCoordinator.validate_commit(c, "none", "t", :ghost, 1, []) == {:error, :unknown_member}
+      assert GroupCoordinator.heartbeat_group(c, "none", "t", "ghost") == {:error, :unknown_member}
+      assert GroupCoordinator.validate_commit(c, "none", "t", "ghost", 1, []) == {:error, :unknown_member}
       assert Agent.get(opened, & &1) == 0
     end
 
     test "a dropped epoch is opened again above it, and only the epoch held is dropped" do
       {_opened, open_fun} = epochs()
       %{coord: c} = start(ranges: [:r0], open_fun: open_fun)
-      {:ok, %{generation: first}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      {:ok, %{generation: first}} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
       :ok = GroupCoordinator.drop_epoch(c, "g", "t", 7)
-      assert {:ok, %{generation: ^first}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      assert {:ok, %{generation: ^first}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
       :ok = GroupCoordinator.drop_epoch(c, "g", "t", 1)
       second = gen(2, 1)
-      assert {:ok, %{generation: ^second}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, first, [:r0]) == {:error, :stale_generation}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, second, [:r0]) == :ok
+      assert {:ok, %{generation: ^second}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", first, [:r0]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", second, [:r0]) == :ok
     end
 
     test "ownership is asked again for the calls that waited for an opening" do
@@ -320,7 +358,7 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       end
 
       %{coord: c} = start(ranges: [:r0], owns_fun: owns_fun, open_fun: open_fun)
-      waiting = Task.async(fn -> GroupCoordinator.join_group(c, "g", "t", :m1) end)
+      waiting = Task.async(fn -> GroupCoordinator.join_group(c, "g", "t", "m1") end)
       assert_receive {:opening, opener}
 
       # leadership moves while the opening is under way
@@ -334,23 +372,23 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
     test "a group whose last member is evicted drops its epoch with it" do
       {_opened, open_fun} = epochs()
       %{coord: c, clock: clock} = start(ranges: [:r0], session_ms: 100, open_fun: open_fun)
-      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
       set_clock(clock, 500)
       :ok = GroupCoordinator.reconcile_now(c)
 
       gen = gen(2, 1)
-      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", "m1")
     end
 
     test "a group that loses its last member drops its epoch with it" do
       {_opened, open_fun} = epochs()
       %{coord: c} = start(ranges: [:r0], open_fun: open_fun)
-      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      :ok = GroupCoordinator.leave(c, "g", "t", :m1)
+      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      :ok = GroupCoordinator.leave(c, "g", "t", "m1")
 
       gen = gen(2, 1)
-      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      assert {:ok, %{generation: ^gen}} = GroupCoordinator.join_group(c, "g", "t", "m1")
     end
 
     test "a coordinator that starts again opens the next epoch, so a generation from before is stale" do
@@ -358,15 +396,15 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
       opts = [ranges_fun: fn _topic -> [:r0] end, tick_ms: 3_600_000, open_fun: open_fun]
 
       {:ok, before} = GroupCoordinator.start_link(opts)
-      {:ok, %{generation: old}} = GroupCoordinator.join_group(before, "g", "t", :m1)
+      {:ok, %{generation: old}} = GroupCoordinator.join_group(before, "g", "t", "m1")
       GenServer.stop(before)
 
       {:ok, again} = GroupCoordinator.start_link(opts)
-      {:ok, %{generation: new}} = GroupCoordinator.join_group(again, "g", "t", :m1)
+      {:ok, %{generation: new}} = GroupCoordinator.join_group(again, "g", "t", "m1")
       # the count starts over at 1 in both, so only the epoch tells them apart, and it only grows
       assert Bitwise.band(old, 0xFFFFFFFF) == Bitwise.band(new, 0xFFFFFFFF)
       assert new > old
-      assert GroupCoordinator.validate_commit(again, "g", "t", :m1, old, [:r0]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(again, "g", "t", "m1", old, [:r0]) == {:error, :stale_generation}
       GenServer.stop(again)
     end
   end
@@ -374,103 +412,103 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
   describe "validate_commit" do
     test "a member of the current generation may commit its own ranges, and none at all" do
       %{coord: c} = start(ranges: [:r0, :r1])
-      {:ok, %{generation: generation, ranges: ranges}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, ranges) == :ok
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, []) == :ok
+      {:ok, %{generation: generation, ranges: ranges}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, ranges) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, []) == :ok
     end
 
     test "a rebalance that leaves a member's range with it does not fence the member's older generation" do
-      # :m2 takes no range of [:r0] (HRW), yet its joining bumps the generation
+      # "m2" takes no range of [:r0] (HRW), yet its joining bumps the generation
       %{coord: c} = start(ranges: [:r0])
-      {:ok, %{generation: old, ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      idle = Enum.find(for(i <- 2..50, do: :"m#{i}"), &(Assignment.assign([:r0], [:m1, &1])[&1] == []))
+      {:ok, %{generation: old, ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      idle = Enum.find(for(i <- 2..50, do: "m#{i}"), &(Assignment.assign([:r0], ["m1", &1])[&1] == []))
       {:ok, %{generation: new, ranges: []}} = GroupCoordinator.join_group(c, "g", "t", idle)
       assert new > old
 
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, old, [:r0]) == :ok
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, new, [:r0]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", old, [:r0]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", new, [:r0]) == :ok
     end
 
     test "a range handed to the member after the generation it commits at is stale" do
       %{coord: c, ranges: ranges} = start(ranges: [:r0])
-      {:ok, %{generation: old, ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      {:ok, %{generation: old, ranges: [:r0]}} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
-      # a new range appears and goes to :m1 at the next generation
+      # a new range appears and goes to "m1" at the next generation
       set_ranges(ranges, [:r0, :r1])
       :ok = GroupCoordinator.reconcile_now(c)
-      {:ok, %{generation: new, ranges: [:r0, :r1]}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      {:ok, %{generation: new, ranges: [:r0, :r1]}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, old, [:r1]) == {:error, :stale_generation}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, old, [:r0]) == :ok
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, new, [:r0, :r1]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", old, [:r1]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", old, [:r0]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", new, [:r0, :r1]) == :ok
     end
 
     test "a range that left the member and came back counts from its return" do
       %{coord: c} = start(ranges: [:r0, :r1])
-      {:ok, %{generation: first}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      {:ok, %{ranges: [taken]}} = GroupCoordinator.join_group(c, "g", "t", :m2)
-      :ok = GroupCoordinator.leave(c, "g", "t", :m2)
-      {:ok, %{generation: back}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      {:ok, %{generation: first}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      {:ok, %{ranges: [taken]}} = GroupCoordinator.join_group(c, "g", "t", "m2")
+      :ok = GroupCoordinator.leave(c, "g", "t", "m2")
+      {:ok, %{generation: back}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, first, [taken]) == {:error, :stale_generation}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, back, [taken]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", first, [taken]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", back, [taken]) == :ok
     end
 
     test "a generation past the group's count, or of another epoch, is stale" do
       %{coord: c} = start(ranges: [:r0], open_fun: fn _group, _topic -> {:ok, 3} end)
-      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation + 1, [:r0]) == {:error, :stale_generation}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, gen(2, 1), [:r0]) == {:error, :stale_generation}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, gen(4, 1), [:r0]) == {:error, :stale_generation}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, [:r0]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation + 1, [:r0]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", gen(2, 1), [:r0]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", gen(4, 1), [:r0]) == {:error, :stale_generation}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, [:r0]) == :ok
     end
 
     test "a range that is not the member's refuses the whole commit, also one the topic does not have" do
       %{coord: c} = start(ranges: [:r0, :r1])
-      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      {:ok, %{generation: generation, ranges: [theirs]}} = GroupCoordinator.join_group(c, "g", "t", :m2)
-      {:ok, %{ranges: [mine]}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      {:ok, %{generation: generation, ranges: [theirs]}} = GroupCoordinator.join_group(c, "g", "t", "m2")
+      {:ok, %{ranges: [mine]}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, [mine, theirs]) == {:error, :not_assigned}
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, [:r9]) == {:error, :not_assigned}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, [mine, theirs]) == {:error, :not_assigned}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, [:r9]) == {:error, :not_assigned}
     end
 
     test "a member unknown to the group, or a group that does not exist, cannot commit" do
       %{coord: c} = start(ranges: [:r0])
-      assert GroupCoordinator.validate_commit(c, "none", "t", :m1, 1, []) == {:error, :unknown_member}
-      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      assert GroupCoordinator.validate_commit(c, "g", "t", :ghost, generation, []) == {:error, :unknown_member}
+      assert GroupCoordinator.validate_commit(c, "none", "t", "m1", 1, []) == {:error, :unknown_member}
+      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      assert GroupCoordinator.validate_commit(c, "g", "t", "ghost", generation, []) == {:error, :unknown_member}
     end
 
     test "a coordinator that no longer owns the topic refuses commits and heartbeats, as it refuses joins" do
       {owns, owns_fun} = owns_agent()
       %{coord: c} = start(ranges: [:r0], owns_fun: owns_fun)
-      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", "m1")
 
       Agent.update(owns, fn _ -> false end)
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, [:r0]) == {:error, :not_owner}
-      assert GroupCoordinator.heartbeat_group(c, "g", "t", :m1) == {:error, :not_owner}
-      assert GroupCoordinator.join_group(c, "g", "t", :m1) == {:error, :not_owner}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, [:r0]) == {:error, :not_owner}
+      assert GroupCoordinator.heartbeat_group(c, "g", "t", "m1") == {:error, :not_owner}
+      assert GroupCoordinator.join_group(c, "g", "t", "m1") == {:error, :not_owner}
 
       Agent.update(owns, fn _ -> true end)
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, [:r0]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, [:r0]) == :ok
     end
 
     test "a commit keeps a member alive as a heartbeat does; a refused one does not" do
       %{coord: c, clock: clock} = start(ranges: [:r0, :r1], session_ms: 100)
-      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", :m1)
-      {:ok, %{generation: generation, ranges: [theirs]}} = GroupCoordinator.join_group(c, "g", "t", :m2)
-      {:ok, %{ranges: [mine]}} = GroupCoordinator.heartbeat_group(c, "g", "t", :m1)
+      {:ok, _} = GroupCoordinator.join_group(c, "g", "t", "m1")
+      {:ok, %{generation: generation, ranges: [theirs]}} = GroupCoordinator.join_group(c, "g", "t", "m2")
+      {:ok, %{ranges: [mine]}} = GroupCoordinator.heartbeat_group(c, "g", "t", "m1")
 
       set_clock(clock, 80)
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m1, generation, [mine]) == :ok
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m1", generation, [mine]) == :ok
       # m2 names m1's range, which refreshes nothing
-      assert GroupCoordinator.validate_commit(c, "g", "t", :m2, generation, [theirs, mine]) == {:error, :not_assigned}
+      assert GroupCoordinator.validate_commit(c, "g", "t", "m2", generation, [theirs, mine]) == {:error, :not_assigned}
 
       set_clock(clock, 150)
       :ok = GroupCoordinator.reconcile_now(c)
-      assert Map.keys(assigned(c, "g", "t")) == [:m1]
+      assert Map.keys(assigned(c, "g", "t")) == ["m1"]
     end
   end
 
@@ -496,23 +534,23 @@ defmodule Malachi.Consumer.GroupCoordinatorTest do
   describe "describe/2" do
     test "lists each group's members, how long each has been silent, their ranges and the generation" do
       %{coord: c, clock: clock} = start(ranges: [:r0, :r1], open_fun: fn _group, _topic -> {:ok, 3} end)
-      {:ok, %{generation: _}} = GroupCoordinator.join_group(c, "g", "t", :m1)
+      {:ok, %{generation: _}} = GroupCoordinator.join_group(c, "g", "t", "m1")
       set_clock(clock, 40)
-      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", :m2)
+      {:ok, %{generation: generation}} = GroupCoordinator.join_group(c, "g", "t", "m2")
       set_clock(clock, 70)
 
       assert [%{group: "g", topic: "t", generation: ^generation, members: [m1, m2]}] = GroupCoordinator.describe(c)
       assert generation == Bitwise.bsl(3, 32) + 2
-      assert %{member: :m1, idle_ms: 70} = m1
-      assert %{member: :m2, idle_ms: 30} = m2
+      assert %{member: "m1", idle_ms: 70} = m1
+      assert %{member: "m2", idle_ms: 30} = m2
       assert Enum.sort(m1.ranges ++ m2.ranges) == [:r0, :r1]
     end
 
     test "is sorted by group then topic, and changes nothing" do
       %{coord: c} = start(ranges: [:r0])
-      {:ok, _} = GroupCoordinator.join_group(c, "b", "t", :m)
-      {:ok, _} = GroupCoordinator.join_group(c, "a", "u", :m)
-      {:ok, _} = GroupCoordinator.join_group(c, "a", "t", :m)
+      {:ok, _} = GroupCoordinator.join_group(c, "b", "t", "m")
+      {:ok, _} = GroupCoordinator.join_group(c, "a", "u", "m")
+      {:ok, _} = GroupCoordinator.join_group(c, "a", "t", "m")
       before = :sys.get_state(c)
 
       assert Enum.map(GroupCoordinator.describe(c), &{&1.group, &1.topic}) == [{"a", "t"}, {"a", "u"}, {"b", "t"}]

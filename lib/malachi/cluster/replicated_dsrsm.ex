@@ -19,19 +19,23 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   Each vnode's cluster can span several nodes (`add_vnode/4`), so a vnode survives losing a member:
   HA per vnode. `split_vnode/4` grows the ring at runtime, migrating the displaced topics' metadata
-  between the source and new Raft groups (the dynamically-sharded part); fencing concurrent writes to a
-  migrating topic (zero-window cutover) is a later step.
+  between the source and new Raft groups (the dynamically-sharded part). The source cedes the new vnode's
+  arc first, and from then on refuses a command on a topic of that arc it does not hold.
   """
+
+  require Logger
 
   alias Malachi.Cluster.BoundedFanout
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
+  alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeLocation
   alias Malachi.Cluster.VnodeMember
   alias Malachi.Cluster.VnodeRegistrations
+  alias Malachi.I18n
   alias Malachi.Metadata
 
   @type vnode_id :: atom()
@@ -49,7 +53,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   @typedoc """
   Where a split stopped because its lease ran out: `:start` (before the new vnode's cluster was started),
-  `{:read, vnode_id}`, `{:fence, topic}`, `{:insert, topic}` and `{:extract, topic}` on the way forward,
+  `{:read, vnode_id}`, `{:cede, vnode_id}`, `{:fence, topic}`, `{:insert, topic}` and `{:extract, topic}` on the way forward,
   and `{:roll_back, step}` for any step of a rollback.
   """
   @type lease_step :: term()
@@ -107,14 +111,18 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   @doc """
   Splits the ring by adding a vnode at `token` (a new ra cluster on `nodes`) and **migrating** every topic
   that now routes to it out of its current vnode. Vnode split over real Raft (the NorthGuard model: spawn
-  a new group and break off that half of the state). Each displaced topic is **fenced** on the source first
+  a new group and break off that half of the state). The vnode the new one takes its arc from **cedes** it
+  first (`:cede_arc`), so a topic of the arc is neither created there nor written there once it has left, by a
+  node still routing by the old ring: that node is answered `{:error, :migrating}` until it has the new one.
+  A vnode whose machine version is below that command's (an upgrade not finalized) refuses it, and the split
+  goes on without it, with a warning. Each displaced topic is then **fenced** on the source first
   (`:begin_migration`, so a concurrent write is rejected and cannot race the copy, seal-first), then
   **copy-first**: `insert_topic` into the new vnode, then `extract_topic` from the source (which lifts the
   fence), so no single failure loses a topic (a crash after the insert leaves a harmless duplicate the new
   ring routes past). Returns the grown state on full success; propagates a ring/start error, or
-  `{:error, {:fence | :migrate, topic, reason}}` on failure: a partial split leaves its remaining fences up
-  (writes to those topics stay blocked) for the caller/coordinator to reconcile. A topic *created* mid-split
-  that routes to the new vnode is not caught here (create is not fenced); today's caller quiesces the split.
+  `{:error, {:fence | :migrate, topic, reason}}` or `{:error, {:cede, {vnode_id, arc}, reason}}` on failure: a
+  partial split leaves its remaining fences up (writes to those topics stay blocked) for the
+  caller/coordinator to reconcile.
 
   ## Bounded by the lease
 
@@ -136,7 +144,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   both cases the split must be left for a reconcile to complete forward, not reported undone. A topic
   moved back is fenced on its source before it is extracted from the new vnode (its insert is only sent
   while both still fit), and a topic that may still be on the new vnode keeps its source's fence, so a
-  source copy that a reconcile will merge over never takes writes in between. A complete rollback
+  source copy that a reconcile will merge over never takes writes in between. The arc goes back to the source
+  last, once nothing of it can be on the new vnode. A complete rollback
   deletes the emptied new vnode's cluster under the same rule, so a later split with the same id starts
   it afresh; without the time to, it is `{:error, {:lost_lease, {:roll_back, :delete}}}`.
 
@@ -290,7 +299,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     # (a move-back that failed, or an unreachable vnode) would lose them
     # Without the forward pass's context any topic may have reached the new vnode, so when it does not
     # answer every fence stays up.
-    case roll_back(state, new_server_id, &VnodeMember.no_budget/0, %{uncertain: :all, unread: nil}) do
+    case roll_back(state, new_server_id, &VnodeMember.no_budget/0, %{uncertain: :all, unread: nil, ceding: []}) do
       {:ok, :complete} ->
         # Best-effort cleanup of the now-empty orphan cluster; the rollback itself already succeeded.
         _ = MetadataServer.delete(new_server_id)
@@ -384,7 +393,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   of everyone's metadata is NorthGuard's shape: the only global state is which vnodes exist, and a
   vnode's leader answers for the metadata it owns (the meetup transcript, 502-508 and 609-613). Only the
   owners can make an id known; the wider question below can only keep an id, and it departs from that
-  shape for a reason `docs/ARCHITECTURE.md` records ("a vnode accepts metadata outside its arc").
+  shape for a reason `docs/ARCHITECTURE.md` records ("a vnode refuses the arc it gave away").
 
   Malachi co-locates a topic's ranges and segments on the topic's vnode, while NorthGuard routes a
   range by the hash of the range itself (520-522); that difference predates this function and lives in
@@ -658,7 +667,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # The placeholder keeps the cache shape total (every vnode on the ring has an entry). It is only a
   # placeholder: the caller is told which entries it stands for, and decides whether to keep its own
   # previous view instead.
-  defp metadata_or_empty({:ok, metadata}), do: metadata
+  defp metadata_or_empty({:ok, metadata}), do: Metadata.as_cache(metadata)
   defp metadata_or_empty(:unreachable), do: Metadata.new()
 
   defp with_vnode(state, topic_name, fun) do
@@ -684,7 +693,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # other failure: nothing of that source was fenced, which the rollback needs to know.
   defp migrate_sources(state, new_ring, new_vnode_id, new_server_id, budget) do
     Enum.reduce_while(Enum.sort(state.vnodes), :ok, fn {source_id, _seed}, :ok ->
-      case migrate_from(source_id, server_for(state, source_id), new_server_id, new_ring, new_vnode_id, budget) do
+      case migrate_from(state, source_id, new_server_id, new_ring, new_vnode_id, budget) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -705,10 +714,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         lost
 
       {:unread, source_id, {:error, reason} = error} ->
-        undo(state, new_server_id, budget, %{uncertain: [], unread: source_id}, reason, error)
+        undo(state, new_server_id, budget, %{uncertain: [], unread: source_id, ceding: []}, reason, error)
 
       {:error, reason} = error ->
-        undo(state, new_server_id, budget, %{uncertain: uncertain_topics(reason), unread: nil}, reason, error)
+        known = %{uncertain: uncertain_topics(reason), unread: nil, ceding: uncertain_arcs(reason)}
+        undo(state, new_server_id, budget, known, reason, error)
     end
   end
 
@@ -725,6 +735,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # topic after the failing one was fenced but never sent.
   defp uncertain_topics({:migrate, name, _reason}), do: [name]
   defp uncertain_topics(_reason), do: []
+
+  # The arc whose ceding the source did not confirm: it may have been ceded, or be ceded after the rollback
+  # reads the source, so it is given back whatever that read says.
+  defp uncertain_arcs({:cede, {_source_id, _arc} = ceding, _reason}), do: [ceding]
+  defp uncertain_arcs(_reason), do: []
 
   # A rolled-back split leaves the new vnode's cluster empty, and nothing routes to it once its intent is
   # cleared: delete it, as `abort_split/3` does, so a later split with the same id starts it afresh. Only
@@ -743,19 +758,56 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     end
   end
 
+  # Takes the new vnode's arc from `source_id`, if that is the vnode that owns it on the ring from before the
+  # split: from then on it refuses a command on a topic of the arc that it does not hold, so nothing is
+  # created there after the topics to move are listed, and nothing is acknowledged there for one that has
+  # left. Answers the source's state as read once the arc is ceded, or `metadata` for any other source. A
+  # group whose machine version is still below the command's (an upgrade not finalized) refuses it: the split
+  # goes on without it, as every split did before, and says so.
+  defp cede_arc(source_id, source_server, metadata, state, new_ring, new_vnode_id, budget) do
+    {:ok, {from, to}} = HashRing.boundaries(new_ring, new_vnode_id)
+    arc = {from, to, new_ring.ring_size}
+
+    if HashRing.owner_at(state.ring, to) == {:ok, source_id} do
+      with {:ok, timeout} <- step_timeout(budget, {:cede, source_id}),
+           :ok <- ceded(source_server, {source_id, arc}, new_vnode_id, timeout) do
+        budgeted_read(source_server, {:read, source_id}, budget)
+      end
+    else
+      {:ok, metadata}
+    end
+  end
+
+  defp ceded(source_server, {source_id, arc} = ceding, new_vnode_id, timeout) do
+    case MetadataServer.command(source_server, {:cede_arc, arc}, timeout) do
+      {:ok, :ok} ->
+        :ok
+
+      {:ok, reply} = answer ->
+        if MachineVersion.refusal?(reply) do
+          Logger.warning(I18n.t(:split_arc_not_ceded, source: inspect(source_id), vnode: inspect(new_vnode_id)))
+          :ok
+        else
+          {:error, {:cede, ceding, answer}}
+        end
+
+      error ->
+        {:error, {:cede, ceding, error}}
+    end
+  end
+
   # Find the source's topics that now route to the new vnode, **fence** them (seal-first, so no write can
   # race the copy), then re-snapshot the now-stable source and migrate each from that snapshot. The re-read
   # after fencing captures any write that landed before the fence. The read is linearizable, and the
   # whole state comes back: `MetadataServer.query/3` applies its function here, in the caller.
-  defp migrate_from(source_id, source_server, new_server, new_ring, new_vnode_id, budget) do
+  defp migrate_from(state, source_id, new_server, new_ring, new_vnode_id, budget) do
+    source_server = server_for(state, source_id)
+
     case budgeted_read(source_server, {:read, source_id}, budget) do
       {:ok, metadata} ->
-        displaced =
-          for name <- Map.keys(metadata.topics),
-              HashRing.route(new_ring, name) == {:ok, new_vnode_id},
-              do: name
-
-        with :ok <- fence_topics(source_server, displaced, budget),
+        with {:ok, metadata} <- cede_arc(source_id, source_server, metadata, state, new_ring, new_vnode_id, budget),
+             displaced = displaced_topics(metadata, new_ring, new_vnode_id),
+             :ok <- fence_topics(source_server, displaced, budget),
              {:ok, snapshot} <- budgeted_read(source_server, {:read, source_id}, budget) do
           migrate_topics(source_server, new_server, snapshot, displaced, budget)
         end
@@ -766,6 +818,10 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       unread ->
         {:unread, source_id, unread}
     end
+  end
+
+  defp displaced_topics(metadata, new_ring, new_vnode_id) do
+    for name <- Map.keys(metadata.topics), HashRing.route(new_ring, name) == {:ok, new_vnode_id}, do: name
   end
 
   # Fence each displaced topic on the source so concurrent writes to it are rejected during the copy. A
@@ -875,16 +931,41 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   # was lifted: a source that does not answer counts as a fence not lifted, unless it is `known.unread`,
   # the one the forward pass could not read and so never fenced. Otherwise the split is left for a
   # reconcile to complete forward.
+  #
+  # The arc the source ceded goes back last, and only then: until every topic is known to be home, one the
+  # source does not hold may be on the new vnode, and the arc is what keeps the source from taking commands
+  # for it. A topic the source does hold takes writes meanwhile, as the arc never refuses one.
   defp roll_back(state, new_server_id, budget, known) do
     timeout_for = fn step -> rollback_timeout(budget, {:roll_back, step}, rollback_needs_ms(step)) end
 
     with {:ok, not_moved} <- move_back(state, new_server_id, timeout_for),
          {:ok, left} <- topics_left(new_server_id, timeout_for),
          keep = fenced_to_keep(left, known.uncertain, not_moved),
-         {:ok, all_lifted?} <- lift_fences(state, keep, known.unread, timeout_for) do
-      {:ok, if(left == [] and all_lifted?, do: :complete, else: :incomplete)}
+         {:ok, all_lifted?, arcs} <- lift_fences(state, keep, known.unread, timeout_for) do
+      if left == [] and all_lifted?,
+        do: reclaim_arcs(state, Enum.uniq(known.ceding ++ arcs), timeout_for),
+        else: {:ok, :incomplete}
     end
   end
+
+  # Gives each source back the arcs it ceded to a split that did not complete: those the ring, which such a
+  # split never advanced, still routes to it.
+  defp reclaim_arcs(state, arcs, timeout_for) do
+    pending = for {source_id, {_from, to, _size} = arc} <- arcs, owns?(state, source_id, to), do: {source_id, arc}
+
+    Enum.reduce_while(pending, {:ok, :complete}, fn {source_id, arc}, done ->
+      with {:ok, timeout} <- timeout_for.({:reclaim, source_id}),
+           {:ok, reply} <- MetadataServer.command(server_for(state, source_id), {:reclaim_arc, arc}, timeout) do
+        # a group below the command's version refuses it, and so cannot have ceded the arc either
+        if reply == :ok or MachineVersion.refusal?(reply), do: {:cont, done}, else: {:halt, {:ok, :incomplete}}
+      else
+        {:error, {:lost_lease, _step}} = lost -> {:halt, lost}
+        _unconfirmed -> {:halt, {:ok, :incomplete}}
+      end
+    end)
+  end
+
+  defp owns?(state, vnode_id, position), do: HashRing.owner_at(state.ring, position) == {:ok, vnode_id}
 
   defp fenced_to_keep(:unknown, :all, _not_moved), do: :all
   defp fenced_to_keep(:unknown, uncertain, not_moved), do: Enum.uniq(uncertain ++ not_moved)
@@ -928,13 +1009,14 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   end
 
   # Answers whether every fence it set out to lift was lifted. A source that did not answer, or a fence it
-  # did not confirm lifting, leaves the split incomplete rather than a topic refusing writes for good.
-  defp lift_fences(_state, :all, _unread, _timeout_for), do: {:ok, false}
+  # did not confirm lifting, leaves the split incomplete rather than a topic refusing writes for good. Beside
+  # it, the arcs each source says it ceded, for `reclaim_arcs/3`.
+  defp lift_fences(_state, :all, _unread, _timeout_for), do: {:ok, false, []}
 
   defp lift_fences(state, keep, unread, timeout_for) do
-    Enum.reduce_while(Enum.sort(state.vnodes), {:ok, true}, fn {source_id, _seed}, {:ok, all?} ->
+    Enum.reduce_while(Enum.sort(state.vnodes), {:ok, true, []}, fn {source_id, _seed}, {:ok, all?, arcs} ->
       case lift_source_fences(source_id, server_for(state, source_id), keep, source_id == unread, timeout_for) do
-        {:ok, lifted?} -> {:cont, {:ok, all? and lifted?}}
+        {:ok, lifted?, ceded} -> {:cont, {:ok, all? and lifted?, for(arc <- ceded, do: {source_id, arc}) ++ arcs}}
         {:error, {:lost_lease, _step}} = lost -> {:halt, lost}
       end
     end)
@@ -943,11 +1025,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   defp lift_source_fences(source_id, source_server, keep, never_fenced?, timeout_for) do
     with {:ok, timeout} <- timeout_for.({:read, source_id}),
          {:ok, meta} <- MetadataServer.query(source_server, &Function.identity/1, timeout) do
-      Enum.reduce_while(Map.keys(meta.migrating) -- keep, {:ok, true}, fn name, {:ok, all?} ->
+      Enum.reduce_while(Map.keys(meta.migrating) -- keep, {:ok, true, meta.ceded_arcs}, fn name, {:ok, all?, arcs} ->
         case timeout_for.({:lift_fence, name}) do
           {:ok, fence_timeout} ->
             lifted? = MetadataServer.command(source_server, {:end_migration, name}, fence_timeout) == {:ok, :ok}
-            {:cont, {:ok, all? and lifted?}}
+            {:cont, {:ok, all? and lifted?, arcs}}
 
           lost ->
             {:halt, lost}
@@ -955,7 +1037,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
       end)
     else
       {:error, {:lost_lease, _step}} = lost -> lost
-      _unreachable -> {:ok, never_fenced?}
+      _unreachable -> {:ok, never_fenced?, []}
     end
   end
 

@@ -77,9 +77,29 @@ defmodule Malachi.Cluster.HashRing do
   def route(%__MODULE__{sorted: []}, _key), do: {:error, :empty}
 
   def route(%__MODULE__{} = ring, key) do
-    hash = Keyspace.position_of(key, ring.ring_size)
-    {:ok, owner_for_hash(ring.sorted, hash)}
+    owner_at(ring, Keyspace.position_of(key, ring.ring_size))
   end
+
+  @doc "The vnode that owns `position`, a hash on the ring. `{:error, :empty}` if the ring has no vnodes."
+  @spec owner_at(t(), token()) :: {:ok, vnode_id()} | {:error, :empty}
+  def owner_at(%__MODULE__{sorted: []}, _position), do: {:error, :empty}
+  def owner_at(%__MODULE__{sorted: sorted}, position), do: {:ok, owner_for_hash(sorted, position)}
+
+  @doc """
+  Whether `position` is in the arc `{start_exclusive, end_inclusive}`, which wraps past the end of the ring
+  when its start is above its end.
+
+  ## Examples
+
+      iex> for position <- [10, 11, 20, 21], do: Malachi.Cluster.HashRing.in_arc?({10, 20}, position)
+      [false, true, true, false]
+
+      iex> for position <- [20, 21, 0, 10, 11], do: Malachi.Cluster.HashRing.in_arc?({20, 10}, position)
+      [false, true, true, true, false]
+  """
+  @spec in_arc?({token(), token()}, token()) :: boolean()
+  def in_arc?({from, to}, position) when from < to, do: position > from and position <= to
+  def in_arc?({from, to}, position), do: position > from or position <= to
 
   @doc """
   The arc `{start_exclusive, end_inclusive}` that `vnode_id` owns (with wraparound). When

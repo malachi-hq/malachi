@@ -72,7 +72,12 @@ defmodule Malachi.Console.ApiGroupsTest do
     assert %{status: 404, json: %{"type" => "errors.groups.not_found", "group" => "nope", "topic" => ^topic}} =
              get("/api/v1/groups/nope?topic=#{topic}", token)
 
-    for path <- ["/api/v1/groups/api-group", "/api/v1/groups/api-group?topic=", "/api/v1/groups/bad%zz?topic=t"] do
+    for path <- [
+          "/api/v1/groups/api-group",
+          "/api/v1/groups/api-group?topic=",
+          "/api/v1/groups/bad%zz?topic=t",
+          "/api/v1/groups/bad%FF?topic=t"
+        ] do
       assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} = get(path, token), path
     end
 

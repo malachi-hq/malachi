@@ -21,6 +21,7 @@ defmodule Malachi.Console.GroupsView do
 
   alias Malachi.Console.Fanout
   alias Malachi.Metadata
+  alias Malachi.Text
 
   @typedoc "What the view is built from: the coordinators' groups by node, and the metadata."
   @type gathered :: %{fanout: Fanout.result(), metadata: Metadata.t()}
@@ -65,7 +66,7 @@ defmodule Malachi.Console.GroupsView do
   @spec render_summary(map()) :: map()
   def render_summary(%{group: group, topic: topic, coordinator: coordinator, positions: positions, epoch: epoch}) do
     %{
-      "group" => group,
+      "group" => to_text(group),
       "topic" => topic,
       "coordinator" => coordinator && Atom.to_string(coordinator.node),
       "generation" => coordinator && coordinator.generation,
@@ -107,7 +108,9 @@ defmodule Malachi.Console.GroupsView do
   defp range_seq({_topic, seq}) when is_integer(seq), do: seq
   defp range_seq(other), do: to_text(other)
 
-  defp to_text(value) when is_binary(value), do: value
+  # A group that committed under a name no join takes now keeps its row: the bytes that are not text are
+  # replaced, since a JSON body cannot carry them.
+  defp to_text(value) when is_binary(value), do: Text.printable(value)
   defp to_text(value) when is_atom(value), do: Atom.to_string(value)
   defp to_text(value), do: inspect(value)
 end

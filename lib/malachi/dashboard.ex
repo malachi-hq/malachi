@@ -29,6 +29,7 @@ defmodule Malachi.Dashboard do
   alias Malachi.Metrics.Prometheus
   alias Malachi.Policies
   alias Malachi.RateLimiter
+  alias Malachi.Text
   alias Plug.Conn.Status
 
   @doc """
@@ -535,7 +536,11 @@ defmodule Malachi.Dashboard do
   defp handle_list_users(socket) do
     users =
       Enum.map(Auth.list_users(), fn %{username: u, permissions: perms, role: role} ->
-        %{"username" => u, "permissions" => Enum.map(perms, &to_string/1), "role" => role && to_string(role)}
+        %{
+          "username" => Text.printable(u),
+          "permissions" => Enum.map(perms, &to_string/1),
+          "role" => role && to_string(role)
+        }
       end)
 
     send_json(socket, "200 OK", %{"s" => "ok", "users" => users})
@@ -557,8 +562,8 @@ defmodule Malachi.Dashboard do
   # PUT /users/:username/password rotates a user's password; PUT /users/:username/role sets its console role.
   defp handle_user_update(socket, rest, headers, actor) do
     case String.split(rest, "/") do
-      [username, "password"] when username != "" -> handle_change_password(socket, username, headers)
-      [username, "role"] when username != "" -> handle_set_role(socket, username, headers, actor)
+      [name, "password"] -> with_path_name(socket, name, &handle_change_password(socket, &1, headers))
+      [name, "role"] -> with_path_name(socket, name, &handle_set_role(socket, &1, headers, actor))
       _other -> serve_404(socket)
     end
   end
@@ -589,24 +594,17 @@ defmodule Malachi.Dashboard do
   # --- per-topic ACL management: /users/:username/acls, gated to the console :admin role. ---
 
   # Routes a /users/<rest> request: `acl_fun.(username)` when `rest` is `"<username>/acls"`, else `fallback`.
-  defp route_acl(_socket, rest, acl_fun, fallback) do
-    case acl_username(rest) do
-      {:ok, username} -> acl_fun.(username)
-      :error -> fallback.()
-    end
-  end
-
-  defp acl_username(rest) do
+  defp route_acl(socket, rest, acl_fun, fallback) do
     case String.split(rest, "/") do
-      [username, "acls"] when username != "" -> {:ok, username}
-      _other -> :error
+      [name, "acls"] -> with_path_name(socket, name, acl_fun)
+      _other -> fallback.()
     end
   end
 
   defp handle_list_acls(socket, username) do
     acls =
       Enum.map(Auth.list_acls(username), fn %{operation: operation, resource: resource} ->
-        %{"operation" => to_string(operation), "resource" => resource}
+        %{"operation" => to_string(operation), "resource" => Text.printable(resource)}
       end)
 
     send_json(socket, "200 OK", %{"s" => "ok", "acls" => acls})
@@ -840,7 +838,10 @@ defmodule Malachi.Dashboard do
     do: route_acl(socket, rest, &handle_grant_acl(socket, &1, headers), fn -> serve_404(socket) end)
 
   defp handle_route(socket, %{method: :DELETE, path: "/users/" <> rest}, headers, _client_ip, _session),
-    do: route_acl(socket, rest, &handle_revoke_acl(socket, &1, headers), fn -> handle_delete_user(socket, rest) end)
+    do:
+      route_acl(socket, rest, &handle_revoke_acl(socket, &1, headers), fn ->
+        with_path_name(socket, rest, &handle_delete_user(socket, &1))
+      end)
 
   # Storage policies (#194), read by a console :viewer and written by an :editor: /policies lists, /policies/:name
   # defines (PUT) or deletes (DELETE, `?force=true` for a policy topics are bound to), and

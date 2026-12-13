@@ -111,16 +111,14 @@ cat >"$ABS/dist_tls.conf" <<EOF
     {cacertfile, "$PREFIX/ca.crt"},
     {verify, verify_peer},
     {fail_if_no_peer_cert, true},
-    {secure_renegotiate, true},
-    {versions, ['tlsv1.3', 'tlsv1.2']}
+    {versions, ['tlsv1.3']}
   ]},
   {client, [
     {certfile, "$PREFIX/node.crt"},
     {keyfile, "$PREFIX/node.key"},
     {cacertfile, "$PREFIX/ca.crt"},
     {verify, verify_peer},
-    {secure_renegotiate, true},
-    {versions, ['tlsv1.3', 'tlsv1.2']}
+    {versions, ['tlsv1.3']}
   ]}
 ].
 EOF

@@ -121,6 +121,67 @@ defmodule Malachi.GroupKeysTest do
     position_at(position, ctx.topic, range)
   end
 
+  test "a join under a group or a member name that is not a name is refused, and registers no one", ctx do
+    for bad <- ["", <<0xFF>>, "a\nb", String.duplicate("g", 256)] do
+      assert join(%{ctx | group: bad}, "m1") == {:error, "invalid_group"}
+      assert join(ctx, bad) == {:error, "invalid_member"}
+    end
+
+    assert {:ok, %{ranges: ranges}} = join(ctx, "membro um")
+    assert Enum.sort(ranges) == Enum.sort(ctx.ranges)
+  end
+
+  test "a group that exists under a name no new one takes joins, and resumes and commits its positions", ctx do
+    shard = DataPlaneRouter.shard_for(ctx.topic)
+    [range, other] = ctx.ranges
+
+    # one that a coordinator opened, and one that only ever committed
+    opened = %{ctx | group: "opened\t#{ctx.group}"}
+    committed = %{ctx | group: <<0xFF>> <> ctx.group}
+    assert join(opened, "m1") == {:error, "invalid_group"}
+    assert join(committed, "m1") == {:error, "invalid_group"}
+
+    {:ok, _epoch} = BrokerServer.open_group(shard, opened.group, ctx.topic)
+    :ok = BrokerServer.commit_offset(shard, committed.group, ctx.topic, %{{ctx.topic, range} => {0, 1}}, 0)
+
+    for group_ctx <- [opened, committed] do
+      assert {:ok, %{generation: generation, ranges: ranges}} = join(group_ctx, "m1")
+      assert Enum.sort(ranges) == Enum.sort(ctx.ranges)
+      assert commit(group_ctx, "m1", generation, [{other, {0, 2}}]) == {:ok, :ok}
+      assert committed_start(group_ctx, other) == {0, 2}
+    end
+
+    assert committed_start(committed, range) == {0, 1}
+  end
+
+  test "a request without its topic, group or member is malformed_request, and the group goes on", ctx do
+    coordinator = Process.whereis(Malachi.LogGroupCoordinator)
+    {:ok, _assignment} = join(ctx, "m1")
+
+    # on a connection of its own, and on one that holds a stream, where a group request is answered beside it
+    holding = connect()
+    {:ok, _opened} = open(holding, ctx.topic, range: hd(ctx.ranges))
+
+    for socket <- [ctx.socket, holding], field <- [:topic, :group, :member] do
+      named = %{topic: ctx.topic, group: ctx.group, member: "m1", generation: 1, positions: []}
+      req = Map.put(named, field, nil)
+
+      for {key, payload} <- [
+            {Wire.join_group_key(), Wire.encode_join_group_req(req)},
+            {Wire.group_heartbeat_key(), Wire.encode_group_heartbeat_req(req)},
+            {Wire.commit_offsets_key(), Wire.encode_commit_offsets_req(req)},
+            {Wire.leave_group_key(), Wire.encode_leave_group_req(req.topic, req.group, req.member)}
+          ] do
+        assert {1, refusal} = TCPHelper.request(socket, key, 3, payload)
+        assert Wire.decode_error_reason(refusal) == "malformed_request"
+      end
+    end
+
+    assert Process.whereis(Malachi.LogGroupCoordinator) == coordinator
+    assert {:ok, %{ranges: ranges}} = join(ctx, "m1")
+    assert Enum.sort(ranges) == Enum.sort(ctx.ranges)
+  end
+
   test "a lone member is handed every range, the session to heartbeat within and a generation of this coordinator's epoch",
        ctx do
     assert {:ok, %{generation: generation, session_ms: session_ms, ranges: ranges}} = join(ctx, "m1")

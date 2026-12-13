@@ -161,6 +161,13 @@ defmodule Malachi.DashboardLoginCsrfTest do
       assert_refused(post("/token", body, %{}), 401, "errors.auth.invalid_credentials")
     end
 
+    test "a password that is not text is a wrong one, whether the username exists or not" do
+      for username <- [@admin, "absent_#{System.unique_integer([:positive])}"], password <- [nil, 42, ["p"]] do
+        body = Jason.encode!(%{"username" => username, "password" => password})
+        assert_refused(post("/token", body, %{}), 401, "errors.auth.invalid_credentials")
+      end
+    end
+
     test "is public, so a script needs nothing but the credentials" do
       assert Malachi.Console.Access.required_role("POST", "/token") == :public
     end

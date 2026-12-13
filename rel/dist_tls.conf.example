@@ -10,6 +10,9 @@
 %% exactly, so a wildcard name never matches. Use a CA of its own for distribution, not the one that signs
 %% client certificates: any certificate this CA signed can join the cluster. Generate a CA and a node certificate
 %% for given hosts with DIST_CERT_HOSTS=... scripts/generate-dist-certs.sh.
+%%
+%% TLS 1.3 only: every node runs the same runtime, which speaks it, and a link between nodes lives for as long
+%% as they do. TLS 1.3 renews its keys on such a link by itself, where TLS 1.2 would renegotiate.
 [
   {server, [
     {certfile, "/etc/malachi/dist/node.crt"},
@@ -17,15 +20,13 @@
     {cacertfile, "/etc/malachi/dist/ca.crt"},
     {verify, verify_peer},
     {fail_if_no_peer_cert, true},
-    {secure_renegotiate, true},
-    {versions, ['tlsv1.3', 'tlsv1.2']}
+    {versions, ['tlsv1.3']}
   ]},
   {client, [
     {certfile, "/etc/malachi/dist/node.crt"},
     {keyfile, "/etc/malachi/dist/node.key"},
     {cacertfile, "/etc/malachi/dist/ca.crt"},
     {verify, verify_peer},
-    {secure_renegotiate, true},
-    {versions, ['tlsv1.3', 'tlsv1.2']}
+    {versions, ['tlsv1.3']}
   ]}
 ].

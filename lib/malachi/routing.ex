@@ -7,6 +7,7 @@ defmodule Malachi.Routing do
 
   `cluster_state/3` and `topic_routes/2` are pure: they turn the membership view and a vnode's metadata
   into the maps the wire encodes. `read_cluster_state/0` and `read_topic_routes/1` fetch those inputs.
+  `read_group_known/2` reads the same vnode for a group coordinator.
 
   ## Versions
 
@@ -41,6 +42,11 @@ defmodule Malachi.Routing do
   # every topic the vnode holds; it is read once per stream open (twice when the open places a segment),
   # per consume open and per `fetch_range`, never per append, and what it costs has not been measured.
   @route_keys [:topics, :ranges, :segments, :topic_ranges, :range_segments]
+  # What says whether a consumer group exists (`Malachi.Metadata.group_known?/3`): every group's fence and
+  # positions in the vnode, projected for the same reason. The copy grows with every group the vnode holds,
+  # and is made on each join under a name a new group may not take, a refused one included, when the
+  # coordinator holds no epoch for the group; a join under any other name reads nothing.
+  @group_keys [:group_fences, :committed_offsets]
 
   @typedoc "A member as the membership view holds it."
   @type member :: {node(), Membership.status(), map()}
@@ -114,7 +120,25 @@ defmodule Malachi.Routing do
   """
   @spec read_topic_routes(Metadata.topic_name()) :: {:ok, map()} | {:error, term()}
   def read_topic_routes(topic) do
-    with {:ok, metadata} <- read_metadata(topic), do: topic_routes(metadata, topic)
+    with {:ok, metadata} <- read_metadata(topic, @route_keys), do: topic_routes(metadata, topic)
+  end
+
+  @doc """
+  Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`), read where
+  `read_topic_routes/1` reads, or `{:error, :metadata_unavailable}` when the vnode does not answer. This
+  node's cache would not do: a coordinator that just took the topic's vnode over can trail the one that
+  opened the group, and would refuse a group that exists.
+
+  The vnode is the one this node's ring names. Once a split has moved the topic and until this node adopts
+  the new ring, that is the one the topic left, which knows no group of it: the answer is `{:ok, false}`.
+  """
+  @spec read_group_known(Metadata.group(), Metadata.topic_name()) ::
+          {:ok, boolean()} | {:error, :metadata_unavailable}
+  def read_group_known(group, topic) do
+    case read_metadata(topic, @group_keys) do
+      {:ok, metadata} -> {:ok, Metadata.group_known?(metadata, group, topic)}
+      {:error, :unavailable} -> {:error, :metadata_unavailable}
+    end
   end
 
   defp broker(node_name, status, address) do
@@ -186,9 +210,9 @@ defmodule Malachi.Routing do
   def tokens({:ok, vnodes}), do: {:ok, Enum.map(vnodes, fn {_vnode_id, token, _nodes} -> token end)}
   def tokens(:error), do: {:error, :unavailable}
 
-  defp read_metadata(topic) do
+  defp read_metadata(topic, keys) do
     case metadata_server(topic) do
-      {:ok, server_id} -> project(server_id)
+      {:ok, server_id} -> project(server_id, keys)
       :in_memory -> {:ok, BrokerServer.metadata(DataPlaneRouter.shard_for(topic))}
       {:error, _reason} = error -> error
     end
@@ -219,9 +243,9 @@ defmodule Malachi.Routing do
   def metadata_source(_topic, nil, nil), do: :in_memory
   def metadata_source(_topic, nil, cluster), do: {:ok, {cluster, node()}}
 
-  defp project(server_id) do
-    case RaCluster.project(server_id, {:maps, :with, [@route_keys]}, @read_timeout) do
-      {:ok, %{topics: topics} = state} when is_map(topics) -> {:ok, struct(Metadata, state)}
+  defp project(server_id, [key | _] = keys) do
+    case RaCluster.project(server_id, {:maps, :with, [keys]}, @read_timeout) do
+      {:ok, %{^key => held} = state} when is_map(held) -> {:ok, struct(Metadata, state)}
       {:ok, _other} -> {:error, :unavailable}
       {:error, _reason} -> {:error, :unavailable}
     end

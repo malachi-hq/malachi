@@ -396,7 +396,7 @@ The readers:
   counted once, however often a group re-reads it before committing. `reader` says which kind of reader
   it was: `group` names it in `group`, `none` is a fetch outside a group and `other` a group folded by
   the label cap, both with an empty `group`. Nothing reserves a group name, so `reader` is what keeps a
-  group that calls itself `__other__` or `""` apart from those two buckets. **`origin="cursor"` is the
+  group that calls itself `__other__` apart from those two buckets. **`origin="cursor"` is the
   one to alert on**: a group that held a position and fell behind retention. `origin="start"` is a
   reader that had no position, a new group or a range's children after a split, which start over the
   range's history; retention reaching them is expected.
@@ -452,7 +452,7 @@ topic already left.
 
 A directory whose owner does not list its segment is asked of **every** vnode before it can go, because a
 broker routing by a stale ring can write a topic to a vnode that does not own it (see
-`docs/ARCHITECTURE.md`, "a vnode accepts metadata outside its arc"). So while any vnode is silent, a pass
+`docs/ARCHITECTURE.md`, "a vnode refuses the arc it gave away"). So while any vnode is silent, a pass
 with a real orphan to decide is skipped, even when the silent vnode owns none of this node's directories.
 
 Some directories are held without counting a sighting: one whose segment id carries no topic (no owner
@@ -708,7 +708,10 @@ upgrade" message (a wire client whose api key 35 request is from the other side 
 fields gets `malformed_request` instead, see [Purging a topic](purging-a-topic.md#upgrades)), and a vnode split
 cannot move a purged topic to a vnode below 9. Version **11** adds the legal hold
 (`set_topic_hold`, [Legal hold](legal-hold.md)): until the cluster reaches 11, `mix malachi.hold` and api keys
-36 and 37 are refused the same way, and a vnode split cannot move a held topic to a vnode below 11. Each time, the machines
+36 and 37 are refused the same way, and a vnode split cannot move a held topic to a vnode below 11. Version
+**13** adds the arc a vnode cedes in a split (`cede_arc`): until the cluster reaches 13 a split still completes,
+with a warning in the log, but a position commit or a new topic sent by a node that does not have the new ring
+yet may be acknowledged and lost, so finalize the upgrade before resharding. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 

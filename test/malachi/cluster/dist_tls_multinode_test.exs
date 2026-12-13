@@ -15,7 +15,7 @@ defmodule Malachi.Cluster.DistTlsMultinodeTest do
 
   # An ssl_dist options file for `leaf`, trusting `ca`, verifying both ways as the release's does.
   defp optfile(dir, name, ca, leaf) do
-    side = [certfile: leaf.cert, keyfile: leaf.key, cacertfile: ca.cert, verify: :verify_peer]
+    side = [certfile: leaf.cert, keyfile: leaf.key, cacertfile: ca.cert, verify: :verify_peer, versions: [:"tlsv1.3"]]
     path = Path.join(dir, "#{name}.conf")
     terms = [server: side ++ [fail_if_no_peer_cert: true], client: side]
     File.write!(path, :io_lib.format(~c"~p.~n", [Enum.map(terms, fn {k, v} -> {k, Enum.map(v, &charlists/1)} end)]))

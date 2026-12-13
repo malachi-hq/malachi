@@ -209,6 +209,25 @@ defmodule Malachi.LogProtocolTest do
       assert {:error, _reason} = try_auth(username, "Old-Pass-123")
     end
 
+    test "a user created, or a password changed, without a username or a password is malformed_request" do
+      with_session("admin", "admin123", fn admin ->
+        auth = Process.whereis(Malachi.Auth)
+
+        for {username, password} <- [{nil, "secret-pass-123"}, {"nameless_#{System.unique_integer([:positive])}", nil}] do
+          assert {code, refusal} = create_user(admin, username, password, [:produce])
+          assert not ok?(code) and reason(refusal) == "malformed_request"
+        end
+
+        for {username, password} <- [{nil, "secret-pass-123"}, {"app", nil}] do
+          assert {code, refusal} = change_password(admin, username, password)
+          assert not ok?(code) and reason(refusal) == "malformed_request"
+        end
+
+        assert Process.whereis(Malachi.Auth) == auth
+        assert {:ok, _token} = try_auth("app", "app123")
+      end)
+    end
+
     test "a non-admin cannot manage users, and invalid permissions are rejected" do
       # producer (no :admin) is denied
       with_session("producer", "producer123", fn socket ->
@@ -247,6 +266,22 @@ defmodule Malachi.LogProtocolTest do
 
         assert {_code, payload} = list_acls(socket, username)
         assert Wire.decode_list_acls_resp(payload) == []
+      end)
+    end
+
+    test "deleting a user, or an ACL request, without a username is malformed_request and stores nothing" do
+      with_session("admin", "admin123", fn socket ->
+        for {code, payload} <- [
+              TCPHelper.request(socket, Wire.delete_user_key(), 1, Wire.encode_delete_user_req(nil)),
+              grant_acl(socket, nil, "produce", "orders.*"),
+              revoke_acl(socket, nil, "produce", "orders.*"),
+              list_acls(socket, nil)
+            ] do
+          refute ok?(code)
+          assert reason(payload) == "malformed_request"
+        end
+
+        assert Malachi.Auth.list_acls(nil) == []
       end)
     end
 
