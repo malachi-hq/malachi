@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="A stopped lease holder hands the lease back">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="38" font-weight="600" fill="#ffffff" text-anchor="start">Stopping the holder hands the lease back</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">If a change A sent may still land, A leaves the lease to expire, as before.</text>
+<rect x="60" y="165" width="1080" height="225" rx="14" fill="#121a3d" stroke="#ff6b81" stroke-width="2"/>
+<text x="90" y="207" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.1</text>
+<text x="1110" y="207" font-size="20" font-weight="600" fill="#ff6b81" text-anchor="end">the next holder waits for the lease to expire</text>
+<text x="90" y="266" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node A</text>
+<text x="90" y="336" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node B</text>
+<rect x="200" y="240" width="290" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="214" y="267" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">A holds the lease</text>
+<line x1="490" y1="225" x2="490" y2="363" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="490" y="379" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">A is stopped</text>
+<rect x="490" y="240" width="330" height="40" rx="8" fill="none" stroke="#ff6b81" stroke-width="1.5" stroke-dasharray="5 5"/>
+<text x="504" y="267" font-size="17" font-weight="600" fill="#ff6b81" text-anchor="start">held by a stopped node</text>
+<line x1="820" y1="225" x2="820" y2="363" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="820" y="379" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">lease expires (15 s by default)</text>
+<rect x="820" y="310" width="280" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="834" y="337" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">B holds the lease</text>
+<rect x="60" y="420" width="1080" height="225" rx="14" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="90" y="462" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.2</text>
+<text x="1110" y="462" font-size="20" font-weight="600" fill="#3ddc97" text-anchor="end">the next holder takes over right away</text>
+<text x="90" y="521" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node A</text>
+<text x="90" y="591" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">node B</text>
+<rect x="200" y="495" width="290" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="214" y="522" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">A holds the lease</text>
+<line x1="490" y1="480" x2="490" y2="618" stroke="#8b96c4" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="490" y="634" font-size="16" font-weight="400" fill="#8b96c4" text-anchor="middle">A is stopped</text>
+<line x1="505" y1="515" x2="530" y2="561" stroke="#3ddc97" stroke-width="2.5" marker-end="url(#g)"/>
+<rect x="535" y="565" width="565" height="40" rx="8" fill="#00d9ff" fill-opacity="0.12" stroke="#00d9ff" stroke-width="1.5"/>
+<text x="549" y="592" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="start">B holds the lease</text>
+<text x="522" y="522" font-size="17" font-weight="600" fill="#3ddc97" text-anchor="start">lease handed back</text>
+</g>
+</svg>

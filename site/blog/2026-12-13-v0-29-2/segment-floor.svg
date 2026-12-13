@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="A new segment needs a majority of the replication factor">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="38" font-weight="600" fill="#ffffff" text-anchor="start">A new segment needs a majority of its replicas</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">Three brokers, replication factor three. A segment now opens only on two or more of them.</text>
+<rect x="60" y="170" width="520" height="430" rx="14" fill="#121a3d" stroke="#ff6b81" stroke-width="2"/>
+<text x="90" y="214" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.1: opens it anyway</text>
+<rect x="90" y="246" width="460" height="84" rx="10" fill="#121a3d" stroke="#8b96c4" stroke-width="2"/>
+<circle cx="124" cy="288" r="18" fill="none" stroke="#8b96c4" stroke-width="2"/>
+<text x="124" y="295" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">1</text>
+<text x="160" y="282" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">A wrong view</text>
+<text x="160" y="310" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">the node sees one broker of three</text>
+<line x1="320" y1="332" x2="320" y2="356" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="90" y="360" width="460" height="84" rx="10" fill="#121a3d" stroke="#ffb454" stroke-width="2"/>
+<circle cx="124" cy="402" r="18" fill="none" stroke="#ffb454" stroke-width="2"/>
+<text x="124" y="409" font-size="20" font-weight="600" fill="#ffb454" text-anchor="middle">2</text>
+<text x="160" y="396" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">Segment opened</text>
+<text x="160" y="424" font-size="18" font-weight="400" fill="#ffb454" text-anchor="start">on that single broker</text>
+<line x1="320" y1="446" x2="320" y2="470" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="90" y="474" width="460" height="84" rx="10" fill="#121a3d" stroke="#ff6b81" stroke-width="2"/>
+<circle cx="124" cy="516" r="18" fill="none" stroke="#ff6b81" stroke-width="2"/>
+<text x="124" y="523" font-size="20" font-weight="600" fill="#ff6b81" text-anchor="middle">3</text>
+<text x="160" y="510" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">That broker stops</text>
+<text x="160" y="538" font-size="18" font-weight="400" fill="#ff6b81" text-anchor="start">the range accepts no writes</text>
+<rect x="620" y="170" width="520" height="430" rx="14" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="650" y="214" font-size="26" font-weight="600" fill="#ffffff" text-anchor="start">v0.29.2: waits for a majority</text>
+<rect x="650" y="246" width="460" height="84" rx="10" fill="#121a3d" stroke="#8b96c4" stroke-width="2"/>
+<circle cx="684" cy="288" r="18" fill="none" stroke="#8b96c4" stroke-width="2"/>
+<text x="684" y="295" font-size="20" font-weight="600" fill="#8b96c4" text-anchor="middle">1</text>
+<text x="720" y="282" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">A wrong view</text>
+<text x="720" y="310" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">the node sees one broker of three</text>
+<line x1="880" y1="332" x2="880" y2="356" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="650" y="360" width="460" height="84" rx="10" fill="#121a3d" stroke="#ffb454" stroke-width="2"/>
+<circle cx="684" cy="402" r="18" fill="none" stroke="#ffb454" stroke-width="2"/>
+<text x="684" y="409" font-size="20" font-weight="600" fill="#ffb454" text-anchor="middle">2</text>
+<text x="720" y="396" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">Segment refused</text>
+<text x="720" y="424" font-size="18" font-weight="400" fill="#ffb454" text-anchor="start">insufficient_replicas, nothing stored</text>
+<line x1="880" y1="446" x2="880" y2="470" stroke="#8b96c4" stroke-width="2" marker-end="url(#m)"/>
+<rect x="650" y="474" width="460" height="84" rx="10" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<circle cx="684" cy="516" r="18" fill="none" stroke="#3ddc97" stroke-width="2"/>
+<text x="684" y="523" font-size="20" font-weight="600" fill="#3ddc97" text-anchor="middle">3</text>
+<text x="720" y="510" font-size="21" font-weight="600" fill="#ffffff" text-anchor="start">The view recovers</text>
+<text x="720" y="538" font-size="18" font-weight="400" fill="#3ddc97" text-anchor="start">the batch is sent again and stored</text>
+</g>
+</svg>
