@@ -2402,9 +2402,9 @@ defmodule Malachi.Application do
   own reconciler doing it for the node's own member on every tick; the metadata vnodes had none, so a
   restarted node never rejoined any vnode (the leader-only bootstrap in `Malachi.BrokerServer` skips a
   vnode whose other members still answer, and resumes only its own member). A rolling restart then took
-  the vnodes below quorum at its second node, and a full restart at once (#136). Restoring a replica is
-  the duty of the node that hosts it, as in NorthGuard, where a vnode stays in place while its Raft
-  group's replicas come and go; which node leads it, and so runs its coordinators, follows from there.
+  the vnodes below quorum at its second node, and a full restart at once. As in NorthGuard, a vnode stays
+  in place while its Raft group's replicas come and go. That the node hosting a replica is the one to
+  restore it is this project's rule; which node leads the vnode, and so runs its coordinators, follows.
 
   The rule, per vnode of `vnodes`:
 

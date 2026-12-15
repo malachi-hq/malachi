@@ -1896,8 +1896,8 @@ defmodule Malachi.Cluster.ScrubberTest do
   end
 
   test "a control plane that cannot answer skips the pass instead of taking the scrubber down" do
-    # Measured on the reshard drill: a sharded control plane comes back from a full-cluster restart
-    # healthy but unable to serve metadata (#136), and this worker died once per tick for as long as
+    # Measured on the reshard drill, when a sharded control plane still came back from a full-cluster restart
+    # healthy but unable to serve metadata: this worker died once per tick for as long as
     # that lasted, losing its cycle position and its damaged set each time. The pass is worth less
     # than the state the process carries between passes.
     {replica, _directory} = start_replica()
