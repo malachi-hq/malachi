@@ -19,8 +19,8 @@
 # Plus the closing invariants shared with the other drills: every acked write survives, final 3/3
 # convergence, and a clean produce+fetch after the chaos.
 #
-# That last produce creates its own topics, so it also certifies that the sharded control plane accepts
-# metadata writes after the restart, which a health check cannot see.
+# That last produce creates its own topics, so it also shows that metadata writes are accepted again after
+# the restart, which a health check cannot see. It samples the vnodes those topic names hash to, not all.
 #
 # Usage: scripts/docker-reshard-restart-chaos.sh
 set -uo pipefail
