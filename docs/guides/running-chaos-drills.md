@@ -168,13 +168,6 @@ This is the drill an in-process test cannot stand in for: it takes away the oper
 processes and every copy of the ring held in memory. Before the ring was durable, the second event
 came back believing the environment and orphaned the metadata the reshard had moved.
 
-> **Currently red, and not because of the ring.** The two shared closing invariants below (acked-write
-> survival and the post-chaos produce) fail on this drill today: a sharded control plane returns from a
-> full-cluster restart healthy but unable to serve metadata writes. That is
-> [#136](https://github.com/malachi-hq/malachi/issues/136), which reproduces on `main`, reproduces with
-> no reshard involved, and does not reproduce on an unsharded cluster. The two events above, which are
-> what this drill certifies, pass.
-
 ## Rolling upgrade and rollback
 
 ```bash

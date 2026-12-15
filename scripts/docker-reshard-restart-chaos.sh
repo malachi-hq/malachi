@@ -19,11 +19,8 @@
 # Plus the closing invariants shared with the other drills: every acked write survives, final 3/3
 # convergence, and a clean produce+fetch after the chaos.
 #
-# KNOWN RED: the two data-plane invariants (acked-write survival and the post-chaos produce) currently
-# FAIL here, and not because of the ring. A sharded control plane comes back from a full-cluster
-# restart healthy but unable to serve metadata writes, which is issue #136: it reproduces on main, it
-# reproduces with no reshard involved, and it does not reproduce unsharded. Events j and k, which are
-# what this drill exists to certify, pass. Expect a red run until #136 is fixed.
+# That last produce creates its own topics, so it also shows that metadata writes are accepted again after
+# the restart, which a health check cannot see. It samples the vnodes those topic names hash to, not all.
 #
 # Usage: scripts/docker-reshard-restart-chaos.sh
 set -uo pipefail
