@@ -18,8 +18,7 @@ defmodule Malachi.Purge.Points do
     * **A consumer group's commit** (`floors/2`). Resolved through the split lineage: a range's own
       records are purged up to the group's position in it, and an ancestor up to the LEAST any active
       descendant of it has read, so nothing a sibling's consumers have not read is removed. A descendant
-      with no commit has read nothing, and pins the ancestor at 0. `floors/2` is the low-water mark of one
-      group, and is meant to be the one #200 takes the minimum of over groups.
+      with no commit has read nothing, and pins the ancestor at 0 (`Malachi.RangeHistory`).
 
   Every function answers only the ranges whose start would move forward (`moving/2`): a point at or
   below a range's current start leaves that range out, so a purge never regresses and a repeated one
@@ -28,6 +27,7 @@ defmodule Malachi.Purge.Points do
 
   alias Malachi.Broker
   alias Malachi.Metadata
+  alias Malachi.RangeHistory
 
   @typedoc "One topic's ranges and the segments of each, as the control plane lists them."
   @type topic_view :: %{
@@ -38,8 +38,8 @@ defmodule Malachi.Purge.Points do
   @typedoc "The logical start each range moves to."
   @type starts :: %{Metadata.range_id() => non_neg_integer()}
 
-  @typedoc "A position in a range's history: the index of a source in `parents ++ [self]`, and an offset."
-  @type position :: {non_neg_integer(), non_neg_integer()}
+  @typedoc "A position in a range's history (`Malachi.RangeHistory`)."
+  @type position :: RangeHistory.position()
 
   @doc """
   The starts that purge every range up to `time_ms`: each range's start moves to the end of the longest
@@ -88,7 +88,7 @@ defmodule Malachi.Purge.Points do
         {:error, :invalid_position}
 
       {:ok, issuer} ->
-        own = length(issuer.parents)
+        own = RangeHistory.own_index(issuer)
 
         cond do
           index > own -> {:error, :invalid_position}
@@ -130,27 +130,7 @@ defmodule Malachi.Purge.Points do
   def floors(%{ranges: ranges} = view, commits) when is_map(commits) do
     active = for {_id, %{state: :active} = range} <- ranges, do: range
 
-    needs =
-      Enum.flat_map(active, fn range ->
-        position = Map.get(commits, range.id, {0, 0})
-        sources = range.parents ++ [range.id]
-
-        sources
-        |> Enum.with_index()
-        |> Enum.map(fn {source_id, source_index} ->
-          {source_id, read_up_to(view, source_id, source_index, position)}
-        end)
-      end)
-
-    starts =
-      needs
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Enum.flat_map(fn {source_id, reads} ->
-        if Enum.member?(reads, :unknown), do: [], else: [{source_id, Enum.min(reads)}]
-      end)
-      |> Map.new()
-
-    moving(view, starts)
+    moving(view, RangeHistory.least_read(active, commits, sealed_ends(view)))
   end
 
   @doc """
@@ -166,17 +146,9 @@ defmodule Malachi.Purge.Points do
         do: {range_id, offset}
   end
 
-  # How far a reader positioned at `{index, offset}` has read the source at `source_index`.
-  defp read_up_to(_view, _source_id, source_index, {index, _offset}) when source_index > index, do: 0
-  defp read_up_to(_view, _source_id, source_index, {source_index, offset}), do: offset
-
-  # Past this source: read to its end, which the control plane knows only from its sealed segments.
-  defp read_up_to(view, source_id, _source_index, _past) do
-    case segments(view, source_id) do
-      [] -> :unknown
-      segments -> Broker.last_sealed_end(segments)
-    end
-  end
+  # Where each range's sealed records end, without the ranges that hold no segment: one walk of the topic.
+  defp sealed_ends(view),
+    do: for({id, [_ | _] = segments} <- view.segments, into: %{}, do: {id, Broker.last_sealed_end(segments)})
 
   defp segments(view, range_id), do: Map.get(view.segments, range_id, [])
 

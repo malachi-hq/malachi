@@ -48,6 +48,7 @@ defmodule Malachi.Broker do
   alias Malachi.Metadata
   alias Malachi.Position
   alias Malachi.Purge.Points
+  alias Malachi.RangeHistory
 
   # 64 MiB: the active segment asks to roll once it reaches this many encoded bytes (soft threshold,
   # checked at produce-batch boundaries, see `tally_bytes/3`).
@@ -1636,9 +1637,7 @@ defmodule Malachi.Broker do
   defp descends_at?(_range, nil, _at), do: false
 
   defp descends_at?(range, issuer, {index, _offset}) do
-    shared = issuer.parents ++ [issuer.id]
-
-    Enum.take(range.parents, length(shared)) == shared and index <= length(issuer.parents) and
+    RangeHistory.continues?(range, issuer) and index <= RangeHistory.own_index(issuer) and
       issuer.key_start <= range.key_start and range.key_end <= issuer.key_end
   end
 
@@ -1842,7 +1841,7 @@ defmodule Malachi.Broker do
 
       range ->
         sources = history_sources(range_id, range)
-        {source_index, source_offset} = normalize_cursor(cursor)
+        {source_index, source_offset} = RangeHistory.normalize(cursor)
         view = ReadView.new(broker, [range_id])
         read_history_page(view, sources, source_index, source_offset, max_records, read_fun)
     end
@@ -1915,7 +1914,7 @@ defmodule Malachi.Broker do
         {:error, :metadata_unavailable}
 
       true ->
-        {index, offset} = normalize_cursor(cursor)
+        {index, offset} = RangeHistory.normalize(cursor)
 
         page = %{
           view: view,
@@ -1953,7 +1952,7 @@ defmodule Malachi.Broker do
         {:error, :no_such_range}
 
       range ->
-        own = length(range.parents)
+        own = RangeHistory.own_index(range)
 
         case start do
           :earliest ->
@@ -2008,7 +2007,7 @@ defmodule Malachi.Broker do
   def own_source(%__MODULE__{} = broker, range_id) do
     case DSRSM.get_range(broker.dsrsm, topic_of_range(range_id), range_id) do
       nil -> nil
-      range -> length(range.parents)
+      range -> RangeHistory.own_index(range)
     end
   end
 
@@ -2064,9 +2063,8 @@ defmodule Malachi.Broker do
         0
 
       range ->
-        sources = Enum.map(history_sources(range_id, range), &elem(&1, 0))
-
-        sources
+        range
+        |> RangeHistory.sources()
         |> Enum.with_index()
         |> Enum.drop(index)
         |> Enum.map(fn
@@ -2624,15 +2622,14 @@ defmodule Malachi.Broker do
   # The ordered sources for a range's history: each sealed ancestor (its records filtered to the
   # target range's slice), then the range itself (no filter).
   defp history_sources(range_id, range) do
-    ancestors = Enum.map(range.parents, fn ancestor_id -> {ancestor_id, range} end)
-    ancestors ++ [{range_id, nil}]
+    Enum.map(RangeHistory.sources(range), fn
+      ^range_id -> {range_id, nil}
+      ancestor_id -> {ancestor_id, range}
+    end)
   end
 
-  defp normalize_cursor(:start), do: {0, 0}
-  defp normalize_cursor({source_index, source_offset}), do: {source_index, source_offset}
-
   # Whether a reader began without a position (`:start`: a new group, or a child range after a split,
-  # which starts over its ancestors) or resumed from one it held. `normalize_cursor/1` erases the
+  # which starts over its ancestors) or resumed from one it held. `RangeHistory.normalize/1` erases the
   # difference, and only the second kind of reader can have fallen behind retention.
   defp cursor_origin(:start), do: :start
   defp cursor_origin({_source_index, _source_offset}), do: :cursor
