@@ -121,8 +121,19 @@ defmodule Malachi.Metadata do
   What fences a group's checkpoints: how many times a group coordinator has opened the group (`epoch`,
   which a coordinator puts above its rebalance count in every generation it hands out), and the
   generation each range was last committed at, below which a commit of that range is refused.
+
+  Beside them, when the group was last seen (`group_active_at/3`): `opened_at`, when a coordinator first
+  opened it, and `last_commit_at`, when it last committed on any range of the topic. Both are the time the
+  command was accepted at (see `apply/3`), and both are absent from a fence that a build from before they
+  existed wrote. They fence nothing. `last_commit_at` is one time for the group and not one per range: a
+  commit prunes what it holds of retired ranges, so a time per range would go with the range a split retired.
   """
-  @type group_fence :: %{epoch: non_neg_integer(), generations: %{range_id() => non_neg_integer()}}
+  @type group_fence :: %{
+          required(:epoch) => non_neg_integer(),
+          required(:generations) => %{range_id() => non_neg_integer()},
+          optional(:opened_at) => non_neg_integer(),
+          optional(:last_commit_at) => non_neg_integer()
+        }
 
   @typedoc "A policy's name. The shape it names lives in `Malachi.Cluster.Policy`."
   @type policy_name :: Policy.name()
@@ -477,12 +488,13 @@ defmodule Malachi.Metadata do
   state is returned unchanged with an `{:error, reason}` reply.
 
   `at_ms` is the epoch ms the command was accepted at. `register_segment` reads it as the new segment's
-  `opened_at`, and `set_topic_hold` as the hold's `since_ms`. Inside ra it is the timestamp the leader wrote into the log
+  `opened_at`, `set_topic_hold` as the hold's `since_ms`, and a group's opening and its fenced commit as
+  when the group was last seen (`t:group_fence/0`). Inside ra it is the timestamp the leader wrote into the log
   entry (`Malachi.Cluster.MetadataMachine`), so every replica and every replay stamps the same value
   without the command carrying it. A cache applying a command it already submitted passes its own
   clock, and the next re-seed replaces that guess with the replicated value. `nil` (the two argument
   form, for callers with no clock) leaves `opened_at` unset, which `Malachi.Cluster.SegmentRoll`
-  treats as already due, and refuses a hold with `:invalid_hold`, since no replica could store its time.
+  treats as already due, leaves a group's times as they were, and refuses a hold with `:invalid_hold`, since no replica could store its time.
 
   `register_segment` requires the `segment_id` to be **globally unique** across the cluster
   (the broker-assigned contract). Within a vnode this is checked (`:segment_exists`), but
@@ -551,6 +563,11 @@ defmodule Malachi.Metadata do
       {:ok, _range} -> register_into_range(state, range_id, {segment_id, format}, replica_set, start_offset, at_ms)
     end
   end
+
+  defp apply_unfenced(state, {:commit_offset, group, topic, offsets, generation}, at_ms),
+    do: commit_at_generation(state, {group, topic}, offsets, generation, at_ms)
+
+  defp apply_unfenced(state, {:open_group, group, topic}, at_ms), do: open_group(state, {group, topic}, at_ms)
 
   defp apply_unfenced(state, command, _at_ms), do: do_apply(state, command)
 
@@ -715,37 +732,6 @@ defmodule Malachi.Metadata do
     merged = Map.merge(committed_offsets(state, group, topic), offsets)
     committed = Map.put(state.committed_offsets, {group, topic}, prune_offsets(state, topic, merged))
     {%{state | committed_offsets: committed}, :ok}
-  end
-
-  defp do_apply(%__MODULE__{} = state, {:commit_offset, group, topic, offsets, generation}) do
-    # A group member's commit, taken at `generation`. Its coordinator checked the generation when it was
-    # asked, but the commit reaches the log later, and by then the range may have moved to another member
-    # that committed it already: a generation names its coordinator's epoch above the rebalance count, and
-    # both only grow, so a range committed at a higher generation than this one refuses it whole, here,
-    # where every commit is ordered. A generation of an epoch below the group's last opening comes from a
-    # coordinator another one has superseded, which is refused apart (`:stale_epoch`) so that coordinator
-    # opens the group again. Otherwise the positions merge as above and each range remembers this
-    # generation, pruned alike.
-    fence = group_fence(state, group, topic)
-
-    cond do
-      Bitwise.bsr(generation, 32) < fence.epoch ->
-        {state, {:error, :stale_epoch}}
-
-      Enum.any?(offsets, fn {range_id, _position} -> Map.get(fence.generations, range_id, 0) > generation end) ->
-        {state, {:error, :stale_generation}}
-
-      true ->
-        fenced_commit(state, group, topic, offsets, generation, fence)
-    end
-  end
-
-  defp do_apply(%__MODULE__{} = state, {:open_group, group, topic}) do
-    # A group coordinator opening `group` of `topic`: it starts the group's next epoch, so every
-    # generation it hands out is above every generation an earlier coordinator of the group handed out.
-    fence = group_fence(state, group, topic)
-    fence = %{fence | epoch: fence.epoch + 1}
-    {%{state | group_fences: Map.put(state.group_fences, {group, topic}, fence)}, {:ok, fence.epoch}}
   end
 
   # Binds a topic to a policy NAME. The name is not checked against a definition here, and cannot be:
@@ -952,6 +938,17 @@ defmodule Malachi.Metadata do
   @spec group_fence(t(), group(), topic_name()) :: group_fence()
   def group_fence(%__MODULE__{} = state, group, topic),
     do: Map.get(state.group_fences, {group, topic}, %{epoch: 0, generations: %{}})
+
+  @doc """
+  When a consumer group was last seen on a topic, in epoch ms: its last commit on any of the topic's ranges,
+  or its first opening while it has never committed. `nil` for a group the control plane does not know, or
+  that only a build from before these times existed wrote.
+  """
+  @spec group_active_at(t(), group(), topic_name()) :: non_neg_integer() | nil
+  def group_active_at(%__MODULE__{} = state, group, topic) do
+    fence = group_fence(state, group, topic)
+    Map.get(fence, :last_commit_at) || Map.get(fence, :opened_at)
+  end
 
   @doc """
   Whether a consumer group exists for a topic: one a coordinator opened, or that committed a position
@@ -1331,9 +1328,42 @@ defmodule Malachi.Metadata do
 
   # --- internals: group fence ---
 
-  # The positions merge as the plain commit merges them, and each committed range remembers `generation`;
-  # both are pruned of retired ranges with one look at the topic's active ranges.
-  defp fenced_commit(state, group, topic, offsets, generation, fence) do
+  # A group coordinator opening a group of a topic: it starts the group's next epoch, so every generation
+  # it hands out is above every generation an earlier coordinator of the group handed out. Only the first
+  # opening is timed: a consumer that keeps restarting without ever committing is not one making progress.
+  defp open_group(state, {group, topic} = key, at_ms) do
+    fence = group_fence(state, group, topic)
+    fence = %{fence | epoch: fence.epoch + 1}
+    fence = if is_integer(at_ms), do: Map.put_new(fence, :opened_at, at_ms), else: fence
+    {%{state | group_fences: Map.put(state.group_fences, key, fence)}, {:ok, fence.epoch}}
+  end
+
+  # A group member's commit, taken at `generation`. Its coordinator checked the generation when it was
+  # asked, but the commit reaches the log later, and by then the range may have moved to another member
+  # that committed it already: a generation names its coordinator's epoch above the rebalance count, and
+  # both only grow, so a range committed at a higher generation than this one refuses it whole, here,
+  # where every commit is ordered. A generation of an epoch below the group's last opening comes from a
+  # coordinator another one has superseded, which is refused apart (`:stale_epoch`) so that coordinator
+  # opens the group again. Otherwise the positions merge as the plain commit merges them and each range
+  # remembers this generation, pruned alike.
+  defp commit_at_generation(state, {group, topic} = key, offsets, generation, at_ms) do
+    fence = group_fence(state, group, topic)
+
+    cond do
+      Bitwise.bsr(generation, 32) < fence.epoch ->
+        {state, {:error, :stale_epoch}}
+
+      Enum.any?(offsets, fn {range_id, _position} -> Map.get(fence.generations, range_id, 0) > generation end) ->
+        {state, {:error, :stale_generation}}
+
+      true ->
+        fence = if is_integer(at_ms), do: Map.put(fence, :last_commit_at, at_ms), else: fence
+        {fenced_commit(state, key, offsets, generation, fence), :ok}
+    end
+  end
+
+  # Positions and generations are both pruned of retired ranges with one look at the topic's active ranges.
+  defp fenced_commit(state, {group, topic} = key, offsets, generation, fence) do
     keep? = active_range_filter(state, topic)
     committed = state |> committed_offsets(group, topic) |> Map.merge(offsets) |> Map.filter(keep?)
 
@@ -1342,13 +1372,11 @@ defmodule Malachi.Metadata do
       |> Map.merge(Map.new(offsets, fn {range_id, _position} -> {range_id, generation} end))
       |> Map.filter(keep?)
 
-    state = %{
+    %{
       state
-      | committed_offsets: Map.put(state.committed_offsets, {group, topic}, committed),
-        group_fences: Map.put(state.group_fences, {group, topic}, %{fence | generations: generations})
+      | committed_offsets: Map.put(state.committed_offsets, key, committed),
+        group_fences: Map.put(state.group_fences, key, %{fence | generations: generations})
     }
-
-    {state, :ok}
   end
 
   # A segment exported before segments carried `opened_at` has no such key. It is completed with `nil`

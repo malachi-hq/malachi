@@ -782,6 +782,68 @@ defmodule Malachi.MetadataTest do
       assert Metadata.group_fence(Metadata.insert_topic(Metadata.new(), older), "g", "events").epoch == 0
     end
 
+    test "a group is timed by its first opening until it commits, then by its last commit" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      assert Metadata.group_active_at(state, "g", "events") == nil
+
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+      # a consumer that restarts over and over without committing does not look alive for it
+      {state, {:ok, 2}} = Metadata.apply(state, {:open_group, "g", "events"}, 2_000)
+      assert Metadata.group_active_at(state, "g", "events") == 1_000
+
+      generation = Bitwise.bsl(2, 32)
+      {state, :ok} = Metadata.apply(state, {:commit_offset, "g", "events", %{root => {0, 5}}, generation}, 3_000)
+      assert Metadata.group_active_at(state, "g", "events") == 3_000
+      {state, {:ok, 3}} = Metadata.apply(state, {:open_group, "g", "events"}, 4_000)
+      assert Metadata.group_active_at(state, "g", "events") == 3_000
+      assert Metadata.group_active_at(state, "g", "other_topic") == nil
+    end
+
+    test "a refused commit does not make a group look alive" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+
+      assert {^state, {:error, :stale_epoch}} =
+               Metadata.apply(state, {:commit_offset, "g", "events", %{root => {0, 1}}, 1}, 9_000)
+    end
+
+    test "the last commit's time outlives the range it was made on" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+      {state, {:ok, _left, _right}} = apply!(state, {:split_range, root})
+
+      # a member that has not heard of the split yet commits the range it retired
+      commit = {:commit_offset, "g", "events", %{root => {0, 5}}, Bitwise.bsl(1, 32)}
+      {state, :ok} = Metadata.apply(state, commit, 5_000)
+
+      assert Metadata.committed_offsets(state, "g", "events") == %{}
+      assert Metadata.group_active_at(state, "g", "events") == 5_000
+    end
+
+    test "without a clock, or through the plain commit, a group has no time" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = apply!(state, {:open_group, "g", "events"})
+      {state, :ok} = apply!(state, {:commit_offset, "g", "events", %{root => {0, 5}}, Bitwise.bsl(1, 32)})
+      {state, :ok} = Metadata.apply(state, {:commit_offset, "old", "events", %{root => {0, 5}}}, 9_000)
+
+      assert Metadata.group_active_at(state, "g", "events") == nil
+      assert Metadata.group_active_at(state, "old", "events") == nil
+      assert Metadata.group_known?(state, "old", "events")
+    end
+
+    test "a group's times ride along a vnode split at the fences' export format" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+      commit = {:commit_offset, "g", "events", %{root => {0, 5}}, Bitwise.bsl(1, 32)}
+      {state, :ok} = Metadata.apply(state, commit, 2_000)
+
+      {_source, export} = Metadata.extract_topic(state, "events")
+      assert export.export_format == 8
+
+      destination = Metadata.insert_topic(Metadata.new(), export)
+      assert %{opened_at: 1_000, last_commit_at: 2_000} = Metadata.group_fence(destination, "g", "events")
+    end
+
     test "the group fence commands route to their topic and are fenced while it migrates" do
       assert Metadata.command_target_topic({:open_group, "g", "events"}) == "events"
       assert Metadata.command_target_topic({:commit_offset, "g", "events", %{}, 1}) == "events"

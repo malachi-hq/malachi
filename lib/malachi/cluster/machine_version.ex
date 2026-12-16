@@ -63,7 +63,8 @@ defmodule Malachi.Cluster.MachineVersion do
   lack the key, so `Malachi.Cluster.SegmentRoll` treats a missing key as unknown and leaves the segment
   alone rather than raising or rolling it. The same holds for a topic export that carries the field
   (`:insert_topic`): a destination on older code stores a key it never reads, so the export format does
-  not move for it. A field an older member would act on, or one carried in the command, still takes a
+  not move for it. A consumer group's times (`Malachi.Metadata.group_active_at/3`) are filled the same way,
+  by its opening and its commits, and an older member carries them along untouched. A field an older member would act on, or one carried in the command, still takes a
   new shape at a new version.
 
   ## Holding the version during an upgrade
