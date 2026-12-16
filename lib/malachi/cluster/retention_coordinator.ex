@@ -196,20 +196,24 @@ defmodule Malachi.Cluster.RetentionCoordinator do
         for {key, _segments} <- plan.overridden, do: {:overridden, key}
 
     now = MapSet.new(now)
-    for started <- now |> MapSet.difference(state.warned) |> Enum.sort(), do: Logger.warning(warning(started, plan))
+    for started <- now |> MapSet.difference(state.warned) |> Enum.sort(), do: log_started(started, plan)
     %{state | warned: now}
   end
 
-  defp warning({:near_expiry, {group, topic} = key}, %{lags: lags}) do
+  defp log_started({:near_expiry, {group, topic} = key}, %{lags: lags}) do
     %{unread_bytes: bytes, headroom_ms: left} = Map.fetch!(lags, key)
-    I18n.t(:retention_group_near_expiry, group: group, topic: topic, bytes: bytes, seconds: div(left, 1000))
+    seconds = div(left, 1000)
+    Logger.warning(I18n.t(:retention_group_near_expiry, group: group, topic: topic, bytes: bytes, seconds: seconds))
   end
 
-  defp warning({:near_cap, {group, topic} = key}, %{pinned: pinned}),
-    do: I18n.t(:retention_group_near_pin_cap, group: group, topic: topic, bytes: Map.fetch!(pinned, key).bytes)
+  defp log_started({:near_cap, {group, topic} = key}, %{pinned: pinned}) do
+    bytes = Map.fetch!(pinned, key).bytes
+    Logger.warning(I18n.t(:retention_group_near_pin_cap, group: group, topic: topic, bytes: bytes))
+  end
 
-  defp warning({:overridden, {topic, cap} = key}, %{overridden: overridden}) do
-    I18n.t(:retention_pin_overridden, topic: topic, cap: cap_field(cap), segments: Map.fetch!(overridden, key))
+  defp log_started({:overridden, {topic, cap} = key}, %{overridden: overridden}) do
+    segments = Map.fetch!(overridden, key)
+    Logger.warning(I18n.t(:retention_pin_overridden, topic: topic, cap: cap_field(cap), segments: segments))
   end
 
   defp cap_field(:age), do: "retention.max_pin_age_ms"
