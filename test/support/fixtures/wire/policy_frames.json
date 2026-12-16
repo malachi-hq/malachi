@@ -191,6 +191,54 @@
         "resolution": "unresolved",
         "topic": "events"
       }
+    },
+    {
+      "codec": "define_policy_req",
+      "hex": "010000000670696e6e65640004010000000f636f6e73756d65725f67726f75707303000201000000056175646974010000000762696c6c696e670100000018726574656e74696f6e2e6d61785f70696e5f6167655f6d73010000000005265c000100000017726574656e74696f6e2e6d61785f70696e5f627974657301000000000010000001000000116261636b6c6f675f6d61785f6279746573010000000000200000",
+      "name": "define a policy with a list of names",
+      "value": {
+        "fields": [
+          [
+            "consumer_groups",
+            [
+              "audit",
+              "billing"
+            ]
+          ],
+          [
+            "retention.max_pin_age_ms",
+            86400000
+          ],
+          [
+            "retention.max_pin_bytes",
+            1048576
+          ],
+          [
+            "backlog_max_bytes",
+            2097152
+          ]
+        ],
+        "name": "pinned"
+      }
+    },
+    {
+      "codec": "list_policies_resp",
+      "hex": "00000001010000000670696e6e65640001010000000f636f6e73756d65725f67726f75707303000201000000056175646974010000000762696c6c696e67",
+      "name": "list response with a list of names",
+      "value": [
+        [
+          "pinned",
+          [
+            [
+              "consumer_groups",
+              [
+                "audit",
+                "billing"
+              ]
+            ]
+          ]
+        ]
+      ]
     }
   ]
 }

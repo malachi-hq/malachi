@@ -28,6 +28,9 @@ defmodule Malachi.Cluster.Policy do
     * **A bound below its field's floor.** `retention.segment_max_age_ms` rolls a topic's active
       segment, and a roll every few seconds would multiply the topic's segments for no retention a
       sweep running once a minute could deliver.
+    * **A field without the ones it needs.** Holding segments for a consumer group has no safe default
+      bound, so a policy that names one pin cap must name the other and the groups, and a backlog quota
+      needs all three: without an age cap a group that died would refuse every produce for good.
 
   `nil` is allowed for a bound and means that rule is off, which is how a policy overrides one of the
   two limits without inheriting the other.
@@ -45,43 +48,52 @@ defmodule Malachi.Cluster.Policy do
   @type name :: String.t()
 
   @typedoc """
-  A named storage policy: per-topic retention overrides and a placement spread attribute. Both keys are
-  optional; a policy applies only the ones it sets, falling back to the global defaults otherwise, except
-  `max_records`, which has no global value and is off when a policy leaves it out.
+  A named storage policy: per-topic retention overrides, a placement spread attribute, the consumer groups
+  retention looks at and a backlog quota. Every key is optional; a policy applies only the ones it sets,
+  falling back to the global defaults otherwise, except the fields marked `policy_only`, which have no global
+  value and are off when a policy leaves them out.
   """
   @type t :: %{
           optional(:retention) => %{
             optional(:max_age_ms) => non_neg_integer() | nil,
             optional(:max_bytes) => non_neg_integer() | nil,
             optional(:segment_max_age_ms) => pos_integer() | nil,
-            optional(:max_records) => non_neg_integer() | nil
+            optional(:max_records) => non_neg_integer() | nil,
+            optional(:max_pin_age_ms) => pos_integer() | nil,
+            optional(:max_pin_bytes) => pos_integer() | nil
           },
+          optional(:consumer_groups) => [String.t(), ...] | nil,
+          optional(:backlog_max_bytes) => pos_integer() | nil,
           optional(:spread_by) => String.t() | nil
         }
 
   @typedoc """
   How a field's value is checked and carried: a `:bound` is a non-negative integer or `nil` (the rule is
-  off); an `:attribute` is a non-empty string or `nil`.
+  off); an `:attribute` is a non-empty string or `nil`; `:names` is a list of 1 to 64 different names of 1 to
+  255 bytes each, or `nil`.
   """
-  @type field_type :: :bound | :attribute
+  @type field_type :: :bound | :attribute | :names
 
   @typedoc """
   One settable field: its flat `name` (what the wire, the CLI and the dashboard say), its `path` in the
   policy map, its `type`, the machine version that introduced it (`since`), and, for a bound, the
-  smallest value it accepts other than `nil` (`min`, default 0).
+  smallest value it accepts other than `nil` (`min`, default 0). `requires` names the fields a policy that
+  turns this one on must turn on too, and `policy_only` marks a field the cluster has no global value for.
   """
   @type field :: %{
           required(:name) => String.t(),
           required(:path) => [atom(), ...],
           required(:type) => field_type(),
           required(:since) => non_neg_integer(),
-          optional(:min) => non_neg_integer()
+          optional(:min) => non_neg_integer(),
+          optional(:requires) => [String.t()],
+          optional(:policy_only) => true
         }
 
   # Every field a policy can set, and the machine version that introduced each one.
   #
-  # This table is the only thing that grows when a field is added (as `max_records` was; pin caps, a
-  # backlog quota, a default TTL and a cleanup mode are next), and every surface reads
+  # This table is the only thing that grows when a field is added (as `max_records` and the pin caps were; a
+  # default TTL and a cleanup mode are next), and every surface reads
   # it: validation here, the wire codec, the mix task and the dashboard. A new field goes in at the release's new
   # `Malachi.Cluster.MachineVersion.code_version/0`, raised in the same change. That is what keeps a
   # replay deterministic: `{:define_policy, name, policy}` is validated against the group's EFFECTIVE
@@ -106,7 +118,43 @@ defmodule Malachi.Cluster.Policy do
     # sealed segments newer than it still hold this many. Its floor is 0, which keeps nothing sealed,
     # like `max_bytes: 0`. A policy is the only place it is set: there is no global value, so a policy written
     # before this field existed never inherits a rule that deletes (see `Malachi.Cluster.Retention`).
-    %{name: "retention.max_records", path: [:retention, :max_records], type: :bound, since: 12},
+    %{name: "retention.max_records", path: [:retention, :max_records], type: :bound, since: 12, policy_only: true},
+    # The consumer groups whose reading matters on the policy's topics: retention reports how far behind
+    # each is, and, with the two caps below, waits for them. A list the administrator writes and not every
+    # group that ever committed, since a commit never expires and any client that may consume can make one.
+    %{name: "consumer_groups", path: [:consumer_groups], type: :names, since: 14, policy_only: true},
+    # How long, and how many bytes of each range, retention keeps unread segments for those groups past its
+    # own rules. Both are needed and neither has a default: without one a group that died holds the disk
+    # until it is full. The age's floor is the sweep's default cadence, as for `segment_max_age_ms`.
+    %{
+      name: "retention.max_pin_age_ms",
+      path: [:retention, :max_pin_age_ms],
+      type: :bound,
+      since: 14,
+      min: 60_000,
+      requires: ["consumer_groups", "retention.max_pin_bytes"],
+      policy_only: true
+    },
+    %{
+      name: "retention.max_pin_bytes",
+      path: [:retention, :max_pin_bytes],
+      type: :bound,
+      since: 14,
+      min: 1,
+      requires: ["consumer_groups", "retention.max_pin_age_ms"],
+      policy_only: true
+    },
+    # How many sealed bytes of a topic the slowest of those groups may have unread before a produce to it is
+    # refused. It needs the pin's age cap, which is when a group that stopped no longer counts.
+    %{
+      name: "backlog_max_bytes",
+      path: [:backlog_max_bytes],
+      type: :bound,
+      since: 14,
+      min: 1,
+      requires: ["consumer_groups", "retention.max_pin_age_ms", "retention.max_pin_bytes"],
+      policy_only: true
+    },
     %{name: "spread_by", path: [:spread_by], type: :attribute, since: 3}
   ]
 
@@ -153,6 +201,12 @@ defmodule Malachi.Cluster.Policy do
       iex> Malachi.Cluster.Policy.valid?(%{spread_by: :rack})
       false
 
+      iex> Malachi.Cluster.Policy.valid?(%{consumer_groups: ["billing"]})
+      true
+
+      iex> Malachi.Cluster.Policy.valid?(%{retention: %{max_pin_age_ms: 86_400_000}})
+      false
+
   """
   @spec valid?(term()) :: boolean()
   def valid?(policy), do: valid?(policy, MachineVersion.code_version())
@@ -166,12 +220,17 @@ defmodule Malachi.Cluster.Policy do
 
   Answers `{:error, {:unsupported_policy_field, name, since}}` when the policy sets a field this build
   knows but `version` does not yet admit, so a caller can say "finish the rolling upgrade" rather than
-  "invalid", and `{:error, :invalid_policy}` for anything else that is not a policy: an unknown key, a
+  "invalid", `{:error, {:missing_policy_field, name, required}}` when it turns on a field without one that
+  field requires, and `{:error, :invalid_policy}` for anything else that is not a policy: an unknown key, a
   bound that is neither `nil` nor a non-negative integer at or above its field's `min`, an attribute
   that is not a non-empty string or `nil`, or a value that is not a map where the table has a nested map.
   """
   @spec validate(term(), non_neg_integer(), [field()]) ::
-          :ok | {:error, :invalid_policy | {:unsupported_policy_field, String.t(), non_neg_integer()}}
+          :ok
+          | {:error,
+             :invalid_policy
+             | {:unsupported_policy_field, String.t(), non_neg_integer()}
+             | {:missing_policy_field, String.t(), String.t()}}
   def validate(policy, version, fields \\ @fields)
 
   def validate(policy, version, fields) when is_map(policy) do
@@ -179,11 +238,35 @@ defmodule Malachi.Cluster.Policy do
 
     case Enum.find(later, &set?(policy, &1.path)) do
       %{name: name, since: since} -> {:error, {:unsupported_policy_field, name, since}}
-      nil -> if valid_level?(policy, Enum.map(admitted, &{&1.path, &1})), do: :ok, else: {:error, :invalid_policy}
+      nil -> validate_admitted(policy, admitted)
     end
   end
 
   def validate(_policy, _version, _fields), do: {:error, :invalid_policy}
+
+  defp validate_admitted(policy, admitted) do
+    if valid_level?(policy, Enum.map(admitted, &{&1.path, &1})),
+      do: check_required(policy, admitted),
+      else: {:error, :invalid_policy}
+  end
+
+  # The first field, in table order, that the policy turns on without one it requires. A field set to `nil`
+  # is a rule turned off: it requires nothing, and satisfies nobody else.
+  defp check_required(policy, fields) do
+    missing =
+      for %{requires: required} = field <- fields,
+          on?(policy, field),
+          name <- required,
+          not on?(policy, field(name, fields)),
+          do: {:missing_policy_field, field.name, name}
+
+    case missing do
+      [] -> :ok
+      [first | _rest] -> {:error, first}
+    end
+  end
+
+  defp on?(policy, %{path: path}), do: set?(policy, path) and get_in(policy, path) != nil
 
   # A policy map sets `path` when every step of it is a key of a map.
   defp set?(map, [key]) when is_map(map), do: Map.has_key?(map, key)
@@ -215,6 +298,9 @@ defmodule Malachi.Cluster.Policy do
   # before, or none if it had none. No current entry point can store such a value.
   @max_bound 0xFFFF_FFFF_FFFF_FFFF
 
+  @max_names 64
+  @max_name_bytes 255
+
   # `nil` turns a rule off, whatever the field's type.
   defp valid_value?(_field, nil), do: true
 
@@ -228,6 +314,17 @@ defmodule Malachi.Cluster.Policy do
   # spreading. Checked here rather than at the placement boundary so the store never holds a definition
   # that cannot do what it says.
   defp valid_value?(%{type: :attribute}, value), do: valid_name?(value)
+
+  # Bounded because the list is replicated and every one of its names is walked per range in a sweep. What a
+  # name may contain is the edge's check (`Malachi.Policies.define/3`), as for every other name.
+  # `length/1` is in the guard so that an improper list fails it: in the body it would raise, and a raise in
+  # the replicated command takes every member down again on each replay.
+  defp valid_value?(%{type: :names}, names) when length(names) in 1..@max_names do
+    Enum.uniq(names) == names and
+      Enum.all?(names, &(is_binary(&1) and byte_size(&1) in 1..@max_name_bytes))
+  end
+
+  defp valid_value?(%{type: :names}, _not_names), do: false
 
   @doc """
   A topic's effective placement spread attribute and where it comes from: the policy's `:spread_by`
@@ -247,6 +344,23 @@ defmodule Malachi.Cluster.Policy do
   @spec effective_spread_by(t() | nil, String.t() | nil) :: {String.t() | nil, :policy | :global}
   def effective_spread_by(%{spread_by: spread_by}, _global), do: {spread_by, :policy}
   def effective_spread_by(_no_spread_by, global), do: {global, :global}
+
+  @doc """
+  A topic's value of the top-level `policy_only` field `key` and where it comes from: the policy's when it
+  sets the field, otherwise off, since there is no global value to fall back to.
+
+  ## Examples
+
+      iex> Malachi.Cluster.Policy.effective_policy_only(%{consumer_groups: ["billing"]}, :consumer_groups)
+      {["billing"], :policy}
+
+      iex> Malachi.Cluster.Policy.effective_policy_only(nil, :backlog_max_bytes)
+      {nil, :global}
+
+  """
+  @spec effective_policy_only(t() | nil, :consumer_groups | :backlog_max_bytes) :: {term(), :policy | :global}
+  def effective_policy_only(%{} = policy, key) when is_map_key(policy, key), do: {Map.fetch!(policy, key), :policy}
+  def effective_policy_only(_policy, _key), do: {nil, :global}
 
   @doc """
   The attribute a segment of a topic bound to `policy` spreads over: `effective_spread_by/2` without
@@ -277,14 +391,23 @@ defmodule Malachi.Cluster.Policy do
 
   A field absent from `pairs` is absent from the policy (it inherits the global value), `nil` turns its
   rule off, and `0` is a real budget: the three stay distinct. Refuses an unknown name
-  (`{:unknown_policy_field, name}`), a value its type does not allow (`{:invalid_policy_field, name}`) and
-  a name given twice (`{:duplicate_policy_field, name}`). Checks the table of this build only: whether the
+  (`{:unknown_policy_field, name}`), a value its type does not allow (`{:invalid_policy_field, name}`),
+  a name given twice (`{:duplicate_policy_field, name}`) and a field without one it requires
+  (`{:missing_policy_field, name, required}`). A list of names is kept sorted. Checks the table of this build only: whether the
   cluster's effective version admits each field is the store's decision (`validate/3`).
   """
   @spec from_pairs([{String.t(), term()}], [field()]) ::
           {:ok, t()}
-          | {:error, {:unknown_policy_field | :invalid_policy_field | :duplicate_policy_field, String.t()}}
+          | {:error,
+             {:unknown_policy_field | :invalid_policy_field | :duplicate_policy_field, String.t()}
+             | {:missing_policy_field, String.t(), String.t()}}
   def from_pairs(pairs, fields \\ @fields) do
+    with {:ok, policy} <- put_pairs(pairs, fields),
+         :ok <- check_required(policy, fields),
+         do: {:ok, policy}
+  end
+
+  defp put_pairs(pairs, fields) do
     Enum.reduce_while(pairs, {:ok, %{}}, fn {name, value}, {:ok, policy} ->
       case field(name, fields) do
         nil ->
@@ -294,11 +417,14 @@ defmodule Malachi.Cluster.Policy do
           cond do
             set?(policy, path) -> {:halt, {:error, {:duplicate_policy_field, name}}}
             not valid_value?(field, value) -> {:halt, {:error, {:invalid_policy_field, name}}}
-            true -> {:cont, {:ok, put_path(policy, path, value)}}
+            true -> {:cont, {:ok, put_path(policy, path, in_order(field, value))}}
           end
       end
     end)
   end
+
+  defp in_order(%{type: :names}, names) when is_list(names), do: Enum.sort(names)
+  defp in_order(_field, value), do: value
 
   defp put_path(map, [key], value), do: Map.put(map, key, value)
   defp put_path(map, [key | rest], value), do: Map.put(map, key, put_path(Map.get(map, key, %{}), rest, value))

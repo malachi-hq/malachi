@@ -424,6 +424,11 @@ defmodule Malachi.Broker do
     end
   end
 
+  @doc "Those of `groups` that have neither joined nor committed on `topic`, in the order given."
+  @spec unknown_groups(t(), Metadata.topic_name(), [Metadata.group()]) :: [Metadata.group()]
+  def unknown_groups(%__MODULE__{} = broker, topic, groups),
+    do: Enum.reject(groups, &DSRSM.group_known?(broker.dsrsm, &1, topic))
+
   @doc "The legal hold on `topic` (`nil` for none), or `{:error, :no_such_topic}`."
   @spec legal_hold(t(), Metadata.topic_name()) :: {:ok, Metadata.legal_hold() | nil} | {:error, :no_such_topic}
   def legal_hold(%__MODULE__{} = broker, topic) do

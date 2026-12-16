@@ -223,6 +223,11 @@ defmodule Malachi.Cluster.DSRSM do
     query(dsrsm, topic_name, &Metadata.committed_offsets(&1, group, topic_name)) || %{}
   end
 
+  @doc "Whether a consumer group exists for `topic_name` (`Malachi.Metadata.group_known?/3`)."
+  @spec group_known?(t(), Metadata.group(), Metadata.topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = dsrsm, group, topic_name),
+    do: query(dsrsm, topic_name, &Metadata.group_known?(&1, group, topic_name)) == true
+
   @doc """
   The NAME of the storage policy `topic_name` points at, or `nil` if it points at none or the topic is
   unknown. The definition behind the name is a cluster object (`Malachi.Cluster.PolicyStore`).

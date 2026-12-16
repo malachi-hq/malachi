@@ -345,6 +345,7 @@ function decodeListAclsResp(payload) {
 //   <0:u8>                    null (the rule is off)
 //   <1:u8><integer:u64>       a non-negative integer bound
 //   <2:u8><len:u32><bytes>    a string
+//   <3:u8><count:u16>(putStr)*  a list of strings
 //
 // A field left out inherits the cluster's global value, so "inherit", "off" (null) and 0 stay distinct.
 // Fields are [name, value] pairs, in the order given. The server refuses an unknown field by name.
@@ -357,6 +358,10 @@ const POLICY_FIELDS = {
   'retention.max_bytes': 'bound',
   'retention.segment_max_age_ms': 'bound',
   'retention.max_records': 'bound',
+  consumer_groups: 'names',
+  'retention.max_pin_age_ms': 'bound',
+  'retention.max_pin_bytes': 'bound',
+  backlog_max_bytes: 'bound',
   spread_by: 'attribute',
 };
 
@@ -370,6 +375,9 @@ function putValue(value) {
     const bytes = Buffer.from(value, 'utf8');
     return Buffer.concat([Buffer.from([2]), u32(bytes.length), bytes]);
   }
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    return Buffer.concat([Buffer.from([3]), u16(value.length), ...value.map(putStr)]);
+  }
   // A number is taken only while it is exact: past 2^53 it has already been rounded, and sending it
   // would set a different bound than the caller wrote. Larger bounds travel as a BigInt, up to the
   // 2^64 - 1 the wire carries.
@@ -379,7 +387,7 @@ function putValue(value) {
   ) {
     return Buffer.concat([Buffer.from([1]), u64(value)]);
   }
-  throw new Error(`a policy value is null, a non-negative integer or a string, got: ${value}`);
+  throw new Error(`a policy value is null, a non-negative integer, a string or a list of strings, got: ${value}`);
 }
 
 function putFields(fields) {
@@ -395,6 +403,12 @@ function readValue(r) {
     return v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v;
   }
   if (tag === 2) return r.bytes(r.u32()).toString('utf8');
+  if (tag === 3) {
+    const count = r.u16();
+    const items = [];
+    for (let i = 0; i < count; i++) items.push(r.str());
+    return items;
+  }
   throw new Error(`unknown policy value tag ${tag}`);
 }
 

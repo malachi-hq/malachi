@@ -23,10 +23,20 @@ defmodule Mix.Tasks.Malachi.Policy do
   key). `retention.segment_max_age_ms` needs control-plane machine version 6, `retention.max_records`
   version 12.
 
+  `consumer_groups` names the consumer groups whose reading matters on the policy's topics, one per
+  `--set` (`--set consumer_groups=billing --set consumer_groups=audit`; a comma is part of the name).
+  `retention.max_pin_age_ms` (at least 60000) and `retention.max_pin_bytes` (per range, at least 1), set
+  together with it, keep segments those groups have not read past the other rules, up to either cap.
+  `backlog_max_bytes` (at least 1), set with the other three, refuses produces while the slowest of those groups
+  has more than that many sealed bytes unread. All four need version 14 and have no global value.
+
+  `define` replaces the whole definition: a field the new one leaves out is gone.
+
   `delete` refuses a policy a topic is still bound to, because such a topic stops expiring anything once
   the name no longer resolves; `--force` deletes it anyway. `bind` refuses a name the store does not
   define. `get` prints each bound's effective value and where it comes from (`policy`, `global`, or
-  `unresolved_backstop` for a topic bound to a name nothing defines).
+  `unresolved_backstop` for a topic bound to a name nothing defines), and the listed groups the topic does
+  not know, which protect nothing: a group that has not started, or a typo.
 
   Binding needs control-plane machine version 4: during a rolling upgrade it is refused until every node
   runs a release that implements it and the version pin is lifted.
@@ -118,18 +128,28 @@ defmodule Mix.Tasks.Malachi.Policy do
   def execute(_args, _opts, _call), do: {:error, usage()}
 
   # `--set field=value` and `--off field`, in the order given, as the flat pairs `Malachi.Policies`
-  # takes. A field set twice is left for `Malachi.Cluster.Policy.from_pairs/2` to refuse by name.
+  # takes. A field set twice is left for `Malachi.Cluster.Policy.from_pairs/2` to refuse by name, except a list
+  # of names, which takes one name per `--set`.
   defp pairs(opts) do
     sets = for {:set, assignment} <- opts, do: {:set, assignment}
     offs = for {:off, name} <- opts, do: {:off, name}
 
     Enum.reduce_while(sets ++ offs, {:ok, []}, fn entry, {:ok, acc} ->
       case pair(entry) do
-        {:ok, pair} -> {:cont, {:ok, acc ++ [pair]}}
+        {:ok, pair} -> {:cont, {:ok, add_pair(acc, pair)}}
         {:error, message} -> {:halt, {:error, message}}
       end
     end)
   end
+
+  defp add_pair(pairs, {name, [_ | _] = names}) do
+    case List.keyfind(pairs, name, 0) do
+      {^name, earlier} when is_list(earlier) -> List.keyreplace(pairs, name, 0, {name, earlier ++ names})
+      _first -> pairs ++ [{name, names}]
+    end
+  end
+
+  defp add_pair(pairs, pair), do: pairs ++ [pair]
 
   defp pair({:off, name}) do
     if Policy.field(name), do: {:ok, {name, nil}}, else: {:error, unknown_field(name)}
@@ -154,8 +174,9 @@ defmodule Mix.Tasks.Malachi.Policy do
     end
   end
 
-  defp parse_value(:attribute, ""), do: {:error, :value}
+  defp parse_value(_type, ""), do: {:error, :value}
   defp parse_value(:attribute, raw), do: {:ok, raw}
+  defp parse_value(:names, raw), do: {:ok, [raw]}
 
   defp unknown_field(name),
     do: "unknown policy field #{name} (known: #{Enum.map_join(Policy.fields(), ", ", & &1.name)})"
@@ -190,10 +211,14 @@ defmodule Mix.Tasks.Malachi.Policy do
       for {name, value, origin} <- Policies.effective_pairs(topic_policy),
           do: "#{name}\t#{format_value(value)}\t(#{origin})"
 
-    Enum.join(["topic\t#{topic_policy.topic}", "policy\t#{binding}" | lines], "\n")
+    unknown =
+      for group <- Map.get(topic_policy, :unknown_groups, []), do: "unknown group\t#{group}\t(has not read this topic)"
+
+    Enum.join(["topic\t#{topic_policy.topic}", "policy\t#{binding}" | lines ++ unknown], "\n")
   end
 
   defp format_value(nil), do: "off"
+  defp format_value(names) when is_list(names), do: Enum.join(names, ", ")
   defp format_value(value), do: to_string(value)
 
   defp usage do

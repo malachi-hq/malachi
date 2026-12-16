@@ -1639,6 +1639,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "O campo de política %{field} foi informado duas vezes.",
       "en_US" => "The policy field %{field} is given twice."
     },
+    "errors.policies.missing_policy_field" => %{
+      "pt_BR" => "O campo de política %{field} exige que %{required} também seja definido na mesma política.",
+      "en_US" => "The policy field %{field} needs %{required} set in the same policy."
+    },
     "errors.policies.timeout" => %{
       "pt_BR" => "O cluster não respondeu a tempo. Tente de novo em instantes.",
       "en_US" => "The cluster did not answer in time. Try again shortly."

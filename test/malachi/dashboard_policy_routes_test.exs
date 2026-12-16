@@ -104,9 +104,26 @@ defmodule Malachi.DashboardPolicyRoutesTest do
     assert {200, %{"policy" => nil, "resolution" => "none", "definition" => nil}} = req(:GET, ctx.topic_path, ctx.admin)
   end
 
+  test "the consumer groups travel as a JSON list, with the ones the topic does not know", ctx do
+    assert {200, _} = req(:PUT, "/policies/#{ctx.name}", ctx.admin, %{fields: %{"consumer_groups" => ["b", "a"]}})
+    assert {200, %{"policies" => listed}} = req(:GET, "/policies", ctx.admin)
+    assert %{"name" => ctx.name, "fields" => %{"consumer_groups" => ["a", "b"]}} in listed
+
+    assert {200, _} = req(:PUT, ctx.topic_path, ctx.admin, %{policy: ctx.name})
+    assert {200, %{"unknown_groups" => ["a", "b"], "effective" => effective}} = req(:GET, ctx.topic_path, ctx.admin)
+    assert %{"field" => "consumer_groups", "value" => ["a", "b"], "origin" => "policy"} in effective
+  end
+
   test "refusals are named and mapped to a status", ctx do
     assert {400, %{"type" => "errors.policies.unknown_policy_field", "field" => "retention.ms"}} =
              req(:PUT, "/policies/#{ctx.name}", ctx.admin, %{fields: %{"retention.ms" => 1}})
+
+    assert {400,
+            %{
+              "type" => "errors.policies.missing_policy_field",
+              "field" => "retention.max_pin_bytes",
+              "required" => "consumer_groups"
+            }} = req(:PUT, "/policies/#{ctx.name}", ctx.admin, %{fields: %{"retention.max_pin_bytes" => 1}})
 
     assert {400, %{"type" => "errors.http.invalid_request"}} = req(:PUT, "/policies/#{ctx.name}", ctx.admin, %{nope: 1})
     assert {400, %{"type" => "errors.http.invalid_request"}} = req(:PUT, ctx.topic_path, ctx.admin, %{policy: 1})

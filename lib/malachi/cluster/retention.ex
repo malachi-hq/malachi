@@ -83,6 +83,7 @@ defmodule Malachi.Cluster.Retention do
   # The retention bounds a policy can set, read from the one table of policy fields, so a bound added
   # there is reported and applied without a second list to keep in step.
   @retention_keys for %{path: [:retention, key]} <- Policy.fields(), do: key
+  @policy_only_keys for %{path: [:retention, key], policy_only: true} <- Policy.fields(), do: key
 
   @typedoc "Where an effective bound came from."
   @type origin :: :policy | :global | :unresolved_backstop
@@ -264,6 +265,8 @@ defmodule Malachi.Cluster.Retention do
         retention: %{
           max_age_ms: {1_000, :global},
           max_bytes: {nil, :global},
+          max_pin_age_ms: {nil, :global},
+          max_pin_bytes: {nil, :global},
           max_records: {nil, :global},
           segment_max_age_ms: {nil, :global}
         }
@@ -276,6 +279,8 @@ defmodule Malachi.Cluster.Retention do
         retention: %{
           max_age_ms: {1_000, :global},
           max_bytes: {0, :policy},
+          max_pin_age_ms: {nil, :global},
+          max_pin_bytes: {nil, :global},
           max_records: {nil, :global},
           segment_max_age_ms: {nil, :global}
         }
@@ -315,9 +320,9 @@ defmodule Malachi.Cluster.Retention do
 
   defp from_global(global_policy), do: Map.new(@retention_keys, &{&1, {global_value(global_policy, &1), :global}})
 
-  # A record count bound comes from a policy only (see "Record count" in the module doc), whatever the global
-  # map carries, so no wiring mistake can make every policy that leaves it out inherit a rule that deletes.
-  defp global_value(_global_policy, :max_records), do: nil
+  # A bound that comes from a policy only (the record count, see the module doc, and the pin caps), whatever the
+  # global map carries, so no wiring mistake can make every policy that leaves it out inherit the rule.
+  defp global_value(_global_policy, key) when key in @policy_only_keys, do: nil
   defp global_value(global_policy, key), do: Map.get(global_policy, key)
 
   # The bounds alone, which is all the sweep needs.

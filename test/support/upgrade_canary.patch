@@ -54,7 +54,7 @@ index 19ee988a..1f065fa1 100644
  
 +  @doc """
 +  UPGRADE CANARY (test/support/upgrade_canary.patch): writes `note` into `topic`'s metadata through the
-+  control plane, a command introduced at machine version 14.
++  control plane, a command introduced at machine version 15.
 +  """
 +  @spec canary_note(t(), Metadata.topic_name(), term()) :: {t(), term()}
 +  def canary_note(%__MODULE__{} = broker, topic, note), do: apply_metadata(broker, {:canary_note, topic, note})
@@ -99,14 +99,14 @@ index 25f0f782..cea78a6e 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -113,7 +113,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # released.
-   # 13 introduces the arc a vnode cedes in a split in `Malachi.Metadata`: `{:cede_arc, arc}` and
    # `{:reclaim_arc, arc}`, at the next version since 12 is released.
--  @code_version 13
+   # 14 introduces the `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
+   # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, at the next version since 13 is released.
+-  @code_version 14
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 14 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 15 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 14
++  @code_version 15
  
    @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
    @type command_key :: {atom(), non_neg_integer()}
@@ -163,7 +163,7 @@ index 03a51c32..581342e0 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 14
++      {:canary_note, 3} => 15
      }
    end
  

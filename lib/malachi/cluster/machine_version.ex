@@ -48,7 +48,9 @@ defmodule Malachi.Cluster.MachineVersion do
   version 11 is where it introduced the legal hold (`{:set_topic_hold, topic, request}`), and version 12 is
   where `Malachi.Cluster.Policy` introduced the `retention.max_records` field, and version 13 is where
   `Malachi.Metadata` introduced the arc a vnode cedes in a split (`{:cede_arc, arc}` and
-  `{:reclaim_arc, arc}`), so each time the others moved with nothing but that no-op.
+  `{:reclaim_arc, arc}`), and version 14 is where `Malachi.Cluster.Policy` introduced the consumer group
+  fields (`consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
+  `backlog_max_bytes`), so each time the others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -64,8 +66,8 @@ defmodule Malachi.Cluster.MachineVersion do
   alone rather than raising or rolling it. The same holds for a topic export that carries the field
   (`:insert_topic`): a destination on older code stores a key it never reads, so the export format does
   not move for it. A consumer group's times (`Malachi.Metadata.group_active_at/3`) are filled the same way,
-  by its opening and its commits, and an older member carries them along untouched. A field an older member would act on, or one carried in the command, still takes a
-  new shape at a new version.
+  by its opening and its commits, and an older member carries them along untouched. A field an older
+  member would act on, or one carried in the command, still takes a new shape at a new version.
 
   ## Holding the version during an upgrade
 
@@ -117,7 +119,9 @@ defmodule Malachi.Cluster.MachineVersion do
   # released.
   # 13 introduces the arc a vnode cedes in a split in `Malachi.Metadata`: `{:cede_arc, arc}` and
   # `{:reclaim_arc, arc}`, at the next version since 12 is released.
-  @code_version 13
+  # 14 introduces the `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
+  # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, at the next version since 13 is released.
+  @code_version 14
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}

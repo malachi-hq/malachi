@@ -67,10 +67,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # a compare-and-swap on the expected replica set, 8 where `Malachi.Metadata` introduced the group
         # fence, 9 where `Malachi.Metadata` introduced the manual purge, 10 where `Malachi.Metadata`
         # introduced the batch storage format, 11 where `Malachi.Metadata` introduced the legal hold, 12
-        # where `Malachi.Cluster.Policy` introduced `retention.max_records`, and 13 where `Malachi.Metadata`
-        # introduced the arc a vnode cedes in a split; each time the others moved with it, paying nothing but
+        # where `Malachi.Cluster.Policy` introduced `retention.max_records`, 13 where `Malachi.Metadata`
+        # introduced the arc a vnode cedes in a split, and 14 where `Malachi.Cluster.Policy` introduced the
+        # consumer group fields; each time the others moved with it, paying nothing but
         # a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 13
+        assert unquote(machine).version() == 14
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))

@@ -240,6 +240,8 @@ defmodule Malachi.Cluster.RetentionTest do
                retention: %{
                  max_age_ms: {5_000, :global},
                  max_bytes: {nil, :global},
+                 max_pin_age_ms: {nil, :global},
+                 max_pin_bytes: {nil, :global},
                  max_records: {nil, :global},
                  segment_max_age_ms: {nil, :global}
                }
@@ -254,6 +256,8 @@ defmodule Malachi.Cluster.RetentionTest do
                retention: %{
                  max_age_ms: {nil, :policy},
                  max_bytes: {0, :policy},
+                 max_pin_age_ms: {nil, :global},
+                 max_pin_bytes: {nil, :global},
                  max_records: {nil, :global},
                  segment_max_age_ms: {nil, :global}
                }
@@ -265,6 +269,8 @@ defmodule Malachi.Cluster.RetentionTest do
                %{
                  max_age_ms: {5_000, :global},
                  max_bytes: {7, :policy},
+                 max_pin_age_ms: {nil, :global},
+                 max_pin_bytes: {nil, :global},
                  max_records: {nil, :global},
                  segment_max_age_ms: {nil, :global}
                }
@@ -278,6 +284,8 @@ defmodule Malachi.Cluster.RetentionTest do
                retention: %{
                  max_age_ms: {5_000, :global},
                  max_bytes: {nil, :global},
+                 max_pin_age_ms: {nil, :global},
+                 max_pin_bytes: {nil, :global},
                  max_records: {nil, :global},
                  segment_max_age_ms: {nil, :global}
                }
@@ -290,6 +298,8 @@ defmodule Malachi.Cluster.RetentionTest do
                retention: %{
                  max_age_ms: {42, :unresolved_backstop},
                  max_bytes: {nil, :unresolved_backstop},
+                 max_pin_age_ms: {nil, :unresolved_backstop},
+                 max_pin_bytes: {nil, :unresolved_backstop},
                  max_records: {nil, :unresolved_backstop},
                  segment_max_age_ms: {nil, :unresolved_backstop}
                }

@@ -695,7 +695,8 @@ defmodule Malachi.Dashboard do
           "effective" =>
             Enum.map(Policies.effective_pairs(topic_policy), fn {field, value, origin} ->
               %{"field" => field, "value" => value, "origin" => Atom.to_string(origin)}
-            end)
+            end),
+          "unknown_groups" => topic_policy.unknown_groups
         })
 
       error ->

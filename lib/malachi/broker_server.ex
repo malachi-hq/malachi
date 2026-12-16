@@ -206,6 +206,16 @@ defmodule Malachi.BrokerServer do
   def topic_policy_name(server, topic), do: GenServer.call(server, {:topic_policy_name, topic})
 
   @doc """
+  Those of `groups` that have neither joined nor committed on `topic` (`Malachi.Broker.unknown_groups/3`), as
+  this node's view of the control plane has it, or `{:error, :metadata_unavailable}` while this node has not
+  yet heard from the topic's vnode.
+  """
+  @spec unknown_groups(GenServer.server(), Malachi.Metadata.topic_name(), [Malachi.Metadata.group()]) ::
+          {:ok, [Malachi.Metadata.group()]} | {:error, :metadata_unavailable}
+  def unknown_groups(_server, _topic, []), do: {:ok, []}
+  def unknown_groups(server, topic, groups), do: GenServer.call(server, {:unknown_groups, topic, groups})
+
+  @doc """
   Places a legal hold on `topic` or releases it with `nil` (#307, `Malachi.Broker.set_topic_hold/3`).
   """
   @spec set_topic_hold(GenServer.server(), Malachi.Metadata.topic_name(), Malachi.Metadata.hold_request()) ::
@@ -735,6 +745,14 @@ defmodule Malachi.BrokerServer do
   def handle_call({:topic_policy_name, topic}, _from, state) do
     if topic_metadata_ready?(state, topic) do
       {:reply, Broker.topic_policy_name(state.broker, topic), state}
+    else
+      {:reply, {:error, :metadata_unavailable}, state}
+    end
+  end
+
+  def handle_call({:unknown_groups, topic, groups}, _from, state) do
+    if topic_metadata_ready?(state, topic) do
+      {:reply, {:ok, Broker.unknown_groups(state.broker, topic, groups)}, state}
     else
       {:reply, {:error, :metadata_unavailable}, state}
     end
