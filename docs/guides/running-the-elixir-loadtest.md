@@ -227,8 +227,8 @@ the recorded ref then reads `<sha>-dirty` rather than naming a commit.
 ## Reading the output
 
 Beyond throughput and the latency tail, this generator reports `dropped` connections, `overloaded`
-(requests the server shed under backpressure) and `rate_limited` (requests a configured quota refused),
-as the Node one does. Those three are the difference between a server that is slow and a server that is
+(requests the server shed under backpressure), `rate_limited` (requests a configured quota refused) and
+`backlog_full` (appends to a topic over its policy's backlog quota), as the Node one does. Those four are the difference between a server that is slow and a server that is
 shedding, and a throughput number taken while any of them is climbing describes the backpressure rather
 than the capacity. A dropped connection is reconnected and the run goes on; the drop is what is counted.
 

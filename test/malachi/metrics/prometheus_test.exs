@@ -330,6 +330,8 @@ defmodule Malachi.Metrics.PrometheusTest do
         ],
         pinned: [%{topic: "orders", reader: :group, group: "billing", segments: 2, bytes: 640}],
         pin_overrides: [%{topic: "orders", cap: :age, segments: 4}],
+        backlogs: [%{topic: "orders", bytes: 900, limit: 800}],
+        backlog_refused: [%{topic: "orders", appends: 7}],
         failures: %{migrating: 1, segment_active: 0, legal_hold: 3, other: 2},
         sweeps: sweeps(5, 1_789_000_100.5)
       }
@@ -432,6 +434,10 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert out =~ ~s(malachi_retention_pinned_bytes{#{billing}} 640\n)
       assert out =~ "# TYPE malachi_retention_pin_overrides_total counter\n"
       assert out =~ ~s(malachi_retention_pin_overrides_total{topic="orders",cap="age"} 4\n)
+      assert out =~ ~s(malachi_backlog_bytes{topic="orders"} 900\n)
+      assert out =~ ~s(malachi_backlog_limit_bytes{topic="orders"} 800\n)
+      assert out =~ "# TYPE malachi_backlog_refused_total counter\n"
+      assert out =~ ~s(malachi_backlog_refused_total{topic="orders"} 7\n)
     end
 
     test "the sweep duration is a histogram in seconds whose count is the number of sweeps" do

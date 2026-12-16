@@ -10,6 +10,7 @@ defmodule Malachi.Test.StreamCluster do
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Log.Record
+  alias Malachi.Retention.BacklogQuota
   alias Malachi.Test.RaPeers
 
   @key {__MODULE__, :live}
@@ -105,6 +106,26 @@ defmodule Malachi.Test.StreamCluster do
   @doc "Applies a heal command through the broker on this node, as the application wires it."
   @spec apply_heal(term()) :: :ok
   def apply_heal(command), do: BrokerServer.apply_heal(@broker, [command])
+
+  @doc """
+  Starts, unlinked, a backlog quota worker on this node, as the application runs one on each, measuring the
+  topics bound to the policy `policy_name` through this node's own broker. It passes only when asked to.
+  """
+  @spec start_backlog_quota(String.t(), Malachi.Cluster.Policy.t()) :: :ok
+  def start_backlog_quota(policy_name, policy) do
+    {:ok, _pid} =
+      GenServer.start(
+        BacklogQuota,
+        [
+          interval: 3_600_000,
+          policies: fn -> {:ok, %{policy_name => policy}} end,
+          views: &BrokerServer.backlog_views(@broker, &1)
+        ],
+        name: BacklogQuota
+      )
+
+    :ok
+  end
 
   @doc "The broker on this node's view of the metadata."
   @spec metadata() :: Malachi.Metadata.t()

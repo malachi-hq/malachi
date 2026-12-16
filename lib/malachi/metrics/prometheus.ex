@@ -238,6 +238,8 @@ defmodule Malachi.Metrics.Prometheus do
       group_lags: [],
       pinned: [],
       pin_overrides: [],
+      backlogs: [],
+      backlog_refused: [],
       failures: Map.new(Malachi.Metrics.retention_failure_replies(), &{&1, 0}),
       sweeps: %{buckets: Enum.map(Histogram.edges(), &{&1, 0}), count: 0, sum_us: 0, created: 0.0}
     }
@@ -365,6 +367,25 @@ defmodule Malachi.Metrics.Prometheus do
         "Sealed segments the sweep released although a consumer group had not read them, because the pin " <>
           "reached a cap: cap=age is max_pin_age_ms, cap=bytes is max_pin_bytes",
         Enum.map(retention.pin_overrides, &{[topic: &1.topic, cap: &1.cap], &1.segments})
+      ),
+      metric(
+        "malachi_backlog_bytes",
+        :gauge,
+        "Sealed bytes the slowest counted consumer group of a topic under a backlog quota has not read; every " <>
+          "node reports the same topics, so take the maximum across nodes, not the sum",
+        Enum.map(retention.backlogs, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_backlog_limit_bytes",
+        :gauge,
+        "The backlog quota of those topics (backlog_max_bytes)",
+        Enum.map(retention.backlogs, &{[topic: &1.topic], &1.limit})
+      ),
+      metric(
+        "malachi_backlog_refused_total",
+        :counter,
+        "Appends this node refused with backlog_full, per topic",
+        Enum.map(retention.backlog_refused, &{[topic: &1.topic], &1.appends})
       ),
       histogram(
         "malachi_retention_sweep_duration_seconds",

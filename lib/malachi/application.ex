@@ -75,6 +75,7 @@ defmodule Malachi.Application do
   alias Malachi.DataPlaneRouter
   alias Malachi.I18n
   alias Malachi.Metadata
+  alias Malachi.Retention.BacklogQuota
   alias Malachi.Retention.Expirer
   alias Malachi.Retention.Orphans
   alias Malachi.Retention.OrphanSweeper
@@ -513,7 +514,7 @@ defmodule Malachi.Application do
 
     # Coordinators reference the broker (and, when sharded, the vnodes' ra clusters), so they come last;
     # the sharded control plane also gets the lease + manual rebalancing coordinator (R3-b-iii).
-    log_stack ++ coordinator_children(cluster, vnodes) ++ rebalance_children(nodes, vnodes)
+    log_stack ++ [backlog_quota_child()] ++ coordinator_children(cluster, vnodes) ++ rebalance_children(nodes, vnodes)
   end
 
   @doc """
@@ -1653,6 +1654,13 @@ defmodule Malachi.Application do
       end
     end)
     |> Map.new()
+  end
+
+  # On every node, since each answers the appends of the segments it leads, and one whatever the data plane's
+  # shards, since the table it owns is the node's. After the brokers it asks.
+  defp backlog_quota_child do
+    interval = Application.get_env(:malachi, :backlog_interval_ms, 5_000)
+    {BacklogQuota, name: BacklogQuota, interval: interval}
   end
 
   # The scrub runs on EVERY node, not just the leader: only a node can read its own disk, and a

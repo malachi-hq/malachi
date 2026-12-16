@@ -248,6 +248,14 @@ defmodule Malachi.Cluster.DSRSM do
   end
 
   @doc """
+  What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`),
+  from every vnode, read where each is: building `merged_metadata/1` for a few topics would copy them all.
+  """
+  @spec backlog_views(t(), %{Metadata.policy_name() => [Metadata.group()]}) :: [Metadata.backlog_view()]
+  def backlog_views(%__MODULE__{vnodes: vnodes}, groups_by_policy),
+    do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.backlog_views(&1, groups_by_policy))
+
+  @doc """
   The union of every vnode's `Metadata`: a single flat view for whole-cluster consumers (retention,
   healing) that iterate all segments. Topics/ranges/segments/offsets are disjoint across vnodes (each
   topic lives on one vnode), so the union is unambiguous; with one vnode it is that vnode's metadata.

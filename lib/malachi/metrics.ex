@@ -297,7 +297,9 @@ defmodule Malachi.Metrics do
       `headroom_ms`. A pair past the group label cap is folded as `record_retention_skip/6` folds it, the
       bytes added and the least headroom kept;
     * `:pinned` - what each of those groups keeps past the other rules, `{group, topic}` to `segments` and
-      `bytes`, folded the same way.
+      `bytes`, folded the same way;
+    * `:backlog` - the backlog of each topic under a quota, topic to `bytes` and `limit`, reported by this
+      node's `Malachi.Retention.BacklogQuota`.
 
   A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it leads (or one
   for the node when the control plane is not sharded), each sweeping only its own topics, so each replaces
@@ -308,7 +310,7 @@ defmodule Malachi.Metrics do
   A reporter that stops (its vnode moved to another node) never reports again, so the first report of a
   reporter has this server monitor it, and its rows go when it does.
   """
-  @spec record_retention_report(:held | :group_lag | :pinned, pid(), map()) :: :ok
+  @spec record_retention_report(:held | :group_lag | :pinned | :backlog, pid(), map()) :: :ok
   def record_retention_report(kind, reporter, report) when is_pid(reporter) and is_map(report) do
     rows = report_rows(kind, report)
     :ets.insert(@metrics_table, for({label, row} <- rows, do: {{:retention_report, kind, reporter, label}, row}))
@@ -325,6 +327,9 @@ defmodule Malachi.Metrics do
 
   defp report_rows(:held, held),
     do: Map.new(held, fn {topic, %{segments: n, bytes: b}} -> {topic, %{segments: n, bytes: b}} end)
+
+  defp report_rows(:backlog, backlogs),
+    do: Map.new(backlogs, fn {topic, backlog} -> {topic, Map.take(backlog, [:bytes, :limit])} end)
 
   defp report_rows(:group_lag, lags), do: by_group_label(lags, [:unread_bytes, :headroom_ms])
   defp report_rows(:pinned, pinned), do: by_group_label(pinned, [:segments, :bytes])
@@ -361,6 +366,14 @@ defmodule Malachi.Metrics do
   def record_retention_pin_override(topic, cap, segments) do
     key = {:retention_pin_override, topic, cap}
     :ets.update_counter(@metrics_table, key, {2, segments}, {key, 0})
+    :ok
+  end
+
+  @doc "Records `count` appends to `topic` refused because it is over its backlog quota."
+  @spec record_backlog_refused(String.t(), pos_integer()) :: :ok
+  def record_backlog_refused(topic, count) do
+    key = {:backlog_refused, topic}
+    :ets.update_counter(@metrics_table, key, {2, count}, {key, 0})
     :ok
   end
 
@@ -402,6 +415,8 @@ defmodule Malachi.Metrics do
           group_lags: [map()],
           pinned: [map()],
           pin_overrides: [map()],
+          backlogs: [map()],
+          backlog_refused: [map()],
           failures: %{atom() => non_neg_integer()},
           sweeps: map()
         }
@@ -449,6 +464,12 @@ defmodule Malachi.Metrics do
       for {{topic, reader, group}, row} <- report_snapshot(:pinned, :bytes),
           do: Map.merge(row, %{topic: topic, reader: reader, group: group})
 
+    backlogs = for {topic, row} <- report_snapshot(:backlog, :bytes), do: Map.put(row, :topic, topic)
+
+    backlog_refused =
+      for [topic, appends] <- :ets.match(@metrics_table, {{:backlog_refused, :"$1"}, :"$2"}),
+          do: %{topic: topic, appends: appends}
+
     pin_overrides =
       for [topic, cap, segments] <- :ets.match(@metrics_table, {{:retention_pin_override, :"$1", :"$2"}, :"$3"}),
           do: %{topic: topic, cap: cap, segments: segments}
@@ -463,6 +484,8 @@ defmodule Malachi.Metrics do
       group_lags: Enum.sort(group_lags),
       pinned: Enum.sort(pinned),
       pin_overrides: Enum.sort(pin_overrides),
+      backlogs: Enum.sort(backlogs),
+      backlog_refused: Enum.sort(backlog_refused),
       failures: Map.new(@retention_failure_replies, &{&1, get_counter({:retention_expire_failure, &1})}),
       sweeps: histogram_snapshot(:persistent_term.get(@retention_sweep_key, nil))
     }

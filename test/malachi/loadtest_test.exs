@@ -719,6 +719,15 @@ defmodule Malachi.LoadtestTest do
       end)
     end
 
+    test "an append refused over the topic's backlog quota is counted apart, and not sent again" do
+      with_stream_server(%{27 => {:after, 1, {:refuse_append, "backlog_full"}, :default}}, fn port, stub ->
+        r = run(scenario: :produce, connections: 1, batch: 2, port: port, topic: "t")
+        assert r.backlog_full == StreamStub.refused(stub) and r.backlog_full == 1
+        assert r.errors == 0 and r.error_reasons == %{}
+        assert r.overloaded == 0 and r.rate_limited == 0
+      end)
+    end
+
     # `not_primary` and `sealed` refuse an append the broker stored nothing of because a roll placed its
     # range's next segment on another node: the producer sends it again as routing, so a run over a normal
     # roll records no error, and a prepopulate over one does not fail its setup.

@@ -132,6 +132,11 @@ defmodule Malachi.Telemetry do
     * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep expired segments a
       listed group has not read, because the pin reached its `cap`: `:age` (`max_pin_age_ms`) or `:bytes`
       (`max_pin_bytes`). Nothing is emitted for a topic whose caps released nothing unread.
+    * `[:malachi, :backlog, :measured]`. `%{topics}` / `%{backlogs}` - a pass of this node's backlog quota
+      worker: `backlogs` maps every topic under a quota to the sealed `bytes` its slowest counted group has
+      not read, the `limit`, and that `group`. Each pass replaces the one before. Every node emits its own,
+      of the same topics, so they are not to be added up.
+    * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
     * `[:malachi, :storage, :roll]` with `reason: :size | :time` - why a segment was rolled.
 
   Emitting is a no-op fast path when nothing is attached, so these are safe on the hot path.
@@ -355,6 +360,21 @@ defmodule Malachi.Telemetry do
   @spec retention_pin_override(String.t(), Malachi.Cluster.Retention.pin_cap(), pos_integer()) :: :ok
   def retention_pin_override(topic, cap, segments) do
     :telemetry.execute([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap})
+  end
+
+  @doc """
+  The backlog of every topic under a quota (`Malachi.Retention.BacklogQuota.run_now/1`), over it or not; an
+  empty map when no policy sets one.
+  """
+  @spec backlog(%{Malachi.Metadata.topic_name() => Malachi.Retention.BacklogQuota.backlog()}) :: :ok
+  def backlog(backlogs) when is_map(backlogs) do
+    :telemetry.execute([:malachi, :backlog, :measured], %{topics: map_size(backlogs)}, %{backlogs: backlogs})
+  end
+
+  @doc "An append to `topic` was refused because the topic is over its backlog quota."
+  @spec backlog_refused(String.t()) :: :ok
+  def backlog_refused(topic) do
+    :telemetry.execute([:malachi, :backlog, :refused], %{count: 1}, %{topic: topic})
   end
 
   @doc "The orphan sweeper reclaimed `count` replica directories in one pass."

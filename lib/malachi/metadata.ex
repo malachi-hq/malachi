@@ -958,6 +958,50 @@ defmodule Malachi.Metadata do
   def group_known?(%__MODULE__{} = state, group, topic),
     do: is_map_key(state.group_fences, {group, topic}) or is_map_key(state.committed_offsets, {group, topic})
 
+  @typedoc """
+  What judging a topic's backlog takes (`Malachi.Retention.BacklogQuota`), without the rest of its metadata:
+  its policy, its ranges, each range's sealed segments as `{start_offset, length, stored_bytes}`, and the
+  groups asked about that the topic knows, with their commits and when each was last seen.
+  """
+  @type backlog_view :: %{
+          topic: topic_name(),
+          policy: policy_name(),
+          ranges: [range_meta()],
+          sealed: %{range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]},
+          groups: [%{name: group(), commits: offsets(), active_at: non_neg_integer() | nil}]
+        }
+
+  @doc """
+  The `t:backlog_view/0` of every topic bound to one of the policies `groups_by_policy` names, with the groups it
+  lists for that policy.
+  """
+  @spec backlog_views(t(), %{policy_name() => [group()]}) :: [backlog_view()]
+  def backlog_views(%__MODULE__{} = state, groups_by_policy) do
+    for {topic, %{policy: policy}} <- state.topics, groups = Map.get(groups_by_policy, policy) do
+      ranges = ranges_of_topic(state, topic)
+
+      %{
+        topic: topic,
+        policy: policy,
+        ranges: ranges,
+        sealed: Map.new(ranges, &{&1.id, sealed_spans(state, &1.id)}),
+        groups:
+          for group <- groups, group_known?(state, group, topic) do
+            %{
+              name: group,
+              commits: committed_offsets(state, group, topic),
+              active_at: group_active_at(state, group, topic)
+            }
+          end
+      }
+    end
+  end
+
+  defp sealed_spans(state, range_id) do
+    for %{state: :sealed} = segment <- segments_of_range(state, range_id),
+        do: {segment.start_offset, segment.length, stored_bytes(segment)}
+  end
+
   @doc "A consumer group's committed offsets for a topic, or `%{}` if it has never committed."
   @spec committed_offsets(t(), group(), topic_name()) :: offsets()
   def committed_offsets(%__MODULE__{} = state, group, topic) do

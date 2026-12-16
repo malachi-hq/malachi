@@ -198,7 +198,8 @@ defmodule Malachi.TCPProtocol do
   # stream is open). A refusal uses up no sequence, so the appends after it would break the
   # sequence: it ends the stream, as a client that is refused retires it, and every later append is
   # answered `unknown_stream`. The publish quotas are charged inside `ProducerStreams.append/6`, once
-  # the batch is decoded, by its inflated records and bytes (`charge_publish/3`).
+  # the batch is decoded, by its inflated records and bytes (`charge_publish/3`). The topic's backlog quota
+  # is asked there too, before the batch is decoded, and its refusal leaves the stream open.
   defp append(correlation_id, stream_id, sequence, batch, session, streams, socket, transport) do
     case ProducerStreams.topic(streams.producers, stream_id) do
       nil ->

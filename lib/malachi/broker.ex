@@ -424,6 +424,11 @@ defmodule Malachi.Broker do
     end
   end
 
+  @doc "What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`)."
+  @spec backlog_views(t(), %{Metadata.policy_name() => [Metadata.group()]}) :: [Metadata.backlog_view()]
+  def backlog_views(%__MODULE__{} = broker, groups_by_policy),
+    do: DSRSM.backlog_views(broker.dsrsm, groups_by_policy)
+
   @doc "Those of `groups` that have neither joined nor committed on `topic`, in the order given."
   @spec unknown_groups(t(), Metadata.topic_name(), [Metadata.group()]) :: [Metadata.group()]
   def unknown_groups(%__MODULE__{} = broker, topic, groups),

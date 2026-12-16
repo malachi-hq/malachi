@@ -206,6 +206,15 @@ defmodule Malachi.BrokerServer do
   def topic_policy_name(server, topic), do: GenServer.call(server, {:topic_policy_name, topic})
 
   @doc """
+  What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`), as
+  this node's view of the control plane has it. A topic whose vnode this node has not heard from yet is not
+  in it, like one bound to none of them.
+  """
+  @spec backlog_views(GenServer.server(), %{Malachi.Metadata.policy_name() => [Malachi.Metadata.group()]}) ::
+          [Malachi.Metadata.backlog_view()]
+  def backlog_views(server, groups_by_policy), do: GenServer.call(server, {:backlog_views, groups_by_policy})
+
+  @doc """
   Those of `groups` that have neither joined nor committed on `topic` (`Malachi.Broker.unknown_groups/3`), as
   this node's view of the control plane has it, or `{:error, :metadata_unavailable}` while this node has not
   yet heard from the topic's vnode.
@@ -335,6 +344,10 @@ defmodule Malachi.BrokerServer do
   `:not_primary` when it cannot be written as one append into one segment its node leads. A record written
   through a node that does not lead its segment is readable where the range is read once its segment seals
   or that node answers a later produce on the range (`Malachi.Broker.durable_end/2`).
+
+  Nothing outside this node reaches it, and it does not ask for the topic's backlog quota
+  (`Malachi.Retention.BacklogQuota`), which `Malachi.ProducerStreams` asks before every append: a caller that
+  puts a client's records in here must ask it too.
   """
   @spec produce(GenServer.server(), Malachi.Metadata.topic_name(), [Malachi.Log.Record.t()]) ::
           {:ok, %{Malachi.Metadata.range_id() => {non_neg_integer(), non_neg_integer()}}}
@@ -757,6 +770,9 @@ defmodule Malachi.BrokerServer do
       {:reply, {:error, :metadata_unavailable}, state}
     end
   end
+
+  def handle_call({:backlog_views, groups_by_policy}, _from, state),
+    do: {:reply, Broker.backlog_views(state.broker, groups_by_policy), state}
 
   def handle_call({:topics_bound_to, name}, _from, state) do
     {:reply, Broker.topics_bound_to(state.broker, name), state}

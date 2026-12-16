@@ -210,8 +210,8 @@ defmodule LoadtestJsTest do
       script = ~s"""
       const { Stats } = require(#{inspect(@script)});
       const s = new Stats();
-      for (const r of ['overloaded', 'overloaded', 'rate_limited', 'connection_lost', 'permission_denied']) s.refusal(r);
-      console.log(JSON.stringify({ overloaded: s.overloaded, rateLimited: s.rateLimited, errors: s.errors, reasons: s.errorReasons }));
+      for (const r of ['overloaded', 'overloaded', 'rate_limited', 'backlog_full', 'connection_lost', 'permission_denied']) s.refusal(r);
+      console.log(JSON.stringify({ overloaded: s.overloaded, rateLimited: s.rateLimited, backlogFull: s.backlogFull, errors: s.errors, reasons: s.errorReasons }));
       """
 
       assert {output, 0} = System.cmd(ctx.node, ["-e", script])
@@ -219,6 +219,7 @@ defmodule LoadtestJsTest do
       assert Jason.decode!(output) == %{
                "overloaded" => 2,
                "rateLimited" => 1,
+               "backlogFull" => 1,
                "errors" => 1,
                "reasons" => %{"permission_denied" => 1}
              }

@@ -193,6 +193,10 @@ config :malachi,
   # per-tick count, to verify a large dataset more often.
   scrub_interval_ms: parse_int.("MALACHI_SCRUB_INTERVAL_MS", 60_000),
   scrub_segments_per_tick: parse_int.("MALACHI_SCRUB_SEGMENTS_PER_TICK", 1),
+  # How often each node measures the backlog of the topics whose policy sets backlog_max_bytes, so how far
+  # behind a topic's refusal (or its return to taking appends) can trail its consumer groups. With no such
+  # policy a pass is one read of this node's policy replica. The suite asks for its passes one by one.
+  backlog_interval_ms: parse_int.("MALACHI_BACKLOG_INTERVAL_MS", if(config_env() == :test, do: 3_600_000, else: 5_000)),
   # Internal roll of a segment's own log: when its file reaches this many bytes or this age, the store
   # seals that file (writing the sparse-index sidecar) and opens the next one inside the same segment
   # directory. Distinct from MALACHI_SEGMENT_MAX_BYTES below, which is the broker sealing a SEGMENT in

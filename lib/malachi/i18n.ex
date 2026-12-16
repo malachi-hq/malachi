@@ -1468,6 +1468,22 @@ defmodule Malachi.I18n do
         "⚠️ %{cap} released %{segments} segments of topic %{topic} that a group of its policy has not read; " <>
           "later sweeps go on deleting without another warning"
     },
+    backlog_full: %{
+      "pt_BR" =>
+        "⚠️ o tópico %{topic} recusa produce (backlog_full): o grupo %{group} tem %{bytes} bytes não lidos, acima " <>
+          "de backlog_max_bytes (%{limit}); volta a aceitar quando ele ler, ou quando a política deixar de listá-lo",
+      "en_US" =>
+        "⚠️ topic %{topic} refuses produces (backlog_full): group %{group} has %{bytes} unread bytes, over " <>
+          "backlog_max_bytes (%{limit}); it takes them again once the group reads, or its policy stops listing it"
+    },
+    backlog_policies_unreadable: %{
+      "pt_BR" => "medição de backlog pulada: o store de políticas não respondeu (%{reason})",
+      "en_US" => "backlog measurement skipped: the policy store did not answer (%{reason})"
+    },
+    backlog_views_unavailable: %{
+      "pt_BR" => "medição de backlog pulada: o broker não respondeu (%{reason})",
+      "en_US" => "backlog measurement skipped: the broker did not answer (%{reason})"
+    },
     retention_orphan_removed: %{
       "pt_BR" => "🧹 varredura de órfãos recuperou %{count} diretórios de réplica: %{directories}",
       "en_US" => "🧹 the orphan sweep reclaimed %{count} replica directories: %{directories}"
