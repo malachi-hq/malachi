@@ -60,6 +60,23 @@ defmodule Malachi.Cluster.Retention do
   are passed in already resolved, which keeps this module pure. A name the caller could not resolve
   expires nothing rather than falling back to the global limits: see `expired/5`.
 
+  ## Consumer groups
+
+  A policy that lists `consumer_groups` and sets both `max_pin_age_ms` and `max_pin_bytes` keeps the sealed
+  segments those groups have not read, past the age, size and count rules. The pin only takes away from what
+  the rules picked, so a sweep with it expires a subset of what it would without it, and it is bounded twice:
+
+    * **age**. A group holds a segment for `max_pin_age_ms` from the later of the segment's seal and the last
+      time the group was seen on the topic (`Malachi.Metadata.group_active_at/3`). A group that died keeps a
+      window of that length rolling, until the policy stops listing it;
+    * **bytes**. Per range, the oldest segments go once what the groups hold past the rules is over
+      `max_pin_bytes`.
+
+  A group counts on a topic once it has opened or committed there; one the topic does not know holds nothing.
+  After a split, a child range nobody committed in holds its whole history, since its reader is served that
+  first (`Malachi.Retention.ConsumerMarks`). A purge and a deleted segment are an operator's decision and no
+  group holds them back.
+
   ## Legal hold
 
   A topic under a legal hold (#307, `Malachi.Metadata.legal_hold/2`) expires nothing, whatever its policy,
@@ -110,18 +127,30 @@ defmodule Malachi.Cluster.Retention do
 
   @typedoc """
   How far one listed group is behind the retention rules: the sealed bytes it has not read, how long until
-  the age rule removes the first of them (`nil` when nothing unread can expire by age), and whether less than
-  a fifth of the time it had is left.
+  the age rule removes the first of them, the pin's age included when it is on (`nil` when nothing unread can
+  expire by age), and whether less than a fifth of the time it had is left.
   """
   @type lag :: %{unread_bytes: non_neg_integer(), headroom_ms: non_neg_integer() | nil, near_expiry: boolean()}
 
   @typedoc """
-  One sweep's decision (`plan/5`): the segments to expire, what each held topic keeps, and how far behind each
-  consumer group a policy lists is.
+  What one listed group keeps of a topic past the other rules, and whether a range of it is over four fifths
+  of `max_pin_bytes` (or went past it in this sweep).
+  """
+  @type pin :: %{segments: pos_integer(), bytes: non_neg_integer(), near_cap: boolean()}
+
+  @typedoc "Which of the pin's two caps released a segment: `max_pin_age_ms` or `max_pin_bytes`."
+  @type pin_cap :: :age | :bytes
+
+  @typedoc """
+  One sweep's decision (`plan/5`): the segments to expire, what each held topic keeps, what each listed group
+  keeps (`pinned`), how many segments a cap releases that a listed group has not read (`overridden`), and how
+  far behind each listed group is (`lags`).
   """
   @type plan :: %{
           expired: [Metadata.segment_id()],
           held: %{Metadata.topic_name() => held()},
+          pinned: %{Metadata.group_topic() => pin()},
+          overridden: %{{Metadata.topic_name(), pin_cap()} => pos_integer()},
           lags: %{Metadata.group_topic() => lag()}
         }
 
@@ -192,6 +221,9 @@ defmodule Malachi.Cluster.Retention do
   held topic go to `held`, counted with their bytes on disk under the topic, instead of to `expired`; a
   held topic no rule would touch is not listed. So `expired` without the hold is `expired` with it plus
   exactly the segments `held` counts.
+
+  What the rules picked is then held back for the consumer groups the topic's policy lists (see "Consumer
+  groups" in the module doc), unless the topic is under a hold, whose segments are all `held`.
   """
   @spec plan(
           Metadata.t(),
@@ -224,65 +256,193 @@ defmodule Malachi.Cluster.Retention do
     by_range =
       for {range_id, _retention, _oldest_first, ids} <- judged do
         topic = elem(range_id, 0)
-        {topic, Metadata.legal_hold(metadata, topic) != nil, ids ++ Map.get(by_count, range_id, [])}
+        {range_id, Metadata.legal_hold(metadata, topic) != nil, ids ++ Map.get(by_count, range_id, [])}
       end
 
+    listed = listed_topics(metadata, judged, policies)
+    pins = pins(listed, Map.new(by_range, fn {range_id, _held?, ids} -> {range_id, ids} end), now_ms)
+
     %{
-      expired: Enum.uniq(for({_topic, false, ids} <- by_range, id <- ids, do: id)),
+      expired:
+        Enum.uniq(for({_range_id, false, ids} <- by_range, id <- ids, not MapSet.member?(pins.kept, id), do: id)),
       held: held(metadata, by_range),
-      lags: lags(metadata, judged, policies, now_ms)
+      pinned: pins.pinned,
+      overridden: pins.overridden,
+      lags: for(topic <- listed, {key, lag} <- topic_lags(topic, now_ms), into: %{}, do: {key, lag})
     }
   end
 
-  # How far behind each group a policy lists is, on every topic bound to that policy that knows the group. A
-  # listed group the topic does not know has nothing to lose there. Only the topics of such a policy are
-  # walked, so a cluster that lists no group pays one look at each policy.
-  defp lags(metadata, judged, policies, now_ms) do
+  # The topics bound to a policy that lists consumer groups, each with what judging its groups takes: the
+  # topic's effective bounds (off under a legal hold, which no rule reaches), the view of its sealed
+  # segments, and the listed groups it knows. A listed group the topic does not know has nothing to lose
+  # there. Only these topics are walked, so a cluster that lists no group pays one look at each policy.
+  defp listed_topics(metadata, judged, policies) do
     listing = for {name, %{consumer_groups: [_ | _] = groups}} <- policies, into: %{}, do: {name, groups}
 
     if listing == %{} do
-      %{}
+      []
     else
       judged =
         Map.new(judged, fn {range_id, retention, oldest_first, _ids} -> {range_id, {retention, oldest_first}} end)
 
-      for {topic, _meta} <- metadata.topics,
-          groups = Map.get(listing, Metadata.topic_policy_name(metadata, topic)),
-          lag <- topic_lags(metadata, topic, groups, judged, now_ms),
-          into: %{},
-          do: lag
+      for {topic, _meta} <- metadata.topics, groups = Map.get(listing, Metadata.topic_policy_name(metadata, topic)) do
+        listed_topic(metadata, topic, groups, judged)
+      end
     end
   end
 
-  defp topic_lags(metadata, topic, groups, judged, now_ms) do
+  defp listed_topic(metadata, topic, groups, judged) do
     ranges = Metadata.ranges_of_topic(metadata, topic)
     judged = Map.take(judged, Enum.map(ranges, & &1.id))
-    view = ConsumerMarks.view(ranges, Map.new(judged, fn {id, {_retention, oldest_first}} -> {id, oldest_first} end))
-    # a topic's ranges share one policy, and a held topic loses nothing whatever its age
-    max_age_ms =
+
+    # a topic's ranges share one policy, so any of them carries its bounds; none does with nothing sealed
+    bounds =
       case {Map.values(judged), Metadata.legal_hold(metadata, topic)} do
-        {[{retention, _oldest_first} | _ranges], nil} -> Map.get(retention, :max_age_ms)
-        _nothing_expires -> nil
+        {[{retention, _oldest_first} | _ranges], nil} -> retention
+        _nothing_expires -> %{}
       end
 
-    for group <- groups, Metadata.group_known?(metadata, group, topic) do
-      marks = ConsumerMarks.marks(view, Metadata.committed_offsets(metadata, group, topic), :own)
-      unread = ConsumerMarks.unread(view, marks)
-      {{group, topic}, Map.put(headroom(unread, max_age_ms, now_ms), :unread_bytes, ConsumerMarks.total_bytes(unread))}
+    %{
+      topic: topic,
+      bounds: bounds,
+      view: ConsumerMarks.view(ranges, Map.new(judged, fn {id, {_retention, oldest_first}} -> {id, oldest_first} end)),
+      groups:
+        for group <- groups, Metadata.group_known?(metadata, group, topic) do
+          %{
+            name: group,
+            commits: Metadata.committed_offsets(metadata, group, topic),
+            active_at: Metadata.group_active_at(metadata, group, topic)
+          }
+        end
+    }
+  end
+
+  # --- the pin ---
+
+  # What the groups of each listed topic keep of the segments the rules picked (`picked`), and what a cap
+  # released although a group had not read it. Only ever takes from what the rules picked, so a sweep with a
+  # pin expires a subset of what it would without one.
+  defp pins(listed, picked, now_ms) do
+    none = %{kept: MapSet.new(), pinned: %{}, overridden: %{}}
+
+    for %{bounds: %{max_pin_age_ms: age, max_pin_bytes: bytes}} = topic when is_integer(age) and is_integer(bytes) <-
+          listed,
+        topic.groups != [],
+        reduce: none do
+      pins -> pin_topic(pins, topic, picked, now_ms)
     end
   end
 
-  defp headroom(unread, max_age_ms, now_ms) do
-    sealed_at =
-      for {_range_id, segments} <- unread, {%{sealed_at: at}, _bytes} when is_integer(at) <- segments, do: at
+  defp pin_topic(pins, topic, picked, now_ms) do
+    marks = for group <- topic.groups, do: {group, ConsumerMarks.marks(topic.view, group.commits, :lineage)}
 
-    if sealed_at == [] or max_age_ms == nil do
-      %{headroom_ms: nil, near_expiry: false}
-    else
-      left = max(0, Enum.min(sealed_at) + max_age_ms - now_ms)
-      %{headroom_ms: left, near_expiry: left * 5 < max_age_ms or left == 0}
+    Enum.reduce(topic.view.sealed, pins, fn {range_id, oldest_first}, pins ->
+      case Map.get(picked, range_id, []) do
+        [] ->
+          pins
+
+        ids ->
+          # Below the logical start is nobody's to read, so a purge expires it whoever is behind.
+          start = Map.fetch!(topic.view.starts, range_id)
+          from = for {group, %{^range_id => mark}} <- marks, do: {group, max(mark, start)}
+          pin_range(pins, topic, picked_unread(oldest_first, MapSet.new(ids), from), now_ms)
+      end
+    end)
+  end
+
+  # The segments of a range the rules picked and some group has not read, oldest first, with those groups. A
+  # group's reads are a prefix of the range, so this is a suffix of what the rules picked, and so is what is
+  # left of it after each cap: the pin leaves no hole.
+  defp picked_unread(oldest_first, picked, from) do
+    for segment <- oldest_first,
+        MapSet.member?(picked, segment.id),
+        groups = for({group, mark} <- from, not ConsumerMarks.read?(segment, mark), do: group),
+        groups != [],
+        do: {segment, groups}
+  end
+
+  defp pin_range(pins, %{topic: topic, bounds: bounds}, wanted, now_ms) do
+    {young, lapsed} =
+      wanted
+      |> Enum.map(fn {segment, groups} ->
+        {segment, Enum.filter(groups, &(now_ms <= pin_deadline(segment, &1, bounds.max_pin_age_ms)))}
+      end)
+      |> Enum.split_with(fn {_segment, groups} -> groups != [] end)
+
+    over_bytes =
+      young |> Enum.map(&elem(&1, 0)) |> expire_oldest(&bytes/1, bounds.max_pin_bytes, :at_most) |> MapSet.new()
+
+    kept = Enum.reject(young, fn {segment, _groups} -> MapSet.member?(over_bytes, segment.id) end)
+    kept_bytes = Enum.reduce(kept, 0, fn {segment, _groups}, total -> bytes(segment) + total end)
+    near_cap = MapSet.size(over_bytes) > 0 or kept_bytes * 5 > bounds.max_pin_bytes * 4
+
+    %{
+      kept: Enum.reduce(kept, pins.kept, fn {segment, _groups}, ids -> MapSet.put(ids, segment.id) end),
+      pinned:
+        for {segment, groups} <- kept, group <- groups, reduce: pins.pinned do
+          pinned -> add_pin(pinned, {group.name, topic}, bytes(segment), near_cap)
+        end,
+      overridden:
+        pins.overridden |> override({topic, :age}, length(lapsed)) |> override({topic, :bytes}, MapSet.size(over_bytes))
+    }
+  end
+
+  # A group holds a segment for `max_pin_age_ms` from whichever came last: the segment's seal, or the last time
+  # the group was seen. Neither is known only for a segment of no date, read by a group older than its dates.
+  defp pin_deadline(segment, group, max_pin_age_ms),
+    do: max(group.active_at || 0, segment.sealed_at || 0) + max_pin_age_ms
+
+  defp add_pin(pinned, key, bytes, near_cap) do
+    Map.update(pinned, key, %{segments: 1, bytes: bytes, near_cap: near_cap}, fn so_far ->
+      %{segments: so_far.segments + 1, bytes: so_far.bytes + bytes, near_cap: so_far.near_cap or near_cap}
+    end)
+  end
+
+  defp override(overridden, _key, 0), do: overridden
+  defp override(overridden, key, segments), do: Map.update(overridden, key, segments, &(&1 + segments))
+
+  # --- how far behind the listed groups are ---
+
+  defp topic_lags(%{topic: topic, bounds: bounds, view: view, groups: groups}, now_ms) do
+    for group <- groups do
+      unread = ConsumerMarks.unread(view, ConsumerMarks.marks(view, group.commits, :own))
+
+      {{group.name, topic},
+       Map.put(headroom(unread, group, bounds, now_ms), :unread_bytes, ConsumerMarks.total_bytes(unread))}
     end
   end
+
+  # The least time any unread segment has left, and whether that is under a fifth of what it was given.
+  defp headroom(unread, group, bounds, now_ms) do
+    times = for {_range_id, segments} <- unread, {segment, _bytes} <- segments, do: released_at(segment, group, bounds)
+
+    case Enum.reject(times, &is_nil/1) do
+      [] ->
+        %{headroom_ms: nil, near_expiry: false}
+
+      times ->
+        {at, given_ms} = Enum.min(times)
+        left = max(0, at - now_ms)
+        %{headroom_ms: left, near_expiry: left * 5 < given_ms or left == 0}
+    end
+  end
+
+  # When the age rule can remove `segment` from under `group`, and how long that gives it from the moment the
+  # time started to run: once it is over `max_age_ms`, or over the pin's age too when the pin is on and later.
+  defp released_at(%{sealed_at: sealed_at} = segment, group, %{max_age_ms: max_age_ms} = bounds)
+       when is_integer(sealed_at) and is_integer(max_age_ms) do
+    expiry = {sealed_at + max_age_ms, max_age_ms}
+
+    case bounds do
+      %{max_pin_age_ms: pin_age_ms, max_pin_bytes: bytes} when is_integer(pin_age_ms) and is_integer(bytes) ->
+        max(expiry, {pin_deadline(segment, group, pin_age_ms), pin_age_ms})
+
+      _no_pin ->
+        expiry
+    end
+  end
+
+  defp released_at(_segment, _group, _no_age_rule), do: nil
 
   # The ids the rules that judge one range alone pick in it, a segment two rules pick listed twice: the sweep
   # dedups once over every range, as it always has, and only a held range (rare) is deduplicated on its own.
@@ -294,7 +454,7 @@ defmodule Malachi.Cluster.Retention do
   end
 
   defp held(metadata, by_range) do
-    for {topic, true, [_ | _] = ids} <- by_range, reduce: %{} do
+    for {{topic, _seq}, true, [_ | _] = ids} <- by_range, reduce: %{} do
       held ->
         ids = Enum.uniq(ids)
         bytes = Enum.reduce(ids, 0, &(bytes(Map.fetch!(metadata.segments, &1)) + &2))

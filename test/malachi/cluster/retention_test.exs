@@ -484,7 +484,7 @@ defmodule Malachi.Cluster.RetentionTest do
       metadata = [{"s0", 10}, {"s1", 10}] |> counted() |> held()
 
       assert Retention.plan(metadata, 10_000, %{}, count_policy(10)) ==
-               %{expired: [], held: %{"t" => %{segments: 1, bytes: 100}}, lags: %{}}
+               %{expired: [], held: %{"t" => %{segments: 1, bytes: 100}}, pinned: %{}, overridden: %{}, lags: %{}}
     end
 
     test "a retired range expires whole once every live range descending from it holds the bound" do
@@ -602,7 +602,7 @@ defmodule Malachi.Cluster.RetentionTest do
       metadata = metadata |> seal_in(left, [{"l0", 20}]) |> seal_in(right, [{"r0", 20}]) |> held()
 
       assert Retention.plan(metadata, 10_000, %{}, count_policy(15)) ==
-               %{expired: [], held: %{"t" => %{segments: 1, bytes: 100}}, lags: %{}}
+               %{expired: [], held: %{"t" => %{segments: 1, bytes: 100}}, pinned: %{}, overridden: %{}, lags: %{}}
     end
 
     test "a segment of a range the metadata does not hold is judged as a range with no history" do
@@ -921,7 +921,14 @@ defmodule Malachi.Cluster.RetentionTest do
 
     test "a held topic that no rule touches is not listed" do
       metadata = [{"s0", 0, 100, 9_999}] |> with_sealed() |> held()
-      assert Retention.plan(metadata, 10_000, %{max_age_ms: 5_000}) == %{expired: [], held: %{}, lags: %{}}
+
+      assert Retention.plan(metadata, 10_000, %{max_age_ms: 5_000}) == %{
+               expired: [],
+               held: %{},
+               pinned: %{},
+               overridden: %{},
+               lags: %{}
+             }
     end
 
     test "a held topic's ranges are summed under the topic" do

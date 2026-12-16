@@ -125,10 +125,13 @@ defmodule Malachi.Telemetry do
       `headroom_ms` before the age rule removes the first of them (`nil` when nothing unread can expire by
       age) and whether it is `near_expiry`. A listed group the topic does not know is left out. Emitted and
       replaced as `:held` is.
-
-  Reserved for later retention work, not emitted yet, so that the names are chosen once:
-
-    * `[:malachi, :retention, :pinned]` - segments a consumer group keeps from expiring.
+    * `[:malachi, :retention, :pinned]`. `%{groups}` / `%{pinned}` - what each listed consumer group kept
+      from the latest sweep because it has not read it: `pinned` maps `{group, topic}` to the `segments`
+      and `bytes` the other rules would have expired, and whether a range of it is `near_cap` of
+      `max_pin_bytes`. A segment two groups keep counts for both. Emitted and replaced as `:held` is.
+    * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep expired segments a
+      listed group has not read, because the pin reached its `cap`: `:age` (`max_pin_age_ms`) or `:bytes`
+      (`max_pin_bytes`). Nothing is emitted for a topic whose caps released nothing unread.
     * `[:malachi, :storage, :roll]` with `reason: :size | :time` - why a segment was rolled.
 
   Emitting is a no-op fast path when nothing is attached, so these are safe on the hot path.
@@ -337,6 +340,21 @@ defmodule Malachi.Telemetry do
   @spec retention_group_lag(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.lag()}) :: :ok
   def retention_group_lag(lags) when is_map(lags) do
     :telemetry.execute([:malachi, :retention, :group_lag], %{groups: map_size(lags)}, %{lags: lags})
+  end
+
+  @doc """
+  What each listed consumer group kept from the latest retention sweep, by `{group, topic}`
+  (`Malachi.Cluster.Retention.plan/5`); an empty map when none kept anything or this node did not sweep.
+  """
+  @spec retention_pinned(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.pin()}) :: :ok
+  def retention_pinned(pinned) when is_map(pinned) do
+    :telemetry.execute([:malachi, :retention, :pinned], %{groups: map_size(pinned)}, %{pinned: pinned})
+  end
+
+  @doc "A sweep released `segments` of `topic` that a listed group has not read, because the pin reached `cap`."
+  @spec retention_pin_override(String.t(), Malachi.Cluster.Retention.pin_cap(), pos_integer()) :: :ok
+  def retention_pin_override(topic, cap, segments) do
+    :telemetry.execute([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap})
   end
 
   @doc "The orphan sweeper reclaimed `count` replica directories in one pass."

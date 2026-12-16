@@ -35,6 +35,8 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :retention, :unresolved_policy],
     [:malachi, :retention, :held],
     [:malachi, :retention, :group_lag],
+    [:malachi, :retention, :pinned],
+    [:malachi, :retention, :pin_override],
     [:malachi, :retention, :sweep],
     [:malachi, :process, :unexpected_message]
   ]
@@ -155,6 +157,14 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :retention, :group_lag], _measurements, %{lags: lags}, _config) do
     Metrics.record_retention_report(:group_lag, self(), lags)
+  end
+
+  def handle_event([:malachi, :retention, :pinned], _measurements, %{pinned: pinned}, _config) do
+    Metrics.record_retention_report(:pinned, self(), pinned)
+  end
+
+  def handle_event([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap}, _config) do
+    Metrics.record_retention_pin_override(topic, cap, segments)
   end
 
   def handle_event([:malachi, :retention, :sweep], %{duration_us: duration_us}, _metadata, _config) do

@@ -236,6 +236,8 @@ defmodule Malachi.Metrics.Prometheus do
       unresolved_policies: [],
       held: [],
       group_lags: [],
+      pinned: [],
+      pin_overrides: [],
       failures: Map.new(Malachi.Metrics.retention_failure_replies(), &{&1, 0}),
       sweeps: %{buckets: Enum.map(Histogram.edges(), &{&1, 0}), count: 0, sum_us: 0, created: 0.0}
     }
@@ -340,9 +342,29 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_retention_group_headroom_seconds",
         :gauge,
-        "Time left before age retention removes the oldest sealed data that group has not read; no series " <>
-          "while nothing it has not read can expire by age",
+        "Time left before age retention removes the oldest sealed data that group has not read, the pin's " <>
+          "max_pin_age_ms included when it is on; no series while nothing it has not read can expire by age",
         for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels.(lag), ms / 1000})
+      ),
+      metric(
+        "malachi_retention_segments_pinned",
+        :gauge,
+        "Sealed segments a consumer group kept from the latest retention sweep because it has not read them; " <>
+          "one that two groups keep counts for both",
+        Enum.map(retention.pinned, &{group_labels.(&1), &1.segments})
+      ),
+      metric(
+        "malachi_retention_pinned_bytes",
+        :gauge,
+        "Bytes on disk of those segments",
+        Enum.map(retention.pinned, &{group_labels.(&1), &1.bytes})
+      ),
+      metric(
+        "malachi_retention_pin_overrides_total",
+        :counter,
+        "Sealed segments the sweep released although a consumer group had not read them, because the pin " <>
+          "reached a cap: cap=age is max_pin_age_ms, cap=bytes is max_pin_bytes",
+        Enum.map(retention.pin_overrides, &{[topic: &1.topic, cap: &1.cap], &1.segments})
       ),
       histogram(
         "malachi_retention_sweep_duration_seconds",

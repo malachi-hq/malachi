@@ -404,6 +404,43 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       assert lags == %{}
     end
 
+    test "what the pin keeps and what its caps release are reported, each logged once per crossing", ctx do
+      topic = "pin_#{System.unique_integer([:positive])}"
+      segments = for i <- 0..2, do: {"#{topic}-#{i}", i, 100, 1_000}
+      {metadata, :ok} = Metadata.apply(with_sealed(segments, topic), {:bind_topic_policy, topic, "p"})
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, "slow", topic}, 1_000)
+      put(ctx.world, :metadata, metadata)
+
+      policies = fn ->
+        retention = %{max_age_ms: 0, max_pin_age_ms: 60_000, max_pin_bytes: Agent.get(ctx.world, & &1.cap)}
+        {:ok, %{"p" => %{consumer_groups: ["slow"], retention: retention}}}
+      end
+
+      server = start(Keyword.put(ctx.opts, :policies, policies))
+      pinned = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pinned, &(&1.topic == topic)) end
+      overrides = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pin_overrides, &(&1.topic == topic)) end
+
+      put(ctx.world, :cap, 1_000)
+      refute capture_log(fn -> assert RetentionCoordinator.run_now(server) == [] end) =~ topic
+      assert [%{group: "slow", reader: :group, segments: 3, bytes: 300}] = pinned.()
+
+      put(ctx.world, :cap, 300)
+      log = capture_log(fn -> assert RetentionCoordinator.run_now(server) == [] end)
+      assert log =~ "300" and log =~ topic
+      refute capture_log(fn -> RetentionCoordinator.run_now(server) end) =~ topic
+
+      put(ctx.world, :cap, 200)
+      log = capture_log(fn -> assert RetentionCoordinator.run_now(server) == ["#{topic}-0"] end)
+      assert log =~ "retention.max_pin_bytes"
+      assert overrides.() == [%{topic: topic, cap: :bytes, segments: 1}]
+
+      put(ctx.world, :now, 70_000)
+      log = capture_log(fn -> assert length(RetentionCoordinator.run_now(server)) == 3 end)
+      assert log =~ "retention.max_pin_age_ms"
+      assert %{topic: topic, cap: :age, segments: 3} in overrides.()
+      assert pinned.() == []
+    end
+
     defp flush do
       receive do
         {:lag, _measurements, _lags} -> flush()

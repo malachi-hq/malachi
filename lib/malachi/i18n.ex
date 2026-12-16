@@ -1452,6 +1452,22 @@ defmodule Malachi.I18n do
         "⚠️ group %{group} of topic %{topic} has %{bytes} unread bytes and %{seconds} s before age retention " <>
           "deletes the first of them"
     },
+    retention_group_near_pin_cap: %{
+      "pt_BR" =>
+        "⚠️ o grupo %{group} segura %{bytes} bytes não lidos do tópico %{topic} e uma range passou de 80% de " <>
+          "retention.max_pin_bytes; acima do teto, os mais antigos são apagados",
+      "en_US" =>
+        "⚠️ group %{group} keeps %{bytes} unread bytes of topic %{topic} and a range is over 80% of " <>
+          "retention.max_pin_bytes; past the cap, the oldest are deleted"
+    },
+    retention_pin_overridden: %{
+      "pt_BR" =>
+        "⚠️ %{cap} liberou %{segments} segmentos do tópico %{topic} que um grupo da política ainda não leu; " <>
+          "as próximas varreduras seguem apagando sem novo aviso",
+      "en_US" =>
+        "⚠️ %{cap} released %{segments} segments of topic %{topic} that a group of its policy has not read; " <>
+          "later sweeps go on deleting without another warning"
+    },
     retention_orphan_removed: %{
       "pt_BR" => "🧹 varredura de órfãos recuperou %{count} diretórios de réplica: %{directories}",
       "en_US" => "🧹 the orphan sweep reclaimed %{count} replica directories: %{directories}"

@@ -47,6 +47,11 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   `[:malachi, :retention, :group_lag]` is reported the same way, with how far behind each consumer group that a
   policy lists is (`t:Malachi.Cluster.Retention.lag/0`). A group whose oldest unread segment enters the last
   fifth of the time the age rule gives it is also logged, once per crossing.
+
+  `[:malachi, :retention, :pinned]` is reported the same way too, with what each of those groups keeps past the
+  other rules, and `[:malachi, :retention, :pin_override]` counts what a cap of the pin released although a
+  group had not read it. A group nearing `max_pin_bytes` in a range, and a topic one of whose caps starts
+  releasing unread data, are each logged once per crossing.
   """
 
   use GenServer
@@ -86,8 +91,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
         unresolved_policy_max_age_ms: Keyword.get(opts, :unresolved_policy_max_age_ms),
         clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
-        # the {group, topic} pairs the last completed sweep warned about, so each crossing is logged once
-        near_expiry: MapSet.new()
+        # what the last completed sweep warned about (`warn/2`), so each crossing is logged once
+        warned: MapSet.new()
       })
 
     PeriodicWorker.schedule(state)
@@ -122,7 +127,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
       # its own.
       Telemetry.retention_held(%{})
       Telemetry.retention_group_lag(%{})
-      %{state | near_expiry: MapSet.new()}
+      Telemetry.retention_pinned(%{})
+      %{state | warned: MapSet.new()}
     end
   end
 
@@ -156,11 +162,14 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     now_ms = state.clock.()
 
     %{expired: expired_ids, held: held, lags: lags} =
+      plan =
       Retention.plan(metadata, now_ms, state.policy, policies, state.unresolved_policy_max_age_ms)
 
     Telemetry.retention_held(held)
     Telemetry.retention_group_lag(lags)
-    state = warn_near_expiry(state, lags)
+    Telemetry.retention_pinned(plan.pinned)
+    for {{topic, cap}, segments} <- plan.overridden, do: Telemetry.retention_pin_override(topic, cap, segments)
+    state = warn(state, plan)
 
     for topic <- Retention.unresolved_policies(metadata, policies), do: Telemetry.retention_unresolved_policy(topic)
 
@@ -178,21 +187,33 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     {expired_ids, PeriodicWorker.resume(state)}
   end
 
-  # One line when a group crosses into the last fifth of its time, not one per sweep: the gauge says how far
-  # it is. A group that reads on, or whose unread data is gone, is warned about again if it comes back.
-  defp warn_near_expiry(state, lags) do
-    near = for {key, %{near_expiry: true}} <- lags, into: MapSet.new(), do: key
+  # One line when a condition starts, not one per sweep: the gauges say how far it is. A condition that ended
+  # is logged again if it comes back.
+  defp warn(state, plan) do
+    now =
+      for({key, %{near_expiry: true}} <- plan.lags, do: {:near_expiry, key}) ++
+        for({key, %{near_cap: true}} <- plan.pinned, do: {:near_cap, key}) ++
+        for {key, _segments} <- plan.overridden, do: {:overridden, key}
 
-    for {group, topic} = key <- MapSet.difference(near, state.near_expiry) do
-      %{unread_bytes: bytes, headroom_ms: left} = Map.fetch!(lags, key)
-
-      Logger.warning(
-        I18n.t(:retention_group_near_expiry, group: group, topic: topic, bytes: bytes, seconds: div(left, 1000))
-      )
-    end
-
-    %{state | near_expiry: near}
+    now = MapSet.new(now)
+    for started <- now |> MapSet.difference(state.warned) |> Enum.sort(), do: Logger.warning(warning(started, plan))
+    %{state | warned: now}
   end
+
+  defp warning({:near_expiry, {group, topic} = key}, %{lags: lags}) do
+    %{unread_bytes: bytes, headroom_ms: left} = Map.fetch!(lags, key)
+    I18n.t(:retention_group_near_expiry, group: group, topic: topic, bytes: bytes, seconds: div(left, 1000))
+  end
+
+  defp warning({:near_cap, {group, topic} = key}, %{pinned: pinned}),
+    do: I18n.t(:retention_group_near_pin_cap, group: group, topic: topic, bytes: Map.fetch!(pinned, key).bytes)
+
+  defp warning({:overridden, {topic, cap} = key}, %{overridden: overridden}) do
+    I18n.t(:retention_pin_overridden, topic: topic, cap: cap_field(cap), segments: Map.fetch!(overridden, key))
+  end
+
+  defp cap_field(:age), do: "retention.max_pin_age_ms"
+  defp cap_field(:bytes), do: "retention.max_pin_bytes"
 
   defp expire(state, segment) do
     label = segment |> state.expire_segment.() |> Retention.reply_label()
