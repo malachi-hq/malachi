@@ -30,6 +30,20 @@ defmodule Malachi.RangeHistory do
   def sources(%{id: id, parents: parents}), do: parents ++ [id]
 
   @doc """
+  Those of `ranges` (every range of one topic) that nothing descends from: the ones readers hold positions
+  in, since each one's history ends in its own records. The active ranges, or the last ones of a sealed topic.
+
+      iex> [root, left] = [%{id: {"t", 0}, parents: []}, %{id: {"t", 1}, parents: [{"t", 0}]}]
+      iex> Malachi.RangeHistory.readers([root, left])
+      [left]
+  """
+  @spec readers([range]) :: [range] when range: Metadata.range_meta()
+  def readers(ranges) do
+    ancestors = for range <- ranges, parent <- range.parents, into: MapSet.new(), do: parent
+    Enum.reject(ranges, &MapSet.member?(ancestors, &1.id))
+  end
+
+  @doc """
   The index of `range`'s own records in its history: the number of its ancestors.
 
       iex> Malachi.RangeHistory.own_index(%{id: {"t", 3}, parents: [{"t", 0}, {"t", 1}]})

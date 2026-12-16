@@ -43,14 +43,21 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   where this coordinator does not lead emits it empty, so the disk a hold keeps is visible. A sweep skipped
   because the policies or the metadata could not be read emits nothing: the last report stands until a
   sweep completes.
+
+  `[:malachi, :retention, :group_lag]` is reported the same way, with how far behind each consumer group that a
+  policy lists is (`t:Malachi.Cluster.Retention.lag/0`). A group whose oldest unread segment enters the last
+  fifth of the time the age rule gives it is also logged, once per crossing.
   """
 
   use GenServer
+
+  require Logger
 
   alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.Retention
   alias Malachi.Cluster.SegmentRoll
+  alias Malachi.I18n
   alias Malachi.Metadata
   alias Malachi.Telemetry
 
@@ -78,7 +85,9 @@ defmodule Malachi.Cluster.RetentionCoordinator do
         policies: Keyword.get(opts, :policies, &PolicyStore.fetch_all/0),
         unresolved_policy_max_age_ms: Keyword.get(opts, :unresolved_policy_max_age_ms),
         clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
-        leader?: Keyword.get(opts, :leader?, fn -> true end)
+        leader?: Keyword.get(opts, :leader?, fn -> true end),
+        # the {group, topic} pairs the last completed sweep warned about, so each crossing is logged once
+        near_expiry: MapSet.new()
       })
 
     PeriodicWorker.schedule(state)
@@ -107,11 +116,13 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     if state.leader?.() do
       state |> run() |> elem(1)
     else
-      # Only the leader sweeps, so only the leader knows what a hold keeps. A coordinator that is not (or
-      # no longer) the leader reports nothing held, so the rows it set while it led do not go stale.
-      # `Malachi.Metrics` keeps each coordinator's rows apart, so this clears only its own.
+      # Only the leader sweeps, so only the leader knows what a hold keeps and how far behind a group is. A
+      # coordinator that is not (or no longer) the leader reports nothing of either, so the rows it set while
+      # it led do not go stale. `Malachi.Metrics` keeps each coordinator's rows apart, so this clears only
+      # its own.
       Telemetry.retention_held(%{})
-      state
+      Telemetry.retention_group_lag(%{})
+      %{state | near_expiry: MapSet.new()}
     end
   end
 
@@ -144,10 +155,12 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     started = System.monotonic_time()
     now_ms = state.clock.()
 
-    %{expired: expired_ids, held: held} =
+    %{expired: expired_ids, held: held, lags: lags} =
       Retention.plan(metadata, now_ms, state.policy, policies, state.unresolved_policy_max_age_ms)
 
     Telemetry.retention_held(held)
+    Telemetry.retention_group_lag(lags)
+    state = warn_near_expiry(state, lags)
 
     for topic <- Retention.unresolved_policies(metadata, policies), do: Telemetry.retention_unresolved_policy(topic)
 
@@ -163,6 +176,22 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     duration_us = System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
     Telemetry.retention_sweep(duration_us, Enum.count(labels, &(&1 == :ok)), Enum.count(labels, &failed?/1))
     {expired_ids, PeriodicWorker.resume(state)}
+  end
+
+  # One line when a group crosses into the last fifth of its time, not one per sweep: the gauge says how far
+  # it is. A group that reads on, or whose unread data is gone, is warned about again if it comes back.
+  defp warn_near_expiry(state, lags) do
+    near = for {key, %{near_expiry: true}} <- lags, into: MapSet.new(), do: key
+
+    for {group, topic} = key <- MapSet.difference(near, state.near_expiry) do
+      %{unread_bytes: bytes, headroom_ms: left} = Map.fetch!(lags, key)
+
+      Logger.warning(
+        I18n.t(:retention_group_near_expiry, group: group, topic: topic, bytes: bytes, seconds: div(left, 1000))
+      )
+    end
+
+    %{state | near_expiry: near}
   end
 
   defp expire(state, segment) do

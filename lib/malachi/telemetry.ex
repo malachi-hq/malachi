@@ -119,6 +119,12 @@ defmodule Malachi.Telemetry do
       leads) emits it after every sweep it completes, and empty on a tick where it does not lead, so it
       replaces that coordinator's previous report rather than adding to it. A tick that skips its sweep
       (the policies or the metadata could not be read) emits nothing, and the last report stands.
+    * `[:malachi, :retention, :group_lag]`. `%{groups}` / `%{lags}` - how far behind each consumer group
+      that a topic's policy lists is, at the latest sweep: `lags` maps `{group, topic}` to its
+      `unread_bytes` (sealed segments only, a segment read in part counted in proportion), its
+      `headroom_ms` before the age rule removes the first of them (`nil` when nothing unread can expire by
+      age) and whether it is `near_expiry`. A listed group the topic does not know is left out. Emitted and
+      replaced as `:held` is.
 
   Reserved for later retention work, not emitted yet, so that the names are chosen once:
 
@@ -322,6 +328,15 @@ defmodule Malachi.Telemetry do
   @spec retention_held(%{String.t() => %{segments: non_neg_integer(), bytes: non_neg_integer()}}) :: :ok
   def retention_held(held) when is_map(held) do
     :telemetry.execute([:malachi, :retention, :held], %{topics: map_size(held)}, %{held: held})
+  end
+
+  @doc """
+  How far behind each listed consumer group is, by `{group, topic}` (`Malachi.Cluster.Retention.plan/5`); an
+  empty map when no policy lists one or this node did not sweep.
+  """
+  @spec retention_group_lag(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.lag()}) :: :ok
+  def retention_group_lag(lags) when is_map(lags) do
+    :telemetry.execute([:malachi, :retention, :group_lag], %{groups: map_size(lags)}, %{lags: lags})
   end
 
   @doc "The orphan sweeper reclaimed `count` replica directories in one pass."

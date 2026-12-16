@@ -43,6 +43,12 @@ defmodule Malachi.Cluster.VnodeCoordinatorTest do
 
       metadata = App.vnode_metadata_source(name).()
       assert Metadata.get_segment(metadata, "old").state == :sealed
+      assert App.vnode_metadata_source!(name).() == metadata
+    end
+
+    test "the retention sweep's source exits instead, so the sweep is skipped and its last report stands" do
+      source = App.vnode_metadata_source!(:"no_such_vnode_#{System.unique_integer([:positive])}")
+      assert {:vnode_metadata_unavailable, _vnode, _reason} = catch_exit(source.())
     end
   end
 

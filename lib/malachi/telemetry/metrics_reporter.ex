@@ -34,6 +34,7 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :retention, :orphan_removed],
     [:malachi, :retention, :unresolved_policy],
     [:malachi, :retention, :held],
+    [:malachi, :retention, :group_lag],
     [:malachi, :retention, :sweep],
     [:malachi, :process, :unexpected_message]
   ]
@@ -149,7 +150,11 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :retention, :held], _measurements, %{held: held}, _config) do
     # The handler runs in the process that emitted the event, the coordinator that swept: its own rows.
-    Metrics.record_retention_held(self(), held)
+    Metrics.record_retention_report(:held, self(), held)
+  end
+
+  def handle_event([:malachi, :retention, :group_lag], _measurements, %{lags: lags}, _config) do
+    Metrics.record_retention_report(:group_lag, self(), lags)
   end
 
   def handle_event([:malachi, :retention, :sweep], %{duration_us: duration_us}, _metadata, _config) do

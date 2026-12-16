@@ -72,6 +72,8 @@ defmodule Malachi.Cluster.Retention do
 
   alias Malachi.Cluster.Policy
   alias Malachi.Metadata
+  alias Malachi.RangeHistory
+  alias Malachi.Retention.ConsumerMarks
 
   @typedoc "A retention policy. A `nil` (or absent) bound disables that rule."
   @type policy :: %{
@@ -106,8 +108,22 @@ defmodule Malachi.Cluster.Retention do
   @typedoc "What a legal hold keeps of one topic in a sweep: the segments the rules would have expired."
   @type held :: %{segments: pos_integer(), bytes: non_neg_integer()}
 
-  @typedoc "One sweep's decision (`plan/5`): the segments to expire, and what each held topic keeps."
-  @type plan :: %{expired: [Metadata.segment_id()], held: %{Metadata.topic_name() => held()}}
+  @typedoc """
+  How far one listed group is behind the retention rules: the sealed bytes it has not read, how long until
+  the age rule removes the first of them (`nil` when nothing unread can expire by age), and whether less than
+  a fifth of the time it had is left.
+  """
+  @type lag :: %{unread_bytes: non_neg_integer(), headroom_ms: non_neg_integer() | nil, near_expiry: boolean()}
+
+  @typedoc """
+  One sweep's decision (`plan/5`): the segments to expire, what each held topic keeps, and how far behind each
+  consumer group a policy lists is.
+  """
+  @type plan :: %{
+          expired: [Metadata.segment_id()],
+          held: %{Metadata.topic_name() => held()},
+          lags: %{Metadata.group_topic() => lag()}
+        }
 
   @doc """
   The `reply_label` of an expire's answer. `:ok` deleted the segment; `:no_such_segment` means it was
@@ -213,8 +229,59 @@ defmodule Malachi.Cluster.Retention do
 
     %{
       expired: Enum.uniq(for({_topic, false, ids} <- by_range, id <- ids, do: id)),
-      held: held(metadata, by_range)
+      held: held(metadata, by_range),
+      lags: lags(metadata, judged, policies, now_ms)
     }
+  end
+
+  # How far behind each group a policy lists is, on every topic bound to that policy that knows the group. A
+  # listed group the topic does not know has nothing to lose there. Only the topics of such a policy are
+  # walked, so a cluster that lists no group pays one look at each policy.
+  defp lags(metadata, judged, policies, now_ms) do
+    listing = for {name, %{consumer_groups: [_ | _] = groups}} <- policies, into: %{}, do: {name, groups}
+
+    if listing == %{} do
+      %{}
+    else
+      judged =
+        Map.new(judged, fn {range_id, retention, oldest_first, _ids} -> {range_id, {retention, oldest_first}} end)
+
+      for {topic, _meta} <- metadata.topics,
+          groups = Map.get(listing, Metadata.topic_policy_name(metadata, topic)),
+          lag <- topic_lags(metadata, topic, groups, judged, now_ms),
+          into: %{},
+          do: lag
+    end
+  end
+
+  defp topic_lags(metadata, topic, groups, judged, now_ms) do
+    ranges = Metadata.ranges_of_topic(metadata, topic)
+    judged = Map.take(judged, Enum.map(ranges, & &1.id))
+    view = ConsumerMarks.view(ranges, Map.new(judged, fn {id, {_retention, oldest_first}} -> {id, oldest_first} end))
+    # a topic's ranges share one policy, and a held topic loses nothing whatever its age
+    max_age_ms =
+      case {Map.values(judged), Metadata.legal_hold(metadata, topic)} do
+        {[{retention, _oldest_first} | _ranges], nil} -> Map.get(retention, :max_age_ms)
+        _nothing_expires -> nil
+      end
+
+    for group <- groups, Metadata.group_known?(metadata, group, topic) do
+      marks = ConsumerMarks.marks(view, Metadata.committed_offsets(metadata, group, topic), :own)
+      unread = ConsumerMarks.unread(view, marks)
+      {{group, topic}, Map.put(headroom(unread, max_age_ms, now_ms), :unread_bytes, ConsumerMarks.total_bytes(unread))}
+    end
+  end
+
+  defp headroom(unread, max_age_ms, now_ms) do
+    sealed_at =
+      for {_range_id, segments} <- unread, {%{sealed_at: at}, _bytes} when is_integer(at) <- segments, do: at
+
+    if sealed_at == [] or max_age_ms == nil do
+      %{headroom_ms: nil, near_expiry: false}
+    else
+      left = max(0, Enum.min(sealed_at) + max_age_ms - now_ms)
+      %{headroom_ms: left, near_expiry: left * 5 < max_age_ms or left == 0}
+    end
   end
 
   # The ids the rules that judge one range alone pick in it, a segment two rules pick listed twice: the sweep
@@ -418,8 +485,7 @@ defmodule Malachi.Cluster.Retention do
     # The ranges nothing descends from, under each range they descend from. Parents lists are transitive (a
     # split or a merge gives a child its parents' lists plus the parents themselves), so this is every
     # descendant at the bottom of each line, however deep.
-    ancestors = for range <- ranges, parent <- range.parents, into: MapSet.new(), do: parent
-    leaves = Enum.reject(ranges, &MapSet.member?(ancestors, &1.id))
+    leaves = RangeHistory.readers(ranges)
 
     leaves_under =
       for leaf <- leaves, parent <- leaf.parents, reduce: %{} do

@@ -235,6 +235,7 @@ defmodule Malachi.Metrics.Prometheus do
       orphans_removed: 0,
       unresolved_policies: [],
       held: [],
+      group_lags: [],
       failures: Map.new(Malachi.Metrics.retention_failure_replies(), &{&1, 0}),
       sweeps: %{buckets: Enum.map(Histogram.edges(), &{&1, 0}), count: 0, sum_us: 0, created: 0.0}
     }
@@ -254,6 +255,8 @@ defmodule Malachi.Metrics.Prometheus do
         cause: skip.cause
       ]
     end
+
+    group_labels = &[topic: &1.topic, reader: &1.reader, group: &1.group]
 
     [
       metric(
@@ -325,6 +328,21 @@ defmodule Malachi.Metrics.Prometheus do
         :gauge,
         "Bytes on disk a legal hold kept from the latest retention sweep, per held topic",
         Enum.map(retention.held, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_retention_group_unread_bytes",
+        :gauge,
+        "Bytes on disk of sealed segments a consumer group its topic's policy lists has not read, at the " <>
+          "latest retention sweep; the active segment is not counted, and a segment read in part counts in " <>
+          "proportion; reader=other sums the groups folded by the label cap",
+        Enum.map(retention.group_lags, &{group_labels.(&1), &1.unread_bytes})
+      ),
+      metric(
+        "malachi_retention_group_headroom_seconds",
+        :gauge,
+        "Time left before age retention removes the oldest sealed data that group has not read; no series " <>
+          "while nothing it has not read can expire by age",
+        for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels.(lag), ms / 1000})
       ),
       histogram(
         "malachi_retention_sweep_duration_seconds",

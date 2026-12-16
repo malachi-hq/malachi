@@ -290,30 +290,65 @@ defmodule Malachi.Metrics do
   def retention_failure_replies, do: @retention_failure_replies
 
   @doc """
-  Replaces what legal holds kept from `reporter`'s latest retention sweep with `held` (topic to `segments`
-  and `bytes`). A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it
-  leads (or one for the node when the control plane is not sharded), each sweeping only its own topics, so
-  each replaces only the rows it reported. A topic missing from `held` (released, or a coordinator that no
-  longer leads its vnode) is dropped from that reporter's rows; the new values are written before the stale
-  ones are dropped, so a scrape in between sees no held topic vanish and return.
+  Replaces `reporter`'s latest report of one `kind` with `report`:
+
+    * `:held` - what legal holds kept from its sweep, topic to `segments` and `bytes`;
+    * `:group_lag` - how far behind each listed consumer group is, `{group, topic}` to `unread_bytes` and
+      `headroom_ms`. A pair past the group label cap is folded as `record_retention_skip/6` folds it, the
+      bytes added and the least headroom kept.
+
+  A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it leads (or one
+  for the node when the control plane is not sharded), each sweeping only its own topics, so each replaces
+  only the rows it reported. A label missing from `report` (a released hold, a group no longer listed, or a
+  coordinator that no longer leads its vnode) is dropped from that reporter's rows; the new values are
+  written before the stale ones are dropped, so a scrape in between sees no topic vanish and return.
 
   A reporter that stops (its vnode moved to another node) never reports again, so the first report of a
   reporter has this server monitor it, and its rows go when it does.
   """
-  @spec record_retention_held(pid(), %{String.t() => %{segments: non_neg_integer(), bytes: non_neg_integer()}}) ::
-          :ok
-  def record_retention_held(reporter, held) when is_pid(reporter) and is_map(held) do
-    rows = for {topic, %{segments: n, bytes: b}} <- held, do: {{:retention_held, reporter, topic}, n, b}
-    :ets.insert(@metrics_table, rows)
+  @spec record_retention_report(:held | :group_lag, pid(), map()) :: :ok
+  def record_retention_report(kind, reporter, report) when is_pid(reporter) and is_map(report) do
+    rows = report_rows(kind, report)
+    :ets.insert(@metrics_table, for({label, row} <- rows, do: {{:retention_report, kind, reporter, label}, row}))
 
-    for [topic] <- :ets.match(@metrics_table, {{:retention_held, reporter, :"$1"}, :_, :_}),
-        not Map.has_key?(held, topic),
-        do: :ets.delete(@metrics_table, {:retention_held, reporter, topic})
+    for [label] <- :ets.match(@metrics_table, {{:retention_report, kind, reporter, :"$1"}, :_}),
+        not Map.has_key?(rows, label),
+        do: :ets.delete(@metrics_table, {:retention_report, kind, reporter, label})
 
-    if :ets.insert_new(@metrics_table, {{:retention_held_reporter, reporter}}),
-      do: GenServer.cast(__MODULE__, {:watch_held_reporter, reporter})
+    if :ets.insert_new(@metrics_table, {{:retention_reporter, reporter}}),
+      do: GenServer.cast(__MODULE__, {:watch_retention_reporter, reporter})
 
     :ok
+  end
+
+  defp report_rows(:held, held),
+    do: Map.new(held, fn {topic, %{segments: n, bytes: b}} -> {topic, %{segments: n, bytes: b}} end)
+
+  defp report_rows(:group_lag, lags) do
+    # sorted, so which pairs the cap admits does not depend on the order of a map
+    for {{group, topic}, lag} <- Enum.sort(lags), reduce: %{} do
+      rows ->
+        {reader, name} = retention_reader(topic, group)
+        row = Map.take(lag, [:unread_bytes, :headroom_ms])
+
+        Map.update(rows, {topic, reader, name}, row, fn folded ->
+          # `nil` sorts after every number, so it stands only when no group of the fold has a headroom
+          %{
+            unread_bytes: folded.unread_bytes + row.unread_bytes,
+            headroom_ms: min(folded.headroom_ms, row.headroom_ms)
+          }
+        end)
+    end
+  end
+
+  # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
+  # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
+  # rather than a sum that would count the same disk twice.
+  defp report_snapshot(kind, weight) do
+    @metrics_table
+    |> :ets.match({{:retention_report, kind, :_, :"$1"}, :"$2"})
+    |> Enum.group_by(&hd/1, &List.last/1)
+    |> Enum.map(fn {label, rows} -> {label, Enum.max_by(rows, &Map.fetch!(&1, weight))} end)
   end
 
   @doc """
@@ -351,6 +386,7 @@ defmodule Malachi.Metrics do
           orphans_removed: non_neg_integer(),
           unresolved_policies: [map()],
           held: [map()],
+          group_lags: [map()],
           failures: %{atom() => non_neg_integer()},
           sweeps: map()
         }
@@ -388,17 +424,11 @@ defmodule Malachi.Metrics do
         %{topic: topic, sweeps: sweeps}
       end
 
-    # One row per topic. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
-    # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
-    # rather than a sum that would count the same disk twice.
-    held =
-      @metrics_table
-      |> :ets.match({{:retention_held, :_, :"$1"}, :"$2", :"$3"})
-      |> Enum.group_by(&hd/1)
-      |> Enum.map(fn {topic, rows} ->
-        [_topic, segments, bytes] = Enum.max_by(rows, &List.last/1)
-        %{topic: topic, segments: segments, bytes: bytes}
-      end)
+    held = for {topic, row} <- report_snapshot(:held, :bytes), do: Map.put(row, :topic, topic)
+
+    group_lags =
+      for {{topic, reader, group}, row} <- report_snapshot(:group_lag, :unread_bytes),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
 
     %{
       skips: Enum.sort(skips),
@@ -407,6 +437,7 @@ defmodule Malachi.Metrics do
       orphans_removed: get_counter(:retention_orphan_removed),
       unresolved_policies: Enum.sort(unresolved_policies),
       held: Enum.sort(held),
+      group_lags: Enum.sort(group_lags),
       failures: Map.new(@retention_failure_replies, &{&1, get_counter({:retention_expire_failure, &1})}),
       sweeps: histogram_snapshot(:persistent_term.get(@retention_sweep_key, nil))
     }
@@ -875,15 +906,15 @@ defmodule Malachi.Metrics do
   end
 
   @impl true
-  def handle_cast({:watch_held_reporter, reporter}, state) do
+  def handle_cast({:watch_retention_reporter, reporter}, state) do
     _ref = Process.monitor(reporter)
     {:noreply, state}
   end
 
   @impl true
   def handle_info({:DOWN, _ref, :process, reporter, _reason}, state) do
-    :ets.match_delete(@metrics_table, {{:retention_held, reporter, :_}, :_, :_})
-    :ets.delete(@metrics_table, {:retention_held_reporter, reporter})
+    :ets.match_delete(@metrics_table, {{:retention_report, :_, reporter, :_}, :_})
+    :ets.delete(@metrics_table, {:retention_reporter, reporter})
     {:noreply, state}
   end
 

@@ -2032,7 +2032,7 @@ defmodule Malachi.Application do
   # A single vnode's retention coordinator: reads only that vnode's Metadata and acts only while this
   # node leads its ra group (defense-in-depth on top of the manager). Reuses expire_segment/1 (routed).
   defp retention_vnode_child(vnode_id) do
-    opts = retention_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
+    opts = retention_opts(vnode_metadata_source!(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogRetention, start: {RetentionCoordinator, :start_link, [opts]}}
   end
 
@@ -2562,15 +2562,31 @@ defmodule Malachi.Application do
   """
   @spec vnode_metadata_source(atom()) :: (-> Metadata.t())
   def vnode_metadata_source(vnode_id) do
-    server_id = {vnode_id, node()}
-
     fn ->
-      case MetadataServer.query(server_id, & &1) do
+      case read_vnode_metadata(vnode_id) do
         {:ok, metadata} -> metadata
         {:error, _unformed_or_unreachable} -> Metadata.new()
       end
     end
   end
+
+  @doc """
+  As `vnode_metadata_source/1`, but the source exits when the vnode does not answer. For the retention sweep,
+  which skips a sweep whose metadata it could not read (`Malachi.Cluster.PeriodicWorker.ask/1`): a vnode that
+  reads as empty would look like one whose consumer groups had all caught up and whose holds were released,
+  and would clear what the last sweep reported of them.
+  """
+  @spec vnode_metadata_source!(atom()) :: (-> Metadata.t())
+  def vnode_metadata_source!(vnode_id) do
+    fn ->
+      case read_vnode_metadata(vnode_id) do
+        {:ok, metadata} -> metadata
+        {:error, reason} -> exit({:vnode_metadata_unavailable, vnode_id, reason})
+      end
+    end
+  end
+
+  defp read_vnode_metadata(vnode_id), do: MetadataServer.query({vnode_id, node()}, & &1)
 
   @doc """
   The data-plane options for `Malachi.BrokerServer`: none when `cluster` is `nil` (the BrokerServer

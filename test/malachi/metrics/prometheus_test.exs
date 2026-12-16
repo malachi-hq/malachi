@@ -324,6 +324,10 @@ defmodule Malachi.Metrics.PrometheusTest do
         orphans_removed: 2,
         unresolved_policies: [%{topic: "orders", sweeps: 4}],
         held: [%{topic: "audit", segments: 7, bytes: 7_000}],
+        group_lags: [
+          %{topic: "orders", reader: :group, group: "billing", unread_bytes: 900, headroom_ms: 1_500},
+          %{topic: "orders", reader: :other, group: "", unread_bytes: 5, headroom_ms: nil}
+        ],
         failures: %{migrating: 1, segment_active: 0, legal_hold: 3, other: 2},
         sweeps: sweeps(5, 1_789_000_100.5)
       }
@@ -403,6 +407,18 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert out =~ "# TYPE malachi_retention_held_bytes gauge\n"
       assert out =~ ~s(malachi_retention_held_segments{topic="audit"} 7\n)
       assert out =~ ~s(malachi_retention_held_bytes{topic="audit"} 7000\n)
+    end
+
+    test "how far behind a listed group is, with no headroom series while nothing unread can expire" do
+      out = render_retention(retention())
+      billing = ~s(topic="orders",reader="group",group="billing")
+      other = ~s(topic="orders",reader="other",group="")
+
+      assert out =~ "# TYPE malachi_retention_group_unread_bytes gauge\n"
+      assert out =~ ~s(malachi_retention_group_unread_bytes{#{billing}} 900\n)
+      assert out =~ ~s(malachi_retention_group_unread_bytes{#{other}} 5\n)
+      assert out =~ ~s(malachi_retention_group_headroom_seconds{#{billing}} 1.5\n)
+      refute out =~ ~s(malachi_retention_group_headroom_seconds{#{other}})
     end
 
     test "the sweep duration is a histogram in seconds whose count is the number of sweeps" do

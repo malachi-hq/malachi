@@ -324,6 +324,95 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
     end
   end
 
+  describe "listed consumer groups" do
+    setup do
+      parent = self()
+      handler = "group-lag-#{System.unique_integer([:positive])}"
+      marker = make_ref()
+
+      :telemetry.attach(
+        handler,
+        [:malachi, :retention, :group_lag],
+        fn _event, measurements, metadata, _config ->
+          if Process.get(:lag_marker) == marker, do: send(parent, {:lag, measurements, metadata.lags})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      {metadata, :ok} =
+        Metadata.apply(with_sealed([{"s0", 0, 100, 1_000}]), {:bind_topic_policy, "t", "p"})
+
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, "slow", "t"}, 1_000)
+      policies = fn -> {:ok, %{"p" => %{consumer_groups: ["slow"], retention: %{max_age_ms: 10_000}}}} end
+
+      # What the coordinator reads, changed by the test between sweeps.
+      {:ok, world} = Agent.start_link(fn -> %{metadata: metadata, now: 5_000, leader?: true} end)
+
+      opts = [
+        policies: policies,
+        metadata_source: fn ->
+          Process.put(:lag_marker, marker)
+          Agent.get(world, & &1.metadata) || exit(:unreadable)
+        end,
+        clock: fn -> Agent.get(world, & &1.now) end,
+        leader?: fn -> Agent.get(world, & &1.leader?) end
+      ]
+
+      %{opts: opts, world: world, metadata: metadata}
+    end
+
+    defp put(world, key, value), do: Agent.update(world, &Map.put(&1, key, value))
+
+    defp warnings(server),
+      do: length(Regex.scan(~r/slow.*topic|topic.*slow/, capture_log(fn -> RetentionCoordinator.run_now(server) end)))
+
+    test "a group is reported every sweep and logged once per crossing", %{opts: opts, world: world} = ctx do
+      server = start(opts)
+      assert warnings(server) == 0
+      assert_receive {:lag, %{groups: 1}, %{{"slow", "t"} => %{unread_bytes: 100, headroom_ms: 6_000}}}
+
+      put(world, :now, 10_000)
+      assert warnings(server) == 1
+      assert warnings(server) == 0
+      assert_receive {:lag, _measurements, %{{"slow", "t"} => %{headroom_ms: 1_000, near_expiry: true}}}
+
+      # a sweep that cannot read the metadata neither reports nor forgets what it warned about
+      flush()
+      put(world, :metadata, nil)
+      assert capture_log(fn -> assert RetentionCoordinator.run_now(server) == [] end) =~ "unreadable"
+      refute_received {:lag, _measurements, _lags}
+      put(world, :metadata, ctx.metadata)
+      assert warnings(server) == 0
+
+      # it read on, then fell behind again
+      {caught_up, :ok} =
+        Metadata.apply(ctx.metadata, {:commit_offset, "slow", "t", %{{"t", 0} => {0, 1}}, Bitwise.bsl(1, 32)}, 9_000)
+
+      put(world, :metadata, caught_up)
+      assert warnings(server) == 0
+      put(world, :metadata, ctx.metadata)
+      assert warnings(server) == 1
+    end
+
+    test "a node that stops leading clears its report", %{opts: opts, world: world} do
+      _server = start(Keyword.put(opts, :interval, 20))
+      assert_receive {:lag, %{groups: 1}, _lags}, 1_000
+      put(world, :leader?, false)
+      assert_receive {:lag, %{groups: 0}, lags}, 1_000
+      assert lags == %{}
+    end
+
+    defp flush do
+      receive do
+        {:lag, _measurements, _lags} -> flush()
+      after
+        0 -> :ok
+      end
+    end
+  end
+
   describe "sweep telemetry" do
     # Each test sweeps its own topic, so events from the other tests of this async module are ignored.
     setup do

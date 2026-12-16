@@ -1444,6 +1444,14 @@ defmodule Malachi.I18n do
         "⚠️ retention sweep skipped: the policy store did not answer (%{reason}); expiring under the " <>
           "global limit would delete exactly what the policy keeps"
     },
+    retention_group_near_expiry: %{
+      "pt_BR" =>
+        "⚠️ o grupo %{group} do tópico %{topic} tem %{bytes} bytes não lidos e %{seconds} s até a retenção por " <>
+          "idade apagar os primeiros",
+      "en_US" =>
+        "⚠️ group %{group} of topic %{topic} has %{bytes} unread bytes and %{seconds} s before age retention " <>
+          "deletes the first of them"
+    },
     retention_orphan_removed: %{
       "pt_BR" => "🧹 varredura de órfãos recuperou %{count} diretórios de réplica: %{directories}",
       "en_US" => "🧹 the orphan sweep reclaimed %{count} replica directories: %{directories}"

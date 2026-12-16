@@ -417,6 +417,34 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
                ])
     end
 
+    test "a listed group's lag replaces the previous report, and groups past the cap are folded" do
+      topic = unique_topic()
+      rows = fn -> Enum.filter(Metrics.retention_snapshot().group_lags, &(&1.topic == topic)) end
+      lag = fn bytes, headroom -> %{unread_bytes: bytes, headroom_ms: headroom, near_expiry: false} end
+
+      original = Application.get_env(:malachi, :retention_metrics_max_groups)
+      on_exit(fn -> restore_env(:retention_metrics_max_groups, original) end)
+      Application.put_env(:malachi, :retention_metrics_max_groups, Metrics.retention_group_count() + 1)
+
+      Telemetry.retention_group_lag(%{
+        {"a", topic} => lag.(10, 500),
+        {"b", topic} => lag.(20, nil),
+        {"c", topic} => lag.(30, 900),
+        {"d", topic} => lag.(40, 700)
+      })
+
+      assert Enum.sort_by(rows.(), & &1.unread_bytes) == [
+               %{topic: topic, reader: :group, group: "a", unread_bytes: 10, headroom_ms: 500},
+               %{topic: topic, reader: :other, group: "", unread_bytes: 90, headroom_ms: 700}
+             ]
+
+      Telemetry.retention_group_lag(%{{"a", topic} => lag.(0, nil)})
+      assert rows.() == [%{topic: topic, reader: :group, group: "a", unread_bytes: 0, headroom_ms: nil}]
+
+      Telemetry.retention_group_lag(%{})
+      assert rows.() == []
+    end
+
     test "a sweep lands in the duration histogram" do
       before = Metrics.retention_snapshot().sweeps.count
 
