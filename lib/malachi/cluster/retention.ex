@@ -233,6 +233,61 @@ defmodule Malachi.Cluster.Retention do
           non_neg_integer() | nil
         ) :: plan()
   def plan(%Metadata{} = metadata, now_ms, global_policy, policies \\ %{}, unresolved_max_age_ms \\ nil) do
+    %{by_range: by_range, listed: listed, pins: pins} =
+      judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms)
+
+    %{
+      expired:
+        Enum.uniq(for({_range_id, false, ids} <- by_range, id <- ids, not MapSet.member?(pins.kept, id), do: id)),
+      held: held(metadata, by_range),
+      pinned: pins.pinned,
+      overridden: pins.overridden,
+      lags: for(topic <- listed, {key, lag} <- topic_lags(topic, now_ms), into: %{}, do: {key, lag})
+    }
+  end
+
+  @typedoc """
+  What a sweep does with a sealed segment its rules picked: expires it, or keeps it for a listed consumer group
+  (`:pinned`) or under a legal hold (`:held`).
+  """
+  @type fate :: :expires | :pinned | :held
+
+  @doc """
+  What a sweep at `now_ms` would do with each sealed segment of `topic` its rules pick, with `plan/5`'s
+  arguments. A segment no rule picks is not in the answer.
+  """
+  @spec fates(
+          Metadata.t(),
+          Metadata.topic_name(),
+          non_neg_integer(),
+          policy(),
+          %{Metadata.policy_name() => Policy.t()},
+          non_neg_integer() | nil
+        ) :: %{Metadata.segment_id() => fate()}
+  def fates(%Metadata{} = metadata, topic, now_ms, global_policy, policies, unresolved_max_age_ms) do
+    of_topic = fn objects, topic_of -> Map.filter(objects, fn {_id, object} -> topic_of.(object) == topic end) end
+
+    metadata = %{
+      metadata
+      | topics: Map.take(metadata.topics, [topic]),
+        ranges: of_topic.(metadata.ranges, & &1.topic),
+        segments: of_topic.(metadata.segments, &elem(&1.range_id, 0))
+    }
+
+    %{by_range: by_range, pins: pins} = judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms)
+
+    for {_range_id, held?, ids} <- by_range, id <- ids, into: %{} do
+      cond do
+        held? -> {id, :held}
+        MapSet.member?(pins.kept, id) -> {id, :pinned}
+        true -> {id, :expires}
+      end
+    end
+  end
+
+  # What the rules pick in each range (`by_range`, with whether its topic is under a legal hold), the topics
+  # whose policy lists groups, and what those groups keep of it.
+  defp judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms) do
     # One pass over the ranges for the rules that judge a range alone, as the sweep always made. The count
     # rule reads a topic's ranges together and runs after, only for the topics whose policy sets it, so a
     # sweep where none does costs what it cost before the rule existed.
@@ -261,15 +316,7 @@ defmodule Malachi.Cluster.Retention do
 
     listed = listed_topics(metadata, judged, policies)
     pins = pins(listed, Map.new(by_range, fn {range_id, _held?, ids} -> {range_id, ids} end), now_ms)
-
-    %{
-      expired:
-        Enum.uniq(for({_range_id, false, ids} <- by_range, id <- ids, not MapSet.member?(pins.kept, id), do: id)),
-      held: held(metadata, by_range),
-      pinned: pins.pinned,
-      overridden: pins.overridden,
-      lags: for(topic <- listed, {key, lag} <- topic_lags(topic, now_ms), into: %{}, do: {key, lag})
-    }
+    %{by_range: by_range, listed: listed, pins: pins}
   end
 
   # The topics bound to a policy that lists consumer groups, each with what judging its groups takes: the

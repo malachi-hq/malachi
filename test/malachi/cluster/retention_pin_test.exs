@@ -135,6 +135,28 @@ defmodule Malachi.Cluster.RetentionPinTest do
     end
   end
 
+  describe "fates/6" do
+    defp fates(metadata, now, retention), do: Retention.fates(metadata, "t", now, %{}, policies(retention, ["g"]), nil)
+
+    test "says what a sweep does with each segment a rule picks, and leaves out the ones none does" do
+      metadata = four() |> open("g", 900) |> commit("g", %{@root => {0, 10}}, 2_000)
+
+      # the size rule picks the two oldest, of which the group has read the first
+      assert fates(metadata, 5_000, %{max_age_ms: nil, max_bytes: 200}) == %{"s0" => :expires, "s1" => :pinned}
+      assert fates(metadata, 5_000, %{max_age_ms: nil}) == %{}
+
+      {held, :ok} = Metadata.apply(metadata, {:set_topic_hold, "t", %{reason: "r", actor: "a"}}, 1)
+      assert fates(held, 5_000, %{max_age_ms: nil, max_bytes: 200}) == %{"s0" => :held, "s1" => :held}
+    end
+
+    test "is of the one topic asked for" do
+      {metadata, {:ok, other}} = Metadata.apply(four(), {:create_topic, "other", 4})
+      metadata = seal(metadata, other, [{"theirs", 10, 100, 1_000}])
+      assert Retention.fates(metadata, "other", 5_000, %{max_age_ms: 0}, %{}, nil) == %{"theirs" => :expires}
+      assert fates(metadata, 5_000, %{}) |> Map.keys() |> Enum.sort() == ["s0", "s1", "s2", "s3"]
+    end
+  end
+
   describe "max_pin_age_ms" do
     test "runs from the group's last commit, so a group that keeps reading keeps its window" do
       metadata = four() |> open("g", 900) |> commit("g", %{@root => {0, 10}}, 5 * @minute)

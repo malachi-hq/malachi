@@ -68,6 +68,26 @@ defmodule Malachi.Console.ApiGroupsTest do
     assert {:ok, _at, 0} = DateTime.from_iso8601(detail["sampled_at"])
   end
 
+  test "a committed range comes with how far behind its reader is and what retention would do to it",
+       %{topic: topic, token: token} do
+    :ok = BrokerServer.commit_offset(Malachi.LogBroker, "api-group", topic, %{{topic, 0} => {0, 0}}, committing(topic))
+    Sampler.clear()
+
+    assert %{status: 200, json: detail} = get("/api/v1/groups/api-group?topic=#{topic}", token)
+    assert is_integer(detail["last_commit_age_ms"])
+    assert [%{"range" => 0, "time_lag_ms" => nil} = position] = detail["positions"]
+    assert position["behind"] == %{"sealed_bytes" => 0, "estimate" => true}
+    assert position["headroom"] == %{"state" => "reserved", "reason" => nil}
+  end
+
+  # The generation the group's member commits at.
+  defp committing(topic) do
+    {:ok, %{generation: generation}} =
+      GroupCoordinator.join_group(Malachi.LogGroupCoordinator, "api-group", topic, "member-1")
+
+    generation
+  end
+
   test "an unknown group, a missing topic and a malformed name are refused", %{topic: topic, token: token} do
     assert %{status: 404, json: %{"type" => "errors.groups.not_found", "group" => "nope", "topic" => ^topic}} =
              get("/api/v1/groups/nope?topic=#{topic}", token)

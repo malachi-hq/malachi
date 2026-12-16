@@ -599,9 +599,13 @@ the coordinator's node, the generation, the member count, the committed range co
 `GET /api/v1/groups/:group?topic=` adds each member with how long it has been silent and its ranges, and
 each range's committed position (`GroupCoordinator.describe/2` and the metadata's committed offsets). The
 position is served decomposed, as `start` or a source index and offset, not as the cursor token of 3.4,
-which a broker mints for its range (#232 settles the token on the read API). GAP: the four numbers above:
-time lag, records and bytes behind, and headroom, which the API returns as `null` because nothing records
-when a position was committed or measures how far behind it is.
+which a broker mints for its range (#232 settles the token on the read API). The same answer carries how long
+ago the group last committed (`last_commit_age_ms`), and for each committed range the sealed bytes its reader
+is behind (`behind`, marked as an estimate) and its `headroom`: `reserved` while no retention rule reaches
+what it has not read, `extended` while a rule does and the pin or a legal hold keeps it (`reason`),
+`unreserved` when the next sweep removes some of it, and `lost`, with whether retention or a purge took it.
+GAP: the time lag, which the API returns as `null` because no source holds the timestamp of the oldest unread
+record; the records behind; and the bytes left before the state changes.
 
 ### 6.6 Segments and copies
 
@@ -1261,7 +1265,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace | Domain violations, the activity sparkline, retention in force, its source and last sweep (#194) |
 | Ranges | Key slice, state, lineage | Blocked ranges (#91), split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
-| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range | The cursor token the cursor chip shows (#232), time lag, records behind, headroom |
+| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range, the age of the last commit, sealed bytes behind and the headroom state | The cursor token the cursor chip shows (#232), time lag, records behind, the bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
 | Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (from `/ring/vnodes`), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
 | Signals | | The whole screen: no signal route yet |
