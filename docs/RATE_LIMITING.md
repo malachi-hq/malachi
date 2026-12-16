@@ -56,9 +56,17 @@ different client behaviour:
 | `rate_limited` | this user is over its configured quota | back off until the window rolls over |
 | `quota_too_small` | this one append costs more records or bytes than a whole window of the quota | send smaller batches; retrying the same one never succeeds |
 | `overloaded` | the broker is saturated right now | back off briefly and retry (with a publish quota set, the retry is charged again) |
+| `backlog_full` | the topic is over its storage policy's `backlog_max_bytes`: a consumer group the policy lists is too far behind | back off for seconds, not milliseconds, and send the batch again as the stream's next append; nothing this client does clears it |
 
 A stream `append` gets them in its `append_ack`, as the error at its sequence, and the stream goes on. An
 `open_consume` or a `fetch_range` over the subscribe quota gets `rate_limited` as its error frame.
+
+`backlog_full` is not a rate limit and is not per user: it comes from the
+[backlog quota](guides/per-topic-retention.md#the-backlog-quota) of the topic, is checked before the batch is
+decoded, and spends none of the publish quotas. A refused append was not stored, and the ones already in
+flight when the topic went over still land, so a producer that needs its order kept waits for those answers
+before it sends the refused ones again. Once a stream has nothing in flight, the ack that refuses an append
+also takes its window down to one append, and the first append the broker stores gives it back.
 
 The response carries the reason only. `retry_after_ms` is computed server-side (it drives the metrics and
 logs) but is not on the wire: the error frame's payload is a bare reason string and `Malachi.Wire` freezes
@@ -293,6 +301,7 @@ different things to a client:
 | `rate_limited` | a stream `append`, an `open_consume` or a `fetch_range`, per authenticated user | back off until the window rolls over |
 | `quota_too_small` | a stream `append` bigger than a whole window of a publish quota | send smaller batches |
 | `overloaded` | a stream `append`, when the broker is saturated | back off briefly and retry |
+| `backlog_full` | a stream `append` to a topic over its policy's backlog quota | back off for seconds and retry |
 
 A connection cap answers `connection_limit_exceeded` (the per-IP cap) or `global_limit_exceeded` (the total
 cap), sent just before the socket is closed.

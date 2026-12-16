@@ -148,10 +148,11 @@ MALACHI_GROUP_COMMIT_INTERVAL_MS=5           # flush period; ~the latency each p
 MALACHI_GROUP_COMMIT_FLUSH_MAX_RECORDS=8000  # eager flush: bound each fsync even on slow disks
 MALACHI_GROUP_COMMIT_MAX_INFLIGHT=200000     # backpressure valve: shed with :overloaded past this
 
-# The produce path has THREE refusals, and a client is meant to tell them apart. :overloaded is the valve
+# The produce path has FOUR refusals, and a client is meant to tell them apart. :overloaded is the valve
 # above, the broker saying it is saturated right now; :rate_limited is the OPT-IN publish quotas below,
 # this user saying it is over its own allowance for this window; :quota_too_small is one batch costing
-# more than a whole window, which no retry fixes. Off by default (0 = no limit); see docs/RATE_LIMITING.md.
+# more than a whole window, which no retry fixes. Those quotas are off by default (0 = no limit). The fourth,
+# :backlog_full, is a topic over its storage policy's backlog_max_bytes. See docs/RATE_LIMITING.md.
 MALACHI_PUBLISH_RATE_LIMIT=0                 # produced records per window, per user, PER NODE
 MALACHI_PUBLISH_RATE_WINDOW_MS=1000
 MALACHI_PUBLISH_BYTES_RATE_LIMIT=0           # produced bytes per window, per user, PER NODE (a stream append's inflated)
@@ -387,6 +388,34 @@ The sweep (only the node that leads a vnode sweeps it, so read these summed acro
   topics. A sweep skipped because the policies or the metadata could not be read changes nothing, so
   during such an outage the gauges show the last completed sweep.
 
+The consumer groups a policy lists ([Per-topic retention](per-topic-retention.md#waiting-for-consumer-groups)),
+from the latest completed sweep of the same node:
+
+- **`malachi_retention_group_unread_bytes{topic,reader,group}`**: sealed bytes the group has not read. An
+  estimate: a segment read in part counts in proportion, and the active segment is not counted.
+- **`malachi_retention_group_headroom_seconds{topic,reader,group}`**: how long until the age rule removes the
+  oldest of them, `max_pin_age_ms` included when the pin is on. No series while nothing unread can expire
+  by age. **This is the one to alert on before data is lost**; the node also logs a warning once when less
+  than a fifth of the time is left.
+- **`malachi_retention_segments_pinned{topic,reader,group}`** and
+  **`malachi_retention_pinned_bytes{topic,reader,group}`**: what the group kept that a rule would have
+  removed. A segment two groups keep counts for both, so the sum over groups is not disk.
+- **`malachi_retention_pin_overrides_total{topic,cap}`**: segments released although a listed group had not
+  read them, because the pin reached `max_pin_age_ms` (`cap="age"`) or `max_pin_bytes` (`cap="bytes"`).
+  Any increase is unread data deleted by the caps the policy set.
+
+The backlog quota (`backlog_max_bytes`), measured by **every** node of the same topics, so take the maximum
+across nodes and not the sum:
+
+- **`malachi_backlog_bytes{topic}`** and **`malachi_backlog_limit_bytes{topic}`**: how far behind the
+  slowest counted group is, and the quota. Producers are refused while the first is over the second. Both
+  come only from topics under a quota.
+- **`malachi_backlog_refused_total{topic}`**: appends this node answered `backlog_full`. This one does sum.
+
+```bash
+MALACHI_BACKLOG_INTERVAL_MS=5000   # default; how often each node measures, so how late a refusal or its end can be
+```
+
 The readers:
 
 - **`malachi_retention_skips_total{topic,reader,group,origin,span,cause}`**: how many times a reader was
@@ -585,9 +614,8 @@ MALACHI_RETENTION_UNRESOLVED_POLICY_MAX_AGE_MS=604800000   # 7 days; unset means
 Unset by default on purpose: that bound is a retention decision, and the only person who can make it
 is the one who wrote the policy the binding points at.
 
-These names are reserved for later retention work and not emitted yet:
-`malachi_retention_segments_pinned{topic,group}` (consumer-aware retention) and
-`malachi_segment_rolls_total{reason}` (time-based rolls).
+This name is reserved for later retention work and not emitted yet: `malachi_segment_rolls_total{reason}`
+(time-based rolls).
 
 ## TLS
 

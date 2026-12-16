@@ -137,6 +137,18 @@ but that never heartbeats looks exactly like a dead one.
 > **Analogy.** A heartbeat is answering roll call. A member that stays silent, even if it is busy reading,
 > is eventually marked absent and has its work handed to someone else.
 
+## When consumers hold producers back
+
+The window protects a consumer from the broker. It does nothing for the data: a consumer that falls far
+enough behind reaches the topic's retention limits, and what it had not read is deleted.
+
+A storage policy can list the groups that matter, keep what they have not read up to two caps, and refuse
+producers while the slowest of them is too far behind (`backlog_max_bytes`). An append to such a topic is
+answered `backlog_full` at its sequence and the producer stream stays open; it takes appends again once the
+group has committed far enough. What counts is the **committed** position, so a consumer that reads
+quickly and never commits holds producers back too. See
+[Waiting for consumer groups](per-topic-retention.md#waiting-for-consumer-groups).
+
 ## Choosing between push and poll
 
 | | poll (`fetch_range`) | push (`open_consume`) |
