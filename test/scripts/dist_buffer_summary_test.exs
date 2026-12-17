@@ -149,6 +149,11 @@ defmodule DistBufferSummaryTest do
     assert "Host: Linux 6.8.0 x86_64" in lines
   end
 
+  test "a median that is not exact in binary reads to the hundredth", ctx do
+    lines = run!(ctx, "dist-buffer-summary.jq", round_of(%{"8m" => [{70, 142.94}, {80, 162.77}]}))
+    assert Enum.any?(lines, &(&1 =~ "| 152.86 (142.94 to 162.77) |"))
+  end
+
   test "nothing measured at all is a summary too", ctx do
     case = %{kase("A", 1, 1) | "outcome" => "unhealthy", "loadtest" => nil, "dist_buffer" => nil}
     assert "- A: unhealthy" in run!(ctx, "dist-buffer-summary.jq", [case])

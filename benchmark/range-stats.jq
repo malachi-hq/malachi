@@ -10,7 +10,10 @@ def median:
 
 def spread(f): [.[] | f | select(. != null)] | {runs: length, median: median, min: min, max: max};
 
-def show: if .median == null then "n/a" else "\(.median) (\(.min) to \(.max))" end;
+# To a hundredth: a median of two decimals is not always one in binary.
+def hundredth: . * 100 | round / 100;
+
+def show: if .median == null then "n/a" else "\(.median | hundredth) (\(.min | hundredth) to \(.max | hundredth))" end;
 
 # Whether every run of $a is above every run of $b, both as `spread` gives them.
 def above($a; $b): $a.min != null and $b.max != null and $a.min > $b.max;
