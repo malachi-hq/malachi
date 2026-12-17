@@ -77,6 +77,16 @@ defmodule Malachi.Log.AppendFramesTest do
     :ok = ElixirStore.close(store)
   end
 
+  test "a store with no format yet takes the one of its first frames", %{tmp_dir: dir} do
+    File.write!(SegmentFiles.path(dir, "undecided", :log), <<>>)
+    {:ok, store} = ElixirStore.recover(dir, "undecided", [])
+    assert ElixirStore.format(store) == nil
+
+    assert {:ok, store, 0, 0} = ElixirStore.append_frames(store, :batch, FrameRun.build(:batch, recs(~w(a)), 0))
+    assert ElixirStore.format(store) == :batch
+    :ok = ElixirStore.close(store)
+  end
+
   test "a sealed segment and a segment with a damaged tail refuse frames", %{tmp_dir: dir} do
     framed = FrameRun.build(:record, recs(~w(z)), 1)
 

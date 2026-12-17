@@ -143,6 +143,17 @@ defmodule Malachi.Log.ReadFramesTest do
       end
     end
 
+    test "committed bytes that turned to zeros are damage, not unwritten space", %{tmp_dir: dir} do
+      store = seed(dir, :record, [~w(a), ~w(b), ~w(c)])
+      file = path(dir)
+      {1, position, size} = file |> File.read!() |> then(&frames(:record, &1)) |> Enum.at(1)
+      {:ok, fd} = :file.open(file, [:read, :write, :raw, :binary])
+      :ok = :file.pwrite(fd, position, :binary.copy(<<0>>, size))
+      :ok = :file.close(fd)
+
+      assert ElixirStore.read_frames(store, 1, 3, @big) == {:error, {:damaged, 1, :blank}}
+    end
+
     test "a cut batch whose entries cannot be read is damage", %{tmp_dir: dir} do
       # A frame whose CRC is right over a payload that is not what its header says.
       batch = BatchCodec.build(Enum.map(recs(~w(a b c)), &{&1, false}), :none)
