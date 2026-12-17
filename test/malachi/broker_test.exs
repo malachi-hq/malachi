@@ -166,6 +166,162 @@ defmodule Malachi.BrokerTest do
     {broker, root_id}
   end
 
+  describe "read_source/5 and read_source_before/5 (one physical range, for a record search)" do
+    defp source(broker, range_id, offset, max, read_fun),
+      do: Broker.read_source(ReadView.new(broker, [range_id]), range_id, offset, max, read_fun)
+
+    defp source_before(broker, range_id, before, max, read_fun),
+      do: Broker.read_source_before(ReadView.new(broker, [range_id]), range_id, before, max, read_fun)
+
+    defp offsets(%{records: records}), do: Enum.map(records, & &1.offset)
+
+    # A range of segments two records long: [0, 2), [2, 4) and so on, the last one active.
+    defp small_segments(store, count) do
+      one_record = Record.encoded_size(record("v0", "k0"))
+      {broker, root_id} = broker_with_topic("events", 4, segment_max_bytes: 2 * one_record)
+      # One record at a time: a batch lands in one segment whatever its size, and a roll comes after it.
+      broker =
+        Enum.reduce(0..(count - 1), broker, fn index, broker ->
+          {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v#{index}", "k#{index}")])
+          broker
+        end)
+
+      {broker, root_id}
+    end
+
+    test "reads an active range forwards page by page, within one segment, and is caught up at its end", %{store: store} do
+      {broker, root_id} = small_segments(store, 5)
+
+      assert {:ok, %{next: 2, status: :more, skips: []} = first} = source(broker, root_id, 0, 10, read_fun(store))
+      assert offsets(first) == [0, 1]
+      assert {:ok, %{next: 3, status: :more} = page} = source(broker, root_id, 2, 1, read_fun(store))
+      assert offsets(page) == [2]
+      assert {:ok, %{next: 5, status: :caught_up} = last} = source(broker, root_id, 4, 10, read_fun(store))
+      assert offsets(last) == [4]
+      assert {:ok, %{records: [], next: 5, status: :caught_up}} = source(broker, root_id, 5, 10, read_fun(store))
+    end
+
+    test "a retired range ends at its sealed end, with or without records", %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+
+      assert {:ok, %{next: 3, status: :end} = page} = source(broker, root_id, 2, 10, read_fun(store))
+      assert offsets(page) == [2]
+      assert {:ok, %{records: [], next: 3, status: :end}} = source(broker, root_id, 3, 10, read_fun(store))
+    end
+
+    test "steps over a missing segment and a purge, and reports each as a skip", %{store: store} do
+      {broker, root_id} = range_with_hole(store)
+
+      assert {:ok, %{next: 3, skips: [skip]} = page} = source(broker, root_id, 1, 10, read_fun(store))
+      assert offsets(page) == [2]
+
+      assert %Skip{range_id: ^root_id, source_range_id: ^root_id, from: 1, offsets: 1, cause: :expired, source: :self} =
+               skip
+
+      {broker, {:ok, _moved}} = Broker.set_range_starts(broker, "events", %{root_id => 3})
+      assert {:ok, %{next: 4, skips: [purged]} = page} = source(broker, root_id, 0, 10, read_fun(store))
+      assert offsets(page) == [3]
+      assert %Skip{from: 0, offsets: 3, cause: :purged} = purged
+    end
+
+    test "a zero-length seal met after a hole moves the range past the hole without reading", %{store: store} do
+      {broker, root_id} = range_with_hole(store)
+      view = ReadView.new(broker, [root_id])
+
+      # A seal that closed a segment nothing was written to, registered at the start of the next one: what
+      # a split or a failover can leave. Listed first, so stepping over the hole lands on it.
+      [s0, s2 | rest] = ReadView.segments(view, root_id)
+      empty_seal = %{s2 | id: {root_id, 99}, length: 0}
+      view = %{view | segments: Map.put(view.segments, root_id, [s0, empty_seal, s2 | rest])}
+
+      assert {:ok, %{records: [], next: 2, status: :more, skips: [%Skip{from: 1, offsets: 1, cause: :expired}]}} =
+               Broker.read_source(view, root_id, 1, 10, read_fun(store))
+
+      assert {:ok, %{next: 3} = page} = Broker.read_source(view, root_id, 2, 10, read_fun(store))
+      assert offsets(page) == [2]
+    end
+
+    test "a retired range whose segments are all gone ends at once, owing the rest as a skip", %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+      broker = Enum.reduce(segments(broker, root_id), broker, &elem(Broker.delete_segment(&2, &1.id), 0))
+
+      assert {:ok, %{records: [], next: 3, status: :end, skips: [%Skip{from: 1, offsets: 2, cause: :expired}]}} =
+               source(broker, root_id, 1, 10, read_fun(store))
+    end
+
+    test "an empty page from a sealed copy fails the read; the active head answering nothing is caught up", %{
+      store: store
+    } do
+      {broker, root_id} = small_segments(store, 3)
+      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
+      nothing = fn _ref, _segment, _offset, _max -> :eof end
+      failing = fn _ref, _segment, _offset, _max -> {:error, :disk} end
+
+      assert {:error, :sealed_segment_unreadable} = source(broker, root_id, 0, 10, empty)
+      assert {:error, :disk} = source(broker, root_id, 0, 10, failing)
+      assert {:ok, %{records: [], next: 2, status: :caught_up}} = source(broker, root_id, 2, 10, nothing)
+    end
+
+    test "refuses a range the view does not hold, and one whose end is not known yet", %{store: store} do
+      {broker, root_id} = small_segments(store, 1)
+      view = ReadView.new(broker, [root_id])
+
+      assert {:error, :no_such_range} = Broker.read_source(view, {"events", 99}, 0, 1, read_fun(store))
+      assert {:error, :no_such_range} = Broker.read_source_before(view, {"events", 99}, 1, 1, read_fun(store))
+
+      pending = %{view | unrecovered: MapSet.new([root_id])}
+      assert {:error, :metadata_unavailable} = Broker.read_source(pending, root_id, 0, 1, read_fun(store))
+      assert {:error, :metadata_unavailable} = Broker.read_source_before(pending, root_id, 1, 1, read_fun(store))
+    end
+
+    test "reads backwards newest first, one segment at a time, to the first offset served", %{store: store} do
+      {broker, root_id} = small_segments(store, 5)
+
+      assert {:ok, %{next: 4, status: :more} = page} = source_before(broker, root_id, 5, 10, read_fun(store))
+      assert offsets(page) == [4]
+      assert {:ok, %{next: 2, status: :more} = page} = source_before(broker, root_id, 4, 10, read_fun(store))
+      assert offsets(page) == [3, 2]
+      assert {:ok, %{next: 1, status: :more} = page} = source_before(broker, root_id, 2, 1, read_fun(store))
+      assert offsets(page) == [1]
+      assert {:ok, %{next: 0, status: :end} = page} = source_before(broker, root_id, 1, 10, read_fun(store))
+      assert offsets(page) == [0]
+      assert {:ok, %{records: [], next: 0, status: :end}} = source_before(broker, root_id, 0, 10, read_fun(store))
+      assert {:ok, %{next: 4} = page} = source_before(broker, root_id, 99, 10, read_fun(store))
+      assert offsets(page) == [4]
+    end
+
+    test "backwards, a missing segment is stepped over as a skip and a purge is where the range ends", %{store: store} do
+      {broker, root_id} = range_with_hole(store)
+
+      assert {:ok, %{records: [], next: 1, status: :more, skips: [%Skip{from: 1, offsets: 1, cause: :expired}]}} =
+               source_before(broker, root_id, 2, 10, read_fun(store))
+
+      assert {:ok, %{next: 0, status: :end} = page} = source_before(broker, root_id, 1, 10, read_fun(store))
+      assert offsets(page) == [0]
+
+      {broker, {:ok, _moved}} = Broker.set_range_starts(broker, "events", %{root_id => 3})
+
+      assert {:ok, %{records: [], next: 3, status: :end, skips: []}} =
+               source_before(broker, root_id, 3, 10, read_fun(store))
+    end
+
+    test "backwards, an empty page from a sealed copy fails, and an error is passed on", %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
+      failing = fn _ref, _segment, _offset, _max -> {:error, :disk} end
+      nothing = fn _ref, _segment, _offset, _max -> :eof end
+
+      assert {:error, :sealed_segment_unreadable} = source_before(broker, root_id, 2, 10, empty)
+      assert {:error, :disk} = source_before(broker, root_id, 2, 10, failing)
+      assert {:ok, %{records: [], next: 2, status: :more}} = source_before(broker, root_id, 3, 10, nothing)
+      assert {:ok, %{records: [], next: 2, status: :more}} = source_before(broker, root_id, 3, 10, empty)
+    end
+  end
+
   describe "create_topic / produce / read" do
     test "produces records and reads them back from the owning range", %{store: store} do
       {broker, root_id} = broker_with_topic()
