@@ -27,6 +27,7 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :cluster, :fence_reconciled],
     [:malachi, :cluster, :sealed_copies_settled],
     [:malachi, :cluster, :reconcile_degraded],
+    [:malachi, :cluster, :dist_busy],
     [:malachi, :retention, :skip],
     [:malachi, :purge, :done],
     [:malachi, :retention, :expire],
@@ -118,6 +119,10 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :cluster, :reconcile_degraded], %{count: count}, %{reason: reason}, _config) do
     Metrics.record_reconcile_degraded(reason, count)
+  end
+
+  def handle_event([:malachi, :cluster, :dist_busy], _measurements, %{peer: peer, sender: sender}, _config) do
+    Metrics.record_dist_busy(peer, sender)
   end
 
   def handle_event([:malachi, :retention, :skip], %{offsets: offsets}, metadata, _config) do

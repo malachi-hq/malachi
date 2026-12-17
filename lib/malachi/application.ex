@@ -499,8 +499,9 @@ defmodule Malachi.Application do
         [
           ring_reconciler_child(nodes),
           membership_child(nodes, topology),
-          # Says what held the membership server up, from the VM's own system monitor.
-          Malachi.Cluster.MembershipStallMonitor,
+          # Counts the processes a full distribution buffer suspended, and says what held the membership server up,
+          # from the VM's own system monitor.
+          Malachi.Cluster.StallMonitor,
           replication_child(),
           skip_reporter_child(Malachi.LogBroker),
           log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)

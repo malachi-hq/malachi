@@ -142,6 +142,16 @@ defmodule Malachi.Metrics.PrometheusTest do
     assert out =~ ~s(malachi_unexpected_messages_total{server="other",kind="call"} 1)
   end
 
+  test "the distribution buffer: suspensions by peer and sender, and the limit in force" do
+    out = render([])
+
+    assert out =~ "# TYPE malachi_dist_busy_total counter\n"
+    assert out =~ ~s(malachi_dist_busy_total{peer="malachi@b",sender="replication"} 6)
+    assert out =~ ~s(malachi_dist_busy_total{peer="other",sender="other"} 0)
+    assert out =~ "# TYPE malachi_dist_buffer_busy_limit_bytes gauge\n"
+    assert out =~ "malachi_dist_buffer_busy_limit_bytes 33554432\n"
+  end
+
   test "per-topic series get one HELP/TYPE and a sample per topic" do
     topics = [
       %{

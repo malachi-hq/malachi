@@ -12,6 +12,11 @@ defmodule Malachi.Cluster.DistBufferTest do
     assert DistBuffer.max_kb() <= 2_097_151
   end
 
+  test "peers/1 names the configured nodes but this one, once each" do
+    assert DistBuffer.peers([]) == []
+    assert DistBuffer.peers([node(), :malachi@b, :malachi@c, :malachi@b]) == [:malachi@b, :malachi@c]
+  end
+
   test "effective_bytes/0 is the limit the running VM applies" do
     assert DistBuffer.effective_bytes() == :erlang.system_info(:dist_buf_busy_limit)
   end

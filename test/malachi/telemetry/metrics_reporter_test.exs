@@ -466,6 +466,59 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
     defp restore_env(key, value), do: Application.put_env(:malachi, key, value)
   end
 
+  describe "a process suspended on a full distribution buffer" do
+    setup do
+      previous = Application.get_env(:malachi, :log_nodes)
+      Application.put_env(:malachi, :log_nodes, [node(), :dist_busy@b, :dist_busy@c])
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:malachi, :log_nodes, previous),
+          else: Application.delete_env(:malachi, :log_nodes)
+      end)
+    end
+
+    defp busy_counts do
+      for %{peer: peer, sender: sender, count: count} <- Metrics.get_system_metrics().distribution.busy,
+          into: %{},
+          do: {{peer, sender}, count}
+    end
+
+    test "is counted by peer and sender, every series present from zero" do
+      before = busy_counts()
+
+      assert Enum.sort(Map.keys(before)) ==
+               Enum.sort(
+                 for peer <- [:dist_busy@b, :dist_busy@c, :other],
+                     sender <- [:replication, :membership, :broker, :other],
+                     do: {peer, sender}
+               )
+
+      Telemetry.dist_busy(:dist_busy@b, :replication, self())
+      Telemetry.dist_busy(:dist_busy@b, :replication, self())
+
+      assert busy_counts() == Map.update!(before, {:dist_busy@b, :replication}, &(&1 + 2))
+    end
+
+    test "for an unknown node, a lost connection or an unknown sender is counted as other" do
+      before = busy_counts()
+
+      Telemetry.dist_busy(:"rpc-1a2b@host", :broker, self())
+      Telemetry.dist_busy(nil, :broker, self())
+      Telemetry.dist_busy(:dist_busy@c, :some_future_server, self())
+
+      assert busy_counts() ==
+               before
+               |> Map.update!({:other, :broker}, &(&1 + 2))
+               |> Map.update!({:dist_busy@c, :other}, &(&1 + 1))
+    end
+
+    test "the limit in force is reported beside them" do
+      assert Metrics.get_system_metrics().distribution.buffer_busy_limit_bytes ==
+               :erlang.system_info(:dist_buf_busy_limit)
+    end
+  end
+
   describe "a message a long-lived server had no clause for" do
     setup do
       # Emitted from this process on purpose, so the suite's guard must not count it.

@@ -34,4 +34,12 @@ defmodule Malachi.Cluster.DistBuffer do
   @doc "The limit the running VM applies, in bytes, wherever it came from."
   @spec effective_bytes() :: pos_integer()
   def effective_bytes, do: :erlang.system_info(:dist_buf_busy_limit)
+
+  @doc """
+  The peers a suspension is counted under by name: the nodes of `MALACHI_LOG_NODES` but this one. Any other node
+  counts as `:other`, since an operator's `rpc` or `remote` node takes a new name every time and would add a series
+  for each.
+  """
+  @spec peers([node()]) :: [node()]
+  def peers(nodes \\ Application.get_env(:malachi, :log_nodes, [])), do: nodes |> Enum.uniq() |> List.delete(node())
 end

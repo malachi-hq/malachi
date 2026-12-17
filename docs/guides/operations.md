@@ -190,6 +190,11 @@ MALACHI_DIST_BUF_BUSY_LIMIT_KB=1024   # per peer, in KB; 1024 (the default) to 1
 - **An invalid value refuses the start**, with exit status 78: a unit (`8M`), an empty value, a leading zero or
   a number outside the range. The VM itself would take `8M` as 8 KB without a warning.
 - **A `+zdbbl` of your own wins.** One passed in `ELIXIR_ERL_OPTIONS` or `ERL_FLAGS` overrides the variable.
+  `malachi_dist_buffer_busy_limit_bytes` is the limit the VM applies, wherever it came from.
+- **When it is too small.** `malachi_dist_busy_total{peer,sender}` counts every process suspended on a full
+  buffer. `peer` is a node of `MALACHI_LOG_NODES`, or `other`; `sender` is `replication`, `membership`, `broker`
+  or `other`. Growth under load on every peer is backpressure that a larger limit may relieve. Growth on one
+  peer means that peer is not reading, which a larger limit only delays.
 
 ## Integrity scrub
 

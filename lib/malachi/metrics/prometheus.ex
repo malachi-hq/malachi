@@ -204,6 +204,22 @@ defmodule Malachi.Metrics.Prometheus do
           "crashing (non-zero outside a rolling upgrade means a bug)",
         unexpected_message_samples(ops.unexpected_messages)
       ),
+      metric(
+        "malachi_dist_busy_total",
+        :counter,
+        "Processes the VM suspended because a peer's distribution buffer was full, by peer and sender (a total " <>
+          "that keeps growing on one peer means that peer is not reading)",
+        for(
+          %{peer: peer, sender: sender, count: count} <- system.distribution.busy,
+          do: {[peer: peer, sender: sender], count}
+        )
+      ),
+      metric(
+        "malachi_dist_buffer_busy_limit_bytes",
+        :gauge,
+        "Distribution buffer busy limit the VM applies, per peer (MALACHI_DIST_BUF_BUSY_LIMIT_KB)",
+        [{[], system.distribution.buffer_busy_limit_bytes}]
+      ),
       histogram(
         "malachi_storage_flush_duration_seconds",
         "Group-commit flush latency: the write plus sync every acknowledged produce waits behind",
