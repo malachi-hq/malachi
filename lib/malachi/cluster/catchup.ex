@@ -16,7 +16,9 @@ defmodule Malachi.Cluster.Catchup do
   target holds none of it yet), so the appended records line up; `Malachi.Cluster.ReplicationServer.end_offset/2`
   gives that for an existing replica. The source must hold the records being copied; if it is
   itself behind and runs out before `to_offset`, the copy stops at what the source has and returns
-  the offset reached: the caller can check it against the target and pick another source.
+  the offset reached: the caller can check it against the target and pick another source. A source whose
+  next frame is damaged answers `{:error, {:source, :unreadable}}`, and the target keeps what was copied
+  before it.
   """
 
   alias Malachi.Cluster.ReplicationServer
@@ -54,6 +56,11 @@ defmodule Malachi.Cluster.Catchup do
 
       {:error, reason} ->
         {:error, {:source, reason}}
+
+      # The source holds this offset (past its end it answers `:eof`) but decodes nothing there: the frame is
+      # damaged. Following with no records would succeed without moving, and ask for the same offset for ever.
+      {:ok, []} ->
+        {:error, {:source, :unreadable}}
 
       {:ok, records} ->
         case ReplicationServer.follow(target, segment_id, offset, records, format) do
