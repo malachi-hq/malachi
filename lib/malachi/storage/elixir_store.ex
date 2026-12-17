@@ -69,6 +69,7 @@ defmodule Malachi.Storage.ElixirStore do
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
   alias Malachi.Log.Record
@@ -1025,45 +1026,8 @@ defmodule Malachi.Storage.ElixirStore do
   # format are record frames, as they always were.
   def append(%__MODULE__{format: nil} = store, records), do: append(%{store | format: :record}, records)
 
-  def append(%__MODULE__{format: :record} = store, records) when is_list(records) and records != [] do
-    first_offset = store.next_offset
-
-    {framed_records, batch_bytes, batch_count, next_offset} =
-      Enum.reduce(records, {[], 0, 0, store.next_offset}, fn
-        %Record{} = record, {frames, bytes_so_far, count_so_far, offset} ->
-          frame = Record.encode(%{record | offset: offset})
-          frame_size = byte_size(frame)
-
-          {[{offset, frame, frame_size, record_summary(offset, frame)} | frames], bytes_so_far + frame_size,
-           count_so_far + 1, offset + 1}
-      end)
-
-    store = %{
-      store
-      | pending: framed_records ++ store.pending,
-        pending_bytes: store.pending_bytes + batch_bytes,
-        pending_count: store.pending_count + batch_count,
-        next_offset: next_offset
-    }
-
-    flush_if_full(store, first_offset, next_offset - 1)
-  end
-
-  # A batch segment frames the records of one call as one batch, uncompressed: compressing belongs where
-  # the producer's batch is read (the connection process), never in the single process that appends, so a
-  # compressed batch only ever arrives whole, through `append_encoded/2`. A call larger than one batch may
-  # inflate to is cut into several.
-  def append(%__MODULE__{format: :batch} = store, records) when is_list(records) and records != [] do
-    first_offset = store.next_offset
-
-    store =
-      records
-      |> Enum.map(&{&1, false})
-      |> batches(BatchCodec.max_inflated_bytes())
-      |> Enum.reduce(store, &buffer_batch(&2, &1))
-
-    flush_if_full(store, first_offset, store.next_offset - 1)
-  end
+  def append(%__MODULE__{} = store, [_ | _] = records),
+    do: buffer(store, FrameRun.build(store.format, records, store.next_offset))
 
   def append(%__MODULE__{} = store, []), do: {:ok, store, store.next_offset, store.next_offset - 1}
 
@@ -1083,61 +1047,46 @@ defmodule Malachi.Storage.ElixirStore do
     do: append_encoded(%{store | format: :batch}, v)
 
   def append_encoded(%__MODULE__{} = store, %Validated{} = validated) do
+    if validated.inflated_size > BatchCodec.max_inflated_bytes(),
+      do: {:error, :batch_too_large},
+      else: buffer(store, [FrameRun.frame(validated, store.next_offset)])
+  end
+
+  @impl true
+  def append_frames(%__MODULE__{segment: %Segment{state: :sealed}}, _format, _framed), do: {:error, :sealed}
+  def append_frames(%__MODULE__{append_refusal: reason}, _format, _framed) when reason != nil, do: {:error, reason}
+
+  def append_frames(%__MODULE__{format: nil} = store, format, framed),
+    do: append_frames(%{store | format: format}, format, framed)
+
+  def append_frames(%__MODULE__{format: held}, format, _framed) when held != format, do: {:error, {:wrong_format, held}}
+
+  def append_frames(%__MODULE__{next_offset: next_offset} = store, _format, [{next_offset, _, _, _} | _] = framed),
+    do: buffer(store, framed)
+
+  def append_frames(%__MODULE__{next_offset: next_offset}, _format, [{found, _, _, _} | _]),
+    do: {:error, {:wrong_offset, next_offset, found}}
+
+  # The one way a frame enters a store: buffered with its summary, whoever built it. The store is updated once
+  # for the whole call, never per frame: a record segment has one frame per record.
+  defp buffer(%__MODULE__{} = store, framed) do
+    {pending, bytes, count} =
+      Enum.reduce(framed, {store.pending, 0, 0}, fn {_offset, _frame, size, summary} = entry, {pending, bytes, count} ->
+        {[entry | pending], bytes + size, count + summary.count}
+      end)
+
     first_offset = store.next_offset
+    next_offset = first_offset + count
 
-    if validated.inflated_size > BatchCodec.max_inflated_bytes() do
-      {:error, :batch_too_large}
-    else
-      store = buffer_batch(store, validated)
-      flush_if_full(store, first_offset, store.next_offset - 1)
-    end
-  end
-
-  defp buffer_batch(%__MODULE__{} = store, %Validated{} = validated) do
-    offset = store.next_offset
-    frame = BatchFrame.encode(validated, offset)
-    frame_size = byte_size(frame)
-
-    summary = %{
-      base_offset: offset,
-      count: validated.count,
-      logical_bytes: validated.logical_bytes,
-      crc: validated.entries_crc,
-      crc_size: validated.inflated_size
-    }
-
-    %{
+    store = %{
       store
-      | pending: [{offset, frame, frame_size, summary} | store.pending],
-        pending_bytes: store.pending_bytes + frame_size,
-        pending_count: store.pending_count + validated.count,
-        next_offset: offset + validated.count
+      | pending: pending,
+        pending_bytes: store.pending_bytes + bytes,
+        pending_count: store.pending_count + count,
+        next_offset: next_offset
     }
-  end
 
-  # The records cut into batches that each fit `max_inflated`, in order. Halving until each half fits keeps
-  # the batches as large as the bound allows without measuring every record twice.
-  defp batches(entries, max_inflated) do
-    validated = BatchCodec.build(entries, :none)
-
-    cond do
-      validated.inflated_size <= max_inflated ->
-        [validated]
-
-      match?([_], entries) ->
-        # One record past the bound can never be stored as a batch; the wire refuses one before it gets here.
-        [validated]
-
-      true ->
-        {first, second} = Enum.split(entries, div(length(entries), 2))
-        batches(first, max_inflated) ++ batches(second, max_inflated)
-    end
-  end
-
-  # A record frame's summary, read off the frame it just encoded: its CRC and the payload length it covers
-  # are in the header, so nothing is computed twice.
-  defp record_summary(offset, <<_magic::16, payload_length::32, crc::32, _payload::binary>> = frame) do
-    %{base_offset: offset, count: 1, logical_bytes: byte_size(frame), crc: crc, crc_size: payload_length}
+    flush_if_full(store, first_offset, next_offset - 1)
   end
 
   # NorthGuard's size and count triggers: once the buffer reaches `:flush_bytes` or

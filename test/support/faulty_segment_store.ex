@@ -133,6 +133,10 @@ defmodule Malachi.Test.FaultySegmentStore do
     do: intercept(directory_of(handle), :append, fn -> ElixirStore.append_encoded(handle, validated) end)
 
   @impl true
+  def append_frames(handle, format, framed),
+    do: intercept(directory_of(handle), :append, fn -> ElixirStore.append_frames(handle, format, framed) end)
+
+  @impl true
   def sync(handle) do
     directory = directory_of(handle)
     if ElixirStore.pending?(handle), do: bump(directory, :flushing_sync)

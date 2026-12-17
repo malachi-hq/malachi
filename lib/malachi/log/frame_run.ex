@@ -1,0 +1,88 @@
+defmodule Malachi.Log.FrameRun do
+  @moduledoc """
+  Consecutive frames of one format, each paired with what a store needs to know to append it
+  (`t:framed/0`). Building them is kept apart from appending them so that whoever encodes a batch holds
+  the very bytes that reach the disk: a primary encodes once, and the same frames can go anywhere else.
+  """
+
+  alias Malachi.BatchCodec
+  alias Malachi.BatchCodec.Validated
+  alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Frames
+  alias Malachi.Log.Record
+
+  @typedoc "A frame with its first offset, its size in bytes and its summary (`t:Malachi.Log.Frames.summary/0`)."
+  @type framed :: {non_neg_integer(), binary(), pos_integer(), Frames.summary()}
+
+  @doc """
+  The frames of `records` in `format`, in order, the first record at `offset`.
+
+  A record segment takes one frame per record. A batch segment takes the records as one batch,
+  uncompressed: compressing belongs where the producer's batch is read (the connection process), never in
+  the single process that appends, so a compressed batch only ever arrives whole (`frame/2`). Records that
+  would inflate past `Malachi.BatchCodec.max_inflated_bytes/0` are cut into several batches.
+  """
+  @spec build(Frames.format(), [Record.t(), ...], non_neg_integer()) :: [framed(), ...]
+  def build(:record, [_ | _] = records, offset) do
+    {framed, _next_offset} =
+      Enum.map_reduce(records, offset, fn %Record{} = record, offset ->
+        {frame_record(record, offset), offset + 1}
+      end)
+
+    framed
+  end
+
+  def build(:batch, [_ | _] = records, offset) do
+    {framed, _next_offset} =
+      records
+      |> Enum.map(&{&1, false})
+      |> batches(BatchCodec.max_inflated_bytes())
+      |> Enum.map_reduce(offset, fn validated, offset -> {frame(validated, offset), offset + validated.count} end)
+
+    framed
+  end
+
+  @doc "The frame of one batch that was already read and checked, stamped at `offset`."
+  @spec frame(Validated.t(), non_neg_integer()) :: framed()
+  def frame(%Validated{} = validated, offset) do
+    frame = BatchFrame.encode(validated, offset)
+
+    summary = %{
+      base_offset: offset,
+      count: validated.count,
+      logical_bytes: validated.logical_bytes,
+      crc: validated.entries_crc,
+      crc_size: validated.inflated_size
+    }
+
+    {offset, frame, byte_size(frame), summary}
+  end
+
+  # The summary is read off the frame just encoded: its CRC and the payload length it covers are in the
+  # header, so nothing is computed twice.
+  defp frame_record(record, offset) do
+    <<_magic::16, payload_length::32, crc::32, _payload::binary>> = frame = Record.encode(%{record | offset: offset})
+    size = byte_size(frame)
+
+    {offset, frame, size, %{base_offset: offset, count: 1, logical_bytes: size, crc: crc, crc_size: payload_length}}
+  end
+
+  # The records cut into batches that each fit `max_inflated`, in order. Halving until each half fits keeps
+  # the batches as large as the bound allows without measuring every record twice.
+  defp batches(entries, max_inflated) do
+    validated = BatchCodec.build(entries, :none)
+
+    cond do
+      validated.inflated_size <= max_inflated ->
+        [validated]
+
+      match?([_], entries) ->
+        # One record past the bound can never be stored as a batch; the wire refuses one before it gets here.
+        [validated]
+
+      true ->
+        {first, second} = Enum.split(entries, div(length(entries), 2))
+        batches(first, max_inflated) ++ batches(second, max_inflated)
+    end
+  end
+end

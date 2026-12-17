@@ -72,6 +72,16 @@ defmodule Malachi.Storage.SegmentStore do
               | {:error, term()}
 
   @doc """
+  Buffers frames that are already encoded (`Malachi.Log.FrameRun`), consecutive and in `format`, byte for
+  byte. Nothing is checked again: the caller built them or verified them. Same answers as `append/2`, plus
+  `{:error, {:wrong_format, held}}` for a segment of the other format and
+  `{:error, {:wrong_offset, expected, found}}` for frames that do not start at the segment's next offset.
+  """
+  @callback append_frames(handle(), Malachi.Log.Frames.format(), [Malachi.Log.FrameRun.framed(), ...]) ::
+              {:ok, handle(), first :: non_neg_integer(), last :: non_neg_integer()}
+              | {:error, term()}
+
+  @doc """
   Flushes buffered records and makes them durable. After this, appended records are committed and
   readable. An implementation may skip the sync when nothing is buffered, so callers must not use
   this as a barrier for writes made through anything but `append/2`.

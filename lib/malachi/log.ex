@@ -41,6 +41,7 @@ defmodule Malachi.Log do
   handle (no GenServer). Time-based flushing and concurrency belong in a layer on top.
   """
 
+  alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
   alias Malachi.Log.SegmentFiles
@@ -183,9 +184,25 @@ defmodule Malachi.Log do
           {:ok, t(), non_neg_integer(), non_neg_integer()} | {:error, term()}
   def append(%__MODULE__{} = log, []), do: {:ok, log, log.next_offset, log.next_offset - 1}
 
-  def append(%__MODULE__{} = log, records) when is_list(records) and records != [] do
+  def append(%__MODULE__{} = log, records) when is_list(records) and records != [],
+    do: append_active(log, fn store, active -> store.append(active, records) end)
+
+  @doc """
+  Appends frames that are already encoded, byte for byte (`c:Malachi.Storage.SegmentStore.append_frames/3`).
+  They must start at the log's next offset. Same answers as `append/2`, plus that callback's refusals. A log
+  with no format yet takes `format`.
+  """
+  @spec append_frames(t(), Frames.format(), [FrameRun.framed(), ...]) ::
+          {:ok, t(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def append_frames(%__MODULE__{} = log, format, [_ | _] = framed) do
+    log
+    |> with_format(format)
+    |> append_active(fn store, active -> store.append_frames(active, format, framed) end)
+  end
+
+  defp append_active(log, append) do
     with {:ok, opened} <- ensure_active(log) do
-      case opened.store.append(opened.active, records) do
+      case append.(opened.store, opened.active) do
         {:ok, active, first_offset, last_offset} ->
           {:ok, %{opened | active: active, next_offset: last_offset + 1}, first_offset, last_offset}
 
