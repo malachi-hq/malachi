@@ -50,7 +50,8 @@ defmodule Malachi.Cluster.MachineVersion do
   `Malachi.Metadata` introduced the arc a vnode cedes in a split (`{:cede_arc, arc}` and
   `{:reclaim_arc, arc}`), and version 14 is where `Malachi.Cluster.Policy` introduced the consumer group
   fields (`consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
-  `backlog_max_bytes`), so each time the others moved with nothing but that no-op.
+  `backlog_max_bytes`) and `Malachi.Metadata` the delete that retires a topic's ids (`{:retire_topic, topic}`
+  and `{:raise_floors, range_seq, group_epoch}`), so each time the others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -120,7 +121,8 @@ defmodule Malachi.Cluster.MachineVersion do
   # 13 introduces the arc a vnode cedes in a split in `Malachi.Metadata`: `{:cede_arc, arc}` and
   # `{:reclaim_arc, arc}`, at the next version since 12 is released.
   # 14 introduces the `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
-  # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, at the next version since 13 is released.
+  # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, and `{:retire_topic, topic}` and
+  # `{:raise_floors, range_seq, group_epoch}` in `Malachi.Metadata`, at the next version since 13 is released.
   @code_version 14
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."

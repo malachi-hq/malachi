@@ -11,6 +11,7 @@ defmodule Malachi.LegalHoldTest do
   alias Malachi.LogApi
   alias Malachi.Policies
   alias Malachi.Purge
+  alias Malachi.Test.TmpDir
   alias Malachi.Topics
 
   doctest Malachi.LegalHold
@@ -99,7 +100,39 @@ defmodule Malachi.LegalHoldTest do
   end
 
   describe "while a topic is held" do
+    # A vnode that deleted a topic numbers the ranges of every later one from above it, and many tests name the
+    # first range of a topic on the application's broker by its number, 0. So the topic deleted here is on a
+    # broker of its own: the second shard of the measurement mode.
+    defp topic_of_its_own_broker do
+      for {key, value} <- [data_shards: 2, log_cluster: nil] do
+        original = Application.fetch_env(:malachi, key)
+        Application.put_env(:malachi, key, value)
+
+        on_exit(fn ->
+          case original do
+            {:ok, original} -> Application.put_env(:malachi, key, original)
+            :error -> Application.delete_env(:malachi, key)
+          end
+        end)
+      end
+
+      shard = DataPlaneRouter.shard_name(1)
+      directory = TmpDir.path("malachi_legal_hold")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      start_supervised!(%{id: shard, start: {BrokerServer, :start_link, [directory, [name: shard]]}})
+
+      topic =
+        Enum.find(
+          Stream.map(Stream.iterate(1, &(&1 + 1)), &"hold-own-#{&1}"),
+          &(DataPlaneRouter.shard_for(&1) == shard)
+        )
+
+      :ok = LogApi.create_topic(shard, topic)
+      topic
+    end
+
     test "deleting it is refused and audited, and goes through once released", ctx do
+      ctx = %{ctx | topic: topic_of_its_own_broker()}
       :ok = LegalHold.set(ctx.topic, "r", ctx.actor)
 
       assert Topics.delete(ctx.topic, ctx.actor) == {:error, :legal_hold}

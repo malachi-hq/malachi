@@ -34,7 +34,9 @@ defmodule Malachi.Metadata do
 
   @type topic_name :: String.t()
   # Range ids are {topic, seq}: globally unique (topic names are cluster-unique), so a range
-  # can migrate between vnodes (vnode split) without its id colliding with another topic's.
+  # can migrate between vnodes (vnode split) without its id colliding with another topic's. They are unique
+  # in time too: a topic created under the name of a deleted one starts above every seq that one used
+  # (`:range_seq_floor`), so nothing that names a range of the old topic reaches the new one.
   @type range_id :: {topic_name(), non_neg_integer()}
   @type segment_id :: term()
   @type broker :: term()
@@ -157,7 +159,15 @@ defmodule Malachi.Metadata do
           # vnode does not hold is answered `{:error, :migrating}`, since the topic is, or will be created, on
           # the vnode that took the arc, whatever ring the node that sent it still routes by. One per split
           # of this vnode, kept for good: the ring only grows.
-          ceded_arcs: [ceded_arc()]
+          ceded_arcs: [ceded_arc()],
+          # What keeps a topic apart from a deleted one of the same name, whose ranges, segments, files,
+          # cursors and group generations may still be named by someone: the seq the next created topic's root
+          # range takes, and the epoch a group with no fence is at. `{:retire_topic, name}` raises both past
+          # what the topic it deletes used, and they never go down. Two numbers for the vnode, and not one
+          # entry per deleted name, so deleting topics never grows the state. Both are 0 until a topic is
+          # retired, which only a v14 command does, so an older log replays exactly as it did.
+          range_seq_floor: non_neg_integer(),
+          group_epoch_floor: non_neg_integer()
         }
 
   @typedoc """
@@ -184,6 +194,8 @@ defmodule Malachi.Metadata do
           {:create_topic, topic_name(), non_neg_integer()}
           | {:seal_topic, topic_name()}
           | {:delete_topic, topic_name()}
+          | {:retire_topic, topic_name()}
+          | {:raise_floors, range_seq :: non_neg_integer(), group_epoch :: non_neg_integer()}
           | {:split_range, range_id()}
           | {:merge_ranges, range_id(), range_id()}
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer()}
@@ -214,7 +226,9 @@ defmodule Malachi.Metadata do
             topic_ranges: %{},
             range_segments: %{},
             migrating: %{},
-            ceded_arcs: []
+            ceded_arcs: [],
+            range_seq_floor: 0,
+            group_epoch_floor: 0
 
   # The largest size a position is hashed into (`Malachi.Keyspace.size_for_bits/1`).
   @max_ring_size 4_294_967_296
@@ -265,13 +279,39 @@ defmodule Malachi.Metadata do
   @spec as_cache(t()) :: t()
   def as_cache(%__MODULE__{} = state), do: %{state | ceded_arcs: []}
 
+  @doc """
+  The command that raises another vnode's floors to `state`'s: what a vnode split sends the vnode it creates,
+  where a topic deleted from this one may be created again.
+  """
+  @spec floors_command(t()) :: command()
+  def floors_command(%__MODULE__{} = state), do: {:raise_floors, state.range_seq_floor, state.group_epoch_floor}
+
+  @doc """
+  `cache` once the log answered a `{:create_topic, name, bits}` with `root_id`: holding the topic the log
+  created, whatever the cache knew before. A cache behind the log may still hold a topic of that name another
+  node retired, or a floor from before it did, and creating by either would leave it with ranges the log does
+  not have.
+  """
+  @spec follow_create(t(), command(), range_id(), non_neg_integer() | nil) :: t()
+  def follow_create(%__MODULE__{} = cache, {:create_topic, name, _bits} = command, {name, root_seq}, at_ms) do
+    cache = if Map.has_key?(cache.topics, name), do: retire_topic(cache, name), else: cache
+    {cache, _reply} = cache |> raise_floors(root_seq, 0) |> __MODULE__.apply(command, at_ms)
+    cache
+  end
+
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion
   def command_versions do
     %{
       {:create_topic, 3} => 0,
       {:seal_topic, 2} => 0,
+      # The delete of before topics had an identity: no build issues it anymore, but a log written then holds
+      # it, and replaying that log must apply it as it did, the groups' positions left behind included.
       {:delete_topic, 2} => 0,
+      # The delete that keeps a topic created later under the same name apart from this one, and what carries
+      # that over to the vnode a split creates.
+      {:retire_topic, 2} => 14,
+      {:raise_floors, 3} => 14,
       {:split_range, 2} => 0,
       {:merge_ranges, 3} => 0,
       {:register_segment, 5} => 0,
@@ -397,6 +437,7 @@ defmodule Malachi.Metadata do
   def command_target_topic({:create_topic, name, _bits}), do: name
   def command_target_topic({:seal_topic, name}), do: name
   def command_target_topic({:delete_topic, name}), do: name
+  def command_target_topic({:retire_topic, name}), do: name
   def command_target_topic({:bind_topic_policy, name, _policy}), do: name
   def command_target_topic({:set_range_starts, name, _starts}), do: name
   def command_target_topic({:set_topic_hold, name, _request}), do: name
@@ -576,6 +617,7 @@ defmodule Malachi.Metadata do
   # Range/segment commands resolve to their owning topic via the state.
   defp command_topic(_state, {:seal_topic, name}), do: name
   defp command_topic(_state, {:delete_topic, name}), do: name
+  defp command_topic(_state, {:retire_topic, name}), do: name
   defp command_topic(_state, {:bind_topic_policy, name, _policy}), do: name
   defp command_topic(_state, {:set_range_starts, name, _starts}), do: name
   defp command_topic(_state, {:set_topic_hold, name, _request}), do: name
@@ -637,25 +679,20 @@ defmodule Malachi.Metadata do
   end
 
   defp do_apply(%__MODULE__{} = state, {:delete_topic, name}) do
-    case Map.fetch(state.topics, name) do
-      :error ->
-        {state, {:error, :no_such_topic}}
-
-      {:ok, _topic} ->
-        doomed_range_ids = range_ids_of_topic(state, name)
-        doomed_segment_ids = Enum.flat_map(doomed_range_ids, &segment_ids_of_range(state, &1))
-
-        ranges = Map.drop(state.ranges, doomed_range_ids)
-        segments = Map.drop(state.segments, doomed_segment_ids)
-        topics = Map.delete(state.topics, name)
-
-        state =
-          %{state | topics: topics, ranges: ranges, segments: segments}
-          |> index_forget_topic(name, doomed_range_ids)
-
-        {state, :ok}
-    end
+    if Map.has_key?(state.topics, name),
+      do: {drop_topic(state, name), :ok},
+      else: {state, {:error, :no_such_topic}}
   end
+
+  defp do_apply(%__MODULE__{} = state, {:retire_topic, name}) do
+    if Map.has_key?(state.topics, name),
+      do: {retire_topic(state, name), :ok},
+      else: {state, {:error, :no_such_topic}}
+  end
+
+  defp do_apply(%__MODULE__{} = state, {:raise_floors, range_seq, group_epoch})
+       when is_integer(range_seq) and range_seq >= 0 and is_integer(group_epoch) and group_epoch >= 0,
+       do: {raise_floors(state, range_seq, group_epoch), :ok}
 
   defp do_apply(%__MODULE__{} = state, {:split_range, range_id}) do
     case fetch_active_range(state, range_id) do
@@ -728,7 +765,8 @@ defmodule Malachi.Metadata do
     # clobber the positions of ranges owned by other members. Then **prune** offsets of ranges that are no
     # longer active: a split/merge retires a range whose committed offset can never be consumed again (the
     # active children resume from `:start`), so without this the map would grow one dead key per split.
-    # Pruning is skipped when the topic is not routed yet (an offset committed before `create_topic`).
+    # When the topic is not routed yet (an offset committed before `create_topic`) only the ranges no topic
+    # can have anymore are pruned (`active_range_filter/2`).
     merged = Map.merge(committed_offsets(state, group, topic), offsets)
     committed = Map.put(state.committed_offsets, {group, topic}, prune_offsets(state, topic, merged))
     {%{state | committed_offsets: committed}, :ok}
@@ -934,10 +972,14 @@ defmodule Malachi.Metadata do
           non_neg_integer()
   def logical_start(range), do: Map.get(range, :logical_start, 0)
 
-  @doc "A consumer group's fence for a topic (`t:group_fence/0`): epoch 0 and no generation if it has none."
+  @doc """
+  A consumer group's fence for a topic (`t:group_fence/0`). A group that has none is at no generation and at
+  the vnode's epoch floor: 0, or past every epoch a group of a retired topic was given, so a coordinator still
+  holding one of those is refused as superseded instead of committing to the topic created after it.
+  """
   @spec group_fence(t(), group(), topic_name()) :: group_fence()
   def group_fence(%__MODULE__{} = state, group, topic),
-    do: Map.get(state.group_fences, {group, topic}, %{epoch: 0, generations: %{}})
+    do: Map.get(state.group_fences, {group, topic}, %{epoch: state.group_epoch_floor, generations: %{}})
 
   @doc """
   When a consumer group was last seen on a topic, in epoch ms: its last commit on any of the topic's ranges,
@@ -1179,7 +1221,7 @@ defmodule Malachi.Metadata do
   # `:delete_segment` is here although retention never expires a held topic, because a sweep computes
   # its plan from a read that can predate the hold: refusing the delete is what makes a hold the cluster
   # acknowledged keep the data from that moment on, whatever a sweep in flight decided earlier.
-  @refused_while_held [:delete_topic, :set_range_starts, :delete_segment]
+  @refused_while_held [:delete_topic, :retire_topic, :set_range_starts, :delete_segment]
 
   # The longest text a hold stores in its reason or actor, in bytes. Both end up in the audit trail and
   # in log lines; a bound keeps either from carrying a document into every replica's state.
@@ -1327,12 +1369,10 @@ defmodule Malachi.Metadata do
 
         remaining =
           %{
-            state
+            forget_groups(state, name)
             | topics: Map.delete(state.topics, name),
               ranges: Map.drop(state.ranges, range_ids),
               segments: Map.drop(state.segments, Map.keys(export.segments)),
-              committed_offsets: Map.reject(state.committed_offsets, fn {{_g, t}, _offs} -> t == name end),
-              group_fences: Map.reject(state.group_fences, fn {{_g, t}, _fence} -> t == name end),
               # the topic is gone, so drop any migration fence it held
               migrating: Map.delete(state.migrating, name)
           }
@@ -1455,9 +1495,11 @@ defmodule Malachi.Metadata do
   end
 
   defp create_topic(state, name, keyspace_size) do
-    root_id = {name, 0}
-    # next_range_seq is the per-topic counter; the root takes seq 0, so the next is 1.
-    topic = %{name: name, keyspace_size: keyspace_size, state: :active, next_range_seq: 1, policy: nil}
+    # The root takes the first seq no deleted topic used (0 while none was retired), and the topic counts its
+    # own ranges from there.
+    root_seq = state.range_seq_floor
+    root_id = {name, root_seq}
+    topic = %{name: name, keyspace_size: keyspace_size, state: :active, next_range_seq: root_seq + 1, policy: nil}
 
     root_range = %{
       id: root_id,
@@ -1478,6 +1520,53 @@ defmodule Malachi.Metadata do
     {index_add_range(state, name, root_id), {:ok, root_id}}
   end
 
+  # The topic, its ranges and its segments out of the state.
+  defp drop_topic(state, name) do
+    range_ids = range_ids_of_topic(state, name)
+    segment_ids = Enum.flat_map(range_ids, &segment_ids_of_range(state, &1))
+
+    index_forget_topic(
+      %{
+        state
+        | topics: Map.delete(state.topics, name),
+          ranges: Map.drop(state.ranges, range_ids),
+          segments: Map.drop(state.segments, segment_ids)
+      },
+      name,
+      range_ids
+    )
+  end
+
+  # `drop_topic/2` with everything that would reach a topic created later under the same name: its groups'
+  # positions and fences go, and the floors rise past its range seqs and its groups' epochs.
+  defp retire_topic(state, name) do
+    past_epoch =
+      for {{_group, ^name}, %{epoch: epoch}} <- state.group_fences, reduce: 0, do: (past -> max(past, epoch + 1))
+
+    state
+    |> raise_floors(Map.fetch!(state.topics, name).next_range_seq, past_epoch)
+    |> drop_topic(name)
+    |> forget_groups(name)
+  end
+
+  defp raise_floors(state, range_seq, group_epoch) do
+    %{
+      state
+      | range_seq_floor: max(state.range_seq_floor, range_seq),
+        group_epoch_floor: max(state.group_epoch_floor, group_epoch)
+    }
+  end
+
+  defp forget_groups(state, name) do
+    other_topic? = fn {{_group, topic}, _value} -> topic != name end
+
+    %{
+      state
+      | committed_offsets: Map.filter(state.committed_offsets, other_topic?),
+        group_fences: Map.filter(state.group_fences, other_topic?)
+    }
+  end
+
   # Seals only the topic's ranges (O(k) via the index), returning the updated `ranges` map.
   defp seal_topic_ranges(state, name) do
     state
@@ -1488,18 +1577,21 @@ defmodule Malachi.Metadata do
   # The range ids of a topic / the segment ids of a range, straight from the reverse index (O(1)+O(k)).
   defp range_ids_of_topic(state, name), do: state.topic_ranges |> Map.get(name, @empty_set) |> MapSet.to_list()
 
-  # Drops committed offsets whose range is no longer active (a retired split/merge parent). Skipped when
-  # the topic has no ranges index yet (committed before routing) so those offsets are kept as-is.
+  # Drops committed offsets whose range is no longer active (a retired split/merge parent).
   defp prune_offsets(state, topic, offsets), do: Map.filter(offsets, active_range_filter(state, topic))
 
-  # Whether a `{range_id, _}` entry names an active range of `topic`; every entry when the topic has no
-  # ranges index yet.
+  # Whether a `{range_id, _}` entry names an active range of `topic`. With no ranges index yet (committed
+  # before the topic exists) every entry does but those below the floor: the range of a retired topic, which
+  # no topic created from now on has.
   defp active_range_filter(state, topic) do
     if Map.has_key?(state.topic_ranges, topic) do
       active = active_range_id_set(state, topic)
       fn {range_id, _value} -> MapSet.member?(active, range_id) end
     else
-      fn _entry -> true end
+      fn
+        {{_topic, seq}, _value} when is_integer(seq) -> seq >= state.range_seq_floor
+        _entry -> true
+      end
     end
   end
 

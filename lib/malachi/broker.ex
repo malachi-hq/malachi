@@ -299,12 +299,14 @@ defmodule Malachi.Broker do
   end
 
   @doc """
-  Deletes `topic` with its ranges and segments from the control plane (`{:delete_topic, topic}`); the
-  replicas' directories are reclaimed afterwards by `Malachi.Retention.OrphanSweeper`. A held topic is
-  refused by the vnode itself (`{:error, :legal_hold}`), so no view this frontend holds can get around it.
+  Deletes `topic` with its ranges, its segments and its groups' positions from the control plane
+  (`{:retire_topic, topic}`, machine version 14); the replicas' directories are reclaimed afterwards by
+  `Malachi.Retention.OrphanSweeper`. A topic created later under the same name is another topic: no range or
+  segment id of this one is ever used again. A held topic is refused by the vnode itself
+  (`{:error, :legal_hold}`), so no view this frontend holds can get around it.
   """
   @spec delete_topic(t(), Metadata.topic_name()) :: {t(), term()}
-  def delete_topic(%__MODULE__{} = broker, topic), do: apply_metadata(broker, {:delete_topic, topic})
+  def delete_topic(%__MODULE__{} = broker, topic), do: apply_metadata(broker, {:retire_topic, topic})
 
   @doc """
   Moves the logical start of ranges of `topic` forward (#198): `starts` maps a range id to the offset no

@@ -136,7 +136,7 @@ This section is the vocabulary. Every interface uses these nouns, in these words
 | `name` | string | Matches `~r/\A[A-Za-z0-9._-]+\z/`; becomes a directory path segment |
 | `keyspace_size` | positive integer | `2^bits`, bits in 1..32. Today always 256, because `LogApi` forces 8 bits whatever a `create_topic` asks for (`log_api.ex:15,20`) |
 | `state` | `active` or `sealed` | |
-| `next_range_seq` | integer | The per topic range id counter |
+| `next_range_seq` | integer | The per topic range id counter. It starts at 0, or above every number a deleted topic of the vnode used, so a topic's first range is not always 0 |
 | `policy` | policy name or nil | Storage policy. Nil means the global policy applies |
 
 SOURCE: `GET /api/v1/topics` (#230), paged by name, carries per topic `name`, `state`, `keyspace_size`,
@@ -145,7 +145,8 @@ metadata. The legacy `GET /metrics` (JSON) and `GET /stream` also carry `domain_
 read API does not yet.
 
 GAP: there is no way to delete a topic from a surface. `Malachi.Topics.delete/2` (#307) audits a delete and
-is refused for a topic under a legal hold, but no wire key, CLI or route calls it yet, and
+is refused for a topic under a legal hold, and a topic created later under the same name is another topic
+that shares no range id with the deleted one, but no wire key, CLI or route calls it yet, and
 `{:seal_topic, name}` still has no caller in `lib/`.
 
 ### 3.2 Range

@@ -139,6 +139,33 @@ defmodule Malachi.BrokerServerRaTest do
     assert replicated.topics == %{}
   end
 
+  test "a topic created under the name of a deleted one is another topic, on every broker and on disk" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, one} = BrokerServer.start_link("unused", opts)
+    {:ok, two} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> Enum.each([one, two], &stop_quietly/1) end)
+
+    {:ok, old_root} = BrokerServer.create_topic(one, "orders", 4)
+    {:ok, _} = BrokerServer.produce(one, "orders", for(i <- 1..5, do: Record.new("old#{i}", key: "k#{i}")))
+    {:ok, 1} = BrokerServer.open_group(one, "billing", "orders")
+    :ok = BrokerServer.delete_topic(one, "orders")
+
+    # `two` heard of neither the first topic nor its delete, and its own counters start from nothing: under
+    # the old ids its first segment would be the deleted topic's, whose directory is still on disk
+    {:ok, new_root} = BrokerServer.create_topic(two, "orders", 4)
+    assert new_root != old_root
+
+    {:ok, _} = BrokerServer.produce(two, "orders", [Record.new("new1", key: "k1"), Record.new("new2", key: "k2")])
+    assert ReadBack.values(two, "orders") == ["new1", "new2"]
+
+    # what the old topic handed out names nothing here
+    assert BrokerServer.read_consume(two, old_root, :start, 10) == {:error, :no_such_range}
+
+    assert {:ok, 3} = BrokerServer.open_group(two, "billing", "orders")
+  end
+
   describe "a range whose end the recovery could not learn (#273)" do
     # The broker comes back before the replication server holding the range's active segment, so the
     # recovery cannot learn where the durable records end. It used to seed the horizon at zero, and

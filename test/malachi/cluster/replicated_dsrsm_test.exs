@@ -345,6 +345,21 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
       # the topic never left: the source still holds it, under the fence the next pass resumes from
       assert holds_orders?([{ctx.source, node()}])
     end
+
+    test "floors that reach no member of the new vnode are the vnode not ready too" do
+      ctx = pending_split()
+      {:ok, _root} = ReplicatedDSRSM.command(ctx.state, "gone", {:create_topic, "gone", 4})
+      :ok = ReplicatedDSRSM.command(ctx.state, "gone", {:retire_topic, "gone"})
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
+               probe: &registered/2,
+               resume: fn _node, _server, _timeout -> :ok end,
+               ready: fn _location, _timeout -> true end,
+               location: fn vnode, _seed -> [{vnode, :"gone@127.0.0.1"}] end
+             ) == {:error, {:not_ready, ctx.dest}}
+
+      assert holds_orders?([{ctx.source, node()}])
+    end
   end
 
   defp no_budget, do: VnodeMember.no_budget()

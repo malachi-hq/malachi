@@ -207,11 +207,30 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     stale = ReplicatedMetadata.metadata(replicated)
     {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", %{reason: "r", actor: "a"}})
 
-    for command <- [{:set_range_starts, "events", %{root => 5}}, {:delete_segment, "seg1"}, {:delete_topic, "events"}] do
+    for command <- [{:set_range_starts, "events", %{root => 5}}, {:delete_segment, "seg1"}, {:retire_topic, "events"}] do
       assert {^stale, {:error, :legal_hold}} =
                ReplicatedMetadata.apply_command(replicated.server_id, stale, command),
              inspect(command)
     end
+  end
+
+  test "a create reaches a cache that missed the delete before it as the topic the log created" do
+    replicated = start()
+    server = replicated.server_id
+    unaware = ReplicatedMetadata.metadata(replicated)
+    {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    holding_old = ReplicatedMetadata.metadata(replicated)
+    {{:ok, _left, _right}, replicated} = ReplicatedMetadata.command(replicated, {:split_range, root})
+    {:ok, _replicated} = ReplicatedMetadata.command(replicated, {:retire_topic, "events"})
+
+    create = {:create_topic, "events", 4}
+    assert {followed, {:ok, {"events", 3} = new_root}} = ReplicatedMetadata.apply_command(server, holding_old, create)
+    assert Map.keys(followed.ranges) == [new_root]
+
+    # the same for a cache that never heard of the first topic at all
+    followed = Metadata.follow_create(unaware, create, new_root, 0)
+    {:ok, log} = MetadataServer.query(server, & &1)
+    assert {followed.topics, followed.ranges} == {log.topics, log.ranges}
   end
 
   test "the cache equals the replicated state (refresh is a no-op for the sole writer)" do
@@ -289,7 +308,7 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     for command <- [
           {:set_topic_hold, "t", %{reason: "r", actor: "a"}},
           {:set_topic_hold, "t", nil},
-          {:delete_topic, "t"}
+          {:retire_topic, "t"}
         ] do
       {elapsed_us, result} = :timer.tc(fn -> ReplicatedMetadata.apply_command({silent, node()}, cache, command) end)
       assert result == {cache, {:error, :timeout}}, inspect(command)

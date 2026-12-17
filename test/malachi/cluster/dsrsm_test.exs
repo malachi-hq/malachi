@@ -125,6 +125,23 @@ defmodule Malachi.Cluster.DSRSMTest do
       assert DSRSM.segments_of_range(dsrsm, "orders", left_id) |> length() == 1
     end
 
+    test "a topic deleted before the split is another one when created again on the new vnode" do
+      dsrsm = with_vnodes(a: 0)
+      {dsrsm, {:ok, root_id}} = DSRSM.command(dsrsm, "orders", {:create_topic, "orders", 4})
+      {dsrsm, {:ok, _left, _right}} = DSRSM.command(dsrsm, "orders", {:split_range, root_id})
+      {dsrsm, {:ok, 1}} = DSRSM.command(dsrsm, "orders", {:open_group, "workers", "orders"})
+      {dsrsm, :ok} = DSRSM.command(dsrsm, "orders", {:retire_topic, "orders"})
+
+      {:ok, dsrsm} = DSRSM.split_vnode(dsrsm, :b, :erlang.phash2("orders", 16))
+      assert DSRSM.vnode_for(dsrsm, "orders") == {:ok, :b}
+
+      assert {dsrsm, {:ok, {"orders", 3}}} = DSRSM.command(dsrsm, "orders", {:create_topic, "orders", 4})
+      assert {dsrsm, {:ok, 3}} = DSRSM.command(dsrsm, "orders", {:open_group, "workers", "orders"})
+
+      merged = DSRSM.merged_metadata(dsrsm)
+      assert {merged.range_seq_floor, merged.group_epoch_floor} == {3, 2}
+    end
+
     test "a migrated topic carries its consumer groups' committed offsets" do
       dsrsm = with_vnodes(a: 0)
       {dsrsm, {:ok, root_id}} = DSRSM.command(dsrsm, "orders", {:create_topic, "orders", 4})

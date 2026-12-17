@@ -282,7 +282,9 @@ defmodule Malachi.Cluster.DSRSM do
       # Shards are disjoint by topic (and range), so the index keys never collide: a plain merge keeps
       # the reverse indexes exact on the merged view too.
       topic_ranges: Map.merge(acc.topic_ranges, from.topic_ranges),
-      range_segments: Map.merge(acc.range_segments, from.range_segments)
+      range_segments: Map.merge(acc.range_segments, from.range_segments),
+      range_seq_floor: max(acc.range_seq_floor, from.range_seq_floor),
+      group_epoch_floor: max(acc.group_epoch_floor, from.group_epoch_floor)
     }
   end
 
@@ -304,9 +306,17 @@ defmodule Malachi.Cluster.DSRSM do
       else
         acc
         |> displaced_topics(source_id, new_vnode_id)
-        |> Enum.reduce(acc, &migrate_topic(&2, &1, source_id, new_vnode_id))
+        |> Enum.reduce(carry_floors(acc, source_id, new_vnode_id), &migrate_topic(&2, &1, source_id, new_vnode_id))
       end
     end)
+  end
+
+  # A topic deleted on the source may be created again on the new vnode, which has to number it above the
+  # deleted one as the source would have.
+  defp carry_floors(dsrsm, source_id, new_vnode_id) do
+    command = dsrsm.vnodes |> Map.fetch!(source_id) |> Metadata.floors_command()
+    vnodes = Map.update!(dsrsm.vnodes, new_vnode_id, &elem(Metadata.apply(&1, command), 0))
+    %{dsrsm | vnodes: vnodes}
   end
 
   defp displaced_topics(dsrsm, source_id, new_vnode_id) do

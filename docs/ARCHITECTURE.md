@@ -155,6 +155,11 @@ Metadata (topics, ranges, segments) lives in a **directory of sharded replicated
   (`Malachi.Cluster.DSRSM`, and `Malachi.Metadata.segment_routing_topic/1`, the one function that decides
   a segment's owner). A vnode's position on the ring is stable even as its Raft replicas join and leave,
   and a vnode can **split**, breaking its state into two Raft groups.
+- A topic's name is a label, not its identity. A topic created under the name of a deleted one is another
+  topic: the delete takes the old topic's ranges, segments and consumer group positions, and the vnode
+  remembers the highest range number and group epoch any deleted topic used, two numbers that only go up and
+  travel with a split. The new topic is numbered above them, so a segment file, a read position or a
+  checkpoint of the old one names nothing in the new one. ACLs are granted by name and apply to both.
 
 ```mermaid
 flowchart TB
