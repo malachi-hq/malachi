@@ -395,14 +395,20 @@ from the latest completed sweep of the same node:
   estimate: a segment read in part counts in proportion, and the active segment is not counted.
 - **`malachi_retention_group_headroom_seconds{topic,reader,group}`**: how long until the age rule removes the
   oldest of them, `max_pin_age_ms` included when the pin is on. No series while nothing unread can expire
-  by age. **This is the one to alert on before data is lost**; the node also logs a warning once when less
-  than a fifth of the time is left.
+  by age. **Alert on this one for the loss by age**; the node also logs a warning once when less than a
+  fifth of the time is left. It does not see `max_pin_bytes` coming: that depends on what producers write
+  next, so it can read days and drop to 0 only in a sweep where the cap releases unread data, then rise
+  again. With the pin on, alert on the next one as well.
 - **`malachi_retention_segments_pinned{topic,reader,group}`** and
   **`malachi_retention_pinned_bytes{topic,reader,group}`**: what the group kept that a rule would have
-  removed. A segment two groups keep counts for both, so the sum over groups is not disk.
+  removed. A segment two groups keep counts for both, so the sum over groups is not disk. **Alert on the
+  bytes as they near `max_pin_bytes` for the loss by size**. The cap is per range and the gauge is the
+  topic's, so on a topic with several ranges it crosses early; the node logs a warning once when one range
+  is over four fifths of the cap.
 - **`malachi_retention_pin_overrides_total{topic,cap}`**: segments released although a listed group had not
   read them, because the pin reached `max_pin_age_ms` (`cap="age"`) or `max_pin_bytes` (`cap="bytes"`).
-  Any increase is unread data deleted by the caps the policy set.
+  Any increase is unread data deleted by the caps the policy set: a segment counts once its delete lands,
+  not while the control plane refuses it.
 
 The backlog quota (`backlog_max_bytes`), measured by **every** node of the same topics, so take the maximum
 across nodes and not the sum:
@@ -413,8 +419,13 @@ across nodes and not the sum:
 - **`malachi_backlog_refused_total{topic}`**: appends this node answered `backlog_full`. This one does sum.
 
 ```bash
-MALACHI_BACKLOG_INTERVAL_MS=5000   # default; how often each node measures, so how late a refusal or its end can be
+MALACHI_BACKLOG_INTERVAL_MS=5000   # default; how often each node measures
 ```
+
+A refusal, or its end, trails the groups by up to that interval plus the node's metadata refresh (a second by
+default). Nodes do not measure at the same moment, so for that long two of them can answer differently for
+the ranges of one topic. A pass costs in proportion to the sealed segments of the topics under a quota; it was
+measured with 16,000 of them and one listed group, not beyond.
 
 The readers:
 
@@ -443,9 +454,11 @@ line.
 
 `group` is a label a client chooses, so it is capped: past `MALACHI_RETENTION_METRICS_MAX_GROUPS` (1000)
 topic and group pairs on a node, new groups are folded into `reader="other"` with no name, and the log
-line still names them. The sum over readers per topic stays exact. The skip reporter's memory is bounded the same
-way by `MALACHI_RETENTION_SKIP_LEDGER_MAX` (10000 skips remembered); a forgotten skip read again is
-counted again.
+line still names them. The gauges of the groups a policy lists (above) take their names from the same
+allowance, first come, so policies that list many groups on many topics leave less of it to the groups
+that skip: raise it past the pairs the policies make. The sum over readers per topic stays exact. The
+skip reporter's memory is bounded the same way by `MALACHI_RETENTION_SKIP_LEDGER_MAX` (10000 skips
+remembered); a forgotten skip read again is counted again.
 
 ### The orphan sweep
 

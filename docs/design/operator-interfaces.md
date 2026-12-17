@@ -604,6 +604,8 @@ ago the group last committed (`last_commit_age_ms`), and for each committed rang
 is behind (`behind`, marked as an estimate) and its `headroom`: `reserved` while no retention rule reaches
 what it has not read, `extended` while a rule does and the pin or a legal hold keeps it (`reason`),
 `unreserved` when the next sweep removes some of it, and `lost`, with whether retention or a purge took it.
+A range with no segment left reads as `reserved` with nothing behind, whether the group had finished it or not:
+the control plane keeps nothing that tells the two apart until another segment opens.
 GAP: the time lag, which the API returns as `null` because no source holds the timestamp of the oldest unread
 record; the records behind; and the bytes left before the state changes.
 

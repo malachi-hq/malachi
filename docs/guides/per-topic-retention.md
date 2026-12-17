@@ -191,8 +191,13 @@ with the list.
 **It reports them.** With `consumer_groups` alone, every sweep measures how far behind each listed group is
 and how long until the age rule reaches what it has not read, exports both (see
 [Operations](operations.md#retention-metrics)), and logs a warning once when less than a fifth of that
-time is left. Nothing is kept longer. The size and record count rules have no such warning: when they reach a
-segment depends on what producers write next.
+time is left. Nothing is kept longer. The size and record count rules have no such warning, and neither does
+the pin's byte cap below in that measure: when they reach a segment depends on what producers write next. The
+byte cap has a warning of its own, at four fifths of it.
+
+After a split, a group is measured from where it stopped in the range that split, until it first commits in
+one of the new ones. From then on a new range it has not committed in counts its own records only, so what it
+had left of the old range for that one no longer shows as unread, though the pin still keeps it.
 
 **It keeps what they have not read**, once the policy also sets both caps, `retention.max_pin_age_ms` and
 `retention.max_pin_bytes`. Neither has a default and one is refused without the other, so how much disk a
@@ -255,12 +260,14 @@ group has committed far enough.
   node measures every 5 seconds (`MALACHI_BACKLOG_INTERVAL_MS`), so producers can go past the quota by
   what they write in about that long plus one active segment per range. It bounds a backlog; it is not a
   hard limit on disk.
-- **A new range nobody has committed in counts its own records only**, not the history it inherited, so a
-  split does not by itself refuse producers.
+- **Each node answers from its own measurement**, so for a few seconds one can refuse while another, leading
+  another range of the topic, still takes appends.
+- **A split does not by itself refuse producers**: a group that had read everything has nothing more to read
+  after it. One that was behind stays as far behind, as measured above.
 - **A dead group leaves it by itself**, `max_pin_age_ms` after it was last seen. To open the topic sooner,
   redefine the policy without the group or bind the topic to another.
-- **When in doubt it takes the write**: a node that has no measurement, or only one older than a minute,
-  refuses nothing.
+- **When in doubt it takes the write**: a node that has no measurement, or whose last read of the topic's
+  metadata is over a minute old (or three intervals, when those are longer), refuses nothing.
 
 ### Who can move these limits
 
