@@ -188,6 +188,8 @@ defmodule Malachi.Console.ApiRecordsTest do
 
     response = search(ctx.token, topic: topic, seek: "timestamp", at: at)
     assert values(response) == ["b", "c"]
+    # the first read still looks for where the time starts
+    assert %{"data" => %{"ranges" => [0], "seeking" => true}} = Enum.find(response.events, &(&1["event"] == "phase"))
     assert %{"data" => %{"approximate" => true}} = done(response)
   end
 

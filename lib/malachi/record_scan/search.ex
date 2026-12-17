@@ -27,7 +27,8 @@ defmodule Malachi.RecordScan.Search do
   further. A client that goes away gets nothing more, and resumes from the last `next` it saw.
 
   The user's right to read the topic is checked before each page, and the session and role every ten
-  seconds. Nothing of a search is counted as consumption: no group, no commit, no consumer metric.
+  seconds. Each time it waits on other ranges than before, a `phase` event names them. Nothing of a search
+  is counted as consumption: no group, no commit, no consumer metric.
   """
 
   alias Malachi.AdminCall
@@ -92,6 +93,7 @@ defmodule Malachi.RecordScan.Search do
         monitors: %{},
         reader_of: %{},
         in_flight: MapSet.new(),
+        phase: nil,
         started: now(),
         matching: 0,
         scanned: 0,
@@ -254,9 +256,22 @@ defmodule Malachi.RecordScan.Search do
       if now() - state.checked_at >= @revalidate_ms, do: {:session, %{state | checked_at: now()}}, else: {:page, state}
 
     case state.request.check.(kind) do
-      :ok -> conn |> request_pages(state, seqs) |> await()
+      :ok -> with_written(conn, state, &phase(&1, &2, seqs), &(&1 |> request_pages(&2, seqs) |> await()))
       :revoked -> done(conn, state, :revoked)
       {:error, :unavailable} -> fail(conn, state, "errors.auth.unavailable")
+    end
+  end
+
+  # What the search reads now, said when it changes: the ranges it waits on, and whether it still looks for
+  # where a timestamp search starts in any of them.
+  defp phase(conn, state, seqs) do
+    reading = Enum.sort(seqs)
+
+    if reading == state.phase do
+      {:ok, conn, state}
+    else
+      seeking = Enum.any?(reading, &Map.fetch!(state.merge.open, &1).seeking)
+      write(conn, %{state | phase: reading}, "phase", %{"ranges" => reading, "seeking" => seeking})
     end
   end
 

@@ -177,8 +177,11 @@ defmodule Malachi.RecordScan.SearchTest do
     script = fn 0, %{at: 0} -> [page([item(3), item(4)], 5, :caught_up, skips: [skip], charged: 10)] end
     {{:ended, {:messages, []}}, events} = run(ctx, topic, [{"seek", "earliest"}], script)
 
-    assert [%{"event" => "gap", "data" => %{"reason" => "expired", "dropped" => 3}}, %{"event" => "data"} = data | _] =
-             events
+    assert [
+             %{"event" => "phase", "data" => %{"ranges" => [0], "seeking" => false}},
+             %{"event" => "gap", "data" => %{"reason" => "expired", "dropped" => 3}},
+             %{"event" => "data"} = data | _
+           ] = events
 
     assert Enum.map(data["data"]["records"], & &1["value"]["data"]) == ["v3", "v4"]
     assert %{"matching" => 2, "scanned" => 2, "consumed_bytes" => 10} = ended_with(events, "done", "exhausted")
@@ -257,7 +260,7 @@ defmodule Malachi.RecordScan.SearchTest do
     script = fn 0, %{at: 0} -> [page([item(0), item(1), item(2)], 3, :caught_up)] end
     {{:ended, _}, events} = run(ctx, topic, [{"seek", "earliest"}, {"limit", "2"}], script)
 
-    assert [%{"event" => "data", "id" => id} | _] = events
+    assert [%{"event" => "phase"}, %{"event" => "data", "id" => id} | _] = events
     assert String.ends_with?(id, ".0")
     assert %{"matching" => 2, "next" => next} = ended_with(events, "done", "limit")
     assert is_binary(next)
@@ -313,15 +316,15 @@ defmodule Malachi.RecordScan.SearchTest do
       }
     end
 
-    # open is how many chunks the client takes: the retry, then a gap, then the data, then the end
-    for open <- 0..3 do
+    # open is how many chunks the client takes: the retry, the phase, two gaps, the data, the end
+    for open <- 0..5 do
       topic = topic_with(2)
       script = fn 0, _ -> [page([item(1)], 2, :end, skips: [skip.(topic), skip.(topic)])] end
       assert {{:ended, {:messages, []}}, _events} = run(ctx, topic, [{"seek", "earliest"}], script, open: open)
     end
 
     # the records before a limit, and the end after them
-    for open <- [1, 2] do
+    for open <- [1, 2, 3] do
       topic = topic_with(3)
       script = fn 0, _ -> [page([item(0), item(1)], 2, :more)] end
 
@@ -330,7 +333,7 @@ defmodule Malachi.RecordScan.SearchTest do
     end
 
     # the error event
-    for open <- [1, 2] do
+    for open <- [1, 2, 3, 4] do
       topic = topic_with(2)
 
       script = fn
