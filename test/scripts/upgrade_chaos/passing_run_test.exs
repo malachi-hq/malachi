@@ -146,6 +146,15 @@ defmodule UpgradeChaos.PassingRunTest do
       assert [refused] = at.("images=new,new,old restart=on-failure:3")
       assert last_roll < flag and flag < refused
       assert Enum.any?(at.("chaos_checker.exs produce"), &(&1 < flag))
+      assert %{"details" => %{"verbatim_replication" => true}, "events" => events} = result(ctx)
+      assert Enum.any?(events, &(inspect(&1) =~ "switching verbatim replication on"))
+    end
+
+    test "with VERBATIM_REPLICATION=0 leaves the flag off, and the result claims no switch", ctx do
+      assert {_output, 0} = run_drill(ctx, [{"VERBATIM_REPLICATION", "0"}])
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag enable verbatim_replication"))
+      assert %{"details" => %{"verbatim_replication" => false}, "events" => events} = result(ctx)
+      refute Enum.any?(events, &(inspect(&1) =~ "verbatim"))
     end
 
     test "keeps the log of every container before replacing it", ctx do

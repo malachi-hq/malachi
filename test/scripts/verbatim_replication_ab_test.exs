@@ -160,14 +160,15 @@ defmodule VerbatimReplicationAbTest do
       calls = Path.join(dir, "calls")
 
       write!(Path.join(dir, "stubs/docker"), """
-      echo "$* | ROOT=${MALACHI_DATA_ROOT:-} IMAGES=${UPGRADE_IMAGE_1:-}" | tr '\\n' ' ' >> #{calls}; echo >> #{calls}
+      echo "$* | ROOT=${MALACHI_DATA_ROOT:-} IMAGES=${UPGRADE_IMAGE_1:-} SCRUB=${MALACHI_SCRUB_ENABLED:-} PREALLOC=${MALACHI_SEGMENT_PREALLOC_BYTES:-}" | tr '\\n' ' ' >> #{calls}; echo >> #{calls}
       case "$*" in
         *health=healthy*) printf 'a\\nb\\nc\\n' ;;
         "ps "*) printf '%s' "${STUB_RUNNING:-}" ;;
         *"/proc/self/mounts"*) echo "${STUB_FSTYPE:-ext4}" ;;
         "exec -i"*)
           grep -q "defmodule VerbatimBackfill" || { echo "no script on stdin"; exit 9; }
-          echo "Compiling"; echo '{"kind":"backfill"}'
+          echo "Compiling"
+          [ "${STUB_BACKFILL:-}" = silent ] || echo '{"kind":"backfill"}'
           [ "${STUB_BACKFILL:-}" = fail ] && { echo "boom" >&2; exit 1; }
       esac
       exit 0
@@ -183,8 +184,15 @@ defmodule VerbatimReplicationAbTest do
       calls = calls(ctx)
       refute Enum.any?(calls, &(&1 =~ " build "))
       assert up = Enum.find(calls, &(&1 =~ "up -d"))
-      assert up =~ "ROOT=/data IMAGES=some:build"
-      assert Enum.any?(calls, &(&1 =~ ~r/^exec -i .*malachi-cluster-1 sh/))
+      # The compose file's own defaults run the scrub and preallocate nothing.
+      assert up =~ "ROOT=/data IMAGES=some:build SCRUB=false PREALLOC=67108864"
+
+      assert Enum.any?(
+               calls,
+               &(&1 =~
+                   "exec -i -e VERBATIM_BACKFILL=1 -e REPS -e RECORD_SIZES -e SEGMENT_BYTES malachi-cluster-1 sh")
+             )
+
       assert List.last(calls) =~ "down -v"
     end
 
@@ -208,6 +216,12 @@ defmodule VerbatimReplicationAbTest do
       assert {output, 1} = backfill(ctx, [{"STUB_BACKFILL", "fail"}])
       assert output =~ "the backfill measurement failed"
       assert output =~ "boom"
+    end
+
+    test "a measurement that exits well and measured nothing fails the run", ctx do
+      assert {output, 1} = backfill(ctx, [{"STUB_BACKFILL", "silent"}])
+      assert output =~ "the backfill measurement failed"
+      assert output =~ "Compiling"
     end
   end
 

@@ -563,6 +563,25 @@ defmodule ChaosLibTest do
       assert output =~ "status=1 problem=VERBATIM_REPLICATION must be 0 or 1, got 'yes'"
       refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
     end
+
+    # The drill itself, up to the line that asks for the flag: a refusal stops it there, so whatever it started by
+    # then came before the flag.
+    test "the node-fault drill asks for it once its cluster is up and before any traffic", ctx do
+      drill = "docker-chaos-test.sh"
+      File.cp!(Path.join(@scripts, drill), Path.join([ctx.root, "scripts", drill]))
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+      assert {output, 0} =
+               drive(ctx, "bash scripts/#{drill}; echo \"status=$?\"", [{"STUB_VERBATIM", "refused"}])
+
+      assert output =~ "FAIL: the verbatim_replication flag could not be enabled"
+      assert output =~ "status=1"
+      calls = docker_calls(ctx)
+      up = Enum.find_index(calls, &(&1 =~ ~r/^up /))
+      flag = Enum.find_index(calls, &(&1 =~ "malachi.flag enable verbatim_replication"))
+      assert up && flag && up < flag
+      refute Enum.any?(calls, &(&1 =~ "chaos_checker.exs produce" or &1 =~ "--scenario produce"))
+    end
   end
 
   describe "node_task and reshard_on_lease_holder" do

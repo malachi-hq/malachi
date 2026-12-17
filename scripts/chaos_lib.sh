@@ -306,11 +306,14 @@ enable_stream_keys() {
 # flag on its own next refresh, up to half a minute later, and until then it pushes and copies records: traffic
 # that started earlier would certify a mix nobody can name. With VERBATIM_REPLICATION=0 it leaves the flag off
 # and the drill certifies the shape every release knows. Either way the result records which one it was, in
-# `details`. Returns 1 with the reason in FLAG_PROBLEM.
+# `details`; a drill that writes `details` of its own takes it from VERBATIM_MODE (null until this ran). Returns 1
+# with the reason in FLAG_PROBLEM.
 VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-1}"
+VERBATIM_MODE=null
 enable_verbatim_replication() {
   case "$VERBATIM_REPLICATION" in
     0)
+      VERBATIM_MODE=false
       CHAOS_DETAILS='{"verbatim_replication":false}'
       echo "verbatim replication stays off (VERBATIM_REPLICATION=0)"
       return 0 ;;
@@ -319,6 +322,7 @@ enable_verbatim_replication() {
   esac
   switch_flag_on verbatim_replication || return 1
   FLAG_PROBLEM=$(cluster_await_flag malachi-cluster verbatim_replication) || return 1
+  VERBATIM_MODE=true
   CHAOS_DETAILS='{"verbatim_replication":true}'
   echo "verbatim replication is on, and every node sees it"
 }

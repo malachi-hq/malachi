@@ -76,6 +76,8 @@ docker exec -i -e VERBATIM_BACKFILL=1 -e REPS -e RECORD_SIZES -e SEGMENT_BYTES m
   < benchmark/verbatim_backfill.exs > "$WORK/backfill.out" 2> "$WORK/backfill.err"
 status=$?
 grep -E '^\{' "$WORK/backfill.out" | if [ -n "$OUT" ]; then tee -a "$OUT"; else cat; fi
+# A run that measured nothing exits 0 too: the script on stdin does nothing unless it is asked to.
+grep -qE '^\{' "$WORK/backfill.out" || status=1
 if [ "$status" != 0 ]; then
   echo "the backfill measurement failed:"
   tail -n 30 "$WORK/backfill.out" "$WORK/backfill.err"
