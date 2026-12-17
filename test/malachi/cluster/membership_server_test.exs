@@ -189,7 +189,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
       )
 
       log = capture_log(fn -> Process.sleep(300) end)
-      refute log =~ "dropped"
+      refute log =~ "membership dropped"
       assert Process.alive?(Process.whereis(name))
     end
   end
@@ -204,7 +204,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
       )
 
       on_time = capture_log(fn -> Process.sleep(300) end)
-      refute on_time =~ "ran"
+      refute on_time =~ ~r/the membership protocol period ran \d+ ms late \(limit 200 ms\)/
 
       late =
         capture_log(fn ->
@@ -303,7 +303,10 @@ defmodule Malachi.Cluster.MembershipServerTest do
           assert eventually(fn -> status(node, :msl_newcomer) == :alive end)
         end)
 
-      refute log =~ "membership:"
+      # only the members of this test: the capture also holds what servers of other tests say meanwhile
+      for member <- [node, target, relay, :msl_newcomer] do
+        refute log =~ "membership: #{inspect(member)} "
+      end
     end
   end
 
