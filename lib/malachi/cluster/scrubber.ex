@@ -110,6 +110,7 @@ defmodule Malachi.Cluster.Scrubber do
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.I18n
   alias Malachi.Log
+  alias Malachi.Log.Frames
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
   alias Malachi.Telemetry
@@ -563,12 +564,12 @@ defmodule Malachi.Cluster.Scrubber do
     to_offset = segment.start_offset + segment.length
     from = Map.get(state.confirm_progress, {segment.id, source}, segment.start_offset)
     deadline = state.confirm_clock.() + state.confirm_deadline_ms
-    confirm_range(source, segment.id, from, to_offset, deadline, state.confirm_clock)
+    confirm_range(source, segment, from, to_offset, deadline, state.confirm_clock)
   end
 
-  defp confirm_range(_source, _segment_id, offset, to_offset, _deadline, _clock) when offset >= to_offset, do: :ok
+  defp confirm_range(_source, _segment, offset, to_offset, _deadline, _clock) when offset >= to_offset, do: :ok
 
-  defp confirm_range(source, segment_id, offset, to_offset, deadline, clock) do
+  defp confirm_range(source, segment, offset, to_offset, deadline, clock) do
     now = clock.()
 
     if now >= deadline do
@@ -578,8 +579,8 @@ defmodule Malachi.Cluster.Scrubber do
       # deadline cannot run past it by a whole bound.
       timeout = min(@confirm_timeout, deadline - now)
 
-      case confirm_read(source, segment_id, offset, to_offset, timeout) do
-        {:ok, next_offset} -> confirm_range(source, segment_id, next_offset, to_offset, deadline, clock)
+      case confirm_read(source, segment, offset, to_offset, timeout) do
+        {:ok, next_offset} -> confirm_range(source, segment, next_offset, to_offset, deadline, clock)
         {:error, :unreachable} -> {:deferred, offset}
         other -> {:error, other}
       end
@@ -588,19 +589,30 @@ defmodule Malachi.Cluster.Scrubber do
 
   # Frames that begin before `offset` (`:inside`) mean the peer's copy was rebuilt since an earlier tick, with other
   # batches: what was confirmed is gone, and the error drops the progress, so the next visit confirms it from the start.
-  defp confirm_read({peer, true}, segment_id, offset, to_offset, timeout) do
-    case ReplicationServer.read_frames(peer, segment_id, offset, to_offset, timeout) do
-      {:ok, run} -> {:ok, run.last + 1}
+  defp confirm_read({peer, true}, segment, offset, to_offset, timeout) do
+    case ReplicationServer.read_frames(peer, segment.id, offset, to_offset, timeout) do
+      {:ok, run} -> confirm_run(run, Metadata.segment_format(segment))
       other -> other
     end
   end
 
-  defp confirm_read({peer, false}, segment_id, offset, _to_offset, timeout) do
-    case ReplicationServer.read(peer, segment_id, offset, @confirm_batch, timeout) do
+  defp confirm_read({peer, false}, segment, offset, _to_offset, timeout) do
+    case ReplicationServer.read(peer, segment.id, offset, @confirm_batch, timeout) do
       {:ok, [_record | _] = records} -> {:ok, offset + length(records)}
       other -> other
     end
   end
+
+  # What a read of records proved by itself. The refetch refuses frames of another format than the segment's, and it
+  # copies bytes nobody decoded: a frame can pass its CRC and still hold records this build cannot read.
+  defp confirm_run(%{format: format} = run, format) do
+    case Frames.decode_all(format, run.bytes) do
+      {_records, consumed} when consumed == byte_size(run.bytes) -> {:ok, run.last + 1}
+      {records, _consumed} -> {:error, {:undecodable, run.first + length(records)}}
+    end
+  end
+
+  defp confirm_run(%{format: other}, _format), do: {:error, {:wrong_format, other}}
 
   defp repair_from(segment, source, acc, state) do
     case demote_if_primary(segment, state) do

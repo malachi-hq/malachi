@@ -55,13 +55,26 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
   # one is written by the store, and the server finds it on disk.
   defp holding(content, batches, opts \\ [])
 
-  defp holding(:zstd, batches, opts) do
+  defp holding(:zstd, batches, opts),
+    do: batches |> Enum.map(&encoded(&1, :zstd)) |> holding_encoded(opts)
+
+  defp holding(content, batches, opts) do
+    {ref, _directory} = started = start(opts)
+
+    for batch <- batches,
+        do: {:ok, _last} = ReplicationServer.replicate(ref, @segment, [ref], 0, batch, format(content))
+
+    started
+  end
+
+  defp encoded(records, codec), do: records |> Enum.map(&{&1, false}) |> BatchCodec.build(codec)
+
+  defp holding_encoded(batches, opts \\ []) do
     directory = TmpDir.path("malachi_verbatim_copy")
     {:ok, store} = ElixirStore.open(Layout.segment_directory(directory, @segment), SegmentFiles.id(0), format: :batch)
 
     store =
-      Enum.reduce(batches, store, fn batch, store ->
-        encoded = batch |> Enum.map(&{&1, false}) |> BatchCodec.build(:zstd)
+      Enum.reduce(batches, store, fn encoded, store ->
         {:ok, store, _first, _last} = ElixirStore.append_encoded(store, encoded)
         store
       end)
@@ -71,15 +84,6 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
     {ref, _directory} = started = start([directory: directory] ++ opts)
     # Opens it, as the primary of a live segment has it open.
     {:ok, [_first]} = ReplicationServer.read(ref, @segment, 0, 1)
-    started
-  end
-
-  defp holding(content, batches, opts) do
-    {ref, _directory} = started = start(opts)
-
-    for batch <- batches,
-        do: {:ok, _last} = ReplicationServer.replicate(ref, @segment, [ref], 0, batch, format(content))
-
     started
   end
 
@@ -232,6 +236,16 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
         assert digest(target, 0, 900) == digest(source, 0, 900)
       end
 
+      test "a copy that starts and ends inside one source batch stops at its end", %{content: content} do
+        {source, _directory} = holding(content, batches())
+        {target, _directory} = start()
+        {:ok, 99} = ReplicationServer.follow(target, @segment, 0, records(0..99), format(content))
+
+        assert Catchup.run(target, source, @segment, 100, 200, verbatim: true, format: format(content)) == {:ok, 200}
+        assert ReplicationServer.end_offset(target, @segment) == 200
+        assert values(target) == Enum.map(records(0..199), & &1.value)
+      end
+
       test "a target that ends inside one of the source's batches gets its rest as records, then frames",
            %{content: content} do
         {source, _} = holding(content, batches())
@@ -356,6 +370,8 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
   end
 
   describe "the two calls" do
+    @describetag :tmp_dir
+
     test "a segment is read cold after a restart, and one never stored is the end" do
       {_source, directory} = holding(:zstd, batches(1, 10))
       {cold, _} = start(directory: directory)
@@ -373,6 +389,35 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
 
       assert {:ok, %{first: 0, last: 4} = run} = ReplicationServer.read_frames(source, @segment, 0, 20)
       assert byte_size(run.bytes) <= 262_144
+    end
+
+    test "a read that starts between two index entries walks to it in a small read, not a whole window" do
+      {source, directory} = holding(:record, batches())
+      pids = [source |> elem(0) |> Process.whereis()]
+      size = directory |> log_file() |> File.stat!() |> Map.fetch!(:size)
+
+      calls =
+        CallTrace.calls([{:file, :pread, 3}], [pids: pids], fn ->
+          assert {:ok, %{first: 700, last: 1499}} = ReplicationServer.read_frames(source, @segment, 700, @total)
+        end)
+
+      assert [{:file, :pread, [_, from, walked]}, {:file, :pread, [_, start, read]}] = calls
+      assert from < start and start - from < 4096
+      assert walked == 4096
+      assert start + read == size
+    end
+
+    test "a walk with no index to start from still reads whole windows", %{tmp_dir: dir} do
+      {:ok, store} = ElixirStore.open(dir, SegmentFiles.id(0), format: :record)
+      {:ok, store, 0, 1499} = ElixirStore.append(store, records(0..1499))
+      {:ok, store} = ElixirStore.sync(store)
+
+      calls =
+        CallTrace.calls([{:file, :pread, 3}], fn ->
+          assert {:ok, %{first: 1400}} = ElixirStore.read_frames(%{store | index: :array.new()}, 1400, 1500, 262_144)
+        end)
+
+      assert length(calls) == 2
     end
 
     test "a gap between two batches is reported, and the copy keeps serving" do
@@ -480,6 +525,82 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
       end)
 
       assert File.read!(log_file(damaged_dir)) == kept
+    end
+
+    # Records of one format read and follow into the other, frames do not: the refetch would refuse this peer, after
+    # the copy here was gone.
+    test "refuses a peer whose copy is in another format than the segment's, and deletes nothing" do
+      {damaged, damaged_dir} = holding(:batch, batches())
+      {peer, peer_dir} = holding(:record, batches())
+      metadata = seal_all([damaged, peer], :batch)
+      rot(damaged_dir, :batch, 700)
+      kept = File.read!(log_file(damaged_dir))
+      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+
+      capture_log(fn ->
+        assert %{repaired: [], unrepairable: [{@segment, {:source_read, {:error, {:wrong_format, :record}}}}]} =
+                 Scrubber.scrub_now(scrubber)
+      end)
+
+      assert File.read!(log_file(damaged_dir)) == kept
+      assert {:ok, [%Record{offset: 0}]} = ReplicationServer.read(damaged, @segment, 0, 1)
+    end
+
+    test "refuses a peer whose frames verify and hold records nobody can read, and deletes nothing" do
+      [first, second | rest] = Enum.map(batches(), &encoded(&1, :none))
+      {damaged, damaged_dir} = holding(:batch, batches())
+      # Its frame's checksum is right, and its entries are not the ones its header vouches for.
+      {peer, peer_dir} = holding_encoded([first, %{second | entries_crc: second.entries_crc + 1} | rest])
+      metadata = seal_all([damaged, peer], :batch)
+      rot(damaged_dir, :batch, 700)
+      kept = File.read!(log_file(damaged_dir))
+      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+
+      capture_log(fn ->
+        assert %{repaired: [], unrepairable: [{@segment, {:source_read, {:error, {:undecodable, 300}}}}]} =
+                 Scrubber.scrub_now(scrubber)
+      end)
+
+      assert File.read!(log_file(damaged_dir)) == kept
+    end
+
+    test "by frames is given only the time left in the budget, not a whole read bound" do
+      {damaged, damaged_dir} = holding(:batch, batches())
+      {peer, peer_dir} = holding(:batch, batches())
+      metadata = seal_all([damaged, peer], :batch)
+      rot(damaged_dir, :batch, 700)
+
+      # The budget opens at 0 and every later reading of the clock finds 500 ms of it left.
+      ticks = :counters.new(1, [])
+
+      clock = fn ->
+        :counters.add(ticks, 1, 1)
+        if :counters.get(ticks, 1) == 1, do: 0, else: 9_500
+      end
+
+      scrubber =
+        scrubber(metadata, damaged, damaged_dir, peer, peer_dir,
+          verbatim: fn -> true end,
+          confirm_clock: clock,
+          confirm_deadline_ms: 10_000
+        )
+
+      capture_log(fn ->
+        calls =
+          CallTrace.calls([{ReplicationServer, :read_frames, 5}], [pids: [scrubber]], fn ->
+            assert %{repaired: [@segment]} = Scrubber.scrub_now(scrubber)
+          end)
+
+        # The first is the confirmation; the refetch that follows is not bounded by its budget.
+        assert [{ReplicationServer, :read_frames, [^peer, @segment, 0, @total, 500]} | _] = calls
+      end)
+    end
+
+    test "follows the cluster flag in a scrubber started with no option" do
+      {ref, directory} = holding(:record, batches())
+      {peer, peer_dir} = holding(:record, batches())
+      scrubber = scrubber(seal_all([ref, peer], :record), ref, directory, peer, peer_dir, [])
+      assert :sys.get_state(scrubber).verbatim == (&Catchup.verbatim?/0)
     end
 
     test "starts over, by frames, when the flag comes on between two ticks" do
