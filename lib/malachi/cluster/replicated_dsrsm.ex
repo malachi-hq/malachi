@@ -192,7 +192,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   A pass that cannot bring the cluster up returns `{:error, {:not_ready, new_vnode_id}}`, or
   `{:error, {:resume_failed, node, reason}}` when a registered member failed to restart, and the split
   stays pending. So does a pass whose insert into the new vnode found its members unreachable after the
-  cluster answered ready. The migration addresses the new vnode by the nodes
+  cluster answered ready, and one whose new vnode cannot take the floors yet because a member of it has still
+  to report the machine version they need. The migration addresses the new vnode by the nodes
   `Malachi.Cluster.VnodeLocation.resolve/3` finds for it, never by its first seed node alone.
 
   Seams in `opts`: `:probe` (see `Malachi.Cluster.VnodeRegistrations.probe/3`), `:resume`
@@ -278,6 +279,11 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   defp unreached_new_vnode({:error, {:floors, _source_id, {:unreached, _reason}}}, new_vnode_id),
     do: {:error, {:not_ready, new_vnode_id}}
+
+  # A new cluster starts below the floors' version and rises once every member has answered, so this refusal
+  # ends by itself, or never while one of them stays down, which is what the stuck warning is for.
+  defp unreached_new_vnode({:error, {:floors, _source_id, {:ok, reply}}} = refused, new_vnode_id),
+    do: if(MachineVersion.refusal?(reply), do: {:error, {:not_ready, new_vnode_id}}, else: refused)
 
   defp unreached_new_vnode(result, _new_vnode_id), do: result
 
@@ -844,7 +850,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   end
 
   defp unreached_or_error(reason),
-    do: if(Enum.member?(RaCluster.unreached_errors(), reason), do: {:unreached, reason}, else: {:error, reason})
+    do: if(RaCluster.unreached?(reason), do: {:unreached, reason}, else: {:error, reason})
 
   defp displaced_topics(metadata, new_ring, new_vnode_id) do
     for name <- Map.keys(metadata.topics), HashRing.route(new_ring, name) == {:ok, new_vnode_id}, do: name
@@ -922,7 +928,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         {:error, {:migrate, name, {:refused, reason}}}
 
       {:error, reason} = error ->
-        if Enum.member?(RaCluster.unreached_errors(), reason),
+        if RaCluster.unreached?(reason),
           do: {:error, {:migrate, name, {:insert_unreached, reason}}},
           else: {:error, {:migrate, name, error}}
 

@@ -226,6 +226,14 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
       %{state: state, source: source, dest: dest, token: :erlang.phash2("orders", Integer.pow(2, 32))}
     end
 
+    # A pending split whose source has deleted a topic, so it has floors to send.
+    defp retired_split do
+      ctx = pending_split()
+      {:ok, _root} = ReplicatedDSRSM.command(ctx.state, "gone", {:create_topic, "gone", 4})
+      :ok = ReplicatedDSRSM.command(ctx.state, "gone", {:retire_topic, "gone"})
+      ctx
+    end
+
     defp holds_orders?(location),
       do: match?({:ok, %{name: "orders"}}, MetadataServer.query(location, &Metadata.get_topic(&1, "orders")))
 
@@ -347,9 +355,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
     end
 
     test "floors that reach no member of the new vnode are the vnode not ready too" do
-      ctx = pending_split()
-      {:ok, _root} = ReplicatedDSRSM.command(ctx.state, "gone", {:create_topic, "gone", 4})
-      :ok = ReplicatedDSRSM.command(ctx.state, "gone", {:retire_topic, "gone"})
+      ctx = retired_split()
 
       assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], &no_budget/0,
                probe: &registered/2,
@@ -357,6 +363,31 @@ defmodule Malachi.Cluster.ReplicatedDSRSMTest do
                ready: fn _location, _timeout -> true end,
                location: fn vnode, _seed -> [{vnode, :"gone@127.0.0.1"}] end
              ) == {:error, {:not_ready, ctx.dest}}
+
+      assert holds_orders?([{ctx.source, node()}])
+    end
+
+    test "floors the new vnode is still below the version of are the vnode not ready, until it reaches it" do
+      ctx = retired_split()
+      {:ok, _server} = RaCluster.start(Malachi.Test.OlderCedeMachine, ctx.dest, [node()])
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()]) ==
+               {:error, {:not_ready, ctx.dest}}
+
+      assert holds_orders?([{ctx.source, node()}])
+    end
+
+    test "floors a member took and did not answer in time are a failed pass, not a vnode that is not ready" do
+      ctx = retired_split()
+      {:ok, _pid} = SilentRaMember.start_link(ctx.dest)
+      on_exit(fn -> SilentRaMember.stop(ctx.dest) end)
+
+      assert ReplicatedDSRSM.complete_split(ctx.state, ctx.dest, ctx.token, [node()], fn -> {:ok, 200} end,
+               probe: &registered/2,
+               resume: fn _node, _server, _timeout -> :ok end,
+               ready: fn _location, _timeout -> true end,
+               location: fn vnode, _seed -> [{vnode, node()}] end
+             ) == {:error, {:floors, ctx.source, {:error, :timeout}}}
 
       assert holds_orders?([{ctx.source, node()}])
     end
