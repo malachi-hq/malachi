@@ -417,6 +417,30 @@ defmodule LoadtestJsTest do
       assert run["elapsedMs"] >= 1_000 + @drain_ms and run["elapsedMs"] < 1_000 + @drain_ms + 5_000
     end
 
+    test "a fixed count is timed to its last acknowledgement, the appends in flight when it was met included", ctx do
+      # The first 20 appends are acknowledged at once and the rest a second late: the count is met at once, and
+      # whatever was in flight by then is acknowledged, and counted, a second later.
+      args = ~w(--scenario produce --connections 1 --batch 1 --records 20 --warmup 0 --duration 30 --json)
+      run = against_fake(ctx, %{append: %{delayMs: 1_000, after: 20}}, args)
+      assert run["code"] == 0
+      report = Jason.decode!(run["stdout"])
+      assert %{"target_reached" => true} = report
+      assert report["records"] > 20
+      assert report["duration_s"] >= 1.0 and report["duration_s"] < 5
+    end
+
+    test "a fixed count is not timed to the end of the run, which waits out the appends never acknowledged", ctx do
+      # the first 20 appends acknowledged at once and none after them within the run, whose window and drain it
+      # waits out: the count is still timed to its 20th acknowledgement
+      args = ~w(--scenario produce --connections 1 --batch 1 --records 20 --warmup 0 --duration 3 --json)
+      run = against_fake(ctx, %{append: %{after: 20}}, args, @short_waits)
+      assert run["code"] == 0
+      assert run["elapsedMs"] >= 3_000
+      report = Jason.decode!(run["stdout"])
+      assert {report["target_reached"], report["records"]} == {true, 20}
+      assert report["duration_s"] < 1
+    end
+
     test "a measured run waits 30 s at a setup step and 15 s for its drain, which only these cases shorten" do
       script = File.read!(Path.expand("../../scripts/loadtest.js", __DIR__))
       assert script =~ "msFromEnv('MALACHI_LOADTEST_DRAIN_MS', 15000)"
@@ -586,7 +610,8 @@ defmodule LoadtestJsTest do
       assert regime.(node_output) == flags
       assert regime.(elixir_report) == flags
 
-      # The same rule for the window a count ends: met, and timed to the last acknowledgement.
+      # The same rule for the window a count ends: met, and over before the duration (the timing to the last
+      # acknowledgement is tested on each side, against a broker that answers late).
       for report <- [Jason.decode!(node_output), Jason.decode!(elixir_report)] do
         assert report["target_reached"] == true
         assert report["records"] >= 30

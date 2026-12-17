@@ -940,7 +940,7 @@ defmodule Malachi.LoadtestTest do
   end
 
   describe "a fixed record count" do
-    test "ends the window on the count, over every connection, and times it to the last acknowledgement" do
+    test "ends the window on the count, over every connection, without waiting for the duration" do
       t = topic("records")
       started = System.monotonic_time(:millisecond)
       r = run(scenario: :produce, connections: 3, batch: 5, records: 60, duration: 30, topic: t)
@@ -957,6 +957,46 @@ defmodule Malachi.LoadtestTest do
       assert System.monotonic_time(:millisecond) - started < 25_000
       assert r.duration_s < 25
       assert r.records_per_s == round(r.records / r.duration_s)
+    end
+
+    test "is timed to its last acknowledgement, the appends in flight when the count was met included" do
+      # The first 20 appends are acknowledged at once and the rest a second late: the count is met at once, and
+      # whatever was in flight by then is acknowledged, and counted, a second later.
+      with_stream_server(%{}, fn port, stub ->
+        StreamStub.set_appends(stub, {:late_after, 20, 1_000})
+
+        r =
+          run(
+            scenario: :produce,
+            connections: 1,
+            batch: 1,
+            records: 20,
+            warmup: 0,
+            duration: 30,
+            port: port,
+            topic: "t"
+          )
+
+        assert r.target_reached == true
+        assert r.records > 20
+        assert r.duration_s >= 1.0 and r.duration_s < 5
+      end)
+    end
+
+    test "is not timed to the end of the run, which waits out the appends never acknowledged" do
+      # the first 20 appends acknowledged at once and none after them within the run: it lasts its whole
+      # 3-second duration waiting, and the count is still timed to its 20th acknowledgement
+      with_stream_server(%{}, fn port, stub ->
+        StreamStub.set_appends(stub, {:late_after, 20, 60_000})
+        started = System.monotonic_time(:millisecond)
+
+        r =
+          run(scenario: :produce, connections: 1, batch: 1, records: 20, warmup: 0, duration: 3, port: port, topic: "t")
+
+        assert System.monotonic_time(:millisecond) - started >= 3_000
+        assert {r.target_reached, r.records} == {true, 20}
+        assert r.duration_s < 1
+      end)
     end
 
     test "leaves the warmup out of the count" do
