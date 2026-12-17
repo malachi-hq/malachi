@@ -14,6 +14,19 @@ defmodule Malachi.Log.FrameRun do
   @typedoc "A frame with its first offset, its size in bytes and its summary (`t:Malachi.Log.Frames.summary/0`)."
   @type framed :: {non_neg_integer(), binary(), pos_integer(), Frames.summary()}
 
+  @typedoc """
+  One or more whole frames of one format, back to back in `bytes`, as they travel between replicas: the
+  offsets of the first and last record and how many records they hold. `count` is stated rather than derived
+  from the offsets, so a run could one day hold fewer records than offsets without changing shape.
+  """
+  @type run :: %{
+          format: Frames.format(),
+          first: non_neg_integer(),
+          last: non_neg_integer(),
+          count: pos_integer(),
+          bytes: binary()
+        }
+
   @doc """
   The frames of `records` in `format`, in order, the first record at `offset`.
 
@@ -56,6 +69,26 @@ defmodule Malachi.Log.FrameRun do
     }
 
     {offset, frame, byte_size(frame), summary}
+  end
+
+  @doc """
+  The frame at the front of `frame`, which must be a batch, cut to its first `keep` records: framed again at
+  the same offset, with the same codec. Records are only ever cut inside a batch, since a record frame holds
+  one. Two nodes that cut the same batch at the same place get the same records, and the same bytes when
+  their codec libraries produce the same output.
+  """
+  @spec cut(binary(), pos_integer()) :: {:ok, framed()} | {:error, term()}
+  def cut(frame, keep) do
+    case Frames.batch_entries(frame) do
+      {:ok, header, entries} ->
+        {:ok, entries |> Enum.take(keep) |> BatchCodec.build(header.codec) |> frame(header.base_offset)}
+
+      {:error, _reason} = error ->
+        error
+
+      incomplete_or_blank ->
+        {:error, incomplete_or_blank}
+    end
   end
 
   # The summary is read off the frame just encoded: its CRC and the payload length it covers are in the

@@ -95,6 +95,28 @@ defmodule Malachi.Storage.SegmentStore do
   @callback read(handle(), offset :: non_neg_integer(), max_records :: pos_integer()) ::
               {:ok, [Record.t()]} | :eof | {:error, term()}
 
+  @doc """
+  Reads committed frames as they are stored, for another replica to append byte for byte: whole frames, the
+  first one starting at `offset` and none reaching past `to_offset`, about `max_bytes` of them and always at
+  least one. Every frame's checksum is verified and no batch is inflated, except the one `to_offset` falls
+  inside, which is cut to the records below it.
+
+  Answers `{:ok, run}` (`t:Malachi.Log.FrameRun.run/0`), `:eof` when nothing is committed in the range, or:
+
+    * `{:inside, last}` - `offset` falls inside a frame whose last record is at `last`
+    * `{:error, {:offset_gap, expected, found}}` - the next frame does not start where the one before ended
+    * `{:error, {:damaged, offset, reason}}` - the frame at `offset` cannot be read
+
+  Frames before a gap or damage are answered first, and the call that starts at it reports it. Any other
+  error is a storage failure.
+  """
+  @callback read_frames(
+              handle(),
+              offset :: non_neg_integer(),
+              to_offset :: non_neg_integer(),
+              max_bytes :: pos_integer()
+            ) :: {:ok, Malachi.Log.FrameRun.run()} | :eof | {:inside, non_neg_integer()} | {:error, term()}
+
   @doc "Flushes, fsyncs, and seals the segment (immutable). Subsequent `append/2` must fail."
   @callback seal(handle()) :: {:ok, handle()} | {:error, term()}
 

@@ -57,6 +57,16 @@ defmodule Malachi.Log.FrameRunTest do
     assert {:ok, ^summary, ^size, <<>>} = Frames.summarize_one(:batch, frame)
   end
 
+  test "a batch cut to its first records keeps its offset and codec, and what is not a batch is an error" do
+    entries = for v <- ~w(a b c), do: {rec(String.duplicate(v, 100)), false}
+    {4, frame, size, _summary} = FrameRun.frame(BatchCodec.build(entries, :zstd), 4)
+
+    assert FrameRun.cut(frame, 2) == {:ok, FrameRun.frame(BatchCodec.build(Enum.take(entries, 2), :zstd), 4)}
+    assert FrameRun.cut(binary_part(frame, 0, size - 1), 2) == {:error, :incomplete}
+    assert FrameRun.cut(<<0::800>>, 2) == {:error, :blank}
+    assert {:error, :bad_magic} = FrameRun.cut(Record.encode(%{rec("a") | offset: 0}), 1)
+  end
+
   property "every frame carries the size and summary a scan reads back from its bytes" do
     check all(
             format <- member_of([:record, :batch]),
