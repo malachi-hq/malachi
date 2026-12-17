@@ -59,6 +59,20 @@
 #                        that exceeds it is killed, reported as a timeout, and the next case still runs
 #   SCRAPE_TIMEOUT       seconds one dashboard request inside a node may take, docker exec included
 #                        (default 10); one that exceeds it leaves that node's flush window out, with why
+#   RECORDS              when set, the measured window ends once this many records were acknowledged in it, and DUR is
+#                        the longest it may take: a case that runs out of time first fails. The CPU snapshot is then
+#                        taken as soon as the window opens, since its middle is not known in advance.
+#   MALACHI_DIST_BUF_BUSY_LIMIT_KB  the distribution buffer busy limit of the nodes (scripts/cluster_dist_lib.sh)
+#   DIST_PROBE           1 reads each node's distribution buffers from outside Malachi, so a build without the metrics
+#                        answers too (benchmark/support/dist_probe.exs): the case fails unless every VM applies the
+#                        limit asked for, and records per node the processes suspended in the window, the pushes
+#                        replication had refused, and the resident memory at its opening and at its peak
+#   STALL_SECONDS        when set, node 3 is frozen (`docker pause`) for that long as soon as the window opens: a peer
+#                        that stops reading without closing its connections. Keep it under 45, the shortest time the
+#                        distribution takes to give up on a silent peer
+#   SERVER_IMAGE         the image the three nodes run, built by the caller (default: built here from this tree). The
+#                        load generator always comes from this tree
+#   ARM                  a name for the case in OUT, for a caller that compares several
 #   OUT                  when set, one JSON object per case is APPENDED to this file (JSON lines)
 #
 # Usage: benchmark/docker-cluster.sh
@@ -66,6 +80,11 @@
 set -uo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 COMPOSE="docker compose -f docker-compose.cluster.yml"
+SERVER_IMAGE="${SERVER_IMAGE:-}"
+if [ -n "$SERVER_IMAGE" ]; then
+  COMPOSE="$COMPOSE -f docker-compose.upgrade.yml"
+  export UPGRADE_IMAGE_1="$SERVER_IMAGE" UPGRADE_IMAGE_2="$SERVER_IMAGE" UPGRADE_IMAGE_3="$SERVER_IMAGE"
+fi
 
 # --- knobs, all refused (exit 2) before anything runs ---
 
@@ -107,6 +126,10 @@ CASE_TIMEOUT="${CASE_TIMEOUT:-300}"
 # Seconds one dashboard request inside a node may take, the docker exec included. wget's -T and nc's -w end
 # a request a node stops answering; this ends a docker exec that never returns, which neither of them can.
 SCRAPE_TIMEOUT="${SCRAPE_TIMEOUT:-10}"
+RECORDS="${RECORDS:-}"
+DIST_PROBE="${DIST_PROBE:-0}"
+STALL_SECONDS="${STALL_SECONDS:-}"
+ARM="${ARM:-}"
 OUT="${OUT:-}"
 MALACHI_USER="${MALACHI_USER:-admin}"
 MALACHI_PASS="${MALACHI_PASS:-admin123}"
@@ -115,6 +138,19 @@ export SRV_CPUSET="${SRV_CPUSET:-4,5,6,7}" LT_CPUSET="${LT_CPUSET:-0,1,2,3}"
 for knob in DUR WARM CONNS BATCH RSIZE TOPICS CASE_TIMEOUT SCRAPE_TIMEOUT DISK_PREALLOC_BYTES; do
   require_positive "$knob" "${!knob}"
 done
+for knob in RECORDS STALL_SECONDS; do
+  [ -z "${!knob}" ] || require_positive "$knob" "${!knob}"
+done
+if [ -n "$STALL_SECONDS" ] && { [ "$STALL_SECONDS" -ge 45 ] || [ "$STALL_SECONDS" -ge "$DUR" ]; }; then
+  usage_error "STALL_SECONDS must be under 45 and under DUR ($DUR), got $STALL_SECONDS"
+fi
+case "$DIST_PROBE" in
+  0 | 1) ;;
+  *) usage_error "DIST_PROBE must be 0 or 1, got '$DIST_PROBE'" ;;
+esac
+case "$ARM" in
+  *[!A-Za-z0-9._-]*) usage_error "ARM may hold letters, digits, dots, dashes and underscores only, got '$ARM'" ;;
+esac
 [ -n "${RFS// /}" ] || usage_error "RFS is empty"
 for rf in $RFS; do
   case "$rf" in
@@ -315,6 +351,97 @@ describe_flush() {
     end' <<< "$1"
 }
 
+# --- the nodes' distribution buffers (DIST_PROBE=1) ---
+
+# Runs benchmark/support/dist_probe.exs inside a node and prints its answer, or nothing with its stderr kept. The
+# probe's own VM inherits the node's distribution options, so it connects over the same transport.
+dist_probe() { # dist_probe <start|stop> <node>
+  # shellcheck disable=SC2016  # expanded by the shell inside the node, whose environment holds the cookie
+  timeout 60 docker exec -i "$(SCRAPE_NODE="$2" node_container)" sh -c '
+    cat > /tmp/dist_probe.exs &&
+      exec elixir --hidden --sname "dist_probe_$1" --cookie "$MALACHI_COOKIE" /tmp/dist_probe.exs "$1" "malachi@$2"
+  ' sh "$1" "$2" < benchmark/support/dist_probe.exs 2> "$WORK/probe-$2.err" | sed -n 's/^DIST_PROBE //p'
+}
+
+# Starts the probe on every node and checks the limit each VM applies. Prints why the case cannot run, if it cannot.
+dist_probe_start() {
+  local node limit expected=$((${MALACHI_DIST_BUF_BUSY_LIMIT_KB:-$CLUSTER_DIST_BUF_DEFAULT_KB} * 1024))
+  rm -f "$WORK"/window.* "$WORK"/rss-*
+  for node in $NODES; do
+    limit="$(dist_probe start "$node" | jq -r '.limit_bytes' 2> /dev/null)"
+    if [ -z "$limit" ]; then
+      echo "the probe gave no answer on $node: $(tail -1 "$WORK/probe-$node.err")"
+      return 1
+    fi
+    if [ "$limit" != "$expected" ]; then
+      echo "$node applies a busy limit of $limit bytes, and $expected were asked for"
+      return 1
+    fi
+  done
+}
+
+# The resident memory of a node's VM, in KB, from the container's first process: what it is now, its peak from here
+# on reset, or that peak. The peak of a whole run would be the one of the node's start, which compiles and loads.
+# Page cache is not in it, unlike the container's own memory figure. Nothing when process 1 is not the VM.
+node_memory() { # node_memory <open|peak> <node>
+  # shellcheck disable=SC2016  # expanded by the shell inside the node
+  docker exec "$(SCRAPE_NODE="$2" node_container)" sh -c '
+    grep -q "^Name:.*beam" /proc/1/status || exit 1
+    if [ "$1" = open ]; then
+      awk "/^VmRSS:/ { print \$2 }" /proc/1/status && echo 5 > /proc/1/clear_refs
+    else
+      awk "/^VmHWM:/ { print \$2 }" /proc/1/status
+    fi' sh "$1" "$2" 2> /dev/null
+}
+
+# The sum of a metric's samples in a Prometheus exposition, over the ones whose labels hold $3; null without one.
+prom_sum() { # prom_sum <file> <metric> [<label pair>]
+  [ -s "$1" ] || { echo null; return; }
+  awk -v metric="$2" -v label="${3:-}" '
+    { name = $1; sub(/\{.*/, "", name) }
+    name == metric && (label == "" || index($1, label)) { sum += $2; found = 1 }
+    END { if (found) printf "%.0f\n", sum; else print "null" }' "$1"
+}
+
+# Seconds are whole, so the window is read from the second it opened in to the one it closed in.
+dist_buffer_result() {
+  local node busy rss_open rss_peak before after input='{}' opened closed
+  opened="$(cat "$WORK/window.opened" 2> /dev/null)"
+  closed="$(cat "$WORK/window.closed" 2> /dev/null)"
+  for node in $NODES; do
+    before="$WORK/flush-$node.before.prom"
+    after="$WORK/flush-$node.after.prom"
+    busy="$(dist_probe stop "$node" | jq -c --argjson from "${opened:-null}" --argjson to "${closed:-null}" '
+      if $from == null or $to == null then null
+      else [.busy | to_entries[] | select((.key | tonumber) >= $from and (.key | tonumber) <= $to) | .value] | add // 0
+      end' 2> /dev/null)"
+    rss_open="$(cat "$WORK/rss-$node" 2> /dev/null)"
+    rss_peak="$(node_memory peak "$node")"
+    input="$(jq -c --arg n "$node" --argjson busy "${busy:-null}" \
+      --argjson open "${rss_open:-null}" --argjson peak "${rss_peak:-null}" \
+      --argjson gauge "$(prom_sum "$after" malachi_dist_buffer_busy_limit_bytes)" \
+      --argjson metric_before "$(prom_sum "$before" malachi_dist_busy_total)" \
+      --argjson metric_after "$(prom_sum "$after" malachi_dist_busy_total)" \
+      --argjson skipped_before "$(prom_sum "$before" malachi_replication_pushes_refused_total 'outcome="skipped"')" \
+      --argjson skipped_after "$(prom_sum "$after" malachi_replication_pushes_refused_total 'outcome="skipped"')" \
+      --argjson held_before "$(prom_sum "$before" malachi_replication_pushes_refused_total 'outcome="held"')" \
+      --argjson held_after "$(prom_sum "$after" malachi_replication_pushes_refused_total 'outcome="held"')" '
+      def over($a; $b): if $a == null or $b == null then null else $b - $a end;
+      . + {($n): {suspended: $busy, dist_busy_total: over($metric_before; $metric_after),
+        pushes_skipped: over($skipped_before; $skipped_after), pushes_held: over($held_before; $held_after),
+        limit_gauge_bytes: $gauge, rss_open_kb: $open, rss_peak_kb: $peak}}' <<< "$input")"
+  done
+  jq -c --argjson kb "${MALACHI_DIST_BUF_BUSY_LIMIT_KB:-$CLUSTER_DIST_BUF_DEFAULT_KB}" '{limit_bytes: ($kb * 1024), nodes: .}' <<< "$input"
+}
+
+# One console line per node.
+describe_dist_buffer() {
+  jq -r '.nodes | to_entries[] | .key as $n | .value
+    | def n: if . == null then "n/a" else tostring end;
+      "     \($n): suspended \(.suspended | n), pushes skipped \(.pushes_skipped | n) held \(.pushes_held | n), "
+      + "memory \(.rss_open_kb | n)KB at the opening, \(.rss_peak_kb | n)KB at the peak"' <<< "$1"
+}
+
 # --- where the numbers come from ---
 
 # The disk under a mounted filesystem, from its MAJ:MIN: the partition's parent when there is one.
@@ -349,7 +476,12 @@ DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}' 2> /dev/null)"
 BACKING="$(describe_docker_root "$DOCKER_ROOT")"
 
 echo "Building images (first run compiles all deps; slow)..."
-$COMPOSE build || { echo "build failed"; exit 1; }
+if [ -n "$SERVER_IMAGE" ]; then
+  docker image inspect "$SERVER_IMAGE" > /dev/null 2>&1 || usage_error "there is no image $SERVER_IMAGE; build it first"
+  $COMPOSE build loadtest || { echo "build failed"; exit 1; }
+else
+  $COMPOSE build || { echo "build failed"; exit 1; }
+fi
 
 # The broker turns group commit off above RF 1 whatever MALACHI_GROUP_COMMIT says
 # (`group_commit_flag and replication_factor == 1` in lib/malachi/broker_server.ex).
@@ -442,8 +574,20 @@ preallocated_files() { RF="$1" $COMPOSE exec -T "$2" sh -c "$PREALLOCATED_FILES"
 sample_cpu() {
   until [ -e "$WORK/run.done" ]; do
     if [ "$(docker exec "$LOADTEST_CONTAINER" sh -c "test -e $MEASURE_MARKER && echo yes" 2> /dev/null)" = yes ]; then
+      if [ "$DIST_PROBE" = 1 ]; then
+        date +%s > "$WORK/window.opened"
+        for node in $NODES; do node_memory open "$node" > "$WORK/rss-$node"; done
+      fi
       flush_open
-      sleep "$((DUR > 2 ? (DUR - 2) / 2 : 0))"
+      if [ -n "$STALL_SECONDS" ]; then
+        # shellcheck disable=SC2086  # a list of pids
+        wait $FLUSH_OPENERS
+        docker pause malachi-cluster-3 > /dev/null
+        sleep "$STALL_SECONDS"
+        docker unpause malachi-cluster-3 > /dev/null
+        return
+      fi
+      [ -n "$RECORDS" ] || sleep "$((DUR > 2 ? (DUR - 2) / 2 : 0))"
       docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}' > "$WORK/stats.txt" 2> /dev/null
       # shellcheck disable=SC2086  # a list of pids
       wait $FLUSH_OPENERS
@@ -463,11 +607,13 @@ record_case() {
     --argjson du_bytes "$du_bytes" --argjson nodes "$MOUNTS_JSON" --arg host "$HOST" \
     --arg docker "$DOCKER_DESC" --arg docker_root_backing "$BACKING" --argjson smoke "$SMOKE" \
     --arg mid_window_cpu "$cpu" --argjson loadtest "$loadtest" --argjson flush "$flush" --arg dist "$DIST" \
+    --arg arm "$ARM" --argjson stall "${STALL_SECONDS:-null}" --argjson dist_buffer "$DIST_BUFFER_JSON" \
     '{data_mode: $data_mode, dist: $dist, rf: $rf, regime_label: $regime_label, outcome: $outcome,
       prealloc_bytes: $prealloc_bytes, du_bytes: $du_bytes, nodes: $nodes, host: $host, docker: $docker,
       docker_root_backing: $docker_root_backing, smoke_test: ($smoke == 1),
       mid_window_cpu: (if $mid_window_cpu == "" then null else $mid_window_cpu end), loadtest: $loadtest,
-      flush: $flush}' \
+      flush: $flush, arm: (if $arm == "" then null else $arm end), stall_seconds: $stall,
+      dist_buffer: $dist_buffer}' \
     >> "$OUT"
 }
 
@@ -491,6 +637,7 @@ for rf in $RFS; do
   teardown "$rf"
   RF="$rf" $COMPOSE up -d --force-recreate malachi1 malachi2 malachi3 > "$WORK/up.log" 2>&1
   MOUNTS_JSON='{}'
+  DIST_BUFFER_JSON=null
 
   if ! wait_healthy; then
     echo "  cluster did not converge to healthy (RF=$rf); node 1 log tail:"
@@ -533,6 +680,11 @@ for rf in $RFS; do
     fi
   fi
 
+  if [ "$DIST_PROBE" = 1 ] && ! probe_error="$(dist_probe_start)"; then
+    fail_case "$rf" "wrong distribution buffer" "$probe_error"
+    continue
+  fi
+
   flush_login
 
   # The CPU snapshot runs beside the generator; it is evidence of who saturated, not a measurement.
@@ -548,12 +700,14 @@ for rf in $RFS; do
     --host malachi1,malachi2,malachi3 --scenario produce \
     --connections "$CONNS" --batch "$BATCH" --topics "$TOPICS" --prepopulate "$BATCH" \
     --duration "$DUR" --warmup "$WARM" --record-size "$RSIZE" --measure-marker "$MEASURE_MARKER" --json \
-    ${payload_args[@]+"${payload_args[@]}"} > "$WORK/loadtest.out" 2> "$WORK/loadtest-rf$rf.err"
+    ${RECORDS:+--records "$RECORDS"} ${payload_args[@]+"${payload_args[@]}"} > "$WORK/loadtest.out" 2> "$WORK/loadtest-rf$rf.err"
   status=$?
+  date +%s > "$WORK/window.closed"
   touch "$WORK/run.done"
   wait "$stats_pid" 2> /dev/null
   # Right away, while the nodes still hold the window's flushes and nothing else has run.
   flush_close
+  [ "$DIST_PROBE" = 0 ] || DIST_BUFFER_JSON="$(dist_buffer_result)"
   cpu=""
   [ -s "$WORK/stats.txt" ] && cpu="$(tr '\n' ' ' < "$WORK/stats.txt" | sed 's/ $//')"
 
@@ -585,6 +739,19 @@ for rf in $RFS; do
     outcome="ok with errors"
   fi
   printf "%-4s | %10s %8s %8s %8s %8s\n" "$rf" "$recs" "$p50" "$p99" "$drop" "$over"
+  if [ -n "$RECORDS" ] && [ "$(jq -r '.target_reached' <<< "$json")" != true ]; then
+    echo "     only $(jq -r '.records' <<< "$json") of the $RECORDS records asked for were acknowledged within ${DUR}s"
+    outcome="record count not reached"
+    FAILED=1
+  fi
+  if [ "$DIST_PROBE" = 1 ]; then
+    describe_dist_buffer "$DIST_BUFFER_JSON"
+    if ! jq -e '[.nodes[] | .suspended, .rss_open_kb, .rss_peak_kb] | all(. != null)' > /dev/null <<< "$DIST_BUFFER_JSON"; then
+      echo "     a node's distribution buffer reading is missing; the probe's last words: $(tail -qn 1 "$WORK"/probe-*.err | tr '\n' ' ')"
+      outcome="no distribution buffer reading"
+      FAILED=1
+    fi
+  fi
   echo "     regime: ${LABELS[$rf]}"
   [ -n "$cpu" ] && echo "     mid-window CPU: $cpu"
 

@@ -58,8 +58,8 @@ REAL_DISK=1 OUT=results/docker-cluster.jsonl benchmark/docker-cluster.sh   # the
   preallocation fails. A case whose host disk cannot hold TOPICS x RF x 64MB (plus a 1GB margin) is
   refused before it runs.
 - **Segment creation stays out of the window.** Every topic's segment is created during setup
-  (`--prepopulate`, one batch per topic), in both modes, so the 64MB preallocation (about 249ms, see
-  below) is not paid inside the warmup or the measured window.
+  (`--prepopulate`, one batch per topic), in both modes, so the first step of its preallocation is not
+  paid inside the warmup or the measured window. The steps after it are, as they are in production.
 - **RF 3 is the case most likely to struggle.** Group commit is off there and every batch waits on a
   quorum fsync, which is free on tmpfs and paid in full on a disk. Generator errors are reported as a
   lower number (`err=N`), not as a failure. A generator that runs past `CASE_TIMEOUT` (300s) is killed
@@ -94,6 +94,32 @@ effect lands on one mode every time, on a 4-core runner (servers on cores 1-3, t
 between the modes is claimed only when their min to max ranges do not overlap, and never from a single
 run of either mode; the job summary states which, for rec/s, request p99, and the servers' flush p50
 and p99, and lists any measured case that has no flush latency with the reason.
+
+### dist-buffer.sh
+
+Chooses the default of `MALACHI_DIST_BUF_BUSY_LIMIT_KB`, through `docker-cluster.sh` at RF 3 on a real disk
+with TLS distribution. Every case is a fresh cluster that acknowledges one million 256-byte records after
+the warmup (`RECORDS`); a case that does not reach them within `DUR` fails.
+
+- **Arms.** `A` and `A2` both run 1 MB, so their distance is what the runner does on its own; `8m`, `32m`
+  and `128m`; and `base`, the server of the commit the branch departs from, at 1 MB. The order moves one
+  place per repetition.
+- **The rule** is at the top of `benchmark/dist-buffer-summary.jq` and was written before the first run:
+  the smallest size whose range clears both 1 MB arms, in rec/s or in p99, without being clear of either
+  for the worse in the other. Without one the default is 1 MB, and the summary says from the refused
+  pushes whether the load reached the limit at all.
+- **What is read on each node** (`DIST_PROBE=1`): the limit its VM applies, checked before the load; the
+  processes the VM suspended during the window, counted on a trace session of its own so the node's
+  system monitor is left alone; the pushes replication had refused; and the VM's resident memory when the
+  window opened and at its peak. Resident memory does not count page cache, which the container's own
+  figure does.
+- **`SCENARIO=stalled`** freezes node 3 for 40 seconds of a 55-second window at the limit in force, beside
+  runs without the freeze, and reports the memory the two other nodes grew by.
+
+```bash
+gh workflow run benchmark.yml --ref <branch> -f dist_buffer=select -f dist_buffer_base=<target branch>
+gh workflow run benchmark.yml --ref <branch> -f dist_buffer=stalled
+```
 
 ## Mechanism investigations
 

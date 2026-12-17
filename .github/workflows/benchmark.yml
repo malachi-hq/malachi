@@ -67,6 +67,26 @@ on:
           - plain
           - tls plain
         default: tls
+      dist_buffer:
+        description: 'What chooses the default distribution buffer busy limit: six arms of the 3-node cluster at RF 3 on a real disk, or, as stalled, the memory a frozen node costs the others at the limit in force. About an hour.'
+        type: choice
+        options:
+          - 'no'
+          - select
+          - stalled
+        default: 'no'
+      dist_buffer_reps:
+        description: 'Repetitions per arm of the distribution buffer benchmark (the rule was written for 5)'
+        type: string
+        default: '5'
+      dist_buffer_records:
+        description: 'Records each case of the distribution buffer arms acknowledges'
+        type: string
+        default: '1000000'
+      dist_buffer_base:
+        description: 'What the base arm is built from: the point this ref departs from that branch'
+        type: string
+        default: 'main'
       quota_flake_hunt:
         description: 'Run the whole test suite many times, counting publish quotas admitted over their limit (issue #151). About an hour.'
         type: boolean
@@ -310,6 +330,77 @@ jobs:
         with:
           name: docker-cluster-durability
           path: ${{ runner.temp }}/docker-cluster/cases.jsonl
+          if-no-files-found: warn
+
+  # The measurement behind the default of MALACHI_DIST_BUF_BUSY_LIMIT_KB. The arms, their order and the rule that turns
+  # them into a default are in benchmark/dist-buffer.sh and benchmark/dist-buffer-summary.jq. Dispatch-only and its own
+  # job, so it runs on a runner nothing else is using.
+  dist-buffer:
+    name: Distribution buffer busy limit
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dist_buffer == 'select' || inputs.dist_buffer == 'stalled') }}
+    runs-on: ubuntu-latest
+    # 30 cases of under two minutes plus two image builds at the default 5 repetitions. Twice that is stuck, not slow.
+    timeout-minutes: 120
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # The whole history, for the merge base the base server is built from. This job runs repository code (the
+        # images and the harness) and does no authenticated git.
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # RF 3 on disk asks for 64MB of room per topic and replica, as in the job above.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Run the arms
+        env:
+          SCENARIO: ${{ inputs.dist_buffer }}
+          REPS: ${{ inputs.dist_buffer_reps }}
+          RECORDS: ${{ inputs.dist_buffer_records }}
+          BASE_INPUT: ${{ inputs.dist_buffer_base }}
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          OUT: ${{ runner.temp }}/dist-buffer/cases.jsonl
+        run: |
+          set -euo pipefail
+          # The harness checks the scenario, the repetitions and the records; the branch name is only ever a ref here.
+          case "$BASE_INPUT" in
+            '' | -* | *[!A-Za-z0-9._/-]*) echo "dist_buffer_base must be a branch name, got '$BASE_INPUT'"; exit 2 ;;
+          esac
+          mkdir -p "$(dirname "$OUT")"
+          BASE_REF="origin/$BASE_INPUT" benchmark/dist-buffer.sh
+
+      # always(): the cases that finished are still worth reading, and the summary names the ones that did not.
+      - name: Summarize
+        if: always()
+        env:
+          SCENARIO: ${{ inputs.dist_buffer }}
+        run: |
+          cases="$RUNNER_TEMP/dist-buffer/cases.jsonl"
+          program=benchmark/dist-buffer-summary.jq
+          [ "$SCENARIO" != stalled ] || program=benchmark/dist-buffer-stalled.jq
+          if [ -s "$cases" ]; then
+            jq -rs -f "$program" "$cases" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No case was recorded." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the cases
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-buffer-${{ inputs.dist_buffer }}
+          path: ${{ runner.temp }}/dist-buffer/cases.jsonl
           if-no-files-found: warn
 
   # The hunt behind issue #151: a publish quota admitted one request over its limit twice in CI, in full
