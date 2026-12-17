@@ -250,6 +250,9 @@ defmodule Malachi.Cluster.DSRSMTest do
       expected = for index <- 0..19, rem(index, 3) == 0, do: "topic-#{String.pad_leading(to_string(index), 2, "0")}"
       assert DSRSM.topics_bound_to(dsrsm, "p") == expected
       assert DSRSM.topics_bound_to(dsrsm, "ghost") == []
+
+      # the backlog views come from every vnode too
+      assert dsrsm |> DSRSM.backlog_views(%{"p" => ["g"]}) |> Enum.map(& &1.topic) |> Enum.sort() == expected
     end
   end
 

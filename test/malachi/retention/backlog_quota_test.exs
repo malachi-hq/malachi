@@ -7,6 +7,7 @@ defmodule Malachi.Retention.BacklogQuotaTest do
 
   alias Malachi.Metadata
   alias Malachi.Retention.BacklogQuota
+  alias Malachi.Test.PollingHelper
   alias Malachi.Test.UnknownMessages
 
   doctest BacklogQuota
@@ -24,7 +25,7 @@ defmodule Malachi.Retention.BacklogQuotaTest do
         {BacklogQuota,
          table: table,
          name: table,
-         interval: 3_600_000,
+         interval: context[:interval] || 3_600_000,
          clock: fn -> @now end,
          policies: fn -> Agent.get(source, & &1.policies) end,
          views: fn groups ->
@@ -59,7 +60,8 @@ defmodule Malachi.Retention.BacklogQuotaTest do
         policy: "p",
         ranges: [range(@root)],
         sealed: %{@root => [{0, 10, 100}, {10, 10, 100}]},
-        groups: groups
+        groups: groups,
+        age_ms: 0
       },
       overrides
     )
@@ -109,6 +111,18 @@ defmodule Malachi.Retention.BacklogQuotaTest do
 
       # the left child's reader is past the parent and done with its own; nothing was ever committed on the right
       assert bytes(view([group("g", %{left => {1, 10}})], split)) == 30
+    end
+
+    test "a split does not open the topic of a group that was behind, nor refuse one that had read it all" do
+      [left, right] = [{"t", 1}, {"t", 2}]
+      ranges = [range(@root), range(left, [@root]), range(right, [@root])]
+      after_split = %{ranges: ranges, sealed: %{@root => [{0, 10, 100}, {10, 10, 100}], left => [], right => []}}
+
+      for {at, unread} <- [{5, 150}, {20, 0}] do
+        group = group("g", %{@root => {0, at}})
+        assert bytes(view([group])) == unread
+        assert bytes(view([group], after_split)) == unread
+      end
     end
   end
 
@@ -179,6 +193,43 @@ defmodule Malachi.Retention.BacklogQuotaTest do
     end
   end
 
+  describe "a verdict lasts from when the metadata it rests on was read" do
+    @describetag interval: 10_000
+
+    defp lasts(ctx) do
+      now = System.monotonic_time(:millisecond)
+      for {"t", until} <- :ets.lookup(ctx.table, "t"), do: until - now
+    end
+
+    test "a minute, less the age the view already had", ctx do
+      put(ctx, :views, [view([group("g", %{})])])
+      BacklogQuota.run_now(ctx.table)
+      assert [left] = lasts(ctx)
+      assert left in 55_000..60_000
+
+      put(ctx, :views, [view([group("g", %{})], %{age_ms: 40_000})])
+      BacklogQuota.run_now(ctx.table)
+      assert [left] = lasts(ctx)
+      assert left in 15_000..20_000
+    end
+
+    test "a view read a minute ago refuses nothing, however often a pass repeats it, and says nothing", ctx do
+      put(ctx, :views, [view([group("stale", %{})], %{age_ms: 60_000})])
+      log = capture_log(fn -> assert %{"t" => %{bytes: 200}} = BacklogQuota.run_now(ctx.table) end)
+      assert lasts(ctx) == []
+      assert BacklogQuota.check("t", ctx.table) == :ok
+      refute log =~ "stale"
+    end
+
+    @tag interval: 40_000
+    test "three intervals, when those are longer", ctx do
+      put(ctx, :views, [view([group("g", %{})])])
+      BacklogQuota.run_now(ctx.table)
+      assert [left] = lasts(ctx)
+      assert left in 115_000..120_000
+    end
+  end
+
   describe "check/2 errs towards taking the write" do
     @describetag worker: false
 
@@ -199,11 +250,12 @@ defmodule Malachi.Retention.BacklogQuotaTest do
     end)
   end
 
-  test "runs on its interval", ctx do
+  @tag interval: 20
+  test "runs on its interval, with nobody asking, again and again", ctx do
     put(ctx, :views, [view([group("g", %{})])])
-    send(ctx.table, :tick)
-    BacklogQuota.run_now(ctx.table)
-    assert length(Agent.get(ctx.source, & &1.asked)) == 2
+    PollingHelper.wait_until!(fn -> BacklogQuota.check("t", ctx.table) == {:error, :backlog_full} end)
+    put(ctx, :views, [view([group("g", %{@root => {0, 20}})])])
+    PollingHelper.wait_until!(fn -> BacklogQuota.check("t", ctx.table) == :ok end)
   end
 
   describe "Metadata.backlog_views/2" do

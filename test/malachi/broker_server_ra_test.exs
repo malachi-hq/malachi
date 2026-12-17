@@ -1381,6 +1381,50 @@ defmodule Malachi.BrokerServerRaTest do
 
     assert Enum.any?(results, &(&1 == {:error, :metadata_unavailable})), "topics on the silent vnode are refused"
     assert Enum.any?(results, &(&1 == {:error, :no_such_topic})), "topics on the live vnode are answered"
+
+    # nor are the groups a policy lists: every one would look like a typo
+    unknown = for i <- 0..19, do: BrokerServer.unknown_groups(control, "bind_t#{i}", ["g"])
+
+    assert Enum.zip_with(results, unknown, &{&1, &2}) |> Enum.uniq() |> Enum.sort() ==
+             [
+               {{:error, :metadata_unavailable}, {:error, :metadata_unavailable}},
+               {{:error, :no_such_topic}, {:ok, ["g"]}}
+             ]
+  end
+
+  test "a backlog view is as old as the last read of its vnode that answered" do
+    vnode = :"bs_view_age_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(vnode) end)
+    {:ok, _server_id} = MetadataServer.start(vnode, [node()])
+
+    {:ok, broker} =
+      BrokerServer.start_link("unused",
+        brokers: [start_replication()],
+        metadata_vnodes: [{vnode, 0, [node()]}],
+        bootstrap_orchestrator: fn -> false end,
+        brokers_refresh_interval: 3_600_000
+      )
+
+    on_exit(fn -> stop_quietly(broker) end)
+    {:ok, _root} = BrokerServer.create_topic(broker, "events", 4)
+    :ok = BrokerServer.bind_topic_policy(broker, "events", "p")
+
+    age = fn ->
+      [%{topic: "events", age_ms: age}] = BrokerServer.backlog_views(broker, %{"p" => ["g"]})
+      age
+    end
+
+    :ok = BrokerServer.reconcile_now(broker)
+    Process.sleep(300)
+    assert age.() >= 300
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() < 300
+
+    # the view stays after the vnode goes silent, and a refresh that cannot read it does not make it young
+    MetadataServer.delete(vnode)
+    Process.sleep(300)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() >= 300
   end
 
   test "boot does not wait out the control plane either" do

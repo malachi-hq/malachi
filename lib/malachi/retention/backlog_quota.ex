@@ -16,16 +16,25 @@ defmodule Malachi.Retention.BacklogQuota do
   producers back by itself. A group the control plane holds no time for (one that only a build from before
   those times existed wrote) does not count until it commits again. Bytes are of sealed segments: the
   active one has no size yet. After a split, a range the group has not committed in counts its own
-  records only (`Malachi.Retention.ConsumerMarks`).
+  records, and what came before it from where the group stopped (`:own` in `Malachi.Retention.ConsumerMarks`).
 
   ## It errs towards taking the write
 
   The verdict trails the topic by up to an interval and the metadata's own refresh, so producers can go past
   the quota by what they write in that time and by one active segment per range: a quota slows producers
-  down before the pin's caps delete unread data, it is not a hard limit on disk. A topic with no verdict is
-  open, and so is one whose verdict is older than a minute (or than three intervals, when
-  those are longer): a worker that died or cannot read the cluster must not leave a topic
-  refusing writes over a backlog that may be gone.
+  down before the pin's caps delete unread data, it is not a hard limit on disk. Each node measures for
+  itself, so for that long two nodes can answer differently for the ranges of one topic.
+
+  A topic with no verdict is open, and so is one whose verdict rests on metadata read more than a minute ago
+  (or three intervals, when those are longer), counted from the read and not from the pass: a worker that
+  died, or a node that cannot read the topic's vnode, must not leave it refusing writes over a backlog that may
+  be gone.
+
+  ## Cost
+
+  A pass reads every sealed segment of the topics under a quota once inside the broker, and once more per
+  counted group in this process. It was measured with 16,000 segments and one group
+  (`benchmark/consumer_retention_ab.sh`), not beyond.
   """
 
   use GenServer
@@ -56,7 +65,7 @@ defmodule Malachi.Retention.BacklogQuota do
   @doc """
   Starts the worker. Options, each with a default: `:interval` in ms, `:policies` (as
   `Malachi.Cluster.PolicyStore.fetch_all/0`), `:views` (groups by policy name to a list of
-  `t:Malachi.Metadata.backlog_view/0`, from every broker of this node), `:clock` in epoch ms, `:table` (the
+  `t:Malachi.Metadata.backlog_view/0` with their `age_ms`, from every broker of this node), `:clock` in epoch ms, `:table` (the
   ETS table to own) and `:name`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -175,7 +184,7 @@ defmodule Malachi.Retention.BacklogQuota do
          {:views, {:ok, views}} <- {:views, views(state, quotas)} do
       now_ms = state.clock.()
       backlogs = Map.new(views, &{&1.topic, backlog(&1, Map.fetch!(quotas, &1.policy), now_ms)})
-      {backlogs, state |> publish(backlogs) |> PeriodicWorker.resume()}
+      {backlogs, state |> publish(backlogs, Map.new(views, &{&1.topic, &1.age_ms})) |> PeriodicWorker.resume()}
     else
       {:policies, {:error, reason}} -> {%{}, PeriodicWorker.skip(state, :backlog_policies_unreadable, reason)}
       {:views, {:error, reason}} -> {%{}, PeriodicWorker.skip(state, :backlog_views_unavailable, reason)}
@@ -196,12 +205,18 @@ defmodule Malachi.Retention.BacklogQuota do
     end)
   end
 
-  defp publish(state, backlogs) do
-    full = for {topic, %{bytes: bytes, limit: limit}} <- backlogs, bytes > limit, into: MapSet.new(), do: topic
-    until = now() + max(@least_verdict_ms, 3 * state.interval)
+  defp publish(state, backlogs, ages) do
+    lasts_ms = max(@least_verdict_ms, 3 * state.interval)
+
+    full =
+      for {topic, %{bytes: bytes, limit: limit}} <- backlogs,
+          bytes > limit and Map.fetch!(ages, topic) < lasts_ms,
+          into: MapSet.new(),
+          do: topic
 
     # Written before the stale ones go, so a topic still over its quota never reads as open in between.
-    :ets.insert(state.table, Enum.map(full, &{&1, until}))
+    now = now()
+    :ets.insert(state.table, Enum.map(full, &{&1, now + lasts_ms - Map.fetch!(ages, &1)}))
     for {topic, _until} <- :ets.tab2list(state.table), topic not in full, do: :ets.delete(state.table, topic)
 
     Telemetry.backlog(backlogs)

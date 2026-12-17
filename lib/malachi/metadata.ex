@@ -961,14 +961,16 @@ defmodule Malachi.Metadata do
   @typedoc """
   What judging a topic's backlog takes (`Malachi.Retention.BacklogQuota`), without the rest of its metadata:
   its policy, its ranges, each range's sealed segments as `{start_offset, length, stored_bytes}`, and the
-  groups asked about that the topic knows, with their commits and when each was last seen.
+  groups asked about that the topic knows, with their commits and when each was last seen. A broker adds how
+  long ago it read the topic's vnode (`age_ms`, `Malachi.BrokerServer.backlog_views/2`).
   """
   @type backlog_view :: %{
-          topic: topic_name(),
-          policy: policy_name(),
-          ranges: [range_meta()],
-          sealed: %{range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]},
-          groups: [%{name: group(), commits: offsets(), active_at: non_neg_integer() | nil}]
+          required(:topic) => topic_name(),
+          required(:policy) => policy_name(),
+          required(:ranges) => [range_meta()],
+          required(:sealed) => %{range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]},
+          required(:groups) => [%{name: group(), commits: offsets(), active_at: non_neg_integer() | nil}],
+          optional(:age_ms) => non_neg_integer()
         }
 
   @doc """

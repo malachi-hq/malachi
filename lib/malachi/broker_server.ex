@@ -207,8 +207,9 @@ defmodule Malachi.BrokerServer do
 
   @doc """
   What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`), as
-  this node's view of the control plane has it. A topic whose vnode this node has not heard from yet is not
-  in it, like one bound to none of them.
+  this node's view of the control plane has it, each with how old that view is (`age_ms`): a refresh that fails
+  leaves the last one in place, so the caller decides how old is too old. A topic whose vnode this node has
+  not heard from yet is not in it, like one bound to none of them.
   """
   @spec backlog_views(GenServer.server(), %{Malachi.Metadata.policy_name() => [Malachi.Metadata.group()]}) ::
           [Malachi.Metadata.backlog_view()]
@@ -636,12 +637,12 @@ defmodule Malachi.BrokerServer do
       # at boot; picks up writes made through other nodes). `nil` for in-memory metadata. Run by
       # `run_reconcile/3` and applied by `apply_reconcile/2`.
       metadata_refresh: metadata_refresh,
-      # The metadata vnodes this broker has read at least once since boot (see `seen_vnodes/3`). Empty
+      # When this broker last read each metadata vnode, in monotonic ms (see `vnodes_read_at/4`). Empty
       # at boot even when the boot snapshot succeeded: the reconcile that follows `init` fills it, and
       # treating the boot snapshot as authoritative would mean trusting a snapshot taken before the ra
       # clusters were necessarily up. Meaningless without `metadata_refresh` (in-memory metadata is
       # already local truth), which is why `metadata_ready?/2` checks that first.
-      seen_vnodes: MapSet.new(),
+      vnodes_read_at: %{},
       # Sharded control plane only: `%{orchestrator?: (-> boolean), vnodes: [{id, token, nodes}],
       # replicated: ReplicatedDSRSM.t(), formed: MapSet.t() | :unknown, universe: (-> [node] | :unknown),
       # probe: probe | nil, warned: MapSet.t()}`. The reconcile loop uses it to bootstrap missing vnodes
@@ -771,8 +772,14 @@ defmodule Malachi.BrokerServer do
     end
   end
 
-  def handle_call({:backlog_views, groups_by_policy}, _from, state),
-    do: {:reply, Broker.backlog_views(state.broker, groups_by_policy), state}
+  def handle_call({:backlog_views, groups_by_policy}, _from, state) do
+    views =
+      for view <- Broker.backlog_views(state.broker, groups_by_policy),
+          age_ms = topic_metadata_age(state, view.topic),
+          do: Map.put(view, :age_ms, age_ms)
+
+    {:reply, views, state}
+  end
 
   def handle_call({:topics_bound_to, name}, _from, state) do
     {:reply, Broker.topics_bound_to(state.broker, name), state}
@@ -1121,11 +1128,11 @@ defmodule Malachi.BrokerServer do
 
   # The task answered. Apply it only if the ring it read is still the current one: an `:adopt_topology`
   # that landed while it ran bumped the generation, and installing what it read would revert the split.
-  def handle_info({ref, {:reconciled, generation, {warned, result}}}, %{reconcile_task: %{ref: ref}} = state) do
+  def handle_info({ref, {:reconciled, generation, {warned, read_at, result}}}, %{reconcile_task: %{ref: ref}} = state) do
     state = finish_reconcile_task(state)
 
     if generation == state.reconcile_generation,
-      do: {:noreply, state |> put_warned(warned) |> apply_reconcile(result)},
+      do: {:noreply, state |> put_warned(warned) |> apply_reconcile(result, read_at)},
       else: {:noreply, state}
   end
 
@@ -1966,10 +1973,12 @@ defmodule Malachi.BrokerServer do
 
   # The remote half of a reconcile, and the ONLY half that may run off this server's loop. It takes and
   # returns plain data: handing it `state.broker` and applying what it gave back would discard every
-  # produce, seal and fence the loop handled while it ran.
+  # produce, seal and fence the loop handled while it ran. The time is from before the read, so a view is
+  # never taken for younger than it is.
   defp run_reconcile(bootstrap, metadata_refresh, read_timeout) do
     warned = bootstrap_missing_vnodes(bootstrap, read_timeout)
-    {warned, metadata_refresh.()}
+    read_at = now_ms()
+    {warned, read_at, metadata_refresh.()}
   end
 
   # What a pass logged, kept on the bootstrap so the next pass logs only what changed. Kept as it was
@@ -2043,7 +2052,7 @@ defmodule Malachi.BrokerServer do
   defp reconcile_synchronously(%{metadata_refresh: nil} = state), do: state
 
   defp reconcile_synchronously(state) do
-    {warned, result} = run_reconcile(state.bootstrap, state.metadata_refresh, state.reconcile_read_timeout)
+    {warned, read_at, result} = run_reconcile(state.bootstrap, state.metadata_refresh, state.reconcile_read_timeout)
 
     # A task already in flight read the control plane BEFORE this pass did, so its result would install
     # that older read over the one this pass is about to install. The journal cannot repair it either:
@@ -2053,12 +2062,12 @@ defmodule Malachi.BrokerServer do
     state
     |> Map.update!(:reconcile_generation, &(&1 + 1))
     |> put_warned(warned)
-    |> apply_reconcile(result)
+    |> apply_reconcile(result, read_at)
   end
 
   # The local half: pure with respect to the network, and applied to the CURRENT broker, whichever pass
   # produced the data.
-  defp apply_reconcile(state, result) do
+  defp apply_reconcile(state, result, read_at) do
     case result do
       nil ->
         # The single ra cluster answered nothing this tick, so the cache keeps the view it holds. The
@@ -2091,7 +2100,7 @@ defmodule Malachi.BrokerServer do
         sweep_streams(%{
           state
           | broker: broker,
-            seen_vnodes: seen_vnodes(state, dsrsm, unreachable)
+            vnodes_read_at: vnodes_read_at(state, dsrsm, unreachable, read_at)
         })
         |> wake_all_ranges()
     end
@@ -2105,10 +2114,11 @@ defmodule Malachi.BrokerServer do
 
   # The vnodes this broker has read at least once since boot. A vnode that has never answered has no
   # view to fall back on, so its topics cannot be served at all, and that is the difference between a
-  # cache that is stale and one that is blank. Monotone: once seen, a later outage does not unsee it.
-  defp seen_vnodes(state, dsrsm, unreachable) do
+  # cache that is stale and one that is blank. Monotone: once seen, a later outage does not unsee it, and
+  # leaves the time of the last read that answered (`topic_metadata_age/2`).
+  defp vnodes_read_at(state, dsrsm, unreachable, read_at) do
     read = DSRSM.vnode_ids(dsrsm) -- unreachable
-    MapSet.union(state.seen_vnodes, MapSet.new(read))
+    Map.merge(state.vnodes_read_at, Map.new(read, &{&1, read_at}))
   end
 
   # Bootstrap step: only the leader acts, and only on vnodes whose cluster is not yet ready, and of those
@@ -2286,7 +2296,7 @@ defmodule Malachi.BrokerServer do
   defp all_vnodes_seen?(%{metadata_refresh: nil}), do: true
 
   defp all_vnodes_seen?(state) do
-    state.broker.dsrsm |> DSRSM.vnode_ids() |> Enum.all?(&MapSet.member?(state.seen_vnodes, &1))
+    state.broker.dsrsm |> DSRSM.vnode_ids() |> Enum.all?(&is_map_key(state.vnodes_read_at, &1))
   end
 
   # Whether this broker holds a view of `topic`'s metadata that it is entitled to answer from. Without a
@@ -2298,9 +2308,22 @@ defmodule Malachi.BrokerServer do
 
   defp topic_metadata_ready?(state, topic) do
     case DSRSM.vnode_for(state.broker.dsrsm, topic) do
-      {:ok, vnode_id} -> MapSet.member?(state.seen_vnodes, vnode_id)
+      {:ok, vnode_id} -> is_map_key(state.vnodes_read_at, vnode_id)
       # An empty ring routes nowhere; there is no vnode to have heard from, so nothing to gate on.
       {:error, :empty} -> true
+    end
+  end
+
+  # How long ago this broker last read `topic`'s vnode, in ms, and `nil` while it never has: the gate of
+  # `topic_metadata_ready?/2`, with the age. Without a metadata authority the local copy is never old.
+  defp topic_metadata_age(%{metadata_refresh: nil}, _topic), do: 0
+
+  defp topic_metadata_age(state, topic) do
+    with {:ok, vnode_id} <- DSRSM.vnode_for(state.broker.dsrsm, topic),
+         {:ok, read_at} <- Map.fetch(state.vnodes_read_at, vnode_id) do
+      max(0, now_ms() - read_at)
+    else
+      _never_read -> nil
     end
   end
 
