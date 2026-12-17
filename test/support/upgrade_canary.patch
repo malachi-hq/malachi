@@ -98,10 +98,10 @@ diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machin
 index 25f0f782..cea78a6e 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
-@@ -113,7 +113,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # `{:reclaim_arc, arc}`, at the next version since 12 is released.
+@@ -115,7 +115,10 @@ defmodule Malachi.Cluster.MachineVersion do
    # 14 introduces the `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
-   # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, at the next version since 13 is released.
+   # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, and `{:retire_topic, topic}` and
+   # `{:raise_floors, range_seq, group_epoch}` in `Malachi.Metadata`, at the next version since 13 is released.
 -  @code_version 14
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +  # scripts/docker-upgrade-chaos.sh, never into a release. Version 15 introduces
