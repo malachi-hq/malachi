@@ -173,6 +173,24 @@ MALACHI_REPLICATION_MIN_HEAP_WORDS=256000
 MALACHI_SEGMENT_MAX_BYTES=67108864
 ```
 
+## The distribution buffer
+
+Nodes talk to each other over Erlang distribution, and the VM buffers what it has not yet sent to each peer.
+When one peer's buffer passes the busy limit (`+zdbbl`), the VM suspends every process that sends to that peer
+until the buffer drains.
+
+```bash
+MALACHI_DIST_BUF_BUSY_LIMIT_KB=1024   # per peer, in KB; 1024 (the default) to 1048576
+```
+
+- **What it costs.** Up to the limit in memory for each peer that stops reading, plus the last message each
+  sender had in hand. A node with two stalled peers and a limit of 32768 (32 MB) can hold about 64 MB more.
+  It is held until the peer reads again or the connection is dropped, which takes about a minute by default.
+- **It is read at start only.** Changing it takes a restart of the node, so roll it one node at a time.
+- **An invalid value refuses the start**, with exit status 78: a unit (`8M`), an empty value, a leading zero or
+  a number outside the range. The VM itself would take `8M` as 8 KB without a warning.
+- **A `+zdbbl` of your own wins.** One passed in `ELIXIR_ERL_OPTIONS` or `ERL_FLAGS` overrides the variable.
+
 ## Integrity scrub
 
 Every node continuously re-verifies the data it stores. A sealed segment is immutable and nothing

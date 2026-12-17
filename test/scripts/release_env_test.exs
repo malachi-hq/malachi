@@ -6,6 +6,7 @@ defmodule ReleaseEnvTest do
   # Linux only: the hook reads file owners and modes with GNU/BusyBox stat, and Malachi runs on Linux only.
   use ExUnit.Case, async: true
 
+  alias Malachi.Cluster.DistBuffer
   alias Malachi.Cluster.DistGuard
 
   @moduletag :tmp_dir
@@ -17,7 +18,7 @@ defmodule ReleaseEnvTest do
   # Every variable the hook reads, unset unless a case sets it, so the shell running the suite changes nothing.
   @vars ~w(MALACHI_DIST_TLS MALACHI_DIST_TLS_OPTFILE MALACHI_DIST_INTERFACE MALACHI_CLUSTER_STRATEGY MALACHI_LOG_NODES
            RELEASE_COOKIE MALACHI_COOKIE_DIR ELIXIR_ERL_OPTIONS ERL_EPMD_ADDRESS RELEASE_ROOT RELEASE_COMMAND TMPDIR
-           RELEASE_NODE RELEASE_NAME)
+           RELEASE_NODE RELEASE_NAME MALACHI_DIST_BUF_BUSY_LIMIT_KB)
 
   setup %{tmp_dir: dir} do
     envsh = Path.join(dir, "env.sh")
@@ -339,6 +340,54 @@ defmodule ReleaseEnvTest do
         {_e, out, 78} = source(ctx, "start", MALACHI_DIST_INTERFACE: bad)
         assert out =~ "MALACHI_DIST_INTERFACE must be an IPv4 address", bad
       end
+    end
+  end
+
+  describe "the distribution buffer busy limit" do
+    test "unset takes the default", ctx do
+      {%{"OPTS" => opts}, _out, 0} = source(ctx, "start", RELEASE_COOKIE: @cookie)
+      assert opts =~ ~r/\A\+zdbbl #{DistBuffer.default_kb()}\s*\z/
+    end
+
+    test "a value in the range is passed to the VM, both ends included", ctx do
+      for kb <- [DistBuffer.min_kb(), 32_768, DistBuffer.max_kb()] do
+        {%{"OPTS" => opts}, _out, 0} =
+          source(ctx, "start", RELEASE_COOKIE: @cookie, MALACHI_DIST_BUF_BUSY_LIMIT_KB: "#{kb}")
+
+        assert opts =~ ~r/\A\+zdbbl #{kb}\s*\z/
+      end
+    end
+
+    test "anything else is refused, with the range in the message", ctx do
+      over = [DistBuffer.min_kb() - 1, DistBuffer.max_kb() + 1] |> Enum.map(&Integer.to_string/1)
+      bad = ["0", "8M", "0032768", "-2048", "+2048", "2048.5", "2048 4096", " 2048", String.duplicate("9", 40)]
+
+      for value <- over ++ bad do
+        {_e, out, 78} = source(ctx, "start", RELEASE_COOKIE: @cookie, MALACHI_DIST_BUF_BUSY_LIMIT_KB: value)
+        assert out =~ "MALACHI_DIST_BUF_BUSY_LIMIT_KB must be a whole number of KB from 1024 to 1048576", value
+      end
+    end
+
+    # Through env(1): a port drops a variable whose value is empty, so System.cmd/3 cannot pass one.
+    test "set to nothing is refused, not read as unset", ctx do
+      args = ["MALACHI_DIST_BUF_BUSY_LIMIT_KB=", "sh", "-c", ~S|. "$0"|, ctx.envsh]
+      env = [{"RELEASE_COOKIE", @cookie}, {"RELEASE_COMMAND", "start"}]
+      {out, 78} = System.cmd("env", args, env: env, stderr_to_stdout: true)
+      assert out =~ "MALACHI_DIST_BUF_BUSY_LIMIT_KB must be a whole number"
+    end
+
+    test "a value holding shell syntax is refused and never run", ctx do
+      marker = Path.join(ctx.root, "ran")
+
+      assert {_e, _o, 78} =
+               source(ctx, "start", RELEASE_COOKIE: @cookie, MALACHI_DIST_BUF_BUSY_LIMIT_KB: "$(touch #{marker})")
+
+      refute File.exists?(marker)
+    end
+
+    test "the flag comes before the operator's own options, so a +zdbbl there is the last one the VM reads", ctx do
+      {%{"OPTS" => opts}, _out, 0} = source(ctx, "start", RELEASE_COOKIE: @cookie, ELIXIR_ERL_OPTIONS: "+zdbbl 4096")
+      assert opts == "+zdbbl #{DistBuffer.default_kb()} +zdbbl 4096"
     end
   end
 
