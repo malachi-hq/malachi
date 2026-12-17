@@ -417,7 +417,8 @@ defmodule Malachi.Console.EndpointTest do
                {Task.Supervisor, name: Malachi.Console.SamplerTasks},
                Malachi.Console.Sampler,
                Malachi.Console.StreamHub,
-               Malachi.RecordScan.Governor
+               Malachi.RecordScan.Governor,
+               {DynamicSupervisor, name: Malachi.RecordScan.Reader.Supervisor, strategy: :one_for_one}
              ]
 
       # the application starts them apart from the listener: they are running on the test node
@@ -425,7 +426,8 @@ defmodule Malachi.Console.EndpointTest do
             Malachi.Console.SamplerTasks,
             Malachi.Console.Sampler,
             Malachi.Console.StreamHub,
-            Malachi.RecordScan.Governor
+            Malachi.RecordScan.Governor,
+            Malachi.RecordScan.Reader.Supervisor
           ] do
         assert Process.whereis(name), inspect(name)
       end

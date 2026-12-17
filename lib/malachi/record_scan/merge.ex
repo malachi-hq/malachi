@@ -44,9 +44,13 @@ defmodule Malachi.RecordScan.Merge do
   from those positions and the topic's current lineage, which may have split or merged since.
   """
 
-  alias Malachi.Log.Record
-
   @default_max_open 32
+
+  @typedoc """
+  A record as the merge sees it: anything with an offset and a timestamp, a `Malachi.Log.Record` or the
+  `Malachi.RecordScan.Item` a reader made of one.
+  """
+  @type entry :: %{:offset => non_neg_integer(), :timestamp => integer(), optional(atom()) => term()}
 
   @typedoc "A physical range of the topic, by its sequence number."
   @type seq :: non_neg_integer()
@@ -72,14 +76,14 @@ defmodule Malachi.RecordScan.Merge do
           children: graph(),
           starts: %{seq() => position()},
           open: %{seq() => position()},
-          buffers: %{seq() => [Record.t()]},
+          buffers: %{seq() => [entry()]},
           status: %{seq() => status()},
           max_open: pos_integer()
         }
 
   @typedoc "What to do next."
   @type step ::
-          {:record, seq(), Record.t(), t()}
+          {:record, seq(), entry(), t()}
           | {:seam, seq(), [seq()], t()}
           | {:need, [seq()]}
           | :exhausted
@@ -129,7 +133,7 @@ defmodule Malachi.RecordScan.Merge do
   everything the page read, dropped records included), whether it is still looking for its start, and what
   the read said of the range's end. Only an open range whose last page was handed out takes one.
   """
-  @spec put_page(t(), seq(), [Record.t()], position(), status()) :: t()
+  @spec put_page(t(), seq(), [entry()], position(), status()) :: t()
   def put_page(%__MODULE__{} = merge, seq, records, %{at: _, seeking: _} = position, status)
       when status in [:more, :caught_up, :end] do
     unless Map.has_key?(merge.open, seq) and Map.get(merge.buffers, seq, []) == [],

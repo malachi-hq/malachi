@@ -763,6 +763,31 @@ defmodule Malachi.Broker do
     do: broker |> ReadView.new([range_id]) |> ReadView.put_end(range_id, durable_end(broker, range_id))
 
   @doc """
+  A `Malachi.Broker.ReadView` of every range of `topic`, retired ones included, for a record search: one
+  view for the whole topic, so a search that reads many ranges takes the topic's segments once rather than
+  once per range (a child's view also holds its ancestors' segments, and a hundred children would copy the
+  same history a hundred times). An active range's end is its durable end, as a consume view's is, and a
+  retired range's the end this frontend holds for it. `{:error, :no_such_topic}` for a topic with no range.
+  """
+  @spec scan_view(t(), Metadata.topic_name()) :: {:ok, ReadView.t()} | {:error, :no_such_topic}
+  def scan_view(%__MODULE__{} = broker, topic) do
+    case DSRSM.ranges_of_topic(broker.dsrsm, topic) do
+      [] ->
+        {:error, :no_such_topic}
+
+      ranges ->
+        view = ReadView.new(broker, Enum.map(ranges, & &1.id))
+
+        view =
+          ranges
+          |> Enum.filter(&(&1.state == :active))
+          |> Enum.reduce(view, &ReadView.put_end(&2, &1.id, durable_end(broker, &1.id)))
+
+        {:ok, view}
+    end
+  end
+
+  @doc """
   Adopts the primary-assigned end offset of a dispatched batch into the local bookkeeping, when the
   dispatch still describes the range's write head. The range's primary serializes appends and assigns
   the REAL offsets (the NorthGuard invariant), so when several broker frontends produce to the same
@@ -895,7 +920,14 @@ defmodule Malachi.Broker do
 
   defp read_segment(segment, start, budget, read_fun), do: read_fun.(primary(segment), segment.id, start, budget)
 
-  defp readable_copies([head | others]), do: [head | Enum.filter(others, &connected?/1)]
+  @doc """
+  The copies a read of a sealed segment asks, in order, from its replica set: the head whatever its node, then
+  the others on a node this one is connected to, since asking one on a node it is not connected to costs a
+  connect attempt and a call timeout for a copy that cannot answer. A record search reorders the replica set
+  before reading, and asks this which copy is its last chance.
+  """
+  @spec readable_copies([Metadata.broker()]) :: [Metadata.broker()]
+  def readable_copies([head | others]), do: [head | Enum.filter(others, &connected?/1)]
 
   defp connected?({_name, node}) when is_atom(node), do: node == node() or node in Node.list()
   defp connected?(_local_ref), do: true

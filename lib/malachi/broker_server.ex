@@ -300,6 +300,15 @@ defmodule Malachi.BrokerServer do
   def refresh_consume(server, token), do: GenServer.cast(server, {:refresh_consume, token})
 
   @doc """
+  `Malachi.Broker.scan_view/2` of `topic` on this frontend, for a record search to read through outside
+  the broker's loop: `{:ok, view}`, `{:error, :no_such_topic}`, or `{:error, :metadata_unavailable}` while
+  this frontend has not heard from the control plane that holds the topic.
+  """
+  @spec scan_view(GenServer.server(), Metadata.topic_name(), timeout()) ::
+          {:ok, ReadView.t()} | {:error, :no_such_topic | :metadata_unavailable}
+  def scan_view(server, topic, timeout \\ 5_000), do: GenServer.call(server, {:scan_view, topic}, timeout)
+
+  @doc """
   The read of one page of `range_id` from `start` (`fetch_range`, wire key 31), served where the range is
   read, as `open_consume/4` is: `{:ok, position, view, skip_reporter}` once the range holds records past
   `position`, or after `wait_ms` without any (the read then finds none), for the caller to read through
@@ -890,6 +899,12 @@ defmodule Malachi.BrokerServer do
 
   def handle_call({:read, range_id, offset, max_records}, _from, state) do
     {:reply, Broker.read(state.broker, range_id, offset, max_records, &read_replica/4), state}
+  end
+
+  def handle_call({:scan_view, topic}, _from, state) do
+    if topic_metadata_ready?(state, topic),
+      do: {:reply, Broker.scan_view(state.broker, topic), state},
+      else: {:reply, {:error, :metadata_unavailable}, state}
   end
 
   def handle_call({:read_consume, range_id, cursor, max_records}, _from, state) do
