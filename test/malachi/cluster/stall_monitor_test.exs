@@ -1,9 +1,9 @@
-defmodule Malachi.Cluster.MembershipStallMonitorTest do
+defmodule Malachi.Cluster.StallMonitorTest do
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
 
-  alias Malachi.Cluster.MembershipStallMonitor
+  alias Malachi.Cluster.StallMonitor
 
   # The VM's system monitor is never taken here (`install: false`): the tests send the events it would.
   defp start_monitor(opts \\ []) do
@@ -13,9 +13,7 @@ defmodule Malachi.Cluster.MembershipStallMonitorTest do
     Process.register(pid, watched)
 
     monitor =
-      start_supervised!(
-        {MembershipStallMonitor, opts ++ [name: :"stall_monitor_#{suffix}", watch: watched, install: false]}
-      )
+      start_supervised!({StallMonitor, opts ++ [name: :"stall_monitor_#{suffix}", watch: watched, install: false]})
 
     {monitor, watched, pid}
   end
@@ -38,6 +36,102 @@ defmodule Malachi.Cluster.MembershipStallMonitorTest do
     assert log =~ "0 line(s) suppressed since the last"
     assert log =~ "stack: [{"
     Port.close(port)
+  end
+
+  describe "every suspended process is counted" do
+    # The events of one monitor, told from any other test's by the pid they are about.
+    defp busy_events(pid) do
+      test = self()
+      id = {__MODULE__, make_ref()}
+
+      handler = fn _event, measurements, metadata, _config ->
+        if metadata.pid == pid, do: send(test, {:busy, measurements, metadata.peer, metadata.sender})
+      end
+
+      :telemetry.attach(id, [:malachi, :cluster, :dist_busy], handler, nil)
+      on_exit(fn -> :telemetry.detach(id) end)
+    end
+
+    test "under the label of its registered name, with the peer behind the connection" do
+      # over TLS distribution the connection is a process, in plaintext a port
+      port = Port.open({:spawn, "cat"}, [])
+      tls = spawn_link(fn -> Process.sleep(:infinity) end)
+      name = :"stall_sender_#{System.unique_integer([:positive])}"
+      dist_ctrl = fn -> [{:plain@b, port}, {:tls@c, tls}] end
+
+      {monitor, _watched, _pid} = start_monitor(senders: [broker: name], dist_ctrl: dist_ctrl)
+      sender = spawn_link(fn -> Process.sleep(:infinity) end)
+      Process.register(sender, name)
+      busy_events(sender)
+
+      log =
+        capture_log(fn ->
+          send(monitor, {:monitor, sender, :busy_dist_port, port})
+          send(monitor, {:monitor, sender, :busy_dist_port, tls})
+          settle(monitor)
+        end)
+
+      assert_received {:busy, %{count: 1}, :plain@b, :broker}
+      assert_received {:busy, %{count: 1}, :tls@c, :broker}
+      refute log =~ "held up"
+      Port.close(port)
+    end
+
+    test "as other when it holds no known name, with no peer once the connection is gone" do
+      {monitor, _watched, _pid} = start_monitor(dist_ctrl: fn -> [] end)
+      anonymous = spawn_link(fn -> Process.sleep(:infinity) end)
+      busy_events(anonymous)
+
+      send(monitor, {:monitor, anonymous, :busy_dist_port, :gone})
+      settle(monitor)
+      assert_received {:busy, %{count: 1}, nil, :other}
+    end
+
+    test "the watched one too, every time, though its lines are limited" do
+      {monitor, watched, pid} = start_monitor(dist_ctrl: fn -> [{:plain@b, :ctrl}] end)
+      busy_events(pid)
+
+      log =
+        capture_log(fn ->
+          for _ <- 1..3, do: send(monitor, {:monitor, pid, :busy_dist_port, :ctrl})
+          settle(monitor)
+        end)
+
+      for _ <- 1..3, do: assert_received({:busy, %{count: 1}, :plain@b, :other})
+      assert length(Regex.scan(~r/#{inspect(watched)} was held up/, log)) == 1
+      assert log =~ "node :plain@b, port :ctrl"
+    end
+
+    test "a long schedule is not a full buffer" do
+      {monitor, _watched, pid} = start_monitor()
+      busy_events(pid)
+      capture_log(fn -> send(monitor, {:monitor, pid, :long_schedule, []}) && settle(monitor) end)
+      refute_received {:busy, _, _, _}
+    end
+  end
+
+  test "the labels of the cluster path's servers" do
+    assert StallMonitor.sender_labels() == [:replication, :membership, :broker]
+  end
+
+  test "the application runs it, and its default names are the ones the cluster path's servers run under" do
+    children = Supervisor.which_children(Malachi.Supervisor) |> Enum.map(&elem(&1, 0))
+    assert StallMonitor in children
+    assert is_pid(Process.whereis(StallMonitor))
+
+    # a monitor of its own with the default names, told about the application's servers themselves
+    {monitor, _watched, _pid} = start_monitor(dist_ctrl: fn -> [] end)
+
+    servers = [replication: Malachi.LogReplication, membership: Malachi.LogMembership, broker: Malachi.LogBroker]
+
+    for {label, name} <- servers do
+      pid = Process.whereis(name)
+      assert is_pid(pid), "#{inspect(name)} is not running"
+      busy_events(pid)
+      send(monitor, {:monitor, pid, :busy_dist_port, :gone})
+      settle(monitor)
+      assert_received {:busy, %{count: 1}, nil, ^label}
+    end
   end
 
   test "a long schedule of the watched process is said with its timing" do
@@ -98,7 +192,7 @@ defmodule Malachi.Cluster.MembershipStallMonitorTest do
 
   test "a watched name nobody holds says nothing" do
     monitor =
-      start_supervised!({MembershipStallMonitor, [name: :stall_nobody, watch: :stall_nobody_watched, install: false]})
+      start_supervised!({StallMonitor, [name: :stall_nobody, watch: :stall_nobody_watched, install: false]})
 
     log = capture_log(fn -> send(monitor, {:monitor, self(), :long_schedule, []}) && settle(monitor) end)
     refute log =~ "held up"

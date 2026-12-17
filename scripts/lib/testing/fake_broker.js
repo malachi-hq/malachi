@@ -107,7 +107,8 @@ class FakeBroker {
     // what an open is answered: 'ok', { refuse: reason }, 'silent', or 'moved' (answered, and told it moved
     // in the same write, as a seal right behind the open would)
     this.openPolicy = () => 'ok';
-    // what an append is answered: 'ack' (an append_ack passing it), 'silent', or { refuse: reason }
+    // what an append is answered: 'ack' (an append_ack passing it), 'silent', { refuse: reason }, or
+    // { delayMs } (its ack that many ms later)
     this.appendPolicy = () => 'ack';
     this.window = { appends: 64, bytes: 16777216 };
     this.extraBrokers = []; // further brokers the cluster state lists
@@ -336,8 +337,12 @@ class FakeBroker {
     const policy = this.appendPolicy({ stream: id, sequence, values });
     if (policy === 'silent') return;
     if (policy.refuse) return reply(wire.ERROR, str(policy.refuse));
-    s.expected = Math.max(s.expected, sequence + 1);
-    this.ack(id, s.expected);
+    const ack = () => {
+      s.expected = Math.max(s.expected, sequence + 1);
+      this.ack(id, s.expected);
+    };
+    if (policy.delayMs) return setTimeout(ack, policy.delayMs);
+    ack();
   }
 }
 

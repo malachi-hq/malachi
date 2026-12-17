@@ -11,6 +11,8 @@ defmodule DockerClusterTest do
   # Not async: every case runs a shell script, and the one real-label case runs the real mix task.
   use ExUnit.Case, async: false
 
+  alias Malachi.Log.Record
+  alias Malachi.Storage.ElixirStore
   alias Malachi.Test.MetricsFixtures
 
   @moduletag :linux
@@ -18,9 +20,12 @@ defmodule DockerClusterTest do
   @moduletag timeout: 120_000
 
   @script Path.expand("../../benchmark/docker-cluster.sh", __DIR__)
+  @probe Path.expand("../../benchmark/support/dist_probe.exs", __DIR__)
   @scripts_dir Path.expand("../../scripts", __DIR__)
   @project Path.expand("../..", __DIR__)
   @prealloc 67_108_864
+  # The store makes a segment's room this much at a time.
+  @step 4_194_304
   @scrape_lib Path.expand("../../scripts/metrics_scrape_lib.sh", __DIR__)
 
   setup_all do
@@ -37,6 +42,8 @@ defmodule DockerClusterTest do
     root = Path.join(dir, "tree")
     File.mkdir_p!(Path.join(root, "benchmark"))
     File.cp!(@script, Path.join([root, "benchmark", "docker-cluster.sh"]))
+    File.mkdir_p!(Path.join([root, "benchmark", "support"]))
+    File.cp!(@probe, Path.join([root, "benchmark", "support", "dist_probe.exs"]))
     File.mkdir_p!(Path.join(root, "scripts"))
     File.cp!(@scrape_lib, Path.join([root, "scripts", "metrics_scrape_lib.sh"]))
 
@@ -76,7 +83,9 @@ defmodule DockerClusterTest do
           {"CASE_TIMEOUT", "5s"},
           {"SCRAPE_TIMEOUT", "0"},
           {"DISK_PREALLOC_BYTES", "0"},
-          {"DUR", "007"}
+          {"DUR", "007"},
+          {"RECORDS", "1e6"},
+          {"STALL_SECONDS", "0"}
         ] do
       test "#{knob}=#{value}", ctx do
         assert {output, 2} = run_script(ctx, [{unquote(knob), unquote(value)}])
@@ -94,6 +103,24 @@ defmodule DockerClusterTest do
     test "an RF the three-node cluster cannot hold", ctx do
       assert {output, 2} = run_script(ctx, [{"RFS", "1 4"}])
       assert output =~ "RFS entries must be 1, 2 or 3 (the cluster has three nodes), got '4'"
+    end
+
+    test "a probe that is neither on nor off, and an arm name with anything but a name in it", ctx do
+      assert {output, 2} = run_script(ctx, [{"DIST_PROBE", "yes"}])
+      assert output =~ "DIST_PROBE must be 0 or 1, got 'yes'"
+      assert {output, 2} = run_script(ctx, [{"ARM", "8m $(id)"}])
+      assert output =~ "ARM may hold letters"
+      assert docker_calls(ctx) == []
+    end
+
+    test "a stall the distribution would give up on, or longer than the window", ctx do
+      assert {output, 2} = run_script(ctx, [{"STALL_SECONDS", "45"}, {"DUR", "60"}])
+      assert output =~ "STALL_SECONDS must be under 45 and under DUR (60), got 45"
+      assert {output, 2} = run_script(ctx, [{"STALL_SECONDS", "20"}, {"DUR", "20"}])
+      assert output =~ "under DUR (20)"
+      assert {output, 2} = run_script(ctx, [{"STALL_SECONDS", "20"}, {"DUR", "30"}, {"RFS", "1 3"}])
+      assert output =~ "STALL_SECONDS freezes one node of three, so it needs RFS=3, got RFS='1 3'"
+      assert docker_calls(ctx) == []
     end
 
     test "an empty RFS", ctx do
@@ -208,6 +235,7 @@ defmodule DockerClusterTest do
 
       # 4 topics x RF 1 x 8192 bytes; 3 nodes x 11KB is 33792 bytes.
       assert output =~ "on disk: 33792 bytes across the nodes (at least 32768 expected)"
+      assert output =~ "(at least 4 expected)"
       assert Enum.all?(compose_calls(ctx, ["up"]), &(&1.env["PREALLOC"] == "8192"))
     end
 
@@ -242,7 +270,7 @@ defmodule DockerClusterTest do
   describe "the arms of a comparison" do
     test "a plain run builds this checkout, touches no flag and names no arm", ctx do
       assert {_output, 0} = run_script(ctx, [{"RFS", "3"}, {"OUT", ctx.out}])
-      assert Enum.any?(docker_calls(ctx), &(&1.args == "build"))
+      assert [%{args: "build"}] = Enum.filter(docker_calls(ctx), &(&1.verb == "build"))
       refute Enum.any?(docker_calls(ctx), &(&1.args =~ "malachi.flag"))
       assert [%{"arm" => nil, "segment_format" => "record", "verbatim_replication" => nil}] = cases(ctx)
     end
@@ -252,6 +280,12 @@ defmodule DockerClusterTest do
       assert ["build loadtest"] = for(%{verb: "build", args: args} <- docker_calls(ctx), do: args)
       assert [up] = compose_calls(ctx, ["up"])
       assert up.env["IMAGES"] == "other:build,other:build,other:build"
+    end
+
+    test "a NODE_IMAGE that does not exist stops the run before any node starts", ctx do
+      assert {output, 2} = run_script(ctx, [{"NODE_IMAGE", "bench:gone"}, {"STUB_IMAGE", "missing"}])
+      assert output =~ "there is no image bench:gone"
+      refute Enum.any?(docker_calls(ctx), &(&1.verb == "up"))
     end
 
     test "VERBATIM_REPLICATION=1 has every node see the flag before the generator starts", ctx do
@@ -482,13 +516,73 @@ defmodule DockerClusterTest do
 
     test "when the preallocated bytes are not on the volume afterward", ctx do
       assert {output, 1} = run_script(ctx, [{"REAL_DISK", "1"}, {"STUB_DU_KB", "1"}, {"OUT", ctx.out}])
-      assert output =~ "on disk: 3072 bytes across the nodes (at least #{4 * @prealloc} expected)"
+      assert output =~ "on disk: 3072 bytes across the nodes (at least #{4 * @step} expected)"
       assert output =~ "preallocation did not land on the volume"
 
       assert Enum.map(cases(ctx), &{&1["outcome"], &1["du_bytes"]}) == [
                {"preallocation missing", 3072},
                {"preallocation missing", 3072}
              ]
+    end
+
+    test "when the bytes are there but a segment fell back to growing", ctx do
+      # 3 nodes with 3 preallocated segments each, where 4 topics at RF 3 make 12 copies.
+      assert {output, 1} =
+               run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "3"}, {"STUB_PREALLOCATED", "3"}, {"OUT", ctx.out}])
+
+      assert output =~ "9 preallocated segments (at least 12 expected)"
+      assert output =~ "4 topics x 3 copies is 12 segments, #{12 * @step} bytes with the first step of each"
+      refute output =~ "may be less than one copy received"
+      assert [%{"outcome" => "preallocation missing"}] = cases(ctx)
+    end
+
+    test "a small DISK_PREALLOC_BYTES is named as a possible reason", ctx do
+      env = [{"REAL_DISK", "1"}, {"RFS", "1"}, {"STUB_PREALLOCATED", "0"}, {"DISK_PREALLOC_BYTES", "1048576"}]
+      assert {output, 1} = run_script(ctx, env)
+      assert output =~ "(a DISK_PREALLOC_BYTES of 1048576 may be less than one copy received"
+    end
+
+    test "with node 3 frozen, only the two other nodes are counted", ctx do
+      # 4 topics, so the two nodes hold 8 copies with room left; node 3's are not counted
+      stalled = [{"REAL_DISK", "1"}, {"RFS", "3"}, {"STALL_SECONDS", "1"}, {"DUR", "2"}]
+      assert {output, 0} = run_script(ctx, [{"STUB_PREALLOCATED", "4"} | stalled])
+      assert output =~ "8 preallocated segments (at least 8 expected; malachi3, frozen in the window, not counted)"
+      assert output =~ "(at least #{8 * @step} expected)"
+
+      assert {output, 1} = run_script(ctx, [{"STUB_PREALLOCATED", "3"} | stalled])
+      assert output =~ "6 preallocated segments (at least 8 expected; malachi3"
+      assert output =~ "4 topics x 2 copies is 8 segments"
+    end
+
+    test "when the preallocated segments cannot be counted", ctx do
+      assert {output, 1} = run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "1"}, {"STUB_PREALLOCATED", "none"}])
+      assert output =~ "0 preallocated segments (at least 4 expected)"
+    end
+
+    test "counted on the store's own files: preallocated ones, not grown, empty or sealed ones", ctx do
+      segments = Path.join(ctx.root, "segments")
+      record = %Record{value: "v", key: "k", timestamp: 0, headers: []}
+
+      written = fn name, opts ->
+        {:ok, store} = ElixirStore.open(Path.join(segments, name), "segment-0", opts)
+        {:ok, store, 0, 0} = ElixirStore.append(store, [record])
+        {:ok, store} = ElixirStore.sync(store)
+        store
+      end
+
+      for name <- ["a", "b"], do: written.(name, prealloc_bytes: @prealloc)
+      written.("grown", prealloc_bytes: 0)
+      {:ok, _empty} = ElixirStore.open(Path.join(segments, "empty"), "segment-0", prealloc_bytes: @prealloc)
+      {:ok, _sealed} = ElixirStore.seal(written.("sealed", prealloc_bytes: @prealloc))
+
+      # What the byte floor rests on: the first flush makes a whole step.
+      assert File.stat!(Path.join([segments, "a", "segment-0.log"])).size >= @step
+
+      assert {output, 0} =
+               run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "1"}, {"STUB_SEGMENTS", segments}])
+
+      # two on each of the three nodes
+      assert output =~ " 6 preallocated segments (at least 4 expected)"
     end
 
     test "a node whose du prints nothing counts as zero bytes", ctx do
@@ -500,7 +594,7 @@ defmodule DockerClusterTest do
       assert {output, 0} = run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "3"}])
 
       assert output =~
-               "on disk: #{3 * 1_000_000 * 1024} bytes across the nodes (at least #{4 * 3 * @prealloc} expected)"
+               "on disk: #{3 * 1_000_000 * 1024} bytes across the nodes (at least #{4 * 3 * @step} expected)"
 
       assert Enum.count(exec_commands(ctx), &(&1 == "du")) == 3
     end
@@ -722,6 +816,149 @@ defmodule DockerClusterTest do
     end
   end
 
+  describe "a fixed record count" do
+    test "reaches the generator, and a met count is a clean case", ctx do
+      assert {_output, 0} = run_script(ctx, [{"RFS", "3"}, {"RECORDS", "1000"}, {"OUT", ctx.out}])
+      assert [%{args: args}] = loadtest_runs(ctx)
+      assert args =~ "--records 1000"
+      assert [%{"outcome" => "ok", "loadtest" => %{"target_reached" => true}}] = cases(ctx)
+    end
+
+    test "is not passed unless asked for", ctx do
+      assert {_output, 0} = run_script(ctx, [{"RFS", "3"}])
+      refute Enum.any?(loadtest_runs(ctx), &(&1.args =~ "--records"))
+    end
+
+    test "a count not met within DUR fails the case", ctx do
+      env = [{"RFS", "3"}, {"RECORDS", "1000"}, {"STUB_LOADTEST", "short"}, {"OUT", ctx.out}]
+      assert {output, 1} = run_script(ctx, env)
+      assert output =~ "only 400 of the 1000 records asked for were acknowledged within 1s"
+      assert [%{"outcome" => "record count not reached"}] = cases(ctx)
+    end
+  end
+
+  describe "the distribution buffers" do
+    @probed [{"RFS", "3"}, {"DIST_PROBE", "1"}, {"ARM", "8m"}]
+
+    # The scrapes as a server without this module's metrics gives them.
+    defp drop_metrics(ctx, file) do
+      path = Path.join(ctx.stubs, file)
+      kept = path |> File.read!() |> String.split("\n") |> Enum.reject(&(&1 =~ "malachi_dist_bu"))
+      File.write!(path, Enum.join(kept, "\n"))
+    end
+
+    defp add_metrics(ctx, file, busy, skipped, held) do
+      drop_metrics(ctx, file)
+
+      File.write!(
+        Path.join(ctx.stubs, file),
+        """
+        malachi_dist_buffer_busy_limit_bytes 1048576
+        malachi_dist_busy_total{peer="a",sender="broker"} #{busy}
+        malachi_dist_busy_total{peer="b",sender="other"} 1
+        malachi_replication_pushes_refused_total{peer="a",outcome="skipped"} #{skipped}
+        malachi_replication_pushes_refused_total{peer="a",outcome="held"} #{held}
+        """,
+        [:append]
+      )
+    end
+
+    test "are recorded per node, over the window alone", ctx do
+      add_metrics(ctx, "before.prom", 10, 100, 5)
+      add_metrics(ctx, "after.prom", 14, 130, 7)
+      assert {output, 0} = run_script(ctx, [{"OUT", ctx.out} | @probed])
+      assert [%{"outcome" => "ok", "arm" => "8m", "stall_seconds" => nil, "dist_buffer" => buffer}] = cases(ctx)
+      assert buffer["limit_bytes"] == 1_048_576
+      assert Map.keys(buffer["nodes"]) == ~w(malachi1 malachi2 malachi3)
+
+      for {_node, reading} <- buffer["nodes"] do
+        assert reading == %{
+                 "suspended" => 3,
+                 "dist_busy_total" => 4,
+                 "pushes_skipped" => 30,
+                 "pushes_held" => 2,
+                 "limit_gauge_bytes" => 1_048_576,
+                 "rss_open_kb" => 200_000,
+                 "rss_peak_kb" => 250_000
+               }
+      end
+
+      assert output =~ "malachi2: suspended 3, pushes skipped 30 held 2, memory 200000KB at the opening"
+    end
+
+    test "memory is read from the process of the VM: resident at the opening, then the peak from there", ctx do
+      proc = Path.join(ctx.root, "proc")
+      File.mkdir_p!(proc)
+      File.write!(Path.join(proc, "status"), "Name:\tbeam.smp\nVmHWM:\t  900000 kB\nVmRSS:\t  123456 kB\n")
+      File.write!(Path.join(proc, "clear_refs"), "")
+
+      assert {_output, 0} = run_script(ctx, [{"OUT", ctx.out}, {"STUB_PROC", proc} | @probed])
+      [%{"dist_buffer" => %{"nodes" => nodes}}] = cases(ctx)
+      for {_node, reading} <- nodes, do: assert(%{"rss_open_kb" => 123_456, "rss_peak_kb" => 900_000} = reading)
+      # 5 resets the peak to what is resident now, so the peak read later is the window's alone
+      assert File.read!(Path.join(proc, "clear_refs")) == "5\n"
+
+      # process 1 that is not the VM is no reading, and a case without one fails
+      File.write!(Path.join(proc, "status"), "Name:\ttini\nVmHWM:\t  900000 kB\nVmRSS:\t  123456 kB\n")
+      File.rm!(ctx.out)
+      assert {_output, 1} = run_script(ctx, [{"OUT", ctx.out}, {"STUB_PROC", proc} | @probed])
+
+      [%{"outcome" => "no distribution buffer reading", "dist_buffer" => %{"nodes" => %{"malachi1" => reading}}}] =
+        cases(ctx)
+
+      assert %{"rss_open_kb" => nil, "rss_peak_kb" => nil} = reading
+    end
+
+    test "a build that exports none of it is still read through its VM", ctx do
+      for file <- ~w(before.prom after.prom), do: drop_metrics(ctx, file)
+      assert {output, 0} = run_script(ctx, [{"OUT", ctx.out} | @probed])
+      [%{"dist_buffer" => %{"nodes" => %{"malachi1" => reading}}}] = cases(ctx)
+      assert %{"suspended" => 3, "dist_busy_total" => nil, "limit_gauge_bytes" => nil, "pushes_held" => nil} = reading
+      assert output =~ "suspended 3, pushes skipped n/a held n/a"
+    end
+
+    test "a node that applies another limit fails the case before the load", ctx do
+      env = [{"MALACHI_DIST_BUF_BUSY_LIMIT_KB", "8192"}, {"OUT", ctx.out} | @probed]
+      assert {output, 1} = run_script(ctx, env)
+      assert output =~ "malachi1 applies a busy limit of 1048576 bytes, and 8388608 were asked for"
+      assert loadtest_runs(ctx) == []
+      assert [%{"outcome" => "wrong distribution buffer"}] = cases(ctx)
+    end
+
+    test "a probe without an answer fails the case, with its own words", ctx do
+      assert {output, 1} = run_script(ctx, [{"STUB_PROBE", "none"} | @probed])
+      assert output =~ "the probe gave no answer on malachi1: probe exploded"
+      assert loadtest_runs(ctx) == []
+    end
+
+    test "a reading lost after the load fails the case", ctx do
+      assert {output, 1} = run_script(ctx, [{"STUB_PROBE", "lost"}, {"OUT", ctx.out} | @probed])
+      assert output =~ "a node's distribution buffer reading is missing"
+      assert [%{"outcome" => "no distribution buffer reading", "loadtest" => %{}}] = cases(ctx)
+
+      File.rm!(ctx.out)
+      assert {_output, 1} = run_script(ctx, [{"STUB_MEMORY", "none"}, {"OUT", ctx.out} | @probed])
+      assert [%{"outcome" => "no distribution buffer reading"}] = cases(ctx)
+    end
+
+    test "nothing is probed without being asked", ctx do
+      assert {_output, 0} = run_script(ctx, [{"RFS", "3"}, {"OUT", ctx.out}])
+      assert [%{"dist_buffer" => nil, "arm" => nil}] = cases(ctx)
+      refute Enum.any?(docker_calls(ctx), &(&1.args =~ "dist_probe"))
+    end
+  end
+
+  test "STALL_SECONDS freezes node 3 once the window is open, and lets it go before the readings", ctx do
+    env = [{"RFS", "3"}, {"STALL_SECONDS", "40"}, {"DUR", "55"}, {"DIST_PROBE", "1"}, {"OUT", ctx.out}]
+    assert {_output, 0} = run_script(ctx, env)
+    calls = Enum.map(docker_calls(ctx), & &1.args)
+    at = fn text -> Enum.find_index(calls, &(&1 =~ text)) end
+    assert at.("malachi-measure-window && echo") < at.("pause malachi-cluster-3")
+    assert Enum.filter(calls, &(&1 =~ "pause")) == ["pause malachi-cluster-3", "unpause malachi-cluster-3"]
+    assert at.("unpause malachi-cluster-3") < at.("sh stop malachi1")
+    assert [%{"stall_seconds" => 40, "outcome" => "ok"}] = cases(ctx)
+  end
+
   describe "OUT" do
     test "appends one complete JSON object per case", ctx do
       File.mkdir_p!(Path.dirname(ctx.out))
@@ -800,6 +1037,10 @@ defmodule DockerClusterTest do
       {"MALACHI_USER", nil},
       {"MALACHI_PASS", nil},
       {"SCRAPE_TIMEOUT", nil},
+      {"RECORDS", nil},
+      {"DIST_PROBE", nil},
+      {"STALL_SECONDS", nil},
+      {"MALACHI_DIST_BUF_BUSY_LIMIT_KB", nil},
       {"MALACHI_SEGMENT_FORMAT", nil},
       {"NODE_IMAGE", nil},
       {"VERBATIM_REPLICATION", nil},
@@ -830,7 +1071,9 @@ defmodule DockerClusterTest do
   defp docker_calls(ctx) do
     if File.exists?(ctx.log) do
       for line <- String.split(File.read!(ctx.log), "\n", trim: true) do
-        [args, env] = String.split(line, " || ")
+        # the script sent to a node can hold the separator itself
+        {env, args} = line |> String.split(" || ") |> List.pop_at(-1)
+        args = Enum.join(args, " || ")
 
         env =
           for pair <- String.split(env, " ", trim: true), into: %{} do
@@ -880,7 +1123,7 @@ defmodule DockerClusterTest do
 
   # Answers from STUB_FSTYPE (a filesystem, or `none` for an unreadable mount), STUB_DF_KB and STUB_DU_KB
   # (kilobytes, or `none` for no output), STUB_HEALTHY (healthy node count), STUB_LOADTEST (json, errors,
-  # garbage, none, hang), STUB_MARKER (yes, or no for a window that never opens), STUB_LABEL (fail) and
+  # short, garbage, none, hang), STUB_MARKER (yes, or no for a window that never opens), STUB_LABEL (fail) and
   # STUB_REAL_MIX (1 sends the label to the real task), STUB_WGET (ok, or `<behavior>:<node number>` with
   # login403, down or scrape429 for that node) and STUB_FLUSH (canned, real to run the real flush-window
   # task on the scrapes, fail).
@@ -914,7 +1157,8 @@ defmodule DockerClusterTest do
       ps)
         for i in $(seq 1 "${STUB_HEALTHY:-3}"); do echo "malachi-cluster-$i"; done ;;
       stats) echo "malachi-cluster-1 150.00%" ;;
-      build | up | down | logs | rm) : ;;
+      build | up | down | logs | rm | pause | unpause) : ;;
+      image) [ "${STUB_IMAGE:-}" != missing ] ;;
       exec)
         # `compose exec -T <service> <cmd>` puts the command fourth, and so does the scrape's
         # `exec -i <container> <cmd>`; the sampler's plain `exec <container> sh -c ...` puts it third.
@@ -984,6 +1228,38 @@ defmodule DockerClusterTest do
             [ "${STUB_DU_KB:-}" = none ] && exit 0
             echo "${STUB_DU_KB:-1000000} /data/malachi_log" ;;
           sh)
+            # The probe of a node's distribution buffers, whose suspensions are one in the window's first second
+            # and more outside it, and the node's memory. STUB_PROBE: none, or lost after the load.
+            case "$*" in
+              *dist_probe*)
+                cat > /dev/null
+                [ "${STUB_PROBE:-}" = none ] && { echo "probe exploded" >&2; exit 1; }
+                if [[ "$*" == *" start "* ]]; then
+                  echo 'DIST_PROBE {"limit_bytes":1048576}'
+                else
+                  [ "${STUB_PROBE:-}" = lost ] && { echo "probe exploded" >&2; exit 1; }
+                  echo "DIST_PROBE {\"busy\":{\"100\":50,\"$(cat "$stubs/opened")\":3,\"99999999999\":7}}"
+                fi
+                exit 0 ;;
+              *clear_refs*)
+                # The memory reading: the script's own, against the fake process files in STUB_PROC, or canned.
+                if [ "$7" = open ]; then
+                  date +%s > "$stubs/opened"
+                  echo opened >> "$stubs/openings"
+                fi
+                [ "${STUB_MEMORY:-}" = none ] && exit 1
+                [ -n "${STUB_PROC:-}" ] && exec sh -c "${5//"/proc/1"/$STUB_PROC}" sh "$7" "$8"
+                if [ "$7" = open ]; then echo 200000; else echo 250000; fi
+                exit 0 ;;
+            esac
+            # The count of preallocated segments: STUB_PREALLOCATED files on each node, `none` for no answer,
+            # or what the script's own command finds in STUB_SEGMENTS.
+            if [[ "$*" == *"tail -c 16"* ]]; then
+              [ -n "${STUB_SEGMENTS:-}" ] && exec sh -c "$6" sh "$STUB_SEGMENTS"
+              [ "${STUB_PREALLOCATED:-}" = none ] && exit 1
+              echo "${STUB_PREALLOCATED:-64}"
+              exit 0
+            fi
             [ "${STUB_MARKER:-yes}" = yes ] && echo yes
             exit 0 ;;
           *) echo "stub docker: unexpected exec $*" >&2; exit 97 ;;
@@ -1026,9 +1302,19 @@ defmodule DockerClusterTest do
           exit 0
         fi
 
+        # A real window lasts seconds, so the three readings that open it are over long before the generator. Here it
+        # lasts no time at all: waiting for them keeps the window from closing in an earlier second than they ran.
+        if [ "${DIST_PROBE:-0}" = 1 ]; then
+          for _ in $(seq 100); do
+            [ "$(wc -l < "$stubs/openings" 2> /dev/null || echo 0)" -ge 3 ] && break
+            "$REAL_SLEEP" 0.05
+          done
+          rm -f "$stubs/openings"
+        fi
         echo "starting the generator"
         case "${STUB_LOADTEST:-json}" in
-          json) echo "{\"records_per_s\":1000,\"batch\":$batch,\"latency_ms\":{\"p50\":1.5,\"p99\":9.5},\"errors\":0,\"dropped\":0,\"overloaded\":0}" ;;
+          json) echo "{\"target_reached\":true,\"records_per_s\":1000,\"batch\":$batch,\"latency_ms\":{\"p50\":1.5,\"p99\":9.5},\"errors\":0,\"dropped\":0,\"overloaded\":0}" ;;
+          short) echo "{\"records\":400,\"target_reached\":false,\"records_per_s\":1000,\"latency_ms\":{\"p50\":1.5,\"p99\":9.5},\"errors\":0,\"dropped\":0,\"overloaded\":0}" ;;
           errors) echo "{\"records_per_s\":1000,\"batch\":$batch,\"latency_ms\":{\"p50\":1.5,\"p99\":9.5},\"errors\":7,\"dropped\":0,\"overloaded\":0}" ;;
           garbage) echo "{not json" ;;
           none) echo "generator exploded" >&2; exit 1 ;;

@@ -6,7 +6,7 @@ defmodule Malachi.Test.StreamStub do
   Authentication and topic creation succeed. `cluster_state` says the stream keys are served by the stub
   itself, `topic_routes` gives the routes set with `set_routes/3` (one range, 0, until then), an
   `open_stream` opens the next stream id, and every `append` is acknowledged unless `set_appends/2`
-  says otherwise. `overrides`, given at start and changed with `set_override/3`, replace the answer to a
+  says otherwise (left unanswered, or acknowledged late after the first few). `overrides`, given at start and changed with `set_override/3`, replace the answer to a
   key: `:close` (the connection), `:silent` (no answer), `{:error, reason}`, or for `cluster_state`
   `:streams_off` (the answer of a node of a release that served the stream keys only behind the
   `producer_streams` flag, with it off), or for an append
@@ -49,6 +49,7 @@ defmodule Malachi.Test.StreamStub do
           served: 1,
           refused: 0,
           appends: :ack,
+          delayer: nil,
           next_stream: 1,
           consumes: [],
           fetched: 0,
@@ -69,6 +70,7 @@ defmodule Malachi.Test.StreamStub do
   @spec stop(t()) :: :ok
   def stop(%__MODULE__{} = stub) do
     :gen_tcp.close(stub.listen)
+    if delayer = Agent.get(stub.state, & &1.delayer), do: Process.exit(delayer, :kill)
     Agent.stop(stub.state)
   end
 
@@ -91,10 +93,28 @@ defmodule Malachi.Test.StreamStub do
   def set_override(%__MODULE__{state: state}, api_key, reply),
     do: Agent.update(state, &%{&1 | overrides: Map.put(&1.overrides, api_key, reply)})
 
-  @doc "Whether appends are acknowledged (`:ack`) or left unanswered (`:silent`) from now on."
-  @spec set_appends(t(), :ack | :silent) :: :ok
+  @doc """
+  Whether appends are acknowledged (`:ack`), left unanswered (`:silent`), or, with `{:late_after, n, ms}`,
+  acknowledged at once up to the `n`th the stub took and `ms` milliseconds late from there on, in the order taken.
+  """
+  @spec set_appends(t(), :ack | :silent | {:late_after, non_neg_integer(), pos_integer()}) :: :ok
   def set_appends(%__MODULE__{state: state}, mode) when mode in [:ack, :silent],
     do: Agent.update(state, &%{&1 | appends: mode})
+
+  def set_appends(%__MODULE__{state: state}, {:late_after, n, ms} = mode)
+      when is_integer(n) and n >= 0 and is_integer(ms) and ms > 0 do
+    Agent.update(state, fn s -> %{s | appends: mode, delayer: s.delayer || spawn(&delay_loop/0)} end)
+  end
+
+  # One process sends every late acknowledgement, so they leave in the order the appends came.
+  defp delay_loop do
+    receive do
+      {:send, sock, frame, due} ->
+        Process.sleep(max(0, due - System.monotonic_time(:millisecond)))
+        :gen_tcp.send(sock, frame)
+        delay_loop()
+    end
+  end
 
   @doc "How many appends were answered as refused (`{:refuse_append, reason}`)."
   @spec refused(t()) :: non_neg_integer()
@@ -309,7 +329,12 @@ defmodule Malachi.Test.StreamStub do
     {stream_id, seq, batch} = Wire.decode_append_req(payload)
     {:ok, entries} = Batch.decode(batch, max_inflated_bytes: 16_777_216)
     values = Enum.map(entries, fn {record, _tombstone} -> record.value end)
-    mode = Agent.get_and_update(stub.state, &{&1.appends, %{&1 | taken: [{stream_id, seq, values} | &1.taken]}})
+
+    {mode, taken, delayer} =
+      Agent.get_and_update(stub.state, fn s ->
+        taken = [{stream_id, seq, values} | s.taken]
+        {{s.appends, length(taken), s.delayer}, %{s | taken: taken}}
+      end)
 
     errors =
       case reply do
@@ -321,16 +346,21 @@ defmodule Malachi.Test.StreamStub do
           []
       end
 
-    if mode == :ack do
-      ack = %{
-        stream_id: stream_id,
-        acked_sequence: seq + 1,
-        window_appends: 64,
-        window_bytes: 16_777_216,
-        errors: errors
-      }
+    ack = %{
+      stream_id: stream_id,
+      acked_sequence: seq + 1,
+      window_appends: 64,
+      window_bytes: 16_777_216,
+      errors: errors
+    }
 
-      :gen_tcp.send(sock, ok_body(corr, IO.iodata_to_binary(Wire.encode_push(:append_ack, ack))))
+    frame = ok_body(corr, IO.iodata_to_binary(Wire.encode_push(:append_ack, ack)))
+
+    case mode do
+      :ack -> :gen_tcp.send(sock, frame)
+      :silent -> :ok
+      {:late_after, n, _ms} when taken <= n -> :gen_tcp.send(sock, frame)
+      {:late_after, _n, ms} -> send(delayer, {:send, sock, frame, System.monotonic_time(:millisecond) + ms})
     end
   end
 

@@ -14,18 +14,19 @@
 #   there, which is what keeps runs comparable to each other; it is NOT the durable path.
 # - REAL_DISK=1: data on each node's named volume /data, preallocation at DISK_PREALLOC_BYTES (64MB,
 #   the production default). The durable path, paid in full. A case fails unless /data is a real
-#   filesystem (not tmpfs) and the preallocated bytes are on it afterward: the store falls back to an
+#   filesystem (not tmpfs) and the preallocation is on it afterward: the store falls back to an
 #   unpreallocated segment when preallocation fails (ENOSPC, say), which would otherwise measure the
-#   wrong path without a word.
+#   wrong path without a word. The store makes a segment's room in steps (PREALLOC_STEP_BYTES), so what a
+#   case must leave is one step per segment copy, and one segment file per copy that still ends in the zeros
+#   of its unwritten room, which a segment that fell back never has.
 # Comparing the two takes two invocations per repetition, with the order rotating by repetition (tmpfs
 # then disk, disk then tmpfs, ...), so the spread between repetitions of one mode is the noise floor a
 # difference has to clear and no position effect lands on the same mode every time.
 #
 # Every segment is created before the measured window: each topic starts with one range whose segment
-# opens on its first produce, and on a real disk that open writes the whole preallocation (about 249ms
-# for 64MB, benchmark/README.md). `--prepopulate $BATCH` sends one batch per topic during setup, so those
-# stalls land there and not in the warmup or the window. Both modes pass it, so the modes differ only in
-# where the data lives.
+# opens on its first produce, and on a real disk that produce writes the first step of its preallocation. `--prepopulate $BATCH` sends one batch per topic during setup, so those
+# stalls land there and not in the warmup or the window (the steps after the first land wherever a segment
+# reaches them). Both modes pass it, so the modes differ only in where the data lives.
 #
 # Per-flush latency, the most direct cost of the durable path, is read from each node's own /metrics: a
 # scrape when the generator's window opens and one when the generator exits, subtracted and added up
@@ -62,11 +63,27 @@
 #   SETTLE_S             that wait in seconds (default 60; a node learns of a flag within about 30)
 #   ARM                  a name for the case, recorded with it
 #   DISK_PREALLOC_BYTES  preallocation in disk mode, 1..67108864 (the broker clamps it to the 64MB
-#                        segment size, and the disk check relies on that bound)
+#                        segment size, and the disk check relies on that bound). The check looks for room still
+#                        unwritten at the end of every copy, so a value below what one copy receives in a case fails it
 #   CASE_TIMEOUT         seconds one load generator run may take, setup included (default 300); a run
 #                        that exceeds it is killed, reported as a timeout, and the next case still runs
 #   SCRAPE_TIMEOUT       seconds one dashboard request inside a node may take, docker exec included
 #                        (default 10); one that exceeds it leaves that node's flush window out, with why
+#   RECORDS              when set, the measured window ends once this many records were acknowledged in it, and DUR is
+#                        the longest it may take: a case that runs out of time first fails. The CPU snapshot is then
+#                        taken as soon as the window opens, since its middle is not known in advance.
+#   MALACHI_DIST_BUF_BUSY_LIMIT_KB  the distribution buffer busy limit of the nodes (scripts/cluster_dist_lib.sh)
+#   DIST_PROBE           1 reads each node's distribution buffers from outside Malachi, so a build without the metrics
+#                        answers too (benchmark/support/dist_probe.exs): the case fails unless every VM applies the
+#                        limit asked for, and records per node the processes suspended in the window, the pushes
+#                        replication had refused (null from a server that does not count them), and the resident
+#                        memory at its opening and at its peak
+#   STALL_SECONDS        when set, node 3 is frozen (`docker pause`) for that long as soon as the window opens: a peer
+#                        that stops reading without closing its connections. Keep it under 45, the shortest time the
+#                        distribution takes to give up on a silent peer. RF 3 only. The disk check then counts the two
+#                        other nodes alone: the cluster seals the segments node 3 led, trims their copies and opens
+#                        their successors on the two others, so node 3 may hold no copy with room left
+#   ARM                  a name for the case in OUT, for a caller that compares several
 #   OUT                  when set, one JSON object per case is APPENDED to this file (JSON lines)
 #
 # Usage: benchmark/docker-cluster.sh
@@ -109,6 +126,8 @@ REAL_DISK="${REAL_DISK-0}"
 # clamps the setting to the segment size, 64MB unless MALACHI_SEGMENT_MAX_BYTES says otherwise.
 MAX_PREALLOC_BYTES=67108864
 DISK_PREALLOC_BYTES="${DISK_PREALLOC_BYTES:-$MAX_PREALLOC_BYTES}"
+# How much room the store makes at a time: `@default_prealloc_step_bytes` in lib/malachi/storage/elixir_store.ex.
+PREALLOC_STEP_BYTES=4194304
 CASE_TIMEOUT="${CASE_TIMEOUT:-300}"
 export MALACHI_SEGMENT_FORMAT="${MALACHI_SEGMENT_FORMAT:-record}"
 NODE_IMAGE="${NODE_IMAGE:-}"
@@ -118,6 +137,10 @@ ARM="${ARM:-}"
 # Seconds one dashboard request inside a node may take, the docker exec included. wget's -T and nc's -w end
 # a request a node stops answering; this ends a docker exec that never returns, which neither of them can.
 SCRAPE_TIMEOUT="${SCRAPE_TIMEOUT:-10}"
+RECORDS="${RECORDS:-}"
+DIST_PROBE="${DIST_PROBE:-0}"
+STALL_SECONDS="${STALL_SECONDS:-}"
+ARM="${ARM:-}"
 OUT="${OUT:-}"
 MALACHI_USER="${MALACHI_USER:-admin}"
 MALACHI_PASS="${MALACHI_PASS:-admin123}"
@@ -126,6 +149,22 @@ export SRV_CPUSET="${SRV_CPUSET:-4,5,6,7}" LT_CPUSET="${LT_CPUSET:-0,1,2,3}"
 for knob in DUR WARM CONNS BATCH RSIZE TOPICS CASE_TIMEOUT SCRAPE_TIMEOUT SETTLE_S DISK_PREALLOC_BYTES; do
   require_positive "$knob" "${!knob}"
 done
+for knob in RECORDS STALL_SECONDS; do
+  [ -z "${!knob}" ] || require_positive "$knob" "${!knob}"
+done
+if [ -n "$STALL_SECONDS" ] && { [ "$STALL_SECONDS" -ge 45 ] || [ "$STALL_SECONDS" -ge "$DUR" ]; }; then
+  usage_error "STALL_SECONDS must be under 45 and under DUR ($DUR), got $STALL_SECONDS"
+fi
+if [ -n "$STALL_SECONDS" ] && [ "$RFS" != 3 ]; then
+  usage_error "STALL_SECONDS freezes one node of three, so it needs RFS=3, got RFS='$RFS'"
+fi
+case "$DIST_PROBE" in
+  0 | 1) ;;
+  *) usage_error "DIST_PROBE must be 0 or 1, got '$DIST_PROBE'" ;;
+esac
+case "$ARM" in
+  *[!A-Za-z0-9._-]*) usage_error "ARM may hold letters, digits, dots, dashes and underscores only, got '$ARM'" ;;
+esac
 [ -n "${RFS// /}" ] || usage_error "RFS is empty"
 for rf in $RFS; do
   case "$rf" in
@@ -336,6 +375,97 @@ describe_flush() {
     end' <<< "$1"
 }
 
+# --- the nodes' distribution buffers (DIST_PROBE=1) ---
+
+# Runs benchmark/support/dist_probe.exs inside a node and prints its answer, or nothing with its stderr kept. The
+# probe's own VM inherits the node's distribution options, so it connects over the same transport.
+dist_probe() { # dist_probe <start|stop> <node>
+  # shellcheck disable=SC2016  # expanded by the shell inside the node, whose environment holds the cookie
+  timeout 60 docker exec -i "$(SCRAPE_NODE="$2" node_container)" sh -c '
+    cat > /tmp/dist_probe.exs &&
+      exec elixir --hidden --sname "dist_probe_$1" --cookie "$MALACHI_COOKIE" /tmp/dist_probe.exs "$1" "malachi@$2"
+  ' sh "$1" "$2" < benchmark/support/dist_probe.exs 2> "$WORK/probe-$2.err" | sed -n 's/^DIST_PROBE //p'
+}
+
+# Starts the probe on every node and checks the limit each VM applies. Prints why the case cannot run, if it cannot.
+dist_probe_start() {
+  local node limit expected=$((${MALACHI_DIST_BUF_BUSY_LIMIT_KB:-$CLUSTER_DIST_BUF_DEFAULT_KB} * 1024))
+  rm -f "$WORK"/window.* "$WORK"/rss-*
+  for node in $NODES; do
+    limit="$(dist_probe start "$node" | jq -r '.limit_bytes' 2> /dev/null)"
+    if [ -z "$limit" ]; then
+      echo "the probe gave no answer on $node: $(tail -1 "$WORK/probe-$node.err")"
+      return 1
+    fi
+    if [ "$limit" != "$expected" ]; then
+      echo "$node applies a busy limit of $limit bytes, and $expected were asked for"
+      return 1
+    fi
+  done
+}
+
+# The resident memory of a node's VM, in KB, from the container's first process: what it is now, its peak from here
+# on reset, or that peak. The peak of a whole run would be the one of the node's start, which compiles and loads.
+# Page cache is not in it, unlike the container's own memory figure. Nothing when process 1 is not the VM.
+node_memory() { # node_memory <open|peak> <node>
+  # shellcheck disable=SC2016  # expanded by the shell inside the node
+  docker exec "$(SCRAPE_NODE="$2" node_container)" sh -c '
+    grep -q "^Name:.*beam" /proc/1/status || exit 1
+    if [ "$1" = open ]; then
+      awk "/^VmRSS:/ { print \$2 }" /proc/1/status && echo 5 > /proc/1/clear_refs
+    else
+      awk "/^VmHWM:/ { print \$2 }" /proc/1/status
+    fi' sh "$1" "$2" 2> /dev/null
+}
+
+# The sum of a metric's samples in a Prometheus exposition, over the ones whose labels hold $3; null without one.
+prom_sum() { # prom_sum <file> <metric> [<label pair>]
+  [ -s "$1" ] || { echo null; return; }
+  awk -v metric="$2" -v label="${3:-}" '
+    { name = $1; sub(/\{.*/, "", name) }
+    name == metric && (label == "" || index($1, label)) { sum += $2; found = 1 }
+    END { if (found) printf "%.0f\n", sum; else print "null" }' "$1"
+}
+
+# Seconds are whole, so the window is read from the second it opened in to the one it closed in.
+dist_buffer_result() {
+  local node busy rss_open rss_peak before after input='{}' opened closed
+  opened="$(cat "$WORK/window.opened" 2> /dev/null)"
+  closed="$(cat "$WORK/window.closed" 2> /dev/null)"
+  for node in $NODES; do
+    before="$WORK/flush-$node.before.prom"
+    after="$WORK/flush-$node.after.prom"
+    busy="$(dist_probe stop "$node" | jq -c --argjson from "${opened:-null}" --argjson to "${closed:-null}" '
+      if $from == null or $to == null then null
+      else [.busy | to_entries[] | select((.key | tonumber) >= $from and (.key | tonumber) <= $to) | .value] | add // 0
+      end' 2> /dev/null)"
+    rss_open="$(cat "$WORK/rss-$node" 2> /dev/null)"
+    rss_peak="$(node_memory peak "$node")"
+    input="$(jq -c --arg n "$node" --argjson busy "${busy:-null}" \
+      --argjson open "${rss_open:-null}" --argjson peak "${rss_peak:-null}" \
+      --argjson gauge "$(prom_sum "$after" malachi_dist_buffer_busy_limit_bytes)" \
+      --argjson metric_before "$(prom_sum "$before" malachi_dist_busy_total)" \
+      --argjson metric_after "$(prom_sum "$after" malachi_dist_busy_total)" \
+      --argjson skipped_before "$(prom_sum "$before" malachi_replication_pushes_refused_total 'outcome="skipped"')" \
+      --argjson skipped_after "$(prom_sum "$after" malachi_replication_pushes_refused_total 'outcome="skipped"')" \
+      --argjson held_before "$(prom_sum "$before" malachi_replication_pushes_refused_total 'outcome="held"')" \
+      --argjson held_after "$(prom_sum "$after" malachi_replication_pushes_refused_total 'outcome="held"')" '
+      def over($a; $b): if $a == null or $b == null then null else $b - $a end;
+      . + {($n): {suspended: $busy, dist_busy_total: over($metric_before; $metric_after),
+        pushes_skipped: over($skipped_before; $skipped_after), pushes_held: over($held_before; $held_after),
+        limit_gauge_bytes: $gauge, rss_open_kb: $open, rss_peak_kb: $peak}}' <<< "$input")"
+  done
+  jq -c --argjson kb "${MALACHI_DIST_BUF_BUSY_LIMIT_KB:-$CLUSTER_DIST_BUF_DEFAULT_KB}" '{limit_bytes: ($kb * 1024), nodes: .}' <<< "$input"
+}
+
+# One console line per node.
+describe_dist_buffer() {
+  jq -r '.nodes | to_entries[] | .key as $n | .value
+    | def n: if . == null then "n/a" else tostring end;
+      "     \($n): suspended \(.suspended | n), pushes skipped \(.pushes_skipped | n) held \(.pushes_held | n), "
+      + "memory \(.rss_open_kb | n)KB at the opening, \(.rss_peak_kb | n)KB at the peak"' <<< "$1"
+}
+
 # --- where the numbers come from ---
 
 # The disk under a mounted filesystem, from its MAJ:MIN: the partition's parent when there is one.
@@ -371,6 +501,7 @@ BACKING="$(describe_docker_root "$DOCKER_ROOT")"
 
 echo "Building images (first run compiles all deps; slow)..."
 if [ -n "$NODE_IMAGE" ]; then
+  docker image inspect "$NODE_IMAGE" > /dev/null 2>&1 || usage_error "there is no image $NODE_IMAGE; build it first"
   # The override the upgrade drill gives each node its image with.
   COMPOSE="$COMPOSE -f docker-compose.upgrade.yml"
   export UPGRADE_IMAGE_1="$NODE_IMAGE" UPGRADE_IMAGE_2="$NODE_IMAGE" UPGRADE_IMAGE_3="$NODE_IMAGE"
@@ -435,9 +566,25 @@ node_mount() {
     END { if (fs == "") exit 1; print fs, opts }' /proc/self/mounts 2> /dev/null
 }
 
-# Bytes the case needs on the host disk: every topic's segment on every replica, fully preallocated.
+# Bytes the case may take on the host disk: every topic's segment on every replica, fully preallocated.
 # The three volumes share that disk, so the total is what matters.
 needed_bytes() { echo $((TOPICS * $1 * MALACHI_SEGMENT_PREALLOC_BYTES)); }
+
+# Bytes the case leaves on it at least: the first step of every copy, which its first flush makes.
+first_step_bytes() {
+  local step=$((MALACHI_SEGMENT_PREALLOC_BYTES < PREALLOC_STEP_BYTES ? MALACHI_SEGMENT_PREALLOC_BYTES : PREALLOC_STEP_BYTES))
+  echo $((TOPICS * $1 * step))
+}
+
+# How many segment files on a node end in zeros: room made and not written yet. An empty file made none.
+# shellcheck disable=SC2016  # expanded by the shell inside the node
+PREALLOCATED_FILES='
+  n=0
+  for file in $(find "$1" -type f -name "*.log"); do
+    [ -s "$file" ] && [ "$(tail -c 16 "$file" | tr -d "\\000" | wc -c)" -eq 0 ] && n=$((n + 1))
+  done
+  echo "$n"'
+preallocated_files() { RF="$1" $COMPOSE exec -T "$2" sh -c "$PREALLOCATED_FILES" sh "$MALACHI_DATA_ROOT/malachi_log" 2> /dev/null; }
 
 # Snapshots CPU% of every container around the middle of the measured window, into $WORK/stats.txt. The
 # window opens when the generator creates MEASURE_MARKER in its container, which is polled until then,
@@ -454,8 +601,20 @@ needed_bytes() { echo $((TOPICS * $1 * MALACHI_SEGMENT_PREALLOC_BYTES)); }
 sample_cpu() {
   until [ -e "$WORK/run.done" ]; do
     if [ "$(docker exec "$LOADTEST_CONTAINER" sh -c "test -e $MEASURE_MARKER && echo yes" 2> /dev/null)" = yes ]; then
+      if [ "$DIST_PROBE" = 1 ]; then
+        date +%s > "$WORK/window.opened"
+        for node in $NODES; do node_memory open "$node" > "$WORK/rss-$node"; done
+      fi
       flush_open
-      sleep "$((DUR > 2 ? (DUR - 2) / 2 : 0))"
+      if [ -n "$STALL_SECONDS" ]; then
+        # shellcheck disable=SC2086  # a list of pids
+        wait $FLUSH_OPENERS
+        docker pause malachi-cluster-3 > /dev/null
+        sleep "$STALL_SECONDS"
+        docker unpause malachi-cluster-3 > /dev/null
+        return
+      fi
+      [ -n "$RECORDS" ] || sleep "$((DUR > 2 ? (DUR - 2) / 2 : 0))"
       docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}' > "$WORK/stats.txt" 2> /dev/null
       # shellcheck disable=SC2086  # a list of pids
       wait $FLUSH_OPENERS
@@ -492,12 +651,14 @@ record_case() {
     --argjson du_bytes "$du_bytes" --argjson nodes "$MOUNTS_JSON" --arg host "$HOST" \
     --arg docker "$DOCKER_DESC" --arg docker_root_backing "$BACKING" --argjson smoke "$SMOKE" \
     --arg mid_window_cpu "$cpu" --argjson loadtest "$loadtest" --argjson flush "$flush" --arg dist "$DIST" \
-    --arg arm "$ARM" --arg segment_format "$MALACHI_SEGMENT_FORMAT" --arg verbatim "$VERBATIM_REPLICATION" \
+    --arg arm "$ARM" --argjson stall "${STALL_SECONDS:-null}" --argjson dist_buffer "$DIST_BUFFER_JSON" \
+    --arg segment_format "$MALACHI_SEGMENT_FORMAT" --arg verbatim "$VERBATIM_REPLICATION" \
     '{data_mode: $data_mode, dist: $dist, rf: $rf, regime_label: $regime_label, outcome: $outcome,
       prealloc_bytes: $prealloc_bytes, du_bytes: $du_bytes, nodes: $nodes, host: $host, docker: $docker,
       docker_root_backing: $docker_root_backing, smoke_test: ($smoke == 1),
       mid_window_cpu: (if $mid_window_cpu == "" then null else $mid_window_cpu end), loadtest: $loadtest,
-      flush: $flush, arm: (if $arm == "" then null else $arm end), segment_format: $segment_format,
+      flush: $flush, arm: (if $arm == "" then null else $arm end), stall_seconds: $stall,
+      dist_buffer: $dist_buffer, segment_format: $segment_format,
       verbatim_replication: (if $verbatim == "" then null else $verbatim == "1" end)}' \
     >> "$OUT"
 }
@@ -522,6 +683,7 @@ for rf in $RFS; do
   teardown "$rf"
   RF="$rf" $COMPOSE up -d --force-recreate malachi1 malachi2 malachi3 > "$WORK/up.log" 2>&1
   MOUNTS_JSON='{}'
+  DIST_BUFFER_JSON=null
 
   if ! wait_healthy; then
     echo "  cluster did not converge to healthy (RF=$rf); node 1 log tail:"
@@ -570,6 +732,10 @@ for rf in $RFS; do
     fail_case "$rf" "flag not on" "$settle_error"
     continue
   fi
+  if [ "$DIST_PROBE" = 1 ] && ! probe_error="$(dist_probe_start)"; then
+    fail_case "$rf" "wrong distribution buffer" "$probe_error"
+    continue
+  fi
 
   flush_login
 
@@ -586,12 +752,14 @@ for rf in $RFS; do
     --host malachi1,malachi2,malachi3 --scenario produce \
     --connections "$CONNS" --batch "$BATCH" --topics "$TOPICS" --prepopulate "$BATCH" \
     --duration "$DUR" --warmup "$WARM" --record-size "$RSIZE" --measure-marker "$MEASURE_MARKER" --json \
-    ${payload_args[@]+"${payload_args[@]}"} > "$WORK/loadtest.out" 2> "$WORK/loadtest-rf$rf.err"
+    ${RECORDS:+--records "$RECORDS"} ${payload_args[@]+"${payload_args[@]}"} > "$WORK/loadtest.out" 2> "$WORK/loadtest-rf$rf.err"
   status=$?
+  date +%s > "$WORK/window.closed"
   touch "$WORK/run.done"
   wait "$stats_pid" 2> /dev/null
   # Right away, while the nodes still hold the window's flushes and nothing else has run.
   flush_close
+  [ "$DIST_PROBE" = 0 ] || DIST_BUFFER_JSON="$(dist_buffer_result)"
   cpu=""
   [ -s "$WORK/stats.txt" ] && cpu="$(tr '\n' ' ' < "$WORK/stats.txt" | sed 's/ $//')"
 
@@ -623,21 +791,45 @@ for rf in $RFS; do
     outcome="ok with errors"
   fi
   printf "%-4s | %10s %8s %8s %8s %8s\n" "$rf" "$recs" "$p50" "$p99" "$drop" "$over"
+  if [ -n "$RECORDS" ] && [ "$(jq -r '.target_reached' <<< "$json")" != true ]; then
+    echo "     only $(jq -r '.records' <<< "$json") of the $RECORDS records asked for were acknowledged within ${DUR}s"
+    outcome="record count not reached"
+    FAILED=1
+  fi
+  if [ "$DIST_PROBE" = 1 ]; then
+    describe_dist_buffer "$DIST_BUFFER_JSON"
+    if ! jq -e '[.nodes[] | .suspended, .rss_open_kb, .rss_peak_kb] | all(. != null)' > /dev/null <<< "$DIST_BUFFER_JSON"; then
+      echo "     a node's distribution buffer reading is missing; the probe's last words: $(tail -qn 1 "$WORK"/probe-*.err | tr '\n' ' ')"
+      outcome="no distribution buffer reading"
+      FAILED=1
+    fi
+  fi
   echo "     regime: ${LABELS[$rf]}"
   [ -n "$cpu" ] && echo "     mid-window CPU: $cpu"
 
   du_bytes=null
   if [ "$DATA_MODE" = disk ]; then
     du_kb=0
-    for node in $NODES; do
+    preallocated=0
+    # The nodes whose copies the check counts, and how many copies of each topic they hold together
+    checked_nodes="$NODES" copies_per_topic="$rf" left_out=""
+    if [ -n "$STALL_SECONDS" ]; then
+      checked_nodes="malachi1 malachi2" copies_per_topic=2 left_out="; malachi3, frozen in the window, not counted"
+    fi
+    for node in $checked_nodes; do
       kb="$(RF="$rf" $COMPOSE exec -T "$node" du -sk "$MALACHI_DATA_ROOT/malachi_log" 2> /dev/null | awk '{ print $1 }')"
       du_kb=$((du_kb + ${kb:-0}))
+      files="$(preallocated_files "$rf" "$node")"
+      preallocated=$((preallocated + ${files:-0}))
     done
     du_bytes=$((du_kb * 1024))
-    expected="$(needed_bytes "$rf")"
-    echo "     on disk: $du_bytes bytes across the nodes (at least $expected expected)"
-    if [ "$du_bytes" -lt "$expected" ]; then
-      echo "     preallocation did not land on the volume: $TOPICS topics x RF $rf x $MALACHI_SEGMENT_PREALLOC_BYTES bytes is $expected"
+    expected="$(first_step_bytes "$copies_per_topic")"
+    copies=$((TOPICS * copies_per_topic))
+    echo "     on disk: $du_bytes bytes across the nodes (at least $expected expected), $preallocated preallocated segments (at least $copies expected$left_out)"
+    if [ "$du_bytes" -lt "$expected" ] || [ "$preallocated" -lt "$copies" ]; then
+      echo "     preallocation did not land on the volume: $TOPICS topics x $copies_per_topic copies is $copies segments, $expected bytes with the first step of each"
+      [ "$DISK_PREALLOC_BYTES" -ge "$MAX_PREALLOC_BYTES" ] ||
+        echo "     (a DISK_PREALLOC_BYTES of $DISK_PREALLOC_BYTES may be less than one copy received, which leaves no unwritten room to find)"
       outcome="preallocation missing"
       FAILED=1
     fi

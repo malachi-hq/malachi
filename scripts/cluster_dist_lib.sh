@@ -8,7 +8,7 @@
 #   MALACHI_COOKIE            a random cookie for this run
 #   MALACHI_DIST_DIR          <dir>, which the compose files mount read-only at /dist on every node
 #   MALACHI_DIST_TLS          true, or false with DIST_TLS=0
-#   MALACHI_DIST_ERL_OPTIONS  the VM options of TLS distribution, empty with DIST_TLS=0
+#   MALACHI_DIST_ERL_OPTIONS  the VM options of distribution: the buffer busy limit (+zdbbl), and TLS unless DIST_TLS=0
 #
 # With DIST_WIRE_DIR set, the client protocol's certificates go there too (a CA of their own, see
 # scripts/generate-dist-certs.sh), their keys readable as the node keys are, and MALACHI_WIRE_DIR is exported.
@@ -19,13 +19,36 @@
 # run, in a directory the caller removes when it exits. <dir> must be on a path the Docker host shares (under the
 # repository, as the callers put it). The cookie shows in the nodes' process arguments, which is acceptable for a
 # cookie that lives for one run.
+#
+# MALACHI_DIST_BUF_BUSY_LIMIT_KB sets the buffer busy limit, as it does for a release. The nodes of
+# docker-compose.cluster.yml run `mix run`, which never reads rel/env.sh.eex, so the same rules are applied here.
 
 # The host names the node certificate carries: the compose services, which are the nodes' host names.
 CLUSTER_DIST_HOSTS="malachi1,malachi2,malachi3"
 
+# The default and the range of the buffer busy limit, in KB: Malachi.Cluster.DistBuffer's, repeated because the hosts
+# that source this have no Elixir. test/scripts/cluster_dist_lib_test.exs fails when the two differ.
+CLUSTER_DIST_BUF_DEFAULT_KB=1024
+CLUSTER_DIST_BUF_MIN_KB=1024
+CLUSTER_DIST_BUF_MAX_KB=1048576
+
+# The +zdbbl option of this run, or a refusal. The length is checked before the comparisons, as in rel/env.sh.eex.
+cluster_dist_buf_option() {
+  local kb="${MALACHI_DIST_BUF_BUSY_LIMIT_KB-$CLUSTER_DIST_BUF_DEFAULT_KB}" ok=1
+  case "$kb" in
+    "" | *[!0-9]* | 0*) ok=0 ;;
+  esac
+  if [ "$ok" = 0 ] || [ "${#kb}" -gt 7 ] || [ "$kb" -lt "$CLUSTER_DIST_BUF_MIN_KB" ] || [ "$kb" -gt "$CLUSTER_DIST_BUF_MAX_KB" ]; then
+    echo "MALACHI_DIST_BUF_BUSY_LIMIT_KB must be a whole number of KB from $CLUSTER_DIST_BUF_MIN_KB to $CLUSTER_DIST_BUF_MAX_KB, or unset" >&2
+    return 1
+  fi
+  echo "+zdbbl $kb"
+}
+
 cluster_dist_setup() {
-  local dir="$1"
+  local dir="$1" buf_option
   [ -n "$dir" ] || { echo "cluster_dist_setup: no directory given" >&2; return 1; }
+  buf_option="$(cluster_dist_buf_option)" || return 1
   mkdir -p "$dir" && chmod 755 "$dir" || { echo "cluster_dist_setup: cannot create $dir" >&2; return 1; }
 
   case "${DIST_TLS:-1}" in
@@ -41,12 +64,12 @@ cluster_dist_setup() {
         export MALACHI_WIRE_DIR="$DIST_WIRE_DIR"
       fi
       export MALACHI_DIST_TLS=true
-      export MALACHI_DIST_ERL_OPTIONS="-proto_dist inet_tls -ssl_dist_optfile /dist/dist_tls.conf"
+      export MALACHI_DIST_ERL_OPTIONS="$buf_option -proto_dist inet_tls -ssl_dist_optfile /dist/dist_tls.conf"
       ;;
     0)
       [ -z "${DIST_WIRE_DIR:-}" ] || { echo "cluster_dist_setup: DIST_WIRE_DIR needs DIST_TLS=1" >&2; return 1; }
       export MALACHI_DIST_TLS=false
-      export MALACHI_DIST_ERL_OPTIONS=""
+      export MALACHI_DIST_ERL_OPTIONS="$buf_option"
       ;;
     *)
       echo "cluster_dist_setup: DIST_TLS must be 1 (TLS distribution) or 0 (plaintext baseline)" >&2
