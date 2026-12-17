@@ -238,14 +238,18 @@ defmodule Malachi.Cluster.Retention do
       judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms)
 
     %{
-      expired:
-        Enum.uniq(for({_range_id, false, ids} <- by_range, id <- ids, not MapSet.member?(pins.kept, id), do: id)),
+      expired: Enum.uniq(for({_range_id, false, ids} <- by_range, id <- unpinned(ids, pins.kept), do: id)),
       held: held(metadata, by_range),
       pinned: pins.pinned,
       overridden: pins.overridden,
       lags: for(topic <- listed, {key, lag} <- topic_lags(topic, pins.overridden, now_ms), into: %{}, do: {key, lag})
     }
   end
+
+  # A sweep can expire every segment of the cluster at once, so one where no group keeps any does not ask
+  # about each of them.
+  defp unpinned(ids, kept),
+    do: if(MapSet.size(kept) == 0, do: ids, else: Enum.reject(ids, &MapSet.member?(kept, &1)))
 
   @typedoc """
   What a sweep does with a sealed segment its rules picked: expires it, or keeps it for a listed consumer group
@@ -316,8 +320,7 @@ defmodule Malachi.Cluster.Retention do
       end
 
     listed = listed_topics(metadata, judged, policies)
-    pins = pins(listed, Map.new(by_range, fn {range_id, _held?, ids} -> {range_id, ids} end), now_ms)
-    %{by_range: by_range, listed: listed, pins: pins}
+    %{by_range: by_range, listed: listed, pins: pins(listed, by_range, now_ms)}
   end
 
   # The topics bound to a policy that lists consumer groups, each with what judging its groups takes: the
@@ -367,19 +370,23 @@ defmodule Malachi.Cluster.Retention do
 
   # --- the pin ---
 
-  # What the groups of each listed topic keep of the segments the rules picked (`picked`), and what a cap
+  # What the groups of each listed topic keep of the segments the rules picked (`by_range`), and what a cap
   # released although a group had not read it. Only ever takes from what the rules picked, so a sweep with a
   # pin expires a subset of what it would without one.
-  defp pins(listed, picked, now_ms) do
-    none = %{kept: MapSet.new(), pinned: %{}, overridden: %{}}
+  defp pins([], _by_range, _now_ms), do: no_pins()
+
+  defp pins(listed, by_range, now_ms) do
+    picked = Map.new(by_range, fn {range_id, _held?, ids} -> {range_id, ids} end)
 
     for %{bounds: %{max_pin_age_ms: age, max_pin_bytes: bytes}} = topic when is_integer(age) and is_integer(bytes) <-
           listed,
         topic.groups != [],
-        reduce: none do
+        reduce: no_pins() do
       pins -> pin_topic(pins, topic, picked, now_ms)
     end
   end
+
+  defp no_pins, do: %{kept: MapSet.new(), pinned: %{}, overridden: %{}}
 
   defp pin_topic(pins, topic, picked, now_ms) do
     marks = for group <- topic.groups, do: {group, ConsumerMarks.marks(topic.view, group.commits, :lineage)}
