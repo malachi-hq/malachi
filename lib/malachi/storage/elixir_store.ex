@@ -1313,6 +1313,10 @@ defmodule Malachi.Storage.ElixirStore do
       {:error, _reason} = error ->
         _ = File.rm(tmp)
         error
+
+      # The file got shorter since the walk above found the batch. Nothing was written yet.
+      :eof ->
+        {:error, :short_segment}
     end
   end
 
@@ -1520,30 +1524,32 @@ defmodule Malachi.Storage.ElixirStore do
   defp do_read_frames(store, offset, to_offset, max_bytes) do
     base = store.segment.base_offset
 
-    from = fn position, expected ->
-      with {:ok, position} <- seek_frame(store, position, expected, offset),
+    from = fn position, expected, window ->
+      with {:ok, position} <- seek_frame(store, position, expected, offset, window),
            do: frames_at(store, position, offset, to_offset, max_bytes)
     end
 
     case floor_entry(store.index, offset) do
       {_offset, 0} ->
-        from.(0, base)
+        from.(0, base, @read_window_bytes)
 
+      # A frame with no entry of its own starts less than one interval after the entry before it.
       {indexed_offset, position} ->
-        case from.(position, indexed_offset) do
-          {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from.(0, base)
+        case from.(position, indexed_offset, store.index_interval) do
+          {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from.(0, base, @read_window_bytes)
           answer -> answer
         end
     end
   end
 
-  # Walks frames from `position`, where one starts at `expected`, until the one that starts at `offset`.
-  defp seek_frame(_store, position, offset, offset), do: {:ok, position}
+  # Walks frames from `position`, where one starts at `expected`, until the one that starts at `offset`, reading
+  # `window` bytes at a time: what is read here is only walked over, so it is no more than the walk needs.
+  defp seek_frame(_store, position, offset, offset, _window), do: {:ok, position}
 
-  defp seek_frame(store, position, expected, offset) do
-    with {:ok, chunk} <- read_frames_at(store, position, @read_window_bytes, expected) do
+  defp seek_frame(store, position, expected, offset, window) do
+    with {:ok, chunk} <- read_frames_at(store, position, window, expected) do
       case next_frame(store.format, chunk, expected) do
-        {:ok, _summary, _size, _rest} -> seek_in(store, chunk, position, expected, offset)
+        {:ok, _summary, _size, _rest} -> seek_in(store, chunk, position, expected, offset, window)
         stop -> stopped(stop, expected)
       end
     end
@@ -1551,18 +1557,18 @@ defmodule Malachi.Storage.ElixirStore do
 
   # What stops the walk inside a chunk (its end, or a frame that is not one) is read again as the front of the
   # next chunk, where it is told apart.
-  defp seek_in(_store, _chunk, position, offset, offset), do: {:ok, position}
+  defp seek_in(_store, _chunk, position, offset, offset, _window), do: {:ok, position}
 
-  defp seek_in(store, chunk, position, expected, offset) do
+  defp seek_in(store, chunk, position, expected, offset, window) do
     case next_frame(store.format, chunk, expected) do
       {:ok, %{count: count}, size, rest} when expected + count <= offset ->
-        seek_in(store, rest, position + size, expected + count, offset)
+        seek_in(store, rest, position + size, expected + count, offset, window)
 
       {:ok, %{count: count}, _size, _rest} ->
         {:inside, expected + count - 1}
 
       _stops_the_chunk ->
-        seek_frame(store, position, expected, offset)
+        seek_frame(store, position, expected, offset, window)
     end
   end
 
