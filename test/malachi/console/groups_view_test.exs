@@ -195,6 +195,16 @@ defmodule Malachi.Console.GroupsViewTest do
       for at <- [:start, {1, 0}], do: assert(standing(metadata, %{@left => at})[@left].headroom.state == :reserved)
     end
 
+    test "cannot tell a range with no segment left from one the group finished, until another opens" do
+      reserved = %{state: :reserved, reason: nil}
+      emptied = orders([])
+      for at <- [5, 100], do: assert(standing(emptied, %{@root => {0, at}})[@root] == %{behind: 0, headroom: reserved})
+
+      opened = apply!(emptied, {:register_segment, @root, "next", [:b1], 100})
+      assert standing(opened, %{@root => {0, 5}})[@root].headroom == %{state: :lost, reason: :expired}
+      assert standing(opened, %{@root => {0, 100}})[@root].headroom == reserved
+    end
+
     test "leaves out a position in a range the topic no longer has" do
       assert standing(orders([]), %{{"orders", 9} => {0, 1}}) == %{}
     end

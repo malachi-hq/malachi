@@ -24,8 +24,10 @@ defmodule Malachi.Console.GroupsView do
     * `unreserved` - the next retention sweep removes some of it;
     * `lost` - some of it is gone, by retention (`expired`) or by an operator's purge (`purged`).
 
-  The worst of a range's unread segments is the one shown. An ancestor with no segment left at all is not
-  reported as lost: nothing in the control plane tells it from one that never held a record. The active
+  The worst of a range's unread segments is the one shown. A range with no segment left at all, an ancestor or
+  the reader's own, is not reported as lost: nothing in the control plane tells one whose records all expired
+  unread from one the group had finished. So a group of a quiet topic that lost everything it had left shows
+  `reserved` and nothing behind until the next segment opens, and `lost` from then on. The active
   segment counts in neither, since its size is not known until it seals. The time lag is not served
   (`null`): it takes the timestamp of the oldest unread record, which the control plane does not hold (a GAP in
   section 6.5).
@@ -89,26 +91,28 @@ defmodule Malachi.Console.GroupsView do
     sealed = Map.new(segments, fn {id, all} -> {id, Enum.filter(all, &(&1.state == :sealed))} end)
     view = ConsumerMarks.view(ranges, sealed)
 
+    # Once per range, outside the loop: after many splits every reader shares the same long ancestors.
+    firsts = for {id, [_ | _] = all} <- segments, into: %{}, do: {id, all |> Enum.map(& &1.start_offset) |> Enum.min()}
+
     for range <- ranges, is_map_key(positions, range.id), into: %{} do
       marks = ConsumerMarks.marks(%{view | readers: [range]}, positions, :lineage)
       unread = ConsumerMarks.unread(view, marks)
-      headroom = lost(range, marks, view.starts, segments) || headroom(unread, fates)
+      headroom = lost(range, marks, view.starts, firsts) || headroom(unread, fates)
       {range.id, %{behind: ConsumerMarks.total_bytes(unread), headroom: headroom}}
     end
   end
 
   # Whether records the reader still needs of some source are gone: below the range's logical start, or below
-  # the first segment the range has left.
-  defp lost(range, marks, starts, segments) do
+  # the first offset the range has left (`firsts`, without an entry for a range with no segment).
+  defp lost(range, marks, starts, firsts) do
     Enum.find_value(RangeHistory.sources(range), fn source_id ->
       mark = Map.get(marks, source_id)
-      start = Map.get(starts, source_id, 0)
 
-      case segments |> Map.get(source_id, []) |> Enum.map(& &1.start_offset) do
-        _segments when mark == nil -> nil
-        _segments when mark < start -> %{state: :lost, reason: :purged}
-        [] -> nil
-        offsets -> if mark < Enum.min(offsets), do: %{state: :lost, reason: :expired}
+      cond do
+        mark == nil -> nil
+        mark < Map.get(starts, source_id, 0) -> %{state: :lost, reason: :purged}
+        mark < Map.get(firsts, source_id, 0) -> %{state: :lost, reason: :expired}
+        true -> nil
       end
     end)
   end
