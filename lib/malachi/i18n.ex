@@ -798,6 +798,12 @@ defmodule Malachi.I18n do
       "pt_BR" => "catch-up de %{segment_id} (%{from}..%{to}) falhou: %{reason}",
       "en_US" => "catch-up for %{segment_id} (%{from}..%{to}) failed: %{reason}"
     },
+    replication_frames_refused: %{
+      "pt_BR" =>
+        "frames %{first}..%{last} de %{segment_id} recusados (%{reason}): nada foi gravado e esta cópia segue em serviço",
+      "en_US" =>
+        "frames %{first}..%{last} of %{segment_id} refused (%{reason}): nothing was written and this copy stays in service"
+    },
     replication_sealed_segment_damaged: %{
       "pt_BR" =>
         "segmento %{segment_id} falhou na verificação no byte %{position} (%{reason}, %{bytes} bytes " <>

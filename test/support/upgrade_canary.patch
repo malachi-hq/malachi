@@ -83,14 +83,14 @@ diff --git a/lib/malachi/cluster/capabilities.ex b/lib/malachi/cluster/capabilit
 index 69197337..05c36494 100644
 --- a/lib/malachi/cluster/capabilities.ex
 +++ b/lib/malachi/cluster/capabilities.ex
-@@ -66,7 +66,9 @@ defmodule Malachi.Cluster.Capabilities do
+@@ -68,7 +68,9 @@ defmodule Malachi.Cluster.Capabilities do
    # it gated the stream keys (`Malachi.Wire` 25 to 34) in the releases before they were always served, and
    # gates nothing now. It stays advertised because a flag cannot be disabled, and
    # `Malachi.Cluster.ClusterFlagsCache` refuses to boot a node that lacks a capability an enabled flag needs.
--  @capabilities [:producer_streams]
+-  @capabilities [:producer_streams, :verbatim_replication]
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +  # scripts/docker-upgrade-chaos.sh, never into a release.
-+  @capabilities [:producer_streams, :upgrade_canary]
++  @capabilities [:producer_streams, :upgrade_canary, :verbatim_replication]
  
    @typedoc "A capability, which is also the name of the flag that requires it."
    @type capability :: atom()

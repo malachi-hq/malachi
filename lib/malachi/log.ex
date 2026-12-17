@@ -41,6 +41,7 @@ defmodule Malachi.Log do
   handle (no GenServer). Time-based flushing and concurrency belong in a layer on top.
   """
 
+  alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
   alias Malachi.Log.SegmentFiles
@@ -183,9 +184,25 @@ defmodule Malachi.Log do
           {:ok, t(), non_neg_integer(), non_neg_integer()} | {:error, term()}
   def append(%__MODULE__{} = log, []), do: {:ok, log, log.next_offset, log.next_offset - 1}
 
-  def append(%__MODULE__{} = log, records) when is_list(records) and records != [] do
+  def append(%__MODULE__{} = log, records) when is_list(records) and records != [],
+    do: append_active(log, fn store, active -> store.append(active, records) end)
+
+  @doc """
+  Appends frames that are already encoded, byte for byte (`c:Malachi.Storage.SegmentStore.append_frames/3`).
+  They must start at the log's next offset. Same answers as `append/2`, plus that callback's refusals. A log
+  with no format yet takes `format`.
+  """
+  @spec append_frames(t(), Frames.format(), [FrameRun.framed(), ...]) ::
+          {:ok, t(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def append_frames(%__MODULE__{} = log, format, [_ | _] = framed) do
+    log
+    |> with_format(format)
+    |> append_active(fn store, active -> store.append_frames(active, format, framed) end)
+  end
+
+  defp append_active(log, append) do
     with {:ok, opened} <- ensure_active(log) do
-      case opened.store.append(opened.active, records) do
+      case append.(opened.store, opened.active) do
         {:ok, active, first_offset, last_offset} ->
           {:ok, %{opened | active: active, next_offset: last_offset + 1}, first_offset, last_offset}
 
@@ -339,7 +356,22 @@ defmodule Malachi.Log do
   @spec read(t(), non_neg_integer(), pos_integer()) ::
           {:ok, [Malachi.Log.Record.t()]} | :eof | {:error, term()}
   def read(%__MODULE__{} = log, offset, max_records)
-      when is_integer(offset) and is_integer(max_records) and max_records > 0 do
+      when is_integer(offset) and is_integer(max_records) and max_records > 0,
+      do: read_file(log, offset, &log.store.read(&1, offset, max_records))
+
+  @doc """
+  Reads committed frames as they are stored, from the file holding `offset`: same answers as
+  `c:Malachi.Storage.SegmentStore.read_frames/4`, and `read/3`'s for an offset outside the log. A run never
+  crosses into the next file, so the caller advances and calls again.
+  """
+  @spec read_frames(t(), non_neg_integer(), non_neg_integer(), pos_integer()) ::
+          {:ok, FrameRun.run()} | :eof | {:inside, non_neg_integer()} | {:error, term()}
+  def read_frames(%__MODULE__{} = log, offset, to_offset, max_bytes)
+      when is_integer(offset) and is_integer(to_offset) and is_integer(max_bytes) and max_bytes > 0,
+      do: read_file(log, offset, &log.store.read_frames(&1, offset, to_offset, max_bytes))
+
+  # Runs `read` on the one file that holds `offset`, opened for it when it is not the active one.
+  defp read_file(log, offset, read) do
     case Enum.find(segment_entries(log), fn {base_offset, end_offset} ->
            offset >= base_offset and offset < end_offset
          end) do
@@ -347,7 +379,7 @@ defmodule Malachi.Log do
         if offset >= log.next_offset, do: :eof, else: {:error, :out_of_range}
 
       {base_offset, end_offset} ->
-        read_segment(log, base_offset, end_offset, offset, max_records)
+        read_segment(log, base_offset, end_offset, read)
     end
   end
 
@@ -947,23 +979,15 @@ defmodule Malachi.Log do
     end
   end
 
-  defp read_segment(
-         %__MODULE__{active_base_offset: active_base_offset} = log,
-         base_offset,
-         _end_offset,
-         offset,
-         max_records
-       )
-       when base_offset == active_base_offset do
-    log.store.read(log.active, offset, max_records)
-  end
+  defp read_segment(%__MODULE__{active_base_offset: base_offset} = log, base_offset, _end_offset, read),
+    do: read.(log.active)
 
-  defp read_segment(%__MODULE__{} = log, base_offset, end_offset, offset, max_records) do
+  defp read_segment(%__MODULE__{} = log, base_offset, end_offset, read) do
     opts = [base_offset: base_offset, record_count: end_offset - base_offset] ++ log.segment_opts
 
     case log.store.open_read(log.directory, segment_id_for(base_offset), opts) do
       {:ok, handle} ->
-        result = log.store.read(handle, offset, max_records)
+        result = read.(handle)
         _ = log.store.close(handle)
         result
 

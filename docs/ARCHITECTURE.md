@@ -106,8 +106,8 @@ from a replica that still verifies, moving itself out of the read path first whe
 copy that will not decode is a lost replica, so the same re-replication clock applies to it. The one
 rule the repair never breaks: the local copy is not deleted until a peer has confirmed a copy that is
 both intact and *complete* against what the control plane recorded at seal time, because a partially
-readable copy beats no copy, and beats a shorter one. A rebuilt copy is written back record by record, so
-it comes back without a seal marker, as any replica copy whose own log never rolled does. The repair then
+readable copy beats no copy, and beats a shorter one. A rebuilt copy is written back piece by piece (as
+records, or as the source's own frames, see [Records or frames](#records-or-frames)), so it comes back without a seal marker, as any replica copy whose own log never rolled does. The repair then
 seals it again at the length the control plane recorded, so the copy is fenced like the copies it was rebuilt
 from; if that seal cannot be made, the copy is latched as failed and healing replaces it. A failed catch-up or
 verify after the delete latches it the same way. If the latch itself does not answer in time, the copy is removed instead. If that removal does not answer
@@ -249,6 +249,44 @@ flowchart LR
 > to agree before a line is written. The data plane is the warehouse: shipments arrive constantly, and one
 > only needs a majority of the shelves to confirm they stored it before signing off. Different jobs, so
 > different rules.
+
+### Records or frames
+
+The primary encodes a batch once, for its own disk. What it then sends each follower has two shapes, chosen by
+the cluster flag `verbatim_replication` (see the
+[operations guide](guides/operations.md#cluster-flags)):
+
+- **Flag off: records.** The push carries the records, uncompressed, and every follower encodes them again.
+  This is the shape every release knows.
+- **Flag on: frames.** The push carries a *run* (`Malachi.Log.FrameRun`): one or more whole, contiguous frames
+  of the segment's format, as one binary, with their first and last offsets and record count. A follower
+  encodes nothing and decompresses nothing. It checks the run and writes the bytes it was sent.
+
+Catch-up, healing's backfill and the scrub's repair follow the same flag through `Malachi.Cluster.Catchup`: with
+it on they read the source's committed frames (`Malachi.Cluster.ReplicationServer.read_frames/5`, at most 256 KiB and always at
+least one frame) and write those bytes on the target. Consumers read records either way.
+
+What makes it safe to write bytes another node encoded:
+
+- **The receiver checks before it writes.** Every frame's CRC32, that the frames follow one another from the
+  offset the run claims (which also covers a batch's base offset, outside its CRC), that the last offset and the
+  count match, and that nothing is left over. A run that fails any of it is answered `:bad_frames`: nothing is
+  written, the copy stays in service, a warning is logged, and catch-up fetches the range again.
+- **The source checks what it reads from disk**, so damage there is reported, not copied. It does not take the
+  source's copy out of service: a follower that lags behind a damaged primary on a segment still active recovers
+  once that segment is sealed and the scrub repairs it, as it does with records.
+- **A push is never cut to fit.** One the follower already holds in full is acknowledged and writes nothing; one it
+  holds only in part writes nothing and goes through catch-up.
+  A copy whose end falls inside one of the source's batches (one made from records can) takes the rest of that
+  batch as records and continues with frames.
+
+With the flag on from a segment's first record, its committed frames are the same bytes on every replica. Files
+can still differ: each node preallocates and rolls its own. A repair bounded by a sealed end that falls inside a
+batch encodes that last batch again, and then the records are the same on every copy while the compressed bytes
+are only as equal as the zstd of the two nodes.
+
+Every node accepts both shapes always, whatever the flag says, so a node that sees the flag earlier than another
+and the pushes already in flight when it is switched on need no coordination.
 
 ### What an acknowledgement covers
 

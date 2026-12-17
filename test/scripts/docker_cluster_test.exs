@@ -40,7 +40,7 @@ defmodule DockerClusterTest do
     File.mkdir_p!(Path.join(root, "scripts"))
     File.cp!(@scrape_lib, Path.join([root, "scripts", "metrics_scrape_lib.sh"]))
 
-    for script <- ~w(cluster_dist_lib.sh generate-dist-certs.sh),
+    for script <- ~w(cluster_lib.sh cluster_dist_lib.sh generate-dist-certs.sh),
         do: File.cp!(Path.join(@scripts_dir, script), Path.join([root, "scripts", script]))
 
     stubs = Path.join(dir, "stubs")
@@ -113,6 +113,16 @@ defmodule DockerClusterTest do
       refute File.exists?(ctx.log)
     end
 
+    test "a segment format or a flag setting that does not exist", ctx do
+      assert {output, 2} = run_script(ctx, [{"MALACHI_SEGMENT_FORMAT", "batches"}])
+      assert output =~ "MALACHI_SEGMENT_FORMAT must be record or batch, got 'batches'"
+      assert {output, 2} = run_script(ctx, [{"VERBATIM_REPLICATION", "on"}])
+      assert output =~ "VERBATIM_REPLICATION must be 0 or 1, got 'on'"
+      assert {output, 2} = run_script(ctx, [{"SETTLE_S", "0"}])
+      assert output =~ "SETTLE_S must be a positive integer, got '0'"
+      assert docker_calls(ctx) == []
+    end
+
     for knob <- ["MALACHI_SEGMENT_MAX_BYTES", "MALACHI_LOG_ROLL_MAX_BYTES"] do
       test "#{knob}, which moves the preallocation clamp", ctx do
         assert {output, 2} = run_script(ctx, [{unquote(knob), "2048"}])
@@ -168,7 +178,7 @@ defmodule DockerClusterTest do
       assert output =~ "data:    tmpfs (MALACHI_DATA_ROOT=/tmp, preallocation 0 bytes)"
 
       for call <- compose_calls(ctx, ["up", "run", "exec"]) do
-        assert call.env == %{"ROOT" => "/tmp", "PREALLOC" => "0", "RF" => call.env["RF"], "DIST" => "true"}
+        assert %{"ROOT" => "/tmp", "PREALLOC" => "0", "DIST" => "true"} = call.env
       end
 
       refute Enum.any?(exec_commands(ctx), &(&1 in ["df", "du"]))
@@ -226,6 +236,76 @@ defmodule DockerClusterTest do
              ]
 
       assert Enum.map(cases(ctx), &{&1["dist"], &1["rf"]}) == [{"plain", 1}, {"plain", 3}, {"tls", 1}, {"tls", 3}]
+    end
+  end
+
+  describe "the arms of a comparison" do
+    test "a plain run builds this checkout, touches no flag and names no arm", ctx do
+      assert {_output, 0} = run_script(ctx, [{"RFS", "3"}, {"OUT", ctx.out}])
+      assert Enum.any?(docker_calls(ctx), &(&1.args == "build"))
+      refute Enum.any?(docker_calls(ctx), &(&1.args =~ "malachi.flag"))
+      assert [%{"arm" => nil, "segment_format" => "record", "verbatim_replication" => nil}] = cases(ctx)
+    end
+
+    test "NODE_IMAGE runs that image on the three nodes and builds only the load generator", ctx do
+      assert {_output, 0} = run_script(ctx, [{"RFS", "3"}, {"NODE_IMAGE", "other:build"}])
+      assert ["build loadtest"] = for(%{verb: "build", args: args} <- docker_calls(ctx), do: args)
+      assert [up] = compose_calls(ctx, ["up"])
+      assert up.env["IMAGES"] == "other:build,other:build,other:build"
+    end
+
+    test "VERBATIM_REPLICATION=1 has every node see the flag before the generator starts", ctx do
+      env = [{"RFS", "3"}, {"VERBATIM_REPLICATION", "1"}, {"MALACHI_SEGMENT_FORMAT", "batch"}]
+      assert {_output, 0} = run_script(ctx, env ++ [{"ARM", "on"}, {"OUT", ctx.out}])
+      args = Enum.map(docker_calls(ctx), & &1.args)
+
+      assert enabled = Enum.find_index(args, &(&1 =~ "malachi.flag enable verbatim_replication"))
+      assert generator = Enum.find_index(args, &(&1 =~ "--scenario produce"))
+
+      for n <- 1..3 do
+        seen = for {call, i} <- Enum.with_index(args), call =~ "malachi-cluster-#{n} " and call =~ "enabled?", do: i
+        assert [first, second] = seen
+        assert enabled < first and second < generator
+      end
+
+      assert [up] = compose_calls(ctx, ["up"])
+      assert up.env["FORMAT"] == "batch"
+      assert [%{"arm" => "on", "segment_format" => "batch", "verbatim_replication" => true}] = cases(ctx)
+    end
+
+    test "VERBATIM_REPLICATION=0 leaves the flag alone and waits as long", ctx do
+      # The stub of `sleep` returns at once and logs what it was asked for.
+      waits = Path.join(ctx.tmp_dir, "waits")
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\necho \"$1\" >> #{waits}\nexit 0\n")
+
+      assert {_output, 0} =
+               run_script(ctx, [{"RFS", "3"}, {"VERBATIM_REPLICATION", "0"}, {"SETTLE_S", "4000"}, {"OUT", ctx.out}])
+
+      refute Enum.any?(docker_calls(ctx), &(&1.args =~ "malachi.flag"))
+      assert waits |> File.read!() |> String.split() |> Enum.any?(&(&1 in ~w(3997 3998 3999 4000)))
+      assert [%{"verbatim_replication" => false}] = cases(ctx)
+    end
+
+    test "a refused flag, or a node that never sees it, fails the case without running the generator", ctx do
+      for {stub, why} <- [
+            {{"STUB_FLAG", "refused"}, "the verbatim_replication flag could not be enabled"},
+            {{"STUB_FLAG_UNSEEN_BY", "malachi-cluster-2"}, "node 2 never saw the verbatim_replication flag"}
+          ] do
+        File.rm(ctx.log)
+        File.rm(ctx.out)
+        assert {output, 1} = run_script(ctx, [{"RFS", "3"}, {"VERBATIM_REPLICATION", "1"}, {"OUT", ctx.out}, stub])
+        assert output =~ why
+        refute Enum.any?(docker_calls(ctx), &(&1.args =~ "--scenario produce"))
+        assert [%{"outcome" => "flag not on", "loadtest" => nil}] = cases(ctx)
+      end
+    end
+
+    test "a flag that took longer than the wait the other arms get fails the case", ctx do
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\nexec \"$REAL_SLEEP\" \"$1\"\n")
+      env = [{"RFS", "3"}, {"VERBATIM_REPLICATION", "1"}, {"SETTLE_S", "1"}, {"OUT", ctx.out}]
+      assert {output, 1} = run_script(ctx, env)
+      assert output =~ "longer than SETTLE_S=1; raise it in every arm"
+      assert [%{"outcome" => "flag not on"}] = cases(ctx)
     end
   end
 
@@ -719,7 +799,12 @@ defmodule DockerClusterTest do
       {"MALACHI_LOG_ROLL_MAX_BYTES", nil},
       {"MALACHI_USER", nil},
       {"MALACHI_PASS", nil},
-      {"SCRAPE_TIMEOUT", nil}
+      {"SCRAPE_TIMEOUT", nil},
+      {"MALACHI_SEGMENT_FORMAT", nil},
+      {"NODE_IMAGE", nil},
+      {"VERBATIM_REPLICATION", nil},
+      {"SETTLE_S", nil},
+      {"ARM", nil}
     ]
 
     env = Enum.reduce(env, base, fn {key, value}, acc -> List.keystore(acc, key, 0, {key, value}) end)
@@ -753,7 +838,11 @@ defmodule DockerClusterTest do
             {key, value}
           end
 
-        args = String.replace_prefix(args, "compose -f docker-compose.cluster.yml ", "")
+        args =
+          args
+          |> String.replace_prefix("compose -f docker-compose.cluster.yml ", "")
+          |> String.replace_prefix("-f docker-compose.upgrade.yml ", "")
+
         %{verb: args |> String.split(" ") |> hd(), args: args, env: env}
       end
     else
@@ -800,8 +889,21 @@ defmodule DockerClusterTest do
     #!/usr/bin/env bash
     # One line per call: the awk program the script sends to a node spans several.
     args="$*"
-    echo "${args//$'\n'/ } || RF=${RF:-} ROOT=${MALACHI_DATA_ROOT:-} PREALLOC=${MALACHI_SEGMENT_PREALLOC_BYTES:-} DIST=${MALACHI_DIST_TLS:-}" >> "$STUB_LOG"
-    [ "$1" = compose ] && shift 3
+    echo "${args//$'\n'/ } || RF=${RF:-} ROOT=${MALACHI_DATA_ROOT:-} PREALLOC=${MALACHI_SEGMENT_PREALLOC_BYTES:-} DIST=${MALACHI_DIST_TLS:-} FORMAT=${MALACHI_SEGMENT_FORMAT:-} IMAGES=${UPGRADE_IMAGE_1:-},${UPGRADE_IMAGE_2:-},${UPGRADE_IMAGE_3:-}" >> "$STUB_LOG"
+    if [ "$1" = compose ]; then
+      shift
+      while [ "$1" = -f ]; do shift 2; done
+    fi
+    # The operator tasks run beside a node: the flag, and whether a node sees it (no on the first look).
+    case "$*" in
+      *"malachi.flag enable verbatim_replication"*)
+        [ "${STUB_FLAG:-}" = refused ] && { echo "these nodes are not alive or do not support that flag: x"; exit 1; }
+        echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
+      *"ClusterFlagsCache, :enabled?, [:verbatim_replication]"*)
+        [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+        if [ -f "$STUB_LOG.seen.$2" ]; then echo true; else touch "$STUB_LOG.seen.$2"; echo false; fi
+        exit 0 ;;
+    esac
 
     case "$1" in
       info)

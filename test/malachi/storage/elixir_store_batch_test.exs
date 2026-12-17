@@ -429,6 +429,16 @@ defmodule Malachi.Storage.ElixirStoreBatchTest do
       :ok = ElixirStore.close(store)
     end
 
+    test "a file that got shorter under the cut is an error, and the segment is left as it is", %{tmp_dir: dir} do
+      store = seed_batches(dir)
+      intact = File.read!(path(dir))
+
+      # The batch to cut is gone by the time it is read whole: here, past the bytes the handle vouches for.
+      assert ElixirStore.truncate_to(%{store | write_position: 0}, 1) == {:error, :short_segment}
+      assert File.read!(path(dir)) == intact
+      refute File.exists?(SegmentFiles.path(dir, @id, :rewrite))
+    end
+
     test "a rewrite that cannot create its file leaves the segment untouched", %{tmp_dir: dir} do
       store = seed_batches(dir)
       intact = File.read!(path(dir))

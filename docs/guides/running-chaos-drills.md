@@ -59,6 +59,11 @@ chaos ends: errors *during* an event are expected, errors after it are not.
 `CHECKER_WINDOW_S` (default 150) sets how long the durability checker runs, and so roughly how long
 the drill takes.
 
+This drill and the storage drill run with the `verbatim_replication` cluster flag on: they switch it on once the
+cluster is up and start no traffic until all three nodes see it. `VERBATIM_REPLICATION=0` leaves it off, and the
+result says which one ran (`details.verbatim_replication`). Both shapes stay in use, so CI runs both: the storage
+drill leaves the flag off on its weekly schedule and switches it on everywhere else.
+
 ## Storage corruption
 
 ```bash
@@ -219,8 +224,8 @@ node keeping its volume across every swap:
   vnode the split created. This must succeed.
 - **roll forward, finalize, flip, refused rollback**: forward again under the pin, then the pin is
   removed node by node, which moves the control plane to the new machine version, where the canary
-  command applies. The flag is switched on, which raises every data directory to format 2. Node 3 is
-  then started on OLD: it must exit 78 with the format marker's refusal, its data directory (the segment
+  command applies. The flag is switched on, which raises every data directory to format 3, and then
+  `verbatim_replication`, under the traffic of the phase. Node 3 is then started on OLD: it must exit 78 with the format marker's refusal, its data directory (the segment
   files and the control plane's state beside them) must be byte for byte what it was, and the other two
   must keep serving. It then goes back to NEW.
 

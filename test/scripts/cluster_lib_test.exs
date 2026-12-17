@@ -41,7 +41,8 @@ defmodule ClusterLibTest do
       echo "new-vars=[$(comm -13 <(echo "$before") <(echo "$after") | grep -v '^before$' | grep -v '^traps_before$' | tr '\\n' ' ')]"
       # The shell inherits ignored signals from the VM that runs the test; only a trap the library adds counts.
       [ "$(trap -p)" = "$traps_before" ] && echo "traps=unchanged"
-      for f in cluster_running cluster_wait_healthy cluster_preflight cluster_host_load cluster_fresh_up; do
+      for f in cluster_running cluster_wait_healthy cluster_preflight cluster_host_load cluster_fresh_up cluster_node_task \\
+               cluster_node_eval cluster_node_atom cluster_enable_flag cluster_flag_seen cluster_await_flag; do
         declare -F "$f" >/dev/null || echo "missing $f"
       done
       """
@@ -51,6 +52,43 @@ defmodule ClusterLibTest do
       assert output =~ "traps=unchanged"
       refute output =~ "missing"
       assert docker_calls(ctx) == []
+    end
+  end
+
+  describe "cluster flags" do
+    test "cluster_enable_flag runs the task in node 1 and says nothing when it works", ctx do
+      assert {output, 0} = run(ctx, "out=$(cluster_enable_flag box a_flag); echo \"status=$? out=[$out]\"")
+      assert output =~ "status=0 out=[]"
+
+      assert docker_calls(ctx) == [
+               ~s(exec box-1 sh -c cd /app && elixir --sname chaoscli --cookie "$MALACHI_COOKIE" -S mix ) <>
+                 "malachi.flag enable a_flag --node malachi@malachi1"
+             ]
+    end
+
+    test "cluster_enable_flag prints why the flag was refused", ctx do
+      script = "out=$(cluster_enable_flag box a_flag); echo \"status=$? out=[$out]\""
+      assert {output, 0} = run(ctx, script, [{"STUB_FLAG", "refused"}])
+      assert output =~ "status=1 out=[the a_flag flag could not be enabled: flag refused: the store did not answer"
+    end
+
+    test "cluster_await_flag asks each node, in itself, until it sees the flag", ctx do
+      assert {output, 0} = run(ctx, "sleep() { :; }; cluster_await_flag box a_flag; echo \"status=$?\"")
+      assert output =~ "status=0"
+
+      assert for(call <- docker_calls(ctx), do: call |> String.split(" ") |> Enum.at(1)) ==
+               ~w(box-1 box-1 box-2 box-2 box-3 box-3)
+
+      assert Enum.all?(docker_calls(ctx), &(&1 =~ "Malachi.Cluster.ClusterFlagsCache, :enabled?, [:a_flag]"))
+    end
+
+    test "cluster_await_flag names the node that never saw it, after the polls it was given", ctx do
+      script = "sleep() { :; }; cluster_await_flag box a_flag 3; echo \"status=$?\""
+      assert {output, 0} = run(ctx, script, [{"STUB_UNSEEN_BY", "box-2"}])
+      assert output =~ "node 2 never saw the a_flag flag (last answer: 'false')"
+      assert output =~ "status=1"
+      assert Enum.count(docker_calls(ctx), &(&1 =~ "exec box-2")) == 3
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "exec box-3"))
     end
   end
 
@@ -195,6 +233,15 @@ defmodule ClusterLibTest do
           *" up "*)
             [ "${STUB_UP:-}" = fail ] && { echo "Error: no such image" >&2; exit 1; }
             echo "started malachi1 malachi2 malachi3" ;;
+        esac ;;
+      exec)
+        case "$*" in
+          *"malachi.flag enable"*)
+            [ "${STUB_FLAG:-}" = refused ] && { echo "flag refused: the store did not answer"; exit 1; }
+            echo "cluster flag enabled: a_flag" ;;
+          *"enabled?, [:a_flag]"*)
+            [ "$2" = "${STUB_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+            if [ -f "$STUB_LOG.$2" ]; then echo true; else touch "$STUB_LOG.$2"; echo false; fi ;;
         esac ;;
     esac
     exit 0
