@@ -268,7 +268,8 @@ What makes it safe to write bytes another node encoded:
 - **The source checks what it reads from disk**, so damage there is reported, not copied. It does not take the
   source's copy out of service: a follower that lags behind a damaged primary on a segment still active recovers
   once that segment is sealed and the scrub repairs it, as it does with records.
-- **A push that starts inside what the follower already has** writes nothing and goes through catch-up.
+- **A push is never cut to fit.** One the follower already holds in full is acknowledged and writes nothing; one it
+  holds only in part writes nothing and goes through catch-up.
   A copy whose end falls inside one of the source's batches (one made from records can) takes the rest of that
   batch as records and continues with frames.
 

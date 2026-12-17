@@ -17,8 +17,9 @@ defmodule Malachi.Cluster.Catchup do
   gives that for an existing replica. The source must hold the records being copied; if it is
   itself behind and runs out before `to_offset`, the copy stops at what the source has and returns
   the offset reached: the caller can check it against the target and pick another source. A source whose
-  next frame is damaged answers `{:error, {:source, :unreadable}}`, and the target keeps what was copied
-  before it.
+  next frame is damaged ends the copy with `{:error, {:source, reason}}`, and the target keeps what was copied
+  before it: the reason is `:unreadable` when copying records, and `{:damaged, offset, why}` or
+  `{:offset_gap, expected, found}` when copying frames.
 
   ## Frames or records
 

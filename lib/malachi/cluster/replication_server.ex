@@ -96,19 +96,19 @@ defmodule Malachi.Cluster.ReplicationServer do
   (see `Malachi.UnexpectedMessage`). Dropping a push does not ack it, so the batch it carried waits for
   the replication timeout on the primary; keeping a new shape from being sent before every replica
   understands it is not this server's job: the push that carries frames is sent only once the cluster flag
-  `:verbatim_replication` is on, which takes every node of the cluster advertising it.
-
-  ## The two pushes
-
-  With that flag off, a push carries the records and each follower encodes them again. With it on, a push
-  carries the frames the primary wrote (`t:Malachi.Log.FrameRun.run/0`), and a follower verifies them and writes
-  the same bytes. A run that does not verify is refused with `{:error, :bad_frames}`, nothing of it is written, the
-  copy stays in service, and the follower catches up from the primary.
+  `:verbatim_replication` is on, which takes every node listed in `MALACHI_LOG_NODES` advertising it.
 
   A caller that asks a newer question of an older server can fall back on that answer instead. The sealed-copy
   integrity probe does: an older replica answers `stored_bytes_of/4` with `{:error, :unknown_call}`, and
   `Malachi.Cluster.SelfHealing` asks it one segment at a time with `stored_bytes/3`, as every release before
   the batched call did.
+
+  ## The two pushes
+
+  With the cluster flag `:verbatim_replication` off, a push carries the records and each follower encodes them
+  again. With it on, a push carries the frames the primary wrote (`t:Malachi.Log.FrameRun.run/0`), and a follower
+  verifies them and writes the same bytes. A run that does not verify is refused with `{:error, :bad_frames}`,
+  nothing of it is written, the copy stays in service, and the follower catches up from the primary.
   """
 
   use GenServer
