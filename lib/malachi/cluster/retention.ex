@@ -362,6 +362,7 @@ defmodule Malachi.Cluster.Retention do
           %{
             name: group,
             commits: Metadata.committed_offsets(metadata, group, topic),
+            stopped_at: Metadata.last_positions(metadata, group, topic),
             active_at: Metadata.group_active_at(metadata, group, topic)
           }
         end
@@ -463,7 +464,7 @@ defmodule Malachi.Cluster.Retention do
     over_bytes = overridden |> Map.get({topic, :bytes}, []) |> MapSet.new()
 
     for group <- groups do
-      unread = ConsumerMarks.unread(view, ConsumerMarks.marks(view, group.commits, :own))
+      unread = ConsumerMarks.unread(view, ConsumerMarks.marks(view, group.stopped_at, :own))
       lag = unread |> headroom(group, bounds, now_ms) |> released(unread, over_bytes)
       {{group.name, topic}, Map.put(lag, :unread_bytes, ConsumerMarks.total_bytes(unread))}
     end

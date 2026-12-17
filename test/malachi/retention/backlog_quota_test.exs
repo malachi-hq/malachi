@@ -50,7 +50,7 @@ defmodule Malachi.Retention.BacklogQuotaTest do
 
   defp range(id, parents \\ [], logical_start \\ 0), do: %{id: id, parents: parents, logical_start: logical_start}
 
-  defp group(name, commits, active_at \\ @now), do: %{name: name, commits: commits, active_at: active_at}
+  defp group(name, commits, active_at \\ @now), do: %{name: name, stopped_at: commits, active_at: active_at}
 
   # One range with two sealed segments of 10 records and 100 bytes each.
   defp view(groups, overrides \\ %{}) do
@@ -283,8 +283,38 @@ defmodule Malachi.Retention.BacklogQuotaTest do
                Metadata.backlog_views(state, %{"p" => ["g", "never-seen"], "q" => ["g"]})
 
       assert view.sealed == %{{"a", 0} => []}
-      assert groups == [%{name: "g", commits: %{}, active_at: 42}]
+      assert groups == [%{name: "g", stopped_at: %{}, active_at: 42}]
       assert Metadata.backlog_views(state, %{}) == []
+    end
+
+    test "a group that had read a range before it split leaves the topic open, whatever it commits next" do
+      root = {"a", 0}
+      generation = Bitwise.bsl(1, 32)
+
+      state =
+        Enum.reduce(
+          [
+            {:create_topic, "a", 4},
+            {:bind_topic_policy, "a", "p"},
+            {:open_group, "g", "a"},
+            {:register_segment, root, {root, 0}, [:b1], 0},
+            {:seal_segment, {root, 0}, 10, 1_000, 1},
+            {:commit_offset, "g", "a", %{root => {0, 10}}, generation},
+            {:split_range, root},
+            # the member had not heard of the split yet
+            {:commit_offset, "g", "a", %{root => {0, 10}}, generation}
+          ],
+          Metadata.new(),
+          fn command, state ->
+            {state, reply} = Metadata.apply(state, command, @now)
+            refute match?({:error, _}, reply)
+            state
+          end
+        )
+
+      assert Metadata.committed_offsets(state, "g", "a") == %{}
+      [view] = Metadata.backlog_views(state, %{"p" => ["g"]})
+      assert BacklogQuota.backlog(view, %{max_age_ms: @max_age, limit: 100}, @now).bytes == 0
     end
   end
 end

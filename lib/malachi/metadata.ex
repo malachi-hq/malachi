@@ -129,12 +129,17 @@ defmodule Malachi.Metadata do
   command was accepted at (see `apply/3`), and both are absent from a fence that a build from before they
   existed wrote. They fence nothing. `last_commit_at` is one time for the group and not one per range: a
   commit prunes what it holds of retired ranges, so a time per range would go with the range a split retired.
+
+  `left_at` is where the group stood in each range a split or a merge retired, once a commit pruned it, until
+  the group commits in a range that descends from it (`last_positions/3`). Nothing resumes or fences by it: it
+  only tells a group that had read a range from one that never did. Absent while there is nothing to keep.
   """
   @type group_fence :: %{
           required(:epoch) => non_neg_integer(),
           required(:generations) => %{range_id() => non_neg_integer()},
           optional(:opened_at) => non_neg_integer(),
-          optional(:last_commit_at) => non_neg_integer()
+          optional(:last_commit_at) => non_neg_integer(),
+          optional(:left_at) => offsets()
         }
 
   @typedoc "A policy's name. The shape it names lives in `Malachi.Cluster.Policy`."
@@ -1039,7 +1044,8 @@ defmodule Malachi.Metadata do
   @typedoc """
   What judging a topic's backlog takes (`Malachi.Retention.BacklogQuota`), without the rest of its metadata:
   its policy, its ranges, each range's sealed segments as `{start_offset, length, stored_bytes}`, and the
-  groups asked about that the topic knows, with their commits and when each was last seen. A broker adds how
+  groups asked about that the topic knows, with where each stopped (`last_positions/3`) and when it was last
+  seen. A broker adds how
   long ago it read the topic's vnode (`age_ms`, `Malachi.BrokerServer.backlog_views/2`).
   """
   @type backlog_view :: %{
@@ -1047,7 +1053,7 @@ defmodule Malachi.Metadata do
           required(:policy) => policy_name(),
           required(:ranges) => [range_meta()],
           required(:sealed) => %{range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]},
-          required(:groups) => [%{name: group(), commits: offsets(), active_at: non_neg_integer() | nil}],
+          required(:groups) => [%{name: group(), stopped_at: offsets(), active_at: non_neg_integer() | nil}],
           optional(:age_ms) => non_neg_integer()
         }
 
@@ -1069,7 +1075,7 @@ defmodule Malachi.Metadata do
           for group <- groups, group_known?(state, group, topic) do
             %{
               name: group,
-              commits: committed_offsets(state, group, topic),
+              stopped_at: last_positions(state, group, topic),
               active_at: group_active_at(state, group, topic)
             }
           end
@@ -1086,6 +1092,19 @@ defmodule Malachi.Metadata do
   @spec committed_offsets(t(), group(), topic_name()) :: offsets()
   def committed_offsets(%__MODULE__{} = state, group, topic) do
     Map.get(state.committed_offsets, {group, topic}, %{})
+  end
+
+  @doc """
+  Where a consumer group stopped in each range of a topic: its committed offsets, and what it had committed in
+  a range that has split or merged since, until it commits in a range that descends from it. For measuring how
+  far behind the group is (`Malachi.Retention.ConsumerMarks`); a reader resumes from `committed_offsets/3`.
+  """
+  @spec last_positions(t(), group(), topic_name()) :: offsets()
+  def last_positions(%__MODULE__{} = state, group, topic) do
+    state
+    |> group_fence(group, topic)
+    |> Map.get(:left_at, %{})
+    |> Map.merge(committed_offsets(state, group, topic))
   end
 
   @doc """
@@ -1484,10 +1503,12 @@ defmodule Malachi.Metadata do
     end
   end
 
-  # Positions and generations are both pruned of retired ranges with one look at the topic's active ranges.
+  # Positions and generations are both pruned of retired ranges with one look at the topic's active ranges. What
+  # is pruned of the positions stays in the fence as `left_at`.
   defp fenced_commit(state, {group, topic} = key, offsets, generation, fence) do
     keep? = active_range_filter(state, topic)
-    committed = state |> committed_offsets(group, topic) |> Map.merge(offsets) |> Map.filter(keep?)
+    {committed, retired} = state |> committed_offsets(group, topic) |> Map.merge(offsets) |> Map.split_with(keep?)
+    fence = put_left_at(fence, left_at(state, fence, committed, retired))
 
     generations =
       fence.generations
@@ -1500,6 +1521,32 @@ defmodule Malachi.Metadata do
         group_fences: Map.put(state.group_fences, key, %{fence | generations: generations})
     }
   end
+
+  # Where the group stood in the retired ranges it has not moved on from. A commit in a range says what is left
+  # of everything that range descends from, so those go, which keeps at most one entry per branch of the topic.
+  # So does a range the topic never had, which a commit may name.
+  defp left_at(state, fence, committed, retired) do
+    case Map.merge(Map.get(fence, :left_at, %{}), retired) do
+      none when none == %{} ->
+        none
+
+      left ->
+        passed =
+          for positions <- [committed, left],
+              {range_id, _position} <- positions,
+              %{parents: parents} <- [Map.get(state.ranges, range_id)],
+              id <- parents,
+              into: MapSet.new(),
+              do: id
+
+        Map.filter(left, fn {range_id, _position} ->
+          is_map_key(state.ranges, range_id) and not MapSet.member?(passed, range_id)
+        end)
+    end
+  end
+
+  defp put_left_at(fence, none) when none == %{}, do: Map.delete(fence, :left_at)
+  defp put_left_at(fence, left), do: Map.put(fence, :left_at, left)
 
   # A segment exported before segments carried `opened_at` has no such key. It is completed with `nil`
   # (no known opening time, so the segment is due for an age roll) rather than left out, so every

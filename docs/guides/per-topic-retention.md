@@ -196,7 +196,7 @@ the pin's byte cap below in that measure: when they reach a segment depends on w
 byte cap has a warning of its own, at four fifths of it.
 
 After a split, a group is measured from where it stopped in the range that split, until it first commits in
-one of the new ones. From then on a new range it has not committed in counts its own records only, so what it
+one of the new ones, whatever it commits in the topic's other ranges meanwhile. From then on a new range it has not committed in counts its own records only, so what it
 had left of the old range for that one no longer shows as unread, though the pin still keeps it.
 
 **It keeps what they have not read**, once the policy also sets both caps, `retention.max_pin_age_ms` and

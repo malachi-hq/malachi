@@ -262,6 +262,14 @@ defmodule Malachi.Cluster.RetentionPinTest do
       assert %{expired: [], overridden: overridden} = plan(metadata, 12 * @minute)
       assert overridden == %{}
     end
+
+    test "a group that had read the range that split is not behind in it, whatever it commits there after" do
+      {metadata, _left, _right} = grown()
+      metadata = metadata |> open("g", 1_000) |> commit("g", %{@root => {0, 40}}, 3_000)
+      # only what the left child sealed, though the pin keeps the root for the right one
+      assert %{lags: %{{"g", "t"} => %{unread_bytes: 100}}, pinned: pinned} = plan(metadata, 5_000)
+      assert %{segments: 5} = pinned[{"g", "t"}]
+    end
   end
 
   describe "the alert with a pin on" do

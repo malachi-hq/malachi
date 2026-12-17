@@ -1,6 +1,7 @@
 defmodule Malachi.Retention.ConsumerMarksTest do
   use ExUnit.Case, async: true
 
+  alias Malachi.Metadata
   alias Malachi.Retention.ConsumerMarks
 
   doctest ConsumerMarks
@@ -123,6 +124,115 @@ defmodule Malachi.Retention.ConsumerMarksTest do
     test "an uncommitted child after a split adds nothing for a group that had read everything" do
       assert unread(split(), %{@left => {1, 5}}, :own) == %{}
       assert ConsumerMarks.total_bytes(unread(split(), %{@left => {1, 5}}, :lineage)) == 100
+    end
+  end
+
+  # The control plane prunes what a group committed in a range that split or merged at its next commit on any
+  # range of the topic, so these go through it instead of naming the commits.
+  describe "a group that commits elsewhere after a range split or merged" do
+    defp apply!(state, command) do
+      {state, reply} = Metadata.apply(state, command, 1)
+      refute match?({:error, _}, reply)
+      {state, reply}
+    end
+
+    defp seal(state, range_id, length) do
+      {state, _} = apply!(state, {:register_segment, range_id, {range_id, 0}, [:b1], 0})
+      {state, _} = apply!(state, {:seal_segment, {range_id, 0}, length, length, 1})
+      state
+    end
+
+    defp commit(state, range_id, position) do
+      {state, :ok} = apply!(state, {:commit_offset, "g", "t", %{range_id => position}, Bitwise.bsl(1, 32)})
+      state
+    end
+
+    defp topic do
+      {state, {:ok, root}} = apply!(Metadata.new(), {:create_topic, "t", 4})
+      {state, {:ok, 1}} = apply!(state, {:open_group, "g", "t"})
+      {seal(state, root, 10), root}
+    end
+
+    defp behind(state) do
+      ranges = Metadata.ranges_of_topic(state, "t")
+      view = ConsumerMarks.view(ranges, Map.new(ranges, &{&1.id, Metadata.segments_of_range(state, &1.id)}))
+      view |> unread(Metadata.last_positions(state, "g", "t"), :own) |> ConsumerMarks.total_bytes()
+    end
+
+    # a root split in two, its left child read to `left_at` of 5, then split as well
+    defp left_split(left_at) do
+      {state, root} = topic()
+      {state, {:ok, left, right}} = apply!(state, {:split_range, root})
+      state = state |> seal(left, 5) |> commit(left, {1, left_at}) |> commit(right, {1, 0})
+      {state, {:ok, grandchild, _other}} = apply!(state, {:split_range, left})
+      %{state: state, left: left, right: right, grandchild: grandchild}
+    end
+
+    test "is as far behind as it was, whether it had read everything or not" do
+      for {left_at, left_over} <- [{5, 0}, {3, 2}] do
+        %{state: state, left: left, right: right} = left_split(left_at)
+        assert behind(state) == left_over
+
+        state = commit(state, right, {1, 0})
+        refute is_map_key(Metadata.committed_offsets(state, "g", "t"), left)
+        assert behind(state) == left_over
+        assert behind(commit(state, right, {1, 0})) == left_over
+      end
+    end
+
+    test "is measured by its commit in the child from then on, and nothing of the old position is kept" do
+      %{state: state, left: left, right: right, grandchild: grandchild} = left_split(3)
+      state = commit(state, right, {1, 0})
+      assert Metadata.last_positions(state, "g", "t") == %{left => {1, 3}, right => {1, 0}}
+
+      state = commit(state, grandchild, {1, 4})
+      assert Metadata.last_positions(state, "g", "t") == %{right => {1, 0}, grandchild => {1, 4}}
+      refute is_map_key(Metadata.group_fence(state, "g", "t"), :left_at)
+      assert behind(state) == 1
+    end
+
+    test "counts a late commit on the range that split itself" do
+      {state, root} = topic()
+      {state, {:ok, left, _right}} = apply!(commit(state, root, {0, 4}), {:split_range, root})
+
+      state = commit(state, root, {0, 10})
+      assert Metadata.committed_offsets(state, "g", "t") == %{}
+      assert behind(state) == 0
+
+      # one that comes after the group moved on to a child says nothing anymore
+      state = state |> commit(left, {0, 10}) |> commit(root, {0, 4})
+      assert Metadata.last_positions(state, "g", "t") == %{left => {0, 10}}
+    end
+
+    test "keeps a position per branch when two ranges it read merged" do
+      {state, root} = topic()
+      {state, {:ok, left, right}} = apply!(state, {:split_range, root})
+      {state, {:ok, a, b}} = apply!(state, {:split_range, left})
+      state = state |> seal(a, 3) |> seal(b, 3) |> commit(a, {2, 3}) |> commit(b, {2, 1}) |> commit(right, {1, 0})
+      {state, {:ok, _merged}} = apply!(state, {:merge_ranges, a, b})
+
+      state = commit(state, right, {1, 0})
+      assert Metadata.last_positions(state, "g", "t") == %{a => {2, 3}, b => {2, 1}, right => {1, 0}}
+      assert behind(state) == 2
+    end
+
+    test "keeps no position of a range the topic never had, and goes with the topic" do
+      {state, root} = topic()
+      state = commit(state, {"t", 99}, {0, 3})
+      refute is_map_key(Metadata.group_fence(state, "g", "t"), :left_at)
+
+      {state, {:ok, _left, right}} = apply!(commit(state, root, {0, 4}), {:split_range, root})
+      state = commit(state, root, {0, 5})
+      assert Metadata.last_positions(state, "g", "t") == %{root => {0, 5}}
+
+      # a vnode split carries it
+      {_source, export} = Metadata.extract_topic(state, "t")
+      moved = Metadata.insert_topic(Metadata.new(), export)
+      assert Metadata.last_positions(moved, "g", "t") == %{root => {0, 5}}
+      assert Metadata.last_positions(commit(moved, right, {1, 0}), "g", "t") == %{right => {1, 0}}
+
+      {state, :ok} = apply!(state, {:retire_topic, "t"})
+      assert Metadata.last_positions(state, "g", "t") == %{}
     end
   end
 

@@ -120,7 +120,7 @@ defmodule Malachi.Retention.BacklogQuota do
     {bytes, group} =
       for %{active_at: at} = group when is_integer(at) <- view.groups, now_ms - at <= max_age_ms, reduce: {0, nil} do
         slowest ->
-          unread = ConsumerMarks.unread(marks_view, ConsumerMarks.marks(marks_view, group.commits, :own))
+          unread = ConsumerMarks.unread(marks_view, ConsumerMarks.marks(marks_view, group.stopped_at, :own))
           furthest(slowest, {ConsumerMarks.total_bytes(unread), group.name})
       end
 
