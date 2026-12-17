@@ -31,12 +31,30 @@ defmodule Malachi.Retention.ConsumerMarksTest do
       assert marks(split(), %{@left => {1, 2}, @right => {1, 0}}) == %{@root => 10, @left => 2, @right => 0}
     end
 
-    test "a child without a commit needs the whole history to lose nothing, and is behind on its own records only" do
+    test "a child without a commit needs the whole history to lose nothing, and is behind on its own records" do
       commits = %{@left => {1, 5}}
       assert marks(split(), commits, :lineage) == %{@root => 0, @left => 5, @right => 0}
       assert marks(split(), commits, :own) == %{@root => 10, @left => 5, @right => 0}
-      # a group that committed nowhere is behind by what the live ranges hold
-      assert marks(split(), %{}, :own) == %{@left => 0, @right => 0}
+      # a group that committed nowhere is behind by everything
+      assert marks(split(), %{}, :own) == %{@root => 0, @left => 0, @right => 0}
+    end
+
+    test "until it commits in a child, a group is behind from where it stopped in the range that split" do
+      assert marks(split(), %{@root => {0, 3}}, :own) == %{@root => 3, @left => 0, @right => 0}
+      assert marks(split(), %{@root => {0, 10}}, :own) == %{@root => 10, @left => 0, @right => 0}
+      # past a child's commit the one left in the root says nothing
+      assert marks(split(), %{@root => {0, 3}, @left => {1, 0}}, :own) == %{@root => 10, @left => 0, @right => 0}
+      assert marks(split(), %{@root => {0, 3}}, :lineage) == %{@root => 0, @left => 0, @right => 0}
+    end
+
+    test "a child that split again before anybody committed in it is still behind by its own records" do
+      grandchild = {"t", 3}
+      ranges = [range(@root, []), range(@left, [@root]), range(grandchild, [@root, @left])]
+      view = ConsumerMarks.view(ranges, %{@root => [sealed(0, 10, 10)], @left => [sealed(0, 5, 5)]})
+
+      assert marks(view, %{@root => {0, 10}}, :own) == %{@root => 10, @left => 0, grandchild => 0}
+      assert ConsumerMarks.total_bytes(unread(view, %{@root => {0, 10}}, :own)) == 5
+      assert unread(view, %{@left => {1, 5}}, :own) == %{}
     end
 
     test "a range that never split counts whole in both scopes while nobody committed" do
@@ -62,6 +80,11 @@ defmodule Malachi.Retention.ConsumerMarksTest do
 
       assert marks(view, %{merged => {2, 3}}) == %{@root => 10, @left => 5, @right => 3, merged => 0}
       assert marks(view, %{merged => {1, 2}}) == %{@root => 10, @left => 2, @right => 0, merged => 0}
+
+      # idle since the merge: behind by what it had left in each parent
+      assert unread(view, %{@left => {1, 5}, @right => {1, 8}}, :own) == %{}
+      assert ConsumerMarks.total_bytes(unread(view, %{@left => {1, 5}, @right => {1, 2}}, :own)) == 6
+      assert ConsumerMarks.total_bytes(unread(view, %{@left => {1, 5}}, :own)) == 8
     end
 
     test "a source some reader is past and that has nothing sealed left is nobody's need" do

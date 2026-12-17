@@ -15,9 +15,12 @@ defmodule Malachi.Retention.ConsumerMarks do
 
     * `:lineage` - what has to be kept so that no reader loses anything. The child counts as having read
       none of its ancestors.
-    * `:own` - how far behind the group is. Counting the ancestors again would report a group that had read
-      everything as a whole history behind the moment a range split, for as long as a child stays idle, so
-      a child without a commit counts its own records only.
+    * `:own` - how far behind the group is. Counting the ancestors as unread would report a group that had
+      read everything as a whole history behind the moment a range split, for as long as a child stays idle.
+      So every range counts from where the group stopped in it: its commit there, also when the range has
+      split since, or its start without one. The ancestors of a range the group committed in count only what
+      that commit leaves of them. The group's first commit in a child replaces the one in the range that split,
+      so from then on what an idle sibling had left of the ancestors is no longer in the control plane.
 
   A commit that names a source the range's history does not have counts as having read nothing.
   """
@@ -37,15 +40,18 @@ defmodule Malachi.Retention.ConsumerMarks do
           optional(any()) => any()
         }
 
-  @typedoc "One topic: the ranges readers hold positions in, and each range's start, sealed segments and end."
+  @typedoc """
+  One topic: its ranges, those of them readers hold positions in, and each range's start, sealed segments and end.
+  """
   @type view :: %{
+          ranges: [Metadata.range_meta()],
           readers: [Metadata.range_meta()],
           starts: %{Metadata.range_id() => non_neg_integer()},
           sealed: %{Metadata.range_id() => [segment()]},
           ends: RangeHistory.ends()
         }
 
-  @typedoc "Whether a range without a commit has its ancestors still to read (see the module doc)."
+  @typedoc "What a range without a commit has still to read of its ancestors (see the module doc)."
   @type scope :: :lineage | :own
 
   @typedoc "The lowest offset still needed of each range. A range nobody needs anything of has no entry."
@@ -55,6 +61,7 @@ defmodule Malachi.Retention.ConsumerMarks do
   @spec view([Metadata.range_meta()], %{Metadata.range_id() => [segment()]}) :: view()
   def view(ranges, sealed) do
     %{
+      ranges: ranges,
       readers: RangeHistory.readers(ranges),
       starts: Map.new(ranges, &{&1.id, Metadata.logical_start(&1)}),
       sealed: sealed,
@@ -75,23 +82,33 @@ defmodule Malachi.Retention.ConsumerMarks do
       %{{"t", 0} => 0, {"t", 1} => 4, {"t", 2} => 0}
       iex> Malachi.Retention.ConsumerMarks.marks(view, commits, :own)
       %{{"t", 0} => 10, {"t", 1} => 4, {"t", 2} => 0}
+      iex> Malachi.Retention.ConsumerMarks.marks(view, %{{"t", 0} => {0, 3}}, :own)
+      %{{"t", 0} => 3, {"t", 1} => 0, {"t", 2} => 0}
   """
   @spec marks(view(), Metadata.offsets(), scope()) :: marks()
   def marks(view, commits, scope) do
-    positions =
-      for reader <- view.readers, commit = Map.get(commits, reader.id), into: %{} do
-        {reader.id, position(reader, commit)}
-      end
+    {readers, own_only} = readers(view, commits, scope)
 
-    {readers, own_only} =
-      case scope do
-        :lineage -> {view.readers, []}
-        :own -> Enum.split_with(view.readers, &is_map_key(positions, &1.id))
+    positions =
+      for reader <- readers, commit = Map.get(commits, reader.id), into: %{} do
+        {reader.id, position(reader, commit)}
       end
 
     readers
     |> RangeHistory.least_read(positions, view.ends)
     |> Map.merge(Map.new(own_only, &{&1.id, 0}))
+  end
+
+  # Who is asked what they have read, and the ranges that count from their own start. A group is done with the
+  # ancestors of a range it committed in, but for what that commit says: it goes through them first.
+  defp readers(view, _commits, :lineage), do: {view.readers, []}
+
+  defp readers(view, commits, :own) do
+    passed = for range <- view.ranges, is_map_key(commits, range.id), id <- range.parents, into: MapSet.new(), do: id
+
+    view.ranges
+    |> Enum.reject(&(&1.id in passed))
+    |> Enum.split_with(&is_map_key(commits, &1.id))
   end
 
   # A position past the range's own records names a source its history does not have.
