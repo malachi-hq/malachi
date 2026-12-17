@@ -55,6 +55,8 @@ defmodule Malachi.Cluster.RetentionPinTest do
   defp expired(metadata, now, retention \\ %{}, groups \\ ["g"]),
     do: metadata |> plan(now, retention, groups) |> Map.fetch!(:expired) |> Enum.sort()
 
+  defp sorted(overridden), do: Map.new(overridden, fn {key, ids} -> {key, Enum.sort(ids)} end)
+
   # Four segments of ten offsets and 100 bytes, sealed a millisecond apart.
   defp four, do: seal(topic(), @root, for(i <- 0..3, do: {"s#{i}", 10, 100, 1_000 + i}))
 
@@ -165,7 +167,7 @@ defmodule Malachi.Cluster.RetentionPinTest do
       plan = plan(metadata, 15 * @minute + 1)
       assert Enum.sort(plan.expired) == ["s0", "s1", "s2", "s3"]
       # "s0" was read, so the cap released three
-      assert plan.overridden == %{{"t", :age} => 3}
+      assert sorted(plan.overridden) == %{{"t", :age} => ["s1", "s2", "s3"]}
       assert plan.pinned == %{}
     end
 
@@ -190,7 +192,7 @@ defmodule Malachi.Cluster.RetentionPinTest do
 
       plan = plan(metadata, 12 * @minute, %{}, ["alive", "dead"])
       assert Enum.sort(plan.expired) == ["s0", "s1"]
-      assert plan.overridden == %{{"t", :age} => 2}
+      assert sorted(plan.overridden) == %{{"t", :age} => ["s0", "s1"]}
       assert Map.keys(plan.pinned) == [{"alive", "t"}]
     end
   end
@@ -200,7 +202,7 @@ defmodule Malachi.Cluster.RetentionPinTest do
       metadata = open(four(), "g", 2_000)
       plan = plan(metadata, 5_000, %{max_pin_bytes: 250})
       assert Enum.sort(plan.expired) == ["s0", "s1"]
-      assert plan.overridden == %{{"t", :bytes} => 2}
+      assert sorted(plan.overridden) == %{{"t", :bytes} => ["s0", "s1"]}
       assert plan.pinned == %{{"g", "t"} => %{segments: 2, bytes: 200, near_cap: true}}
     end
 
@@ -222,6 +224,14 @@ defmodule Malachi.Cluster.RetentionPinTest do
         |> open("g", 2_000)
 
       assert expired(metadata, 5_000, %{max_pin_bytes: 100}) == ["l0"]
+
+      # the group is near the cap because one range is, and what every range released is reported
+      near = fn cap -> plan(metadata, 5_000, %{max_pin_bytes: cap}).pinned[{"g", "t"}] end
+      assert near.(200) == %{segments: 3, bytes: 300, near_cap: true}
+      assert near.(1_000) == %{segments: 3, bytes: 300, near_cap: false}
+
+      assert sorted(plan(metadata, 5_000, %{max_pin_bytes: 50}).overridden) == %{{"t", :bytes} => ["l0", "l1", "r0"]}
+      assert sorted(plan(metadata, 100 * @minute).overridden) == %{{"t", :age} => ["l0", "l1", "r0"]}
     end
   end
 
@@ -264,6 +274,17 @@ defmodule Malachi.Cluster.RetentionPinTest do
       assert %{headroom_ms: 100_000, near_expiry: true} = lag(metadata, 502_000, %{max_age_ms: 5_000})
       # an age rule longer than the pin still decides
       assert %{headroom_ms: 3_598_000, near_expiry: false} = lag(metadata, 3_000, %{max_age_ms: 60 * @minute})
+    end
+
+    test "there is none in a sweep where the byte cap releases something the group has not read" do
+      metadata = four() |> open("g", 2_000) |> open("ahead", 2_000) |> commit("ahead", %{@root => {0, 20}}, 2_000)
+      lags = fn cap -> plan(metadata, 3_000, %{max_pin_bytes: cap}, ["g", "ahead"]).lags end
+
+      assert %{{"g", "t"} => %{headroom_ms: 599_000}, {"ahead", "t"} => %{headroom_ms: 599_000}} = lags.(400)
+
+      # "s0" and "s1" go, which only "g" still had to read
+      assert %{{"g", "t"} => %{headroom_ms: 0, near_expiry: false}, {"ahead", "t"} => %{headroom_ms: 599_000}} =
+               lags.(200)
     end
   end
 

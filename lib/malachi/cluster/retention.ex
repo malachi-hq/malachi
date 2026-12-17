@@ -128,7 +128,8 @@ defmodule Malachi.Cluster.Retention do
   @typedoc """
   How far one listed group is behind the retention rules: the sealed bytes it has not read, how long until
   the age rule removes the first of them, the pin's age included when it is on (`nil` when nothing unread can
-  expire by age), and whether less than a fifth of the time it had is left.
+  expire by age), and whether less than a fifth of the time it had is left. The headroom is 0 in a sweep where
+  `max_pin_bytes` releases something the group has not read; how far off that is, only `t:pin/0` says.
   """
   @type lag :: %{unread_bytes: non_neg_integer(), headroom_ms: non_neg_integer() | nil, near_expiry: boolean()}
 
@@ -143,14 +144,14 @@ defmodule Malachi.Cluster.Retention do
 
   @typedoc """
   One sweep's decision (`plan/5`): the segments to expire, what each held topic keeps, what each listed group
-  keeps (`pinned`), how many segments a cap releases that a listed group has not read (`overridden`), and how
-  far behind each listed group is (`lags`).
+  keeps (`pinned`), which of the expired segments a cap released although a listed group has not read them
+  (`overridden`), and how far behind each listed group is (`lags`).
   """
   @type plan :: %{
           expired: [Metadata.segment_id()],
           held: %{Metadata.topic_name() => held()},
           pinned: %{Metadata.group_topic() => pin()},
-          overridden: %{{Metadata.topic_name(), pin_cap()} => pos_integer()},
+          overridden: %{{Metadata.topic_name(), pin_cap()} => [Metadata.segment_id(), ...]},
           lags: %{Metadata.group_topic() => lag()}
         }
 
@@ -242,7 +243,7 @@ defmodule Malachi.Cluster.Retention do
       held: held(metadata, by_range),
       pinned: pins.pinned,
       overridden: pins.overridden,
-      lags: for(topic <- listed, {key, lag} <- topic_lags(topic, now_ms), into: %{}, do: {key, lag})
+      lags: for(topic <- listed, {key, lag} <- topic_lags(topic, pins.overridden, now_ms), into: %{}, do: {key, lag})
     }
   end
 
@@ -416,12 +417,11 @@ defmodule Malachi.Cluster.Retention do
       end)
       |> Enum.split_with(fn {_segment, groups} -> groups != [] end)
 
-    over_bytes =
-      young |> Enum.map(&elem(&1, 0)) |> expire_oldest(&bytes/1, bounds.max_pin_bytes, :at_most) |> MapSet.new()
-
-    kept = Enum.reject(young, fn {segment, _groups} -> MapSet.member?(over_bytes, segment.id) end)
+    over_bytes = young |> Enum.map(&elem(&1, 0)) |> expire_oldest(&bytes/1, bounds.max_pin_bytes, :at_most)
+    released = MapSet.new(over_bytes)
+    kept = Enum.reject(young, fn {segment, _groups} -> segment.id in released end)
     kept_bytes = Enum.reduce(kept, 0, fn {segment, _groups}, total -> bytes(segment) + total end)
-    near_cap = MapSet.size(over_bytes) > 0 or kept_bytes * 5 > bounds.max_pin_bytes * 4
+    near_cap = over_bytes != [] or kept_bytes * 5 > bounds.max_pin_bytes * 4
 
     %{
       kept: Enum.reduce(kept, pins.kept, fn {segment, _groups}, ids -> MapSet.put(ids, segment.id) end),
@@ -430,7 +430,9 @@ defmodule Malachi.Cluster.Retention do
           pinned -> add_pin(pinned, {group.name, topic}, bytes(segment), near_cap)
         end,
       overridden:
-        pins.overridden |> override({topic, :age}, length(lapsed)) |> override({topic, :bytes}, MapSet.size(over_bytes))
+        pins.overridden
+        |> override({topic, :age}, Enum.map(lapsed, fn {segment, _groups} -> segment.id end))
+        |> override({topic, :bytes}, over_bytes)
     }
   end
 
@@ -445,18 +447,26 @@ defmodule Malachi.Cluster.Retention do
     end)
   end
 
-  defp override(overridden, _key, 0), do: overridden
-  defp override(overridden, key, segments), do: Map.update(overridden, key, segments, &(&1 + segments))
+  defp override(overridden, _key, []), do: overridden
+  defp override(overridden, key, ids), do: Map.update(overridden, key, ids, &(ids ++ &1))
 
   # --- how far behind the listed groups are ---
 
-  defp topic_lags(%{topic: topic, bounds: bounds, view: view, groups: groups}, now_ms) do
+  defp topic_lags(%{topic: topic, bounds: bounds, view: view, groups: groups}, overridden, now_ms) do
+    over_bytes = overridden |> Map.get({topic, :bytes}, []) |> MapSet.new()
+
     for group <- groups do
       unread = ConsumerMarks.unread(view, ConsumerMarks.marks(view, group.commits, :own))
-
-      {{group.name, topic},
-       Map.put(headroom(unread, group, bounds, now_ms), :unread_bytes, ConsumerMarks.total_bytes(unread))}
+      lag = unread |> headroom(group, bounds, now_ms) |> released(unread, over_bytes)
+      {{group.name, topic}, Map.put(lag, :unread_bytes, ConsumerMarks.total_bytes(unread))}
     end
+  end
+
+  # What the byte cap releases in this sweep has no time left, whatever its age. `near_expiry` stays the age
+  # rule's: the cap has warnings of its own (`near_cap`, `overridden`).
+  defp released(lag, unread, over_bytes) do
+    gone? = Enum.any?(unread, fn {_id, segments} -> Enum.any?(segments, &(elem(&1, 0).id in over_bytes)) end)
+    if gone?, do: %{lag | headroom_ms: 0}, else: lag
   end
 
   # The least time any unread segment has left, and whether that is under a fifth of what it was given.

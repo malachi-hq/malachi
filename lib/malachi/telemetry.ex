@@ -123,20 +123,24 @@ defmodule Malachi.Telemetry do
       that a topic's policy lists is, at the latest sweep: `lags` maps `{group, topic}` to its
       `unread_bytes` (sealed segments only, a segment read in part counted in proportion), its
       `headroom_ms` before the age rule removes the first of them (`nil` when nothing unread can expire by
-      age) and whether it is `near_expiry`. A listed group the topic does not know is left out. Emitted and
+      age, 0 in a sweep where `max_pin_bytes` releases one) and whether it is `near_expiry`. A listed group the topic does not know is left out. Emitted and
       replaced as `:held` is.
     * `[:malachi, :retention, :pinned]`. `%{groups}` / `%{pinned}` - what each listed consumer group kept
       from the latest sweep because it has not read it: `pinned` maps `{group, topic}` to the `segments`
       and `bytes` the other rules would have expired, and whether a range of it is `near_cap` of
       `max_pin_bytes`. A segment two groups keep counts for both. Emitted and replaced as `:held` is.
-    * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep expired segments a
+    * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep deleted segments a
       listed group has not read, because the pin reached its `cap`: `:age` (`max_pin_age_ms`) or `:bytes`
-      (`max_pin_bytes`). Nothing is emitted for a topic whose caps released nothing unread.
+      (`max_pin_bytes`). A segment whose delete was refused is not counted until it lands. Nothing is emitted
+      for a topic whose caps released nothing unread.
     * `[:malachi, :backlog, :measured]`. `%{topics}` / `%{backlogs}` - a pass of this node's backlog quota
       worker: `backlogs` maps every topic under a quota to the sealed `bytes` its slowest counted group has
       not read, the `limit`, and that `group`. Each pass replaces the one before. Every node emits its own,
       of the same topics, so they are not to be added up.
     * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
+
+  Reserved for later retention work, not emitted yet, so that the name is chosen once:
+
     * `[:malachi, :storage, :roll]` with `reason: :size | :time` - why a segment was rolled.
 
   Emitting is a no-op fast path when nothing is attached, so these are safe on the hot path.

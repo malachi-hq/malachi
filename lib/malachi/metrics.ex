@@ -359,7 +359,7 @@ defmodule Malachi.Metrics do
   end
 
   @doc """
-  Records that a sweep expired `segments` of `topic` that a consumer group its policy lists has not read,
+  Records that a sweep deleted `segments` of `topic` that a consumer group its policy lists has not read,
   because the pin reached its `cap` (from the retention pin override telemetry event).
   """
   @spec record_retention_pin_override(String.t(), :age | :bytes, pos_integer()) :: :ok

@@ -49,9 +49,10 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   fifth of the time the age rule gives it is also logged, once per crossing.
 
   `[:malachi, :retention, :pinned]` is reported the same way too, with what each of those groups keeps past the
-  other rules, and `[:malachi, :retention, :pin_override]` counts what a cap of the pin released although a
-  group had not read it. A group nearing `max_pin_bytes` in a range, and a topic one of whose caps starts
-  releasing unread data, are each logged once per crossing.
+  other rules, and `[:malachi, :retention, :pin_override]` counts what the sweep deleted because a cap of the pin
+  released it although a group had not read it: a delete the control plane refused is not in it. A group nearing
+  `max_pin_bytes` in a range, and a topic one of whose caps starts deleting unread data, are each logged once
+  per crossing.
   """
 
   use GenServer
@@ -168,12 +169,15 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     Telemetry.retention_held(held)
     Telemetry.retention_group_lag(lags)
     Telemetry.retention_pinned(plan.pinned)
-    for {{topic, cap}, segments} <- plan.overridden, do: Telemetry.retention_pin_override(topic, cap, segments)
-    state = warn(state, plan)
 
     for topic <- Retention.unresolved_policies(metadata, policies), do: Telemetry.retention_unresolved_policy(topic)
 
-    labels = for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: expire(state, segment)
+    replies = for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: {id, expire(state, segment)}
+    labels = Enum.map(replies, &elem(&1, 1))
+
+    overridden = deleted(plan.overridden, replies)
+    for {{topic, cap}, segments} <- overridden, do: Telemetry.retention_pin_override(topic, cap, segments)
+    state = warn(state, %{plan | overridden: overridden})
 
     # After the expiry, from the same read: a segment this asks to seal is still active, so it cannot be
     # among what was just expired, and it becomes expirable only once its seal has landed.
@@ -185,6 +189,14 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     duration_us = System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
     Telemetry.retention_sweep(duration_us, Enum.count(labels, &(&1 == :ok)), Enum.count(labels, &failed?/1))
     {expired_ids, PeriodicWorker.resume(state)}
+  end
+
+  # How many of the segments each cap released this sweep deleted. A refused one is released again by the next
+  # sweep, and counts when its delete lands.
+  defp deleted(overridden, replies) do
+    deleted = for {id, :ok} <- replies, into: MapSet.new(), do: id
+
+    for {key, ids} <- overridden, count = Enum.count(ids, &(&1 in deleted)), count > 0, into: %{}, do: {key, count}
   end
 
   # One line when a condition starts, not one per sweep: the gauges say how far it is. A condition that ended

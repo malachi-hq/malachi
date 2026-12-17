@@ -345,7 +345,8 @@ defmodule Malachi.Metrics.Prometheus do
         "malachi_retention_group_headroom_seconds",
         :gauge,
         "Time left before age retention removes the oldest sealed data that group has not read, the pin's " <>
-          "max_pin_age_ms included when it is on; no series while nothing it has not read can expire by age",
+          "max_pin_age_ms included when it is on; 0 in a sweep where max_pin_bytes releases some of it, which " <>
+          "malachi_retention_pinned_bytes shows coming; no series while nothing it has not read can expire by age",
         for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels.(lag), ms / 1000})
       ),
       metric(
@@ -364,7 +365,7 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_retention_pin_overrides_total",
         :counter,
-        "Sealed segments the sweep released although a consumer group had not read them, because the pin " <>
+        "Sealed segments the sweep deleted although a consumer group had not read them, because the pin " <>
           "reached a cap: cap=age is max_pin_age_ms, cap=bytes is max_pin_bytes",
         Enum.map(retention.pin_overrides, &{[topic: &1.topic, cap: &1.cap], &1.segments})
       ),
