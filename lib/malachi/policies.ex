@@ -59,6 +59,9 @@ defmodule Malachi.Policies do
           resolution: Retention.resolution(),
           retention: %{atom() => {non_neg_integer() | nil, Retention.origin()}},
           spread_by: {String.t() | nil, :policy | :global},
+          consumer_groups: {[String.t()] | nil, :policy | :global},
+          backlog_max_bytes: {pos_integer() | nil, :policy | :global},
+          unknown_groups: [String.t()],
           legal_hold: Malachi.Metadata.legal_hold() | nil
         }
 
@@ -73,6 +76,7 @@ defmodule Malachi.Policies do
           | {:policy_in_use, [String.t()]}
           | {:bindings_unavailable, term()}
           | {:unknown_policy_field | :invalid_policy_field | :duplicate_policy_field, String.t()}
+          | {:missing_policy_field, String.t(), String.t()}
           | {:unsupported_policy_field, String.t(), non_neg_integer(), non_neg_integer()}
           | {:unsupported_command, term(), non_neg_integer(), non_neg_integer()}
           | term()
@@ -83,12 +87,16 @@ defmodule Malachi.Policies do
   `policy` is either a policy map or the flat `{field, value}` pairs every surface carries
   (`Malachi.Cluster.Policy.from_pairs/2`). The store validates the definition against the cluster's
   effective machine version.
+
+  It replaces the whole definition: a field the new one leaves out is gone, so redefining a policy without
+  its `consumer_groups` stops retention waiting for them.
   """
   @spec define(Policy.name(), Policy.t() | [{String.t(), term()}], actor()) :: :ok | {:error, reason()}
   def define(name, policy, actor) do
     result =
       with :ok <- check_name(name),
-           {:ok, policy} <- to_policy(policy) do
+           {:ok, policy} <- to_policy(policy),
+           :ok <- check_groups(policy) do
         PolicyStore.define(name, policy)
       end
 
@@ -154,6 +162,9 @@ defmodule Malachi.Policies do
   reports is what the data sees. A store that cannot be read is an error here, never an empty store:
   answering "no policies" would report the global limits for a topic whose policy holds its data longer.
 
+  `unknown_groups` are the groups the policy lists that have neither joined nor committed on the topic, as
+  this node last saw it. Such a group protects nothing yet: it is one that has not started, or a typo.
+
   `legal_hold` is the topic's legal hold (`Malachi.LegalHold`), or `nil`: while one is in place, none of
   the retention bounds reported here expires anything.
   """
@@ -162,8 +173,11 @@ defmodule Malachi.Policies do
     with :ok <- check_topic(topic),
          {:ok, name} <- broker_call(fn -> BrokerServer.topic_policy_name(DataPlaneRouter.shard_for(topic), topic) end),
          {:ok, hold} <- broker_call(fn -> BrokerServer.legal_hold(DataPlaneRouter.shard_for(topic), topic) end),
-         {:ok, policies} <- PolicyStore.fetch_all() do
-      definition = if name, do: Map.get(policies, name)
+         {:ok, policies} <- PolicyStore.fetch_all(),
+         definition = if(name, do: Map.get(policies, name)),
+         {groups, _origin} = consumer_groups = Policy.effective_policy_only(definition, :consumer_groups),
+         {:ok, unknown} <-
+           broker_call(fn -> BrokerServer.unknown_groups(DataPlaneRouter.shard_for(topic), topic, groups || []) end) do
       unresolved_backstop = Application.get_env(:malachi, :retention_unresolved_policy_max_age_ms)
       effective = Retention.effective(name, policies, Malachi.Application.retention_policy(), unresolved_backstop)
 
@@ -175,6 +189,9 @@ defmodule Malachi.Policies do
          resolution: effective.resolution,
          retention: effective.retention,
          spread_by: Policy.effective_spread_by(definition, Application.get_env(:malachi, :log_spread_by)),
+         consumer_groups: consumer_groups,
+         backlog_max_bytes: Policy.effective_policy_only(definition, :backlog_max_bytes),
+         unknown_groups: unknown,
          legal_hold: hold
        }}
     end
@@ -187,7 +204,7 @@ defmodule Malachi.Policies do
   """
   @spec effective_pairs(topic_policy()) :: [{String.t(), term(), atom()}]
   def effective_pairs(%{} = topic_policy) do
-    effective = Map.take(topic_policy, [:retention, :spread_by])
+    effective = Map.take(topic_policy, [:retention, :spread_by, :consumer_groups, :backlog_max_bytes])
 
     for %{name: name, path: path} <- Policy.fields(), {value, origin} <- [get_in(effective, path)] do
       {name, value, origin}
@@ -218,12 +235,26 @@ defmodule Malachi.Policies do
       when field_reason in [:unknown_policy_field, :invalid_policy_field, :duplicate_policy_field],
       do: "#{field_reason}: #{name}"
 
+  def reason_string({:missing_policy_field, name, required}),
+    do: "missing_policy_field: #{name} needs #{required} set in the same policy"
+
   def reason_string({:unsupported_policy_field, name, since, effective}),
     do: "unsupported_policy_field: #{name}: " <> MachineVersion.upgrade_pending_message(since, effective)
 
   def reason_string(reason), do: AdminCall.reason_string(reason)
 
   defp check_name(name), do: if(Policy.valid_name?(name), do: :ok, else: {:error, :invalid_policy_name})
+
+  # The names reach log lines and metric labels, so they pass the rule every other name does; `%{` would be
+  # read as a placeholder by the log line it is interpolated into. A value that is not a proper list is the
+  # store's to refuse.
+  defp check_groups(%{consumer_groups: groups}) when is_list(groups) do
+    if List.improper?(groups) or Enum.all?(groups, &(AdminCall.name?(&1) and not String.contains?(&1, "%{"))),
+      do: :ok,
+      else: {:error, {:invalid_policy_field, "consumer_groups"}}
+  end
+
+  defp check_groups(_policy), do: :ok
 
   defp check_topic(topic), do: AdminCall.check_topic(topic)
 

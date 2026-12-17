@@ -14,6 +14,10 @@ A policy is a named, cluster-wide definition. It can set:
 | `retention.max_bytes` | non-negative integer | per range, the oldest sealed segments expire until the range fits |
 | `retention.segment_max_age_ms` | integer, at least 60000 | an active segment older than this is sealed, so age retention can see it |
 | `retention.max_records` | non-negative integer | per range, the oldest sealed segments expire while the newer ones still hold this many records (see [Keeping the last N records](#keeping-the-last-n-records)) |
+| `consumer_groups` | 1 to 64 group names, each 1 to 255 bytes | the consumer groups whose reading matters (see [Waiting for consumer groups](#waiting-for-consumer-groups)) |
+| `retention.max_pin_age_ms` | integer, at least 60000 | how long a listed group keeps a sealed segment it has not read |
+| `retention.max_pin_bytes` | positive integer | per range, how many bytes the listed groups keep past the other rules |
+| `backlog_max_bytes` | positive integer | per topic, the unread bytes past which producers are refused (see [The backlog quota](#the-backlog-quota)) |
 | `spread_by` | broker attribute key | the failure domain the topic's new segments, and the replicas healing puts in place of lost ones, are spread across |
 
 A topic is **bound** to a policy by name. One policy can serve any number of topics, and changing it
@@ -25,9 +29,9 @@ topic's own state, and travels with it when a vnode split moves it.
 Each field of a policy is in one of three states, and every surface keeps them apart:
 
 - **Left out**: the topic inherits the cluster's global value (`MALACHI_RETENTION_MAX_AGE_MS`,
-  `MALACHI_RETENTION_MAX_BYTES`, `MALACHI_SEGMENT_MAX_AGE_MS`, `MALACHI_LOG_SPREAD_BY`). The one
-  exception is `retention.max_records`, which has no global value: left out, it is off, and `get` shows
-  it as `off (global)`. A policy written before the field existed therefore never starts deleting by
+  `MALACHI_RETENTION_MAX_BYTES`, `MALACHI_SEGMENT_MAX_AGE_MS`, `MALACHI_LOG_SPREAD_BY`). The
+  exceptions are `retention.max_records` and the consumer group fields, which have no global value: left
+  out, they are off. A policy written before the field existed therefore never starts deleting by
   count when a node is upgraded.
 - **Off** (`null`, `--off`): that rule does not apply to the policy's topics, whatever the global says.
 - **Zero** is a real budget. `retention.max_bytes=0` expires every sealed segment the rule can see.
@@ -100,7 +104,12 @@ time and bound once the upgrade is finalized.
 A field added to policies by a later release is refused the same way (`unsupported_policy_field`) until
 the cluster reaches the version that introduced it. `retention.segment_max_age_ms` is the first: it needs
 version 6. `retention.max_records` needs version 12, and so does turning it off (`--off`), since that sets
-the field too; until then no topic applies it, so there is nothing to turn off.
+the field too; until then no topic applies it, so there is nothing to turn off. `consumer_groups`,
+`retention.max_pin_age_ms`, `retention.max_pin_bytes` and `backlog_max_bytes` need version 14.
+
+`consumer_groups` is a list, which policy responses on the wire had never carried: a client from before it
+cannot decode one, and since `list_policies` answers every policy at once, one policy with the field is
+enough to fail the whole listing for that client. Upgrade the clients that read policies before setting it.
 
 ## Rolling quiet topics by age
 
@@ -172,3 +181,99 @@ What it guarantees, precisely:
 mix malachi.policy define last-thousand --set retention.max_records=1000 --off retention.max_age_ms
 mix malachi.policy bind sensor-readings last-thousand
 ```
+
+## Waiting for consumer groups
+
+The rules above look at the data and never at who has read it: a group stopped for longer than
+`max_age_ms` loses what it had not read. A policy can list the groups that matter, and does two things
+with the list.
+
+**It reports them.** With `consumer_groups` alone, every sweep measures how far behind each listed group is
+and how long until the age rule reaches what it has not read, exports both (see
+[Operations](operations.md#retention-metrics)), and logs a warning once when less than a fifth of that
+time is left. Nothing is kept longer. The size and record count rules have no such warning, and neither does
+the pin's byte cap below in that measure: when they reach a segment depends on what producers write next. The
+byte cap has a warning of its own, at four fifths of it.
+
+After a split, a group is measured from where it stopped in the range that split, until it first commits in
+one of the new ones, whatever it commits in the topic's other ranges meanwhile. From then on a new range it has not committed in counts its own records only, so what it
+had left of the old range for that one no longer shows as unread, though the pin still keeps it.
+
+**It keeps what they have not read**, once the policy also sets both caps, `retention.max_pin_age_ms` and
+`retention.max_pin_bytes`. Neither has a default and one is refused without the other, so how much disk a
+stopped consumer can take is always a number somebody chose.
+
+```bash
+mix malachi.policy define billing-events \
+  --set retention.max_age_ms=86400000 \
+  --set consumer_groups=billing --set consumer_groups=audit \
+  --set retention.max_pin_age_ms=604800000 \
+  --set retention.max_pin_bytes=10737418240
+mix malachi.policy bind orders billing-events
+```
+
+`orders` keeps a day of data, and up to a week or 10 GiB per range of what `billing` or `audit` has not
+read. The slowest listed group decides.
+
+What it does, precisely:
+
+- **A group counts on a topic once it has joined or committed there.** A listed name the topic does not
+  know holds nothing, and `mix malachi.policy get <topic>` prints it as an `unknown group`, which is how a
+  typo shows. A group that keeps its positions somewhere else and never commits them to Malachi is never
+  seen, and gets no protection.
+- **The age cap runs per segment**, from whichever came last: the segment's seal, or the last time the
+  group was seen on the topic (its last commit on any of the topic's ranges, or its first join while it has
+  never committed). Joining again without committing does not renew it. A group that commits on one range
+  therefore keeps what it has not read of every other one, up to the byte cap.
+- **The byte cap is per range** and releases the oldest first. The disk the pin can take is
+  `max_pin_bytes`, times the topic's ranges (the ones retired by a split or a merge included), times the
+  replication factor.
+- **After a split**, a new range nobody has committed in holds its whole history, since its reader is
+  served the history of the range it came from first.
+- **A [legal hold](legal-hold.md) still wins over everything**, and a [purge](purging-a-topic.md) still
+  removes what nobody read: the pin only holds back the age, size and record count rules.
+- **On a sealed topic** no group can commit any more, so what it had not read stays until a cap releases it.
+
+### A group that died
+
+A listed group that stopped for good keeps holding a window: each new segment stays `max_pin_age_ms` from its
+own seal, up to `max_pin_bytes`. In practice the topic's age retention goes from `max_age_ms` to
+`max_pin_age_ms` until somebody acts. Redefine the policy without the group, or bind the topic to another
+policy; the next sweep expires what it held.
+
+`define` replaces the whole definition. Redefining a policy to change one bound and leaving out
+`consumer_groups` or the caps turns the pin and the quota off.
+
+### The backlog quota
+
+`backlog_max_bytes` refuses producers once the slowest listed group is more than that many bytes behind on
+the topic. It needs the list and both caps, and it exists to act before they do: producers slow down while
+the data is still there, instead of a cap deleting what a group had not read. Set it below what the caps
+allow.
+
+An append to a topic over the quota is answered `backlog_full` at its sequence, with the stream left open
+([what a client should do](../RATE_LIMITING.md#what-a-client-sees)). The topic takes appends again once the
+group has committed far enough.
+
+- **It is per topic**, the sum over its ranges, while `max_pin_bytes` is per range.
+- **It counts sealed segments only**, and a segment read in part in proportion to the offsets left. Each
+  node measures every 5 seconds (`MALACHI_BACKLOG_INTERVAL_MS`), so producers can go past the quota by
+  what they write in about that long plus one active segment per range. It bounds a backlog; it is not a
+  hard limit on disk.
+- **Each node answers from its own measurement**, so for a few seconds one can refuse while another, leading
+  another range of the topic, still takes appends.
+- **A split does not by itself refuse producers**: a group that had read everything has nothing more to read
+  after it. One that was behind stays as far behind, as measured above.
+- **A dead group leaves it by itself**, `max_pin_age_ms` after it was last seen. To open the topic sooner,
+  redefine the policy without the group or bind the topic to another.
+- **When in doubt it takes the write**: a node that has no measurement, or whose last read of the topic's
+  metadata is over a minute old (or three intervals, when those are longer), refuses nothing.
+
+### Who can move these limits
+
+Group names are not authenticated. Anyone allowed to `consume` a topic can join a listed group there, and so
+can hold its data up to the caps by not reading, keep its producers refused for as long as they go on
+committing a low position, or release data the real group has not read by committing a high one. A commit
+far past the end of a range counts as having read everything in it, segments still to be written
+included, until a lower one replaces it. Give `consume` on a topic whose policy lists groups only to who
+you would trust with that ([Per-topic ACLs](per-topic-acls.md)).

@@ -78,12 +78,17 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
         if MachineVersion.refusal?(reply) or cas_refused?(command, reply) or refused_commit?(command, reply) or
              reply in [{:error, :legal_hold}, {:error, :migrating}],
            do: {metadata, reply},
-           else: {elem(Metadata.apply(metadata, command, System.system_time(:millisecond)), 0), reply}
+           else: {follow(metadata, command, reply, System.system_time(:millisecond)), reply}
 
       {:error, reason} ->
         {metadata, {:error, reason}}
     end
   end
+
+  defp follow(metadata, {:create_topic, _name, _bits} = command, {:ok, root_id}, now_ms),
+    do: Metadata.follow_create(metadata, command, root_id, now_ms)
+
+  defp follow(metadata, command, _reply, now_ms), do: elem(Metadata.apply(metadata, command, now_ms), 0)
 
   # A group member's commit the log refused: applied to the cache instead, it would meet the cache's own
   # fence, which may lag the log's and take what the log refused, putting a position the group never
@@ -123,7 +128,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp deadline({:bind_topic_policy, _topic, _name}), do: @admin_command_deadline_ms
   defp deadline({:set_range_starts, _topic, _starts}), do: @admin_command_deadline_ms
   defp deadline({:set_topic_hold, _topic, _request}), do: @admin_command_deadline_ms
-  defp deadline({:delete_topic, _topic}), do: @admin_command_deadline_ms
+  defp deadline({:retire_topic, _topic}), do: @admin_command_deadline_ms
   defp deadline({:open_group, _group, _topic}), do: @group_command_deadline_ms
   defp deadline({:commit_offset, _group, _topic, _offsets, _generation}), do: @group_command_deadline_ms
   defp deadline(_data_path), do: nil

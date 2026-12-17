@@ -223,6 +223,11 @@ defmodule Malachi.Cluster.DSRSM do
     query(dsrsm, topic_name, &Metadata.committed_offsets(&1, group, topic_name)) || %{}
   end
 
+  @doc "Whether a consumer group exists for `topic_name` (`Malachi.Metadata.group_known?/3`)."
+  @spec group_known?(t(), Metadata.group(), Metadata.topic_name()) :: boolean()
+  def group_known?(%__MODULE__{} = dsrsm, group, topic_name),
+    do: query(dsrsm, topic_name, &Metadata.group_known?(&1, group, topic_name)) == true
+
   @doc """
   The NAME of the storage policy `topic_name` points at, or `nil` if it points at none or the topic is
   unknown. The definition behind the name is a cluster object (`Malachi.Cluster.PolicyStore`).
@@ -241,6 +246,14 @@ defmodule Malachi.Cluster.DSRSM do
   def topics_bound_to(%__MODULE__{vnodes: vnodes}, name) do
     vnodes |> Map.values() |> Enum.flat_map(&Metadata.topics_bound_to(&1, name)) |> Enum.sort()
   end
+
+  @doc """
+  What judging the backlog of the topics bound to the given policies takes (`Malachi.Metadata.backlog_views/2`),
+  from every vnode, read where each is: building `merged_metadata/1` for a few topics would copy them all.
+  """
+  @spec backlog_views(t(), %{Metadata.policy_name() => [Metadata.group()]}) :: [Metadata.backlog_view()]
+  def backlog_views(%__MODULE__{vnodes: vnodes}, groups_by_policy),
+    do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.backlog_views(&1, groups_by_policy))
 
   @doc """
   The union of every vnode's `Metadata`: a single flat view for whole-cluster consumers (retention,
@@ -269,7 +282,9 @@ defmodule Malachi.Cluster.DSRSM do
       # Shards are disjoint by topic (and range), so the index keys never collide: a plain merge keeps
       # the reverse indexes exact on the merged view too.
       topic_ranges: Map.merge(acc.topic_ranges, from.topic_ranges),
-      range_segments: Map.merge(acc.range_segments, from.range_segments)
+      range_segments: Map.merge(acc.range_segments, from.range_segments),
+      range_seq_floor: max(acc.range_seq_floor, from.range_seq_floor),
+      group_epoch_floor: max(acc.group_epoch_floor, from.group_epoch_floor)
     }
   end
 
@@ -291,9 +306,17 @@ defmodule Malachi.Cluster.DSRSM do
       else
         acc
         |> displaced_topics(source_id, new_vnode_id)
-        |> Enum.reduce(acc, &migrate_topic(&2, &1, source_id, new_vnode_id))
+        |> Enum.reduce(carry_floors(acc, source_id, new_vnode_id), &migrate_topic(&2, &1, source_id, new_vnode_id))
       end
     end)
+  end
+
+  # A topic deleted on the source may be created again on the new vnode, which has to number it above the
+  # deleted one as the source would have.
+  defp carry_floors(dsrsm, source_id, new_vnode_id) do
+    command = dsrsm.vnodes |> Map.fetch!(source_id) |> Metadata.floors_command()
+    vnodes = Map.update!(dsrsm.vnodes, new_vnode_id, &elem(Metadata.apply(&1, command), 0))
+    %{dsrsm | vnodes: vnodes}
   end
 
   defp displaced_topics(dsrsm, source_id, new_vnode_id) do

@@ -119,10 +119,29 @@ defmodule Malachi.Telemetry do
       leads) emits it after every sweep it completes, and empty on a tick where it does not lead, so it
       replaces that coordinator's previous report rather than adding to it. A tick that skips its sweep
       (the policies or the metadata could not be read) emits nothing, and the last report stands.
+    * `[:malachi, :retention, :group_lag]`. `%{groups}` / `%{lags}` - how far behind each consumer group
+      that a topic's policy lists is, at the latest sweep: `lags` maps `{group, topic}` to its
+      `unread_bytes` (sealed segments only, a segment read in part counted in proportion), its
+      `headroom_ms` before the age rule removes the first of them (`nil` when nothing unread can expire by
+      age, 0 in a sweep where `max_pin_bytes` releases one) and whether it is `near_expiry`. A listed group the topic does not know is left out. Emitted and
+      replaced as `:held` is.
+    * `[:malachi, :retention, :pinned]`. `%{groups}` / `%{pinned}` - what each listed consumer group kept
+      from the latest sweep because it has not read it: `pinned` maps `{group, topic}` to the `segments`
+      and `bytes` the other rules would have expired, and whether a range of it is `near_cap` of
+      `max_pin_bytes`. A segment two groups keep counts for both. Emitted and replaced as `:held` is.
+    * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep deleted segments a
+      listed group has not read, because the pin reached its `cap`: `:age` (`max_pin_age_ms`) or `:bytes`
+      (`max_pin_bytes`). A segment counts when its delete is confirmed: not while it is refused, and
+      not when the answer was lost, even if the delete landed. Nothing is emitted for a topic whose caps
+      released nothing unread.
+    * `[:malachi, :backlog, :measured]`. `%{topics}` / `%{backlogs}` - a pass of this node's backlog quota
+      worker: `backlogs` maps every topic under a quota to the sealed `bytes` its slowest counted group has
+      not read, the `limit`, and that `group`. Each pass replaces the one before. Every node emits its own,
+      of the same topics, so they are not to be added up.
+    * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
 
-  Reserved for later retention work, not emitted yet, so that the names are chosen once:
+  Reserved for later retention work, not emitted yet, so that the name is chosen once:
 
-    * `[:malachi, :retention, :pinned]` - segments a consumer group keeps from expiring.
     * `[:malachi, :storage, :roll]` with `reason: :size | :time` - why a segment was rolled.
 
   Emitting is a no-op fast path when nothing is attached, so these are safe on the hot path.
@@ -322,6 +341,45 @@ defmodule Malachi.Telemetry do
   @spec retention_held(%{String.t() => %{segments: non_neg_integer(), bytes: non_neg_integer()}}) :: :ok
   def retention_held(held) when is_map(held) do
     :telemetry.execute([:malachi, :retention, :held], %{topics: map_size(held)}, %{held: held})
+  end
+
+  @doc """
+  How far behind each listed consumer group is, by `{group, topic}` (`Malachi.Cluster.Retention.plan/5`); an
+  empty map when no policy lists one or this node did not sweep.
+  """
+  @spec retention_group_lag(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.lag()}) :: :ok
+  def retention_group_lag(lags) when is_map(lags) do
+    :telemetry.execute([:malachi, :retention, :group_lag], %{groups: map_size(lags)}, %{lags: lags})
+  end
+
+  @doc """
+  What each listed consumer group kept from the latest retention sweep, by `{group, topic}`
+  (`Malachi.Cluster.Retention.plan/5`); an empty map when none kept anything or this node did not sweep.
+  """
+  @spec retention_pinned(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.pin()}) :: :ok
+  def retention_pinned(pinned) when is_map(pinned) do
+    :telemetry.execute([:malachi, :retention, :pinned], %{groups: map_size(pinned)}, %{pinned: pinned})
+  end
+
+  @doc "A sweep released `segments` of `topic` that a listed group has not read, because the pin reached `cap`."
+  @spec retention_pin_override(String.t(), Malachi.Cluster.Retention.pin_cap(), pos_integer()) :: :ok
+  def retention_pin_override(topic, cap, segments) do
+    :telemetry.execute([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap})
+  end
+
+  @doc """
+  The backlog of every topic under a quota (`Malachi.Retention.BacklogQuota.run_now/1`), over it or not; an
+  empty map when no policy sets one.
+  """
+  @spec backlog(%{Malachi.Metadata.topic_name() => Malachi.Retention.BacklogQuota.backlog()}) :: :ok
+  def backlog(backlogs) when is_map(backlogs) do
+    :telemetry.execute([:malachi, :backlog, :measured], %{topics: map_size(backlogs)}, %{backlogs: backlogs})
+  end
+
+  @doc "An append to `topic` was refused because the topic is over its backlog quota."
+  @spec backlog_refused(String.t()) :: :ok
+  def backlog_refused(topic) do
+    :telemetry.execute([:malachi, :backlog, :refused], %{count: 1}, %{topic: topic})
   end
 
   @doc "The orphan sweeper reclaimed `count` replica directories in one pass."

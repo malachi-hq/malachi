@@ -59,6 +59,7 @@ defmodule Malachi.HTTP.Problem do
     "errors.policies.unknown_policy_field" => 400,
     "errors.policies.invalid_policy_field" => 400,
     "errors.policies.duplicate_policy_field" => 400,
+    "errors.policies.missing_policy_field" => 400,
     "errors.policies.timeout" => 503,
     "errors.http.unavailable" => 503
   }
@@ -169,6 +170,9 @@ defmodule Malachi.HTTP.Problem do
     {"errors.policies.unsupported_policy_field",
      %{"field" => field, "introduced" => introduced, "effective" => effective}}
   end
+
+  defp classify({:missing_policy_field, field, required}),
+    do: {"errors.policies.missing_policy_field", %{"field" => field, "required" => required}}
 
   defp classify({field_reason, field})
        when field_reason in [:unknown_policy_field, :invalid_policy_field, :duplicate_policy_field],

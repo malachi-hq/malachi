@@ -47,6 +47,21 @@ defmodule Malachi.PoliciesTest do
              )
     end
 
+    test "refuses a group whose name a log line or a label could not carry, whichever shape it came in", ctx do
+      for bad <- ["a\nb", "%{topic}", <<0xFF>>] do
+        refused = {:error, {:invalid_policy_field, "consumer_groups"}}
+        assert Policies.define(ctx.policy, [{"consumer_groups", [bad]}], ctx.actor) == refused
+        assert Policies.define(ctx.policy, %{consumer_groups: [bad]}, ctx.actor) == refused
+      end
+
+      # not a list of names at all: the store's to refuse
+      for bad <- ["billing", ["a" | "b"]] do
+        assert Policies.define(ctx.policy, %{consumer_groups: bad}, ctx.actor) == {:error, :invalid_policy}
+      end
+
+      assert PolicyStore.get(ctx.policy) == nil
+    end
+
     test "refuses a bad name, a bad field and a bad map, and audits the refusal by its reason", ctx do
       assert Policies.define("", [], ctx.actor) == {:error, :invalid_policy_name}
 
@@ -226,10 +241,15 @@ defmodule Malachi.PoliciesTest do
                retention: %{
                  max_age_ms: {60_000, :global},
                  max_bytes: {nil, :global},
+                 max_pin_age_ms: {nil, :global},
+                 max_pin_bytes: {nil, :global},
                  max_records: {nil, :global},
                  segment_max_age_ms: {604_800_000, :global}
                },
                spread_by: {"rack", :global},
+               consumer_groups: {nil, :global},
+               backlog_max_bytes: {nil, :global},
+               unknown_groups: [],
                legal_hold: nil
              }
 
@@ -242,6 +262,8 @@ defmodule Malachi.PoliciesTest do
       assert bound.retention == %{
                max_age_ms: {60_000, :global},
                max_bytes: {0, :policy},
+               max_pin_age_ms: {nil, :global},
+               max_pin_bytes: {nil, :global},
                max_records: {nil, :global},
                segment_max_age_ms: {604_800_000, :global}
              }
@@ -253,8 +275,35 @@ defmodule Malachi.PoliciesTest do
                {"retention.max_bytes", 0, :policy},
                {"retention.segment_max_age_ms", 604_800_000, :global},
                {"retention.max_records", nil, :global},
+               {"consumer_groups", nil, :global},
+               {"retention.max_pin_age_ms", nil, :global},
+               {"retention.max_pin_bytes", nil, :global},
+               {"backlog_max_bytes", nil, :global},
                {"spread_by", nil, :policy}
              ]
+    end
+
+    test "reports the listed groups the topic does not know, and stops once one commits", ctx do
+      pairs = [
+        {"consumer_groups", ["typo", "billing"]},
+        {"retention.max_pin_age_ms", 60_000},
+        {"retention.max_pin_bytes", 5},
+        {"backlog_max_bytes", 9}
+      ]
+
+      :ok = Policies.define(ctx.policy, pairs, ctx.actor)
+      :ok = Policies.bind(ctx.topic, ctx.policy, ctx.actor)
+
+      assert {:ok, bound} = Policies.topic_policy(ctx.topic)
+      assert bound.consumer_groups == {["billing", "typo"], :policy}
+      assert bound.backlog_max_bytes == {9, :policy}
+      assert bound.unknown_groups == ["billing", "typo"]
+      assert {"consumer_groups", ["billing", "typo"], :policy} in Policies.effective_pairs(bound)
+
+      server = DataPlaneRouter.shard_for(ctx.topic)
+      [range] = Malachi.BrokerServer.active_range_ids(server, ctx.topic)
+      :ok = Malachi.BrokerServer.commit_offset(server, "billing", ctx.topic, %{range => {0, 0}}, 1)
+      assert {:ok, %{unknown_groups: ["typo"]}} = Policies.topic_policy(ctx.topic)
     end
 
     test "a topic bound to a name nothing defines reports the operator's backstop, the one bound the sweep applies",
@@ -269,6 +318,8 @@ defmodule Malachi.PoliciesTest do
       assert orphaned.retention == %{
                max_age_ms: {7_000, :unresolved_backstop},
                max_bytes: {nil, :unresolved_backstop},
+               max_pin_age_ms: {nil, :unresolved_backstop},
+               max_pin_bytes: {nil, :unresolved_backstop},
                max_records: {nil, :unresolved_backstop},
                segment_max_age_ms: {nil, :unresolved_backstop}
              }
@@ -282,6 +333,9 @@ defmodule Malachi.PoliciesTest do
 
   describe "reason_string/1" do
     test "renders every refusal with its name first" do
+      assert Policies.reason_string({:missing_policy_field, "x", "y"}) ==
+               "missing_policy_field: x needs y set in the same policy"
+
       assert Policies.reason_string({:unknown_policy_field, "x"}) == "unknown_policy_field: x"
       assert Policies.reason_string({:duplicate_policy_field, "x"}) == "duplicate_policy_field: x"
       assert Policies.reason_string({:invalid_policy_field, "x"}) == "invalid_policy_field: x"

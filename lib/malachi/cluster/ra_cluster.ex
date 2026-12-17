@@ -137,6 +137,10 @@ defmodule Malachi.Cluster.RaCluster do
   @spec unreached_errors() :: [atom()]
   def unreached_errors, do: @unreached
 
+  @doc "Whether `reason` is one of `unreached_errors/0`."
+  @spec unreached?(term()) :: boolean()
+  def unreached?(reason), do: reason in @unreached
+
   defp in_order({_cluster_name, _node} = server_id, call), do: call.(server_id)
   defp in_order([server_id], call), do: call.(server_id)
 

@@ -43,7 +43,8 @@ defmodule Malachi.Cluster.PolicyRegistry do
   The definition is validated against the fields `version` admits (`Malachi.Cluster.Policy.validate/3`),
   never against what this build knows: `version` is replicated, so every member reaches the same answer
   while some still run older code. A field above it is refused as
-  `{:unsupported_policy_field, name, since, version}`, anything else that is not a policy as
+  `{:unsupported_policy_field, name, since, version}`, one without another it requires as
+  `{:missing_policy_field, name, required}`, anything else that is not a policy as
   `:invalid_policy`.
 
   `:delete_policy` is idempotent and does **not** look for topics pointing at the name: a topic whose
@@ -59,6 +60,9 @@ defmodule Malachi.Cluster.PolicyRegistry do
 
       {true, {:error, {:unsupported_policy_field, field, since}}} ->
         {state, {:error, {:unsupported_policy_field, field, since, version}}}
+
+      {true, {:error, {:missing_policy_field, _field, _required} = reason}} ->
+        {state, {:error, reason}}
 
       _invalid ->
         {state, {:error, :invalid_policy}}

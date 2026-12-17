@@ -193,6 +193,11 @@ config :malachi,
   # per-tick count, to verify a large dataset more often.
   scrub_interval_ms: parse_int.("MALACHI_SCRUB_INTERVAL_MS", 60_000),
   scrub_segments_per_tick: parse_int.("MALACHI_SCRUB_SEGMENTS_PER_TICK", 1),
+  # How often each node measures the backlog of the topics whose policy sets backlog_max_bytes, so how far
+  # behind a topic's refusal (or its return to taking appends) can trail its consumer groups, on top of the
+  # metadata refresh (a second by default). With no such
+  # policy a pass is one read of this node's policy replica. The suite asks for its passes one by one.
+  backlog_interval_ms: parse_int.("MALACHI_BACKLOG_INTERVAL_MS", if(config_env() == :test, do: 3_600_000, else: 5_000)),
   # Internal roll of a segment's own log: when its file reaches this many bytes or this age, the store
   # seals that file (writing the sparse-index sidecar) and opens the next one inside the same segment
   # directory. Distinct from MALACHI_SEGMENT_MAX_BYTES below, which is the broker sealing a SEGMENT in
@@ -320,8 +325,9 @@ config :malachi,
   # Retention metrics. A consumer moved past data no longer stored is counted once per distinct skip: the
   # skip reporter beside each broker remembers up to MALACHI_RETENTION_SKIP_LEDGER_MAX skips (and as many
   # readers) and logs one reader at most once per MALACHI_RETENTION_SKIP_LOG_WINDOW_MS. The exported
-  # skip series name the group for at most MALACHI_RETENTION_METRICS_MAX_GROUPS topic and group pairs
-  # per node; the rest are folded into reader="other", which carries no name.
+  # skip series and the gauges of the groups a policy lists name the group for at most
+  # MALACHI_RETENTION_METRICS_MAX_GROUPS topic and group pairs per node, first come and shared between them;
+  # the rest are folded into reader="other", which carries no name.
   retention_skip_ledger_max: parse_int.("MALACHI_RETENTION_SKIP_LEDGER_MAX", 10_000),
   retention_skip_log_window_ms: parse_int.("MALACHI_RETENTION_SKIP_LOG_WINDOW_MS", 600_000),
   retention_metrics_max_groups: parse_int.("MALACHI_RETENTION_METRICS_MAX_GROUPS", 1_000),

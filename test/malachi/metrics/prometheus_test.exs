@@ -324,6 +324,14 @@ defmodule Malachi.Metrics.PrometheusTest do
         orphans_removed: 2,
         unresolved_policies: [%{topic: "orders", sweeps: 4}],
         held: [%{topic: "audit", segments: 7, bytes: 7_000}],
+        group_lags: [
+          %{topic: "orders", reader: :group, group: "billing", unread_bytes: 900, headroom_ms: 1_500},
+          %{topic: "orders", reader: :other, group: "", unread_bytes: 5, headroom_ms: nil}
+        ],
+        pinned: [%{topic: "orders", reader: :group, group: "billing", segments: 2, bytes: 640}],
+        pin_overrides: [%{topic: "orders", cap: :age, segments: 4}],
+        backlogs: [%{topic: "orders", bytes: 900, limit: 800}],
+        backlog_refused: [%{topic: "orders", appends: 7}],
         failures: %{migrating: 1, segment_active: 0, legal_hold: 3, other: 2},
         sweeps: sweeps(5, 1_789_000_100.5)
       }
@@ -403,6 +411,33 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert out =~ "# TYPE malachi_retention_held_bytes gauge\n"
       assert out =~ ~s(malachi_retention_held_segments{topic="audit"} 7\n)
       assert out =~ ~s(malachi_retention_held_bytes{topic="audit"} 7000\n)
+    end
+
+    test "how far behind a listed group is, with no headroom series while nothing unread can expire" do
+      out = render_retention(retention())
+      billing = ~s(topic="orders",reader="group",group="billing")
+      other = ~s(topic="orders",reader="other",group="")
+
+      assert out =~ "# TYPE malachi_retention_group_unread_bytes gauge\n"
+      assert out =~ ~s(malachi_retention_group_unread_bytes{#{billing}} 900\n)
+      assert out =~ ~s(malachi_retention_group_unread_bytes{#{other}} 5\n)
+      assert out =~ ~s(malachi_retention_group_headroom_seconds{#{billing}} 1.5\n)
+      refute out =~ ~s(malachi_retention_group_headroom_seconds{#{other}})
+    end
+
+    test "what a listed group keeps is a gauge, and what a cap released is a counter per cap" do
+      out = render_retention(retention())
+      billing = ~s(topic="orders",reader="group",group="billing")
+
+      assert out =~ "# TYPE malachi_retention_segments_pinned gauge\n"
+      assert out =~ ~s(malachi_retention_segments_pinned{#{billing}} 2\n)
+      assert out =~ ~s(malachi_retention_pinned_bytes{#{billing}} 640\n)
+      assert out =~ "# TYPE malachi_retention_pin_overrides_total counter\n"
+      assert out =~ ~s(malachi_retention_pin_overrides_total{topic="orders",cap="age"} 4\n)
+      assert out =~ ~s(malachi_backlog_bytes{topic="orders"} 900\n)
+      assert out =~ ~s(malachi_backlog_limit_bytes{topic="orders"} 800\n)
+      assert out =~ "# TYPE malachi_backlog_refused_total counter\n"
+      assert out =~ ~s(malachi_backlog_refused_total{topic="orders"} 7\n)
     end
 
     test "the sweep duration is a histogram in seconds whose count is the number of sweeps" do

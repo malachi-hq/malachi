@@ -14,9 +14,10 @@ defmodule Malachi.Loadtest do
 
   `run/1` is the entry point (the `mix malachi.loadtest` task is a thin wrapper). Metrics are collected
   lock-free: an `:counters` array for ops/records/errors plus backpressure events (dropped connections,
-  server-shed `overloaded` refusals, quota-refused `rate_limited` refusals) and what routing did (`moved`,
+  server-shed `overloaded` refusals, quota-refused `rate_limited` refusals, and `backlog_full` refusals of a
+  topic over its policy's backlog quota) and what routing did (`moved`,
   `redirects`, `route_refreshes`), and a `Malachi.Histogram` for latency. A genuine error (any refusal
-  other than those two) is also counted under the reason the server gave, in a table the report returns
+  other than those three) is also counted under the reason the server gave, in a table the report returns
   as `error_reasons`, so a run that records errors says which ones; the reasons always add up to
   `errors`. A worker connects and authenticates, waits at a barrier so all connections start together,
   runs its scenario for `warmup + duration`, and records only during the measured window. It is
@@ -82,13 +83,15 @@ defmodule Malachi.Loadtest do
   @moved 7
   @redirects 8
   @refreshes 9
-  @counters 9
+  @backlog_full 10
+  @counters 10
 
   # Backpressure: on a shed fetch the worker backs off briefly and keeps going; on a dropped connection
   # it reconnects with a short backoff. The admin scenarios' single connection is capped at
   # @max_reconnect_tries, so a server that is truly down stops that worker instead of spinning; the data
   # path's routing clients retry until the run ends. A shed is either `:overloaded` (the broker's group-commit valve) or
-  # `:rate_limited` (this user over the configured publish quota); they are counted apart because they
+  # `:rate_limited` (this user over the configured publish quota); an append can also be refused
+  # `backlog_full` (its topic over its policy's backlog quota). They are counted apart because they
   # tell an operator different things, and a run that hides one behind the other is a silent zero.
   # Above this, the payload pool is announced on stderr before it is generated (see attach_pool/1).
   @large_pool_bytes 512 * 1024 * 1024
@@ -954,7 +957,7 @@ defmodule Malachi.Loadtest do
   end
 
   # One acknowledged append is one op, its records and its round trip; a refused one is counted under its
-  # reason (the two sheds apart), without a backoff: the window already holds this client back. An append
+  # reason (the three sheds apart), without a backoff: the window already holds this client back. An append
   # in flight when its connection dropped is in `dropped`, not in `errors`.
   defp record_events(m, events, measuring) do
     Enum.each(events, fn
@@ -967,6 +970,7 @@ defmodule Malachi.Loadtest do
   defp record_refusal(_m, _reason, false), do: :ok
   defp record_refusal(m, "overloaded", true), do: :counters.add(m.ops, @overloaded, 1)
   defp record_refusal(m, "rate_limited", true), do: :counters.add(m.ops, @rate_limited, 1)
+  defp record_refusal(m, "backlog_full", true), do: :counters.add(m.ops, @backlog_full, 1)
   defp record_refusal(m, reason, true), do: count_error(m, reason)
 
   # A consume stream refused, on its open or later, counted warmup or not: the broker sends nothing more on
@@ -1213,6 +1217,7 @@ defmodule Malachi.Loadtest do
       dropped: dropped,
       overloaded: overloaded,
       rate_limited: rate_limited,
+      backlog_full: :counters.get(ops, @backlog_full),
       moved: :counters.get(ops, @moved),
       redirects: :counters.get(ops, @redirects),
       route_refreshes: :counters.get(ops, @refreshes),
@@ -1469,7 +1474,7 @@ defmodule Malachi.Loadtest do
       #{r.records_per_s} rec/s  #{r.ops_per_s} ops/s  #{r.mb_per_s} MB/s
       errors=#{r.errors}  dropped=#{r.dropped}
       routing: moved=#{r.moved}  redirects=#{r.redirects}  route_refreshes=#{r.route_refreshes}
-      server-refused: overloaded=#{r.overloaded}  rate_limited=#{r.rate_limited}
+      server-refused: overloaded=#{r.overloaded}  rate_limited=#{r.rate_limited}  backlog_full=#{r.backlog_full}
       latency ms: p50=#{l.p50} p99=#{l.p99} p99.9=#{l.p99_9} p99.99=#{l.p99_99}
     """)
 

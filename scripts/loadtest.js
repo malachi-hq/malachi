@@ -178,6 +178,7 @@ class Stats {
     // appends the broker shed, apart from the errors, as the Elixir generator counts them
     this.overloaded = 0;
     this.rateLimited = 0;
+    this.backlogFull = 0;
     // what the routing clients did over the whole run, added once at its end (`finishClients`)
     this.moved = 0;
     this.redirects = 0;
@@ -196,12 +197,13 @@ class Stats {
     this.hist.record(Math.round(latencyMs * 1000)); // ms -> us
   }
 
-  // A refused append, counted under its reason: the two sheds apart, any other reason as an error. An append
+  // A refused append, counted under its reason: the three sheds apart, any other reason as an error. An append
   // in flight when its connection dropped is in `dropped` (the producer's count), not here.
   refusal(reason) {
     if (reason === 'connection_lost') return;
     if (reason === 'overloaded') this.overloaded += 1;
     else if (reason === 'rate_limited') this.rateLimited += 1;
+    else if (reason === 'backlog_full') this.backlogFull += 1;
     else this.error(new Error(reason));
   }
 
@@ -784,6 +786,7 @@ function report(scenario, opts, elapsedMs, stats) {
           dropped: stats.dropped,
           overloaded: stats.overloaded,
           rate_limited: stats.rateLimited,
+          backlog_full: stats.backlogFull,
           moved: stats.moved,
           redirects: stats.redirects,
           route_refreshes: stats.routeRefreshes,

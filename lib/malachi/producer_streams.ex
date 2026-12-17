@@ -26,6 +26,11 @@ defmodule Malachi.ProducerStreams do
   `malachi.records` and `malachi.bytes` (the records' value bytes), or `malachi.error`. An append the broker
   took emits `[:malachi, :produce]` (`Malachi.Telemetry.produce/3`) with the same counts.
 
+  An append to a topic over its policy's backlog quota is answered `backlog_full` at its sequence and the
+  stream stays open: the producer sends it again when it chooses to, and it is taken once the slowest
+  consumer group has read enough. This is the one way records enter the log over the network, so it is the
+  one place the quota is checked.
+
   Pure but for the broker calls: frames and broker answers in, pushes and the next state out.
   """
 
@@ -35,6 +40,7 @@ defmodule Malachi.ProducerStreams do
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.ProducerDirectory
+  alias Malachi.Retention.BacklogQuota
   alias Malachi.StreamMoves
   alias Malachi.StreamWindow
   alias Malachi.Telemetry
@@ -152,7 +158,7 @@ defmodule Malachi.ProducerStreams do
   end
 
   @doc """
-  Takes one append: checks its sequence and window, decodes its batch within `max_inflated_bytes`, charges
+  Takes one append: checks its sequence, its topic's backlog quota and its window, decodes its batch within `max_inflated_bytes`, charges
   its inflated records and bytes to `charge` (the connection's publish quotas), and sends it to the broker.
   An append that cannot be sent is answered at once with an error at its sequence; one out of sequence
   ends the stream. `{:unknown, stream_id}` for a stream this connection does not hold.
@@ -161,11 +167,33 @@ defmodule Malachi.ProducerStreams do
           {t(), frames()} | {:unknown, pos_integer()}
   def append(%__MODULE__{} = state, stream_id, sequence, batch, max_inflated_bytes, charge) do
     case Map.fetch(state.streams, stream_id) do
-      :error -> {:unknown, stream_id}
-      {:ok, %{open?: false}} -> {:unknown, stream_id}
-      {:ok, stream} when sequence != stream.next_seq -> out_of_sequence(state, stream, sequence)
-      {:ok, stream} -> in_sequence(state, stream, sequence, batch, max_inflated_bytes, charge)
+      :error ->
+        {:unknown, stream_id}
+
+      {:ok, %{open?: false}} ->
+        {:unknown, stream_id}
+
+      {:ok, stream} when sequence != stream.next_seq ->
+        out_of_sequence(state, stream, sequence)
+
+      {:ok, stream} ->
+        case BacklogQuota.check(stream.topic) do
+          :ok -> in_sequence(state, stream, sequence, batch, max_inflated_bytes, charge)
+          {:error, :backlog_full} -> over_backlog(state, stream, sequence)
+        end
     end
+  end
+
+  # An append to a topic over its backlog quota (`Malachi.Retention.BacklogQuota`), refused at its sequence
+  # before anything is spent on it: not decoded, not charged to the user's quota, and not held against the
+  # window, which a producer filled while the topic still took its appends. The stream stays open. Its window
+  # goes down to one append, but only once nothing is in flight: a window of 0 with appends in flight would
+  # stop the connection reading its socket, and every other stream on it with it (`room?/1`).
+  defp over_backlog(state, stream, sequence) do
+    Telemetry.backlog_refused(stream.topic)
+    scale = if stream.inflight == %{}, do: 0.0
+    state = put_stream(state, %{stream | next_seq: sequence + 1})
+    answered(state, stream.id, sequence, {:error, :backlog_full}, scale)
   end
 
   @doc """

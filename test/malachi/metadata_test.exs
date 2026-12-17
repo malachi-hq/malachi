@@ -171,6 +171,137 @@ defmodule Malachi.MetadataTest do
     end
   end
 
+  describe "a topic created under the name of a deleted one" do
+    # "events" split once, with a segment, and a group opened twice that committed at its second epoch.
+    defp used_topic do
+      {state, root} = create_topic()
+      {state, :ok} = apply!(state, {:register_segment, root, {root, 0}, [:b1], 0})
+      {state, :ok} = apply!(state, {:seal_segment, {root, 0}, 5, 50, 1})
+      {state, {:ok, left, _right}} = apply!(state, {:split_range, root})
+      {state, {:ok, 1}} = apply!(state, {:open_group, "g", "events"})
+      {state, {:ok, 2}} = apply!(state, {:open_group, "g", "events"})
+      commit = {:commit_offset, "g", "events", %{left => {1, 7}}, Bitwise.bsl(2, 32) + 3}
+      {state, :ok} = apply!(state, commit)
+      %{state: state, root: root, left: left, commit: commit}
+    end
+
+    test "has none of the deleted topic's range ids, positions or fences" do
+      %{state: state} = used_topic()
+      old_ranges = Map.keys(state.ranges)
+      {state, :ok} = apply!(state, {:retire_topic, "events"})
+
+      assert {state.topics, state.ranges, state.segments} == {%{}, %{}, %{}}
+      assert {state.topic_ranges, state.range_segments} == {%{}, %{}}
+      refute Metadata.group_known?(state, "g", "events")
+
+      {state, root} = create_topic(state)
+      assert root == {"events", 3}
+      refute root in old_ranges
+      assert Metadata.committed_offsets(state, "g", "events") == %{}
+      refute Metadata.group_known?(state, "g", "events")
+      assert Metadata.group_active_at(state, "g", "events") == nil
+
+      {_state, {:ok, left, right}} = apply!(state, {:split_range, root})
+      assert {left, right} == {{"events", 4}, {"events", 5}}
+    end
+
+    test "refuses a commit a coordinator of the deleted topic still sends, before and after it opens again" do
+      %{state: state, commit: commit} = used_topic()
+      {state, :ok} = apply!(state, {:retire_topic, "events"})
+      assert {^state, {:error, :stale_epoch}} = Metadata.apply(state, commit)
+
+      {state, root} = create_topic(state)
+      assert {^state, {:error, :stale_epoch}} = Metadata.apply(state, commit)
+
+      {state, {:ok, epoch}} = apply!(state, {:open_group, "g", "events"})
+      assert epoch > 2
+      assert {^state, {:error, :stale_epoch}} = Metadata.apply(state, commit)
+
+      fresh = {:commit_offset, "g", "events", %{root => {0, 1}}, Bitwise.bsl(epoch, 32) + 1}
+      assert {state, :ok} = apply!(state, fresh)
+      assert Metadata.committed_offsets(state, "g", "events") == %{root => {0, 1}}
+    end
+
+    test "a position of the deleted topic committed while the name is free is not kept for the next one" do
+      %{state: state, left: left} = used_topic()
+      {state, :ok} = apply!(state, {:retire_topic, "events"})
+      {state, {:ok, epoch}} = apply!(state, {:open_group, "g", "events"})
+      late = {:commit_offset, "g", "events", %{left => {1, 9}}, Bitwise.bsl(epoch, 32) + 1}
+
+      {state, :ok} = apply!(state, late)
+      assert Metadata.committed_offsets(state, "g", "events") == %{}
+
+      # a range no topic had yet may still be the next one's, as before any topic was deleted
+      next = {"events", state.range_seq_floor}
+      ahead = {:commit_offset, "g", "events", %{next => {0, 1}, "odd" => 1}, Bitwise.bsl(epoch, 32) + 1}
+      {state, :ok} = apply!(state, ahead)
+      assert Metadata.committed_offsets(state, "g", "events") == %{next => {0, 1}, "odd" => 1}
+    end
+
+    test "deleting one topic leaves the others and their groups alone" do
+      %{state: state} = used_topic()
+      {state, other} = create_topic(state, "logs")
+      {state, {:ok, 1}} = apply!(state, {:open_group, "g", "logs"})
+      commit = {:commit_offset, "g", "logs", %{other => {0, 4}}, Bitwise.bsl(1, 32) + 1}
+      {state, :ok} = apply!(state, commit)
+      {state, :ok} = apply!(state, {:retire_topic, "events"})
+
+      assert Metadata.committed_offsets(state, "g", "logs") == %{other => {0, 4}}
+      assert Metadata.group_fence(state, "g", "logs").epoch == 1
+      assert {_state, :ok} = Metadata.apply(state, commit)
+      assert {_state, {:ok, {"logs", 1}, {"logs", 2}}} = Metadata.apply(state, {:split_range, other})
+    end
+
+    test "the floors only rise, whichever topic is deleted last" do
+      %{state: state} = used_topic()
+      {state, _root} = create_topic(state, "logs")
+      {state, :ok} = apply!(state, {:retire_topic, "events"})
+      {state, :ok} = apply!(state, {:retire_topic, "logs"})
+      assert {state.range_seq_floor, state.group_epoch_floor} == {3, 3}
+
+      assert {^state, :ok} = Metadata.apply(state, {:raise_floors, 1, 1})
+      assert {%{range_seq_floor: 8, group_epoch_floor: 3}, :ok} = Metadata.apply(state, {:raise_floors, 8, 0})
+
+      assert Metadata.apply(Metadata.new(), Metadata.floors_command(state)) ==
+               {%{Metadata.new() | range_seq_floor: 3, group_epoch_floor: 3}, :ok}
+    end
+
+    test "floors that are no counts, and a topic that does not exist, are refused and change nothing" do
+      state = Metadata.new()
+
+      for command <- [{:raise_floors, -1, 0}, {:raise_floors, 0, nil}, {:raise_floors, 1.0, 0}],
+          do: assert({^state, {:error, :unknown_command}} = Metadata.apply(state, command))
+
+      assert {^state, {:error, :no_such_topic}} = Metadata.apply(state, {:retire_topic, "nope"})
+    end
+
+    test "a held topic and one a split is moving are not deleted" do
+      {state, _root} = create_topic()
+      {held, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "r", actor: "a"}}, 1)
+      assert {^held, {:error, :legal_hold}} = Metadata.apply(held, {:retire_topic, "events"})
+
+      {moving, :ok} = apply!(state, {:begin_migration, "events"})
+      assert {^moving, {:error, :migrating}} = Metadata.apply(moving, {:retire_topic, "events"})
+    end
+
+    test "the commands are introduced at machine version 14, and the older delete replays as it did" do
+      versions = Metadata.command_versions()
+      assert {versions[{:retire_topic, 2}], versions[{:raise_floors, 3}]} == {14, 14}
+      assert Metadata.command_target_topic({:retire_topic, "events"}) == "events"
+      assert Metadata.command_target_topic({:raise_floors, 1, 1}) == nil
+
+      # what every replica of a log from before version 14 holds: the groups stay, and the ids start again
+      %{state: state, left: left} = used_topic()
+      {state, :ok} = apply!(state, {:delete_topic, "events"})
+      assert Metadata.committed_offsets(state, "g", "events") == %{left => {1, 7}}
+      assert {state, {"events", 0}} = create_topic(state)
+      assert {state.range_seq_floor, state.group_epoch_floor} == {0, 0}
+
+      older = Map.drop(Metadata.new(), [:range_seq_floor, :group_epoch_floor])
+      assert Metadata.normalize(older) == Metadata.new()
+    end
+  end
+
   describe "segments" do
     test "register, seal, and reassign a segment" do
       {state, root_id} = create_topic()
@@ -782,6 +913,68 @@ defmodule Malachi.MetadataTest do
       assert Metadata.group_fence(Metadata.insert_topic(Metadata.new(), older), "g", "events").epoch == 0
     end
 
+    test "a group is timed by its first opening until it commits, then by its last commit" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      assert Metadata.group_active_at(state, "g", "events") == nil
+
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+      # a consumer that restarts over and over without committing does not look alive for it
+      {state, {:ok, 2}} = Metadata.apply(state, {:open_group, "g", "events"}, 2_000)
+      assert Metadata.group_active_at(state, "g", "events") == 1_000
+
+      generation = Bitwise.bsl(2, 32)
+      {state, :ok} = Metadata.apply(state, {:commit_offset, "g", "events", %{root => {0, 5}}, generation}, 3_000)
+      assert Metadata.group_active_at(state, "g", "events") == 3_000
+      {state, {:ok, 3}} = Metadata.apply(state, {:open_group, "g", "events"}, 4_000)
+      assert Metadata.group_active_at(state, "g", "events") == 3_000
+      assert Metadata.group_active_at(state, "g", "other_topic") == nil
+    end
+
+    test "a refused commit does not make a group look alive" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+
+      assert {^state, {:error, :stale_epoch}} =
+               Metadata.apply(state, {:commit_offset, "g", "events", %{root => {0, 1}}, 1}, 9_000)
+    end
+
+    test "the last commit's time outlives the range it was made on" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+      {state, {:ok, _left, _right}} = apply!(state, {:split_range, root})
+
+      # a member that has not heard of the split yet commits the range it retired
+      commit = {:commit_offset, "g", "events", %{root => {0, 5}}, Bitwise.bsl(1, 32)}
+      {state, :ok} = Metadata.apply(state, commit, 5_000)
+
+      assert Metadata.committed_offsets(state, "g", "events") == %{}
+      assert Metadata.group_active_at(state, "g", "events") == 5_000
+    end
+
+    test "without a clock, or through the plain commit, a group has no time" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = apply!(state, {:open_group, "g", "events"})
+      {state, :ok} = apply!(state, {:commit_offset, "g", "events", %{root => {0, 5}}, Bitwise.bsl(1, 32)})
+      {state, :ok} = Metadata.apply(state, {:commit_offset, "old", "events", %{root => {0, 5}}}, 9_000)
+
+      assert Metadata.group_active_at(state, "g", "events") == nil
+      assert Metadata.group_active_at(state, "old", "events") == nil
+      assert Metadata.group_known?(state, "old", "events")
+    end
+
+    test "a group's times ride along a vnode split at the fences' export format" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, {:ok, 1}} = Metadata.apply(state, {:open_group, "g", "events"}, 1_000)
+      commit = {:commit_offset, "g", "events", %{root => {0, 5}}, Bitwise.bsl(1, 32)}
+      {state, :ok} = Metadata.apply(state, commit, 2_000)
+
+      {_source, export} = Metadata.extract_topic(state, "events")
+      assert export.export_format == 8
+
+      destination = Metadata.insert_topic(Metadata.new(), export)
+      assert %{opened_at: 1_000, last_commit_at: 2_000} = Metadata.group_fence(destination, "g", "events")
+    end
+
     test "the group fence commands route to their topic and are fenced while it migrates" do
       assert Metadata.command_target_topic({:open_group, "g", "events"}) == "events"
       assert Metadata.command_target_topic({:commit_offset, "g", "events", %{}, 1}) == "events"
@@ -1133,6 +1326,7 @@ defmodule Malachi.MetadataTest do
         {:create_topic, topic, 4},
         {:seal_topic, topic},
         {:delete_topic, topic},
+        {:retire_topic, topic},
         {:bind_topic_policy, topic, "p"},
         {:set_range_starts, topic, %{range => 1}},
         {:set_topic_hold, topic, %{reason: "r", actor: "a"}},

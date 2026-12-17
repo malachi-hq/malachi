@@ -284,6 +284,7 @@ defmodule Malachi.MixProject do
         Malachi.BrokerServer,
         Malachi.Keyspace,
         Malachi.Metadata,
+        Malachi.RangeHistory,
         ~r/^Malachi\.Log\./,
         ~r/^Malachi\.Storage\./
       ],

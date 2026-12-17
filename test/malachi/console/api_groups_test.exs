@@ -7,9 +7,14 @@ defmodule Malachi.Console.ApiGroupsTest do
   use ExUnit.Case, async: false
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Console.Sampler
   alias Malachi.Consumer.GroupCoordinator
+  alias Malachi.Log.Record
+  alias Malachi.Metadata
+  alias Malachi.Policies
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.PollingHelper
 
   # The join below asks the node's own group coordinator, which refuses with `:not_owner` under a router
   # topology a sharded broker of another test left behind.
@@ -66,6 +71,66 @@ defmodule Malachi.Console.ApiGroupsTest do
     assert is_integer(idle) and idle >= 0
     assert detail["positions"] == []
     assert {:ok, _at, 0} = DateTime.from_iso8601(detail["sampled_at"])
+  end
+
+  test "a committed range comes with how far behind its reader is and what retention would do to it",
+       %{topic: topic, token: token} do
+    :ok = BrokerServer.commit_offset(Malachi.LogBroker, "api-group", topic, %{{topic, 0} => {0, 0}}, committing(topic))
+    Sampler.clear()
+
+    assert %{status: 200, json: detail} = get("/api/v1/groups/api-group?topic=#{topic}", token)
+    assert is_integer(detail["last_commit_age_ms"])
+    assert [%{"range" => 0, "time_lag_ms" => nil} = position] = detail["positions"]
+    assert position["behind"] == %{"sealed_bytes" => 0, "estimate" => true}
+    assert position["headroom"] == %{"state" => "reserved", "reason" => nil}
+  end
+
+  describe "under a policy" do
+    setup ctx do
+      policy = "#{ctx.topic}_policy"
+      retention = %{max_age_ms: 1, max_pin_age_ms: 3_600_000, max_pin_bytes: 1_000_000}
+      :ok = Policies.define(policy, %{consumer_groups: ["api-group"], retention: retention}, "tester")
+      :ok = Policies.bind(ctx.topic, policy, "tester")
+      on_exit(fn -> PolicyStore.delete(policy) end)
+
+      positions = %{{ctx.topic, 0} => {0, 0}}
+      :ok = BrokerServer.commit_offset(Malachi.LogBroker, "api-group", ctx.topic, positions, committing(ctx.topic))
+      {:ok, _placements} = BrokerServer.produce(Malachi.LogBroker, ctx.topic, [Record.new("v", key: "k")])
+      segments = fn -> Malachi.LogBroker |> BrokerServer.metadata() |> Metadata.segments_of_range({ctx.topic, 0}) end
+      :ok = BrokerServer.request_rolls(Malachi.LogBroker, segments.())
+      PollingHelper.wait_until!(fn -> Enum.any?(segments.(), &(&1.state == :sealed)) end)
+
+      # past the age rule's millisecond
+      Process.sleep(5)
+      Sampler.clear()
+    end
+
+    defp position(ctx) do
+      assert %{status: 200, json: %{"positions" => [position]}} =
+               get("/api/v1/groups/api-group?topic=#{ctx.topic}", ctx.token)
+
+      position
+    end
+
+    test "a segment only the pin keeps shows as extended", ctx do
+      assert %{"headroom" => %{"state" => "extended", "reason" => "pin"}, "behind" => behind} = position(ctx)
+      assert behind["sealed_bytes"] > 0
+    end
+
+    test "with the policy store not answering, the position is served without a standing", ctx do
+      server_id = {Malachi.LogPolicies, node()}
+      :ok = :ra.stop_server(:default, server_id)
+      on_exit(fn -> :ra.restart_server(:default, server_id) end)
+      assert %{"range" => 0, "behind" => nil, "headroom" => nil} = position(ctx)
+    end
+  end
+
+  # The generation the group's member commits at.
+  defp committing(topic) do
+    {:ok, %{generation: generation}} =
+      GroupCoordinator.join_group(Malachi.LogGroupCoordinator, "api-group", topic, "member-1")
+
+    generation
   end
 
   test "an unknown group, a missing topic and a malformed name are refused", %{topic: topic, token: token} do

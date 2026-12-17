@@ -86,6 +86,19 @@ defmodule Malachi.MetadataPropertyTest do
     end
   end
 
+  # A range id is what segments, their files, read positions and checkpoints are named by, so a topic created
+  # under the name of a deleted one is another topic only while no range id is ever handed out twice.
+  property "no range id is ever used twice, whatever is deleted and created again" do
+    check all(ops <- StreamData.list_of(op(), max_length: 60), max_runs: 300) do
+      Enum.reduce(ops, {Metadata.new(), MapSet.new()}, fn op, {state, seen} ->
+        next = apply_op(state, op)
+        born = MapSet.new(Map.keys(next.ranges) -- Map.keys(state.ranges))
+        assert MapSet.disjoint?(born, seen), "#{inspect(op)} handed out #{inspect(born)} again"
+        {next, MapSet.union(seen, born)}
+      end)
+    end
+  end
+
   defp within_known_end?(state, range_id, start) do
     segments = Metadata.segments_of_range(state, range_id)
     sealed_ends = for %{length: length} = seg <- segments, is_integer(length), do: seg.start_offset + length
@@ -128,7 +141,7 @@ defmodule Malachi.MetadataPropertyTest do
     StreamData.one_of([
       StreamData.tuple({StreamData.constant(:create_topic), StreamData.member_of(@topic_pool)}),
       StreamData.tuple({StreamData.constant(:seal_topic), StreamData.member_of(@topic_pool)}),
-      StreamData.tuple({StreamData.constant(:delete_topic), StreamData.member_of(@topic_pool)}),
+      StreamData.tuple({StreamData.constant(:retire_topic), StreamData.member_of(@topic_pool)}),
       StreamData.tuple({StreamData.constant(:split), StreamData.positive_integer()}),
       StreamData.tuple({StreamData.constant(:merge), StreamData.positive_integer()}),
       StreamData.tuple(
@@ -150,7 +163,7 @@ defmodule Malachi.MetadataPropertyTest do
 
   defp apply_op(state, {:create_topic, name}), do: command(state, {:create_topic, name, @keyspace_bits})
   defp apply_op(state, {:seal_topic, name}), do: command(state, {:seal_topic, name})
-  defp apply_op(state, {:delete_topic, name}), do: command(state, {:delete_topic, name})
+  defp apply_op(state, {:retire_topic, name}), do: command(state, {:retire_topic, name})
 
   defp apply_op(state, {:split, picker}) do
     case pick_active_range(state, picker) do

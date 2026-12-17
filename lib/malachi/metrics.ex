@@ -290,29 +290,90 @@ defmodule Malachi.Metrics do
   def retention_failure_replies, do: @retention_failure_replies
 
   @doc """
-  Replaces what legal holds kept from `reporter`'s latest retention sweep with `held` (topic to `segments`
-  and `bytes`). A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it
-  leads (or one for the node when the control plane is not sharded), each sweeping only its own topics, so
-  each replaces only the rows it reported. A topic missing from `held` (released, or a coordinator that no
-  longer leads its vnode) is dropped from that reporter's rows; the new values are written before the stale
-  ones are dropped, so a scrape in between sees no held topic vanish and return.
+  Replaces `reporter`'s latest report of one `kind` with `report`:
+
+    * `:held` - what legal holds kept from its sweep, topic to `segments` and `bytes`;
+    * `:group_lag` - how far behind each listed consumer group is, `{group, topic}` to `unread_bytes` and
+      `headroom_ms`. A pair past the group label cap is folded as `record_retention_skip/6` folds it, the
+      bytes added and the least headroom kept;
+    * `:pinned` - what each of those groups keeps past the other rules, `{group, topic}` to `segments` and
+      `bytes`, folded the same way;
+    * `:backlog` - the backlog of each topic under a quota, topic to `bytes` and `limit`, reported by this
+      node's `Malachi.Retention.BacklogQuota`.
+
+  A gauge, not a counter, kept per reporter: a node runs one retention coordinator per vnode it leads (or one
+  for the node when the control plane is not sharded), each sweeping only its own topics, so each replaces
+  only the rows it reported. A label missing from `report` (a released hold, a group no longer listed, or a
+  coordinator that no longer leads its vnode) is dropped from that reporter's rows; the new values are
+  written before the stale ones are dropped, so a scrape in between sees no topic vanish and return.
 
   A reporter that stops (its vnode moved to another node) never reports again, so the first report of a
   reporter has this server monitor it, and its rows go when it does.
   """
-  @spec record_retention_held(pid(), %{String.t() => %{segments: non_neg_integer(), bytes: non_neg_integer()}}) ::
-          :ok
-  def record_retention_held(reporter, held) when is_pid(reporter) and is_map(held) do
-    rows = for {topic, %{segments: n, bytes: b}} <- held, do: {{:retention_held, reporter, topic}, n, b}
-    :ets.insert(@metrics_table, rows)
+  @spec record_retention_report(:held | :group_lag | :pinned | :backlog, pid(), map()) :: :ok
+  def record_retention_report(kind, reporter, report) when is_pid(reporter) and is_map(report) do
+    rows = report_rows(kind, report)
+    :ets.insert(@metrics_table, for({label, row} <- rows, do: {{:retention_report, kind, reporter, label}, row}))
 
-    for [topic] <- :ets.match(@metrics_table, {{:retention_held, reporter, :"$1"}, :_, :_}),
-        not Map.has_key?(held, topic),
-        do: :ets.delete(@metrics_table, {:retention_held, reporter, topic})
+    for [label] <- :ets.match(@metrics_table, {{:retention_report, kind, reporter, :"$1"}, :_}),
+        not Map.has_key?(rows, label),
+        do: :ets.delete(@metrics_table, {:retention_report, kind, reporter, label})
 
-    if :ets.insert_new(@metrics_table, {{:retention_held_reporter, reporter}}),
-      do: GenServer.cast(__MODULE__, {:watch_held_reporter, reporter})
+    if :ets.insert_new(@metrics_table, {{:retention_reporter, reporter}}),
+      do: GenServer.cast(__MODULE__, {:watch_retention_reporter, reporter})
 
+    :ok
+  end
+
+  defp report_rows(:held, held),
+    do: Map.new(held, fn {topic, %{segments: n, bytes: b}} -> {topic, %{segments: n, bytes: b}} end)
+
+  defp report_rows(:backlog, backlogs),
+    do: Map.new(backlogs, fn {topic, backlog} -> {topic, Map.take(backlog, [:bytes, :limit])} end)
+
+  defp report_rows(:group_lag, lags), do: by_group_label(lags, [:unread_bytes, :headroom_ms])
+  defp report_rows(:pinned, pinned), do: by_group_label(pinned, [:segments, :bytes])
+
+  # Sorted, so which pairs the cap admits does not depend on the order of a map.
+  defp by_group_label(report, fields) do
+    for {{group, topic}, values} <- Enum.sort(report), reduce: %{} do
+      rows ->
+        {reader, name} = retention_reader(topic, group)
+        row = Map.take(values, fields)
+        Map.update(rows, {topic, reader, name}, row, &Map.merge(&1, row, fn field, a, b -> fold(field, a, b) end))
+    end
+  end
+
+  # `nil` sorts after every number, so it stands only when no group of the fold has a headroom.
+  defp fold(:headroom_ms, a, b), do: min(a, b)
+  defp fold(_amount, a, b), do: a + b
+
+  # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
+  # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
+  # rather than a sum that would count the same disk twice.
+  defp report_snapshot(kind, weight) do
+    @metrics_table
+    |> :ets.match({{:retention_report, kind, :_, :"$1"}, :"$2"})
+    |> Enum.group_by(&hd/1, &List.last/1)
+    |> Enum.map(fn {label, rows} -> {label, Enum.max_by(rows, &Map.fetch!(&1, weight))} end)
+  end
+
+  @doc """
+  Records that a sweep deleted `segments` of `topic` that a consumer group its policy lists has not read,
+  because the pin reached its `cap` (from the retention pin override telemetry event).
+  """
+  @spec record_retention_pin_override(String.t(), :age | :bytes, pos_integer()) :: :ok
+  def record_retention_pin_override(topic, cap, segments) do
+    key = {:retention_pin_override, topic, cap}
+    :ets.update_counter(@metrics_table, key, {2, segments}, {key, 0})
+    :ok
+  end
+
+  @doc "Records `count` appends to `topic` refused because it is over its backlog quota."
+  @spec record_backlog_refused(String.t(), pos_integer()) :: :ok
+  def record_backlog_refused(topic, count) do
+    key = {:backlog_refused, topic}
+    :ets.update_counter(@metrics_table, key, {2, count}, {key, 0})
     :ok
   end
 
@@ -351,6 +412,11 @@ defmodule Malachi.Metrics do
           orphans_removed: non_neg_integer(),
           unresolved_policies: [map()],
           held: [map()],
+          group_lags: [map()],
+          pinned: [map()],
+          pin_overrides: [map()],
+          backlogs: [map()],
+          backlog_refused: [map()],
           failures: %{atom() => non_neg_integer()},
           sweeps: map()
         }
@@ -388,17 +454,25 @@ defmodule Malachi.Metrics do
         %{topic: topic, sweeps: sweeps}
       end
 
-    # One row per topic. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
-    # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
-    # rather than a sum that would count the same disk twice.
-    held =
-      @metrics_table
-      |> :ets.match({{:retention_held, :_, :"$1"}, :"$2", :"$3"})
-      |> Enum.group_by(&hd/1)
-      |> Enum.map(fn {topic, rows} ->
-        [_topic, segments, bytes] = Enum.max_by(rows, &List.last/1)
-        %{topic: topic, segments: segments, bytes: bytes}
-      end)
+    held = for {topic, row} <- report_snapshot(:held, :bytes), do: Map.put(row, :topic, topic)
+
+    group_lags =
+      for {{topic, reader, group}, row} <- report_snapshot(:group_lag, :unread_bytes),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
+
+    pinned =
+      for {{topic, reader, group}, row} <- report_snapshot(:pinned, :bytes),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
+
+    backlogs = for {topic, row} <- report_snapshot(:backlog, :bytes), do: Map.put(row, :topic, topic)
+
+    backlog_refused =
+      for [topic, appends] <- :ets.match(@metrics_table, {{:backlog_refused, :"$1"}, :"$2"}),
+          do: %{topic: topic, appends: appends}
+
+    pin_overrides =
+      for [topic, cap, segments] <- :ets.match(@metrics_table, {{:retention_pin_override, :"$1", :"$2"}, :"$3"}),
+          do: %{topic: topic, cap: cap, segments: segments}
 
     %{
       skips: Enum.sort(skips),
@@ -407,6 +481,11 @@ defmodule Malachi.Metrics do
       orphans_removed: get_counter(:retention_orphan_removed),
       unresolved_policies: Enum.sort(unresolved_policies),
       held: Enum.sort(held),
+      group_lags: Enum.sort(group_lags),
+      pinned: Enum.sort(pinned),
+      pin_overrides: Enum.sort(pin_overrides),
+      backlogs: Enum.sort(backlogs),
+      backlog_refused: Enum.sort(backlog_refused),
       failures: Map.new(@retention_failure_replies, &{&1, get_counter({:retention_expire_failure, &1})}),
       sweeps: histogram_snapshot(:persistent_term.get(@retention_sweep_key, nil))
     }
@@ -875,15 +954,15 @@ defmodule Malachi.Metrics do
   end
 
   @impl true
-  def handle_cast({:watch_held_reporter, reporter}, state) do
+  def handle_cast({:watch_retention_reporter, reporter}, state) do
     _ref = Process.monitor(reporter)
     {:noreply, state}
   end
 
   @impl true
   def handle_info({:DOWN, _ref, :process, reporter, _reason}, state) do
-    :ets.match_delete(@metrics_table, {{:retention_held, reporter, :_}, :_, :_})
-    :ets.delete(@metrics_table, {:retention_held_reporter, reporter})
+    :ets.match_delete(@metrics_table, {{:retention_report, :_, reporter, :_}, :_})
+    :ets.delete(@metrics_table, {:retention_reporter, reporter})
     {:noreply, state}
   end
 

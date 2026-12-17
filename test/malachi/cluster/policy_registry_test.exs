@@ -106,6 +106,14 @@ defmodule Malachi.Cluster.PolicyRegistryTest do
       end
     end
 
+    test "a field without one it requires is refused by name, with the store unchanged" do
+      state = PolicyRegistry.new()
+      command = {:define_policy, "pinned", %{retention: %{max_pin_age_ms: 60_000, max_pin_bytes: 1}}}
+
+      assert PolicyMachine.apply(%{machine_version: 14}, command, state) ==
+               {state, {:error, {:missing_policy_field, "retention.max_pin_age_ms", "consumer_groups"}}}
+    end
+
     test "a record count bound is refused at 11 with the store unchanged, and stored at 12" do
       state = PolicyRegistry.new()
 

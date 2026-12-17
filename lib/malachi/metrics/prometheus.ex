@@ -235,6 +235,11 @@ defmodule Malachi.Metrics.Prometheus do
       orphans_removed: 0,
       unresolved_policies: [],
       held: [],
+      group_lags: [],
+      pinned: [],
+      pin_overrides: [],
+      backlogs: [],
+      backlog_refused: [],
       failures: Map.new(Malachi.Metrics.retention_failure_replies(), &{&1, 0}),
       sweeps: %{buckets: Enum.map(Histogram.edges(), &{&1, 0}), count: 0, sum_us: 0, created: 0.0}
     }
@@ -254,6 +259,8 @@ defmodule Malachi.Metrics.Prometheus do
         cause: skip.cause
       ]
     end
+
+    group_labels = &[topic: &1.topic, reader: &1.reader, group: &1.group]
 
     [
       metric(
@@ -325,6 +332,61 @@ defmodule Malachi.Metrics.Prometheus do
         :gauge,
         "Bytes on disk a legal hold kept from the latest retention sweep, per held topic",
         Enum.map(retention.held, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_retention_group_unread_bytes",
+        :gauge,
+        "Bytes on disk of sealed segments a consumer group its topic's policy lists has not read, at the " <>
+          "latest retention sweep; the active segment is not counted, and a segment read in part counts in " <>
+          "proportion; reader=other sums the groups folded by the label cap",
+        Enum.map(retention.group_lags, &{group_labels.(&1), &1.unread_bytes})
+      ),
+      metric(
+        "malachi_retention_group_headroom_seconds",
+        :gauge,
+        "Time left before age retention removes the oldest sealed data that group has not read, the pin's " <>
+          "max_pin_age_ms included when it is on; 0 in a sweep where max_pin_bytes releases some of it, which " <>
+          "malachi_retention_pinned_bytes shows coming; no series while nothing it has not read can expire by age",
+        for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels.(lag), ms / 1000})
+      ),
+      metric(
+        "malachi_retention_segments_pinned",
+        :gauge,
+        "Sealed segments a consumer group kept from the latest retention sweep because it has not read them; " <>
+          "one that two groups keep counts for both",
+        Enum.map(retention.pinned, &{group_labels.(&1), &1.segments})
+      ),
+      metric(
+        "malachi_retention_pinned_bytes",
+        :gauge,
+        "Bytes on disk of those segments",
+        Enum.map(retention.pinned, &{group_labels.(&1), &1.bytes})
+      ),
+      metric(
+        "malachi_retention_pin_overrides_total",
+        :counter,
+        "Sealed segments the sweep deleted although a consumer group had not read them, because the pin " <>
+          "reached a cap: cap=age is max_pin_age_ms, cap=bytes is max_pin_bytes",
+        Enum.map(retention.pin_overrides, &{[topic: &1.topic, cap: &1.cap], &1.segments})
+      ),
+      metric(
+        "malachi_backlog_bytes",
+        :gauge,
+        "Sealed bytes the slowest counted consumer group of a topic under a backlog quota has not read; every " <>
+          "node reports the same topics, so take the maximum across nodes, not the sum",
+        Enum.map(retention.backlogs, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_backlog_limit_bytes",
+        :gauge,
+        "The backlog quota of those topics (backlog_max_bytes)",
+        Enum.map(retention.backlogs, &{[topic: &1.topic], &1.limit})
+      ),
+      metric(
+        "malachi_backlog_refused_total",
+        :counter,
+        "Appends this node refused with backlog_full, per topic",
+        Enum.map(retention.backlog_refused, &{[topic: &1.topic], &1.appends})
       ),
       histogram(
         "malachi_retention_sweep_duration_seconds",

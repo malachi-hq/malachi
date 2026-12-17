@@ -75,6 +75,7 @@ defmodule Malachi.Application do
   alias Malachi.DataPlaneRouter
   alias Malachi.I18n
   alias Malachi.Metadata
+  alias Malachi.Retention.BacklogQuota
   alias Malachi.Retention.Expirer
   alias Malachi.Retention.Orphans
   alias Malachi.Retention.OrphanSweeper
@@ -513,7 +514,7 @@ defmodule Malachi.Application do
 
     # Coordinators reference the broker (and, when sharded, the vnodes' ra clusters), so they come last;
     # the sharded control plane also gets the lease + manual rebalancing coordinator (R3-b-iii).
-    log_stack ++ coordinator_children(cluster, vnodes) ++ rebalance_children(nodes, vnodes)
+    log_stack ++ [backlog_quota_child()] ++ coordinator_children(cluster, vnodes) ++ rebalance_children(nodes, vnodes)
   end
 
   @doc """
@@ -1655,6 +1656,13 @@ defmodule Malachi.Application do
     |> Map.new()
   end
 
+  # On every node, since each answers the appends of the segments it leads, and one whatever the data plane's
+  # shards, since the table it owns is the node's. After the brokers it asks.
+  defp backlog_quota_child do
+    interval = Application.get_env(:malachi, :backlog_interval_ms, 5_000)
+    {BacklogQuota, name: BacklogQuota, interval: interval}
+  end
+
   # The scrub runs on EVERY node, not just the leader: only a node can read its own disk, and a
   # damaged copy is a per-copy fact. It also belongs beside the data plane rather than with the
   # coordinators, which are dropped wholesale in the sharded control plane (coordinator_children/2).
@@ -2032,7 +2040,7 @@ defmodule Malachi.Application do
   # A single vnode's retention coordinator: reads only that vnode's Metadata and acts only while this
   # node leads its ra group (defense-in-depth on top of the manager). Reuses expire_segment/1 (routed).
   defp retention_vnode_child(vnode_id) do
-    opts = retention_opts(vnode_metadata_source(vnode_id), vnode_leader_gate(vnode_id))
+    opts = retention_opts(vnode_metadata_source!(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogRetention, start: {RetentionCoordinator, :start_link, [opts]}}
   end
 
@@ -2562,15 +2570,31 @@ defmodule Malachi.Application do
   """
   @spec vnode_metadata_source(atom()) :: (-> Metadata.t())
   def vnode_metadata_source(vnode_id) do
-    server_id = {vnode_id, node()}
-
     fn ->
-      case MetadataServer.query(server_id, & &1) do
+      case read_vnode_metadata(vnode_id) do
         {:ok, metadata} -> metadata
         {:error, _unformed_or_unreachable} -> Metadata.new()
       end
     end
   end
+
+  @doc """
+  As `vnode_metadata_source/1`, but the source exits when the vnode does not answer. For the retention sweep,
+  which skips a sweep whose metadata it could not read (`Malachi.Cluster.PeriodicWorker.ask/1`): a vnode that
+  reads as empty would look like one whose consumer groups had all caught up and whose holds were released,
+  and would clear what the last sweep reported of them.
+  """
+  @spec vnode_metadata_source!(atom()) :: (-> Metadata.t())
+  def vnode_metadata_source!(vnode_id) do
+    fn ->
+      case read_vnode_metadata(vnode_id) do
+        {:ok, metadata} -> metadata
+        {:error, reason} -> exit({:vnode_metadata_unavailable, vnode_id, reason})
+      end
+    end
+  end
+
+  defp read_vnode_metadata(vnode_id), do: MetadataServer.query({vnode_id, node()}, & &1)
 
   @doc """
   The data-plane options for `Malachi.BrokerServer`: none when `cluster` is `nil` (the BrokerServer

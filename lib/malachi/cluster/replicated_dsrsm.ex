@@ -120,7 +120,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   **copy-first**: `insert_topic` into the new vnode, then `extract_topic` from the source (which lifts the
   fence), so no single failure loses a topic (a crash after the insert leaves a harmless duplicate the new
   ring routes past). Returns the grown state on full success; propagates a ring/start error, or
-  `{:error, {:fence | :migrate, topic, reason}}` or `{:error, {:cede, {vnode_id, arc}, reason}}` on failure: a
+  `{:error, {:fence | :migrate, topic, reason}}`, `{:error, {:floors, vnode_id, reason}}` or
+  `{:error, {:cede, {vnode_id, arc}, reason}}` on failure: a
   partial split leaves its remaining fences up (writes to those topics stay blocked) for the
   caller/coordinator to reconcile.
 
@@ -191,7 +192,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   A pass that cannot bring the cluster up returns `{:error, {:not_ready, new_vnode_id}}`, or
   `{:error, {:resume_failed, node, reason}}` when a registered member failed to restart, and the split
   stays pending. So does a pass whose insert into the new vnode found its members unreachable after the
-  cluster answered ready. The migration addresses the new vnode by the nodes
+  cluster answered ready, and one whose new vnode cannot take the floors yet because a member of it has still
+  to report the machine version they need. The migration addresses the new vnode by the nodes
   `Malachi.Cluster.VnodeLocation.resolve/3` finds for it, never by its first seed node alone.
 
   Seams in `opts`: `:probe` (see `Malachi.Cluster.VnodeRegistrations.probe/3`), `:resume`
@@ -269,10 +271,19 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  # An insert into the new vnode whose members could not be reached at all, after it answered ready, is the
-  # new vnode not being ready, not a failed migration: the split stays pending and is driven again.
+  # An insert (or the floors sent before any) into the new vnode whose members could not be reached at all,
+  # after it answered ready, is the new vnode not being ready, not a failed migration: the split stays pending
+  # and is driven again.
   defp unreached_new_vnode({:error, {:migrate, _name, {:insert_unreached, _reason}}}, new_vnode_id),
     do: {:error, {:not_ready, new_vnode_id}}
+
+  defp unreached_new_vnode({:error, {:floors, _source_id, {:unreached, _reason}}}, new_vnode_id),
+    do: {:error, {:not_ready, new_vnode_id}}
+
+  # A new cluster starts below the floors' version and rises once every member has answered, so this refusal
+  # ends by itself, or never while one of them stays down, which is what the stuck warning is for.
+  defp unreached_new_vnode({:error, {:floors, _source_id, {:ok, reply}}} = refused, new_vnode_id),
+    do: if(MachineVersion.refusal?(reply), do: {:error, {:not_ready, new_vnode_id}}, else: refused)
 
   defp unreached_new_vnode(result, _new_vnode_id), do: result
 
@@ -808,7 +819,8 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         with {:ok, metadata} <- cede_arc(source_id, source_server, metadata, state, new_ring, new_vnode_id, budget),
              displaced = displaced_topics(metadata, new_ring, new_vnode_id),
              :ok <- fence_topics(source_server, displaced, budget),
-             {:ok, snapshot} <- budgeted_read(source_server, {:read, source_id}, budget) do
+             {:ok, snapshot} <- budgeted_read(source_server, {:read, source_id}, budget),
+             :ok <- carry_floors(source_id, snapshot, new_server, budget) do
           migrate_topics(source_server, new_server, snapshot, displaced, budget)
         end
 
@@ -819,6 +831,26 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         {:unread, source_id, unread}
     end
   end
+
+  # A topic the source deleted leaves nothing to move, but its name may be created again on the new vnode, which
+  # has to number it above the deleted one (`Malachi.Metadata`'s floors). They are sent before any topic, from a
+  # read taken after the arc was ceded and its topics fenced, so no delete of the arc comes after them. A source
+  # that retired no topic has nothing to send, which is every source below the command's version. Sending them
+  # twice, or to a vnode the rollback then deletes, changes nothing.
+  defp carry_floors(_source_id, %Metadata{range_seq_floor: 0}, _new_server, _budget), do: :ok
+
+  defp carry_floors(source_id, snapshot, new_server, budget) do
+    with {:ok, timeout} <- step_timeout(budget, {:floors, source_id}) do
+      case MetadataServer.command(new_server, Metadata.floors_command(snapshot), timeout) do
+        {:ok, :ok} -> :ok
+        {:error, reason} -> {:error, {:floors, source_id, unreached_or_error(reason)}}
+        refused -> {:error, {:floors, source_id, refused}}
+      end
+    end
+  end
+
+  defp unreached_or_error(reason),
+    do: if(RaCluster.unreached?(reason), do: {:unreached, reason}, else: {:error, reason})
 
   defp displaced_topics(metadata, new_ring, new_vnode_id) do
     for name <- Map.keys(metadata.topics), HashRing.route(new_ring, name) == {:ok, new_vnode_id}, do: name
@@ -896,7 +928,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
         {:error, {:migrate, name, {:refused, reason}}}
 
       {:error, reason} = error ->
-        if Enum.member?(RaCluster.unreached_errors(), reason),
+        if RaCluster.unreached?(reason),
           do: {:error, {:migrate, name, {:insert_unreached, reason}}},
           else: {:error, {:migrate, name, error}}
 

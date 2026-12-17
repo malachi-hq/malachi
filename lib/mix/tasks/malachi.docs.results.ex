@@ -354,7 +354,8 @@ defmodule Mix.Tasks.Malachi.Docs.Results do
     rows = [
       {"Dropped connections", result["dropped"]},
       {"Server-shed produces", result["overloaded"]},
-      {"Quota-refused produces", result["rate_limited"]}
+      {"Quota-refused produces", result["rate_limited"]},
+      {"Backlog-refused produces", result["backlog_full"]}
     ]
 
     if Enum.all?(rows, fn {_label, value} -> value == nil end) do

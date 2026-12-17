@@ -146,7 +146,13 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
       publish(
         context,
         "loadtest-elixir.json",
-        loadtest_result(%{"dropped" => 0, "overloaded" => 3, "rate_limited" => 2, "reconnects" => 1})
+        loadtest_result(%{
+          "dropped" => 0,
+          "overloaded" => 3,
+          "rate_limited" => 2,
+          "backlog_full" => 4,
+          "reconnects" => 1
+        })
       )
 
       run(context)
@@ -161,6 +167,7 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
       assert elixir =~ "| Server-shed produces | 3 |"
       # the two refusals are reported apart: saturation and quota mean different things to an operator
       assert elixir =~ "| Quota-refused produces | 2 |"
+      assert elixir =~ "| Backlog-refused produces | 4 |"
       refute elixir =~ "Reconnects"
     end
 

@@ -155,6 +155,13 @@ Metadata (topics, ranges, segments) lives in a **directory of sharded replicated
   (`Malachi.Cluster.DSRSM`, and `Malachi.Metadata.segment_routing_topic/1`, the one function that decides
   a segment's owner). A vnode's position on the ring is stable even as its Raft replicas join and leave,
   and a vnode can **split**, breaking its state into two Raft groups.
+- A topic's name is a label, not its identity. A topic created under the name of a deleted one is another
+  topic: the delete takes the old topic's ranges, segments and consumer group positions, and the vnode
+  remembers the highest range number and group epoch any deleted topic used, two numbers that only go up and
+  travel with a split. The new topic is numbered above them, so a segment file, a read position or a
+  checkpoint of the old one names nothing in the new one. This holds for a topic deleted at machine version 14
+  or later; one deleted by an earlier build left its groups' positions, and its range numbers are used again.
+  ACLs are granted by name and apply to both.
 
 ```mermaid
 flowchart TB
@@ -361,6 +368,17 @@ until an operator fixes the binding, and by default it holds all of it: the clus
 and nothing else replaces them. A setting of its own adds an optional age backstop, left unset on purpose
 because that bound is a retention decision, and a metric of its own names the topic on every sweep. The
 operations guide covers both.
+
+A policy can also list **consumer groups**. Retention then works out, from the positions those groups
+committed and the ranges each one descends from (`Malachi.RangeHistory`, `Malachi.Retention.ConsumerMarks`),
+which sealed segments they have not read, reports how far behind they are, and, when the policy sets both of
+the pin's caps, keeps those segments past the age, size and record count rules until a cap releases them.
+The pin only ever takes away from what the rules picked, so a sweep with it expires a subset of what it would
+without it. A quota on the same backlog refuses appends: each node measures the topics under one from its own
+view of the control plane (`Malachi.Retention.BacklogQuota`) and the append path makes one table lookup, so
+no append asks the control plane anything. Both are off until a policy sets them. They rest on checkpoints
+held inside the cluster; the NorthGuard talk describes retention by the administrator's policies alone and
+keeps consumer checkpoints outside the cluster, so this is Malachi's own.
 
 Placement is **deterministic** (raft-safe: every replica computes the same result, with no randomized
 tie-break). It honors a maximum skew across domains, a minimum number of distinct domains, and a hard

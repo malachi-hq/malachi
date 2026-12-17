@@ -1056,6 +1056,53 @@ defmodule Malachi.Cluster.ReplicatedDSRSMHaTest do
       assert holds_orders?(ctx.dest)
     end
 
+    test "a topic deleted before the split is another one when created again on the new vnode" do
+      ctx = arc_setup(:rd_flo, &MetadataServer.start(&1, [node()]))
+      :ok = commit(ctx.old, "orders", {:retire_topic, "orders"})
+
+      {:ok, split} = ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()])
+      assert {:ok, root} = commit(split, "orders", {:create_topic, "orders", 4})
+      assert root != ctx.root
+      assert state_of(ctx.dest).ranges |> Map.keys() == [root]
+
+      # a consumer group of the deleted topic is refused at the generation it was given there
+      assert commit(split, "orders", position(ctx.root, 9)) == {:error, :stale_epoch}
+      assert {:ok, 3} = commit(split, "orders", {:open_group, "workers", "orders"})
+    end
+
+    test "a split whose new vnode refuses the floors is undone" do
+      ctx = arc_setup(:rd_flr, &MetadataServer.start(&1, [node()]))
+      {:ok, _other} = commit(ctx.old, "gone", {:create_topic, "gone", 4})
+      :ok = commit(ctx.old, "gone", {:retire_topic, "gone"})
+      {:ok, _server} = RaCluster.start(Malachi.Test.RefusingFloorsMachine, ctx.dest, [node()])
+
+      assert ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()]) ==
+               {:error, {:floors, ctx.source, {:ok, {:error, :refused}}}}
+
+      assert holds_orders?(ctx.source)
+      refute holds_orders?(ctx.dest)
+
+      assert ReplicatedDSRSM.abort_split(ctx.old, ctx.dest, {ctx.dest, node()}) == :ok
+      assert commit(ctx.old, "orders", position(ctx.root, 9)) == :ok
+    end
+
+    test "a split whose lease ran out before the floors sends nothing to the new vnode" do
+      ctx = arc_setup(:rd_fll, &MetadataServer.start(&1, [node()]))
+      {:ok, _other} = commit(ctx.old, "gone", {:create_topic, "gone", 4})
+      :ok = commit(ctx.old, "gone", {:retire_topic, "gone"})
+      {:ok, steps} = Agent.start_link(fn -> 0 end)
+
+      # the start, the read, the ceding, the read after it, the fence of "orders" and the read after that
+      budget = fn -> if Agent.get_and_update(steps, &{&1, &1 + 1}) < 6, do: {:ok, 60_000}, else: :expired end
+
+      assert ReplicatedDSRSM.split_vnode(ctx.old, ctx.dest, ctx.token, [node()], budget) ==
+               {:error, {:lost_lease, {:floors, ctx.source}}}
+
+      assert state_of(ctx.dest).range_seq_floor == 0
+      assert {:ok, _split} = ReplicatedDSRSM.complete_split(ctx.old, ctx.dest, ctx.token, [node()])
+      assert state_of(ctx.dest).range_seq_floor == 1
+    end
+
     test "a source below the command's version splits without ceding, and says so" do
       ctx = arc_setup(:rd_arv, &RaCluster.start(Malachi.Test.OlderCedeMachine, &1, [node()]))
 

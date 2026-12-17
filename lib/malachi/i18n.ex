@@ -1450,6 +1450,46 @@ defmodule Malachi.I18n do
         "⚠️ retention sweep skipped: the policy store did not answer (%{reason}); expiring under the " <>
           "global limit would delete exactly what the policy keeps"
     },
+    retention_group_near_expiry: %{
+      "pt_BR" =>
+        "⚠️ o grupo %{group} do tópico %{topic} tem %{bytes} bytes não lidos e %{seconds} s até a retenção por " <>
+          "idade apagar os primeiros",
+      "en_US" =>
+        "⚠️ group %{group} of topic %{topic} has %{bytes} unread bytes and %{seconds} s before age retention " <>
+          "deletes the first of them"
+    },
+    retention_group_near_pin_cap: %{
+      "pt_BR" =>
+        "⚠️ o grupo %{group} segura %{bytes} bytes não lidos do tópico %{topic} e uma range passou de 80% de " <>
+          "retention.max_pin_bytes; acima do teto, os mais antigos são apagados",
+      "en_US" =>
+        "⚠️ group %{group} keeps %{bytes} unread bytes of topic %{topic} and a range is over 80% of " <>
+          "retention.max_pin_bytes; past the cap, the oldest are deleted"
+    },
+    retention_pin_overridden: %{
+      "pt_BR" =>
+        "⚠️ %{cap} liberou %{segments} segmentos do tópico %{topic} que um grupo da política ainda não leu; " <>
+          "as próximas varreduras seguem apagando sem novo aviso",
+      "en_US" =>
+        "⚠️ %{cap} released %{segments} segments of topic %{topic} that a group of its policy has not read; " <>
+          "later sweeps go on deleting without another warning"
+    },
+    backlog_full: %{
+      "pt_BR" =>
+        "⚠️ o tópico %{topic} recusa produce (backlog_full): o grupo %{group} tem %{bytes} bytes não lidos, acima " <>
+          "de backlog_max_bytes (%{limit}); volta a aceitar quando ele ler, ou quando a política deixar de listá-lo",
+      "en_US" =>
+        "⚠️ topic %{topic} refuses produces (backlog_full): group %{group} has %{bytes} unread bytes, over " <>
+          "backlog_max_bytes (%{limit}); it takes them again once the group reads, or its policy stops listing it"
+    },
+    backlog_policies_unreadable: %{
+      "pt_BR" => "medição de backlog pulada: o store de políticas não respondeu (%{reason})",
+      "en_US" => "backlog measurement skipped: the policy store did not answer (%{reason})"
+    },
+    backlog_views_unavailable: %{
+      "pt_BR" => "medição de backlog pulada: o broker não respondeu (%{reason})",
+      "en_US" => "backlog measurement skipped: the broker did not answer (%{reason})"
+    },
     retention_orphan_removed: %{
       "pt_BR" => "🧹 varredura de órfãos recuperou %{count} diretórios de réplica: %{directories}",
       "en_US" => "🧹 the orphan sweep reclaimed %{count} replica directories: %{directories}"
@@ -1644,6 +1684,10 @@ defmodule Malachi.I18n do
     "errors.policies.duplicate_policy_field" => %{
       "pt_BR" => "O campo de política %{field} foi informado duas vezes.",
       "en_US" => "The policy field %{field} is given twice."
+    },
+    "errors.policies.missing_policy_field" => %{
+      "pt_BR" => "O campo de política %{field} exige que %{required} também seja definido na mesma política.",
+      "en_US" => "The policy field %{field} needs %{required} set in the same policy."
     },
     "errors.policies.timeout" => %{
       "pt_BR" => "O cluster não respondeu a tempo. Tente de novo em instantes.",

@@ -145,10 +145,89 @@ defmodule Malachi.Cluster.PolicyTest do
     test "every field in the production table names its own path and a known type" do
       for %{name: name, path: path, type: type, since: since} = field <- Policy.fields() do
         assert name == Enum.map_join(path, ".", &Atom.to_string/1)
-        assert type in [:bound, :attribute]
+        assert type in [:bound, :attribute, :names]
         assert since <= MachineVersion.code_version()
         # A floor only means something for a bound.
         if Map.has_key?(field, :min), do: assert(type == :bound and is_integer(field.min) and field.min >= 0)
+
+        # What a field requires exists, and no later than the field itself.
+        for required <- Map.get(field, :requires, []) do
+          assert %{since: required_since} = Policy.field(required)
+          assert required_since <= since
+        end
+      end
+    end
+
+    @pin_caps %{max_pin_age_ms: 86_400_000, max_pin_bytes: 1_000}
+
+    test "the consumer group fields need machine version 14, so a pinned cluster refuses them on every member" do
+      for {policy, name} <- [
+            {%{consumer_groups: ["billing"]}, "consumer_groups"},
+            {%{consumer_groups: nil}, "consumer_groups"},
+            {%{retention: %{max_pin_age_ms: 60_000}}, "retention.max_pin_age_ms"},
+            {%{retention: %{max_pin_bytes: 1}}, "retention.max_pin_bytes"},
+            {%{backlog_max_bytes: 1}, "backlog_max_bytes"}
+          ] do
+        assert Policy.validate(policy, 13) == {:error, {:unsupported_policy_field, name, 14}}
+      end
+
+      full = %{consumer_groups: ["billing"], retention: @pin_caps, backlog_max_bytes: 1}
+      assert Policy.validate(full, 14) == :ok
+      assert Policy.validate(Map.delete(full, :backlog_max_bytes), 14) == :ok
+      assert Policy.validate(%{consumer_groups: ["billing"]}, 14) == :ok
+    end
+
+    test "a pin cap or a quota without what it requires is refused by name, and an off one satisfies nobody" do
+      for {policy, name, required} <- [
+            {%{retention: @pin_caps}, "retention.max_pin_age_ms", "consumer_groups"},
+            {%{retention: @pin_caps, consumer_groups: nil}, "retention.max_pin_age_ms", "consumer_groups"},
+            {%{retention: %{max_pin_age_ms: 60_000}, consumer_groups: ["g"]}, "retention.max_pin_age_ms",
+             "retention.max_pin_bytes"},
+            {%{retention: %{max_pin_bytes: 1, max_pin_age_ms: nil}, consumer_groups: ["g"]}, "retention.max_pin_bytes",
+             "retention.max_pin_age_ms"},
+            {%{backlog_max_bytes: 1}, "backlog_max_bytes", "consumer_groups"},
+            {%{backlog_max_bytes: 1, consumer_groups: ["g"]}, "backlog_max_bytes", "retention.max_pin_age_ms"}
+          ] do
+        assert Policy.validate(policy, 14) == {:error, {:missing_policy_field, name, required}}
+        refute Policy.valid?(policy)
+      end
+    end
+
+    test "a field turned off requires nothing" do
+      off = %{retention: %{max_pin_age_ms: nil, max_pin_bytes: nil}, backlog_max_bytes: nil, consumer_groups: nil}
+      assert Policy.valid?(off)
+    end
+
+    test "consumer_groups is 1 to 64 different names of 1 to 255 bytes" do
+      sixty_four = Enum.map(1..64, &"g#{&1}")
+
+      for ok <- [["a"], sixty_four, [String.duplicate("x", 255)], nil],
+          do: assert(Policy.valid?(%{consumer_groups: ok}))
+
+      for bad <- [
+            [],
+            ["a", "a"],
+            ["g65" | sixty_four],
+            [""],
+            [String.duplicate("x", 256)],
+            [:a],
+            ["a" | "b"],
+            "a",
+            1,
+            %{}
+          ] do
+        assert Policy.validate(%{consumer_groups: bad}, 14) == {:error, :invalid_policy}
+        assert Policy.from_pairs([{"consumer_groups", bad}]) == {:error, {:invalid_policy_field, "consumer_groups"}}
+      end
+    end
+
+    test "the pin caps and the quota have floors" do
+      for {name, floor} <- [
+            {"retention.max_pin_age_ms", 60_000},
+            {"retention.max_pin_bytes", 1},
+            {"backlog_max_bytes", 1}
+          ] do
+        assert Policy.from_pairs([{name, floor - 1}]) == {:error, {:invalid_policy_field, name}}
       end
     end
   end
@@ -220,6 +299,36 @@ defmodule Malachi.Cluster.PolicyTest do
 
     test "a floor binds only its own field" do
       assert Policy.from_pairs([{"retention.max_age_ms", 1}]) == {:ok, %{retention: %{max_age_ms: 1}}}
+    end
+
+    test "a field without one it requires is refused by name, and a list of names is kept sorted" do
+      assert Policy.from_pairs([{"retention.max_pin_bytes", 1}]) ==
+               {:error, {:missing_policy_field, "retention.max_pin_bytes", "consumer_groups"}}
+
+      pairs = [
+        {"backlog_max_bytes", 9},
+        {"consumer_groups", ["b", "a"]},
+        {"retention.max_pin_bytes", 5},
+        {"retention.max_pin_age_ms", 60_000}
+      ]
+
+      assert {:ok, policy} = Policy.from_pairs(pairs)
+
+      assert policy == %{
+               consumer_groups: ["a", "b"],
+               backlog_max_bytes: 9,
+               retention: %{max_pin_bytes: 5, max_pin_age_ms: 60_000}
+             }
+
+      assert Policy.to_pairs(policy) == [
+               {"consumer_groups", ["a", "b"]},
+               {"retention.max_pin_age_ms", 60_000},
+               {"retention.max_pin_bytes", 5},
+               {"backlog_max_bytes", 9}
+             ]
+
+      assert Policy.from_pairs([{"consumer_groups", ["a"]}, {"consumer_groups", nil}]) ==
+               {:error, {:duplicate_policy_field, "consumer_groups"}}
     end
 
     test "field/2 finds a field by its flat name" do

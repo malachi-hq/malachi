@@ -451,15 +451,17 @@ defmodule Malachi.Wire do
   #     <<0::8>>                          nil (the rule is off)
   #     <<1::8, integer::64>>             a non-negative integer bound
   #     <<2::8, len::32, bytes::binary>>  a string
+  #     <<3::8, count::16, put_str*>>     a list of strings
   #
   # A field left out of the list is absent from the policy: it inherits the global value, except
-  # `retention.max_records`, which has no global value and is off when left out. So "inherit", "off" and `0`
+  # the fields with no global value (`Malachi.Cluster.Policy.fields/0`), which are off when left out. So "inherit", "off" and `0`
   # stay three different things. Self-describing values mean a decoder never needs the field
-  # table: an older client still parses a response carrying a field it has never heard of, and the server
+  # table: a client still parses a response carrying a field it has never heard of, as long as it knows the
+  # value's type. One written before the list type (3) existed cannot read a response that holds one. The server
   # refuses an unknown field BY NAME (`Malachi.Cluster.Policy.from_pairs/2`) instead of failing to parse.
 
   @typedoc "A policy field as the wire carries it."
-  @type policy_value :: non_neg_integer() | String.t() | nil
+  @type policy_value :: non_neg_integer() | String.t() | [String.t()] | nil
 
   @doc "define_policy (17): `<<put_str(name), fields>>`."
   @spec encode_define_policy_req(String.t(), [{String.t(), policy_value()}]) :: binary()
@@ -1242,6 +1244,9 @@ defmodule Malachi.Wire do
 
   defp put_value(value) when is_binary(value), do: <<2::8, byte_size(value)::32, value::binary>>
 
+  defp put_value(value) when is_list(value),
+    do: <<3::8, length(value)::16, for(item <- value, into: <<>>, do: put_str(item))::binary>>
+
   defp take_fields(<<count::16, rest::binary>>), do: take_fields(rest, count, [])
   defp take_fields(rest, 0, acc), do: {Enum.reverse(acc), rest}
 
@@ -1254,6 +1259,14 @@ defmodule Malachi.Wire do
   defp take_value(<<0::8, rest::binary>>), do: {nil, rest}
   defp take_value(<<1::8, value::64, rest::binary>>), do: {value, rest}
   defp take_value(<<2::8, len::32, value::binary-size(len), rest::binary>>), do: {value, rest}
+  defp take_value(<<3::8, count::16, rest::binary>>), do: take_list(rest, count, [])
+
+  defp take_list(rest, 0, acc), do: {Enum.reverse(acc), rest}
+
+  defp take_list(rest, n, acc) do
+    {item, rest} = take_present_str(rest)
+    take_list(rest, n - 1, [item | acc])
+  end
 
   defp take_policies(rest, 0, acc), do: {Enum.reverse(acc), rest}
 

@@ -34,6 +34,11 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :retention, :orphan_removed],
     [:malachi, :retention, :unresolved_policy],
     [:malachi, :retention, :held],
+    [:malachi, :retention, :group_lag],
+    [:malachi, :retention, :pinned],
+    [:malachi, :retention, :pin_override],
+    [:malachi, :backlog, :measured],
+    [:malachi, :backlog, :refused],
     [:malachi, :retention, :sweep],
     [:malachi, :process, :unexpected_message]
   ]
@@ -149,7 +154,27 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :retention, :held], _measurements, %{held: held}, _config) do
     # The handler runs in the process that emitted the event, the coordinator that swept: its own rows.
-    Metrics.record_retention_held(self(), held)
+    Metrics.record_retention_report(:held, self(), held)
+  end
+
+  def handle_event([:malachi, :retention, :group_lag], _measurements, %{lags: lags}, _config) do
+    Metrics.record_retention_report(:group_lag, self(), lags)
+  end
+
+  def handle_event([:malachi, :retention, :pinned], _measurements, %{pinned: pinned}, _config) do
+    Metrics.record_retention_report(:pinned, self(), pinned)
+  end
+
+  def handle_event([:malachi, :retention, :pin_override], %{segments: segments}, %{topic: topic, cap: cap}, _config) do
+    Metrics.record_retention_pin_override(topic, cap, segments)
+  end
+
+  def handle_event([:malachi, :backlog, :measured], _measurements, %{backlogs: backlogs}, _config) do
+    Metrics.record_retention_report(:backlog, self(), backlogs)
+  end
+
+  def handle_event([:malachi, :backlog, :refused], %{count: count}, %{topic: topic}, _config) do
+    Metrics.record_backlog_refused(topic, count)
   end
 
   def handle_event([:malachi, :retention, :sweep], %{duration_us: duration_us}, _metadata, _config) do

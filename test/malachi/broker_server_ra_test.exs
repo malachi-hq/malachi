@@ -139,6 +139,53 @@ defmodule Malachi.BrokerServerRaTest do
     assert replicated.topics == %{}
   end
 
+  test "a topic created under the name of a deleted one is another topic, on every broker and on disk" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, one} = BrokerServer.start_link("unused", opts)
+    {:ok, two} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> Enum.each([one, two], &stop_quietly/1) end)
+
+    {:ok, old_root} = BrokerServer.create_topic(one, "orders", 4)
+    {:ok, _} = BrokerServer.produce(one, "orders", for(i <- 1..5, do: Record.new("old#{i}", key: "k#{i}")))
+    {:ok, 1} = BrokerServer.open_group(one, "billing", "orders")
+    :ok = BrokerServer.delete_topic(one, "orders")
+
+    # `two` heard of neither the first topic nor its delete, and its own counters start from nothing: under
+    # the old ids its first segment would be the deleted topic's, whose directory is still on disk
+    {:ok, new_root} = BrokerServer.create_topic(two, "orders", 4)
+    assert new_root != old_root
+
+    {:ok, _} = BrokerServer.produce(two, "orders", [Record.new("new1", key: "k1"), Record.new("new2", key: "k2")])
+    assert ReadBack.values(two, "orders") == ["new1", "new2"]
+
+    # what the old topic handed out names nothing here
+    assert BrokerServer.read_consume(two, old_root, :start, 10) == {:error, :no_such_range}
+
+    assert {:ok, 3} = BrokerServer.open_group(two, "billing", "orders")
+  end
+
+  test "a refresh after a topic was deleted and created again keeps the new one, and what was written to it" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, broker} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(broker) end)
+    {:ok, _old_root} = BrokerServer.create_topic(broker, "orders", 4)
+    :ok = BrokerServer.reconcile_now(broker)
+
+    :ok = BrokerServer.delete_topic(broker, "orders")
+    {:ok, new_root} = BrokerServer.create_topic(broker, "orders", 4)
+    {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new1", key: "k1")])
+
+    # the read already holds all three, and they are replayed over it
+    :ok = BrokerServer.reconcile_now(broker)
+    assert BrokerServer.active_range_ids(broker, "orders") == [new_root]
+    assert ReadBack.values(broker, "orders") == ["new1"]
+    assert {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new2", key: "k1")])
+  end
+
   describe "a range whose end the recovery could not learn (#273)" do
     # The broker comes back before the replication server holding the range's active segment, so the
     # recovery cannot learn where the durable records end. It used to seed the horizon at zero, and
@@ -1381,6 +1428,73 @@ defmodule Malachi.BrokerServerRaTest do
 
     assert Enum.any?(results, &(&1 == {:error, :metadata_unavailable})), "topics on the silent vnode are refused"
     assert Enum.any?(results, &(&1 == {:error, :no_such_topic})), "topics on the live vnode are answered"
+
+    # nor are the groups a policy lists: every one would look like a typo
+    unknown = for i <- 0..19, do: BrokerServer.unknown_groups(control, "bind_t#{i}", ["g"])
+
+    assert Enum.zip_with(results, unknown, &{&1, &2}) |> Enum.uniq() |> Enum.sort() ==
+             [
+               {{:error, :metadata_unavailable}, {:error, :metadata_unavailable}},
+               {{:error, :no_such_topic}, {:ok, ["g"]}}
+             ]
+  end
+
+  defp slowed(read, delay_ms) do
+    fn ->
+      result = read.()
+      Process.sleep(delay_ms)
+      result
+    end
+  end
+
+  test "a backlog view is as old as the last read of its vnode that answered" do
+    vnode = :"bs_view_age_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(vnode) end)
+
+    {:ok, broker} =
+      BrokerServer.start_link("unused",
+        brokers: [start_replication()],
+        metadata_vnodes: [{vnode, 0, [node()]}],
+        bootstrap_orchestrator: fn -> false end,
+        brokers_refresh_interval: 3_600_000,
+        reconcile_read_timeout: 5_000
+      )
+
+    on_exit(fn -> stop_quietly(broker) end)
+
+    age = fn ->
+      [%{topic: "events", age_ms: age}] = BrokerServer.backlog_views(broker, %{"p" => ["g"]})
+      age
+    end
+
+    # the boot could not read the vnode, so nobody knows how old what this broker holds is
+    assert BrokerServer.backlog_views(broker, %{"p" => ["g"]}) == []
+
+    {:ok, _server_id} = MetadataServer.start(vnode, [node()])
+    {:ok, _root} = BrokerServer.create_topic(broker, "events", 4)
+    :ok = BrokerServer.bind_topic_policy(broker, "events", "p")
+    assert BrokerServer.backlog_views(broker, %{"p" => ["g"]}) == []
+
+    :ok = BrokerServer.reconcile_now(broker)
+    Process.sleep(300)
+    assert age.() >= 300
+    started = System.monotonic_time(:millisecond)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() <= System.monotonic_time(:millisecond) - started
+
+    # a read that takes long leaves a view as old as its start, not as its answer
+    slow_refresh = fn state -> update_in(state.metadata_refresh, &slowed(&1, 300)) end
+    quick = :sys.get_state(broker).metadata_refresh
+    :sys.replace_state(broker, slow_refresh)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() >= 300
+    :sys.replace_state(broker, &%{&1 | metadata_refresh: quick})
+
+    # the view stays after the vnode goes silent, and a refresh that cannot read it does not make it young
+    MetadataServer.delete(vnode)
+    Process.sleep(300)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() >= 300
   end
 
   test "boot does not wait out the control plane either" do

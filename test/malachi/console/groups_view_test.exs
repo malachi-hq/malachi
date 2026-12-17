@@ -55,11 +55,11 @@ defmodule Malachi.Console.GroupsViewTest do
            }
   end
 
-  test "a group's detail lists its members' ranges and each range's position, never a lag" do
+  test "a group's detail lists its members' ranges and each range's position, with no standing given" do
     held = [coordinator("billing", 9, [member("m-2", [{"orders", 2}]), member(:m1, [{"orders", 1}])])]
     gathered = %{fanout: fanout([{:a@h, %{groups: held, unanswered: 0}}]), metadata: metadata()}
     [billing] = GroupsView.groups(gathered)
-    detail = GroupsView.render_detail(billing)
+    detail = GroupsView.render_detail(billing, %{}, 0)
 
     assert detail["members"] == [
              %{"member" => "m-2", "idle_ms" => 5, "ranges" => [2]},
@@ -93,7 +93,7 @@ defmodule Malachi.Console.GroupsViewTest do
   test "a group no coordinator holds has no members in its detail" do
     gathered = %{fanout: fanout([]), metadata: metadata()}
     assert [billing] = GroupsView.groups(gathered)
-    assert %{"members" => [], "coordinator" => nil} = GroupsView.render_detail(billing)
+    assert %{"members" => [], "coordinator" => nil} = GroupsView.render_detail(billing, %{}, 0)
   end
 
   test "of two coordinators holding a group the higher generation is current, and a missing one is the lowest" do
@@ -113,7 +113,9 @@ defmodule Malachi.Console.GroupsViewTest do
     gathered = %{fanout: fanout([{:a@h, %{groups: held, unanswered: 0}}]), metadata: Metadata.new()}
     [group] = GroupsView.groups(gathered)
 
-    assert %{"group" => "g\uFFFD", "members" => [%{"member" => "\uFFFD"}]} = detail = GroupsView.render_detail(group)
+    assert %{"group" => "g\uFFFD", "members" => [%{"member" => "\uFFFD"}]} =
+             detail = GroupsView.render_detail(group, %{}, 0)
+
     assert {:ok, _json} = Jason.encode(detail)
   end
 
@@ -121,6 +123,113 @@ defmodule Malachi.Console.GroupsViewTest do
     held = [coordinator("odd", 1, [member({:pid, 1}, [:r0])])]
     gathered = %{fanout: fanout([{:a@h, %{groups: held, unanswered: 0}}]), metadata: Metadata.new()}
     [odd] = GroupsView.groups(gathered)
-    assert [%{"member" => "{:pid, 1}", "ranges" => ["r0"]}] = GroupsView.render_detail(odd)["members"]
+    assert [%{"member" => "{:pid, 1}", "ranges" => ["r0"]}] = GroupsView.render_detail(odd, %{}, 0)["members"]
+  end
+
+  describe "standings/3" do
+    @root {"orders", 0}
+    @left {"orders", 1}
+
+    # "orders" with one sealed segment of 10 records and 100 bytes per entry of `spans`, as `{range, start}`,
+    # each named by its entry.
+    defp orders(spans, opts \\ []) do
+      {state, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "orders", 4})
+
+      # the root takes no segment once it is split
+      {of_root, of_children} = Enum.split_with(spans, fn {range, _start} -> range == root end)
+      state = seal_all(state, of_root)
+      state = if opts[:split], do: apply!(state, {:split_range, root}), else: state
+      state = seal_all(state, of_children)
+
+      if starts = opts[:logical_start], do: apply!(state, {:set_range_starts, "orders", starts}), else: state
+    end
+
+    defp seal_all(state, spans) do
+      Enum.reduce(spans, state, fn {range, start} = id, state ->
+        state
+        |> apply!({:register_segment, range, id, [:b1], start})
+        |> apply!({:seal_segment, id, 10, 100, 1_000})
+      end)
+    end
+
+    defp standing(metadata, positions, fates \\ %{}) do
+      group = %{topic: "orders", positions: positions}
+      GroupsView.standings(group, metadata, fates)
+    end
+
+    test "counts what the range's own reader has left, its ancestors' part included" do
+      metadata = orders([{@root, 0}, {@left, 0}, {@left, 10}, {{"orders", 2}, 0}], split: true)
+      reserved = %{state: :reserved, reason: nil}
+
+      # the sibling's segment is not this reader's, and a range with no commit has no standing
+      assert standing(metadata, %{@left => {0, 5}}) == %{@left => %{behind: 250, headroom: reserved}}
+      assert standing(metadata, %{@left => {1, 5}}) == %{@left => %{behind: 150, headroom: reserved}}
+      assert standing(metadata, %{@left => {1, 20}}) == %{@left => %{behind: 0, headroom: reserved}}
+      assert standing(metadata, %{@left => :start}) == %{@left => %{behind: 300, headroom: reserved}}
+    end
+
+    test "is the worst of what a sweep would do with its unread segments" do
+      metadata = orders([{@root, 0}, {@root, 10}, {@root, 20}])
+      state = fn fates, at -> standing(metadata, %{@root => {0, at}}, fates)[@root].headroom end
+
+      fates = %{{@root, 0} => :expires, {@root, 10} => :pinned}
+      assert state.(fates, 0) == %{state: :unreserved, reason: nil}
+      # what it has read does not count
+      assert state.(fates, 10) == %{state: :extended, reason: :pin}
+      assert state.(fates, 20) == %{state: :reserved, reason: nil}
+      assert state.(%{{@root, 0} => :held}, 0) == %{state: :extended, reason: :legal_hold}
+    end
+
+    test "is lost when what it still needs is gone, and says whether retention or a purge took it" do
+      swept = orders([{@root, 10}])
+      assert standing(swept, %{@root => {0, 9}})[@root].headroom == %{state: :lost, reason: :expired}
+      assert standing(swept, %{@root => {0, 10}})[@root].headroom == %{state: :reserved, reason: nil}
+
+      purged = orders([{@root, 0}, {@root, 10}], logical_start: %{@root => 5})
+      assert %{behind: 150, headroom: %{state: :lost, reason: :purged}} = standing(purged, %{@root => {0, 4}})[@root]
+      assert standing(purged, %{@root => {0, 5}})[@root].headroom.state == :reserved
+    end
+
+    test "does not call an ancestor with nothing left lost, whether the reader is in it or past it" do
+      metadata = orders([{@left, 0}], split: true)
+      for at <- [:start, {1, 0}], do: assert(standing(metadata, %{@left => at})[@left].headroom.state == :reserved)
+    end
+
+    test "cannot tell a range with no segment left from one the group finished, until another opens" do
+      reserved = %{state: :reserved, reason: nil}
+      emptied = orders([])
+      for at <- [5, 100], do: assert(standing(emptied, %{@root => {0, at}})[@root] == %{behind: 0, headroom: reserved})
+
+      opened = apply!(emptied, {:register_segment, @root, "next", [:b1], 100})
+      assert standing(opened, %{@root => {0, 5}})[@root].headroom == %{state: :lost, reason: :expired}
+      assert standing(opened, %{@root => {0, 100}})[@root].headroom == reserved
+    end
+
+    test "leaves out a position in a range the topic no longer has" do
+      assert standing(orders([]), %{{"orders", 9} => {0, 1}}) == %{}
+    end
+  end
+
+  test "a detail shows the age of the last commit and each range's standing, with the estimate marked" do
+    group = %{
+      group: "billing",
+      topic: "orders",
+      coordinator: nil,
+      positions: %{{"orders", 1} => {0, 3}, {"orders", 2} => :start},
+      epoch: 1,
+      last_commit_at: 900
+    }
+
+    standings = %{{"orders", 1} => %{behind: 70, headroom: %{state: :extended, reason: :pin}}}
+    detail = GroupsView.render_detail(group, standings, 1_000)
+    assert detail["last_commit_age_ms"] == 100
+    assert [first, second] = detail["positions"]
+    assert first["behind"] == %{"sealed_bytes" => 70, "estimate" => true}
+    assert first["headroom"] == %{"state" => "extended", "reason" => "pin"}
+    assert %{"behind" => nil, "headroom" => nil, "time_lag_ms" => nil} = second
+
+    # a clock behind the leader's is not a negative age
+    assert GroupsView.render_detail(group, standings, 800)["last_commit_age_ms"] == 0
+    assert GroupsView.render_detail(%{group | last_commit_at: nil}, %{}, 1_000)["last_commit_age_ms"] == nil
   end
 end

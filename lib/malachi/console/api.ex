@@ -111,9 +111,12 @@ defmodule Malachi.Console.Api do
 
   ## `GET /api/v1/groups/:group?topic=`
 
-  One group in full: each member with how long it has been silent and its ranges, and each range's
-  committed position, decomposed rather than as a number. The time lag, the records and bytes behind and
-  the headroom are `null`: nothing records them yet. The topic is required; an unknown group is the
+  One group in full: how long ago it last committed (`last_commit_age_ms`), each member with how long it has
+  been silent and its ranges, and each range's committed position, decomposed rather than as a number, with
+  the sealed bytes the range's reader is behind (`{"sealed_bytes": 2048, "estimate": true}`) and its
+  headroom before retention removes what it has not read (`{"state": "extended", "reason": "pin"}`;
+  `Malachi.Console.GroupsView` defines the states). Both are `null` while the policy store cannot be read,
+  since nothing then says what retention keeps, and `time_lag_ms` always is: nothing records it yet. The topic is required; an unknown group is the
   `errors.groups.not_found` problem when every node and coordinator answered, and a 503
   (`errors.http.unavailable`, naming what did not answer) when one did not, since the group may be held
   there. The listing is then a lower bound (`gte`, `complete: false`).
@@ -157,6 +160,8 @@ defmodule Malachi.Console.Api do
 
   import Plug.Conn
 
+  alias Malachi.Cluster.PolicyStore
+  alias Malachi.Cluster.Retention
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
   alias Malachi.Console.ClusterView
@@ -369,7 +374,7 @@ defmodule Malachi.Console.Api do
         found ->
           body =
             found
-            |> GroupsView.render_detail()
+            |> GroupsView.render_detail(standings(found, metadata), System.system_time(:millisecond))
             |> Map.merge(Fanout.members(fanout))
             |> Map.merge(sample_members)
             |> Map.put("unanswered_coordinators", GroupsView.unanswered_coordinators(fanout))
@@ -525,6 +530,26 @@ defmodule Malachi.Console.Api do
   defp decode_segment(raw) do
     name = URI.decode(raw)
     if raw =~ ~r/%(?![0-9A-Fa-f]{2})/ or not String.valid?(name), do: :error, else: {:ok, name}
+  end
+
+  # How far behind each range of `group` is, judged as the retention sweep would judge the topic now. None
+  # when the policy store does not answer: under which rules its records are kept is then not known.
+  defp standings(group, metadata) do
+    case PolicyStore.fetch_all() do
+      {:ok, policies} ->
+        unresolved = Application.get_env(:malachi, :retention_unresolved_policy_max_age_ms)
+        now_ms = System.system_time(:millisecond)
+        global = Malachi.Application.retention_policy()
+
+        GroupsView.standings(
+          group,
+          metadata,
+          Retention.fates(metadata, group.topic, now_ms, global, policies, unresolved)
+        )
+
+      {:error, _reason} ->
+        %{}
+    end
   end
 
   defp replication_factor, do: Application.get_env(:malachi, :log_replication_factor, 3)
