@@ -12,6 +12,8 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.Console.Sampler
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
+  alias Malachi.Position
+  alias Malachi.RecordScan.Events
   alias Malachi.RecordScan.Governor
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.HttpClient
@@ -427,5 +429,185 @@ defmodule Malachi.Console.ApiRecordsTest do
     for _ <- 1..3, do: assert(%{"data" => %{"reason" => "exhausted"}} = done(search(ctx.token, topic: topic)))
     Process.sleep(50)
     assert %{search: 0, reader: 0} = Governor.in_use()
+  end
+
+  describe "one record by its cursor" do
+    # The value route answers raw bytes, which the shared helper would try to read as JSON.
+    defp get(token, path) do
+      response = HttpClient.get(Endpoint.port(), path, [{"Authorization", "Bearer #{token}"}])
+      headers = Map.new(response.headers)
+      json = if headers["content-type"] =~ ~r/json/, do: Jason.decode!(response.body)
+      %{status: response.status, headers: headers, body: response.body, json: json}
+    end
+
+    defp record_path(topic, cursor),
+      do: "/api/v1/topics/#{URI.encode(topic, &URI.char_unreserved?/1)}/records/#{cursor}"
+
+    defp first_record(token, topic), do: token |> search(topic: topic, seek: "earliest") |> records() |> hd()
+
+    test "a record's cursor answers it as JSON, and its value whole", ctx do
+      topic = topic_with([Record.new("hello", key: "k", headers: [{"trace", "t1"}], timestamp: 5_000)])
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+
+      response = get(ctx.token, record_path(topic, cursor))
+      assert response.status == 200
+      assert response.headers["cache-control"] == "no-store"
+
+      assert %{
+               "topic" => ^topic,
+               "range" => 0,
+               "cursor" => ^cursor,
+               "timestamp_ms" => 5_000,
+               "key" => %{"data" => "k"},
+               "headers" => [%{"name" => %{"data" => "trace"}, "value" => %{"data" => "t1"}}],
+               "value" => %{"encoding" => "utf8", "data" => "hello"},
+               "too_large" => false
+             } = response.json
+
+      value = get(ctx.token, record_path(topic, cursor) <> "/value")
+      assert value.status == 200
+      assert value.body == "hello"
+      assert value.headers["content-type"] =~ "application/octet-stream"
+      assert value.headers["content-disposition"] == ~s(attachment; filename="record-value.bin")
+      assert value.headers["x-content-type-options"] == "nosniff"
+      assert value.headers["cache-control"] == "no-store"
+    end
+
+    test "a value too large to inline has its URL, which serves it byte for byte", ctx do
+      big = :crypto.strong_rand_bytes(2 * 1024 * 1024)
+      topic = topic_with([Record.new(big, key: "big")])
+      %{"cursor" => cursor, "too_large" => true, "value_url" => url} = first_record(ctx.token, topic)
+
+      assert %{status: 200, json: %{"too_large" => true, "value" => nil, "size" => 2_097_152, "value_url" => ^url}} =
+               get(ctx.token, record_path(topic, cursor))
+
+      assert %{status: 200, body: ^big} = get(ctx.token, url)
+    end
+
+    test "a value larger than what a node reads whole is refused, not cut", ctx do
+      topic = topic_with([Record.new(:binary.copy(<<1>>, 2 * 1024 * 1024), key: "big")])
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+      prior = Application.fetch_env(:malachi, :max_inflated_batch_bytes)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, value} -> Application.put_env(:malachi, :max_inflated_batch_bytes, value)
+          :error -> Application.delete_env(:malachi, :max_inflated_batch_bytes)
+        end
+      end)
+
+      Application.put_env(:malachi, :max_inflated_batch_bytes, 1024 * 1024)
+
+      assert %{status: 503, json: %{"type" => "errors.records.read_failed"}} =
+               get(ctx.token, record_path(topic, cursor) <> "/value")
+    end
+
+    test "a cursor still opens its record after the range split", ctx do
+      topic = topic_with(for i <- 0..2, do: Record.new("p#{i}", key: "k#{i}"))
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+      {:ok, _l, _r} = BrokerServer.split_range(DataPlaneRouter.shard_for(topic), {topic, 0})
+
+      assert %{status: 200, json: %{"value" => %{"data" => "p0"}, "range" => 0}} =
+               get(ctx.token, record_path(topic, cursor))
+    end
+
+    test "a purged record is gone, never the record after it", ctx do
+      topic = topic_with(for i <- 0..3, do: Record.new("v#{i}", key: "k#{i}"))
+      [first, second | _] = ctx.token |> search(topic: topic, seek: "earliest") |> records()
+      shard = DataPlaneRouter.shard_for(topic)
+      {:ok, _moved} = BrokerServer.purge(shard, topic, {:position, Position.encode({topic, 0}, {0, 1})})
+
+      assert %{status: 410, json: %{"type" => "errors.records.gone", "reason" => "purged"}} =
+               get(ctx.token, record_path(topic, first["cursor"]))
+
+      assert %{status: 200, json: %{"value" => %{"data" => "v1"}}} =
+               get(ctx.token, record_path(topic, second["cursor"]))
+    end
+
+    test "a position where no record was written is 404", ctx do
+      topic = topic_with([Record.new("only", key: "k")])
+      range = %{id: {topic, 0}, parents: []}
+
+      assert %{status: 404, json: %{"type" => "errors.records.not_found"}} =
+               get(ctx.token, record_path(topic, Events.cursor(range, 1)))
+
+      assert %{status: 404} =
+               get(ctx.token, record_path(topic, Events.cursor(range, 1_000)) <> "/value")
+    end
+
+    test "a cursor that is not the topic's is 400, and a topic that does not exist 404", ctx do
+      topic = topic_with([Record.new("a", key: "a")])
+      other = topic_with([Record.new("b", key: "b")])
+      %{"cursor" => cursor} = first_record(ctx.token, other)
+
+      for bad <- [cursor, "not-a-cursor", "AAAA"] do
+        assert %{status: 400, json: %{"type" => "errors.records.invalid_cursor"}} =
+                 get(ctx.token, record_path(topic, bad))
+      end
+
+      assert %{status: 404, json: %{"type" => "errors.topics.not_found"}} =
+               get(ctx.token, record_path("records_absent_topic", cursor))
+
+      assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} =
+               get(ctx.token, "/api/v1/topics/bad%zz/records/#{cursor}")
+    end
+
+    test "without the consume permission the record is refused, even to an admin", ctx do
+      topic = topic_with([Record.new("secret", key: "k")])
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+      admin = AccessHelper.account!("records_record_admin", [], :admin)
+
+      for path <- [record_path(topic, cursor), record_path(topic, cursor) <> "/value"] do
+        response = get(admin, path)
+        assert %{status: 403, json: %{"type" => "errors.records.forbidden"}} = response
+        refute response.body =~ "secret"
+      end
+    end
+
+    test "each read is audited durably before it reads, and refused when it cannot be", ctx do
+      topic = topic_with([Record.new("a", key: "a-key")])
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+
+      assert %{status: 200} = get(ctx.token, record_path(topic, cursor) <> "/value")
+      AuditLog.flush()
+
+      assert Enum.any?(
+               AuditLog.get_events_by_type(:records_inspected, 50),
+               &(&1.metadata.topic == topic and &1.metadata.mode == "record_value")
+             )
+
+      pid = Process.whereis(Malachi.AuditLog)
+      true = Process.unregister(Malachi.AuditLog)
+
+      try do
+        assert %{status: 503, json: %{"type" => "errors.records.audit_unavailable"}} =
+                 get(ctx.token, record_path(topic, cursor))
+      after
+        true = Process.register(pid, Malachi.AuditLog)
+      end
+
+      Process.sleep(50)
+      assert %{record: 0} = Governor.in_use()
+    end
+
+    test "with no record slot left the read answers 429", ctx do
+      topic = topic_with([Record.new("a", key: "a")])
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+      test = self()
+
+      holders =
+        for i <- 1..4 do
+          spawn_link(fn ->
+            :ok = Governor.admit(:record, "holder-#{i}", i)
+            send(test, :held)
+            receive do: (:release -> :ok)
+          end)
+        end
+
+      for _ <- holders, do: assert_receive(:held)
+
+      assert %{status: 429, json: %{"type" => "errors.records.busy"}} = get(ctx.token, record_path(topic, cursor))
+      for pid <- holders, do: send(pid, :release)
+    end
   end
 end

@@ -73,11 +73,15 @@ defmodule Malachi.HTTP.ProblemTest do
             unsupported_node: 503,
             node_unavailable: 503,
             audit_unavailable: 503,
-            unavailable: 503
+            unavailable: 503,
+            read_failed: 503,
+            not_found: 404
           ] do
         type = "errors.records.#{reason}"
         assert {^status, ^type, %{}} = Problem.from_error({:records, reason})
       end
+
+      assert {410, "errors.records.gone", %{"reason" => "purged"}} = Problem.from_error({:records, {:gone, :purged}})
 
       for reason <- [:no_such_topic, :metadata_unavailable] do
         assert {503, "errors.records.unavailable", %{}} = Problem.from_error({:records, reason})

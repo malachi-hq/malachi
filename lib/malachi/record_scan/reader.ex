@@ -70,7 +70,10 @@ defmodule Malachi.RecordScan.Reader do
     * `:owner`, the search process the pages are sent to (and whose exit ends the reader), required;
     * `:topic`, `:user` and `:search_id`, required;
     * `:direction` (`:forward` by default), `:key` (a `Malachi.RecordScan.Query` key filter), `:time` (a
-      timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, or `:tail`);
+      timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, `:tail`, or
+      `:record` for the read of one record);
+    * `:page_records`, how many records a page reads, in place of the size the reader works out from the
+      records it has read (one, for the read of one record);
     * `:governor` and `:broker`, for a test.
 
   `{:error, reason}` when the governor has no slot (`:busy`, `:user_busy`) or the broker has no view of the
@@ -151,6 +154,7 @@ defmodule Malachi.RecordScan.Reader do
          key: Keyword.get(opts, :key),
          time: Keyword.get(opts, :time),
          max_inline_bytes: Keyword.get(opts, :max_inline_bytes, 65_536),
+         page_records: Keyword.get(opts, :page_records),
          jobs: :queue.new(),
          waiting: false,
          average: %{},
@@ -251,7 +255,7 @@ defmodule Malachi.RecordScan.Reader do
 
   defp read_page(state, seq, position) do
     range_id = {state.topic, seq}
-    max_records = Page.max_records(Map.get(state.average, seq))
+    max_records = state.page_records || Page.max_records(Map.get(state.average, seq))
     read_fun = read_fun(state)
 
     result =

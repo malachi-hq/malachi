@@ -67,6 +67,8 @@ defmodule Malachi.HTTP.Problem do
     "errors.records.invalid_next" => 400,
     "errors.records.unknown_range" => 400,
     "errors.records.too_many_ranges" => 400,
+    "errors.records.not_found" => 404,
+    "errors.records.gone" => 410,
     "errors.records.busy" => 429,
     "errors.records.unsupported_node" => 503,
     "errors.records.node_unavailable" => 503,
@@ -207,19 +209,23 @@ defmodule Malachi.HTTP.Problem do
   defp classify({:records, reason}) when reason in [:no_such_topic, :metadata_unavailable],
     do: {"errors.records.unavailable", %{}}
 
+  defp classify({:records, {:gone, cause}}), do: {"errors.records.gone", %{"reason" => Atom.to_string(cause)}}
+
   defp classify({:records, reason}) when reason in [:busy, :user_busy],
     do: {"errors.records.busy", %{"reason" => Atom.to_string(reason), "retry_after_ms" => 1_000}}
 
   defp classify({:records, reason})
        when reason in [
               :forbidden,
+              :not_found,
               :invalid_cursor,
               :invalid_next,
               :unknown_range,
               :unsupported_node,
               :node_unavailable,
               :audit_unavailable,
-              :unavailable
+              :unavailable,
+              :read_failed
             ],
        do: {"errors.records.#{reason}", %{}}
 

@@ -1,7 +1,8 @@
 defmodule Malachi.Console.Records do
   @moduledoc """
   `GET /api/v1/records`: the record search of the console, as a Server-Sent Events stream
-  (`Malachi.RecordScan.Search`).
+  (`Malachi.RecordScan.Search`); and `GET /api/v1/topics/:topic/records/:cursor` with its `/value`, the
+  one record a cursor names (`Malachi.RecordScan.Lookup`).
 
   Reading records shows the producers' data, so the route asks for more than its `editor` role: the user
   must also hold the topic's consume permission, under the same rules the wire protocol applies
@@ -20,6 +21,7 @@ defmodule Malachi.Console.Records do
 
   import Plug.Conn
 
+  alias Malachi.AdminCall
   alias Malachi.AuditLog
   alias Malachi.Auth
   alias Malachi.Auth.Authorization
@@ -30,6 +32,8 @@ defmodule Malachi.Console.Records do
   alias Malachi.Console.Samples
   alias Malachi.DataPlaneRouter
   alias Malachi.Metadata
+  alias Malachi.RecordScan.Events
+  alias Malachi.RecordScan.Lookup
   alias Malachi.RecordScan.Query
   alias Malachi.RecordScan.Search
 
@@ -58,6 +62,72 @@ defmodule Malachi.Console.Records do
       {:error, _reason} = error -> error
     end
   end
+
+  @doc """
+  Answers the record `cursor` names in `topic` for `subject`: as JSON (`:json`, with the value inline up to
+  65536 bytes and by URL above that) or its whole value (`:value`, as an attachment). The same rights
+  as a search, and the same durable audit entry, written before the record is read. Returns the connection
+  with the response sent, or `{:error, reason}` for the console to answer as a problem: 400 for a cursor
+  that is not one of the topic's, 404 where no record was ever written, 410 for a record retention or a
+  purge removed, 429 with no slot for a record read, 503 when a node or the audit log cannot take part.
+  """
+  @spec record(Plug.Conn.t(), Access.subject(), origin(), String.t(), String.t(), :json | :value) ::
+          Plug.Conn.t() | {:error, term()}
+  def record(conn, subject, origin, topic, cursor, form) do
+    with :ok <- authenticated(subject),
+         :ok <- may_read(subject, topic, origin),
+         {:ok, ranges, segments} <- topic_metadata(topic),
+         {:ok, range, offset} <- records_error(Lookup.resolve(topic, cursor, ranges)),
+         args = %{topic: topic, cursor: cursor, ranges: ranges, segments: segments, username: subject.username},
+         {:ok, lookup} <- records_error(Lookup.start(args, range, inline_limit(form))),
+         :ok <- audit_record(lookup, subject.username, topic, range, form),
+         {:ok, item} <- records_error(Lookup.read(lookup, offset)) do
+      answer(conn, form, item, range)
+    end
+  end
+
+  @json_inline_bytes 65_536
+
+  # A value goes whole only to the value route; no record holds more than the largest batch a node inflates.
+  defp inline_limit(:json), do: @json_inline_bytes
+  defp inline_limit(:value), do: Application.get_env(:malachi, :max_inflated_batch_bytes, 16 * 1024 * 1024)
+
+  defp records_error({:error, reason}), do: {:error, {:records, reason}}
+  defp records_error(ok), do: ok
+
+  defp audit_record(lookup, username, topic, %{id: {_topic, seq}}, form) do
+    metadata = %{topic: topic, mode: "record_#{form}", range: seq, key_filter: "none"}
+
+    case AdminCall.audit_durably(:records_inspected, username, "record_read", :ok, metadata) do
+      :ok ->
+        :ok
+
+      {:error, :audit_unavailable} ->
+        Lookup.close(lookup)
+        {:error, {:records, :audit_unavailable}}
+    end
+  end
+
+  defp answer(conn, :json, item, %{id: {topic, _seq}} = range) do
+    {record, _used} = Events.record(item, range, @json_inline_bytes)
+
+    conn
+    |> put_resp_header("content-type", "application/json")
+    |> put_resp_header("cache-control", "no-store")
+    |> send_resp(200, Jason.encode!(Map.put(record, "topic", topic)))
+  end
+
+  # The value is the producer's bytes: never rendered, only saved, under a name of the server's choosing.
+  defp answer(conn, :value, %{value: value}, _range) when is_binary(value) do
+    conn
+    |> put_resp_header("content-type", "application/octet-stream")
+    |> put_resp_header("content-disposition", ~s(attachment; filename="record-value.bin"))
+    |> put_resp_header("x-content-type-options", "nosniff")
+    |> put_resp_header("cache-control", "no-store")
+    |> send_resp(200, value)
+  end
+
+  defp answer(_conn, :value, _too_large, _range), do: {:error, {:records, :read_failed}}
 
   defp authenticated(%{authenticated: true, username: username}) when is_binary(username), do: :ok
   defp authenticated(_anonymous), do: {:error, {:records, :forbidden}}

@@ -256,6 +256,11 @@ defmodule Malachi.Console.Api do
     end
   end
 
+  defp serve(conn, ["topics", topic, "records", cursor], subject), do: record(conn, topic, cursor, subject, :json)
+
+  defp serve(conn, ["topics", topic, "records", cursor, "value"], subject),
+    do: record(conn, topic, cursor, subject, :value)
+
   defp serve(conn, ["me"], subject) do
     json(conn, 200, %{
       "username" => subject.username,
@@ -497,6 +502,16 @@ defmodule Malachi.Console.Api do
       json(conn, 200, page |> Page.to_json(name, render) |> Map.merge(members) |> Map.merge(sample_members))
     else
       {:error, error} -> problem(conn, error)
+    end
+  end
+
+  defp record(conn, raw_topic, cursor, subject, form) do
+    with {:ok, topic} <- decode_segment(raw_topic),
+         %Plug.Conn{} = conn <- Records.record(conn, subject, conn.private.malachi_console_origin, topic, cursor, form) do
+      conn
+    else
+      :error -> problem(conn, :invalid_request)
+      {:error, reason} -> problem(conn, reason)
     end
   end
 
