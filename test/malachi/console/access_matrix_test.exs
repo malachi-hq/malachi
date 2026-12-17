@@ -19,6 +19,7 @@ defmodule Malachi.Console.AccessMatrixTest do
     wire_only: {[:produce, :consume], nil},
     viewer: {[], :viewer},
     editor: {[], :editor},
+    editor_consume: {[:consume], :editor},
     admin: {[], :admin},
     wire_admin: {[:admin], nil}
   ]
@@ -26,6 +27,9 @@ defmodule Malachi.Console.AccessMatrixTest do
   # A row's pattern made concrete. Parameters name a user, policy and topic that do not exist, so an
   # admitted mutation finds nothing to change.
   defp concrete(:any), do: "/metrics"
+
+  # The search names its topic in the query, which it reads before anything else.
+  defp concrete(["api", "v1", "records"]), do: "/api/v1/records?topic=matrix_absent"
 
   defp concrete(pattern),
     do: "/" <> Enum.map_join(pattern, "/", fn segment -> if segment == :param, do: "matrix_absent", else: segment end)
@@ -62,8 +66,13 @@ defmodule Malachi.Console.AccessMatrixTest do
 
       case Access.authorize(subject, level) do
         :ok ->
-          refute response.status in [401, 403], "#{label}: refused with #{response.status}"
-          if endpoint(pattern) == :console, do: assert_served(response, label)
+          if records?(pattern) and not reads_topics?(subject) do
+            # the route's own check on top of the role: the topic's consume permission
+            assert %{status: 403, json: %{"type" => "errors.records.forbidden"}} = response, label
+          else
+            refute response.status in [401, 403], "#{label}: refused with #{response.status}"
+            if endpoint(pattern) == :console, do: assert_served(response, label)
+          end
 
         {:error, :authentication_required} ->
           # The two page routes send a browser without a session to the login form.
@@ -84,6 +93,12 @@ defmodule Malachi.Console.AccessMatrixTest do
       end
     end
   end
+
+  defp records?(["api", "v1", "records" | _rest]), do: true
+  defp records?(["api", "v1", "topics", :param, "records" | _rest]), do: true
+  defp records?(_pattern), do: false
+
+  defp reads_topics?(%{permissions: permissions}), do: :consume in permissions or :admin in permissions
 
   # An admitted `/api/v1` row is served: a row the API has no handler for would crash (500) or fall through
   # to the generic not found, which names no resource.

@@ -44,6 +44,46 @@ defmodule Malachi.HTTP.ProblemTest do
   end
 
   describe "from_error/1" do
+    test "record search refusals" do
+      for kind <- [:unknown_parameter, :repeated_parameter, :missing_parameter, :invalid_parameter] do
+        assert {400, "errors.records.invalid_parameter", %{"parameter" => "limit", "reason" => reason}} =
+                 Problem.from_error({:records, {kind, "limit"}})
+
+        assert reason == Atom.to_string(kind)
+      end
+
+      assert {400, "errors.records.invalid_parameter",
+              %{"parameter" => "key", "conflicts_with" => "key_prefix", "reason" => "conflicting_parameters"}} =
+               Problem.from_error({:records, {:conflicting_parameters, "key", "key_prefix"}})
+
+      for reason <- [:too_many_active_ranges, :too_many_ranges] do
+        assert {400, "errors.records.too_many_ranges", %{"reason" => text}} = Problem.from_error({:records, reason})
+        assert text == Atom.to_string(reason)
+      end
+
+      for reason <- [:busy, :user_busy] do
+        assert {429, "errors.records.busy", %{"retry_after_ms" => 1_000}} = Problem.from_error({:records, reason})
+      end
+
+      for {reason, status} <- [
+            forbidden: 403,
+            invalid_cursor: 400,
+            invalid_next: 400,
+            unknown_range: 400,
+            unsupported_node: 503,
+            node_unavailable: 503,
+            audit_unavailable: 503,
+            unavailable: 503
+          ] do
+        type = "errors.records.#{reason}"
+        assert {^status, ^type, %{}} = Problem.from_error({:records, reason})
+      end
+
+      for reason <- [:no_such_topic, :metadata_unavailable] do
+        assert {503, "errors.records.unavailable", %{}} = Problem.from_error({:records, reason})
+      end
+    end
+
     test "session and role refusals" do
       assert {401, "errors.auth.unauthenticated", %{}} = Problem.from_error(:authentication_required)
       assert {401, "errors.auth.invalid_credentials", _} = Problem.from_error(:invalid_credentials)

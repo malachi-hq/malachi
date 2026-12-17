@@ -81,7 +81,7 @@ defmodule Malachi.Console.Access do
 
   @capabilities %{
     viewer: [:read_cluster],
-    editor: [:manage_policies],
+    editor: [:manage_policies, :inspect_records],
     admin: [:manage_users, :manage_acls, :diagnostics]
   }
 
@@ -112,6 +112,9 @@ defmodule Malachi.Console.Access do
     {"GET", ["api", "v1", "groups", :param], :viewer},
     {"GET", ["api", "v1", "metrics", "history"], :viewer},
     {"GET", ["api", "v1", "stream"], :viewer},
+    # Reading records shows the producers' data: an editor or above, and the topic's consume permission on
+    # top, which the route checks itself (`Malachi.Console.Records`).
+    {"GET", ["api", "v1", "records"], :editor},
     # Who is signed in and who is locked out name users and their addresses.
     {"GET", ["api", "v1", "sessions"], :admin},
     {"GET", ["api", "v1", "lockouts"], :admin},
@@ -210,7 +213,7 @@ defmodule Malachi.Console.Access do
   ## Examples
 
       iex> Malachi.Console.Access.capabilities(:editor)
-      [:read_cluster, :manage_policies]
+      [:read_cluster, :manage_policies, :inspect_records]
 
       iex> Malachi.Console.Access.capabilities(nil)
       []

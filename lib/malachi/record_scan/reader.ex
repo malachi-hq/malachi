@@ -99,6 +99,10 @@ defmodule Malachi.RecordScan.Reader do
   @spec stop(pid()) :: :ok
   def stop(reader), do: GenServer.stop(reader, :normal)
 
+  @doc "Asks the reader to end, without waiting: what a search on another node does as it ends."
+  @spec close(pid()) :: :ok
+  def close(reader), do: GenServer.cast(reader, :close)
+
   # A reader refused after it took its slot gives the slot back before it answers, so whoever started it
   # finds the slot free, not freed later by the governor's monitor.
   defp view_or_release(governor, broker, topic) do
@@ -189,6 +193,7 @@ defmodule Malachi.RecordScan.Reader do
   end
 
   @impl true
+  def handle_cast(:close, state), do: {:stop, :normal, state}
 
   def handle_cast({:read, seq, position}, state) do
     state = %{state | jobs: :queue.in({seq, position}, state.jobs)}
