@@ -66,6 +66,7 @@ const KNOB_REQUIRES = {
   'connect-concurrency': { flag: 'connect-strategy', values: ['bounded'], readers: 'the bounded connect strategy' },
   'connect-stagger-ms': { flag: 'connect-strategy', values: ['stagger'], readers: 'the stagger connect strategy' },
   'payload-seed': { flag: 'payload', values: ['json', 'random'], readers: 'the json and random payloads' },
+  records: { flag: 'scenario', values: ['produce'], readers: 'the produce scenario' },
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -182,6 +183,15 @@ class Stats {
     this.moved = 0;
     this.redirects = 0;
     this.routeRefreshes = 0;
+    // The record count the measured window ends on (--records), or null when its duration ends it, and when the
+    // last append was acknowledged (performance.now()).
+    this.targetRecords = null;
+    this.lastAckAt = null;
+  }
+
+  // Whether the records acknowledged so far, over every connection, are as many as asked for.
+  targetMet() {
+    return this.targetRecords !== null && this.records >= this.targetRecords;
   }
 
   record(latencyMs, records, bytes) {
@@ -272,6 +282,7 @@ function closedLoopPhase(stats) {
     if (event.kind === 'acked') {
       const records = event.entries.length;
       stats.record(event.latencyUs / 1000, records, event.entries.reduce((acc, e) => acc + e.bytes, 0));
+      stats.lastAckAt = performance.now();
     } else {
       stats.refusal(event.reason);
     }
@@ -425,7 +436,7 @@ async function closedLoop(clients, makeOpFor, deadline, stats, opts) {
     clients.map(async (client, index) => {
       const op = makeOpFor(index);
       if (client instanceof Producer) {
-        while (performance.now() < deadline) {
+        while (performance.now() < deadline && !stats.targetMet()) {
           if (client.room()) {
             await client.produce(opts.topic, handOver(op(), null).entries);
           } else {
@@ -769,6 +780,7 @@ function report(scenario, opts, elapsedMs, stats) {
           connections: opts.connections,
           ...regimeFields(opts),
           duration_s: Number(secs.toFixed(3)),
+          target_reached: stats.targetRecords === null ? null : stats.targetMet(),
           topic: opts.topic,
           target_rate_per_s: openLoopMode ? opts.rate : null,
           saturated: openLoopMode ? stats.saturated : null,
@@ -865,6 +877,7 @@ function regimeFields(opts) {
     payload_pool_values: opts.pool ? opts.pool.length : null,
     linger_ms: opts.lingerMs,
     linger_bytes: opts.lingerBytes,
+    target_records: opts.targetRecords,
   };
 }
 
@@ -892,6 +905,9 @@ ${colors.yellow('Options')}
   --connect-concurrency <n>  bounded only: max connects in flight (default 32)
   --connect-stagger-ms <ms>  stagger only: delay between connection starts (default 100)
   --duration <s>     Test duration in seconds (default 10)
+  --records <n>      produce, closed loop only: end the measured window once this many records were
+                     acknowledged in it, over every connection; --duration is then the longest it may
+                     take. The report's target_reached says whether the count was met.
   --topic <t>        Topic (default loadtest_<timestamp>, auto-created)
   --batch <n>        Records per produce op (default 1)
   --pipeline <n>     Appends a producer stream keeps in flight at most, under the window the broker
@@ -939,7 +955,7 @@ async function main() {
     'scenario', 'connections', 'duration', 'topic', 'batch', 'record-size',
     'keys', 'max', 'window', 'prepopulate', 'warmup', 'samples', 'rate', 'max-inflight',
     'connect-strategy', 'connect-concurrency', 'connect-stagger-ms', 'measure-marker', 'payload', 'payload-seed',
-    'pipeline', 'linger-ms', 'linger-bytes', ...tlsSettings.VALUE_FLAGS,
+    'pipeline', 'linger-ms', 'linger-bytes', 'records', ...tlsSettings.VALUE_FLAGS,
   ];
   const { flags } = parseArgs(process.argv.slice(2), valueFlags);
   if (flags.help) return help();
@@ -993,6 +1009,20 @@ async function main() {
     }
   }
 
+  // Validated here for the reason the seed is: a typo must not turn into a run measured by time.
+  let targetRecords = null;
+  if (Object.prototype.hasOwnProperty.call(flags, 'records')) {
+    targetRecords = /^[1-9]\d*$/.test(flags.records) ? Number(flags.records) : NaN;
+    if (!Number.isSafeInteger(targetRecords)) {
+      console.error(colors.red(`--records must be a positive integer, got ${flags.records}`));
+      process.exit(1);
+    }
+    if (int(flags.rate, 0) > 0) {
+      console.error(colors.red('--records does not apply to an open loop (--rate)'));
+      process.exit(1);
+    }
+  }
+
   const needsBacklog = scenario === 'fetch' || scenario === 'stream' || scenario === 'mixed';
   const opts = {
     connections: int(flags.connections, 10),
@@ -1017,6 +1047,7 @@ async function main() {
     payloadSeed,
     pipeline: int(flags.pipeline, 1),
     lingerMs: int(flags['linger-ms'], 0),
+    targetRecords,
   };
   // One batch's worth unless given, counted as the producer counts it, with the longest key the run uses: an
   // append never splits a hand-over, so with one range a batch is one append.
@@ -1084,6 +1115,7 @@ async function main() {
     }
 
     const stats = new Stats();
+    stats.targetRecords = opts.targetRecords;
     measured = stats;
     for (const reason of earlyRefusals) stats.refusal(reason);
     // The measured window begins here, after every connection authenticated and the warmup ended, which
@@ -1091,9 +1123,15 @@ async function main() {
     if (opts.measureMarker) fs.writeFileSync(opts.measureMarker, '');
     const start = performance.now();
     await runScenario(scenario, clients, opts, opts.duration * 1000, stats);
-    const elapsed = performance.now() - start;
+    let elapsed = performance.now() - start;
     const windowEnd = start + opts.duration * 1000;
     await finishClients(clients, stats, windowEnd + DRAIN_MS);
+    // A fixed count is timed to its last acknowledgement, the appends in flight when it was met included, as
+    // the Elixir generator times it.
+    if (opts.targetRecords !== null && stats.lastAckAt !== null) elapsed = Math.max(1, stats.lastAckAt - start);
+    if (opts.targetRecords !== null && !stats.targetMet()) {
+      console.error(colors.yellow(`warning: ${stats.records} of the ${opts.targetRecords} records asked for were acknowledged before --duration ended the run; raise it`));
+    }
 
     report(scenario, opts, elapsed, stats);
   } catch (err) {

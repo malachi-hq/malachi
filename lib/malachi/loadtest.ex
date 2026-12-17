@@ -35,6 +35,12 @@ defmodule Malachi.Loadtest do
     * `:all_at_once` - every connection starts simultaneously (the storm, kept on purpose for
       reproducing it and for comparing with historical runs).
 
+  A `produce` run can measure a fixed number of records instead of a fixed time (`:records`): the window closes once
+  that many were acknowledged in it, counted across every connection, and `:duration` becomes the longest it may
+  take. The appends in flight at that moment are waited for and counted too, and `duration_s` and the rates then use
+  the time to the last acknowledgement. `target_reached` says whether the count was met; a run that ran out of time
+  first is a measurement of something else.
+
   A connection that fails to open under any strategy fails the run with a `SetupError` naming how many
   of how many failed, rather than crashing a linked worker.
   """
@@ -68,7 +74,8 @@ defmodule Malachi.Loadtest do
   @knobs [
     connect_concurrency: {:connect_strategy, [:bounded], "the :bounded connect strategy"},
     connect_stagger_ms: {:connect_strategy, [:stagger], "the :stagger connect strategy"},
-    payload_seed: {:payload, [:json, :random], "the :json and :random payloads"}
+    payload_seed: {:payload, [:json, :random], "the :json and :random payloads"},
+    records: {:scenario, [:produce], "the :produce scenario"}
   ]
 
   @ops 1
@@ -83,6 +90,11 @@ defmodule Malachi.Loadtest do
   @redirects 8
   @refreshes 9
   @counters 9
+
+  # The slots of a fixed record count (`:records`), shared by every worker: the records acknowledged in the measured
+  # window, and when the last of them was (monotonic microseconds).
+  @target_acked 1
+  @target_last_ack 2
 
   # Backpressure: on a shed fetch the worker backs off briefly and keeps going; on a dropped connection
   # it reconnects with a short backoff. The admin scenarios' single connection is capped at
@@ -105,7 +117,8 @@ defmodule Malachi.Loadtest do
            warmup_end: integer(),
            measure_end: integer(),
            conn_opts: keyword(),
-           reasons: :ets.tid()
+           reasons: :ets.tid(),
+           target: nil | %{records: pos_integer(), ref: :atomics.atomics_ref()}
          }
 
   @doc """
@@ -144,6 +157,7 @@ defmodule Malachi.Loadtest do
       cfg
       |> Map.put(:gate, if(cfg.connect_strategy == :bounded, do: start_gate(cfg.connect_concurrency)))
       |> Map.put(:reasons, reasons)
+      |> Map.put(:target, cfg.target_records && %{records: cfg.target_records, ref: :atomics.new(2, signed: true)})
 
     workers =
       for index <- 0..(cfg.connections - 1) do
@@ -184,7 +198,7 @@ defmodule Malachi.Loadtest do
 
     Enum.each(workers, fn _ -> receive(do: ({:done, _} -> :ok)) end)
 
-    report = build_report(cfg, ops, hist)
+    report = build_report(cfg, ops, hist, target_result(cfg, warmup_end))
     print(cfg, report)
     report
   end
@@ -219,6 +233,8 @@ defmodule Malachi.Loadtest do
       connections: Options.positive!(opts, :connections, 128),
       duration: Options.positive!(opts, :duration, 10),
       warmup: Options.non_negative!(opts, :warmup, 2),
+      # The number of records the measured window ends on, or nil for a window of `duration` (see the moduledoc).
+      target_records: if(Keyword.has_key?(opts, :records), do: Options.positive!(opts, :records, 1)),
       batch: Options.positive!(opts, :batch, 10),
       record_size: Options.positive!(opts, :record_size, 256),
       keys: Options.positive!(opts, :keys, 1000),
@@ -784,7 +800,8 @@ defmodule Malachi.Loadtest do
       warmup_end: warmup_end,
       measure_end: measure_end,
       conn_opts: conn_opts,
-      reasons: cfg.reasons
+      reasons: cfg.reasons,
+      target: cfg.target
     }
 
     conn = drive(conn, ctx, m)
@@ -890,7 +907,7 @@ defmodule Malachi.Loadtest do
     now = mono_ms()
 
     cond do
-      now >= m.measure_end ->
+      now >= m.measure_end or target_met?(m.target) ->
         finish_stream(producer, m)
 
       Producer.room?(producer) ->
@@ -958,11 +975,28 @@ defmodule Malachi.Loadtest do
   # in flight when its connection dropped is in `dropped`, not in `errors`.
   defp record_events(m, events, measuring) do
     Enum.each(events, fn
-      {:acked, entries, latency_us} -> record(m, {:ok, length(entries)}, latency_us, measuring)
-      {:failed, _entries, "connection_lost"} -> :ok
-      {:failed, _entries, reason} -> record_refusal(m, reason, measuring)
+      {:acked, entries, latency_us} ->
+        n = length(entries)
+        record(m, {:ok, n}, latency_us, measuring)
+        if measuring, do: count_target(m.target, n)
+
+      {:failed, _entries, "connection_lost"} ->
+        :ok
+
+      {:failed, _entries, reason} ->
+        record_refusal(m, reason, measuring)
     end)
   end
+
+  defp count_target(nil, _n), do: :ok
+
+  defp count_target(%{ref: ref}, n) do
+    :atomics.put(ref, @target_last_ack, mono_us())
+    :atomics.add(ref, @target_acked, n)
+  end
+
+  defp target_met?(nil), do: false
+  defp target_met?(%{ref: ref, records: records}), do: :atomics.get(ref, @target_acked) >= records
 
   defp record_refusal(_m, _reason, false), do: :ok
   defp record_refusal(m, "overloaded", true), do: :counters.add(m.ops, @overloaded, 1)
@@ -1189,7 +1223,22 @@ defmodule Malachi.Loadtest do
 
   # --- report ---
 
-  defp build_report(cfg, ops, hist) do
+  # The seconds the rates divide by and whether a fixed record count was met: `nil` for a run that had none, whose
+  # window is its configured duration.
+  defp target_result(%{target: nil} = cfg, _warmup_end), do: {cfg.duration, nil}
+
+  defp target_result(%{target: target} = cfg, warmup_end) do
+    case :atomics.get(target.ref, @target_acked) do
+      0 ->
+        {cfg.duration, false}
+
+      acked ->
+        elapsed_ms = max(1, div(:atomics.get(target.ref, @target_last_ack), 1000) - warmup_end)
+        {elapsed_ms / 1000, acked >= target.records}
+    end
+  end
+
+  defp build_report(cfg, ops, hist, {secs, target_reached}) do
     error_reasons = Map.new(:ets.tab2list(cfg.reasons))
     op_count = :counters.get(ops, @ops)
     records = :counters.get(ops, @records)
@@ -1197,7 +1246,6 @@ defmodule Malachi.Loadtest do
     dropped = :counters.get(ops, @dropped)
     overloaded = :counters.get(ops, @overloaded)
     rate_limited = :counters.get(ops, @rate_limited)
-    secs = cfg.duration
 
     cfg
     |> regime_fields()
@@ -1206,6 +1254,7 @@ defmodule Malachi.Loadtest do
       scenario: cfg.scenario,
       connections: cfg.connections,
       duration_s: secs,
+      target_reached: target_reached,
       ops: op_count,
       records: records,
       errors: errors,
@@ -1235,7 +1284,8 @@ defmodule Malachi.Loadtest do
       payload_seed: cfg.payload_seed,
       payload_pool_values: cfg.pool && cfg.pool.batches * cfg.batch,
       linger_ms: cfg.linger_ms,
-      linger_bytes: cfg.linger_bytes
+      linger_bytes: cfg.linger_bytes,
+      target_records: cfg.target_records
     }
   end
 
@@ -1290,12 +1340,17 @@ defmodule Malachi.Loadtest do
         host: Enum.join(cfg.hosts, ","),
         port: Keyword.get(cfg.conn_opts, :port, 4040)
       ] ++
+        target_options(cfg) ++
         connect_options(cfg) ++
         linger_options(cfg) ++
         payload_options(cfg) ++ auth_options(cfg.conn_opts) ++ tls_options(cfg.conn_opts) ++ json_option(cfg)
 
     Enum.join(["mix malachi.loadtest" | Enum.map(options, &render_option/1)], " ")
   end
+
+  # Only when the run had one, so the command of a run measured by time is unchanged.
+  defp target_options(%{target_records: nil}), do: []
+  defp target_options(%{target_records: records}), do: [records: records]
 
   # The connect strategy shapes the run (it is what tames the auth storm), so it must be reproducible
   # from the record. Its pacing knob travels only with the strategy that reads it: the up-front
@@ -1458,6 +1513,7 @@ defmodule Malachi.Loadtest do
   defp print(%{json: true}, report) do
     IO.puts(json(report))
     warn_if_empty(report)
+    warn_if_short(report)
   end
 
   defp print(_cfg, r) do
@@ -1476,6 +1532,7 @@ defmodule Malachi.Loadtest do
     print_error_reasons(r.error_reasons)
 
     warn_if_empty(r)
+    warn_if_short(r)
   end
 
   # Only when there is something to name, most frequent first, so a clean run prints what it always did.
@@ -1506,6 +1563,17 @@ defmodule Malachi.Loadtest do
   end
 
   defp warn_if_empty(_r), do: :ok
+
+  # A fixed count that was not met is said, so its rates are not read as the ones of a run that met it.
+  defp warn_if_short(%{target_reached: false} = r) do
+    IO.puts(
+      :stderr,
+      "warning: #{r.records} of the #{r.target_records} records asked for were acknowledged before --duration ended " <>
+        "the run; raise it"
+    )
+  end
+
+  defp warn_if_short(_r), do: :ok
 
   # Encoded rather than concatenated. The report now carries free text from the environment (the CPU
   # architecture string, a git ref, a topic name), and hand-built JSON has no escaping: one quote or

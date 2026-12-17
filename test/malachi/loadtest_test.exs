@@ -939,6 +939,90 @@ defmodule Malachi.LoadtestTest do
     end
   end
 
+  describe "a fixed record count" do
+    test "ends the window on the count, over every connection, and times it to the last acknowledgement" do
+      t = topic("records")
+      started = System.monotonic_time(:millisecond)
+      r = run(scenario: :produce, connections: 3, batch: 5, records: 60, duration: 30, topic: t)
+
+      assert r.target_reached == true
+      assert r.target_records == 60
+      # every append acknowledged counts, the ones under way when the count was met included: at most two a
+      # connection, one in flight and the batch its client held to send after it
+      assert r.records in 60..(60 + 3 * 2 * 5)
+      assert r.errors == 0
+      assert length(ReadBack.values(Malachi.LogBroker, t)) == r.records
+
+      # the duration is a ceiling the run did not wait for, and the rate divides by the time it really took
+      assert System.monotonic_time(:millisecond) - started < 25_000
+      assert r.duration_s < 25
+      assert r.records_per_s == round(r.records / r.duration_s)
+    end
+
+    test "leaves the warmup out of the count" do
+      t = topic("records_warmup")
+      r = run(scenario: :produce, connections: 1, batch: 1, records: 20, warmup: 1, duration: 30, topic: t)
+
+      assert r.target_reached == true
+      assert r.records in 20..22
+      assert length(ReadBack.values(Malachi.LogBroker, t)) > r.records
+    end
+
+    test "not met before the duration ends is said in the report and on stderr" do
+      warning =
+        capture_io(:stderr, fn ->
+          r = run(scenario: :produce, connections: 1, batch: 1, records: 1_000_000_000, topic: topic("records_short"))
+          assert r.target_reached == false
+          assert r.records > 0
+          assert r.duration_s > 0 and r.duration_s < 20
+          send(self(), {:records, r.records})
+        end)
+
+      assert_received {:records, records}
+      assert warning =~ "#{records} of the 1000000000 records asked for were acknowledged before --duration ended"
+    end
+
+    test "with nothing acknowledged reports its duration and a count not met" do
+      for key <- [:publish_rate_limit, :publish_rate_window_ms] do
+        prior = Application.get_env(:malachi, key)
+        on_exit(fn -> Application.put_env(:malachi, key, prior) end)
+      end
+
+      # a batch over the whole quota is refused every time
+      Application.put_env(:malachi, :publish_rate_limit, 1)
+      Application.put_env(:malachi, :publish_rate_window_ms, 60_000)
+      RateLimiter.reset_bucket("admin", :publish)
+
+      capture_io(:stderr, fn ->
+        r = run(scenario: :produce, connections: 1, batch: 10, records: 5, topic: topic("records_none"))
+        send(self(), {:report, r})
+      end)
+
+      assert_received {:report, r}
+      assert {r.records, r.target_reached, r.duration_s, r.records_per_s} == {0, false, 1, 0}
+    end
+
+    test "a run measured by time reports no count" do
+      r = run(scenario: :produce, connections: 1, topic: topic("records_unset"))
+      assert {r.target_records, r.target_reached, r.duration_s} == {nil, nil, 1}
+    end
+
+    test "is in the reproduce command only when it was asked for" do
+      assert Loadtest.reproduce_command(records: 1000) =~ " --records=1000 "
+      refute Loadtest.reproduce_command([]) =~ "--records"
+    end
+
+    test "that is not a positive integer, or is asked of another scenario, is refused up front" do
+      for bad <- [0, -5, 1.5] do
+        assert_raise ArgumentError, ~r/records must be a positive integer/, fn -> Loadtest.run(records: bad) end
+      end
+
+      assert_raise ArgumentError, "records only applies to the :produce scenario", fn ->
+        Loadtest.run(records: 10, scenario: :fetch)
+      end
+    end
+  end
+
   describe "read scenarios" do
     test "a healthy stream run reports no drop, whether it drains a backlog or stays idle" do
       # Every consume stream is still open at the deadline: a run that ends there has lost no connection.

@@ -458,6 +458,55 @@ defmodule LoadtestJsTest do
     end
   end
 
+  describe "a fixed record count" do
+    test "ends the window on the count, over every connection, the warmup left out", ctx do
+      t = topic()
+
+      args =
+        ~w(--scenario produce --json --connections 3 --batch 5 --records 60 --warmup 1 --duration 30 --topic) ++ [t]
+
+      assert {output, 0} = run_js(ctx, args)
+      report = Jason.decode!(output)
+
+      assert %{"target_reached" => true, "target_records" => 60, "errors" => 0} = report
+      assert report["records"] in 60..(60 + 3 * 2 * 5)
+      assert report["duration_s"] < 25
+
+      # the rate divides by that time, which the report rounds to the millisecond
+      assert report["records_per_s"] * (report["duration_s"] + 0.001) >= report["records"]
+      assert t |> DataPlaneRouter.shard_for() |> ReadBack.values(t) |> length() > report["records"]
+    end
+
+    test "not met before the duration ends is said in the report and on stderr", ctx do
+      args = ~w(--scenario produce --connections 1 --batch 1 --records 1000000000 --duration 1 --topic) ++ [topic()]
+
+      assert {output, 0} = run_js(ctx, args, stderr: true)
+      assert output =~ "of the 1000000000 records asked for were acknowledged before --duration ended"
+
+      assert {output, 0} = run_js(ctx, args ++ ["--json"])
+      assert %{"target_reached" => false, "records" => records} = Jason.decode!(output)
+      assert records > 0
+    end
+
+    test "a run measured by time reports no count", ctx do
+      assert {output, 0} = run_js(ctx, ~w(--scenario produce --json --connections 1 --duration 1 --topic) ++ [topic()])
+      assert %{"target_reached" => nil, "target_records" => nil} = Jason.decode!(output)
+    end
+
+    test "that is not a positive integer, or is asked of another scenario or an open loop, is refused", ctx do
+      for bad <- ["0", "-1", "1.5", "1m", "99999999999999999999"] do
+        assert {output, 1} = run_js(ctx, ["--records", bad], stderr: true)
+        assert output =~ "--records must be a positive integer, got #{bad}"
+      end
+
+      assert {output, 1} = run_js(ctx, ~w(--scenario fetch --records 10), stderr: true)
+      assert output =~ "--records only applies to the produce scenario"
+      assert {output, 1} = run_js(ctx, ~w(--rate 5 --records 10), stderr: true)
+      assert output =~ "--records does not apply to an open loop (--rate)"
+      assert LoadtestProbes.successful_auths() == []
+    end
+  end
+
   describe "the flush regime" do
     test "the report records the batch size and record size it ran with, as fields of their own", ctx do
       args = ~w(--scenario produce --json --connections 1 --duration 1 --batch 7 --record-size 100 --topic) ++ [topic()]
@@ -497,14 +546,16 @@ defmodule LoadtestJsTest do
         "payload_seed" => 7,
         "pipeline" => 2,
         "linger_ms" => 5,
-        "linger_bytes" => 4096
+        "linger_bytes" => 4096,
+        "target_records" => 30
       }
 
       {node_output, 0} =
         run_js(
           ctx,
           ~w(--scenario produce --json --connections 2 --batch 3 --record-size 160 --payload json) ++
-            ~w(--payload-seed 7 --pipeline 2 --linger-ms 5 --linger-bytes 4096 --duration 1 --topic) ++ [topic()]
+            ~w(--payload-seed 7 --pipeline 2 --linger-ms 5 --linger-bytes 4096 --records 30 --duration 20 --topic) ++
+            [topic()]
         )
 
       elixir_report =
@@ -522,7 +573,8 @@ defmodule LoadtestJsTest do
             pipeline: 2,
             linger_ms: 5,
             linger_bytes: 4096,
-            duration: 1,
+            records: 30,
+            duration: 20,
             warmup: 0,
             topic: topic(),
             json: true
@@ -533,6 +585,13 @@ defmodule LoadtestJsTest do
 
       assert regime.(node_output) == flags
       assert regime.(elixir_report) == flags
+
+      # The same rule for the window a count ends: met, and timed to the last acknowledgement.
+      for report <- [Jason.decode!(node_output), Jason.decode!(elixir_report)] do
+        assert report["target_reached"] == true
+        assert report["records"] >= 30
+        assert report["duration_s"] < 15
+      end
 
       # Derived from the flags by the same rule on both sides, so it must agree too.
       pool = Payload.pool_size(160, 3, 2, 2)
