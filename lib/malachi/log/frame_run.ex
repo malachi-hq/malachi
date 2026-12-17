@@ -28,6 +28,57 @@ defmodule Malachi.Log.FrameRun do
         }
 
   @doc """
+  Whether `run` has the shape of `t:run/0`: every key, with a value of its type and bounds. It says nothing
+  about the bytes (`check/1`). Extra keys are allowed, so a later release can add one.
+  """
+  defguard is_run(run)
+           when run.format in [:record, :batch] and is_integer(run.first) and run.first >= 0 and
+                  is_integer(run.last) and run.last >= run.first and is_integer(run.count) and run.count > 0 and
+                  is_binary(run.bytes)
+
+  @doc "The run of consecutive `framed` frames. One frame alone is passed on as it is, not copied."
+  @spec new(Frames.format(), [framed(), ...]) :: run()
+  def new(format, [{first, frame, _size, _summary} | rest] = framed) do
+    count = Enum.reduce(framed, 0, fn {_offset, _frame, _size, summary}, count -> count + summary.count end)
+    bytes = if rest == [], do: frame, else: IO.iodata_to_binary(Enum.map(framed, &elem(&1, 1)))
+
+    %{format: format, first: first, last: first + count - 1, count: count, bytes: bytes}
+  end
+
+  @doc """
+  The frames of a run that came from another node, ready to append, once everything it claims holds: each
+  frame's checksum, offsets that follow one another from `first`, and exactly `count` records up to `last`
+  with no byte left over. The offsets are checked because a batch frame's base offset is outside its CRC.
+  No batch is inflated and no record is built.
+  """
+  @spec check(run()) :: {:ok, [framed(), ...]} | {:error, term()}
+  def check(%{format: format, first: first, last: last, count: count, bytes: bytes} = run) when is_run(run) do
+    with {:ok, framed, next_offset} <- split(format, bytes, first, []) do
+      if next_offset == last + 1 and count == next_offset - first,
+        do: {:ok, framed},
+        else: {:error, {:wrong_count, next_offset - first}}
+    end
+  end
+
+  defp split(_format, <<>>, next_offset, [_ | _] = framed), do: {:ok, Enum.reverse(framed), next_offset}
+
+  defp split(format, bytes, expected, framed) do
+    case Frames.summarize_one(format, bytes) do
+      {:ok, %{base_offset: ^expected} = summary, size, rest} ->
+        split(format, rest, expected + summary.count, [{expected, binary_part(bytes, 0, size), size, summary} | framed])
+
+      {:ok, %{base_offset: found}, _size, _rest} ->
+        {:error, {:offset_gap, expected, found}}
+
+      {:error, _reason} = error ->
+        error
+
+      incomplete_or_blank ->
+        {:error, incomplete_or_blank}
+    end
+  end
+
+  @doc """
   The frames of `records` in `format`, in order, the first record at `offset`.
 
   A record segment takes one frame per record. A batch segment takes the records as one batch,

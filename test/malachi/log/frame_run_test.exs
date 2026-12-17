@@ -67,6 +67,60 @@ defmodule Malachi.Log.FrameRunTest do
     assert {:error, :bad_magic} = FrameRun.cut(Record.encode(%{rec("a") | offset: 0}), 1)
   end
 
+  describe "a run" do
+    test "joins its frames, and checks back into the same frames" do
+      for format <- [:record, :batch] do
+        framed = FrameRun.build(format, [rec("a"), rec("b")], 7) ++ FrameRun.build(format, [rec("c")], 9)
+        run = FrameRun.new(format, framed)
+
+        assert %{format: ^format, first: 7, last: 9, count: 3} = run
+        assert run.bytes == bytes(framed)
+        assert FrameRun.check(run) == {:ok, framed}
+      end
+    end
+
+    test "every claim that does not hold is refused" do
+      framed = FrameRun.build(:record, [rec("a"), rec("b")], 7)
+      run = FrameRun.new(:record, framed)
+
+      assert FrameRun.check(%{run | last: 9}) == {:error, {:wrong_count, 2}}
+      assert FrameRun.check(%{run | last: 9, count: 3}) == {:error, {:wrong_count, 2}}
+      assert FrameRun.check(%{run | count: 3}) == {:error, {:wrong_count, 2}}
+      assert FrameRun.check(%{run | first: 6}) == {:error, {:offset_gap, 6, 7}}
+      assert FrameRun.check(%{run | format: :batch}) == {:error, :bad_magic}
+      assert FrameRun.check(%{run | bytes: <<>>}) == {:error, :incomplete}
+      assert FrameRun.check(%{run | bytes: run.bytes <> <<0::400>>}) == {:error, :blank}
+
+      # A batch's base offset is outside its CRC, so only the order of the offsets catches a wrong one.
+      [first, second] = for {v, offset} <- [{"a", 0}, {"b", 1}], do: hd(FrameRun.build(:batch, [rec(v)], offset))
+      <<magic::16, _base::64, rest::binary>> = elem(second, 1)
+      moved = put_elem(second, 1, <<magic::16, 4::64, rest::binary>>)
+      assert FrameRun.check(FrameRun.new(:batch, [first, moved])) == {:error, {:offset_gap, 1, 4}}
+    end
+
+    property "a flipped bit, a missing end or extra bytes are refused, and nothing raises" do
+      check all(
+              format <- member_of([:record, :batch]),
+              values <- list_of(binary(), min_length: 1, max_length: 8),
+              offset <- integer(0..1_000_000),
+              where <- integer(0..1_000_000),
+              bit <- integer(0..7),
+              extra <- binary(min_length: 1)
+            ) do
+        framed = Enum.flat_map(Enum.with_index(values, offset), fn {v, o} -> FrameRun.build(format, [rec(v)], o) end)
+        run = FrameRun.new(format, framed)
+        assert FrameRun.check(run) == {:ok, framed}
+
+        at = rem(where, byte_size(run.bytes))
+        <<head::binary-size(at), byte, tail::binary>> = run.bytes
+
+        for wrong <- [<<head::binary, Bitwise.bxor(byte, Bitwise.bsl(1, bit)), tail::binary>>, head, run.bytes <> extra] do
+          assert {:error, _reason} = FrameRun.check(%{run | bytes: wrong})
+        end
+      end
+    end
+  end
+
   property "every frame carries the size and summary a scan reads back from its bytes" do
     check all(
             format <- member_of([:record, :batch]),
