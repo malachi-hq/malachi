@@ -34,13 +34,15 @@ defmodule Malachi.Bench.ABRun do
 
   @doc """
   Reads every sample under `results` for `cases` (`[{name, dir, parse}]`, where `parse` turns one sample's
-  output into `%{p50, p99}`), prints the verdicts and writes them with `extra` to `out`. Halts with status
+  output into `%{p50, p99}`, or `{name, dir, parse, tolerance_pct}` for a case allowed a cost fixed before
+  the run, see `Malachi.Bench.PairedStats.outcome/2`), prints the verdicts and writes them with `extra` to `out`. Halts with status
   1 when the branch regressed, and with status 2 when there is no verdict: a case in `expected` produced
   no samples, or too few repetitions. Either way a CI step fails.
   """
   def analyze(results, out, expected, cases, extra \\ %{}) do
     evaluated =
-      for {name, dir, parse} <- cases,
+      for kase <- cases,
+          {name, dir, parse, tolerance_pct} = with_tolerance(kase),
           samples = load(results, dir, parse),
           samples != :missing do
         IO.puts("\n  case: #{name}")
@@ -51,6 +53,7 @@ defmodule Malachi.Bench.ABRun do
         ]
 
         PairedStats.report(samples, verdicts)
+        if tolerance_pct, do: IO.puts("    allowed: the 95% interval up to #{tolerance_pct}% slower than main")
         reps = samples |> Map.values() |> Enum.map(&length/1) |> Enum.min()
 
         if reps < @min_reps do
@@ -62,7 +65,8 @@ defmodule Malachi.Bench.ABRun do
           reps: reps,
           sufficient: reps >= @min_reps,
           arms: Map.new(samples, fn {arm, values} -> {arm, PairedStats.summary(values)} end),
-          comparisons: verdicts
+          comparisons: verdicts,
+          tolerance_pct: tolerance_pct
         }
       end
 
@@ -106,6 +110,9 @@ defmodule Malachi.Bench.ABRun do
         IO.puts("\n  no regression by the fixed rule")
     end
   end
+
+  defp with_tolerance({name, dir, parse}), do: {name, dir, parse, nil}
+  defp with_tolerance({_name, _dir, _parse, _tolerance_pct} = kase), do: kase
 
   # `:missing` when a case was not run at all, so a partial run still reports the cases it did run. A case
   # that WAS run but is missing an arm is an error: comparing whatever arrived would be a verdict on a
