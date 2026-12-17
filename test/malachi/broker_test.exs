@@ -2935,7 +2935,9 @@ defmodule Malachi.BrokerTest do
 
       {commands, drained} = Broker.take_journal(broker)
 
-      assert [{:commit_offset, "billing", "events", _, 0}, {:create_topic, "orders", 4}] = commands
+      assert [{:commit_offset, "billing", "events", _, 0}, {:created, {:create_topic, "orders", 4}, {"orders", 0}}] =
+               commands
+
       assert Broker.take_journal(drained) == {[], drained}
     end
 
@@ -2953,6 +2955,83 @@ defmodule Malachi.BrokerTest do
       assert Broker.active_range_ids(reseeded, "orders") == []
 
       assert Broker.active_range_ids(Broker.replay_journal(reseeded, commands), "orders") != []
+    end
+
+    # A broker that deleted "orders" and created it again, and the caches a read may find: before both, between
+    # them, and after both.
+    defp recreated do
+      {broker, old_root} = broker_with_topic("orders")
+      before = broker.dsrsm
+      broker = Broker.journal(broker)
+      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      between = broker.dsrsm
+      {broker, {:ok, new_root}} = Broker.create_topic(broker, "orders", 4)
+      %{broker: broker, old_root: old_root, new_root: new_root, reads: [before, between, broker.dsrsm]}
+    end
+
+    defp reseed(broker, read) do
+      {entries, broker} = Broker.take_journal(broker)
+      broker |> Broker.put_cache(read, []) |> Broker.replay_journal(entries)
+    end
+
+    test "a delete and a create replay to the topic the log has, whenever the read was taken" do
+      %{broker: broker, old_root: old_root, new_root: new_root, reads: reads} = recreated()
+      assert new_root != old_root
+
+      for read <- reads do
+        replayed = reseed(broker, read)
+        assert Broker.active_range_ids(replayed, "orders") == [new_root]
+        {_broker, reply} = Broker.create_topic(replayed, "next", 4)
+        assert reply == {:ok, {"next", 1}}
+      end
+    end
+
+    test "a replayed create keeps what the read knows of that topic, a segment or a split included", %{store: store} do
+      %{broker: broker, new_root: new_root} = recreated()
+      {ahead, {:ok, _placements}} = produce_only(broker, store, "orders", [record("v0", "k0")])
+      assert [_segment] = segments(reseed(broker, ahead.dsrsm), new_root)
+
+      {ahead, {:ok, left, right}} = Broker.split_range(broker, new_root)
+      assert Enum.sort(Broker.active_range_ids(reseed(broker, ahead.dsrsm), "orders")) == [left, right]
+    end
+
+    test "a replayed delete leaves a topic another node created since, and a replayed create one it deleted" do
+      {broker, _old_root} = broker_with_topic("orders")
+      journaling = Broker.journal(broker)
+      {deleted, :ok} = Broker.delete_topic(journaling, "orders")
+      {elsewhere, {:ok, new_root}} = Broker.create_topic(deleted, "orders", 4)
+      assert Broker.active_range_ids(reseed(deleted, elsewhere.dsrsm), "orders") == [new_root]
+
+      {created, {:ok, _root}} = Broker.create_topic(journaling, "bills", 4)
+      {elsewhere, :ok} = Broker.delete_topic(created, "bills")
+      assert Broker.active_range_ids(reseed(created, elsewhere.dsrsm), "bills") == []
+    end
+
+    test "what was done to a topic before its delete is not replayed onto the one created after" do
+      {broker, _old_root} = broker_with_topic("orders")
+      broker = Broker.journal(broker)
+      {broker, :ok} = Broker.bind_topic_policy(broker, "orders", "short")
+      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      {broker, {:ok, _root}} = Broker.create_topic(broker, "orders", 4)
+
+      assert DSRSM.get_topic(reseed(broker, broker.dsrsm).dsrsm, "orders").policy == nil
+    end
+
+    test "two deletes of one name replay over a read from before either" do
+      %{broker: broker, reads: [before | _later]} = recreated()
+      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      assert Broker.active_range_ids(reseed(broker, before), "orders") == []
+    end
+
+    test "a replayed delete goes through a legal hold the read still shows" do
+      {broker, _root} = broker_with_topic("orders")
+      {broker, _placed} = Broker.set_topic_hold(broker, "orders", %{reason: "r", actor: "a"})
+      held = broker.dsrsm
+      assert DSRSM.get_topic(held, "orders").legal_hold
+      broker = Broker.journal(broker)
+      {broker, _released} = Broker.set_topic_hold(broker, "orders", nil)
+      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      assert Broker.active_range_ids(reseed(broker, held), "orders") == []
     end
 
     test "a replayed registration opens at a real clock, so the age roll does not take it for unknown", %{store: store} do

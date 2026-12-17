@@ -1740,6 +1740,15 @@ defmodule Malachi.Broker do
     put_dsrsm(broker, DSRSM.retain_vnodes(dsrsm, broker.dsrsm, unreachable))
   end
 
+  @typedoc """
+  One command in the journal. A create and a delete of a topic carry which topic it was, by its root range: the
+  name alone may stand for another topic in the read they are replayed over.
+  """
+  @type journal_entry ::
+          Metadata.command()
+          | {:created, Metadata.command(), Metadata.range_id()}
+          | {:retired, Metadata.topic_name(), root_seq :: non_neg_integer()}
+
   @doc """
   Turns the command journal on, so `take_journal/1` can report what this broker applied locally.
 
@@ -1750,13 +1759,13 @@ defmodule Malachi.Broker do
   def journal(%__MODULE__{} = broker), do: %{broker | journal: broker.journal || []}
 
   @doc """
-  The control plane commands applied locally since the last call, **oldest first**, and a broker whose
+  What was applied locally since the last call, **oldest first** (`t:journal_entry/0`), and a broker whose
   journal is empty again. `[]` when journaling is off.
 
   Taken immediately before `put_cache/3` and handed to `replay_journal/2` immediately after: the value
   a re-seed installs was read before these commands, so installing it alone would undo them.
   """
-  @spec take_journal(t()) :: {[Metadata.command()], t()}
+  @spec take_journal(t()) :: {[journal_entry()], t()}
   def take_journal(%__MODULE__{journal: nil} = broker), do: {[], broker}
   def take_journal(%__MODULE__{} = broker), do: {Enum.reverse(broker.journal), %{broker | journal: []}}
 
@@ -1765,31 +1774,39 @@ defmodule Malachi.Broker do
 
   They are already in the Raft log, so this is not a second write: it is how a cache re-seeded from a
   read taken before them ends up agreeing with them again. A command the read already carries answers
-  an error (`:already_exists`, `:segment_exists`, `{:already_sealed, _}`) and leaves the state alone,
-  which is why the replies are dropped rather than surfaced.
+  an error (`:segment_exists`, `{:already_sealed, _}`) and leaves the state alone, which is why the replies
+  are dropped rather than surfaced. Neither does a create or a delete of a topic the read carries change
+  anything: each is replayed only for the topic it was about (`Malachi.Metadata.follow_create/4`,
+  `Malachi.Metadata.follow_retire/3`).
 
   Then publishes the logical starts of the resulting cache (#198), even with no command to replay: it is
   the one publish of a re-seed (`put_cache/3` makes none), done once the cache agrees with every command
   this broker applied, so the live table never holds less than a purge this broker already answered.
   """
-  @spec replay_journal(t(), [Metadata.command()]) :: t()
+  @spec replay_journal(t(), [journal_entry()]) :: t()
   def replay_journal(%__MODULE__{} = broker, []), do: publish_starts(broker)
 
   def replay_journal(%__MODULE__{} = broker, commands),
     do: broker |> put_dsrsm(Enum.reduce(commands, broker.dsrsm, &replay_command/2)) |> publish_starts()
 
-  defp replay_command(command, dsrsm) do
-    case DSRSM.vnode_for(dsrsm, Metadata.command_target_topic(command)) do
+  defp replay_command(entry, dsrsm) do
+    topic = entry_topic(entry)
+
+    case DSRSM.vnode_for(dsrsm, topic) do
       # An empty ring routes nowhere, and a command whose topic no longer routes anywhere has no vnode
       # to be replayed into. Both leave the cache as the read left it.
       {:error, :empty} ->
         dsrsm
 
       {:ok, _vnode_id} ->
-        {dsrsm, _reply} = DSRSM.update_vnode(dsrsm, Metadata.command_target_topic(command), &replay_apply(&1, command))
+        {dsrsm, _reply} = DSRSM.update_vnode(dsrsm, topic, &replay_apply(&1, entry))
         dsrsm
     end
   end
+
+  defp entry_topic({:created, command, _root_id}), do: Metadata.command_target_topic(command)
+  defp entry_topic({:retired, topic, _root_seq}), do: topic
+  defp entry_topic(command), do: Metadata.command_target_topic(command)
 
   # `commit_offset` merges per range in the machine, last write winning, which is correct for the Raft log,
   # where the order of application IS the order of truth. A replay inverts that order by construction:
@@ -1814,6 +1831,11 @@ defmodule Malachi.Broker do
   # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read
   # from the log's own reply, so the read is left as it is.
   defp replay_apply(metadata, {:open_group, _group, _topic}), do: {metadata, :ok}
+
+  defp replay_apply(metadata, {:created, command, root_id}),
+    do: {Metadata.follow_create(metadata, command, root_id, System.system_time(:millisecond)), :ok}
+
+  defp replay_apply(metadata, {:retired, topic, root_seq}), do: {Metadata.follow_retire(metadata, topic, root_seq), :ok}
 
   # A replayed registration stamps this node's clock as its `opened_at`, as the cache did when it first
   # applied it (`Malachi.Cluster.ReplicatedMetadata`); the next re-seed installs the replicated value.
@@ -2417,8 +2439,8 @@ defmodule Malachi.Broker do
   # apply has nothing to replay.
   defp apply_metadata(broker, command) do
     {dsrsm, reply} = broker.command_fun.(broker.dsrsm, Metadata.command_target_topic(command), command)
-    applied = %{broker | dsrsm: dsrsm, journal: journal_put(broker.journal, command, dsrsm, broker.dsrsm)}
-    # matched exactly, as `journal_put/4` matches by identity: a seal changes one entry of the vnode's segments,
+    applied = %{broker | dsrsm: dsrsm, journal: journal_put(broker.journal, command, reply, dsrsm, broker.dsrsm)}
+    # matched exactly, as `journal_put/5` matches by identity: a seal changes one entry of the vnode's segments,
     # and loose equality would walk every other entry of the map before it found the one that differs
     applied = if(view_neutral?(command) or dsrsm === broker.dsrsm, do: applied, else: views_changed(applied))
     {publish_command_starts(applied, command, dsrsm !== broker.dsrsm), reply}
@@ -2476,7 +2498,7 @@ defmodule Malachi.Broker do
   # new command is counted as changing views until it is listed here.
   defp view_neutral?(command), do: elem(command, 0) in [:commit_offset, :open_group, :bind_topic_policy]
 
-  defp journal_put(nil, _command, _applied, _previous), do: nil
+  defp journal_put(nil, _command, _reply, _applied, _previous), do: nil
 
   # A command the control plane refused, or never answered at all, comes back with the cache UNCHANGED:
   # `Malachi.Cluster.ReplicatedMetadata.apply_command/3` returns the metadata it was given on an error,
@@ -2487,8 +2509,19 @@ defmodule Malachi.Broker do
   #
   # Matched by identity rather than compared: the unchanged paths return the very same term, so this
   # costs nothing on a path that runs on every roll and every group ack.
-  defp journal_put(journal, _command, same, same), do: journal
-  defp journal_put(journal, command, _applied, _previous), do: [command | journal]
+  defp journal_put(journal, _command, _reply, same, same), do: journal
+
+  defp journal_put(journal, {:create_topic, _name, _bits} = command, {:ok, root_id}, _applied, _previous),
+    do: [{:created, command, root_id} | journal]
+
+  # What was done to the topic before goes with it: replayed by name, a binding or a seal of the deleted topic
+  # would land on one created since. Earlier deletes stay, since the read may be from before any of them.
+  defp journal_put(journal, {:retire_topic, topic}, _reply, _applied, previous) do
+    root_seq = previous |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq()
+    [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
+  end
+
+  defp journal_put(journal, command, _reply, _applied, _previous), do: [command | journal]
 
   # Query routing: a range/segment id embeds its topic, which is how a read is dispatched to the owning
   # vnode. The command path uses `Metadata.command_target_topic/1` instead (it takes a whole command).

@@ -219,6 +219,9 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     server = replicated.server_id
     unaware = ReplicatedMetadata.metadata(replicated)
     {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    {{:ok, 1}, replicated} = ReplicatedMetadata.command(replicated, {:open_group, "g", "events"})
+    commit = {:commit_offset, "g", "events", %{root => {0, 7}}, Bitwise.bsl(1, 32)}
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, commit)
     holding_old = ReplicatedMetadata.metadata(replicated)
     {{:ok, _left, _right}, replicated} = ReplicatedMetadata.command(replicated, {:split_range, root})
     {:ok, _replicated} = ReplicatedMetadata.command(replicated, {:retire_topic, "events"})
@@ -226,6 +229,8 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     create = {:create_topic, "events", 4}
     assert {followed, {:ok, {"events", 3} = new_root}} = ReplicatedMetadata.apply_command(server, holding_old, create)
     assert Map.keys(followed.ranges) == [new_root]
+    refute Metadata.group_known?(followed, "g", "events")
+    assert Metadata.committed_offsets(followed, "g", "events") == %{}
 
     # the same for a cache that never heard of the first topic at all
     followed = Metadata.follow_create(unaware, create, new_root, 0)

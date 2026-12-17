@@ -291,13 +291,49 @@ defmodule Malachi.Metadata do
   created, whatever the cache knew before. A cache behind the log may still hold a topic of that name another
   node retired, or a floor from before it did, and creating by either would leave it with ranges the log does
   not have.
+
+  A cache that has heard of the create already, or of a delete after it, is left as it is. Its numbers say
+  which: the topic it holds, or its floor once that topic is gone, counts past `root_id` only from then on.
+  So following the same create twice changes nothing.
   """
   @spec follow_create(t(), command(), range_id(), non_neg_integer() | nil) :: t()
   def follow_create(%__MODULE__{} = cache, {:create_topic, name, _bits} = command, {name, root_seq}, at_ms) do
-    cache = if Map.has_key?(cache.topics, name), do: retire_topic(cache, name), else: cache
-    {cache, _reply} = cache |> raise_floors(root_seq, 0) |> __MODULE__.apply(command, at_ms)
-    cache
+    {held?, next_seq} =
+      case cache.topics do
+        %{^name => topic} -> {true, topic.next_range_seq}
+        _not_held -> {false, cache.range_seq_floor}
+      end
+
+    if next_seq > root_seq do
+      cache
+    else
+      cache = if held?, do: retire_topic(cache, name), else: cache
+      {cache, _reply} = cache |> raise_floors(root_seq, 0) |> __MODULE__.apply(command, at_ms)
+      cache
+    end
   end
+
+  @doc """
+  `cache` once the log retired the topic `name` whose root range had `root_seq` (`root_seq/1`): without it. A
+  topic of that name with another root is not the one retired, and stays. The log has decided already, so a
+  legal hold or a fence this cache still shows does not keep the topic.
+  """
+  @spec follow_retire(t(), topic_name(), non_neg_integer()) :: t()
+  def follow_retire(%__MODULE__{} = cache, name, root_seq) do
+    if cache |> ranges_of_topic(name) |> root_seq() == root_seq, do: retire_topic(cache, name), else: cache
+  end
+
+  @doc """
+  The seq of a topic's root range, from all its `ranges` (`nil` for none): what tells a topic from any other
+  that had its name, before or after it.
+
+      iex> Malachi.Metadata.root_seq([%{id: {"t", 4}}, %{id: {"t", 3}}])
+      3
+      iex> Malachi.Metadata.root_seq([])
+      nil
+  """
+  @spec root_seq([range_meta()]) :: non_neg_integer() | nil
+  def root_seq(ranges), do: ranges |> Enum.map(&elem(&1.id, 1)) |> Enum.min(fn -> nil end)
 
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion

@@ -166,6 +166,26 @@ defmodule Malachi.BrokerServerRaTest do
     assert {:ok, 3} = BrokerServer.open_group(two, "billing", "orders")
   end
 
+  test "a refresh after a topic was deleted and created again keeps the new one, and what was written to it" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, broker} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(broker) end)
+    {:ok, _old_root} = BrokerServer.create_topic(broker, "orders", 4)
+    :ok = BrokerServer.reconcile_now(broker)
+
+    :ok = BrokerServer.delete_topic(broker, "orders")
+    {:ok, new_root} = BrokerServer.create_topic(broker, "orders", 4)
+    {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new1", key: "k1")])
+
+    # the read already holds all three, and they are replayed over it
+    :ok = BrokerServer.reconcile_now(broker)
+    assert BrokerServer.active_range_ids(broker, "orders") == [new_root]
+    assert ReadBack.values(broker, "orders") == ["new1"]
+    assert {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new2", key: "k1")])
+  end
+
   describe "a range whose end the recovery could not learn (#273)" do
     # The broker comes back before the replication server holding the range's active segment, so the
     # recovery cannot learn where the durable records end. It used to seed the horizon at zero, and
