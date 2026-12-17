@@ -18,6 +18,9 @@
 # every one of them is still readable. Storage-level faults (corruption, truncation, file loss) are
 # scripts/docker-storage-chaos.sh; shared plumbing lives in scripts/chaos_lib.sh.
 #
+# The cluster runs with verbatim replication on (the flag a cluster ends up with after an upgrade);
+# VERBATIM_REPLICATION=0 leaves it off.
+#
 # Usage: scripts/docker-chaos-test.sh    (requires the Docker cluster images; builds them if needed)
 set -uo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
@@ -40,6 +43,7 @@ source "$(dirname "$0")/chaos_lib.sh"
 
 build_images
 start_cluster
+enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
 start_checker "$CHECKER_WINDOW_S"
 start_traffic $((CHECKER_WINDOW_S - 20))
 sleep 15

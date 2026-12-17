@@ -133,6 +133,10 @@ defmodule Malachi.Test.FaultySegmentStore do
     do: intercept(directory_of(handle), :append, fn -> ElixirStore.append_encoded(handle, validated) end)
 
   @impl true
+  def append_frames(handle, format, framed),
+    do: intercept(directory_of(handle), :append, fn -> ElixirStore.append_frames(handle, format, framed) end)
+
+  @impl true
   def sync(handle) do
     directory = directory_of(handle)
     if ElixirStore.pending?(handle), do: bump(directory, :flushing_sync)
@@ -140,20 +144,12 @@ defmodule Malachi.Test.FaultySegmentStore do
   end
 
   @impl true
-  def read(handle, offset, max_records) do
-    case read_failure_from(directory_of(handle), offset) do
-      # A reply of `{:delay, ms, reply}` answers after `ms`, which makes a caller with a shorter bound give up.
-      {:ok, {:delay, ms, reply}} ->
-        Process.sleep(ms)
-        reply
+  def read(handle, offset, max_records),
+    do: intercept_read(handle, offset, fn -> ElixirStore.read(handle, offset, max_records) end)
 
-      {:ok, reply} ->
-        reply
-
-      :none ->
-        intercept(directory_of(handle), :read, fn -> ElixirStore.read(handle, offset, max_records) end)
-    end
-  end
+  @impl true
+  def read_frames(handle, offset, to_offset, max_bytes),
+    do: intercept_read(handle, offset, fn -> ElixirStore.read_frames(handle, offset, to_offset, max_bytes) end)
 
   @impl true
   def seal(handle), do: intercept(directory_of(handle), :seal, fn -> ElixirStore.seal(handle) end)
@@ -227,6 +223,21 @@ defmodule Malachi.Test.FaultySegmentStore do
     case rule_for(directory, operation) do
       {:ok, reply} -> reply
       :none -> run.()
+    end
+  end
+
+  defp intercept_read(handle, offset, run) do
+    case read_failure_from(directory_of(handle), offset) do
+      # A reply of `{:delay, ms, reply}` answers after `ms`, which makes a caller with a shorter bound give up.
+      {:ok, {:delay, ms, reply}} ->
+        Process.sleep(ms)
+        reply
+
+      {:ok, reply} ->
+        reply
+
+      :none ->
+        intercept(directory_of(handle), :read, run)
     end
   end
 

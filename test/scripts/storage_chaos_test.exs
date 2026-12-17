@@ -83,6 +83,39 @@ defmodule StorageChaosTest do
     end
   end
 
+  describe "verbatim replication" do
+    test "is on in each phase before its checker starts, and the result says so", ctx do
+      assert {_output, 0} = run_drill(ctx, [])
+      calls = docker_calls(ctx)
+      at = fn pattern -> for {call, i} <- Enum.with_index(calls), call =~ pattern, do: i end
+      ups = at.(~r/^up -d/)
+      flags = at.("malachi.flag enable verbatim_replication")
+      checkers = at.("chaos_checker.exs produce")
+
+      assert length(ups) == 2 and length(flags) == 2 and length(checkers) == 2
+      for {up, flag, checker} <- Enum.zip([ups, flags, checkers]), do: assert(up < flag and flag < checker)
+      assert %{"details" => %{"verbatim_replication" => true}} = result(ctx)
+    end
+
+    test "stays off with VERBATIM_REPLICATION=0, and the result says so", ctx do
+      assert {_output, 0} = run_drill(ctx, [{"VERBATIM_REPLICATION", "0"}])
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
+      assert %{"details" => %{"verbatim_replication" => false}} = result(ctx)
+    end
+
+    test "a refused flag ends the run before any traffic", ctx do
+      assert {output, 1} = run_drill(ctx, [{"STUB_VERBATIM", "refused"}])
+      assert output =~ "FAIL: the verbatim_replication flag could not be enabled"
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "chaos_checker.exs produce"))
+    end
+
+    # The flag cannot be switched off, so both shapes stay in use: the scheduled run keeps the older one certified.
+    test "the workflow leaves it off on its schedule only" do
+      workflow = File.read!(Path.expand("../../.github/workflows/storage-chaos.yml", __DIR__))
+      assert workflow =~ "VERBATIM_REPLICATION: ${{ github.event_name == 'schedule' && '0' || '1' }}"
+    end
+  end
+
   describe "invariant 4 on a passing run" do
     test "reports the per-copy summary, keeps no evidence and records none", ctx do
       assert {output, 0} = run_drill(ctx, [])
@@ -428,6 +461,13 @@ defmodule StorageChaosTest do
       info) echo "docker kernel 6.8.0-stub, 4 cpus, Stub OS" ;;
       exec)
         case "$*" in
+          *"malachi.flag enable verbatim_replication"*)
+            if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
+            echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
+          *"ClusterFlagsCache, :enabled?, [:verbatim_replication]"*)
+            [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+            # Each node learns of it on its own refresh: the first answer is still no.
+            if [ -f "$STUB_LOG.seen.$2" ]; then echo true; else touch "$STUB_LOG.seen.$2"; echo false; fi ;;
           *"ls /data/malachi_log/"*".log"*)
             looks=$(( $(cat "$STUB_LOG.copy" 2>/dev/null || echo 0) + 1 ))
             echo "$looks" > "$STUB_LOG.copy"

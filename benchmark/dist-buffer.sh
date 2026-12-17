@@ -43,7 +43,7 @@ run_case() { # run_case <arm> <image> [VAR=value ...]
   local arm="$1" image="$2"
   shift 2
   echo "== $arm"
-  env REAL_DISK=1 RFS=3 DIST_MODES=tls DIST_PROBE=1 OUT="$OUT" ARM="$arm" SERVER_IMAGE="$image" "$@" \
+  env REAL_DISK=1 RFS=3 DIST_MODES=tls DIST_PROBE=1 OUT="$OUT" ARM="$arm" NODE_IMAGE="$image" "$@" \
     benchmark/docker-cluster.sh || { echo "case $arm failed"; failed=1; }
 }
 

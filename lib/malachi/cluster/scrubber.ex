@@ -91,6 +91,8 @@ defmodule Malachi.Cluster.Scrubber do
     * `:call_timeout` - how long the calls that decide the seal and the latch of a rebuilt copy wait for their
       answer, in ms (default 1s). The demotion, the metadata read and the latch lookup keep the fixed one-second bound,
       and the peer verification keeps its own longer timeout;
+    * `:verbatim` - `(-> boolean)`, whether a repair copies the peer's frames rather than its records, asked once per
+      repair (default `Malachi.Cluster.Catchup.verbatim?/0`);
     * `:confirm_clock` - `(-> integer)`, the clock the confirmation budget is measured by (default: monotonic ms);
     * `:fail_copy` - `(ref, segment_id, reason -> any)`, the latch call of a rebuilt copy (default:
       `ReplicationServer.fail_copy/3`). It is a seam for tests, which make a latch fail on demand;
@@ -108,6 +110,7 @@ defmodule Malachi.Cluster.Scrubber do
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.I18n
   alias Malachi.Log
+  alias Malachi.Log.Frames
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
   alias Malachi.Telemetry
@@ -193,6 +196,7 @@ defmodule Malachi.Cluster.Scrubber do
         # The clock the confirmation budget is measured with (milliseconds). Injectable so a test can spend the budget
         # between two reads deterministically.
         confirm_clock: Keyword.get(opts, :confirm_clock, &monotonic_ms/0),
+        verbatim: Keyword.get(opts, :verbatim, &Catchup.verbatim?/0),
         on_result: Keyword.get(opts, :on_result, &log_result/1),
         # Segments still to visit in this cycle; refilled from the metadata when it empties, so every
         # sealed copy is revisited on a fixed period instead of the walk restarting from the top.
@@ -466,17 +470,21 @@ defmodule Malachi.Cluster.Scrubber do
       # the copy is kept as it is and reported.
       unrepairable(acc, state, segment.id, :empty_segment)
     else
-      case confirm_source(segment, peer, state) do
+      # How the peer is read is settled here, once, and travels with it: the confirmation is only worth something
+      # if the refetch reads the same way, so a flag that comes on between two ticks starts the confirmation over.
+      source = {peer, state.verbatim.()}
+
+      case confirm_source(segment, source, state) do
         :ok ->
-          repair_from(segment, peer, acc, drop_progress(state, segment.id))
+          repair_from(segment, source, acc, drop_progress(state, segment.id))
 
         # A peer that did not answer in time, or a confirmation that ran out of its budget, says nothing about
         # the peer's bytes. The copy stays as it is, still damaged, and the confirmation resumes on a later tick
-        # from the offset it reached, against the same peer (progress is keyed by peer, not only by segment).
+        # from the offset it reached, against the same source (progress is keyed by it, not only by segment).
         {:deferred, offset} ->
           deferred(
             acc,
-            %{state | confirm_progress: Map.put(state.confirm_progress, {segment.id, peer}, offset)},
+            %{state | confirm_progress: Map.put(state.confirm_progress, {segment.id, source}, offset)},
             segment
           )
 
@@ -537,9 +545,10 @@ defmodule Malachi.Cluster.Scrubber do
     )
   end
 
-  # Progress is kept per {segment, peer}: a confirmation resumes only against the peer it was earned against.
+  # Progress is kept per {segment, source}: a confirmation resumes only against the peer it was earned against, read
+  # the way it was earned.
   defp drop_progress(state, segment_id) do
-    %{state | confirm_progress: Map.reject(state.confirm_progress, fn {{id, _peer}, _offset} -> id == segment_id end)}
+    %{state | confirm_progress: Map.reject(state.confirm_progress, fn {{id, _source}, _offset} -> id == segment_id end)}
   end
 
   # `intact_peer/2` checks checksums and counts only, and never opens the peer's log. So the copy is deleted
@@ -551,16 +560,16 @@ defmodule Malachi.Cluster.Scrubber do
 
   # Resumes from the offset an earlier tick confirmed up to. The peer is still verified whole on every tick
   # (`intact_peer/2`), so the progress only skips reads, not the checks that make the copy trustworthy.
-  defp confirm_source(segment, peer, state) do
+  defp confirm_source(segment, source, state) do
     to_offset = segment.start_offset + segment.length
-    from = Map.get(state.confirm_progress, {segment.id, peer}, segment.start_offset)
+    from = Map.get(state.confirm_progress, {segment.id, source}, segment.start_offset)
     deadline = state.confirm_clock.() + state.confirm_deadline_ms
-    confirm_range(peer, segment.id, from, to_offset, deadline, state.confirm_clock)
+    confirm_range(source, segment, from, to_offset, deadline, state.confirm_clock)
   end
 
-  defp confirm_range(_peer, _segment_id, offset, to_offset, _deadline, _clock) when offset >= to_offset, do: :ok
+  defp confirm_range(_source, _segment, offset, to_offset, _deadline, _clock) when offset >= to_offset, do: :ok
 
-  defp confirm_range(peer, segment_id, offset, to_offset, deadline, clock) do
+  defp confirm_range(source, segment, offset, to_offset, deadline, clock) do
     now = clock.()
 
     if now >= deadline do
@@ -570,22 +579,44 @@ defmodule Malachi.Cluster.Scrubber do
       # deadline cannot run past it by a whole bound.
       timeout = min(@confirm_timeout, deadline - now)
 
-      case ReplicationServer.read(peer, segment_id, offset, @confirm_batch, timeout) do
-        {:ok, [_record | _] = records} ->
-          confirm_range(peer, segment_id, offset + length(records), to_offset, deadline, clock)
-
-        {:error, :unreachable} ->
-          {:deferred, offset}
-
-        other ->
-          {:error, other}
+      case confirm_read(source, segment, offset, to_offset, timeout) do
+        {:ok, next_offset} -> confirm_range(source, segment, next_offset, to_offset, deadline, clock)
+        {:error, :unreachable} -> {:deferred, offset}
+        other -> {:error, other}
       end
     end
   end
 
-  defp repair_from(segment, peer, acc, state) do
+  # Frames that begin before `offset` (`:inside`) mean the peer's copy was rebuilt since an earlier tick, with other
+  # batches: what was confirmed is gone, and the error drops the progress, so the next visit confirms it from the start.
+  defp confirm_read({peer, true}, segment, offset, to_offset, timeout) do
+    case ReplicationServer.read_frames(peer, segment.id, offset, to_offset, timeout) do
+      {:ok, run} -> confirm_run(run, Metadata.segment_format(segment))
+      other -> other
+    end
+  end
+
+  defp confirm_read({peer, false}, segment, offset, _to_offset, timeout) do
+    case ReplicationServer.read(peer, segment.id, offset, @confirm_batch, timeout) do
+      {:ok, [_record | _] = records} -> {:ok, offset + length(records)}
+      other -> other
+    end
+  end
+
+  # What a read of records proved by itself. The refetch refuses frames of another format than the segment's, and it
+  # copies bytes nobody decoded: a frame can pass its CRC and still hold records this build cannot read.
+  defp confirm_run(%{format: format} = run, format) do
+    case Frames.decode_all(format, run.bytes) do
+      {_records, consumed} when consumed == byte_size(run.bytes) -> {:ok, run.last + 1}
+      {records, _consumed} -> {:error, {:undecodable, run.first + length(records)}}
+    end
+  end
+
+  defp confirm_run(%{format: other}, _format), do: {:error, {:wrong_format, other}}
+
+  defp repair_from(segment, source, acc, state) do
     case demote_if_primary(segment, state) do
-      {:ok, state} -> delete_and_refetch(segment, peer, acc, state)
+      {:ok, state} -> delete_and_refetch(segment, source, acc, state)
       :deferred -> deferred(acc, state, segment)
       # The control plane no longer has the segment, so there is nothing to repair and nothing to report.
       :gone -> {acc, forget_segment(state, segment.id)}
@@ -599,7 +630,7 @@ defmodule Malachi.Cluster.Scrubber do
   # The check and the delete are two calls to the same server, so a latch set between them is still cleared by the
   # delete. That window is one mailbox hop wide, and the refetch rebuilds from a peer that was just confirmed, so it
   # is accepted rather than closed: a single conditional delete would close it at the cost of a new server call shape.
-  defp delete_and_refetch(segment, peer, acc, state) do
+  defp delete_and_refetch(segment, source, acc, state) do
     answer =
       case bounded(fn -> latched(state.resolved_ref, [segment.id]) end) do
         {:ok, answer} -> answer
@@ -611,7 +642,7 @@ defmodule Malachi.Cluster.Scrubber do
         if MapSet.member?(failed, segment.id) do
           unrepairable(acc, state, segment.id, :latched_before_delete)
         else
-          delete_then_refetch(segment, peer, acc, state)
+          delete_then_refetch(segment, source, acc, state)
         end
 
       :unknown ->
@@ -619,7 +650,7 @@ defmodule Malachi.Cluster.Scrubber do
     end
   end
 
-  defp delete_then_refetch(segment, peer, acc, state) do
+  defp delete_then_refetch(segment, source, acc, state) do
     to_offset = segment.start_offset + (segment.length || 0)
 
     # The point of no return: past this line the damaged bytes are gone and only the peer can put them
@@ -634,7 +665,7 @@ defmodule Malachi.Cluster.Scrubber do
       :ok ->
         # The copy this pending latch was for is gone, and the copy rebuilt in its place is decided on its own: a
         # latch left over from the old copy must not be applied to the new one.
-        refetch(segment, peer, to_offset, acc, %{state | unlatched: Map.delete(state.unlatched, segment.id)})
+        refetch(segment, source, to_offset, acc, %{state | unlatched: Map.delete(state.unlatched, segment.id)})
 
       {:error, reason} ->
         Tracer.set_attributes(%{"malachi.repair" => "failed"})
@@ -642,15 +673,15 @@ defmodule Malachi.Cluster.Scrubber do
     end
   end
 
-  defp refetch(segment, peer, to_offset, acc, state) do
+  defp refetch(segment, {peer, verbatim?}, to_offset, acc, state) do
     # Reaching `to_offset` is itself the completeness check: the catchup copied every offset the seal
     # recorded, so the verify only has to confirm the frames landed readable.
     # A rebuilt copy comes back without its seal marker, so it is sealed again here, at the length the control
     # plane recorded: the marker is what fences the copy, and a copy that is not fenced takes writes it must refuse.
-    format = Malachi.Metadata.segment_format(segment)
+    opts = [format: Malachi.Metadata.segment_format(segment), verbatim: verbatim?]
 
     with {:ok, ^to_offset} <-
-           Catchup.run(state.resolved_ref, peer, segment.id, segment.start_offset, to_offset, format: format),
+           Catchup.run(state.resolved_ref, peer, segment.id, segment.start_offset, to_offset, opts),
          {:ok, _counts} <- verify(state, segment.id) do
       case seal_rebuilt(state, segment, to_offset) do
         :ok ->

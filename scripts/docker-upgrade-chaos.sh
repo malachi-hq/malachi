@@ -31,7 +31,8 @@
 # Phase 2, roll back before the flip: every node goes back to OLD, still under load. This must succeed.
 # Phase 3, roll forward, finalize, flip, and a rollback that must be refused: every node goes to NEW under
 #   the pin, then the pin is removed node by node, which moves the control plane to NEW's version, where the
-#   canary command applies. The flag is switched on, which raises every data directory to format 3. Node 3 is
+#   canary command applies. The flag is switched on, which raises every data directory to format 3, and then
+#   verbatim_replication, off until here because an OLD node may not know the frames it sends. Node 3 is
 #   then started on OLD: it must exit 78 with the format marker's refusal (#189), its data directory (segment
 #   files and control-plane state) must be byte for byte what it was, and the other two must keep serving.
 #   Node 3 then goes back to NEW.
@@ -399,13 +400,6 @@ end_phase() {
   check_convergence
 }
 
-# Evaluates Elixir expression $2 in a VM beside node $1, short-named with the cluster's cookie.
-node_eval() {
-  docker exec "malachi-cluster-$1" sh -c "cd /app && elixir --sname chaoseval --cookie \"\$MALACHI_COOKIE\" -e '$2'" 2>&1
-}
-
-node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
-
 # What node $1 says, from inside it, about the outage a wait is stuck on (see `outage_snapshot`): what its
 # membership server is doing (status, mailbox length and stack, read first and without a call, since a server held
 # up there is one this snapshot exists to catch), its SWIM live set, each vnode of the ring with its ra members and leader as this node sees them, the vnodes it runs
@@ -497,19 +491,6 @@ EOF
 marker_format() {
   docker exec "malachi-cluster-$1" sh -c 'cat /data/malachi_log/malachi.format' 2>/dev/null |
     sed -n 's/^format=\([0-9][0-9]*\)$/\1/p'
-}
-
-# Polls command $1 (a function name and arguments) until its output is $2, up to $3 tries two seconds apart.
-await_value() {
-  want=$1
-  tries=$2
-  shift 2
-  for _ in $(seq 1 "$tries"); do
-    got=$("$@")
-    [ "$got" = "$want" ] && return 0
-    sleep 2
-  done
-  return 1
 }
 
 mixed_cluster_checks() {
@@ -774,6 +755,7 @@ record_details() {
     --arg data_sha "$DATA_SHA" \
     --arg data_version "$DATA_VERSION" \
     --argjson data_pin "${DATA_PIN:-null}" \
+    --argjson verbatim_replication "$VERBATIM_MODE" \
     '{old_ref: $old_ref, old_rule: $old_rule, old_sha: $old_sha, old_version: $old_version, old_machine_version: $old_pin,
       data_ref: (if $data_ref == "" then null else $data_ref end),
       data_rule: (if $data_rule == "" then null else $data_rule end),
@@ -784,7 +766,7 @@ record_details() {
       new_patch: (if $new_patch == "" then null else $new_patch end),
       negative_control: ($old_patch != "" or $new_patch != ""),
       acked_writes_by_phase: $acked_writes_by_phase, vnodes: $vnodes, vnode_rule: $vnode_rule,
-      vnodes_after_split: $split_to}')
+      vnodes_after_split: $split_to, verbatim_replication: $verbatim_replication}')
 }
 
 # Before anything is built: the images are tagged per checkout, so a run refused because another one is up
@@ -848,13 +830,17 @@ echo "$reply" | grep -q "^:ok$" && echo "the canary command applies at machine v
 check_control_plane all
 
 event "p3: switching the canary flag on"
-out=$(node_task 1 "malachi.flag enable upgrade_canary")
-echo "$out" | grep -q "cluster flag enabled: upgrade_canary" && echo "the canary flag is on" ||
-  fail "the canary flag was refused with every node on NEW: $(echo "$out" | tail -2 | tr '\n' ' ')"
+switch_flag_on upgrade_canary && echo "the canary flag is on" ||
+  fail "the canary flag was refused with every node on NEW: $FLAG_PROBLEM"
 for n in 1 2 3; do
   await_value "$CANARY_FORMAT" 45 marker_format "$n" && echo "node $n's data directory is at format $CANARY_FORMAT" ||
     fail "node $n's data directory did not reach format $CANARY_FORMAT after the flip (at '$(marker_format "$n")')"
 done
+
+# Under the phase's traffic, with every node on NEW: the pushes change shape mid-stream, and node 3, stopped by
+# the refused rollback below, catches up on what it missed by copying frames.
+[ "$VERBATIM_REPLICATION" = 0 ] || event "p3: switching verbatim replication on under traffic"
+enable_verbatim_replication || fail "$FLAG_PROBLEM"
 
 refused_rollback
 end_phase

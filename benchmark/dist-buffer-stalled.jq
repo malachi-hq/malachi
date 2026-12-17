@@ -1,7 +1,7 @@
 # What a frozen peer costs the others, from the OUT lines of SCENARIO=stalled benchmark/dist-buffer.sh (`jq -rs -f`).
 # Nodes 1 and 2 only: node 3 is the one frozen. The growth is the peak of resident memory in the window less what it
 # was when the window opened; the healthy runs show how much of it the load causes on its own.
-include "range-stats" {search: "./"};
+include "ranges" {search: "./"};
 
 def mb: . / 1024 * 10 | round / 10;
 def survivors: [.dist_buffer.nodes | .malachi1, .malachi2];

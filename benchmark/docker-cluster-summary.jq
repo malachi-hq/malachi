@@ -1,4 +1,4 @@
-# Summarizes the OUT lines of benchmark/docker-cluster.sh (read whole, with `jq -rs -f`) into the markdown
+# Summarizes the OUT lines of benchmark/docker-cluster.sh (read whole, with `jq -rs -L benchmark -f`) into the markdown
 # the dispatch job publishes. A case counts as measured only when its outcome starts with "ok": a case
 # that failed a check (wrong filesystem, preallocation missing) measured the wrong path, and one without a
 # result measured nothing. Those are listed as failures instead.
@@ -12,29 +12,14 @@
 # added up), in microseconds. A measured case without it still counts for throughput, and is listed with
 # the reason its flush latency is missing.
 
-include "range-stats" {search: "./"};
+include "ranges";
 
 def flush_us(q): if .flush.all[q] == null then null else .flush.all[q] * 1e6 | round end;
-
-# The two arms of a comparison, $an and $bn by name: a difference only from disjoint ranges of at least two runs each.
-def verdict($name; $an; $a; $bn; $b):
-  "(\($an) \($a | show), \($bn) \($b | show))" as $both
-  | if $a.median == null or $b.median == null then "\($name): not comparable, one mode has no result"
-    elif $a.runs < 2 or $b.runs < 2 then "\($name): a single run of a mode has no noise floor, no difference is claimed \($both)"
-    elif above($a; $b) or above($b; $a) then "\($name): ranges are disjoint \($both)"
-    else "\($name): ranges overlap, no difference is claimed \($both)"
-    end;
 
 def verdict($name; $tmpfs; $disk): verdict($name; "tmpfs"; $tmpfs; "disk"; $disk);
 
 # The distribution a case ran on (#385): TLS or plaintext. A case recorded before the field existed ran plaintext.
 def dist: .dist // "plain";
-
-# The change of the median from $a to $b, in percent, or null.
-def change($a; $b):
-  if $a.median == null or $b.median == null or $a.median == 0 then null
-  else (($b.median - $a.median) / $a.median * 1000 | round) / 10
-  end;
 
 map(select(.outcome | startswith("ok"))) as $measured
 | map(select(.outcome | startswith("ok") | not)) as $failed

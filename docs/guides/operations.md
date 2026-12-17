@@ -789,6 +789,25 @@ The flags this build knows:
 | flag | switches on |
 |---|---|
 | `producer_streams` | nothing: retired. It switched on the routing, stream and group keys (`Malachi.Wire` 25 to 34) in the releases before they were always served. This build serves them whether it is on or not, and still advertises it, so a cluster that switched it on keeps booting this build. The group keys answer `unsupported` until the control plane reaches machine version 8, which removing `MALACHI_RA_MACHINE_VERSION` finalizes |
+| `verbatim_replication` | replicas take the primary's own frames: a push, a catch-up, a healing copy and a scrub repair carry the bytes the source has on disk instead of records each replica encodes again (see [Records or frames](../ARCHITECTURE.md#records-or-frames)). Off until you switch it on |
+
+Before switching `verbatim_replication` on:
+
+- **Finish the upgrade and decide you are keeping it.** A release that predates the flag does not advertise it, so
+  once it is on no such release can serve in this cluster: a node put back on one exits with status 78. Until then a
+  rollback is unaffected.
+- **List every broker in `MALACHI_LOG_NODES`.** The check above covers the nodes listed there. A broker of an
+  older release that is not listed would drop the new pushes, so nothing is acknowledged on its behalf: a segment
+  it follows has one acknowledging replica fewer until it is upgraded. A segment left without a majority (one such
+  follower at replication factor 2, two at 3) answers `no_quorum` to every produce.
+- **Expect up to half a minute of both shapes.** Each node learns of the flag on its own next refresh. Nothing has
+  to be stopped or drained, since every node that advertises the flag takes both.
+
+A follower that logs `frames <first>..<last> of <segment> refused` was sent bytes that do not verify. It wrote none of them and
+copies the range again. The source verifies what it reads from disk before sending it, so a line that keeps coming
+back means the bytes changed afterwards, on the path between the two nodes or in the memory of one of them. A frame
+damaged on the source's disk shows as `catch-up for <segment> ... failed`, with `:damaged` or `:offset_gap` in the
+reason.
 
 Two things follow from a flag being permanent:
 

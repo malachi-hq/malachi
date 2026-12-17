@@ -15,7 +15,7 @@ defmodule DistBufferBenchTest do
 
     write!(Path.join([root, "benchmark", "docker-cluster.sh"]), ~S"""
     #!/usr/bin/env bash
-    echo "case $ARM $SERVER_IMAGE kb=${MALACHI_DIST_BUF_BUSY_LIMIT_KB:-} records=${RECORDS:-} stall=${STALL_SECONDS:-} dur=$DUR disk=$REAL_DISK rfs=$RFS dist=$DIST_MODES probe=$DIST_PROBE" >> "$STUB_LOG"
+    echo "case $ARM $NODE_IMAGE kb=${MALACHI_DIST_BUF_BUSY_LIMIT_KB:-} records=${RECORDS:-} stall=${STALL_SECONDS:-} dur=$DUR disk=$REAL_DISK rfs=$RFS dist=$DIST_MODES probe=$DIST_PROBE" >> "$STUB_LOG"
     [ "$ARM" != "${STUB_FAIL:-}" ]
     """)
 

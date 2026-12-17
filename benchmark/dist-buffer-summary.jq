@@ -10,7 +10,7 @@
 # 4. Without a winner the default is 1 MB, and the 1 MB arms say whether the load reached the limit at all: a sender
 #    the VM suspended, or a push replication refused, on any node.
 # 5. A base that beats A and A2 means the server itself got slower, and nothing is chosen until that is fixed.
-include "range-stats" {search: "./"};
+include "ranges" {search: "./"};
 
 def mb: if . == null then "n/a" else "\(. / 1048576 * 10 | round / 10) MB" end;
 def nodes(f): [.[].dist_buffer.nodes[]? | f | select(. != null)];

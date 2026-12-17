@@ -196,7 +196,10 @@ defmodule DockerClusterSummaryTest do
   defp summarize!(ctx, cases) do
     input = Path.join(ctx.tmp_dir, "cases.jsonl")
     File.write!(input, Enum.map_join(cases, "\n", &Jason.encode!/1) <> "\n")
-    {output, 0} = System.cmd(ctx.jq, ["-rs", "-f", @program, input], stderr_to_stdout: true)
+
+    {output, 0} =
+      System.cmd(ctx.jq, ["-rs", "-L", Path.dirname(@program), "-f", @program, input], stderr_to_stdout: true)
+
     String.split(output, "\n", trim: true)
   end
 end
