@@ -99,6 +99,15 @@ defmodule Malachi.RecordScan.Reader do
   @spec stop(pid()) :: :ok
   def stop(reader), do: GenServer.stop(reader, :normal)
 
+  # A reader refused after it took its slot gives the slot back before it answers, so whoever started it
+  # finds the slot free, not freed later by the governor's monitor.
+  defp view_or_release(governor, broker, topic) do
+    with {:error, _reason} = error <- view(broker, topic) do
+      :ok = Governor.release(governor)
+      error
+    end
+  end
+
   @impl true
   def init(opts) do
     owner = Keyword.fetch!(opts, :owner)
@@ -122,7 +131,7 @@ defmodule Malachi.RecordScan.Reader do
              Keyword.fetch!(opts, :user),
              Keyword.fetch!(opts, :search_id)
            ),
-         {:ok, view} <- view(broker, topic) do
+         {:ok, view} <- view_or_release(governor, broker, topic) do
       Process.monitor(owner)
 
       view = local_first(view)
@@ -180,6 +189,7 @@ defmodule Malachi.RecordScan.Reader do
   end
 
   @impl true
+
   def handle_cast({:read, seq, position}, state) do
     state = %{state | jobs: :queue.in({seq, position}, state.jobs)}
     {:noreply, ask_turn(state)}
