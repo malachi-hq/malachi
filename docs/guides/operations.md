@@ -174,6 +174,41 @@ MALACHI_REPLICATION_MIN_HEAP_WORDS=256000
 MALACHI_SEGMENT_MAX_BYTES=67108864
 ```
 
+## The distribution buffer
+
+Nodes talk to each other over Erlang distribution, and the VM buffers what it has not yet sent to each peer.
+When one peer's buffer passes the busy limit (`+zdbbl`), the VM suspends a process that sends to that peer until
+the buffer drains. The membership server and Raft send with `nosuspend` instead: on a full buffer their message is
+dropped, not delayed, and the membership server logs how many it dropped in each protocol period.
+
+```bash
+MALACHI_DIST_BUF_BUSY_LIMIT_KB=1024   # per peer, in KB; 1024 (the default) to 1048576
+```
+
+- **What the buffer costs.** Up to the limit in memory for each peer that stops reading, plus the last message
+  each sender had in hand. A node with two stalled peers and a limit of 32768 (32 MB) can hold about 64 MB more in
+  its buffers. It is held until the peer reads again or the connection is dropped, which takes about a minute by
+  default.
+- **What a stopped peer costs beyond it.** The node's replication server is one process for every segment. Once it
+  is suspended on one peer's buffer, it stops on all of them: produces led by this node wait, and time out, on
+  segments that peer does not even hold, and so do the acknowledgements of the peers still reading. The produces
+  sent to it meanwhile queue in its mailbox, and the limit does not bound them: they grow with the load the clients
+  keep sending until the peer reads again or the connection drops. `SCENARIO=stalled` in the cluster benchmark
+  measures how much the two other nodes grow while one is frozen.
+- **It is read at start only.** Changing it takes a restart of the node, so roll it one node at a time.
+- **An invalid value refuses the start**, with exit status 78: a unit (`8M`), an empty value, a leading zero or
+  a number outside the range. The VM itself would take `8M` as 8 KB without a warning.
+- **A `+zdbbl` of your own wins**, when passed in `ELIXIR_ERL_OPTIONS`, `ERL_FLAGS` or `ERL_ZFLAGS`: it overrides
+  the variable. One in `ERL_AFLAGS` does not, since the VM reads that one before the command line, where the start
+  script always puts the variable's value or its default. `malachi_dist_buffer_busy_limit_bytes` is the limit the VM
+  applies, wherever it came from.
+- **When it is too small.** `malachi_dist_busy_total{peer,sender}` counts every process suspended on a full
+  buffer. `peer` is a node of `MALACHI_LOG_NODES`, or `other`; `sender` is `replication`, `membership`, `broker`
+  or `other`. A `membership` count stays near zero even when its messages are dropped, since they are not
+  suspended: the membership server's log says how many it dropped. Growth tells that a peer reads slower than this
+  node sends, not why: under load it can be backpressure that a larger limit relieves, and from a peer that
+  stopped reading a larger limit only delays it. Which one it is, the peer's own state says.
+
 ## Integrity scrub
 
 Every node continuously re-verifies the data it stores. A sealed segment is immutable and nothing

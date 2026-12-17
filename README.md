@@ -433,6 +433,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_DIST_TLS` | _(unset)_ | `true` runs Erlang distribution over mutual TLS (required on a clustered node); `false` accepts plaintext explicitly |
 | `MALACHI_DIST_TLS_OPTFILE` | _(unset)_ | The `ssl_dist` options file TLS distribution reads ([example](rel/dist_tls.conf.example)) |
 | `MALACHI_DIST_INTERFACE` | _(unset)_ | IPv4 address epmd and the distribution port bind to (loopback stays open for epmd) |
+| `MALACHI_DIST_BUF_BUSY_LIMIT_KB` | 1024 | How much the VM buffers for one peer before it suspends a sender, in KB (1024 to 1048576). A node can hold this much per peer that stops reading in its buffers alone; see [the operations guide](docs/guides/operations.md#the-distribution-buffer) |
 | `MALACHI_COOKIE_DIR` | `${TMPDIR:-/tmp}/malachi-cookie-<uid>` | Where a single node keeps its cookie (`COOKIE-<node name>`), drawn on its first start and kept after, for `rpc`, `remote` and `stop`; delete the file to draw a new one |
 | `MALACHI_CLUSTER_KUBERNETES_SELECTOR` | _(unset)_ | k8s pod selector, e.g. `app=malachi` (kubernetes strategy) |
 | `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME` | _(unset)_ | k8s node basename, e.g. `malachi` (kubernetes strategy) |

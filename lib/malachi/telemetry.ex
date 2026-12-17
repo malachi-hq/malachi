@@ -68,6 +68,11 @@ defmodule Malachi.Telemetry do
       background verification pass finished, with how many segments it covered. Steady progress
       with `damaged: 0` is what a healthy node looks like; no events at all means the scrub is not
       running.
+    * `[:malachi, :cluster, :dist_busy]`. `%{count: 1}` / `%{peer, sender, pid}` - the VM suspended the process
+      `pid` because the distribution buffer of the node `peer` was full (`nil` when that connection was already
+      gone). `sender` is `:replication`, `:membership`, `:broker` or `:other`. A total that grows on one peer
+      means that peer reads slower than this node sends to it, under load or because it stopped reading. See
+      `Malachi.Cluster.DistBuffer`.
     * `[:malachi, :process, :unexpected_message]`. `%{count: 1}` / `%{server, kind, shape, pid}` - a
       long-lived server received a message it has no clause for and dropped it (`kind` is `:cast` or
       `:info`) or answered it `{:error, :unknown_call}` (`kind` is `:call`) instead of crashing. See
@@ -409,6 +414,16 @@ defmodule Malachi.Telemetry do
       %{count: 1},
       %{server: server, kind: kind, shape: shape, pid: self()}
     )
+  end
+
+  @doc """
+  The VM suspended `pid`, the server labeled `sender`, because the distribution buffer of the node `peer` was full.
+  `peer` is `nil` when the connection was gone by the time the event was read. Emitted by
+  `Malachi.Cluster.StallMonitor`, not by the suspended process.
+  """
+  @spec dist_busy(node() | nil, atom(), pid()) :: :ok
+  def dist_busy(peer, sender, pid) do
+    :telemetry.execute([:malachi, :cluster, :dist_busy], %{count: 1}, %{peer: peer, sender: sender, pid: pid})
   end
 
   @doc """

@@ -28,6 +28,8 @@ x-malachi-node: &malachi-node
     RELEASE_COOKIE: "${MALACHI_COOKIE:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}"
     MALACHI_DIST_TLS: "${MALACHI_DIST_TLS:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}"
     MALACHI_DIST_TLS_OPTFILE: /dist/dist_tls.conf
+    # No value: it reaches the node only when the shell sets it, and the release's default applies otherwise.
+    MALACHI_DIST_BUF_BUSY_LIMIT_KB:
     MALACHI_TCP_PORT: "4040"
     MALACHI_DASHBOARD_PORT: "4041"
     MALACHI_LOCALE: en_US

@@ -32,6 +32,13 @@ defmodule Malachi.Test.MetricsFixtures do
       },
       connections: %{hand_off_failed: 11},
       segments: %{refused_insufficient_replicas: 7},
+      distribution: %{
+        busy: [
+          %{peer: :malachi@b, sender: :replication, count: 6},
+          %{peer: :other, sender: :other, count: 0}
+        ],
+        buffer_busy_limit_bytes: 33_554_432
+      },
       security: %{
         failed_auth_attempts: 7,
         account_lockouts: 2,

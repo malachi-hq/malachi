@@ -12,6 +12,7 @@ defmodule Malachi.Metrics do
   use GenServer
   require Logger
   alias Malachi.Auth.{LockoutManager, SessionManager}
+  alias Malachi.Cluster.{DistBuffer, StallMonitor}
   alias Malachi.Histogram
   alias Malachi.I18n
   alias Malachi.Telemetry.MetricsReporter
@@ -684,6 +685,26 @@ defmodule Malachi.Metrics do
   end
 
   @doc """
+  Records one process suspended because the distribution buffer of `peer` was full, by the sender's label. A peer
+  outside `Malachi.Cluster.DistBuffer.peers/1`, or a sender outside `Malachi.Cluster.StallMonitor.sender_labels/0`,
+  is counted as `:other`, so the exported label set stays closed whatever connects to this node.
+  """
+  def record_dist_busy(peer, sender) do
+    key = {:dist_busy, known(peer, DistBuffer.peers()), known(sender, StallMonitor.sender_labels())}
+    :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
+  defp known(label, labels), do: if(label in labels, do: label, else: :other)
+
+  # Every peer and sender, zero included, for the reason the unexpected message counts are.
+  defp dist_busy_counts do
+    for peer <- DistBuffer.peers() ++ [:other], sender <- StallMonitor.sender_labels() ++ [:other] do
+      %{peer: peer, sender: sender, count: get_counter({:dist_busy, peer, sender})}
+    end
+  end
+
+  @doc """
   Increment failed authentication attempt counter.
   """
   def increment_failed_auth_attempt do
@@ -886,6 +907,10 @@ defmodule Malachi.Metrics do
         sealed_records_dropped: get_counter(:sealed_records_dropped),
         reconcile_degraded: reconcile_degraded_counts(),
         unexpected_messages: unexpected_message_counts()
+      },
+      distribution: %{
+        busy: dist_busy_counts(),
+        buffer_busy_limit_bytes: DistBuffer.effective_bytes()
       },
       storage_flush: storage_flush_summary(),
       atom_table: get_atom_monitor_stats(),

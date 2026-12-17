@@ -3,6 +3,8 @@ defmodule ClusterDistLibTest do
   # cookie and TLS certificates, and the compose files take both from it, holding neither themselves.
   use ExUnit.Case, async: true
 
+  alias Malachi.Cluster.DistBuffer
+
   @moduletag :tmp_dir
 
   @root Path.expand("../..", __DIR__)
@@ -32,7 +34,10 @@ defmodule ClusterDistLibTest do
       {vars, _out, 0} = setup_in(dir)
 
       assert vars["TLS"] == "true"
-      assert vars["OPTS"] == "-proto_dist inet_tls -ssl_dist_optfile /dist/dist_tls.conf"
+
+      assert vars["OPTS"] ==
+               "+zdbbl #{DistBuffer.default_kb()} -proto_dist inet_tls -ssl_dist_optfile /dist/dist_tls.conf"
+
       assert vars["DIR"] == dir
       assert vars["COOKIE"] =~ ~r/\A[0-9a-f]{64}\z/
 
@@ -81,7 +86,7 @@ defmodule ClusterDistLibTest do
       dir = Path.join(tmp, "dist")
       {vars, _out, 0} = setup_in(dir, [{"DIST_TLS", "0"}])
       assert vars["TLS"] == "false"
-      assert vars["OPTS"] == ""
+      assert vars["OPTS"] == "+zdbbl #{DistBuffer.default_kb()}"
       assert vars["COOKIE"] =~ ~r/\A[0-9a-f]{64}\z/
       assert File.ls!(dir) == []
     end
@@ -89,6 +94,39 @@ defmodule ClusterDistLibTest do
     test "any other DIST_TLS is refused", %{tmp_dir: tmp} do
       {_vars, out, 1} = setup_in(Path.join(tmp, "dist"), [{"DIST_TLS", "yes"}])
       assert out =~ "DIST_TLS must be 1 (TLS distribution) or 0 (plaintext baseline)"
+    end
+
+    test "the buffer busy limit's default and range are the ones the release uses" do
+      text = File.read!(Path.join(@root, "scripts/cluster_dist_lib.sh"))
+      assert text =~ ~r/^CLUSTER_DIST_BUF_DEFAULT_KB=#{DistBuffer.default_kb()}$/m
+      assert text =~ ~r/^CLUSTER_DIST_BUF_MIN_KB=#{DistBuffer.min_kb()}$/m
+      assert text =~ ~r/^CLUSTER_DIST_BUF_MAX_KB=#{DistBuffer.max_kb()}$/m
+    end
+
+    test "MALACHI_DIST_BUF_BUSY_LIMIT_KB sets the limit over TLS and in plaintext", %{tmp_dir: tmp} do
+      for {tls, i} <- Enum.with_index(["1", "0"]), kb <- [DistBuffer.min_kb(), DistBuffer.max_kb()] do
+        env = [{"DIST_TLS", tls}, {"MALACHI_DIST_BUF_BUSY_LIMIT_KB", "#{kb}"}]
+        {vars, _out, 0} = setup_in(Path.join(tmp, "dist-#{i}-#{kb}"), env)
+        assert vars["OPTS"] =~ ~r/\A\+zdbbl #{kb}( -proto_dist|\z)/
+      end
+    end
+
+    test "a buffer busy limit the release would refuse is refused before anything is written", %{tmp_dir: tmp} do
+      dir = Path.join(tmp, "dist")
+
+      for bad <- ["0", "8M", "0032768", "1023", "1048577", String.duplicate("9", 40)] do
+        {_vars, out, 1} = setup_in(dir, [{"MALACHI_DIST_BUF_BUSY_LIMIT_KB", bad}])
+        assert out =~ "MALACHI_DIST_BUF_BUSY_LIMIT_KB must be a whole number of KB from 1024 to 1048576", bad
+        refute File.exists?(dir)
+      end
+    end
+
+    # Through env(1): a port drops a variable whose value is empty, so System.cmd/3 cannot pass one.
+    test "a buffer busy limit set to nothing is refused, not read as unset", %{tmp_dir: tmp} do
+      script = ~S|. scripts/cluster_dist_lib.sh; cluster_dist_setup "$0"|
+      args = ["MALACHI_DIST_BUF_BUSY_LIMIT_KB=", "bash", "-c", script, Path.join(tmp, "dist")]
+      {out, 1} = System.cmd("env", args, cd: @root, stderr_to_stdout: true)
+      assert out =~ "MALACHI_DIST_BUF_BUSY_LIMIT_KB must be a whole number"
     end
 
     test "no directory is refused", _ctx do
