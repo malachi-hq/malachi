@@ -471,9 +471,13 @@ defmodule Malachi.Cluster.Retention do
   end
 
   # What the byte cap releases in this sweep has no time left, whatever its age. `near_expiry` stays the age
-  # rule's: the cap has warnings of its own (`near_cap`, `overridden`).
+  # rule's: the cap has warnings of its own (`near_cap`, `overridden`). A cap that released nothing, as in most
+  # sweeps, is not asked about every unread segment.
   defp released(lag, unread, over_bytes) do
-    gone? = Enum.any?(unread, fn {_id, segments} -> Enum.any?(segments, &(elem(&1, 0).id in over_bytes)) end)
+    gone? =
+      MapSet.size(over_bytes) > 0 and
+        Enum.any?(unread, fn {_id, segments} -> Enum.any?(segments, &(elem(&1, 0).id in over_bytes)) end)
+
     if gone?, do: %{lag | headroom_ms: 0}, else: lag
   end
 
