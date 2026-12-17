@@ -14,18 +14,19 @@
 #   there, which is what keeps runs comparable to each other; it is NOT the durable path.
 # - REAL_DISK=1: data on each node's named volume /data, preallocation at DISK_PREALLOC_BYTES (64MB,
 #   the production default). The durable path, paid in full. A case fails unless /data is a real
-#   filesystem (not tmpfs) and the preallocated bytes are on it afterward: the store falls back to an
+#   filesystem (not tmpfs) and the preallocation is on it afterward: the store falls back to an
 #   unpreallocated segment when preallocation fails (ENOSPC, say), which would otherwise measure the
-#   wrong path without a word.
+#   wrong path without a word. The store makes a segment's room in steps (PREALLOC_STEP_BYTES), so what a
+#   case must leave is one step per segment copy, and one segment file per copy that still ends in the zeros
+#   of its unwritten room, which a segment that fell back never has.
 # Comparing the two takes two invocations per repetition, with the order rotating by repetition (tmpfs
 # then disk, disk then tmpfs, ...), so the spread between repetitions of one mode is the noise floor a
 # difference has to clear and no position effect lands on the same mode every time.
 #
 # Every segment is created before the measured window: each topic starts with one range whose segment
-# opens on its first produce, and on a real disk that open writes the whole preallocation (about 249ms
-# for 64MB, benchmark/README.md). `--prepopulate $BATCH` sends one batch per topic during setup, so those
-# stalls land there and not in the warmup or the window. Both modes pass it, so the modes differ only in
-# where the data lives.
+# opens on its first produce, and on a real disk that produce writes the first step of its preallocation. `--prepopulate $BATCH` sends one batch per topic during setup, so those
+# stalls land there and not in the warmup or the window (the steps after the first land wherever a segment
+# reaches them). Both modes pass it, so the modes differ only in where the data lives.
 #
 # Per-flush latency, the most direct cost of the durable path, is read from each node's own /metrics: a
 # scrape when the generator's window opens and one when the generator exits, subtracted and added up
@@ -100,6 +101,8 @@ REAL_DISK="${REAL_DISK-0}"
 # clamps the setting to the segment size, 64MB unless MALACHI_SEGMENT_MAX_BYTES says otherwise.
 MAX_PREALLOC_BYTES=67108864
 DISK_PREALLOC_BYTES="${DISK_PREALLOC_BYTES:-$MAX_PREALLOC_BYTES}"
+# How much room the store makes at a time: `@default_prealloc_step_bytes` in lib/malachi/storage/elixir_store.ex.
+PREALLOC_STEP_BYTES=4194304
 CASE_TIMEOUT="${CASE_TIMEOUT:-300}"
 # Seconds one dashboard request inside a node may take, the docker exec included. wget's -T and nc's -w end
 # a request a node stops answering; this ends a docker exec that never returns, which neither of them can.
@@ -404,9 +407,25 @@ node_mount() {
     END { if (fs == "") exit 1; print fs, opts }' /proc/self/mounts 2> /dev/null
 }
 
-# Bytes the case needs on the host disk: every topic's segment on every replica, fully preallocated.
+# Bytes the case may take on the host disk: every topic's segment on every replica, fully preallocated.
 # The three volumes share that disk, so the total is what matters.
 needed_bytes() { echo $((TOPICS * $1 * MALACHI_SEGMENT_PREALLOC_BYTES)); }
+
+# Bytes the case leaves on it at least: the first step of every copy, which its first flush makes.
+first_step_bytes() {
+  local step=$((MALACHI_SEGMENT_PREALLOC_BYTES < PREALLOC_STEP_BYTES ? MALACHI_SEGMENT_PREALLOC_BYTES : PREALLOC_STEP_BYTES))
+  echo $((TOPICS * $1 * step))
+}
+
+# How many segment files on a node end in zeros: room made and not written yet. An empty file made none.
+# shellcheck disable=SC2016  # expanded by the shell inside the node
+PREALLOCATED_FILES='
+  n=0
+  for file in $(find "$1" -type f -name "*.log"); do
+    [ -s "$file" ] && [ "$(tail -c 16 "$file" | tr -d "\\000" | wc -c)" -eq 0 ] && n=$((n + 1))
+  done
+  echo "$n"'
+preallocated_files() { RF="$1" $COMPOSE exec -T "$2" sh -c "$PREALLOCATED_FILES" sh "$MALACHI_DATA_ROOT/malachi_log" 2> /dev/null; }
 
 # Snapshots CPU% of every container around the middle of the measured window, into $WORK/stats.txt. The
 # window opens when the generator creates MEASURE_MARKER in its container, which is polled until then,
@@ -572,15 +591,19 @@ for rf in $RFS; do
   du_bytes=null
   if [ "$DATA_MODE" = disk ]; then
     du_kb=0
+    preallocated=0
     for node in $NODES; do
       kb="$(RF="$rf" $COMPOSE exec -T "$node" du -sk "$MALACHI_DATA_ROOT/malachi_log" 2> /dev/null | awk '{ print $1 }')"
       du_kb=$((du_kb + ${kb:-0}))
+      files="$(preallocated_files "$rf" "$node")"
+      preallocated=$((preallocated + ${files:-0}))
     done
     du_bytes=$((du_kb * 1024))
-    expected="$(needed_bytes "$rf")"
-    echo "     on disk: $du_bytes bytes across the nodes (at least $expected expected)"
-    if [ "$du_bytes" -lt "$expected" ]; then
-      echo "     preallocation did not land on the volume: $TOPICS topics x RF $rf x $MALACHI_SEGMENT_PREALLOC_BYTES bytes is $expected"
+    expected="$(first_step_bytes "$rf")"
+    copies=$((TOPICS * rf))
+    echo "     on disk: $du_bytes bytes across the nodes (at least $expected expected), $preallocated preallocated segments (at least $copies expected)"
+    if [ "$du_bytes" -lt "$expected" ] || [ "$preallocated" -lt "$copies" ]; then
+      echo "     preallocation did not land on the volume: $TOPICS topics x RF $rf is $copies segments, $expected bytes with the first step of each"
       outcome="preallocation missing"
       FAILED=1
     fi

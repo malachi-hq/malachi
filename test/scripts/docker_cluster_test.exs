@@ -11,6 +11,8 @@ defmodule DockerClusterTest do
   # Not async: every case runs a shell script, and the one real-label case runs the real mix task.
   use ExUnit.Case, async: false
 
+  alias Malachi.Log.Record
+  alias Malachi.Storage.ElixirStore
   alias Malachi.Test.MetricsFixtures
 
   @moduletag :linux
@@ -21,6 +23,8 @@ defmodule DockerClusterTest do
   @scripts_dir Path.expand("../../scripts", __DIR__)
   @project Path.expand("../..", __DIR__)
   @prealloc 67_108_864
+  # The store makes a segment's room this much at a time.
+  @step 4_194_304
   @scrape_lib Path.expand("../../scripts/metrics_scrape_lib.sh", __DIR__)
 
   setup_all do
@@ -198,6 +202,7 @@ defmodule DockerClusterTest do
 
       # 4 topics x RF 1 x 8192 bytes; 3 nodes x 11KB is 33792 bytes.
       assert output =~ "on disk: 33792 bytes across the nodes (at least 32768 expected)"
+      assert output =~ "(at least 4 expected)"
       assert Enum.all?(compose_calls(ctx, ["up"]), &(&1.env["PREALLOC"] == "8192"))
     end
 
@@ -402,13 +407,54 @@ defmodule DockerClusterTest do
 
     test "when the preallocated bytes are not on the volume afterward", ctx do
       assert {output, 1} = run_script(ctx, [{"REAL_DISK", "1"}, {"STUB_DU_KB", "1"}, {"OUT", ctx.out}])
-      assert output =~ "on disk: 3072 bytes across the nodes (at least #{4 * @prealloc} expected)"
+      assert output =~ "on disk: 3072 bytes across the nodes (at least #{4 * @step} expected)"
       assert output =~ "preallocation did not land on the volume"
 
       assert Enum.map(cases(ctx), &{&1["outcome"], &1["du_bytes"]}) == [
                {"preallocation missing", 3072},
                {"preallocation missing", 3072}
              ]
+    end
+
+    test "when the bytes are there but a segment fell back to growing", ctx do
+      # 3 nodes with 3 preallocated segments each, where 4 topics at RF 3 make 12 copies.
+      assert {output, 1} =
+               run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "3"}, {"STUB_PREALLOCATED", "3"}, {"OUT", ctx.out}])
+
+      assert output =~ "9 preallocated segments (at least 12 expected)"
+      assert output =~ "4 topics x RF 3 is 12 segments, #{12 * @step} bytes with the first step of each"
+      assert [%{"outcome" => "preallocation missing"}] = cases(ctx)
+    end
+
+    test "when the preallocated segments cannot be counted", ctx do
+      assert {output, 1} = run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "1"}, {"STUB_PREALLOCATED", "none"}])
+      assert output =~ "0 preallocated segments (at least 4 expected)"
+    end
+
+    test "counted on the store's own files: preallocated ones, not grown, empty or sealed ones", ctx do
+      segments = Path.join(ctx.root, "segments")
+      record = %Record{value: "v", key: "k", timestamp: 0, headers: []}
+
+      written = fn name, opts ->
+        {:ok, store} = ElixirStore.open(Path.join(segments, name), "segment-0", opts)
+        {:ok, store, 0, 0} = ElixirStore.append(store, [record])
+        {:ok, store} = ElixirStore.sync(store)
+        store
+      end
+
+      for name <- ["a", "b"], do: written.(name, prealloc_bytes: @prealloc)
+      written.("grown", prealloc_bytes: 0)
+      {:ok, _empty} = ElixirStore.open(Path.join(segments, "empty"), "segment-0", prealloc_bytes: @prealloc)
+      {:ok, _sealed} = ElixirStore.seal(written.("sealed", prealloc_bytes: @prealloc))
+
+      # What the byte floor rests on: the first flush makes a whole step.
+      assert File.stat!(Path.join([segments, "a", "segment-0.log"])).size >= @step
+
+      assert {output, 0} =
+               run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "1"}, {"STUB_SEGMENTS", segments}])
+
+      # two on each of the three nodes
+      assert output =~ " 6 preallocated segments (at least 4 expected)"
     end
 
     test "a node whose du prints nothing counts as zero bytes", ctx do
@@ -420,7 +466,7 @@ defmodule DockerClusterTest do
       assert {output, 0} = run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "3"}])
 
       assert output =~
-               "on disk: #{3 * 1_000_000 * 1024} bytes across the nodes (at least #{4 * 3 * @prealloc} expected)"
+               "on disk: #{3 * 1_000_000 * 1024} bytes across the nodes (at least #{4 * 3 * @step} expected)"
 
       assert Enum.count(exec_commands(ctx), &(&1 == "du")) == 3
     end
@@ -882,6 +928,14 @@ defmodule DockerClusterTest do
             [ "${STUB_DU_KB:-}" = none ] && exit 0
             echo "${STUB_DU_KB:-1000000} /data/malachi_log" ;;
           sh)
+            # The count of preallocated segments: STUB_PREALLOCATED files on each node, `none` for no answer,
+            # or what the script's own command finds in STUB_SEGMENTS.
+            if [[ "$*" == *"tail -c 16"* ]]; then
+              [ -n "${STUB_SEGMENTS:-}" ] && exec sh -c "$6" sh "$STUB_SEGMENTS"
+              [ "${STUB_PREALLOCATED:-}" = none ] && exit 1
+              echo "${STUB_PREALLOCATED:-64}"
+              exit 0
+            fi
             [ "${STUB_MARKER:-yes}" = yes ] && echo yes
             exit 0 ;;
           *) echo "stub docker: unexpected exec $*" >&2; exit 97 ;;

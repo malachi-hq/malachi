@@ -53,7 +53,8 @@ REAL_DISK=1 OUT=results/docker-cluster.jsonl benchmark/docker-cluster.sh   # the
 
 - **Real disk.** `REAL_DISK=1` puts each node's data on its named volume, with preallocation at the
   production 64MB. A case fails unless the volume is a real filesystem (not tmpfs) and the preallocated
-  bytes are on it afterward, because the store quietly falls back to an unpreallocated segment when
+  room is on it afterward (one 4MB step per segment copy, and that many segments still ending in
+  unwritten zeros), because the store quietly falls back to an unpreallocated segment when
   preallocation fails. A case whose host disk cannot hold TOPICS x RF x 64MB (plus a 1GB margin) is
   refused before it runs.
 - **Segment creation stays out of the window.** Every topic's segment is created during setup
