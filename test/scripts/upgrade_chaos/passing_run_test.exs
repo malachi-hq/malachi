@@ -133,6 +133,21 @@ defmodule UpgradeChaos.PassingRunTest do
       assert start < flag and flag < first_swap
     end
 
+    # An OLD node may not know the frames: the flag waits until every node runs NEW, and goes on while the phase's
+    # traffic runs, before node 3 stops for the refused rollback and has writes to catch up on.
+    test "switches verbatim replication on once, after the last roll and before the refused rollback", ctx do
+      assert {output, 0} = run_drill(ctx)
+      assert output =~ "verbatim replication is on, and every node sees it"
+      calls = docker_calls(ctx)
+      at = fn pattern -> for {call, i} <- Enum.with_index(calls), call =~ pattern, do: i end
+
+      assert [flag] = at.(~r/malachi\.flag enable verbatim_replication/)
+      assert last_roll = List.last(at.("up -d malachi1 | pin= images=new,new,new"))
+      assert [refused] = at.("images=new,new,old restart=on-failure:3")
+      assert last_roll < flag and flag < refused
+      assert Enum.any?(at.("chaos_checker.exs produce"), &(&1 < flag))
+    end
+
     test "keeps the log of every container before replacing it", ctx do
       assert {_output, 0} = run_drill(ctx)
 
