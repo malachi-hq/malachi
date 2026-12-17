@@ -78,6 +78,6 @@ status=$?
 grep -E '^\{' "$WORK/backfill.out" | if [ -n "$OUT" ]; then tee -a "$OUT"; else cat; fi
 if [ "$status" != 0 ]; then
   echo "the backfill measurement failed:"
-  tail -30 "$WORK/backfill.out" "$WORK/backfill.err"
+  tail -n 30 "$WORK/backfill.out" "$WORK/backfill.err"
   exit 1
 fi
