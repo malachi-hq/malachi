@@ -23,7 +23,9 @@ defmodule Malachi.Cluster.StallMonitor do
   (`Malachi.Cluster.MembershipServer`); the line says by WHAT: the event, what it was about (the node behind the port,
   or the schedule's timing) and the server's stack at the moment the event was read. At most one line a second per
   event kind, so a peer that stays unreachable does not flood the log: the lines suppressed in between are counted in
-  the next one. The other processes are not logged, because under load a suspended sender is ordinary backpressure.
+  the next one. The other processes are counted but not logged: under load a sender is suspended often, and a line for
+  each would bury the ones about the membership server. A suspended replication server is not harmless for that: it
+  serves every segment of the node, and stops for all of them (see the operations guide).
 
   The VM has one system monitor per node, and starting this server takes it. Nothing else in Malachi
   sets one. `install: false` leaves it alone, so a test can send the events itself.

@@ -70,8 +70,9 @@ defmodule Malachi.Telemetry do
       running.
     * `[:malachi, :cluster, :dist_busy]`. `%{count: 1}` / `%{peer, sender, pid}` - the VM suspended the process
       `pid` because the distribution buffer of the node `peer` was full (`nil` when that connection was already
-      gone). `sender` is `:replication`, `:membership`, `:broker` or `:other`. Some under load are backpressure;
-      a total that grows on one peer means that peer is not reading. See `Malachi.Cluster.DistBuffer`.
+      gone). `sender` is `:replication`, `:membership`, `:broker` or `:other`. A total that grows on one peer
+      means that peer reads slower than this node sends to it, under load or because it stopped reading. See
+      `Malachi.Cluster.DistBuffer`.
     * `[:malachi, :process, :unexpected_message]`. `%{count: 1}` / `%{server, kind, shape, pid}` - a
       long-lived server received a message it has no clause for and dropped it (`kind` is `:cast` or
       `:info`) or answered it `{:error, :unknown_call}` (`kind` is `:call`) instead of crashing. See

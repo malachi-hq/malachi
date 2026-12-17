@@ -114,6 +114,26 @@ defmodule Malachi.Cluster.StallMonitorTest do
     assert StallMonitor.sender_labels() == [:replication, :membership, :broker]
   end
 
+  test "the application runs it, and its default names are the ones the cluster path's servers run under" do
+    children = Supervisor.which_children(Malachi.Supervisor) |> Enum.map(&elem(&1, 0))
+    assert StallMonitor in children
+    assert is_pid(Process.whereis(StallMonitor))
+
+    # a monitor of its own with the default names, told about the application's servers themselves
+    {monitor, _watched, _pid} = start_monitor(dist_ctrl: fn -> [] end)
+
+    servers = [replication: Malachi.LogReplication, membership: Malachi.LogMembership, broker: Malachi.LogBroker]
+
+    for {label, name} <- servers do
+      pid = Process.whereis(name)
+      assert is_pid(pid), "#{inspect(name)} is not running"
+      busy_events(pid)
+      send(monitor, {:monitor, pid, :busy_dist_port, :gone})
+      settle(monitor)
+      assert_received {:busy, %{count: 1}, nil, ^label}
+    end
+  end
+
   test "a long schedule of the watched process is said with its timing" do
     {monitor, watched, pid} = start_monitor()
     info = [timeout: 812, in: {:gen_server, :loop, 7}, out: {:gen_server, :loop, 7}]

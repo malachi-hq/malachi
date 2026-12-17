@@ -9,10 +9,13 @@ defmodule Malachi.Cluster.DistBuffer do
   repeats them, and a test holds the two together.
 
   The value is validated before the VM sees it because the VM is not strict about it: `+zdbbl 8M` starts with a limit
-  of 8 KB and says nothing. A `+zdbbl` an operator passes in `ELIXIR_ERL_OPTIONS` or `ERL_FLAGS` still wins over the
-  variable, so `effective_bytes/0`, what the running VM applies, is the only answer to which limit is in force.
+  of 8 KB and says nothing. A `+zdbbl` an operator passes in `ELIXIR_ERL_OPTIONS`, `ERL_FLAGS` or `ERL_ZFLAGS` still
+  wins over the variable (one in `ERL_AFLAGS` does not: the VM reads it before the command line), so
+  `effective_bytes/0`, what the running VM applies, is the only answer to which limit is in force.
 
-  Each peer that stops reading can hold up to the limit in memory, so a node can hold it once per peer.
+  Each peer that stops reading can hold up to the limit in the buffers, so a node can hold it once per peer. That is
+  the buffers alone: what the processes the VM suspended keep receiving meanwhile is not bounded by it (see the
+  operations guide).
   """
 
   @default_kb 1024

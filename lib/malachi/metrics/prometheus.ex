@@ -208,7 +208,7 @@ defmodule Malachi.Metrics.Prometheus do
         "malachi_dist_busy_total",
         :counter,
         "Processes the VM suspended because a peer's distribution buffer was full, by peer and sender (a total " <>
-          "that keeps growing on one peer means that peer is not reading)",
+          "that keeps growing on one peer means that peer reads slower than this node sends to it)",
         for(
           %{peer: peer, sender: sender, count: count} <- system.distribution.busy,
           do: {[peer: peer, sender: sender], count}
