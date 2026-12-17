@@ -14,7 +14,9 @@ defmodule Malachi.Console.GroupsView do
       sampled metadata. A group that committed once is listed for as long as its positions are kept.
 
   A group either source knows is listed. A position is shown decomposed (`start`, or a source index and
-  offset within the range), never as a number to subtract. What it would be subtracted for is served beside it,
+  offset within the range), never as a number to subtract, and as the cursor of the record there, which the
+  record routes open and a record search starts at (`Malachi.Console.Records`). A group that is caught up
+  sits past the last record, where the record route answers 404. What it would be subtracted for is served beside it,
   computed here (`standings/3`): the sealed bytes `behind`, and the `headroom` before retention removes
   what the range's reader has still to read:
 
@@ -38,6 +40,7 @@ defmodule Malachi.Console.GroupsView do
   alias Malachi.Cluster.Retention
   alias Malachi.Console.Fanout
   alias Malachi.Metadata
+  alias Malachi.Position
   alias Malachi.RangeHistory
   alias Malachi.Retention.ConsumerMarks
   alias Malachi.Text
@@ -172,7 +175,7 @@ defmodule Malachi.Console.GroupsView do
       "positions" =>
         positions
         |> Enum.map(fn {{_topic, range} = range_id, position} ->
-          Map.merge(render_position(range, position), render_standing(Map.get(standings, range_id)))
+          Map.merge(render_position(range_id, range, position), render_standing(Map.get(standings, range_id)))
         end)
         |> Enum.sort_by(& &1["range"])
     })
@@ -182,11 +185,19 @@ defmodule Malachi.Console.GroupsView do
     %{"member" => to_text(member), "idle_ms" => idle_ms, "ranges" => Enum.map(ranges, &range_seq/1)}
   end
 
-  defp render_position(range, position) do
+  defp render_position(range_id, range, position) do
     decoded =
       case position do
-        :start -> %{"at" => "start", "source_index" => nil, "source_offset" => nil}
-        {index, offset} -> %{"at" => "position", "source_index" => index, "source_offset" => offset}
+        :start ->
+          %{"at" => "start", "source_index" => nil, "source_offset" => nil, "cursor" => nil}
+
+        {index, offset} ->
+          %{
+            "at" => "position",
+            "source_index" => index,
+            "source_offset" => offset,
+            "cursor" => range_id |> Position.encode(position) |> Base.url_encode64(padding: false)
+          }
       end
 
     Map.put(decoded, "range", range)
