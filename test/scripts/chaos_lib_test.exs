@@ -510,6 +510,80 @@ defmodule ChaosLibTest do
     end
   end
 
+  describe "enable_verbatim_replication" do
+    test "switches the flag on through node 1, then waits until each node sees it", ctx do
+      assert {output, 0} =
+               drive(ctx, "sleep() { :; }; enable_verbatim_replication; echo \"status=$? details=$CHAOS_DETAILS\"")
+
+      assert output =~ "verbatim replication is on, and every node sees it"
+      assert output =~ ~s(status=0 details={"verbatim_replication":true})
+
+      calls = docker_calls(ctx)
+      enable = Enum.find_index(calls, &(&1 =~ ~r/^exec malachi-cluster-1 .*malachi\.flag enable verbatim_replication/))
+      assert enable
+
+      for n <- 1..3 do
+        # The stub's first answer is false, as a node that has not refreshed yet gives: asked again, not accepted.
+        asked =
+          for {call, i} <- Enum.with_index(calls),
+              call =~ "exec malachi-cluster-#{n} " and call =~ "ClusterFlagsCache, :enabled?, [:verbatim_replication]",
+              do: {call, i}
+
+        assert [{call, first}, {call, _second}] = asked
+        assert call =~ "malachi@malachi#{n}"
+        assert first > enable
+      end
+    end
+
+    test "a refused flag is reported to the caller, naming the refusal", ctx do
+      script = "enable_verbatim_replication; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"STUB_VERBATIM", "refused"}])
+      assert output =~ "status=1 problem=the verbatim_replication flag could not be enabled: these nodes are not alive"
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "ClusterFlagsCache"))
+    end
+
+    test "a node that never sees the flag fails the wait and is named", ctx do
+      script = "sleep() { :; }; enable_verbatim_replication; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"STUB_FLAG_UNSEEN_BY", "malachi-cluster-2"}])
+      assert output =~ "status=1 problem=node 2 never saw the verbatim_replication flag (last answer: 'false')"
+      refute output =~ "every node sees it"
+    end
+
+    test "VERBATIM_REPLICATION=0 leaves the flag alone and records that", ctx do
+      script = "enable_verbatim_replication; echo \"status=$? details=$CHAOS_DETAILS\""
+      assert {output, 0} = drive(ctx, script, [{"VERBATIM_REPLICATION", "0"}])
+      assert output =~ "verbatim replication stays off"
+      assert output =~ ~s(status=0 details={"verbatim_replication":false})
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
+    end
+
+    test "any other VERBATIM_REPLICATION is refused rather than guessed", ctx do
+      script = "enable_verbatim_replication; echo \"status=$? problem=$FLAG_PROBLEM\""
+      assert {output, 0} = drive(ctx, script, [{"VERBATIM_REPLICATION", "yes"}])
+      assert output =~ "status=1 problem=VERBATIM_REPLICATION must be 0 or 1, got 'yes'"
+      refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
+    end
+
+    # The drill itself, up to the line that asks for the flag: a refusal stops it there, so whatever it started by
+    # then came before the flag.
+    test "the node-fault drill asks for it once its cluster is up and before any traffic", ctx do
+      drill = "docker-chaos-test.sh"
+      File.cp!(Path.join(@scripts, drill), Path.join([ctx.root, "scripts", drill]))
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+      assert {output, 0} =
+               drive(ctx, "bash scripts/#{drill}; echo \"status=$?\"", [{"STUB_VERBATIM", "refused"}])
+
+      assert output =~ "FAIL: the verbatim_replication flag could not be enabled"
+      assert output =~ "status=1"
+      calls = docker_calls(ctx)
+      up = Enum.find_index(calls, &(&1 =~ ~r/^up /))
+      flag = Enum.find_index(calls, &(&1 =~ "malachi.flag enable verbatim_replication"))
+      assert up && flag && up < flag
+      refute Enum.any?(calls, &(&1 =~ "chaos_checker.exs produce" or &1 =~ "--scenario produce"))
+    end
+  end
+
   describe "node_task and reshard_on_lease_holder" do
     test "node_task runs the mix task inside the node, short-named, against that node", ctx do
       assert {_output, 0} = drive(ctx, "node_task 2 'malachi.ring --show'")
@@ -939,6 +1013,8 @@ defmodule ChaosLibTest do
   #   STUB_UP            fail: `compose up` fails
   #   STUB_HEALTHY       how many containers `docker ps --filter health=healthy` lists (default 3)
   #   STUB_LEASE_HOLDER  the node that accepts a reshard, `none`, or `broken` (node 1 refuses for another reason)
+  #   STUB_VERBATIM      refused: the verbatim_replication flag is refused
+  #   STUB_FLAG_UNSEEN_BY  a container whose node never sees that flag
   #   STUB_RUN           fail: `docker run` fails
   #   STUB_CONTROL_PLANE ok (default), diverged, unsettled or crash: the checker's control-plane mode
   #   STUB_RING          unreadable: the ring store never answers
@@ -976,6 +1052,13 @@ defmodule ChaosLibTest do
         exit 0 ;;
       exec)
         case "$*" in
+          *"malachi.flag enable verbatim_replication"*)
+            if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
+            echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
+          *"ClusterFlagsCache, :enabled?, [:verbatim_replication]"*)
+            [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+            # Each node learns of it on its own refresh: the first answer is still no.
+            if [ -f "$STUB_LOG.seen.$2" ]; then echo true; else touch "$STUB_LOG.seen.$2"; echo false; fi ;;
           *"malachi.flag enable producer_streams"*)
             if [ "${STUB_FLAG:-}" = refused ]; then echo "flag refused: nodes do not support that flag: x"; exit 1; fi
             echo "cluster flag enabled: producer_streams"; exit 0 ;;

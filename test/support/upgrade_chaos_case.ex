@@ -256,6 +256,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
   #   STUB_PRODUCE_FAILS_ON     a host list: a load test through exactly those hosts reports errors
   #   STUB_FINAL_CANARY   refused: the canary command is refused once the pin is removed
   #   STUB_FINAL_FLAG     refused: the flag is refused with every node on NEW
+  #   STUB_VERBATIM       refused: the verbatim_replication flag is refused
+  #   STUB_FLAG_UNSEEN_BY a container whose node never sees that flag
   #
   # Every call after the checker starts appends an ack to its file, the way a producing checker would.
   defp docker_stub do
@@ -326,6 +328,13 @@ defmodule Malachi.Test.UpgradeChaosCase do
         esac ;;
       exec)
         case "$*" in
+          *"malachi.flag enable verbatim_replication"*)
+            if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
+            echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
+          *"ClusterFlagsCache, :enabled?, [:verbatim_replication]"*)
+            [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
+            # Each node learns of it on its own refresh: the first answer is still no.
+            if [ -f "$STUB_LOG.seen.$2" ]; then echo true; else touch "$STUB_LOG.seen.$2"; echo false; fi ;;
           *"malachi.flag enable producer_streams"*) echo "cluster flag enabled: producer_streams" ;;
           *"--sname chaossnap"*)
             # The outage snapshot: what it asked is kept for the test to read, and it answers as a node would.

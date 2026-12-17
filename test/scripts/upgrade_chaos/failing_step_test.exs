@@ -68,5 +68,11 @@ defmodule UpgradeChaos.FailingStepTest do
       assert {output, 1} = run_drill(ctx, [{"STUB_FINAL_FLAG", "refused"}])
       assert output =~ "FAIL: the canary flag was refused with every node on NEW"
     end
+
+    test "fails when a node never sees verbatim replication, and still makes the refused rollback", ctx do
+      assert {output, 1} = run_drill(ctx, [{"STUB_FLAG_UNSEEN_BY", "malachi-cluster-3"}])
+      assert output =~ "FAIL: node 3 never saw the verbatim_replication flag"
+      assert output =~ "node 3 on OLD refused the format"
+    end
   end
 end

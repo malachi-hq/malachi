@@ -269,15 +269,27 @@ roll_node() {
   fi
 }
 
-# Runs an operator mix task inside node $1, targeting that same node. The cluster uses short names, so
-# the task has to run from a VM that is itself short-named with the same cookie; a separate long-named
-# container could not connect to it at all.
-node_task() {
-  idx=$1
-  shift
-  docker exec "malachi-cluster-$idx" sh -c \
-    "cd /app && elixir --sname chaoscli --cookie \"\$MALACHI_COOKIE\" -S mix $* --node malachi@malachi$idx" 2>&1
+# The operator helpers of scripts/cluster_lib.sh on this cluster: node_task <node> <task>, node_eval <node>
+# <expression>, node_atom <node>.
+node_task() { cluster_node_task malachi-cluster "$@"; }
+node_eval() { cluster_node_eval malachi-cluster "$@"; }
+node_atom() { cluster_node_atom "$1"; }
+
+# Polls command $1 (a function name and arguments) until its output is $2, up to $3 tries two seconds apart.
+await_value() {
+  want=$1
+  tries=$2
+  shift 2
+  for _ in $(seq 1 "$tries"); do
+    got=$("$@")
+    [ "$got" = "$want" ] && return 0
+    sleep 2
+  done
+  return 1
 }
+
+# Switches cluster flag $1 on through node 1. Returns 1 when it is refused, with the reason in FLAG_PROBLEM.
+switch_flag_on() { FLAG_PROBLEM=$(cluster_enable_flag malachi-cluster "$1"); }
 
 # Switches the producer_streams cluster flag on through node 1. A build of this tree serves the stream keys
 # whatever the flag says (it is a retired no-op here); a release that predates that serves them only while
@@ -286,10 +298,33 @@ node_task() {
 # flag ends the run there rather than certify nothing. Each node learns of the flag on its own next
 # refresh; the checker waits for the node it asks to serve the keys before it starts.
 enable_stream_keys() {
-  out=$(node_task 1 "malachi.flag enable producer_streams")
-  echo "$out" | grep -q "cluster flag enabled: producer_streams" ||
-    abort_run "the producer_streams flag could not be enabled: $(echo "$out" | tail -2 | tr '\n' ' ')"
+  switch_flag_on producer_streams || abort_run "$FLAG_PROBLEM"
   echo "the stream keys are on"
+}
+
+# Switches verbatim_replication on through node 1 and waits until every node sees it. Each node learns of a
+# flag on its own next refresh, up to half a minute later, and until then it pushes and copies records: traffic
+# that started earlier would certify a mix nobody can name. With VERBATIM_REPLICATION=0 it leaves the flag off
+# and the drill certifies the shape every release knows. Either way the result records which one it was, in
+# `details`; a drill that writes `details` of its own takes it from VERBATIM_MODE (null until this ran). Returns 1
+# with the reason in FLAG_PROBLEM.
+VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-1}"
+VERBATIM_MODE=null
+enable_verbatim_replication() {
+  case "$VERBATIM_REPLICATION" in
+    0)
+      VERBATIM_MODE=false
+      CHAOS_DETAILS='{"verbatim_replication":false}'
+      echo "verbatim replication stays off (VERBATIM_REPLICATION=0)"
+      return 0 ;;
+    1) ;;
+    *) FLAG_PROBLEM="VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'"; return 1 ;;
+  esac
+  switch_flag_on verbatim_replication || return 1
+  FLAG_PROBLEM=$(cluster_await_flag malachi-cluster verbatim_replication) || return 1
+  VERBATIM_MODE=true
+  CHAOS_DETAILS='{"verbatim_replication":true}'
+  echo "verbatim replication is on, and every node sees it"
 }
 
 # Re-sharding is lease-gated and the lease is elected, so an operator has to issue it on the node that

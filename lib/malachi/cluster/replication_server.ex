@@ -95,15 +95,25 @@ defmodule Malachi.Cluster.ReplicationServer do
   cast or info message is counted and dropped, and an unknown call is answered `{:error, :unknown_call}`
   (see `Malachi.UnexpectedMessage`). Dropping a push does not ack it, so the batch it carried waits for
   the replication timeout on the primary; keeping a new shape from being sent before every replica
-  understands it is not this server's job.
+  understands it is not this server's job: the push that carries frames is sent only once the cluster flag
+  `:verbatim_replication` is on, which takes every node listed in `MALACHI_LOG_NODES` advertising it.
 
   A caller that asks a newer question of an older server can fall back on that answer instead. The sealed-copy
   integrity probe does: an older replica answers `stored_bytes_of/4` with `{:error, :unknown_call}`, and
   `Malachi.Cluster.SelfHealing` asks it one segment at a time with `stored_bytes/3`, as every release before
   the batched call did.
+
+  ## The two pushes
+
+  With the cluster flag `:verbatim_replication` off, a push carries the records and each follower encodes them
+  again. With it on, a push carries the frames the primary wrote (`t:Malachi.Log.FrameRun.run/0`), and a follower
+  verifies them and writes the same bytes. A run that does not verify is refused with `{:error, :bad_frames}`,
+  nothing of it is written, the copy stays in service, and the follower catches up from the primary.
   """
 
   use GenServer
+
+  import Malachi.Log.FrameRun, only: [is_run: 1]
 
   require Logger
   require OpenTelemetry.Tracer, as: Tracer
@@ -112,6 +122,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Log
+  alias Malachi.Log.FrameRun
+  alias Malachi.Log.Frames
   alias Malachi.Storage.Directory
   alias Malachi.Storage.FormatMarker
   alias Malachi.Storage.Layout
@@ -126,6 +138,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   # Group-commit time trigger under replication (NorthGuard fsyncs every 10ms / 20k records / 10MB; the
   # count and size triggers already live in the store, this is the time one).
   @default_gc_interval_ms 10
+  # How much of a segment one `read_frames/5` reads, unless one frame is larger. Each one is read and verified
+  # inside this server, which serves nothing else meanwhile.
+  @read_frames_bytes 262_144
 
   @typep reply_target :: {:call, GenServer.from()} | {:notify, pid(), term()}
   @typep batch :: %{
@@ -152,6 +167,7 @@ defmodule Malachi.Cluster.ReplicationServer do
            group_commit: boolean(),
            gc_interval: pos_integer(),
            gc_timer: reference() | nil,
+           verbatim: (-> boolean()),
            pending_acks: %{{term(), term()} => non_neg_integer()},
            failed: %{term() => term()},
            lost_unflushed: %{term() => term()},
@@ -170,6 +186,8 @@ defmodule Malachi.Cluster.ReplicationServer do
     * `:group_commit` - coalesce fsyncs under replication (NorthGuard: fsync on every replica by
       time/count/size triggers, before the produce ack). Default false (fsync per batch).
     * `:group_commit_interval_ms` - the time trigger for that coalescing (default 10).
+    * `:verbatim` - a function that says whether pushes, and the catch-up a push triggers, carry the frames the
+      primary wrote, byte for byte, rather than the records. Asked once per push and once per catch-up. Defaults to the cluster flag `:verbatim_replication`.
     * `:min_heap_size` - the server process's minimum heap, in words. Defaults to the `:malachi`
       application's `:replication_min_heap_size`, and to 0 (the VM's own default) when that is unset.
     * any remaining options are forwarded to each segment's `Malachi.Log`.
@@ -313,6 +331,21 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   @doc """
+  Reads committed frames of `segment_id` as this server stores them, whole ones from `offset` and none past
+  `to_offset`, about #{div(@read_frames_bytes, 1024)} KiB at a time and always at least one: the answers of
+  `c:Malachi.Storage.SegmentStore.read_frames/4`. This is how another replica copies the segment byte for byte;
+  consumers use `read/5`. A gap or damage is only reported: it never takes the copy out of service, since this
+  server cannot tell whether the segment still has a better one.
+  """
+  @spec read_frames(term(), term(), non_neg_integer(), non_neg_integer(), timeout()) ::
+          {:ok, FrameRun.run()} | :eof | {:inside, non_neg_integer()} | {:error, term()}
+  def read_frames(ref, segment_id, offset, to_offset, timeout \\ 5_000) do
+    GenServer.call(ref, {:read_frames, segment_id, offset, to_offset}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
   Deletes `segment_id`'s stored data from this server (used by retention once the control plane has
   dropped the segment). Idempotent. Deleting an unknown or already-removed segment is `:ok`, and it
   also clears any on-disk files left after a restart when the log was not reopened.
@@ -387,6 +420,19 @@ defmodule Malachi.Cluster.ReplicationServer do
           {:ok, non_neg_integer()} | {:error, :out_of_sync | :unreachable | {:storage, term()}}
   def follow(ref, segment_id, expected_first, records, format \\ :record) do
     GenServer.call(ref, with_format({:follow, segment_id, expected_first, records}, format, []))
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
+  Like `follow/5`, for frames: writes `run` byte for byte once everything it claims verifies, and only when it
+  starts exactly at this replica's end. A run that does not verify answers `{:error, :bad_frames}`, with nothing
+  written and the copy still in service. A fenced copy takes it, as it takes `follow/5`, because repair must be
+  able to fill one; the caller bounds what it copies by the sealed end.
+  """
+  @spec follow_frames(term(), term(), FrameRun.run(), timeout()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def follow_frames(ref, segment_id, run, timeout \\ 5_000) do
+    GenServer.call(ref, {:follow_frames, segment_id, run}, timeout)
   catch
     :exit, _reason -> {:error, :unreachable}
   end
@@ -680,6 +726,7 @@ defmodule Malachi.Cluster.ReplicationServer do
           :replication_window,
           :group_commit,
           :group_commit_interval_ms,
+          :verbatim,
           :min_heap_size,
           :format_marker_dir
         ]),
@@ -705,6 +752,9 @@ defmodule Malachi.Cluster.ReplicationServer do
       group_commit: Keyword.get(opts, :group_commit, false),
       gc_interval: Keyword.get(opts, :group_commit_interval_ms, @default_gc_interval_ms),
       gc_timer: nil,
+      # A server sends the new push only when this says so, and applies both shapes always, so the flag can be
+      # seen by one node before another.
+      verbatim: Keyword.get(opts, :verbatim, &Catchup.verbatim?/0),
       pending_acks: %{},
       # The failure latch (see "Storage failures"): segment => the reason its copy failed here.
       failed: %{},
@@ -842,33 +892,34 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
-  def handle_call({:read, segment_id, offset, max_records}, _from, state) do
-    cond do
-      Map.has_key?(state.failed, segment_id) ->
-        {:reply, storage_error(state, segment_id), state}
+  # A refusal decided before the segment is opened, for the reason given at `:replica_append_frames`.
+  def handle_call({:follow_frames, segment_id, run}, _from, state) when is_run(run) do
+    with :ok <- magic_agrees(run),
+         {:ok, state, %Log{next_offset: next_offset} = log} when next_offset == run.first <-
+           open_segment(state, segment_id, run.first, run.format),
+         {:ok, state, _first, last} <- write_payload(state, segment_id, log, {:frames, run}, :durable) do
+      {:reply, {:ok, last}, state}
+    else
+      {:bad_frames, reason} ->
+        warn_bad_frames(segment_id, run, reason)
+        {:reply, {:error, :bad_frames}, state}
 
-      Map.has_key?(state.logs, segment_id) ->
-        read_open(state, segment_id, offset, max_records)
+      {:ok, state, _log_at_another_offset} ->
+        {:reply, {:error, :out_of_sync}, state}
 
-      # Cold read: a restarted server holds durable segments nothing has opened yet, and only the
-      # append path used to open them, so every pre-restart record answered :eof until some write
-      # happened to touch its segment (the storage-chaos harness read 0 of 4592 acked records off
-      # a fully healthy cluster this way). Recover from disk when files exist; reading a segment
-      # this server never stored stays :eof and must not create an empty log as a side effect. A directory
-      # that cannot be listed is not an empty one: it falls through to the open, which refuses the read with
-      # an error and does not latch the copy.
-      Log.segment_offsets(segment_directory(state.directory, segment_id)) == {:ok, []} ->
-        {:reply, :eof, state}
-
-      true ->
-        # The base offset opt only seats an EMPTY log; with files present recover derives the
-        # true offsets from them, so 0 here is inert.
-        case open_segment(state, segment_id, 0) do
-          {:ok, state, _log} -> read_open(state, segment_id, offset, max_records)
-          {:error, reason, state} -> {:reply, {:error, reason}, state}
-        end
+      {:error, reason, state} ->
+        {:reply, {:error, reason}, state}
     end
   end
+
+  def handle_call({:follow_frames, _segment_id, _not_a_run}, _from, state), do: {:reply, {:error, :bad_frames}, state}
+
+  def handle_call({:read, segment_id, offset, max_records}, _from, state),
+    do: read_segment(state, segment_id, &Log.read(&1, offset, max_records))
+
+  def handle_call({:read_frames, segment_id, offset, to_offset}, _from, state)
+      when is_integer(offset) and is_integer(to_offset),
+      do: read_segment(state, segment_id, &Log.read_frames(&1, offset, to_offset, @read_frames_bytes))
 
   def handle_call({:fail_copy, segment_id, reason}, _from, state) do
     {:reply, :ok, fail_segment(state, segment_id, reason)}
@@ -1103,9 +1154,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   # format, so the follower creates the segment with the frames the control plane registered. A batch segment
   # needs its vnode at machine version 10 (`Malachi.Metadata`), which every member OF THAT VNODE must support.
   # That is not every broker: a segment's replicas are placed over all of them, so a broker on an older release
-  # outside the vnode can be one, and it would drop this push. Nothing here prevents that: until the cluster
-  # flag of #207 turns the format on only when every member advertises it, `MALACHI_SEGMENT_FORMAT=batch` must
-  # be set only on a cluster whose every node runs this release.
+  # outside the vnode can be one, and it would drop this push. Nothing here prevents that, so
+  # `MALACHI_SEGMENT_FORMAT=batch` must be set only on a cluster whose every node runs a release that has it.
   def handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source}, state),
     do: handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source, :record}, state)
 
@@ -1120,7 +1170,28 @@ defmodule Malachi.Cluster.ReplicationServer do
         {:noreply, state}
 
       {:ok, state, log} ->
-        follow_push(state, log, {segment_id, base, expected_first, records, source})
+        # A list of records that starts below this copy's end is taken as held, whatever its length: it is what
+        # every release has answered, and a catch-up copies whole batches, so it stops where a push ends.
+        push = %{segment_id: segment_id, base: base, first: expected_first, held_past: expected_first, source: source}
+        follow_push(state, log, push, {:records, records})
+    end
+  end
+
+  # The push that carries frames. Its magic is compared with the format it names before the segment is opened,
+  # because opening is what creates a copy in a format, or fails one that holds the other.
+  def handle_cast({:replica_append_frames, segment_id, base, run, _committed, source}, state)
+      when is_integer(base) and base >= 0 and is_run(run) do
+    with :ok <- magic_agrees(run),
+         {:ok, state, log} <- open_segment(state, segment_id, base, run.format) do
+      push = %{segment_id: segment_id, base: base, first: run.first, held_past: run.last, source: source}
+      follow_push(state, log, push, {:frames, run})
+    else
+      {:bad_frames, reason} ->
+        {:noreply, refuse_push(state, segment_id, base, source, run, reason)}
+
+      {:error, reason, state} ->
+        GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:error, reason}})
+        {:noreply, state}
     end
   end
 
@@ -1147,7 +1218,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   def handle_cast(message, state), do: {:noreply, drop_unexpected(state, :cast, message)}
 
   # The follower side of one pipelined push, once its log is open.
-  defp follow_push(state, log, {segment_id, base, expected_first, records, source}) do
+  defp follow_push(state, log, %{segment_id: segment_id, source: source} = push, payload) do
     cond do
       # Fenced here: ack an ERROR rather than stay silent, so the primary simply does not count this
       # replica toward the quorum instead of waiting out the follow timeout for an ack that can never
@@ -1156,48 +1227,71 @@ defmodule Malachi.Cluster.ReplicationServer do
         GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:error, :sealed}})
         {:noreply, state}
 
-      log.next_offset == expected_first and state.group_commit ->
+      log.next_offset == push.first ->
         # Group commit on the follower: buffer the append and defer the durable ack to the next flush
         # tick, so one fsync (and one cumulative ack per primary) covers every batch since the last.
-        case write_records(state, segment_id, log, records, :buffered) do
+        durability = if state.group_commit, do: :buffered, else: :durable
+
+        case write_payload(state, segment_id, log, payload, durability) do
           {:ok, state, _first, last} ->
-            state = %{state | pending_acks: Map.put(state.pending_acks, {segment_id, source}, last)}
-            {:noreply, ensure_gc_timer(state)}
+            {:noreply, ack_held(state, segment_id, source, last)}
+
+          {:bad_frames, reason} ->
+            {:noreply, refuse_push(state, segment_id, push.base, source, elem(payload, 1), reason)}
 
           {:error, reason, state} ->
             GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:error, reason}})
             {:noreply, state}
         end
 
-      log.next_offset == expected_first ->
-        case write_records(state, segment_id, log, records, :durable) do
-          {:ok, state, _first, last} ->
-            GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:ok, last}})
-            {:noreply, state}
-
-          {:error, reason, state} ->
-            GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:error, reason}})
-            {:noreply, state}
-        end
-
-      log.next_offset > expected_first ->
+      log.next_offset > push.held_past ->
         # Already have this batch (a background catch-up overtook the push stream). Under group commit
         # recent buffered records may not be durable yet, so defer the cumulative ack to the flush;
         # otherwise the durable end is an honest immediate ack.
-        if state.group_commit do
-          state = %{state | pending_acks: Map.put(state.pending_acks, {segment_id, source}, log.next_offset - 1)}
-          {:noreply, ensure_gc_timer(state)}
-        else
-          GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:ok, log.next_offset - 1}})
-          {:noreply, state}
-        end
+        {:noreply, ack_held(state, segment_id, source, log.next_offset - 1)}
 
       true ->
-        # Behind (a new replica from base, or missed batches): nack and pull from the primary in the
-        # background; this batch commits via the up-to-date replicas and we rejoin on a later one.
+        # Behind (a new replica from base, or missed batches), or holding part of a run of frames, which is
+        # never cut to fit: nack and pull from the primary in the background; this batch commits via the
+        # up-to-date replicas and we rejoin on a later one.
         GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:error, :out_of_sync}})
-        {:noreply, trigger_catchup(state, segment_id, base, source)}
+        {:noreply, trigger_catchup(state, segment_id, push.base, source)}
     end
+  end
+
+  # Acks the source up to `last`, now or, under group commit, once the next flush makes it durable.
+  defp ack_held(%{group_commit: true} = state, segment_id, source, last),
+    do: ensure_gc_timer(%{state | pending_acks: Map.put(state.pending_acks, {segment_id, source}, last)})
+
+  defp ack_held(state, segment_id, source, last) do
+    GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:ok, last}})
+    state
+  end
+
+  # A push whose frames do not verify says nothing about this copy, which stays in service: the source is told,
+  # and the records are pulled from it. Not into a fenced copy, whose end is decided, nor into one that is not
+  # open, since a run that cannot be trusted must not be what creates a copy: the next push does both.
+  defp refuse_push(state, segment_id, base, source, run, reason) do
+    warn_bad_frames(segment_id, run, reason)
+    GenServer.cast(source, {:replica_ack, segment_id, state.ref, {:error, :bad_frames}})
+
+    case Map.fetch(state.logs, segment_id) do
+      {:ok, log} -> if Log.sealed?(log), do: state, else: trigger_catchup(state, segment_id, base, source)
+      :error -> state
+    end
+  end
+
+  defp magic_agrees(run), do: if(Frames.detect(run.bytes) == run.format, do: :ok, else: {:bad_frames, :bad_magic})
+
+  defp warn_bad_frames(segment_id, run, reason) do
+    Logger.warning(
+      I18n.t(:replication_frames_refused,
+        segment_id: inspect(segment_id),
+        first: run.first,
+        last: run.last,
+        reason: inspect(reason)
+      )
+    )
   end
 
   # The group-commit flush tick: one fsync per replica covers every batch buffered since the last tick.
@@ -1311,8 +1405,10 @@ defmodule Malachi.Cluster.ReplicationServer do
   # Per-batch durability: append + fsync locally, self-ack, push. The original semantics.
   defp do_replicate_durable(state, reply_target, segment_id, replica_set, followers, base_offset, {records, format}) do
     with {:ok, state, log} <- open_segment(state, segment_id, base_offset, format),
-         {:ok, state, first, last} <- write_records(state, segment_id, log, records, :durable) do
-      commit_local(state, reply_target, {segment_id, replica_set, followers, base_offset, records, format}, first, last)
+         framed = FrameRun.build(format, records, log.next_offset),
+         {:ok, state, first, last} <- write_frames(state, segment_id, log, format, framed, :durable) do
+      batch = {records, format, framed}
+      commit_local(state, reply_target, {segment_id, replica_set, followers, base_offset, batch}, first, last)
     else
       {:error, reason, state} -> {:done, {:error, reason}, state}
     end
@@ -1320,24 +1416,17 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   # The primary's own copy of the batch is durable: self-ack it and either reply (no followers) or park
   # the caller and push to the followers.
-  defp commit_local(
-         state,
-         reply_target,
-         {segment_id, replica_set, followers, base_offset, records, format},
-         first,
-         last
-       ) do
+  defp commit_local(state, reply_target, {segment_id, replica_set, followers, base_offset, batch}, first, last) do
     tracker = tracker_for(state, segment_id, replica_set)
     {:ok, tracker} = ReplicaTracker.ack(tracker, state.ref, last)
     state = put_in(state.trackers[segment_id], tracker)
 
     if followers == [] do
       reply = if ReplicaTracker.committed?(tracker, last), do: {:ok, last}, else: {:error, :no_quorum}
-      Telemetry.replication_commit(length(records), if(match?({:ok, _}, reply), do: :ok, else: :no_quorum))
+      Telemetry.replication_commit(last - first + 1, if(match?({:ok, _}, reply), do: :ok, else: :no_quorum))
       {:done, reply, state}
     else
-      {:parked,
-       park_and_push(state, reply_target, segment_id, base_offset, {first, last}, followers, {records, format})}
+      {:parked, park_and_push(state, reply_target, segment_id, base_offset, {first, last}, followers, batch)}
     end
   end
 
@@ -1348,12 +1437,13 @@ defmodule Malachi.Cluster.ReplicationServer do
   # durability.
   defp do_replicate_grouped(state, reply_target, segment_id, replica_set, followers, base_offset, {records, format}) do
     with {:ok, state, log} <- open_segment(state, segment_id, base_offset, format),
-         {:ok, state, first, last} <- write_records(state, segment_id, log, records, :buffered) do
+         framed = FrameRun.build(format, records, log.next_offset),
+         {:ok, state, first, last} <- write_frames(state, segment_id, log, format, framed, :buffered) do
       # Ensure the tracker exists now, so a follower ack arriving before our first flush still lands.
       state = put_in(state.trackers[segment_id], tracker_for(state, segment_id, replica_set))
 
       state
-      |> park_and_push(reply_target, segment_id, base_offset, {first, last}, followers, {records, format})
+      |> park_and_push(reply_target, segment_id, base_offset, {first, last}, followers, {records, format, framed})
       |> ensure_gc_timer()
       |> then(&{:parked, &1})
     else
@@ -1363,20 +1453,17 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   # Parks the caller's batch and pushes it to the followers (with none it still parks; the batch then
   # resolves once the deferred local durable ack covers it, on the next flush).
-  defp park_and_push(state, reply_target, segment_id, base_offset, {first, last}, followers, {records, format}) do
+  defp park_and_push(state, reply_target, segment_id, base_offset, {first, last}, followers, batch_of) do
     ref = make_ref()
     # The no-quorum timer arms at park time (not push time), so a caller queued behind a full window
     # still gets its reply well before its own call timeout. Its reference travels in the batch so a
     # normal resolution cancels it; otherwise every committed batch would still fire a stale timeout
     # message follow_timeout later, each one walking the inflight list and the pending queue for nothing.
     timer = Process.send_after(self(), {:replicate_timeout, segment_id, ref}, state.follow_timeout)
-    batch = %{ref: ref, reply: reply_target, last: last, count: length(records), timer: timer}
+    batch = %{ref: ref, reply: reply_target, last: last, count: last - first + 1, timer: timer}
 
-    push =
-      {followers,
-       replica_append(segment_id, base_offset, first, records, committed_of(state, segment_id), state.ref, format)}
-
-    park_batch(state, segment_id, batch, push)
+    message = if followers != [], do: push_message(state, segment_id, base_offset, first, batch_of)
+    park_batch(state, segment_id, batch, {followers, message})
   end
 
   # A request for a record segment keeps the shape every release before the batch format sends and answers, so
@@ -1388,6 +1475,15 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   defp build(request, :record, rest), do: List.to_tuple(Tuple.to_list(request) ++ rest)
   defp build(request, format, rest), do: List.to_tuple(Tuple.to_list(request) ++ [format | rest])
+
+  # The bytes to push are joined here, once for every follower, and only when there is one to push to.
+  defp push_message(state, segment_id, base_offset, first, {records, format, framed}) do
+    committed = committed_of(state, segment_id)
+
+    if state.verbatim.(),
+      do: {:replica_append_frames, segment_id, base_offset, FrameRun.new(format, framed), committed, state.ref},
+      else: replica_append(segment_id, base_offset, first, records, committed, state.ref, format)
+  end
 
   # The push a follower applies (see the `:replica_append` handler): the shape every release knows for a record
   # segment, and one that also names the format for a batch segment.
@@ -1524,7 +1620,8 @@ defmodule Malachi.Cluster.ReplicationServer do
     else
       target = state.ref
       format = state.logs |> Map.fetch!(segment_id) |> Log.format() || :record
-      {_pid, monitor_ref} = spawn_monitor(fn -> run_catchup(target, source, segment_id, base, format) end)
+      opts = [format: format, verbatim: state.verbatim.()]
+      {_pid, monitor_ref} = spawn_monitor(fn -> run_catchup(target, source, segment_id, base, opts) end)
 
       %{
         state
@@ -1534,12 +1631,12 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
-  defp run_catchup(target, source, segment_id, base, format) do
+  defp run_catchup(target, source, segment_id, base, opts) do
     from = current_end(target, segment_id, base)
     to = current_end(source, segment_id, base)
 
     if to > from do
-      case Catchup.run(target, source, segment_id, from, to, format: format) do
+      case Catchup.run(target, source, segment_id, from, to, opts) do
         {:ok, _offset} ->
           :ok
 
@@ -1997,12 +2094,32 @@ defmodule Malachi.Cluster.ReplicationServer do
   defp storage_answer({:ok, bytes}), do: bytes
   defp storage_answer({:error, reason}), do: {:error, {:storage, reason}}
 
-  # Appends `records` to `segment_id`'s open `log`, either `:durable` (appended and fsynced) or `:buffered`
-  # (appended only, for group commit to make durable later), and records the result in the state.
+  # Writes what a push or a copy brought. Frames from another node are verified first, and only here: the ones this
+  # server built are not checked again.
+  defp write_payload(state, segment_id, log, {:records, records}, durability),
+    do: write_records(state, segment_id, log, records, durability)
+
+  defp write_payload(state, segment_id, log, {:frames, run}, durability) do
+    case FrameRun.check(run) do
+      {:ok, framed} -> write_frames(state, segment_id, log, run.format, framed, durability)
+      {:error, reason} -> {:bad_frames, reason}
+    end
+  end
+
+  # Appends to `segment_id`'s open `log`, either `:durable` (appended and fsynced) or `:buffered` (appended
+  # only, for group commit to make durable later), and records the result in the state.
   @spec write_records(state(), term(), Log.t(), [Malachi.Log.Record.t()], :durable | :buffered) ::
           {:ok, state(), non_neg_integer(), non_neg_integer()} | {:error, term(), state()}
-  defp write_records(state, segment_id, log, records, durability) do
-    case write(log, records, durability) do
+  defp write_records(state, segment_id, log, records, durability),
+    do: write_to(state, segment_id, log, &Log.append(&1, records), durability)
+
+  @spec write_frames(state(), term(), Log.t(), Frames.format(), [FrameRun.framed(), ...], :durable | :buffered) ::
+          {:ok, state(), non_neg_integer(), non_neg_integer()} | {:error, term(), state()}
+  defp write_frames(state, segment_id, log, format, framed, durability),
+    do: write_to(state, segment_id, log, &Log.append_frames(&1, format, framed), durability)
+
+  defp write_to(state, segment_id, log, append, durability) do
+    case write(log, append, durability) do
       {:ok, log, first, last} ->
         {:ok, put_log(state, segment_id, log), first, last}
 
@@ -2015,15 +2132,15 @@ defmodule Malachi.Cluster.ReplicationServer do
   # to close: an append that reaches a segment's next file opens it, and only the appended log holds that
   # descriptor. `Log.append/2` closes a file it opened and then failed to write, so after a failed append
   # the newest log is the one we started with.
-  defp write(log, records, :buffered) do
-    case Log.append(log, records) do
+  defp write(log, append, :buffered) do
+    case append.(log) do
       {:ok, _log, _first, _last} = appended -> appended
       {:error, reason} -> {:error, reason, log}
     end
   end
 
-  defp write(log, records, :durable) do
-    case Log.append(log, records) do
+  defp write(log, append, :durable) do
+    case append.(log) do
       {:ok, appended, first, last} ->
         case Log.sync(appended) do
           {:ok, synced} -> {:ok, synced, first, last}
@@ -2097,12 +2214,44 @@ defmodule Malachi.Cluster.ReplicationServer do
     }
   end
 
+  defp read_segment(state, segment_id, read) do
+    cond do
+      Map.has_key?(state.failed, segment_id) ->
+        {:reply, storage_error(state, segment_id), state}
+
+      Map.has_key?(state.logs, segment_id) ->
+        read_open(state, segment_id, read)
+
+      # Cold read: a restarted server holds durable segments nothing has opened yet, and only the
+      # append path used to open them, so every pre-restart record answered :eof until some write
+      # happened to touch its segment (the storage-chaos harness read 0 of 4592 acked records off
+      # a fully healthy cluster this way). Recover from disk when files exist; reading a segment
+      # this server never stored stays :eof and must not create an empty log as a side effect. A directory
+      # that cannot be listed is not an empty one: it falls through to the open, which refuses the read with
+      # an error and does not latch the copy.
+      Log.segment_offsets(segment_directory(state.directory, segment_id)) == {:ok, []} ->
+        {:reply, :eof, state}
+
+      true ->
+        # The base offset opt only seats an EMPTY log; with files present recover derives the
+        # true offsets from them, so 0 here is inert.
+        case open_segment(state, segment_id, 0) do
+          {:ok, state, _log} -> read_open(state, segment_id, read)
+          {:error, reason, state} -> {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
   # Reads from a segment whose log is open. `:out_of_range` is the log's own answer for an offset below
-  # its start (`Malachi.Log.read/3`), not a failure; any other error is the copy failing to be read.
-  defp read_open(state, segment_id, offset, max_records) do
-    case Log.read(Map.fetch!(state.logs, segment_id), offset, max_records) do
+  # its start (`Malachi.Log.read/3`), not a failure, and frames that stop at a gap or damage are only reported
+  # (`read_frames/5`); any other error is the copy failing to be read.
+  defp read_open(state, segment_id, read) do
+    case read.(Map.fetch!(state.logs, segment_id)) do
       {:error, :out_of_range} = out_of_range ->
         {:reply, out_of_range, state}
+
+      {:error, {reason, _offset, _what}} = found when reason in [:damaged, :offset_gap] ->
+        {:reply, found, state}
 
       {:error, reason} ->
         {:reply, {:error, {:storage, reason}}, fail_segment(state, segment_id, reason)}

@@ -52,6 +52,9 @@
 #      pinned where it is decided, in test/malachi/storage/elixir_store_test.exs. Run with
 #      STORAGE_CHAOS_NEGATIVE_CONTROL=1 to prove this invariant still fails on a diverged copy.
 #
+# Both phases run with verbatim replication on, so the repairs above copy frames; VERBATIM_REPLICATION=0 leaves
+# it off, and they copy records. Invariant 4 compares records either way: it does not show that bytes match.
+#
 # Usage: scripts/docker-storage-chaos.sh
 set -uo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
@@ -258,6 +261,7 @@ keep_copies_evidence() {
 
 build_images
 start_cluster
+enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
 start_checker "$CHECKER_WINDOW_S" phase1
 sleep 25
 
@@ -407,6 +411,7 @@ COMPOSE="$COMPOSE -f docker-compose.storage-full.yml"
 say "phase 2: a fresh cluster whose $FULL_NODE has a small log volume"
 rm -f "$WORK/acked.log"
 start_cluster
+enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
 start_checker "$FULL_WINDOW_S" phase2
 sleep 25
 

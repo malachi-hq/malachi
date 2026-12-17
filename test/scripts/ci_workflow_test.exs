@@ -346,7 +346,7 @@ defmodule Malachi.CiWorkflowTest do
     test "the benchmark A/B baseline is an input defaulting to main, never main by name" do
       text = File.read!(WorkflowText.path("benchmark.yml"))
       refute text =~ ~r/^\s+ref: main$/m
-      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 2
+      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 3
 
       assert text =~
                ~r/^      baseline_ref:\n        description: [^\n]+\n        type: string\n        default: 'main'$/m
