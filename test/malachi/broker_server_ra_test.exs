@@ -1439,33 +1439,56 @@ defmodule Malachi.BrokerServerRaTest do
              ]
   end
 
+  defp slowed(read, delay_ms) do
+    fn ->
+      result = read.()
+      Process.sleep(delay_ms)
+      result
+    end
+  end
+
   test "a backlog view is as old as the last read of its vnode that answered" do
     vnode = :"bs_view_age_#{System.unique_integer([:positive])}"
     on_exit(fn -> MetadataServer.delete(vnode) end)
-    {:ok, _server_id} = MetadataServer.start(vnode, [node()])
 
     {:ok, broker} =
       BrokerServer.start_link("unused",
         brokers: [start_replication()],
         metadata_vnodes: [{vnode, 0, [node()]}],
         bootstrap_orchestrator: fn -> false end,
-        brokers_refresh_interval: 3_600_000
+        brokers_refresh_interval: 3_600_000,
+        reconcile_read_timeout: 5_000
       )
 
     on_exit(fn -> stop_quietly(broker) end)
-    {:ok, _root} = BrokerServer.create_topic(broker, "events", 4)
-    :ok = BrokerServer.bind_topic_policy(broker, "events", "p")
 
     age = fn ->
       [%{topic: "events", age_ms: age}] = BrokerServer.backlog_views(broker, %{"p" => ["g"]})
       age
     end
 
+    # the boot could not read the vnode, so nobody knows how old what this broker holds is
+    assert BrokerServer.backlog_views(broker, %{"p" => ["g"]}) == []
+
+    {:ok, _server_id} = MetadataServer.start(vnode, [node()])
+    {:ok, _root} = BrokerServer.create_topic(broker, "events", 4)
+    :ok = BrokerServer.bind_topic_policy(broker, "events", "p")
+    assert BrokerServer.backlog_views(broker, %{"p" => ["g"]}) == []
+
     :ok = BrokerServer.reconcile_now(broker)
     Process.sleep(300)
     assert age.() >= 300
+    started = System.monotonic_time(:millisecond)
     :ok = BrokerServer.reconcile_now(broker)
-    assert age.() < 300
+    assert age.() <= System.monotonic_time(:millisecond) - started
+
+    # a read that takes long leaves a view as old as its start, not as its answer
+    slow_refresh = fn state -> update_in(state.metadata_refresh, &slowed(&1, 300)) end
+    quick = :sys.get_state(broker).metadata_refresh
+    :sys.replace_state(broker, slow_refresh)
+    :ok = BrokerServer.reconcile_now(broker)
+    assert age.() >= 300
+    :sys.replace_state(broker, &%{&1 | metadata_refresh: quick})
 
     # the view stays after the vnode goes silent, and a refresh that cannot read it does not make it young
     MetadataServer.delete(vnode)
