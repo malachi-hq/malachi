@@ -136,7 +136,7 @@ This section is the vocabulary. Every interface uses these nouns, in these words
 | `name` | string | Matches `~r/\A[A-Za-z0-9._-]+\z/`; becomes a directory path segment |
 | `keyspace_size` | positive integer | `2^bits`, bits in 1..32. Today always 256, because `LogApi` forces 8 bits whatever a `create_topic` asks for (`log_api.ex:15,20`) |
 | `state` | `active` or `sealed` | |
-| `next_range_seq` | integer | The per topic range id counter. It starts at 0, or above every number a deleted topic of the vnode used, so a topic's first range is not always 0 |
+| `next_range_seq` | integer | The number the topic's next range takes. The first range takes 0, or the first number above every one a deleted topic of the vnode used, so it is not always 0, and this is one past it from the create on |
 | `policy` | policy name or nil | Storage policy. Nil means the global policy applies |
 
 SOURCE: `GET /api/v1/topics` (#230), paged by name, carries per topic `name`, `state`, `keyspace_size`,
@@ -605,8 +605,10 @@ ago the group last committed (`last_commit_age_ms`), and for each committed rang
 is behind (`behind`, marked as an estimate) and its `headroom`: `reserved` while no retention rule reaches
 what it has not read, `extended` while a rule does and the pin or a legal hold keeps it (`reason`),
 `unreserved` when the next sweep removes some of it, and `lost`, with whether retention or a purge took it.
-A range with no segment left reads as `reserved` with nothing behind, whether the group had finished it or not:
-the control plane keeps nothing that tells the two apart until another segment opens.
+A range whose segments all expired reads as `reserved` with nothing behind, whether the group had finished it
+or not: the control plane keeps nothing that tells the two apart. The reader's own range reads as `lost` once
+another segment opens in it; a range that split or merged gets no other, so it stays `reserved`. A purge is
+told from the range's logical start, and reads as `lost` with no segment left too.
 GAP: the time lag, which the API returns as `null` because no source holds the timestamp of the oldest unread
 record; the records behind; and the bytes left before the state changes.
 

@@ -13,10 +13,13 @@ defmodule Malachi.Topics do
   range the deleted one had, so a segment, a file on disk, a position token or a checkpoint of the old topic
   names nothing in the new one. It starts with no data, no policy, no legal hold and no group position, and a
   group still connected from before is refused at its old generation and opens again. What is granted by name
-  stays by name: an ACL on the topic's name covers the new topic too.
+  stays by name: an ACL on the topic's name covers the new topic too. This holds for a topic deleted at machine
+  version 14 or later: one an earlier build deleted left its groups' positions behind, and its range numbers
+  are used again.
 
-  Another node answers from its cached view until it next refreshes it (`:brokers_refresh_interval`, 1 s by
-  default), so for that long it can still accept a write for the deleted topic, which goes with that topic.
+  Another node answers from its cached view until it next reads the topic's vnode, which it tries every
+  `:brokers_refresh_interval` (1 s by default), and while the vnode does not answer it keeps the view it has.
+  Until then it can still accept a write for the deleted topic, which goes with that topic.
 
   No wire key, CLI or dashboard route calls this yet: those belong to the console's mutation contract
   (#234). It exists so the delete has one place that audits it.

@@ -24,10 +24,12 @@ defmodule Malachi.Console.GroupsView do
     * `unreserved` - the next retention sweep removes some of it;
     * `lost` - some of it is gone, by retention (`expired`) or by an operator's purge (`purged`).
 
-  The worst of a range's unread segments is the one shown. A range with no segment left at all, an ancestor or
-  the reader's own, is not reported as lost: nothing in the control plane tells one whose records all expired
-  unread from one the group had finished. So a group of a quiet topic that lost everything it had left shows
-  `reserved` and nothing behind until the next segment opens, and `lost` from then on. The active
+  The worst of a range's unread segments is the one shown. A range whose segments all expired is not reported
+  as lost, an ancestor or the reader's own: nothing in the control plane tells one whose records expired unread
+  from one the group had finished. So a group of a quiet topic that lost everything it had left shows
+  `reserved` and nothing behind. Its own range shows `lost` once the next segment opens there; an ancestor never
+  gets another, so a loss in one that emptied is never shown. A purge is told apart from the range's logical
+  start, so it shows as `lost` with no segment left too. The active
   segment counts in neither, since its size is not known until it seals. The time lag is not served
   (`null`): it takes the timestamp of the oldest unread record, which the control plane does not hold (a GAP in
   section 6.5).

@@ -131,8 +131,9 @@ defmodule Malachi.Telemetry do
       `max_pin_bytes`. A segment two groups keep counts for both. Emitted and replaced as `:held` is.
     * `[:malachi, :retention, :pin_override]`. `%{segments}` / `%{topic, cap}` - a sweep deleted segments a
       listed group has not read, because the pin reached its `cap`: `:age` (`max_pin_age_ms`) or `:bytes`
-      (`max_pin_bytes`). A segment whose delete was refused is not counted until it lands. Nothing is emitted
-      for a topic whose caps released nothing unread.
+      (`max_pin_bytes`). A segment counts when its delete is confirmed: not while it is refused, and
+      not when the answer was lost, even if the delete landed. Nothing is emitted for a topic whose caps
+      released nothing unread.
     * `[:malachi, :backlog, :measured]`. `%{topics}` / `%{backlogs}` - a pass of this node's backlog quota
       worker: `backlogs` maps every topic under a quota to the sealed `bytes` its slowest counted group has
       not read, the `limit`, and that `group`. Each pass replaces the one before. Every node emits its own,

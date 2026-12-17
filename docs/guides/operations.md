@@ -407,8 +407,9 @@ from the latest completed sweep of the same node:
   is over four fifths of the cap.
 - **`malachi_retention_pin_overrides_total{topic,cap}`**: segments released although a listed group had not
   read them, because the pin reached `max_pin_age_ms` (`cap="age"`) or `max_pin_bytes` (`cap="bytes"`).
-  Any increase is unread data deleted by the caps the policy set: a segment counts once its delete lands,
-  not while the control plane refuses it.
+  Any increase is unread data deleted by the caps the policy set: a segment counts when the control
+  plane confirms its delete, not while it refuses it. A delete whose answer was lost, a timeout that committed
+  all the same, is not counted here: it is in `malachi_retention_expire_failures_total{reply="other"}`.
 
 The backlog quota (`backlog_max_bytes`), measured by **every** node of the same topics, so take the maximum
 across nodes and not the sum:

@@ -159,7 +159,9 @@ Metadata (topics, ranges, segments) lives in a **directory of sharded replicated
   topic: the delete takes the old topic's ranges, segments and consumer group positions, and the vnode
   remembers the highest range number and group epoch any deleted topic used, two numbers that only go up and
   travel with a split. The new topic is numbered above them, so a segment file, a read position or a
-  checkpoint of the old one names nothing in the new one. ACLs are granted by name and apply to both.
+  checkpoint of the old one names nothing in the new one. This holds for a topic deleted at machine version 14
+  or later; one deleted by an earlier build left its groups' positions, and its range numbers are used again.
+  ACLs are granted by name and apply to both.
 
 ```mermaid
 flowchart TB

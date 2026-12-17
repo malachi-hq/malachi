@@ -192,7 +192,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   end
 
   # How many of the segments each cap released this sweep deleted. A refused one is released again by the next
-  # sweep, and counts when its delete lands.
+  # sweep, and counts when its delete is confirmed. One whose answer was lost may have landed, and the next sweep
+  # then no longer sees it, so it never counts here (it is among the sweep's failures).
   defp deleted(overridden, replies) do
     deleted = for {id, :ok} <- replies, into: MapSet.new(), do: id
 
