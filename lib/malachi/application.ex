@@ -184,15 +184,18 @@ defmodule Malachi.Application do
   What answers the console's reads on this node, started whether or not this node serves the console: the
   sampler its costly reads go through (`Malachi.Console.Sampler`, with the tasks each read runs in) and the
   stream hub (`Malachi.Console.StreamHub`). A console on another node asks every alive node for its part
-  (`Malachi.Console.Fanout`), so a node with `MALACHI_CONSOLE_ENABLED=false` still has to answer; neither
-  child does any work while nobody asks.
+  (`Malachi.Console.Fanout`), so a node with `MALACHI_CONSOLE_ENABLED=false` still has to answer. The
+  record search governor (`Malachi.RecordScan.Governor`) is here for the same reason: a search received
+  by another node's console runs its reads on the node that serves the range. None of them does any work
+  while nobody asks.
   """
   @spec console_read_children() :: [Supervisor.child_spec() | {module(), term()} | module()]
   def console_read_children do
     [
       {Task.Supervisor, name: Malachi.Console.SamplerTasks},
       Malachi.Console.Sampler,
-      Malachi.Console.StreamHub
+      Malachi.Console.StreamHub,
+      Malachi.RecordScan.Governor
     ]
   end
 
