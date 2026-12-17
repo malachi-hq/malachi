@@ -29,6 +29,7 @@ what the broker runs, which is off above RF 1 whatever the setting says.
 |---|---|---|---|---|
 | `docker-cluster.sh` | each node's 1g tmpfs | no | off | on at RF 1, off at RF 3 |
 | `docker-cluster.sh` with `REAL_DISK=1` | each node's named volume | yes | 64MB | on at RF 1, off at RF 3 |
+| `verbatim-replication-ab.sh` | each node's 1g tmpfs for produce, its named volume for the backfill | backfill only | off; 64MB for the backfill | off (RF 3) |
 | `docker-compare.sh`, `docker-pipeline.sh`, `docker-shards.sh` (`docker-compose.bench.yml`) | the node's 1g tmpfs | no | off | on |
 | `docker-ratelimit.sh` | each node's 1g tmpfs | no | off | on (RF 1 by default) |
 | `docker-scrub.sh` | each node's named volume | yes | off | on (RF 1 by default) |
@@ -93,6 +94,33 @@ effect lands on one mode every time, on a 4-core runner (servers on cores 1-3, t
 between the modes is claimed only when their min to max ranges do not overlap, and never from a single
 run of either mode; the job summary states which, for rec/s, request p99, and the servers' flush p50
 and p99, and lists any measured case that has no flush latency with the reason.
+
+### verbatim-replication-ab.sh
+
+What the `verbatim_replication` cluster flag changes (see `docs/ARCHITECTURE.md`, "Records or frames"), against the
+release it goes into:
+
+```bash
+benchmark/verbatim-replication-ab.sh <baseline checkout> <output directory>
+```
+
+- **Produce, RF 3, four arms**: the baseline, the baseline again, this checkout with the flag off, and with it on.
+  Each runs both segment formats through `docker-cluster.sh` in every repetition (5 by default), the order of the
+  arms rotating. Data is on tmpfs, so CPU and network decide rather than the fsync. All arms share one load
+  generator image and wait the same time before it starts (`SETTLE_S`); the flag-on arm fails its case unless all
+  three nodes see the flag by then. The payload is `json` only: nothing on this path compresses, so `random` values
+  of the same size would be the same number of bytes.
+- **One push, in bytes**: the external size of the message a primary sends a follower for a batch of 100 records,
+  as records and as frames, taken from a real push.
+- **Backfill, on a real disk** (`verbatim-backfill.sh`, which also runs alone): a 64MB segment copied to a replica
+  as records, as records again, and as frames, with 256 byte and 1 KiB values. The target syncs once per round
+  trip, and a frame copy moves at most 256 KiB per trip where a record copy moves 1000 records, so the number of
+  trips differs with the record size.
+
+The rule was fixed before the first run: a difference is claimed only when the ranges of two arms do not overlap
+and their medians are further apart than those of the two arms that run the same code. It runs on request, as the
+`verbatim_replication_ab` input of the `Performance Benchmarks` workflow, with `baseline_ref` naming the release
+branch.
 
 ## Mechanism investigations
 

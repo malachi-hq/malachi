@@ -269,22 +269,11 @@ roll_node() {
   fi
 }
 
-# Runs an operator mix task inside node $1, targeting that same node. The cluster uses short names, so
-# the task has to run from a VM that is itself short-named with the same cookie; a separate long-named
-# container could not connect to it at all.
-node_task() {
-  idx=$1
-  shift
-  docker exec "malachi-cluster-$idx" sh -c \
-    "cd /app && elixir --sname chaoscli --cookie \"\$MALACHI_COOKIE\" -S mix $* --node malachi@malachi$idx" 2>&1
-}
-
-# Evaluates Elixir expression $2 in a VM beside node $1, short-named with the cluster's cookie.
-node_eval() {
-  docker exec "malachi-cluster-$1" sh -c "cd /app && elixir --sname chaoseval --cookie \"\$MALACHI_COOKIE\" -e '$2'" 2>&1
-}
-
-node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
+# The operator helpers of scripts/cluster_lib.sh on this cluster: node_task <node> <task>, node_eval <node>
+# <expression>, node_atom <node>.
+node_task() { cluster_node_task malachi-cluster "$@"; }
+node_eval() { cluster_node_eval malachi-cluster "$@"; }
+node_atom() { cluster_node_atom "$1"; }
 
 # Polls command $1 (a function name and arguments) until its output is $2, up to $3 tries two seconds apart.
 await_value() {
@@ -300,12 +289,7 @@ await_value() {
 }
 
 # Switches cluster flag $1 on through node 1. Returns 1 when it is refused, with the reason in FLAG_PROBLEM.
-switch_flag_on() {
-  out=$(node_task 1 "malachi.flag enable $1")
-  echo "$out" | grep -q "cluster flag enabled: $1" && return 0
-  FLAG_PROBLEM="the $1 flag could not be enabled: $(echo "$out" | tail -2 | tr '\n' ' ')"
-  return 1
-}
+switch_flag_on() { FLAG_PROBLEM=$(cluster_enable_flag malachi-cluster "$1"); }
 
 # Switches the producer_streams cluster flag on through node 1. A build of this tree serves the stream keys
 # whatever the flag says (it is a retired no-op here); a release that predates that serves them only while
@@ -334,19 +318,9 @@ enable_verbatim_replication() {
     *) FLAG_PROBLEM="VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'"; return 1 ;;
   esac
   switch_flag_on verbatim_replication || return 1
-  for n in 1 2 3; do
-    await_value true 45 flag_seen_by "$n" verbatim_replication || {
-      FLAG_PROBLEM="node $n never saw the verbatim_replication flag (last answer: '$got')"
-      return 1
-    }
-  done
+  FLAG_PROBLEM=$(cluster_await_flag malachi-cluster verbatim_replication) || return 1
   CHAOS_DETAILS='{"verbatim_replication":true}'
   echo "verbatim replication is on, and every node sees it"
-}
-
-# Whether node $1 sees cluster flag $2, asked of the cache its own replication reads: true or false.
-flag_seen_by() {
-  node_eval "$1" "IO.inspect(:rpc.call($(node_atom "$1"), Malachi.Cluster.ClusterFlagsCache, :enabled?, [:$2]))" | tail -1
 }
 
 # Re-sharding is lease-gated and the lease is elected, so an operator has to issue it on the node that

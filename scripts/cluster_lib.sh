@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Generic plumbing for a Docker cluster of Malachi nodes, shared by the chaos drills (scripts/chaos_lib.sh) and
 # the network pentest (scripts/docker-pentest.sh): which containers of a cluster run, waiting for them to report
-# healthy, refusing to start over a cluster someone else runs, and bringing one up fresh.
+# healthy, refusing to start over a cluster someone else runs, bringing one up fresh, running an operator task or
+# an expression beside a node, and switching a cluster flag on until every node sees it.
 #
 # Sourced from the repository root (`. scripts/cluster_lib.sh`). It defines functions and nothing else: no
 # variable, no trap, no scratch directory, no exit. Every function returns a status, and the caller decides
@@ -54,4 +55,55 @@ cluster_fresh_up() {
   shift
   "$@" down -v >/dev/null 2>&1
   "$@" up -d --force-recreate malachi1 malachi2 malachi3 >"$log" 2>&1
+}
+
+# Runs operator mix task $3 (with its arguments) inside node $2 of cluster $1, targeting that same node. The
+# cluster uses short names, so the task has to run from a VM that is itself short-named with the same cookie; a
+# separate long-named container could not connect to it at all.
+cluster_node_task() {
+  local prefix="$1" idx="$2"
+  shift 2
+  docker exec "$prefix-$idx" sh -c \
+    "cd /app && elixir --sname chaoscli --cookie \"\$MALACHI_COOKIE\" -S mix $* --node malachi@malachi$idx" 2>&1
+}
+
+# Evaluates Elixir expression $3 in a VM beside node $2 of cluster $1, short-named with the cluster's cookie. The
+# expression goes between single quotes, so it holds none.
+cluster_node_eval() {
+  docker exec "$1-$2" sh -c "cd /app && elixir --sname chaoseval --cookie \"\$MALACHI_COOKIE\" -e '$3'" 2>&1
+}
+
+# Node $1 as the Elixir expression that names it, for `cluster_node_eval`.
+cluster_node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
+
+# Switches cluster flag $2 on through node 1 of cluster $1. Status 1 when it is refused, the reason printed.
+cluster_enable_flag() {
+  local out
+  out=$(cluster_node_task "$1" 1 "malachi.flag enable $2")
+  echo "$out" | grep -q "cluster flag enabled: $2" && return 0
+  echo "the $2 flag could not be enabled: $(echo "$out" | tail -2 | tr '\n' ' ')"
+  return 1
+}
+
+# Whether node $2 of cluster $1 sees cluster flag $3, asked of the cache its own processes read: true or false.
+cluster_flag_seen() {
+  cluster_node_eval "$1" "$2" \
+    "IO.inspect(:rpc.call($(cluster_node_atom "$2"), Malachi.Cluster.ClusterFlagsCache, :enabled?, [:$3]))" | tail -1
+}
+
+# Waits until each of the three nodes of cluster $1 sees cluster flag $2: a node learns of a flag on its own next
+# refresh, up to half a minute after it was switched on. Polls every 2 seconds, up to $3 times per node (default
+# 45). Status 1 when a node never does, naming it and its last answer.
+cluster_await_flag() {
+  local prefix="$1" flag="$2" polls="${3:-45}" n seen
+  for n in 1 2 3; do
+    seen=""
+    for _ in $(seq 1 "$polls"); do
+      seen=$(cluster_flag_seen "$prefix" "$n" "$flag")
+      [ "$seen" = true ] && continue 2
+      sleep 2
+    done
+    echo "node $n never saw the $flag flag (last answer: '$seen')"
+    return 1
+  done
 }

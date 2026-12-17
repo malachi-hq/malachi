@@ -52,6 +52,15 @@
 #                        "plain tls", for the A/B of what TLS distribution costs replication (#385). Every mode runs
 #                        every RF on fresh clusters, with its own cookie and certificates (scripts/cluster_dist_lib.sh);
 #                        a rotation of the order across repetitions is the caller's, as for REAL_DISK.
+#   MALACHI_SEGMENT_FORMAT  how the nodes frame new segments: record (the default) or batch
+#   NODE_IMAGE           an image already built for the three nodes, instead of building this checkout: the way to
+#                        measure another build with this checkout's load generator
+#   VERBATIM_REPLICATION 1 switches the verbatim_replication cluster flag on and fails the case unless all three
+#                        nodes see it before the generator starts; 0 leaves it off. Either way every case then
+#                        waits SETTLE_S from the moment the cluster is healthy, so the arms of a comparison start
+#                        their generators at the same age. Unset (the default) does neither.
+#   SETTLE_S             that wait in seconds (default 60; a node learns of a flag within about 30)
+#   ARM                  a name for the case, recorded with it
 #   DISK_PREALLOC_BYTES  preallocation in disk mode, 1..67108864 (the broker clamps it to the 64MB
 #                        segment size, and the disk check relies on that bound)
 #   CASE_TIMEOUT         seconds one load generator run may take, setup included (default 300); a run
@@ -101,6 +110,11 @@ REAL_DISK="${REAL_DISK-0}"
 MAX_PREALLOC_BYTES=67108864
 DISK_PREALLOC_BYTES="${DISK_PREALLOC_BYTES:-$MAX_PREALLOC_BYTES}"
 CASE_TIMEOUT="${CASE_TIMEOUT:-300}"
+export MALACHI_SEGMENT_FORMAT="${MALACHI_SEGMENT_FORMAT:-record}"
+NODE_IMAGE="${NODE_IMAGE:-}"
+VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-}"
+SETTLE_S="${SETTLE_S:-60}"
+ARM="${ARM:-}"
 # Seconds one dashboard request inside a node may take, the docker exec included. wget's -T and nc's -w end
 # a request a node stops answering; this ends a docker exec that never returns, which neither of them can.
 SCRAPE_TIMEOUT="${SCRAPE_TIMEOUT:-10}"
@@ -109,7 +123,7 @@ MALACHI_USER="${MALACHI_USER:-admin}"
 MALACHI_PASS="${MALACHI_PASS:-admin123}"
 export SRV_CPUSET="${SRV_CPUSET:-4,5,6,7}" LT_CPUSET="${LT_CPUSET:-0,1,2,3}"
 
-for knob in DUR WARM CONNS BATCH RSIZE TOPICS CASE_TIMEOUT SCRAPE_TIMEOUT DISK_PREALLOC_BYTES; do
+for knob in DUR WARM CONNS BATCH RSIZE TOPICS CASE_TIMEOUT SCRAPE_TIMEOUT SETTLE_S DISK_PREALLOC_BYTES; do
   require_positive "$knob" "${!knob}"
 done
 [ -n "${RFS// /}" ] || usage_error "RFS is empty"
@@ -132,6 +146,14 @@ done
 case "$REAL_DISK" in
   0 | 1) ;;
   *) usage_error "REAL_DISK must be 0 or 1, got '$REAL_DISK'" ;;
+esac
+case "$MALACHI_SEGMENT_FORMAT" in
+  record | batch) ;;
+  *) usage_error "MALACHI_SEGMENT_FORMAT must be record or batch, got '$MALACHI_SEGMENT_FORMAT'" ;;
+esac
+case "$VERBATIM_REPLICATION" in
+  '' | 0 | 1) ;;
+  *) usage_error "VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'" ;;
 esac
 if [ "$DISK_PREALLOC_BYTES" -gt "$MAX_PREALLOC_BYTES" ]; then
   usage_error "DISK_PREALLOC_BYTES must be at most $MAX_PREALLOC_BYTES (the segment size the broker clamps it to), got $DISK_PREALLOC_BYTES"
@@ -170,6 +192,8 @@ WORK="$(mktemp -d)"
 # This run's cookie and distribution certificates (#385), under the repository so the Docker host can mount them.
 # shellcheck source=scripts/cluster_dist_lib.sh
 . scripts/cluster_dist_lib.sh
+# shellcheck source=scripts/cluster_lib.sh
+. scripts/cluster_lib.sh
 mkdir -p tmp/dist || exit 1
 DIST_DIR="$(mktemp -d "$PWD/tmp/dist/run.XXXXXX")" || exit 1
 trap 'rm -rf "$WORK" "$DIST_DIR"' EXIT
@@ -346,7 +370,14 @@ DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}' 2> /dev/null)"
 BACKING="$(describe_docker_root "$DOCKER_ROOT")"
 
 echo "Building images (first run compiles all deps; slow)..."
-$COMPOSE build || { echo "build failed"; exit 1; }
+if [ -n "$NODE_IMAGE" ]; then
+  # The override the upgrade drill gives each node its image with.
+  COMPOSE="$COMPOSE -f docker-compose.upgrade.yml"
+  export UPGRADE_IMAGE_1="$NODE_IMAGE" UPGRADE_IMAGE_2="$NODE_IMAGE" UPGRADE_IMAGE_3="$NODE_IMAGE"
+  $COMPOSE build loadtest || { echo "build failed"; exit 1; }
+else
+  $COMPOSE build || { echo "build failed"; exit 1; }
+fi
 
 # The broker turns group commit off above RF 1 whatever MALACHI_GROUP_COMMIT says
 # (`group_commit_flag and replication_factor == 1` in lib/malachi/broker_server.ex).
@@ -434,6 +465,23 @@ sample_cpu() {
   done
 }
 
+# Switches verbatim replication on when the case asks for it, then waits out what is left of SETTLE_S since $1, the
+# $SECONDS value at which the cluster was healthy. Prints why and returns 1 when the flag was refused, when a node
+# never saw it, or when that took longer than the wait every other arm gets.
+settle() {
+  local spent
+  if [ "$VERBATIM_REPLICATION" = 1 ]; then
+    cluster_enable_flag malachi-cluster verbatim_replication || return 1
+    cluster_await_flag malachi-cluster verbatim_replication || return 1
+  fi
+  spent=$((SECONDS - $1))
+  if [ "$spent" -gt "$SETTLE_S" ]; then
+    echo "switching the flag on took ${spent}s, longer than SETTLE_S=$SETTLE_S; raise it in every arm"
+    return 1
+  fi
+  sleep $((SETTLE_S - spent))
+}
+
 # Appends the case to OUT; a no-op without it.
 record_case() {
   local rf="$1" outcome="$2" loadtest="${3:-null}" du_bytes="${4:-null}" cpu="${5:-}" flush="${6:-null}"
@@ -444,11 +492,13 @@ record_case() {
     --argjson du_bytes "$du_bytes" --argjson nodes "$MOUNTS_JSON" --arg host "$HOST" \
     --arg docker "$DOCKER_DESC" --arg docker_root_backing "$BACKING" --argjson smoke "$SMOKE" \
     --arg mid_window_cpu "$cpu" --argjson loadtest "$loadtest" --argjson flush "$flush" --arg dist "$DIST" \
+    --arg arm "$ARM" --arg segment_format "$MALACHI_SEGMENT_FORMAT" --arg verbatim "$VERBATIM_REPLICATION" \
     '{data_mode: $data_mode, dist: $dist, rf: $rf, regime_label: $regime_label, outcome: $outcome,
       prealloc_bytes: $prealloc_bytes, du_bytes: $du_bytes, nodes: $nodes, host: $host, docker: $docker,
       docker_root_backing: $docker_root_backing, smoke_test: ($smoke == 1),
       mid_window_cpu: (if $mid_window_cpu == "" then null else $mid_window_cpu end), loadtest: $loadtest,
-      flush: $flush}' \
+      flush: $flush, arm: (if $arm == "" then null else $arm end), segment_format: $segment_format,
+      verbatim_replication: (if $verbatim == "" then null else $verbatim == "1" end)}' \
     >> "$OUT"
 }
 
@@ -479,6 +529,8 @@ for rf in $RFS; do
     fail_case "$rf" "unhealthy" "the cluster never reported three healthy nodes"
     continue
   fi
+
+  healthy_at=$SECONDS
 
   # Where each node's data really lives. In disk mode a tmpfs here means the mode did nothing.
   mount_error=""
@@ -512,6 +564,11 @@ for rf in $RFS; do
         "need $needed bytes ($TOPICS topics x RF $rf x $MALACHI_SEGMENT_PREALLOC_BYTES preallocated + 1GB margin), $((free_kb * 1024)) free"
       continue
     fi
+  fi
+
+  if [ -n "$VERBATIM_REPLICATION" ] && ! settle_error="$(settle "$healthy_at")"; then
+    fail_case "$rf" "flag not on" "$settle_error"
+    continue
   fi
 
   flush_login
