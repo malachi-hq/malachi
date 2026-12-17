@@ -77,24 +77,52 @@ defmodule DistBufferSummaryTest do
     assert verdict(ctx, round_of(sizes)) =~ "32768 KB** (32m)"
   end
 
+  test "a larger size that beats it but not the 1 MB arms leaves it the winner", ctx do
+    # 32m has a better p99 than 8m at an overlapping rate, but its rate is clear of A and A2 for the worse
+    a = [{70, 40}, {80, 45}]
+
+    sizes = %{
+      "A" => a,
+      "A2" => a,
+      "base" => a,
+      "128m" => a,
+      "8m" => [{65, 30}, {72, 35}],
+      "32m" => [{60, 20}, {66, 25}]
+    }
+
+    assert verdict(ctx, round_of(sizes)) =~ "8192 KB** (8m)"
+  end
+
   test "faster but with a p99 clear of theirs for the worse is no win, nor is clearing only one of the two", ctx do
     assert verdict(ctx, round_of(%{"8m" => [{90, 40}, {95, 50}]})) =~ "1024 KB**, no size beat it"
+    assert verdict(ctx, round_of(%{"8m" => [{50, 10}, {60, 15}]})) =~ "1024 KB**, no size beat it"
     cases = round_of(%{"A2" => [{75, 20}, {92, 25}], "8m" => [{85, 20}, {95, 25}]})
     assert verdict(ctx, cases) =~ "1024 KB**, no size beat it"
   end
 
   test "without a winner, says whether the load reached the limit at all", ctx do
-    # two arms of two runs, three nodes each, five skipped and one held on every node
-    assert verdict(ctx, round_of()) =~ "refused 72 pushes, so the limit was reached"
+    # two arms of two runs, three nodes each: two suspended, five skipped and one held on every node
+    assert verdict(ctx, round_of()) =~ "suspended 24 sender(s) and refused 72 push(es), so the limit was reached"
 
     quiet = fn keep ->
       for kase <- round_of(), do: update_in(kase["dist_buffer"]["nodes"], &Map.new(&1, fn {n, r} -> {n, keep.(r)} end))
     end
 
-    zero = quiet.(&%{&1 | "pushes_skipped" => 0, "pushes_held" => 0})
-    assert verdict(ctx, zero) =~ "this load did not reach the limit"
-    absent = quiet.(&%{&1 | "pushes_skipped" => nil, "pushes_held" => nil})
-    assert verdict(ctx, absent) =~ "do not count refused pushes"
+    zero = quiet.(&%{&1 | "suspended" => 0, "pushes_skipped" => 0, "pushes_held" => 0})
+    assert verdict(ctx, zero) =~ "suspended no sender and refused no push: **this load did not reach the limit**"
+
+    # a server that does not count refused pushes still answers from its suspended senders, either way
+    no_refusals = &%{&1 | "pushes_skipped" => nil, "pushes_held" => nil}
+    assert verdict(ctx, quiet.(no_refusals)) =~ "The 1 MB arms suspended 24 sender(s), so the limit was reached"
+
+    assert verdict(ctx, quiet.(&(&1 |> no_refusals.() |> Map.put("suspended", 0)))) =~
+             "this load did not reach the limit"
+
+    # and refused pushes alone answer it when no sender was counted
+    assert verdict(ctx, quiet.(&%{&1 | "suspended" => nil})) =~ "The 1 MB arms refused 72 push(es), so the limit"
+
+    absent = quiet.(&(&1 |> no_refusals.() |> Map.put("suspended", nil)))
+    assert verdict(ctx, absent) =~ "counted neither suspended senders nor refused pushes"
   end
 
   test "two 1 MB arms clear of each other make the round invalid, whatever the rest says", ctx do

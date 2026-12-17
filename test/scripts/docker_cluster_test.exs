@@ -118,6 +118,8 @@ defmodule DockerClusterTest do
       assert output =~ "STALL_SECONDS must be under 45 and under DUR (60), got 45"
       assert {output, 2} = run_script(ctx, [{"STALL_SECONDS", "20"}, {"DUR", "20"}])
       assert output =~ "under DUR (20)"
+      assert {output, 2} = run_script(ctx, [{"STALL_SECONDS", "20"}, {"DUR", "30"}, {"RFS", "1 3"}])
+      assert output =~ "STALL_SECONDS freezes one node of three, so it needs RFS=3, got RFS='1 3'"
       assert docker_calls(ctx) == []
     end
 
@@ -443,8 +445,27 @@ defmodule DockerClusterTest do
                run_script(ctx, [{"REAL_DISK", "1"}, {"RFS", "3"}, {"STUB_PREALLOCATED", "3"}, {"OUT", ctx.out}])
 
       assert output =~ "9 preallocated segments (at least 12 expected)"
-      assert output =~ "4 topics x RF 3 is 12 segments, #{12 * @step} bytes with the first step of each"
+      assert output =~ "4 topics x 3 copies is 12 segments, #{12 * @step} bytes with the first step of each"
+      refute output =~ "may be less than one copy received"
       assert [%{"outcome" => "preallocation missing"}] = cases(ctx)
+    end
+
+    test "a small DISK_PREALLOC_BYTES is named as a possible reason", ctx do
+      env = [{"REAL_DISK", "1"}, {"RFS", "1"}, {"STUB_PREALLOCATED", "0"}, {"DISK_PREALLOC_BYTES", "1048576"}]
+      assert {output, 1} = run_script(ctx, env)
+      assert output =~ "(a DISK_PREALLOC_BYTES of 1048576 may be less than one copy received"
+    end
+
+    test "with node 3 frozen, only the two other nodes are counted", ctx do
+      # 4 topics, so the two nodes hold 8 copies with room left; node 3's are not counted
+      stalled = [{"REAL_DISK", "1"}, {"RFS", "3"}, {"STALL_SECONDS", "1"}, {"DUR", "2"}]
+      assert {output, 0} = run_script(ctx, [{"STUB_PREALLOCATED", "4"} | stalled])
+      assert output =~ "8 preallocated segments (at least 8 expected; malachi3, frozen in the window, not counted)"
+      assert output =~ "(at least #{8 * @step} expected)"
+
+      assert {output, 1} = run_script(ctx, [{"STUB_PREALLOCATED", "3"} | stalled])
+      assert output =~ "6 preallocated segments (at least 8 expected; malachi3"
+      assert output =~ "4 topics x 2 copies is 8 segments"
     end
 
     test "when the preallocated segments cannot be counted", ctx do
@@ -799,6 +820,29 @@ defmodule DockerClusterTest do
       assert output =~ "malachi2: suspended 3, pushes skipped 30 held 2, memory 200000KB at the opening"
     end
 
+    test "memory is read from the process of the VM: resident at the opening, then the peak from there", ctx do
+      proc = Path.join(ctx.root, "proc")
+      File.mkdir_p!(proc)
+      File.write!(Path.join(proc, "status"), "Name:\tbeam.smp\nVmHWM:\t  900000 kB\nVmRSS:\t  123456 kB\n")
+      File.write!(Path.join(proc, "clear_refs"), "")
+
+      assert {_output, 0} = run_script(ctx, [{"OUT", ctx.out}, {"STUB_PROC", proc} | @probed])
+      [%{"dist_buffer" => %{"nodes" => nodes}}] = cases(ctx)
+      for {_node, reading} <- nodes, do: assert(%{"rss_open_kb" => 123_456, "rss_peak_kb" => 900_000} = reading)
+      # 5 resets the peak to what is resident now, so the peak read later is the window's alone
+      assert File.read!(Path.join(proc, "clear_refs")) == "5\n"
+
+      # process 1 that is not the VM is no reading, and a case without one fails
+      File.write!(Path.join(proc, "status"), "Name:\ttini\nVmHWM:\t  900000 kB\nVmRSS:\t  123456 kB\n")
+      File.rm!(ctx.out)
+      assert {_output, 1} = run_script(ctx, [{"OUT", ctx.out}, {"STUB_PROC", proc} | @probed])
+
+      [%{"outcome" => "no distribution buffer reading", "dist_buffer" => %{"nodes" => %{"malachi1" => reading}}}] =
+        cases(ctx)
+
+      assert %{"rss_open_kb" => nil, "rss_peak_kb" => nil} = reading
+    end
+
     test "a build that exports none of it is still read through its VM", ctx do
       for file <- ~w(before.prom after.prom), do: drop_metrics(ctx, file)
       assert {output, 0} = run_script(ctx, [{"OUT", ctx.out} | @probed])
@@ -1118,14 +1162,15 @@ defmodule DockerClusterTest do
                   echo "DIST_PROBE {\"busy\":{\"100\":50,\"$(cat "$stubs/opened")\":3,\"99999999999\":7}}"
                 fi
                 exit 0 ;;
-              *clear_refs*" open "*)
-                [ "${STUB_MEMORY:-}" = none ] && exit 1
-                date +%s > "$stubs/opened"
-                echo 200000
-                exit 0 ;;
               *clear_refs*)
+                # The memory reading: the script's own, against the fake process files in STUB_PROC, or canned.
+                if [ "$7" = open ]; then
+                  date +%s > "$stubs/opened"
+                  echo opened >> "$stubs/openings"
+                fi
                 [ "${STUB_MEMORY:-}" = none ] && exit 1
-                echo 250000
+                [ -n "${STUB_PROC:-}" ] && exec sh -c "${5//"/proc/1"/$STUB_PROC}" sh "$7" "$8"
+                if [ "$7" = open ]; then echo 200000; else echo 250000; fi
                 exit 0 ;;
             esac
             # The count of preallocated segments: STUB_PREALLOCATED files on each node, `none` for no answer,
@@ -1178,6 +1223,15 @@ defmodule DockerClusterTest do
           exit 0
         fi
 
+        # A real window lasts seconds, so the three readings that open it are over long before the generator. Here it
+        # lasts no time at all: waiting for them keeps the window from closing in an earlier second than they ran.
+        if [ "${DIST_PROBE:-0}" = 1 ]; then
+          for _ in $(seq 100); do
+            [ "$(wc -l < "$stubs/openings" 2> /dev/null || echo 0)" -ge 3 ] && break
+            "$REAL_SLEEP" 0.05
+          done
+          rm -f "$stubs/openings"
+        fi
         echo "starting the generator"
         case "${STUB_LOADTEST:-json}" in
           json) echo "{\"target_reached\":true,\"records_per_s\":1000,\"batch\":$batch,\"latency_ms\":{\"p50\":1.5,\"p99\":9.5},\"errors\":0,\"dropped\":0,\"overloaded\":0}" ;;

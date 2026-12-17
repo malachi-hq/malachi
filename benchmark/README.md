@@ -98,23 +98,28 @@ and p99, and lists any measured case that has no flush latency with the reason.
 ### dist-buffer.sh
 
 Chooses the default of `MALACHI_DIST_BUF_BUSY_LIMIT_KB`, through `docker-cluster.sh` at RF 3 on a real disk
-with TLS distribution. Every case is a fresh cluster that acknowledges one million 256-byte records after
-the warmup (`RECORDS`); a case that does not reach them within `DUR` fails.
+with TLS distribution. Every case is a fresh cluster. In `SCENARIO=select`, the default, each one acknowledges one
+million 256-byte records after the warmup (`RECORDS`), and a case that does not reach them within `DUR` fails.
+`SCENARIO=stalled` measures a fixed window instead, and takes neither.
 
 - **Arms.** `A` and `A2` both run 1 MB, so their distance is what the runner does on its own; `8m`, `32m`
   and `128m`; and `base`, the server of the commit the branch departs from, at 1 MB. The order moves one
   place per repetition.
 - **The rule** is at the top of `benchmark/dist-buffer-summary.jq` and was written before the first run:
   the smallest size whose range clears both 1 MB arms, in rec/s or in p99, without being clear of either
-  for the worse in the other. Without one the default is 1 MB, and the summary says from the refused
-  pushes whether the load reached the limit at all.
+  for the worse in the other, unless a larger size clears them the same way and beats it too. Without one the
+  default is 1 MB, and the summary says whether the load reached the limit at all: from the senders the VM
+  suspended on the 1 MB arms, and from the pushes replication refused when the server counts them.
 - **What is read on each node** (`DIST_PROBE=1`): the limit its VM applies, checked before the load; the
   processes the VM suspended during the window, counted on a trace session of its own so the node's
-  system monitor is left alone; the pushes replication had refused; and the VM's resident memory when the
+  system monitor is left alone; the pushes replication had refused, on a server that counts them; and the VM's
+  resident memory when the
   window opened and at its peak. Resident memory does not count page cache, which the container's own
   figure does.
 - **`SCENARIO=stalled`** freezes node 3 for 40 seconds of a 55-second window at the limit in force, beside
-  runs without the freeze, and reports the memory the two other nodes grew by.
+  runs without the freeze, and reports the memory the two other nodes grew by. It runs at RF 3 only, and its
+  disk check counts the two other nodes alone: the cluster seals the segments node 3 led and opens their
+  successors elsewhere, so node 3 may hold no copy with room left.
 
 ```bash
 gh workflow run benchmark.yml --ref <branch> -f dist_buffer=select -f dist_buffer_base=<target branch>

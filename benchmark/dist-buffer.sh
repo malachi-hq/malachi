@@ -10,7 +10,8 @@
 #   a peer that stopped reading costs the others in memory. benchmark/dist-buffer-stalled.jq prints it.
 #
 # Knobs (env): REPS (5), BASE_REF (select only: main, or the release branch this one targets), OUT (required, JSON
-#   lines, appended), RECORDS (1000000), and the ones of docker-cluster.sh that size the load.
+#   lines, appended), RECORDS (select only: 1000000), and the ones of docker-cluster.sh that size the load. A stalled
+#   case runs a fixed 55s window, whatever RECORDS and DUR say.
 # Usage: BASE_REF=origin/release/vX.Y.Z OUT=cases.jsonl benchmark/dist-buffer.sh
 set -uo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1

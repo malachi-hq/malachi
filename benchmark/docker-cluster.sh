@@ -54,7 +54,8 @@
 #                        every RF on fresh clusters, with its own cookie and certificates (scripts/cluster_dist_lib.sh);
 #                        a rotation of the order across repetitions is the caller's, as for REAL_DISK.
 #   DISK_PREALLOC_BYTES  preallocation in disk mode, 1..67108864 (the broker clamps it to the 64MB
-#                        segment size, and the disk check relies on that bound)
+#                        segment size, and the disk check relies on that bound). The check looks for room still
+#                        unwritten at the end of every copy, so a value below what one copy receives in a case fails it
 #   CASE_TIMEOUT         seconds one load generator run may take, setup included (default 300); a run
 #                        that exceeds it is killed, reported as a timeout, and the next case still runs
 #   SCRAPE_TIMEOUT       seconds one dashboard request inside a node may take, docker exec included
@@ -66,10 +67,13 @@
 #   DIST_PROBE           1 reads each node's distribution buffers from outside Malachi, so a build without the metrics
 #                        answers too (benchmark/support/dist_probe.exs): the case fails unless every VM applies the
 #                        limit asked for, and records per node the processes suspended in the window, the pushes
-#                        replication had refused, and the resident memory at its opening and at its peak
+#                        replication had refused (null from a server that does not count them), and the resident
+#                        memory at its opening and at its peak
 #   STALL_SECONDS        when set, node 3 is frozen (`docker pause`) for that long as soon as the window opens: a peer
 #                        that stops reading without closing its connections. Keep it under 45, the shortest time the
-#                        distribution takes to give up on a silent peer
+#                        distribution takes to give up on a silent peer. RF 3 only. The disk check then counts the two
+#                        other nodes alone: the cluster seals the segments node 3 led, trims their copies and opens
+#                        their successors on the two others, so node 3 may hold no copy with room left
 #   SERVER_IMAGE         the image the three nodes run, built by the caller (default: built here from this tree). The
 #                        load generator always comes from this tree
 #   ARM                  a name for the case in OUT, for a caller that compares several
@@ -143,6 +147,9 @@ for knob in RECORDS STALL_SECONDS; do
 done
 if [ -n "$STALL_SECONDS" ] && { [ "$STALL_SECONDS" -ge 45 ] || [ "$STALL_SECONDS" -ge "$DUR" ]; }; then
   usage_error "STALL_SECONDS must be under 45 and under DUR ($DUR), got $STALL_SECONDS"
+fi
+if [ -n "$STALL_SECONDS" ] && [ "$RFS" != 3 ]; then
+  usage_error "STALL_SECONDS freezes one node of three, so it needs RFS=3, got RFS='$RFS'"
 fi
 case "$DIST_PROBE" in
   0 | 1) ;;
@@ -759,18 +766,25 @@ for rf in $RFS; do
   if [ "$DATA_MODE" = disk ]; then
     du_kb=0
     preallocated=0
-    for node in $NODES; do
+    # The nodes whose copies the check counts, and how many copies of each topic they hold together
+    checked_nodes="$NODES" copies_per_topic="$rf" left_out=""
+    if [ -n "$STALL_SECONDS" ]; then
+      checked_nodes="malachi1 malachi2" copies_per_topic=2 left_out="; malachi3, frozen in the window, not counted"
+    fi
+    for node in $checked_nodes; do
       kb="$(RF="$rf" $COMPOSE exec -T "$node" du -sk "$MALACHI_DATA_ROOT/malachi_log" 2> /dev/null | awk '{ print $1 }')"
       du_kb=$((du_kb + ${kb:-0}))
       files="$(preallocated_files "$rf" "$node")"
       preallocated=$((preallocated + ${files:-0}))
     done
     du_bytes=$((du_kb * 1024))
-    expected="$(first_step_bytes "$rf")"
-    copies=$((TOPICS * rf))
-    echo "     on disk: $du_bytes bytes across the nodes (at least $expected expected), $preallocated preallocated segments (at least $copies expected)"
+    expected="$(first_step_bytes "$copies_per_topic")"
+    copies=$((TOPICS * copies_per_topic))
+    echo "     on disk: $du_bytes bytes across the nodes (at least $expected expected), $preallocated preallocated segments (at least $copies expected$left_out)"
     if [ "$du_bytes" -lt "$expected" ] || [ "$preallocated" -lt "$copies" ]; then
-      echo "     preallocation did not land on the volume: $TOPICS topics x RF $rf is $copies segments, $expected bytes with the first step of each"
+      echo "     preallocation did not land on the volume: $TOPICS topics x $copies_per_topic copies is $copies segments, $expected bytes with the first step of each"
+      [ "$DISK_PREALLOC_BYTES" -ge "$MAX_PREALLOC_BYTES" ] ||
+        echo "     (a DISK_PREALLOC_BYTES of $DISK_PREALLOC_BYTES may be less than one copy received, which leaves no unwritten room to find)"
       outcome="preallocation missing"
       FAILED=1
     fi

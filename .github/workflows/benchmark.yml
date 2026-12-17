@@ -80,7 +80,7 @@ on:
         type: string
         default: '5'
       dist_buffer_records:
-        description: 'Records each case of the distribution buffer arms acknowledges'
+        description: 'Records each case of the distribution buffer select arms acknowledges (stalled cases run a fixed window)'
         type: string
         default: '1000000'
       dist_buffer_base:

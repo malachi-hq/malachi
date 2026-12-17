@@ -5,8 +5,10 @@
 # 2. A round counts only when every case ended clean with its record count met, every arm has the same number of runs,
 #    two at least, and the ranges of A and A2 overlap in rec/s and in p99. Otherwise it is run again, once.
 # 3. The winner is the smallest size whose range clears the ones of A and A2 both, above in rec/s or below in p99,
-#    without being clear of either for the worse in the other, unless a larger size beats it the same way.
-# 4. Without a winner the default is 1 MB.
+#    without being clear of either for the worse in the other, unless a larger size beats A and A2 the same way and
+#    beats it too.
+# 4. Without a winner the default is 1 MB, and the 1 MB arms say whether the load reached the limit at all: a sender
+#    the VM suspended, or a push replication refused, on any node.
 # 5. A base that beats A and A2 means the server itself got slower, and nothing is chosen until that is fixed.
 include "range-stats" {search: "./"};
 
@@ -46,6 +48,7 @@ def beats($x; $refs):
 | ["A", "A2"] as $controls
 | ([$controls[] | $arm[.]]) as $refs
 | ([$controls[] | $runs[.][]] | nodes(.pushes_skipped, .pushes_held)) as $refusals
+| ([$controls[] | $runs[.][]] | nodes(.suspended)) as $suspensions
 | (if ($refused | length) > 0 then "invalid: \($refused | length) case(s) did not count"
    elif ($counts | length) != 1 or $counts[0] < 2 then "invalid: every arm needs the same number of runs, two at least"
    elif any("rate", "p99"; . as $m | above($refs[0][$m]; $refs[1][$m]) or above($refs[1][$m]; $refs[0][$m]))
@@ -55,15 +58,21 @@ def beats($x; $refs):
 | (if $problem != null then null
    else first(range(0; $sizes | length) as $i
      | select(beats($arm[$sizes[$i]]; $refs))
-     | select(any($sizes[$i + 1:][]; . as $larger | beats($arm[$larger]; [$arm[$sizes[$i]]])) | not)
+     | select(any($sizes[$i + 1:][]; . as $larger
+         | beats($arm[$larger]; $refs) and beats($arm[$larger]; [$arm[$sizes[$i]]])) | not)
      | $sizes[$i]) // null
    end) as $winner
 | (if $problem != null then "**Verdict: \($problem).** Nothing is chosen from this round."
    elif $winner != null then "**Verdict: \($arm[$winner].limit / 1024) KB** (\($winner))."
    else "**Verdict: 1024 KB**, no size beat it. "
-     + (if ($refusals | length) == 0 then "These servers do not count refused pushes, so whether the load reached the limit is not known."
-        elif ($refusals | add) == 0 then "The 1 MB arms refused no push: **this load did not reach the limit**, so the round says nothing about a load that does."
-        else "The 1 MB arms refused \($refusals | add) pushes, so the limit was reached and a larger one made no difference this round could see."
+     + (if ($suspensions | length) == 0 and ($refusals | length) == 0
+          then "These servers counted neither suspended senders nor refused pushes, so whether the load reached the limit is not known."
+        elif ($suspensions + $refusals | add) == 0
+          then "The 1 MB arms suspended no sender and refused no push: **this load did not reach the limit**, so the round says nothing about a load that does."
+        else "The 1 MB arms "
+          + ([if ($suspensions | length) > 0 then "suspended \($suspensions | add) sender(s)" else empty end,
+              if ($refusals | length) > 0 then "refused \($refusals | add) push(es)" else empty end] | join(" and "))
+          + ", so the limit was reached and a larger one made no difference this round could see."
         end)
    end) as $verdict
 | [
