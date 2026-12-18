@@ -352,7 +352,8 @@ defmodule Malachi.Cluster.HealCoordinator do
       |> Keyword.put(:settled_confirmed, state.settled_confirmed)
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
-    {rotted, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
+    {rotted_reports, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
+    rotted = Enum.map(rotted_reports, &elem(&1, 0))
     {probes, candidates} = probe_candidates(state, metadata, live, failed)
     seals = Failover.plan(metadata, live, probes, now_ms, failed, state.replica_floor)
     # A segment this pass seals for failover may have a primary it just fenced, which the orphaned-fence
@@ -371,6 +372,7 @@ defmodule Malachi.Cluster.HealCoordinator do
 
     discard_replaced_copies(state, replaced_copies(healed.applied, failed))
     report_orphans(orphans, state, clock)
+    report_rotted_seals(state, rotted_reports)
     state = settle_sealed_copies(state, metadata, healed.unsettled)
 
     # A heal that cannot complete leaves the cluster under-replicated; the periodic tick used to
@@ -562,7 +564,8 @@ defmodule Malachi.Cluster.HealCoordinator do
     )
   end
 
-  # The rotted-tail pass (see the moduledoc): the seal commands it plans, which `run/4` applies with the others, and
+  # The rotted-tail pass (see the moduledoc): the seal commands it plans, each with what it declares, which `run/4`
+  # applies with the others, and
   # the state with the measurements it could not seal on. A release is asked for and its answer left: a copy
   # still being released, or refused, is asked again next tick, and its replication server logs what it refused.
   defp rotted_tail(state, metadata, {live, failed}, now_ms) do
@@ -585,11 +588,28 @@ defmodule Malachi.Cluster.HealCoordinator do
     with {:ok, measurement} <- state.measure_damaged.(replica, segment_id),
          {:ok, command, report} <- RottedTail.seal(Map.fetch!(metadata.segments, segment_id), measurement, now_ms) do
       Logger.error(I18n.t(:rotted_tail_sealing, Keyword.new(Map.put(report, :segment_id, inspect(segment_id)))))
-      {[command], unsealed}
+      {[{command, report}], unsealed}
     else
       {:error, reason} -> {[], Map.put(unsealed, segment_id, reason)}
       _measuring -> {[], unsealed}
     end
+  end
+
+  # Counted from what LANDED, re-read from the control plane, as `report_orphans/3` counts: a seal planned here can
+  # fail on the very call that applies it, and is planned again by the next pass. A re-read that fails counts
+  # nothing, which undercounts rather than counting a loss twice.
+  defp report_rotted_seals(_state, []), do: :ok
+
+  defp report_rotted_seals(state, rotted) do
+    with {:ok, fresh} <- PeriodicWorker.ask(state.metadata_source) do
+      for {command, report} <- rotted,
+          segment_id = Metadata.sealed_segment_id(command),
+          %{state: :sealed} = segment <- [Map.get(fresh.segments, segment_id)],
+          Metadata.lost(segment) == elem(command, 6),
+          do: Telemetry.sealed_with_loss(segment_id, report.exact, report.ceiling)
+    end
+
+    :ok
   end
 
   # A copy this pass could not seal on is logged when it first is, or when the reason changes, and forgotten once

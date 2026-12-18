@@ -1254,10 +1254,24 @@ defmodule Malachi.Metadata do
   defp segment_detail(segment) do
     segment
     |> Map.take([:state, :start_offset, :length, :byte_size, :sealed_at, :opened_at])
+    |> Map.put(:lost, lost_detail(segment))
     |> Map.put(:seq, segment_seq(segment.id))
     |> Map.put(:primary, segment.replica_set |> List.first() |> broker_ref_string())
     |> Map.put(:replica_set, Enum.map(segment.replica_set, &broker_ref_string/1))
   end
+
+  @doc """
+  The stretches a segment's seal declared lost (`lost/1`), in a shape a JSON encoder takes: `from`, `count`,
+  and `bound`, `"exact"` or `"upper_bound"`. Empty for a segment that lost nothing.
+
+      iex> Malachi.Metadata.lost_detail(%{lost: [{2, 1, :exact}, {7, 3, :upper_bound}]})
+      [%{from: 2, count: 1, bound: "exact"}, %{from: 7, count: 3, bound: "upper_bound"}]
+      iex> Malachi.Metadata.lost_detail(%{state: :active})
+      []
+  """
+  @spec lost_detail(map()) :: [%{from: non_neg_integer(), count: pos_integer(), bound: String.t()}]
+  def lost_detail(segment),
+    do: for({from, count, bound} <- lost(segment), do: %{from: from, count: count, bound: Atom.to_string(bound)})
 
   @doc """
   A segment's sequence within its range (the broker's `{range_id, seq}` id shape), which with the

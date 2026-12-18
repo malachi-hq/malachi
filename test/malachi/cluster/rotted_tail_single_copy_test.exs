@@ -115,7 +115,26 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
     coordinator = coordinator(name, source, apply)
     produce_refused(name, segment_id)
 
+    test_pid = self()
+    handler = "sealed-with-loss-#{inspect(segment_id)}-#{System.unique_integer()}"
+
+    :telemetry.attach(
+      handler,
+      [:malachi, :storage, :sealed_with_loss],
+      fn _event, measurements, %{segment: segment}, _config ->
+        send(test_pid, {:sealed_with_loss, segment, measurements})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
     log = heal_until(coordinator, source, &(Metadata.get_segment(&1, segment_id).state == :sealed))
+    capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+
+    # Counted once, from the seal the control plane recorded, however many passes follow it.
+    assert_received {:sealed_with_loss, ^segment_id, %{count: 1, exact: 1, ceiling: 0}}
+    refute_received {:sealed_with_loss, ^segment_id, _measurements}
 
     sealed = Metadata.get_segment(source.(), segment_id)
     assert sealed.length == 5

@@ -120,6 +120,7 @@ defmodule Malachi.Console.TopicsView do
         start_offset: segment.start_offset,
         length: segment.length,
         byte_size: segment.byte_size,
+        lost: Metadata.lost_detail(segment),
         opened_at: Map.get(segment, :opened_at),
         sealed_at: Map.get(segment, :sealed_at),
         replicas: Enum.map(segment.replica_set, &Metadata.broker_ref_string/1),
@@ -177,6 +178,8 @@ defmodule Malachi.Console.TopicsView do
       "start_offset" => segment.start_offset,
       "length" => segment.length,
       "byte_size" => segment.byte_size,
+      "lost" =>
+        Enum.map(segment.lost, fn lost -> Map.new(lost, fn {key, value} -> {Atom.to_string(key), value} end) end),
       "opened_at" => iso8601(segment.opened_at),
       "sealed_at" => iso8601(segment.sealed_at),
       "primary" => List.first(segment.replicas),

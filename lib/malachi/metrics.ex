@@ -537,6 +537,17 @@ defmodule Malachi.Metrics do
     :ok
   end
 
+  @doc """
+  Records a single-copy segment sealed with lost offsets (`[:malachi, :storage, :sealed_with_loss]`): one more
+  segment, `exact` offsets lost counted exactly and `ceiling` as an upper bound.
+  """
+  def record_sealed_with_loss(exact, ceiling) do
+    :ets.update_counter(@metrics_table, :sealed_with_loss, {2, 1}, {:sealed_with_loss, 0})
+    :ets.update_counter(@metrics_table, {:offsets_lost, :exact}, {2, exact}, {{:offsets_lost, :exact}, 0})
+    :ets.update_counter(@metrics_table, {:offsets_lost, :upper}, {2, ceiling}, {{:offsets_lost, :upper}, 0})
+    :ok
+  end
+
   @purge_results [:applied, :nothing, :refused]
   @purge_kinds [:before, :position, :group, :other]
 
@@ -893,6 +904,9 @@ defmodule Malachi.Metrics do
         storage_failure_eio: get_counter({:storage_failure, :eio}),
         storage_failure_eacces: get_counter({:storage_failure, :eacces}),
         storage_failure_other: get_counter({:storage_failure, :other}),
+        segments_sealed_with_loss: get_counter(:sealed_with_loss),
+        offsets_lost_exact: get_counter({:offsets_lost, :exact}),
+        offsets_lost_upper: get_counter({:offsets_lost, :upper}),
         purges: purge_counts(),
         purged_offsets: get_counter(:purged_offsets),
         scrub_segments_verified: get_counter(:scrub_segments_verified),
