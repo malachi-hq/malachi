@@ -6,7 +6,7 @@ defmodule Malachi.RecordScan.LimitsTest do
 
   test "the defaults" do
     assert %Limits{
-             read_bytes_per_sec: 8_388_608,
+             read_bytes_per_sec: 2_097_152,
              readers: 8,
              tail_readers: 4,
              searches: 8,
