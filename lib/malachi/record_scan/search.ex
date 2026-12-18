@@ -51,6 +51,9 @@ defmodule Malachi.RecordScan.Search do
   @keyed_progress_ms 1_000
   @progress_ms 15_000
   @start_timeout_ms 5_000
+  # How long a reader started across nodes waits for its claim: the answer to the start and the claim
+  # that follows it, never a read.
+  @claim_ms 5_000
 
   @typedoc """
   What the console tells a search about the request: the user, and `check`, which answers whether they may
@@ -156,10 +159,16 @@ defmodule Malachi.RecordScan.Search do
 
   @doc false
   # How a reader starts on `node`; `module` is the reader module, another one only in a test of a node
-  # whose release has none.
+  # whose release has none. The call may give up while the reader is still starting: such a reader is
+  # never claimed, and ends on its own with its slot.
   @spec start_remote(node(), keyword(), module()) :: {:ok, pid()} | {:error, term()}
   def start_remote(node, opts, module \\ Reader) do
-    :erpc.call(node, module, :start, [opts], @start_timeout_ms)
+    opts = Keyword.put_new(opts, :claim_ms, @claim_ms)
+
+    with {:ok, pid} <- :erpc.call(node, module, :start, [opts], @start_timeout_ms) do
+      :ok = Reader.claim(pid)
+      {:ok, pid}
+    end
   catch
     :error, {:exception, :undef, _stacktrace} -> {:error, :unsupported_node}
     :error, {:erpc, _reason} -> {:error, :node_unavailable}

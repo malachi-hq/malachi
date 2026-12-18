@@ -74,6 +74,9 @@ defmodule Malachi.RecordScan.Reader do
     * `:direction` (`:forward` by default), `:key` (a `Malachi.RecordScan.Query` key filter), `:time` (a
       timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, `:tail`, or
       `:record` for the read of one record);
+    * `:claim_ms`, how long the reader waits to be claimed (`claim/1`) before it ends on its own and gives
+      its slot back, nil (the default) for a reader that needs no claim. A reader started across nodes
+      may finish starting after its caller gave up waiting, and nothing else would ever know of it;
     * `:page_records`, how many records a page reads, in place of the size the reader works out from the
       records it has read (one, for the read of one record);
     * `:governor` and `:broker`, for a test.
@@ -103,6 +106,10 @@ defmodule Malachi.RecordScan.Reader do
   @doc "Ends the reader."
   @spec stop(pid()) :: :ok
   def stop(reader), do: GenServer.stop(reader, :normal)
+
+  @doc "Tells the reader that the search that asked for it knows it, so it does not end unclaimed."
+  @spec claim(pid()) :: :ok
+  def claim(reader), do: GenServer.cast(reader, :claim)
 
   @doc "Asks the reader to end, without waiting: what a search on another node does as it ends."
   @spec close(pid()) :: :ok
@@ -142,12 +149,15 @@ defmodule Malachi.RecordScan.Reader do
            ),
          {:ok, view} <- view_or_release(governor, broker, topic) do
       Process.monitor(owner)
+      claim_ms = Keyword.get(opts, :claim_ms)
+      if claim_ms, do: Process.send_after(self(), :unclaimed, claim_ms)
 
       view = local_first(view)
 
       {:ok,
        %{
          owner: owner,
+         claimed: claim_ms == nil,
          topic: topic,
          governor: governor,
          view: view,
@@ -201,6 +211,7 @@ defmodule Malachi.RecordScan.Reader do
 
   @impl true
   def handle_cast(:close, state), do: {:stop, :normal, state}
+  def handle_cast(:claim, state), do: {:noreply, %{state | claimed: true}}
 
   def handle_cast({:read, seq, position}, state) do
     state = %{state | jobs: :queue.in({seq, position}, state.jobs)}
@@ -223,6 +234,10 @@ defmodule Malachi.RecordScan.Reader do
   end
 
   def handle_info({:DOWN, _monitor, :process, owner, _reason}, %{owner: owner} = state), do: {:stop, :normal, state}
+
+  # Nobody claimed the reader in time: whoever started it stopped waiting before it was up.
+  def handle_info(:unclaimed, %{claimed: false} = state), do: {:stop, :normal, state}
+  def handle_info(:unclaimed, state), do: {:noreply, state}
 
   # A late answer from a copy that was left for another: nothing waits for it any more, but the copy may be
   # asked again.

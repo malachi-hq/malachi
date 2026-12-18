@@ -173,6 +173,22 @@ defmodule Malachi.RecordScan.ReaderTest do
     assert Governor.in_use(governor).reader == 0
   end
 
+  test "a reader nobody claims in time ends and gives its slot back; a claimed one stays", ctx do
+    topic = topic_with([])
+
+    # its caller stopped waiting before it was up, so it is never claimed
+    {:ok, unclaimed} = start_reader(ctx, topic, claim_ms: 20)
+    monitor = Process.monitor(unclaimed)
+    assert_receive {:DOWN, ^monitor, :process, ^unclaimed, :normal}, 1_000
+
+    {:ok, claimed} = start_reader(ctx, topic, claim_ms: 20)
+    :ok = Reader.claim(claimed)
+    send(claimed, :unclaimed)
+    assert :sys.get_state(claimed).claimed
+    assert Process.alive?(claimed)
+    assert Governor.in_use(ctx.governor).reader == 1
+  end
+
   test "ends with the search that started it, giving its slot back", ctx do
     topic = topic_with([])
     test = self()
@@ -322,6 +338,18 @@ defmodule Malachi.RecordScan.ReaderTest do
       :sys.replace_state(copies.server, fn _view -> view end)
 
       {:ok, reader} = start_reader(ctx, "copies", broker: copies.server)
+
+      # the copies on this node come first, in their order, and the remote head last: it is never asked
+      # while a local copy answers
+      assert [%{replica_set: [:no_copy_here, other, ^remote]}] =
+               reader
+               |> :sys.get_state()
+               |> Map.fetch!(:view)
+               |> Map.fetch!(:segments)
+               |> Map.values()
+               |> List.flatten()
+
+      assert other == copies.other
       assert {:ok, page} = page(reader, 0, %{at: 0, seeking: false})
       assert values(page) == ["v0", "v1", "v2"]
       assert GenServer.call(copies.other, :asked) == 1

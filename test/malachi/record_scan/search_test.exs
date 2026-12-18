@@ -16,6 +16,7 @@ defmodule Malachi.RecordScan.SearchTest do
   alias Malachi.RecordScan.Item
   alias Malachi.RecordScan.Limits
   alias Malachi.RecordScan.Query
+  alias Malachi.RecordScan.Reader
   alias Malachi.RecordScan.Search
 
   # A reader that answers each read with what the test's script says, and tells the test about it.
@@ -397,6 +398,14 @@ defmodule Malachi.RecordScan.SearchTest do
   test "starting a reader on a node: one that is gone, and one whose release has no record search" do
     assert {:error, :node_unavailable} = Search.start_remote(:gone@nowhere, [])
     assert {:error, :unsupported_node} = Search.start_remote(node(), [], Malachi.RecordScan.NoSuchReader)
+  end
+
+  test "a reader started on a node is claimed, so it outlives the wait for its claim", ctx do
+    topic = topic_with(0)
+    opts = [owner: self(), topic: topic, user: "u", search_id: make_ref(), governor: ctx.governor]
+    {:ok, reader} = Search.start_remote(node(), opts)
+    assert :sys.get_state(reader).claimed
+    Reader.close(reader)
   end
 
   test "a refusal gives back every slot already taken", ctx do
