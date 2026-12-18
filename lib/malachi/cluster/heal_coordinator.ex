@@ -88,8 +88,27 @@ defmodule Malachi.Cluster.HealCoordinator do
       the latch there). Called only once the control plane shows the copy gone from the replica set: a
       copy deleted while still listed would answer a read with nothing rather than an error, and a read
       that finds nothing takes the range as drained;
-    * `:probe_timeout` - ms for the probing defaults `:probe`, `:fence`, `:seal_state`, `:failed_state` and
-      `:settled_confirmed` (default 1000).
+    * `:probe_timeout` - ms for the probing defaults `:probe`, `:fence`, `:seal_state`, `:failed_state`,
+      `:settled_confirmed`, `:damaged_reasons`, `:measure_damaged` and `:release_damaged` (default 1000).
+
+  ## The rotted-tail pass
+
+  A single-copy segment whose active tail rotted is latched by its only replica, so neither failover nor
+  healing can seal or replace it (`Malachi.Cluster.RottedTail` documents why, and why the end it seals at hands no
+  offset out twice). Each pass takes the copies the failure probe found latched, asks only the ones
+  `RottedTail.candidates/2` names why they are latched, and measures those latched for their damaged tail and
+  seals them like every other seal of the pass. Every live copy of a segment its control plane sealed with lost
+  stretches is asked to release itself, since a restart between the seal and the release forgets the latch; a
+  copy already released answers from memory. Measuring and releasing read the whole copy, so its replication server runs them outside its loop
+  and the pass never waits on them: a copy still being worked on is asked again on the next tick. The seal is
+  logged as it is planned, with what it declares lost, and a measurement the pass cannot seal on is logged once.
+
+    * `:damaged_reasons` - `((replica, [segment_id]) -> %{segment_id => reason})`, why each latched copy
+      failed (default `Malachi.Cluster.ReplicationServer.failed_segment_reasons/3`, answering `%{}` on any error);
+    * `:measure_damaged` - `((replica, segment_id) -> {:ok, measurement} | :measuring | {:error, reason})`
+      (default `Malachi.Cluster.ReplicationServer.measure_damaged/3`);
+    * `:release_damaged` - `((replica, segment_id, lost, end_offset) -> :ok | :releasing | {:error, reason})`
+      (default `Malachi.Cluster.ReplicationServer.release_damaged/5`).
 
   ## The orphaned-fence pass
 
@@ -161,6 +180,7 @@ defmodule Malachi.Cluster.HealCoordinator do
   alias Malachi.Cluster.OrphanedFence
   alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.RottedTail
   alias Malachi.Cluster.SealedOverrun
   alias Malachi.Cluster.SelfHealing
   alias Malachi.I18n
@@ -230,6 +250,15 @@ defmodule Malachi.Cluster.HealCoordinator do
           Keyword.get(opts, :confirm_settled, default_confirm_settled(Keyword.get(opts, :confirm_timeout, 2_000))),
         settled_confirmed:
           Keyword.get(opts, :settled_confirmed, default_settled_confirmed(Keyword.get(opts, :probe_timeout, 1_000))),
+        # The rotted-tail pass's seams (see the moduledoc), and the measurements it could not seal on, by segment, so
+        # each is logged once rather than on every tick.
+        damaged_reasons:
+          Keyword.get(opts, :damaged_reasons, default_damaged_reasons(Keyword.get(opts, :probe_timeout, 1_000))),
+        measure_damaged:
+          Keyword.get(opts, :measure_damaged, default_measure_damaged(Keyword.get(opts, :probe_timeout, 1_000))),
+        release_damaged:
+          Keyword.get(opts, :release_damaged, default_release_damaged(Keyword.get(opts, :probe_timeout, 1_000))),
+        rotted_unsealed: %{},
         # The last copy a settle pass attempted. Not persisted: a restart of the process starts the rotation at the
         # beginning of the list, which costs time and nothing else, since the pass is level-triggered.
         settle_after: nil
@@ -323,6 +352,7 @@ defmodule Malachi.Cluster.HealCoordinator do
       |> Keyword.put(:settled_confirmed, state.settled_confirmed)
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
+    {rotted, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
     {probes, candidates} = probe_candidates(state, metadata, live, failed)
     seals = Failover.plan(metadata, live, probes, now_ms, failed, state.replica_floor)
     # A segment this pass seals for failover may have a primary it just fenced, which the orphaned-fence
@@ -335,8 +365,8 @@ defmodule Malachi.Cluster.HealCoordinator do
     {orphans, clock} = plan_orphans(state, metadata, fences, now_ms, clock)
     orphans = Enum.reject(orphans, &(Metadata.sealed_segment_id(&1) in sealed_here))
 
-    applied = healed.applied ++ seals ++ orphans
-    state = apply_commands(state, seals ++ orphans ++ healed.applied)
+    applied = healed.applied ++ seals ++ orphans ++ rotted
+    state = apply_commands(state, seals ++ orphans ++ rotted ++ healed.applied)
     state = report_pass(state, metadata, live, candidates, seals, started)
 
     discard_replaced_copies(state, replaced_copies(healed.applied, failed))
@@ -530,6 +560,46 @@ defmodule Malachi.Cluster.HealCoordinator do
         sample: inspect(Enum.take(segment_ids, @below_min_domains_sample))
       )
     )
+  end
+
+  # The rotted-tail pass (see the moduledoc): the seal commands it plans, which `run/4` applies with the others, and
+  # the state with the measurements it could not seal on. A release is asked for and its answer left: a copy
+  # still being released, or refused, is asked again next tick, and its replication server logs what it refused.
+  defp rotted_tail(state, metadata, {live, failed}, now_ms) do
+    reasons =
+      for {replica, segment_ids} <- RottedTail.candidates(metadata, failed), into: %{} do
+        {replica, state.damaged_reasons.(replica, segment_ids)}
+      end
+
+    work = RottedTail.measurements(metadata, reasons) ++ RottedTail.releases(metadata, live)
+    {seals, unsealed} = Enum.flat_map_reduce(work, %{}, &rotted_step(state, metadata, &1, now_ms, &2))
+    {seals, report_unsealed(state, unsealed)}
+  end
+
+  defp rotted_step(state, _metadata, {:release, replica, segment_id, lost, end_offset}, _now_ms, unsealed) do
+    _answer = state.release_damaged.(replica, segment_id, lost, end_offset)
+    {[], unsealed}
+  end
+
+  defp rotted_step(state, metadata, {:measure, replica, segment_id}, now_ms, unsealed) do
+    with {:ok, measurement} <- state.measure_damaged.(replica, segment_id),
+         {:ok, command, report} <- RottedTail.seal(Map.fetch!(metadata.segments, segment_id), measurement, now_ms) do
+      Logger.error(I18n.t(:rotted_tail_sealing, Keyword.new(Map.put(report, :segment_id, inspect(segment_id)))))
+      {[command], unsealed}
+    else
+      {:error, reason} -> {[], Map.put(unsealed, segment_id, reason)}
+      _measuring -> {[], unsealed}
+    end
+  end
+
+  # A copy this pass could not seal on is logged when it first is, or when the reason changes, and forgotten once
+  # it is not met again, so a later one is logged afresh.
+  defp report_unsealed(state, unsealed) do
+    for {segment_id, reason} <- Enum.sort(unsealed), Map.get(state.rotted_unsealed, segment_id) != reason do
+      Logger.warning(I18n.t(:rotted_tail_not_sealed, segment_id: inspect(segment_id), reason: inspect(reason)))
+    end
+
+    %{state | rotted_unsealed: unsealed}
   end
 
   # Asks each live primary which of its active segments are already fenced. The impure half of the
@@ -1010,6 +1080,25 @@ defmodule Malachi.Cluster.HealCoordinator do
         {:ok, fenced} -> fenced
         {:error, _reason} -> %{}
       end
+    end
+  end
+
+  # An error leaves the copies' reasons unknown, which the rotted-tail pass reads as nothing to act on this tick.
+  defp default_damaged_reasons(timeout) do
+    fn replica, segment_ids ->
+      case ReplicationServer.failed_segment_reasons(replica, segment_ids, timeout) do
+        {:ok, reasons} -> reasons
+        {:error, _reason} -> %{}
+      end
+    end
+  end
+
+  defp default_measure_damaged(timeout),
+    do: fn replica, segment_id -> ReplicationServer.measure_damaged(replica, segment_id, timeout) end
+
+  defp default_release_damaged(timeout) do
+    fn replica, segment_id, lost, end_offset ->
+      ReplicationServer.release_damaged(replica, segment_id, lost, end_offset, timeout)
     end
   end
 

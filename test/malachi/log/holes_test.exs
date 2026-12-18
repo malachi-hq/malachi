@@ -91,6 +91,25 @@ defmodule Malachi.Log.HolesTest do
       assert length(coalesced) == Holes.max()
       assert hidden == 10 * 2
     end
+
+    test "never joins two holes across a barrier, even where their gap is the smallest" do
+      holes = [{0, 1, :exact}, {2, 1, :exact}, {10, 1, :exact}]
+
+      # The gap after the first hole is where a file starts, at either end of it or inside.
+      for barrier <- [1, 2] do
+        assert Holes.coalesce(holes, 2, [barrier]) == {[{0, 1, :exact}, {2, 9, :exact}], 7}
+      end
+
+      # A barrier inside a hole splits no gap.
+      assert Holes.coalesce(holes, 2, [0, 11]) == {[{0, 3, :exact}, {10, 1, :exact}], 1}
+    end
+
+    test "answers more than the limit when every pair left is split by a barrier" do
+      holes = [{0, 1, :exact}, {2, 1, :exact}, {4, 1, :exact}]
+
+      assert Holes.coalesce(holes, 1, [2, 4]) == {holes, 0}
+      assert Holes.coalesce(holes, 1, [4]) == {[{0, 3, :exact}, {4, 1, :exact}], 1}
+    end
   end
 
   describe "join_touching/1" do
@@ -193,6 +212,34 @@ defmodule Malachi.Log.HolesTest do
       end
     end
   end
+
+  property "coalesce across barriers never joins over one, and stops short of its limit only when it must" do
+    check all(
+            {_start, _length, holes} <- segment_with_holes(),
+            limit <- integer(1..10),
+            barriers <- list_of(integer(0..2_000), max_length: 4)
+          ) do
+      {coalesced, hidden} = Holes.coalesce(holes, limit, barriers)
+
+      assert MapSet.subset?(lost_offsets(holes), lost_offsets(coalesced))
+      assert hidden == Holes.lost_count(coalesced) - Holes.lost_count(holes)
+
+      for {from, count, _bound} <- coalesced,
+          joined = Enum.filter(holes, &inside?(&1, from, count)),
+          length(joined) > 1,
+          [{a, a_count, _}, {b, _, _}] <- Enum.chunk_every(joined, 2, 1, :discard) do
+        refute Enum.any?(barriers, &(&1 >= a + a_count and &1 <= b))
+      end
+
+      if length(coalesced) > limit do
+        for [{a, a_count, _}, {b, _, _}] <- Enum.chunk_every(coalesced, 2, 1, :discard) do
+          assert Enum.any?(barriers, &(&1 >= a + a_count and &1 <= b))
+        end
+      end
+    end
+  end
+
+  defp inside?({from, count, _bound}, start, length), do: from >= start and from + count <= start + length
 
   property "a list built the way a seal builds it is valid while it fits" do
     check all({start, length, holes} <- segment_with_holes()) do

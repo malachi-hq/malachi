@@ -690,10 +690,8 @@ defmodule Malachi.Log do
 
     with {:ok, base_offsets} <- segment_offsets(directory) do
       base_offsets
-      |> Enum.zip(tl(base_offsets ++ [nil]))
-      |> Enum.reduce_while({:ok, []}, fn {base_offset, limit}, {:ok, files} ->
-        opts = [base_offset: base_offset] ++ if(limit, do: [end_limit: limit], else: []) ++ segment_opts
-
+      |> file_opts(segment_opts)
+      |> Enum.reduce_while({:ok, []}, fn {base_offset, opts}, {:ok, files} ->
         case store.measure(directory, segment_id_for(base_offset), opts) do
           {:ok, file} -> {:cont, {:ok, [file | files]}}
           {:error, _reason} = error -> {:halt, error}
@@ -712,6 +710,55 @@ defmodule Malachi.Log do
   end
 
   defp measured(error), do: error
+
+  @doc """
+  Seals, on disk, a log whose files hold damage, as the control plane sealed its segment: `lost` is the
+  segment's declared stretches (`Malachi.Metadata.lost/1`) and `end_offset` its recorded end.
+
+  The log is measured first (`measure/2`), and refused when the measurement and the seal disagree: a damaged
+  stretch outside every declared one is `{:error, :undeclared_damage}`, and an end past the recorded one is
+  `{:error, :end_past_seal}`. Neither happens to a copy the seal measured, which nothing has written since;
+  they are a copy that changed, and nothing is written for one. Otherwise every file is sealed on its own
+  marker, its index and manifest are rebuilt across the part of `lost` that falls in it (`rebuild_index/2`,
+  which writes a version 2 manifest for a file that declares a hole, `Malachi.Log.Manifest`), and the log's
+  marker is written last, each durable before the next. A crash between two steps leaves a log whose damage
+  is still undeclared on disk, which recovery opens as damaged, as it did before: the call is repeated.
+
+  Idempotent, and read-only until the measurement agrees. `opts` are those of `measure/2`.
+  """
+  @spec seal_over_holes(Path.t(), Holes.t(), non_neg_integer(), keyword()) :: :ok | {:error, term()}
+  def seal_over_holes(directory, lost, end_offset, opts \\ []) do
+    with {:ok, measured} <- measure(directory, opts),
+         :ok <- within_seal(measured, lost, end_offset),
+         {:ok, base_offsets} <- segment_offsets(directory),
+         :ok <- write_file_seal_markers(directory, base_offsets),
+         :ok <- rebuild_index(directory, [lost: lost] ++ opts) do
+      write_seal_marker(directory)
+    end
+  end
+
+  defp within_seal(%{end_offset: measured_end}, _lost, end_offset) when measured_end > end_offset,
+    do: {:error, :end_past_seal}
+
+  defp within_seal(%{holes: measured}, lost, _end_offset) do
+    declared? = fn {from, count, _bound} ->
+      Enum.any?(lost, fn {start, length, _bound} -> from >= start and from + count <= start + length end)
+    end
+
+    if Enum.all?(measured, declared?), do: :ok, else: {:error, :undeclared_damage}
+  end
+
+  # Each file's own marker, as a roll leaves it, synced, and the directory once for every name.
+  defp write_file_seal_markers(directory, base_offsets) do
+    base_offsets
+    |> Enum.reduce_while(:ok, fn base_offset, :ok ->
+      case File.write(SegmentFiles.path(directory, segment_id_for(base_offset), :seal_marker), <<>>, [:sync]) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> then(fn result -> with :ok <- result, do: Directory.sync(directory) end)
+  end
 
   @doc """
   Rebuilds the sparse index of every segment in `directory` from the segments themselves.
@@ -759,7 +806,7 @@ defmodule Malachi.Log do
   # bounds the offsets it holds and so the part of a declared lost stretch (`:lost`) that is its.
   defp file_opts(base_offsets, segment_opts) do
     base_offsets
-    |> Enum.zip(tl(base_offsets) ++ [nil])
+    |> Enum.zip(Enum.drop(base_offsets, 1) ++ [nil])
     |> Enum.map(fn
       {base_offset, nil} -> {base_offset, [base_offset: base_offset] ++ segment_opts}
       {base_offset, limit} -> {base_offset, [base_offset: base_offset, end_limit: limit] ++ segment_opts}

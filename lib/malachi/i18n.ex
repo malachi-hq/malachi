@@ -834,6 +834,49 @@ defmodule Malachi.I18n do
           "again, requests for it are refused until a restart or delete, and the healing pass seals the " <>
           "segment on the remaining replicas and replaces this copy on another broker"
     },
+    damaged_copy_measure_failed: %{
+      "pt_BR" =>
+        "a medição da cópia do segmento %{segment_id}, cuja cauda está danificada, falhou (%{reason}): " <>
+          "a próxima passagem de cura mede de novo",
+      "en_US" =>
+        "measuring segment %{segment_id}'s copy, whose tail is damaged, failed (%{reason}): " <>
+          "the next healing pass measures it again"
+    },
+    damaged_copy_work_crashed: %{
+      "pt_BR" =>
+        "o trabalho %{kind} sobre a cópia danificada do segmento %{segment_id} caiu (%{reason}): " <>
+          "nada foi guardado, e a próxima passagem de cura pede de novo",
+      "en_US" =>
+        "the %{kind} work on segment %{segment_id}'s damaged copy crashed (%{reason}): " <>
+          "nothing was kept, and the next healing pass asks again"
+    },
+    damaged_copy_release_refused: %{
+      "pt_BR" =>
+        "a cópia do segmento %{segment_id} não foi liberada (%{reason}): os arquivos não batem com o que o selo " <>
+          "declarou perdido, e ela continua recusando leituras além do dano até mudar ou ser apagada",
+      "en_US" =>
+        "segment %{segment_id}'s copy was not released (%{reason}): its files do not match what its seal " <>
+          "declared lost, and it keeps refusing reads past the damage until it changes or is deleted"
+    },
+    rotted_tail_not_sealed: %{
+      "pt_BR" =>
+        "o segmento de cópia única %{segment_id}, cuja cauda está danificada, não foi selado (%{reason}): " <>
+          "o range continua sem aceitar escritas",
+      "en_US" =>
+        "single-copy segment %{segment_id}, whose tail is damaged, was not sealed (%{reason}): " <>
+          "its range still takes no writes"
+    },
+    rotted_tail_sealing: %{
+      "pt_BR" =>
+        "selando o segmento de cópia única %{segment_id} em %{end_offset}, além da cauda danificada: " <>
+          "%{exact} offsets perdidos com número exato e até %{ceiling} por teto, em %{stretches} trecho(s), dos " <>
+          "quais %{hidden} eram legíveis e ficaram dentro de trechos juntados; os produtores passam para um " <>
+          "segmento novo",
+      "en_US" =>
+        "sealing single-copy segment %{segment_id} at %{end_offset}, past its damaged tail: " <>
+          "%{exact} offsets lost exactly and up to %{ceiling} as a ceiling, in %{stretches} stretch(es), " <>
+          "%{hidden} of them readable and inside joined stretches; producers move to a new segment"
+    },
     heal_repair_failed: %{
       "pt_BR" => "passagem de cura não conseguiu reparar %{count}: %{failures}",
       "en_US" => "healing pass could not repair %{count}: %{failures}"

@@ -89,26 +89,42 @@ defmodule Malachi.Log.Holes do
   is still declared lost after.
 
   A list already within `limit` comes back unchanged, with 0.
+
+  No two holes are joined across a `barrier`, an offset where a gap between them would start a new file of the
+  log: a hole a file holds then starts and ends at damage that file holds, which is what reading it across
+  the hole rests on (`Malachi.Storage.ElixirStore`). When every pair left is split by a barrier, the list comes
+  back with more than `limit` holes, and the caller cannot declare it.
   """
-  @spec coalesce(t(), pos_integer()) :: {t(), non_neg_integer()}
-  def coalesce(holes, limit \\ @max_holes) when is_integer(limit) and limit >= 1, do: coalesce(holes, limit, 0)
+  @spec coalesce(t(), pos_integer(), [non_neg_integer()]) :: {t(), non_neg_integer()}
+  def coalesce(holes, limit \\ @max_holes, barriers \\ []) when is_integer(limit) and limit >= 1,
+    do: coalesce(holes, limit, barriers, 0)
 
-  defp coalesce(holes, limit, hidden) when length(holes) <= limit, do: {holes, hidden}
+  defp coalesce(holes, limit, _barriers, hidden) when length(holes) <= limit, do: {holes, hidden}
 
-  defp coalesce(holes, limit, hidden) do
-    index = closest_pair(holes)
-    {before, [{from, count, bound}, {next_from, next_count, next_bound} | rest]} = Enum.split(holes, index)
-    gap = next_from - (from + count)
-    merged = {from, next_from + next_count - from, merged_bound(bound, next_bound)}
-    coalesce(before ++ [merged | rest], limit, hidden + gap)
+  defp coalesce(holes, limit, barriers, hidden) do
+    case closest_pair(holes, barriers) do
+      nil ->
+        {holes, hidden}
+
+      index ->
+        {before, [{from, count, bound}, {next_from, next_count, next_bound} | rest]} = Enum.split(holes, index)
+        gap = next_from - (from + count)
+        merged = {from, next_from + next_count - from, merged_bound(bound, next_bound)}
+        coalesce(before ++ [merged | rest], limit, barriers, hidden + gap)
+    end
   end
 
-  # The index of the first hole of the pair with the smallest gap between them.
-  defp closest_pair(holes) do
+  # The index of the first hole of the pair with the smallest gap between them that no barrier splits, or nil.
+  defp closest_pair(holes, barriers) do
     holes
     |> Enum.chunk_every(2, 1, :discard)
     |> Enum.with_index()
-    |> Enum.min_by(fn {[{from, count, _}, {next_from, _, _}], index} -> {next_from - (from + count), index} end)
+    |> Enum.reject(fn {[{from, count, _}, {next_from, _, _}], _index} ->
+      Enum.any?(barriers, &(&1 >= from + count and &1 <= next_from))
+    end)
+    |> Enum.min_by(fn {[{from, count, _}, {next_from, _, _}], index} -> {next_from - (from + count), index} end, fn ->
+      {nil, nil}
+    end)
     |> elem(1)
   end
 
