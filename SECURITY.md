@@ -151,8 +151,9 @@ Current assessments:
 
 The `linux/arm64` image stays on busybox 1.38.0-r9 because Alpine's ARM build host has been unreachable since
 2026-12-15 and its aarch64 repository holds no newer package. The image scan in CI covers `linux/amd64` only, so it
-does not report this. The exception is written in the [Dockerfile](Dockerfile) and goes away once Alpine publishes
-the fixed package for aarch64.
+does not report this. The exception is written in the
+[Dockerfile](https://github.com/malachi-hq/malachi/blob/main/Dockerfile) and goes away once Alpine publishes the
+fixed package for aarch64.
 
 Docker Scout can consume the VEX file with `docker scout cves --vex-location .vex hectorcardoso/malachi:latest`.
 The VEX product PURL is qualified with the `latest` tag, which Scout matches against; for reliable matching across
