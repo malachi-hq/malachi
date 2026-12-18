@@ -85,10 +85,10 @@ defmodule Malachi.Console.AccessTest do
 
     test "capabilities accumulate up the nesting" do
       assert Access.capabilities(:viewer) == [:read_cluster]
-      assert Access.capabilities(:editor) == [:read_cluster, :manage_policies]
+      assert Access.capabilities(:editor) == [:read_cluster, :manage_policies, :inspect_records]
 
       assert Access.capabilities(:admin) ==
-               [:read_cluster, :manage_policies, :manage_users, :manage_acls, :diagnostics]
+               [:read_cluster, :manage_policies, :inspect_records, :manage_users, :manage_acls, :diagnostics]
     end
   end
 

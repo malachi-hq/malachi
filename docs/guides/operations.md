@@ -174,6 +174,41 @@ MALACHI_REPLICATION_MIN_HEAP_WORDS=256000
 MALACHI_SEGMENT_MAX_BYTES=67108864
 ```
 
+## Reading records back
+
+The console API reads records back: `GET /api/v1/records` searches a topic and streams what it finds, and
+`GET /api/v1/topics/:topic/records/:cursor` (with `/value` for the whole value) opens one record. The
+parameters, events and answers are in `docs/design/operator-interfaces.md`, sections 6.7 and 10.5.
+
+- **Who may read.** An `editor` or an `admin` who also holds the topic's consume permission, under the same
+  rules as the wire protocol (strict ACLs included). A console admin without it is refused. With
+  authentication off, the record routes answer `403`: there is nobody to check or to audit.
+- **Every read is audited, durably.** `records_inspected` is written before the first read, and a search
+  that cannot write it answers `503` and reads nothing; `records_inspection_ended` follows with the totals
+  and why the search ended. Neither names a key or a record. The audit file is 1 MB by default
+  (`MALACHI_AUDIT_LOG_MAX_SIZE_MB`) and its oldest lines go first: size it for how much reading you keep.
+- **The key is in the URL.** A search by key sends it as a query parameter, so a proxy in front of the
+  console may log it. Plain HTTP only for now, like the rest of the console: put a TLS-terminating proxy in
+  front, and keep its access log in mind.
+- **What a search costs, and its limits.** Searches read on the node that serves each range, outside the
+  broker's loop but through the process that appends to it, so they are rationed per node: one read at a
+  time, then a pause four times as long as the read took (at most 5 s), within
+  `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` (1 MiB/s) for every search together. A node runs at most 8
+  readers and receives at most 8 searches, 2 per user; single record reads have 4
+  slots of their own, 2 per user. Over a limit, the request is answered `429` before anything is read. One
+  request reads at most 256 MiB or for 60 s, then ends with `done` and a `next` to resume from.
+- **What a search does not limit.** The budget bounds the average, not one read: a page of records far
+  larger than those before it, one compressed batch (inflated whole, up to `MALACHI_MAX_INFLATED_BATCH_BYTES`),
+  and the first read of a segment after a restart (which scans its file) each run in one go. Right after a
+  restart, a search across many ranges is slow: search by `key`, `range` or time instead. A key search
+  without a time over a large topic takes many requests; each ends at its budget and `next` goes on.
+  Searches received by different nodes can add up on the node that holds a sealed segment.
+  Each read holds the process that appends to the range for a few milliseconds, so while a search reads, a
+  node's produce and consume p99 rise: measured on Linux at 2 MiB/s, by 1 to 14% from one run to another,
+  with throughput and p50 unchanged. The default is half that rate. Raise it only where a faster search is
+  worth a slower tail.
+- **Nothing a search reads is consumption.** No group, no commit, no consumer metric.
+
 ## The distribution buffer
 
 Nodes talk to each other over Erlang distribution, and the VM buffers what it has not yet sent to each peer.

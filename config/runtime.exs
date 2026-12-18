@@ -607,6 +607,14 @@ config :malachi,
      end)
 
 # ============================================================
+# Record search (Malachi.RecordScan.Limits)
+# ============================================================
+# What a record search on the console may cost a node: MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC,
+# _READERS, _SEARCHES, _SEARCHES_PER_USER, _RECORD_READS, _RECORD_READS_PER_USER, _REQUEST_BYTES and
+# _REQUEST_MS. Each is a positive whole number; anything else stops the node at boot.
+config :malachi, record_scan: Malachi.RecordScan.Limits.from_env(&System.get_env/1)
+
+# ============================================================
 # Atom & Memory Monitoring Configuration
 # ============================================================
 # Prevents atom table exhaustion and monitors system memory.

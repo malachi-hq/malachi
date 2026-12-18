@@ -416,11 +416,19 @@ defmodule Malachi.Console.EndpointTest do
       assert Malachi.Application.console_read_children() == [
                {Task.Supervisor, name: Malachi.Console.SamplerTasks},
                Malachi.Console.Sampler,
-               Malachi.Console.StreamHub
+               Malachi.Console.StreamHub,
+               Malachi.RecordScan.Governor,
+               {DynamicSupervisor, name: Malachi.RecordScan.Reader.Supervisor, strategy: :one_for_one}
              ]
 
       # the application starts them apart from the listener: they are running on the test node
-      for name <- [Malachi.Console.SamplerTasks, Malachi.Console.Sampler, Malachi.Console.StreamHub] do
+      for name <- [
+            Malachi.Console.SamplerTasks,
+            Malachi.Console.Sampler,
+            Malachi.Console.StreamHub,
+            Malachi.RecordScan.Governor,
+            Malachi.RecordScan.Reader.Supervisor
+          ] do
         assert Process.whereis(name), inspect(name)
       end
     end

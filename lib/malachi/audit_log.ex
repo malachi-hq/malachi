@@ -37,6 +37,11 @@ defmodule Malachi.AuditLog do
   - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/2`); a topic under a legal
     hold is refused, and the refusal is recorded like any other
   - `:user_role_changed` - An administrator set or removed a user's console role (`Malachi.Auth.set_role/3`)
+  - `:records_inspected` - A user opened a record search or read a record on the console
+    (`Malachi.Console.Records`), written durably before anything is read: the topic, the mode, the range
+    asked for and the kind of key filter, never the key or a record
+  - `:records_inspection_ended` - A record search ended: its reason, and how many records matched, were
+    scanned and how many bytes it was charged
 
   ## Event Structure
 

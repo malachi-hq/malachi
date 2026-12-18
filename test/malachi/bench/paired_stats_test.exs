@@ -77,6 +77,32 @@ defmodule Malachi.Bench.PairedStatsTest do
     end
   end
 
+  describe "outcome/2 with a cost allowed before the run" do
+    defp tolerated(high, tolerance_pct) do
+      stat = %{signal: true, delta_us: 3.0, baseline_median_us: 100.0, ci95_high_us: high}
+      quiet = %{signal: false, delta_us: 0.0, baseline_median_us: 100.0, ci95_high_us: 0.0}
+
+      %{
+        case: "scan",
+        sufficient: true,
+        tolerance_pct: tolerance_pct,
+        comparisons: [%{stats: %{p50: stat, p99: quiet}}, %{stats: %{}}]
+      }
+    end
+
+    test "a slower SIGNAL whose interval stays within the allowed share passes" do
+      assert %{verdict: :pass, regressions: []} = PairedStats.outcome([tolerated(5.0, 5)], ["scan"])
+    end
+
+    test "a slower SIGNAL whose interval reaches past the allowed share is a regression" do
+      assert %{verdict: :regression, regressions: ["scan p50"]} = PairedStats.outcome([tolerated(5.1, 5)], ["scan"])
+    end
+
+    test "with no allowance any slower SIGNAL is a regression, as before" do
+      assert %{verdict: :regression} = PairedStats.outcome([tolerated(0.5, nil)], ["scan"])
+    end
+  end
+
   test "arms that did not run the same number of repetitions are refused, not truncated" do
     samples = %{paired_samples(5) | treatment: Enum.drop(paired_samples(5).treatment, 1)}
 

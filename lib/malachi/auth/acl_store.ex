@@ -33,10 +33,18 @@ defmodule Malachi.Auth.AclStore do
   unreachable ACL store returns `false` (deny): authorization must not grant access it cannot verify.
   """
   @spec authorized?(String.t(), AclRegistry.operation(), String.t()) :: boolean()
-  def authorized?(username, operation, topic) do
+  def authorized?(username, operation, topic), do: check(username, operation, topic) == {:ok, true}
+
+  @doc """
+  Whether `username` has a grant for `operation` on `topic`, from the local replica, or
+  `{:error, :unavailable}` when the replica did not answer: `authorized?/3` without the fail closed step, for
+  a caller that has to tell the two apart.
+  """
+  @spec check(String.t(), AclRegistry.operation(), String.t()) :: {:ok, boolean()} | {:error, :unavailable}
+  def check(username, operation, topic) do
     case AclServer.authorized?(server_id(), username, operation, topic) do
-      {:ok, allowed?} -> allowed?
-      {:error, _reason} -> false
+      {:ok, allowed?} -> {:ok, allowed?}
+      {:error, _reason} -> {:error, :unavailable}
     end
   end
 
