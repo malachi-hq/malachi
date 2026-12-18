@@ -132,13 +132,12 @@ defmodule Malachi.RecordScan.Reader do
     broker = Keyword.get_lazy(opts, :broker, fn -> DataPlaneRouter.shard_for(topic) end)
 
     # A page is cut to 256 KiB after the filter, but the store hands back whole batches before it: the most
-    # a reader holds at once is one inflated batch, with room for the page it makes of it.
-    Process.flag(:max_heap_size, %{
-      size: heap_words(),
-      kill: true,
-      error_logger: false,
-      include_shared_binaries: true
-    })
+    # a reader holds at once is one inflated batch, with room for the page it makes of it. The limit is on
+    # the heap alone. The records of a reply are slices of one buffer, the copy's read window or the batch it
+    # inflated, and counting shared binaries would count that buffer once per record: 245 records of a
+    # 256 KiB window count as 64 MiB. The buffer itself has its bound where it is made, the read window and
+    # the copy's inflate limit, and the reader holds one reply at a time.
+    Process.flag(:max_heap_size, %{size: heap_words(), kill: true, error_logger: false})
 
     with :ok <-
            Governor.admit(

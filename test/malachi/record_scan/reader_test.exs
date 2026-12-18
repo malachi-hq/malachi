@@ -96,6 +96,27 @@ defmodule Malachi.RecordScan.ReaderTest do
     assert values(page) == ["v2", "v1", "v0"]
   end
 
+  test "reads page after page of a sealed segment whose replies are slices of one read window", ctx do
+    # 2000 records of 1 KiB: a page of a few hundred of them shares one 256 KiB buffer of the copy
+    value = :binary.copy("x", 1_024)
+    topic = topic_with(for i <- 1..2_000, do: Record.new(value, key: "k#{i}"))
+    {:ok, _left, _right} = BrokerServer.split_range(DataPlaneRouter.shard_for(topic), {topic, 0})
+
+    {:ok, reader} = start_reader(ctx, topic, key: {:prefix, "no key has this prefix"})
+    monitor = Process.monitor(reader)
+
+    at =
+      Enum.reduce(1..4, 0, fn _turn, at ->
+        next_turn(ctx)
+        assert {:ok, %{at: next, items: []}} = page(reader, 0, %{at: at, seeking: false})
+        assert next > at
+        next
+      end)
+
+    assert at > 256, "the reader read past one page of a few hundred records"
+    refute_received {:DOWN, ^monitor, :process, ^reader, _reason}
+  end
+
   test "a page is cut at 256 KiB, and the next one starts where it was cut, in either direction", ctx do
     big = :binary.copy("x", 100 * 1024)
     topic = topic_with(for i <- 0..3, do: Record.new(big, key: "k#{i}"))
