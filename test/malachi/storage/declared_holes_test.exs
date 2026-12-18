@@ -87,10 +87,11 @@ defmodule Malachi.Storage.DeclaredHolesTest do
       end
 
       test "an index that only reaches the hole is not followed past it", context do
-        # Indexed before the holes were declared, so every entry lies before the hole.
+        # An index of every frame before the hole, and none past it.
         directory = segment_directory(%{context | tmp_dir: Path.join(context.tmp_dir, "indexed")})
-        write_damaged(directory, unquote(format), 6, [2])
-        :ok = Log.rebuild_index(directory, format: unquote(format), index_interval: 1)
+        path = write_damaged(directory, unquote(format), 6, [2])
+        [first, second | _] = frame_starts(File.read!(path), unquote(format))
+        File.write!(SegmentFiles.path(directory, SegmentFiles.id(0), :index), <<0::64, first::64, 1::64, second::64>>)
         declare_holes!(directory, unquote(format))
         log = recover!(directory, unquote(format))
 
@@ -242,6 +243,119 @@ defmodule Malachi.Storage.DeclaredHolesTest do
       end
     end
   end
+
+  for format <- [:record, :batch] do
+    describe "scrubbing a #{format} file with a declared hole" do
+      setup context do
+        directory = segment_directory(context)
+        path = write_damaged(directory, unquote(format), 6, [2])
+        measured = declare_holes!(directory, unquote(format))
+        %{directory: directory, path: path, measured: measured, lost: [{2, 1, :exact}]}
+      end
+
+      test "verifies clean across the hole, given the seal's stretches or only the manifest",
+           %{directory: directory, measured: measured, lost: lost} do
+        for opts <- [[lost: lost], []] do
+          assert {:ok, counts} = Log.verify(directory, [format: unquote(format)] ++ opts)
+          assert counts.records == 5
+          assert counts.logical_bytes == measured.logical_bytes
+        end
+      end
+
+      test "verifies clean against the seal's stretches with the manifest gone", %{directory: directory, lost: lost} do
+        File.rm!(manifest_path(directory))
+        assert {:ok, %{records: 5}} = Log.verify(directory, format: unquote(format), lost: lost)
+        assert {:error, %{reason: _damaged}} = Log.verify(directory, format: unquote(format))
+      end
+
+      test "reports damage the seal did not declare", %{directory: directory, path: path, lost: lost} do
+        bytes = File.read!(path)
+        File.write!(path, xor(bytes, Enum.at(frame_starts(bytes, unquote(format)), 4) + @inside_crc, 0x01))
+
+        assert {:error, %{position: position}} = Log.verify(directory, format: unquote(format), lost: lost)
+        assert position < byte_size(bytes)
+      end
+
+      test "a rotted manifest is rebuilt as the version 2 it was, from the seal's stretches",
+           %{directory: directory, lost: lost} do
+        {:ok, before} = Manifest.read(manifest_path(directory))
+        File.write!(manifest_path(directory), "rotted")
+
+        assert {:error, %{reason: :bad_manifest}} = Log.verify(directory, format: unquote(format), lost: lost)
+        assert :ok = Log.rebuild_index(directory, format: unquote(format), lost: lost)
+        assert Manifest.read(manifest_path(directory)) == {:ok, before}
+
+        log = recover!(directory, unquote(format))
+        assert offsets(Log.read(log, 3, 100)) == [3, 4, 5]
+      end
+
+      test "a rebuild from the manifest alone keeps its holes, and indexes past them", %{directory: directory} do
+        {:ok, before} = Manifest.read(manifest_path(directory))
+        assert :ok = Log.rebuild_index(directory, format: unquote(format), index_interval: 1)
+        assert Manifest.read(manifest_path(directory)) == {:ok, before}
+
+        index = File.read!(SegmentFiles.path(directory, SegmentFiles.id(0), :index))
+        assert for(<<offset::64, _position::64 <- index>>, do: offset) == [0, 1, 3, 4, 5]
+        assert {:ok, %{records: 5}} = Log.verify(directory, format: unquote(format))
+      end
+
+      test "with neither the seal's stretches nor a believed manifest, nothing is rewritten", %{directory: directory} do
+        File.write!(manifest_path(directory), "rotted")
+
+        assert {:error, %{reason: _damaged}} = Log.rebuild_index(directory, format: unquote(format))
+        assert File.read!(manifest_path(directory)) == "rotted"
+      end
+
+      test "stretches that do not match the damage are refused", %{directory: directory} do
+        File.rm!(manifest_path(directory))
+
+        for lost <- [[{1, 2, :exact}], [{2, 2, :exact}], [{2, 1, :exact}, {4, 1, :exact}]] do
+          assert {:error, :undeclared_damage} = Log.rebuild_index(directory, format: unquote(format), lost: lost)
+          assert {:error, %{reason: _damaged}} = Log.verify(directory, format: unquote(format), lost: lost)
+        end
+
+        refute File.exists?(manifest_path(directory))
+      end
+
+      test "a log that declares holes is never cut", %{directory: directory} do
+        log = recover!(directory, unquote(format))
+        assert Log.truncate_to(log, 4) == {:error, :declared_holes}
+        assert Log.truncate_to(log, 6) == {:ok, log}
+      end
+    end
+  end
+
+  test "a stretch running across two files is split between them", context do
+    directory = segment_directory(context)
+    # The last frame of the first file rotted, and the first frame of the second.
+    write_damaged(directory, :record, 4, [3])
+    write_damaged(directory, :record, 3, [0], base: 4)
+    lost = [{3, 2, :exact}]
+
+    assert {:ok, %{records: 5}} = Log.verify(directory, format: :record, lost: lost)
+    for base <- [0, 4], do: File.touch!(SegmentFiles.path(directory, SegmentFiles.id(base), :seal_marker))
+    assert :ok = Log.rebuild_index(directory, format: :record, lost: lost)
+
+    for {base, hole} <- [{0, {3, 1, :exact}}, {4, {4, 1, :exact}}] do
+      assert {:ok, %Manifest{holes: [{from, count, bound, _resume}]}} =
+               Manifest.read(SegmentFiles.path(directory, SegmentFiles.id(base), :manifest))
+
+      assert {from, count, bound} == hole
+    end
+  end
+
+  test "a batch file whose manifest went missing is measured as damaged, and no version 1 is cached", context do
+    directory = segment_directory(context)
+    write_damaged(directory, :batch, 6, [2])
+    declare_holes!(directory, :batch)
+    File.rm!(manifest_path(directory))
+
+    log = recover!(directory, :batch)
+    assert Log.logical_bytes(log) == 0
+    refute File.exists?(manifest_path(directory))
+  end
+
+  defp manifest_path(directory), do: SegmentFiles.path(directory, SegmentFiles.id(0), :manifest)
 
   test "a batch frame whose only damage is its base offset is never served", context do
     directory = segment_directory(context)

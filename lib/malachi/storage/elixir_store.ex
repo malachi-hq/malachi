@@ -835,14 +835,23 @@ defmodule Malachi.Storage.ElixirStore do
   defp verify_open(segment, path, file_descriptor, opts, preallocated?) do
     case file_format(file_descriptor, opts) do
       {:ok, format} ->
-        {scanned, valid_bytes, halt} = check_scan(file_descriptor, format, segment.base_offset)
+        # Damage the file holds beyond what is declared makes the holes moot: the scan then stops at the first
+        # damaged frame, declared or not, and reports it.
+        holes =
+          case file_holes(segment, path, file_descriptor, format, opts) do
+            {:ok, holes} -> holes
+            {:error, _undeclared_or_unreadable} -> []
+          end
+
+        {scanned, valid_bytes, halt} = check_scan(file_descriptor, format, segment.base_offset, holes)
 
         # Frames first: with the segment itself damaged the sidecar's verdict is moot, and
         # rebuilding an index over damaged frames would only bake the damage in.
         with {:ok, counts} <- verdict(file_descriptor, path, scanned, valid_bytes, halt, preallocated?),
-             counts = Map.put(counts, :format, format),
-             {:ok, counts} <- verify_index(segment, format, file_descriptor, valid_bytes, counts) do
-          verify_manifest(segment, counts)
+             counts = Map.merge(counts, %{format: format, holes: holes}),
+             {:ok, counts} <- verify_index(segment, format, file_descriptor, valid_bytes, counts),
+             {:ok, counts} <- verify_manifest(segment, counts) do
+          {:ok, reported(counts)}
         end
 
       {:error, {:format_mismatch, _found, _requested} = reason} ->
@@ -852,6 +861,10 @@ defmodule Malachi.Storage.ElixirStore do
         unreadable(path, reason)
     end
   end
+
+  # What `verify/3` answers: the scan's counts, and the holes it walked across when there were any.
+  defp reported(%{holes: []} = counts), do: Map.drop(counts, [:holes, :file_size])
+  defp reported(counts), do: Map.delete(counts, :file_size)
 
   # A segment that cannot be opened or measured is reported the way a frame that cannot be read already
   # is: damage at byte 0 carrying the POSIX reason, because to a scrub a copy nobody can read is damaged.
@@ -913,7 +926,7 @@ defmodule Malachi.Storage.ElixirStore do
 
     case Manifest.read(manifest_path) do
       {:ok, manifest} ->
-        if manifest == manifest_of(counts),
+        if manifest == manifest_of(segment, counts),
           do: {:ok, counts},
           else: {:error, manifest_damage(manifest_path, counts, :mismatch)}
 
@@ -925,7 +938,21 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
-  defp manifest_of(counts) do
+  # The manifest a scan's `counts` describe: version 1 for a file that declares no hole, and version 2, naming the
+  # file and recording its whole size, for one that does (`Malachi.Log.Manifest`).
+  defp manifest_of(segment, %{holes: [_ | _] = holes} = counts) do
+    %Manifest{} = without_holes = manifest_of(segment, %{counts | holes: []})
+
+    %{
+      without_holes
+      | stored_bytes: counts.file_size,
+        holes: holes,
+        segment: Path.basename(segment.directory),
+        base_offset: segment.base_offset
+    }
+  end
+
+  defp manifest_of(_segment, counts) do
     %Manifest{
       format: counts.format,
       record_count: counts.records,
@@ -994,7 +1021,9 @@ defmodule Malachi.Storage.ElixirStore do
   defp verdict(file_descriptor, path, scanned, valid_bytes, halt, preallocated?) do
     with {:ok, %{size: file_size}} <- File.stat(path),
          {:ok, shape} <- tail_shape(file_descriptor, valid_bytes, file_size) do
-      classified_verdict(classify_tail(halt, shape), path, scanned, valid_bytes, halt, shape, preallocated?)
+      with {:ok, counts} <-
+             classified_verdict(classify_tail(halt, shape), path, scanned, valid_bytes, halt, shape, preallocated?),
+           do: {:ok, Map.put(counts, :file_size, file_size)}
     else
       {:error, reason} -> unreadable(path, reason)
     end
@@ -1024,15 +1053,11 @@ defmodule Malachi.Storage.ElixirStore do
   # The verification scan: `walk/5` with an accumulator that only totals the summaries, which verify the
   # checksum without building a record (`Malachi.Log.Frames.summarize_one/2`). A scrub walks whole segments
   # only to confirm their checksums and count what they hold.
-  defp check_scan(file_descriptor, format, base_offset) do
-    {valid_bytes, scanned, halt} =
-      walk(
-        file_descriptor,
-        format,
-        base_offset,
-        fn summary, _position, totals -> total(totals, summary) end,
-        empty_totals()
-      )
+  defp check_scan(file_descriptor, format, base_offset, holes) do
+    on_frame = fn summary, _position, totals -> total(totals, summary) end
+
+    {valid_bytes, scanned, halt, _end_offset} =
+      walk_over(file_descriptor, {format, on_frame}, base_offset, 0, empty_totals(), holes)
 
     # Unlike recovery, a scrub reports a copy it cannot read as damage, carrying the POSIX reason: to the
     # scrub a copy nobody can read IS damaged, and the replication server is not the one asking.
@@ -1062,15 +1087,19 @@ defmodule Malachi.Storage.ElixirStore do
 
       with {:ok, file_descriptor} <- :file.open(path, [:read, :raw, :binary]) do
         try do
-          with {:ok, format} <- file_format(file_descriptor, opts) do
+          with {:ok, format} <- file_format(file_descriptor, opts),
+               {:ok, holes} <- file_holes(segment, path, file_descriptor, format, opts) do
             {scanned, valid_bytes, entries, halt, _end_offset} =
-              scan_segment(file_descriptor, format, segment.base_offset, index_interval, [])
+              scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes)
 
             # A scan cut short by a read error only indexed what it reached, and writing that would replace
-            # the sidecar with a partial one while reporting success.
+            # the sidecar with a partial one while reporting success. A file that holds damage nothing declares
+            # is not rewritten either: a manifest from that scan would describe the frames before the damage
+            # as the whole file, and replace one that declared the rest.
             with :ok <- readable(halt),
+                 {:ok, counts} <- verdict(file_descriptor, path, scanned, valid_bytes, halt, false),
                  :ok <- write_index(Segment.index_path(segment), entries) do
-              rebuild_manifest(segment, format, scanned, valid_bytes)
+              rebuild_manifest(segment, Map.merge(counts, %{format: format, holes: holes}))
             end
           end
         after
@@ -1084,18 +1113,70 @@ defmodule Malachi.Storage.ElixirStore do
 
   # The manifest is rewritten from the same scan when the segment has one to replace, or carries its seal
   # marker: both say the file is sealed, which is the only kind a manifest describes.
-  defp rebuild_manifest(segment, format, scanned, valid_bytes) do
+  defp rebuild_manifest(segment, counts) do
     path = manifest_path(segment)
 
-    if File.exists?(path) or File.exists?(Segment.seal_marker_path(segment)) do
-      Manifest.write(
-        path,
-        manifest_of(Map.merge(scanned, %{format: format, bytes: valid_bytes}))
-      )
-    else
-      :ok
+    if File.exists?(path) or File.exists?(Segment.seal_marker_path(segment)),
+      do: Manifest.write(path, manifest_of(segment, counts)),
+      else: :ok
+  end
+
+  # The holes a file is scanned across, with where reading resumes past each. Those the caller declares in
+  # `:lost`, the stretches the segment's seal declared (`Malachi.Metadata.lost/1`), come first: they are matched
+  # against the damage the file holds (`matched_holes/5`). A caller with none, which never knows the control
+  # plane's (`Malachi.Log.rebuild_index/2` from a directory), gets the holes the file's own manifest declares
+  # (`declared_holes/2`), and a file with neither declares nothing.
+  defp file_holes(segment, path, file_descriptor, format, opts) do
+    case clip_holes(Keyword.get(opts, :lost, []), segment.base_offset, Keyword.get(opts, :end_limit)) do
+      [] -> {:ok, declared_holes(segment, path)}
+      declared -> matched_holes(segment, path, file_descriptor, format, {declared, Keyword.get(opts, :end_limit)})
     end
   end
+
+  # The part of each stretch of `lost` that falls in this file: from its base offset up to `end_limit`, the next
+  # file's, when there is one.
+  defp clip_holes(lost, base_offset, end_limit) do
+    for {from, count, bound} <- lost,
+        first = max(from, base_offset),
+        last = if(end_limit, do: min(from + count, end_limit), else: from + count),
+        last > first,
+        do: {first, last - first, bound}
+  end
+
+  # The declared stretches with where reading resumes past each, when every damaged frame the file holds lies
+  # inside one of them and each starts and ends where the damage it covers does (a stretch joined from two
+  # (`Malachi.Log.Holes.coalesce/2`) covers the readable frames between them too, and resumes past the last).
+  # `{:error, :undeclared_damage}` otherwise: the file changed since its seal declared what it lost.
+  defp matched_holes(segment, path, file_descriptor, format, {declared, end_limit}) do
+    with {:ok, %{size: file_size}} <- File.stat(path),
+         scan = %{file_descriptor: file_descriptor, format: format, file_size: file_size, limit: end_limit},
+         {:ok, _end_offset, _totals, measured} <- measure_from(scan, segment.base_offset, 0, empty_totals(), []) do
+      measured = Enum.reverse(measured)
+
+      matched =
+        for {from, count, bound} <- declared do
+          case Enum.filter(measured, &(&1.from >= from and &1.from + &1.count <= from + count)) do
+            [%{from: ^from} | _] = inside -> resumed(List.last(inside), from, count, bound)
+            _uncovered -> nil
+          end
+        end
+
+      covered = Enum.count(measured, fn hole -> Enum.any?(declared, &inside?(hole, &1)) end)
+
+      if Enum.all?(matched, & &1) and covered == length(measured),
+        do: {:ok, matched},
+        else: {:error, :undeclared_damage}
+    end
+  end
+
+  defp resumed(%{from: last_from, count: last_count, resume: resume}, from, count, bound)
+       when last_from + last_count == from + count,
+       do: {from, count, bound, resume}
+
+  defp resumed(_last, _from, _count, _bound), do: nil
+
+  defp inside?(%{from: from, count: count}, {start, length, _bound}),
+    do: from >= start and from + count <= start + length
 
   @typedoc """
   A stretch of offsets `measure/3` found no readable frame for: from `from`, `count` offsets, `bound` saying

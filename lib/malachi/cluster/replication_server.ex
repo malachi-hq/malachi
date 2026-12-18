@@ -628,7 +628,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   An `end_offset` below the base offset the caller passed answers `{:error, :below_base_offset}` without
   opening the log and without failing the copy. An `end_offset` below the log's real base is refused by the log,
   after the log is opened and flushed; that refusal does not fail the copy, though an error opening or flushing the
-  log can.
+  log can. So is a cut of a log whose file declares lost stretches (`{:error, :declared_holes}`).
   Every storage error here takes the copy out of
   service, except a segment directory or seal marker that a read cannot list or stat. Those answer their reason and
   leave the copy in service, as opening does: bare on a log that is already open, as `{:storage, reason}` on one that
@@ -1932,8 +1932,8 @@ defmodule Malachi.Cluster.ReplicationServer do
             {:ok, state, log}
 
           # A refusal removes nothing, so there is nothing to count.
-          {:error, :below_base_offset, state} ->
-            {:error, :below_base_offset, state}
+          {:error, refusal, state} when refusal in [:below_base_offset, :declared_holes] ->
+            {:error, refusal, state}
 
           {:error, reason, state} ->
             report_trim(segment_id, removed_by_failed_cut(segment_id, held, base_offset, log))
@@ -2007,8 +2007,10 @@ defmodule Malachi.Cluster.ReplicationServer do
       {:ok, log} ->
         {:ok, put_log(state, segment_id, log), log}
 
-      {:error, :below_base_offset} ->
-        {:error, :below_base_offset, state}
+      # A log whose seal declared lost stretches is never cut: refused like a wrong number, and the copy, which can
+      # still serve every record past the holes, stays in service.
+      {:error, refusal} when refusal in [:below_base_offset, :declared_holes] ->
+        {:error, refusal, state}
 
       # An unreadable directory is not the caller's number and not a failed copy: it answers its reason, and the copy
       # stays in service, as opening it does.

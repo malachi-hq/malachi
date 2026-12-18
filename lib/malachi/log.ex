@@ -346,7 +346,8 @@ defmodule Malachi.Log do
   Answers `{:error, :below_base_offset}` for an `end_offset` under the log's first record, which is a
   caller asking about the wrong log rather than a log that needs emptying. An unreadable segment directory
   answers `{:error, {:segments_unreadable, reason}}` instead, because it says nothing about the caller's number.
-  A cut that removes records flushes buffered records first, as `seal/1` flushes: they are not durable, so nothing
+  A log whose file declares lost stretches (`Malachi.Log.Manifest`) answers `{:error, :declared_holes}`: what its
+  seal declared lost never changes afterwards, so no number is the caller's to cut it to. A cut that removes records flushes buffered records first, as `seal/1` flushes: they are not durable, so nothing
   has acknowledged them, but a truncation measured against a file that a pending write is about to extend would
   answer for the wrong bytes. A no-op or a refusal answers before that flush.
 
@@ -362,6 +363,7 @@ defmodule Malachi.Log do
         cond do
           base_offsets == [] -> {:error, :below_base_offset}
           end_offset < hd(base_offsets) -> {:error, :below_base_offset}
+          declares_holes?(log.directory, base_offsets) -> {:error, :declared_holes}
           true -> do_truncate_to(log, end_offset, base_offsets)
         end
       end
@@ -564,12 +566,17 @@ defmodule Malachi.Log do
     id = segment_id_for(base_offset)
 
     with {:ok, %{size: size}} <- File.stat(log_path) do
+      # A scan that walked across declared holes is cached with them, as the version 2 it replaces: a version 1
+      # would describe the file as ending at its first hole.
       manifest = %Manifest{
         format: counts.format,
         record_count: counts.records,
         logical_bytes: counts.logical_bytes,
         logical_hash: counts.logical_hash,
-        stored_bytes: size
+        stored_bytes: size,
+        holes: Map.get(counts, :holes, []),
+        segment: Path.basename(directory),
+        base_offset: base_offset
       }
 
       temporary = SegmentFiles.path(directory, id, :manifest_cache)
@@ -645,8 +652,8 @@ defmodule Malachi.Log do
       base_offsets ->
         initial = {:ok, %{records: 0, bytes: 0, logical_bytes: 0, files: 0}}
 
-        Enum.reduce_while(base_offsets, initial, fn base_offset, {:ok, totals} ->
-          case store.verify(directory, segment_id_for(base_offset), [base_offset: base_offset] ++ segment_opts) do
+        Enum.reduce_while(file_opts(base_offsets, segment_opts), initial, fn {base_offset, opts}, {:ok, totals} ->
+          case store.verify(directory, segment_id_for(base_offset), opts) do
             {:ok, %{records: records, bytes: bytes, logical_bytes: logical}} ->
               {:cont,
                {:ok,
@@ -724,9 +731,7 @@ defmodule Malachi.Log do
         {:error, :enoent}
 
       base_offsets ->
-        Enum.reduce_while(base_offsets, :ok, fn base_offset, :ok ->
-          opts = [base_offset: base_offset] ++ segment_opts
-
+        Enum.reduce_while(file_opts(base_offsets, segment_opts), :ok, fn {base_offset, opts}, :ok ->
           case store.rebuild_index(directory, segment_id_for(base_offset), opts) do
             :ok -> {:cont, :ok}
             {:error, _reason} = error -> {:halt, error}
@@ -736,6 +741,30 @@ defmodule Malachi.Log do
   end
 
   # --- internals ---
+
+  # Whether a file of the log declares lost stretches in a manifest that is believed: what a seal declared lost
+  # never changes after it, so such a log is never cut.
+  defp declares_holes?(directory, base_offsets) do
+    Enum.any?(base_offsets, fn base_offset ->
+      id = segment_id_for(base_offset)
+
+      match?(
+        {:ok, %Manifest{holes: [_ | _]}},
+        Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log))
+      )
+    end)
+  end
+
+  # Each file's options: its base offset and, for every file but the last, where the next one starts, which
+  # bounds the offsets it holds and so the part of a declared lost stretch (`:lost`) that is its.
+  defp file_opts(base_offsets, segment_opts) do
+    base_offsets
+    |> Enum.zip(tl(base_offsets) ++ [nil])
+    |> Enum.map(fn
+      {base_offset, nil} -> {base_offset, [base_offset: base_offset] ++ segment_opts}
+      {base_offset, limit} -> {base_offset, [base_offset: base_offset, end_limit: limit] ++ segment_opts}
+    end)
+  end
 
   defp do_truncate_to(%__MODULE__{} = log, end_offset, base_offsets) do
     {kept, dropped} = Enum.split_with(base_offsets, &(&1 < end_offset))

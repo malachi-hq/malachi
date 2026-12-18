@@ -13,6 +13,8 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
 
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.Scrubber
+  alias Malachi.Log.Manifest
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
@@ -97,6 +99,65 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
     assert {:ok, served} = ReplicationServer.read(name, segment_id, 0, 100)
     assert Enum.map(served, & &1.value) == ~w(a b)
     assert ReplicationServer.read(name, segment_id, 3, 100) == :eof
+  end
+
+  # The copy of `rotted_single_copy(2)` with its damaged frame declared lost, as a release leaves it, and the
+  # segment sealed in the control plane with that stretch.
+  defp released_single_copy do
+    {name, metadata, segment_id, log_file, directory} = rotted_single_copy(2)
+    :ok = stop_supervised(name)
+    measured = SegmentBytes.declare_holes!(Path.dirname(log_file), :record)
+    start_server(name, directory)
+
+    lost = [{2, 1, :exact}]
+    command = {:seal_segment, segment_id, 5, measured.logical_bytes, measured.stored_bytes, 1, lost}
+    {metadata, :ok} = Metadata.apply(metadata, command)
+    {name, metadata, segment_id, log_file, directory}
+  end
+
+  defp scrubber(name, metadata, directory) do
+    start_supervised!(
+      {Scrubber,
+       metadata_source: fn -> metadata end,
+       local_ref: name,
+       directory: directory,
+       apply_command: fn _command -> :ok end,
+       on_result: fn _result -> :ok end,
+       interval: 60_000}
+    )
+  end
+
+  test "the scrub verifies a copy whose seal declared a hole, and rebuilds its manifest with the hole" do
+    {name, metadata, segment_id, log_file, directory} = released_single_copy()
+    scrubber = scrubber(name, metadata, directory)
+    manifest_path = Path.rootname(log_file) <> ".manifest"
+    {:ok, manifest} = Manifest.read(manifest_path)
+
+    assert %{verified: [^segment_id], damaged: []} = Scrubber.scrub_now(scrubber)
+
+    File.write!(manifest_path, "rotted")
+    assert %{damaged: [{^segment_id, %{reason: :bad_manifest}}], repaired: [^segment_id]} = Scrubber.scrub_now(scrubber)
+    assert Manifest.read(manifest_path) == {:ok, manifest}
+    assert %{verified: [^segment_id], damaged: []} = Scrubber.scrub_now(scrubber)
+  end
+
+  test "the scrub still reports damage the seal did not declare" do
+    {name, metadata, segment_id, log_file, directory} = released_single_copy()
+    # The frame after the hole, at the position the manifest resumes at.
+    {:ok, %Manifest{holes: [{2, 1, :exact, resume}]}} = Manifest.read(Path.rootname(log_file) <> ".manifest")
+    flip_byte(log_file, resume + 12)
+
+    scrubber = scrubber(name, metadata, directory)
+    assert %{damaged: [{^segment_id, _verdict}], verified: []} = Scrubber.scrub_now(scrubber)
+  end
+
+  test "a cut of a copy whose seal declared a hole is refused, and the copy stays in service" do
+    {name, _metadata, segment_id, _log_file, _directory} = released_single_copy()
+
+    assert {:error, :declared_holes} = ReplicationServer.seal_at(name, segment_id, 0, 3)
+    assert ReplicationServer.failed_segments(name, [segment_id]) == {:ok, MapSet.new()}
+    assert {:ok, served} = ReplicationServer.read(name, segment_id, 3, 100)
+    assert Enum.map(served, & &1.value) == ~w(d e)
   end
 
   test "a copy whose damaged frame was declared lost serves both sides of it, and nothing in it" do

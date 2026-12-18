@@ -117,6 +117,7 @@ defmodule Malachi.Cluster.Scrubber do
   alias Malachi.I18n
   alias Malachi.Log
   alias Malachi.Log.Frames
+  alias Malachi.Log.Holes
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
   alias Malachi.Telemetry
@@ -346,7 +347,7 @@ defmodule Malachi.Cluster.Scrubber do
   end
 
   defp scrub_segment(segment, acc, state) do
-    case verify(state, segment.id) do
+    case verify(state, segment.id, Metadata.lost(segment)) do
       {:ok, counts} ->
         cross_check(segment, counts, acc, state)
 
@@ -374,14 +375,15 @@ defmodule Malachi.Cluster.Scrubber do
   # Applied to this node's copy to classify it, and to a peer's copy to decide whether it can be a
   # repair source. One predicate for both on purpose: a peer we would call damaged if it were ours is
   # not a copy worth deleting ours for. `length` and `byte_size` are only set at seal time, so an
-  # unset one simply does not constrain (`register_segment` leaves them nil until the seal lands).
+  # unset one simply does not constrain (`register_segment` leaves them nil until the seal lands). A copy holds
+  # the records of the segment's span less the stretches its seal declared lost (`Malachi.Log.Holes.held/2`).
   #
   # `byte_size` is the segment's logical size, so it is compared with the copy's logical bytes, which are the
   # same on every copy that holds the same records whatever the format stores them in. A peer on a release
   # that predates the batch format reports no logical bytes, and only holds record segments, whose logical
   # size is their size on disk.
   defp short_copy?(segment, counts) do
-    (is_integer(segment.length) and counts.records < segment.length) or
+    (is_integer(segment.length) and counts.records < Holes.held(segment.length, Metadata.lost(segment))) or
       (is_integer(segment.byte_size) and Map.get(counts, :logical_bytes, counts.bytes) < segment.byte_size)
   end
 
@@ -419,7 +421,7 @@ defmodule Malachi.Cluster.Scrubber do
   defp rebuild_index(segment, acc, state) do
     directory = Layout.segment_directory(state.directory, segment.id)
 
-    case Log.rebuild_index(directory) do
+    case Log.rebuild_index(directory, lost: Metadata.lost(segment)) do
       :ok ->
         {%{acc | repaired: [segment.id | acc.repaired]}, forget_damage(state, segment.id)}
 
@@ -688,7 +690,7 @@ defmodule Malachi.Cluster.Scrubber do
 
     with {:ok, ^to_offset} <-
            Catchup.run(state.resolved_ref, peer, segment.id, segment.start_offset, to_offset, opts),
-         {:ok, _counts} <- verify(state, segment.id) do
+         {:ok, _counts} <- verify(state, segment.id, Metadata.lost(segment)) do
       case seal_rebuilt(state, segment, to_offset) do
         :ok ->
           Tracer.set_attributes(%{"malachi.repair" => "ok"})
@@ -862,10 +864,13 @@ defmodule Malachi.Cluster.Scrubber do
     end
   end
 
-  defp verify(state, segment_id) do
+  # `lost` is what the segment's seal declared lost (`Malachi.Metadata.lost/1`), so the copy is read across it and
+  # judged against it. A peer asked to verify a copy is not given it, and reads its copy across what the copy's
+  # own manifest declares.
+  defp verify(state, segment_id, lost \\ []) do
     state.directory
     |> Layout.segment_directory(segment_id)
-    |> Log.verify()
+    |> Log.verify(lost: lost)
   end
 
   # A copy that is clean or repaired forgets its confirmation progress too: progress is only valid while the same

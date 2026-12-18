@@ -61,6 +61,13 @@ defmodule Malachi.Cluster.SealedOverrunTest do
       assert SealedOverrun.plan(metadata, [{id, :a}], 10) == []
     end
 
+    test "a single copy sealed with lost stretches is never cut or fenced" do
+      {metadata, [id]} = topic_with([{0, [:a], 0, nil}])
+      {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, id, 10, 1, 1, 0, [{4, 2, :exact}]})
+
+      assert SealedOverrun.plan(metadata, [{id, :a}], 10) == []
+    end
+
     test "a segment retention dropped between the probe and this call is skipped" do
       {metadata, [id]} = topic_with([{0, [:a, :b], 0, 4}])
       gone = {elem(id, 0), 99}
