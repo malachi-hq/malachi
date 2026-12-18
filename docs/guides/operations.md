@@ -288,18 +288,79 @@ replication factor:
   and writing rolls to a new segment, which is what NorthGuard does when a replica of a segment fails.
   Producers see nothing. The damaged copy is replaced by self-healing. At RF 2 one intact copy is
   enough: an acknowledgement needed both copies, so the intact one holds every acknowledged record.
-- **RF 1.** There is no other copy to seal on, so the range stops taking writes until an operator
-  acts. That is deliberate: the alternative was writing new records over ones that may have been
-  acknowledged. Rolling a single-copy segment on without that risk is tracked in
-  [#210](https://github.com/malachi-hq/malachi/issues/210).
+- **RF 1.** There is no other copy to seal on, so the heal pass seals the segment from the damaged
+  copy itself, at a point above every offset the segment ever assigned, and writing rolls to a new
+  segment. No offset is issued twice, and no byte of the `.log` file is changed. What the damage
+  destroyed is declared lost in the seal, and readers step over it. The next section says how.
 
-To recover a blocked range by hand, on the node that reported the damage:
+A torn tail is still dropped on restart, as before, because those bytes were never acknowledged. What
+changed is how a tail earns that label. A frame whose checksum matches the length its header declares,
+a valid frame starting where a damaged one says it ends, or a last frame that is complete apart from one
+bad byte is rot, and is kept. Some damage cannot be told apart from an interrupted write on a single
+copy, and is still dropped as one: a last frame whose written bytes end in zeros past the four a record
+with no headers ends in (a value, a timestamp or a compressed payload ending in zero), damage that zeroes
+the end of the file, and a damaged value length paired with a value built to look like headers. In
+the other direction, a power cut that writes pages out of order can leave a tail that reads as rot. On a
+single copy that costs a seal declaring offsets that were never acknowledged; at RF 2 or more the copy
+is replaced instead of cut, and if a power cut damages enough copies to deny the seal quorum (two of
+three at RF 3), the range waits for an operator where it used to cut and move on.
+
+### A segment sealed with lost offsets
+
+The single-copy seal reads the damaged copy once, outside the replication server's loop, and walks it
+frame by frame. At a damaged frame it jumps to the end that frame's header declares, or to an end its
+checksum proves, and goes on only if a valid frame with the expected offset starts there. Every stretch
+reached that way is readable, so the holes are only the damaged frames themselves, each counted exactly.
+When the last frame is damaged, or a jump lands nowhere valid, everything from there to the end of the
+file is lost and counted as a **ceiling**: the bytes left divided by the smallest frame of the format,
+39 bytes for a record and 62 for a batch, times the most records a batch can hold. A ceiling is never
+below the offsets actually written, which is what lets the next segment start above all of them, and it
+can be large: a jump that fails costs from 10^5 to 1.7 x 10^6 offsets in record format and from 10^12
+to 1.6 x 10^13 in batch format. Clients see offsets as 64 bit integers.
+
+What the seal records, and where to find it:
+
+- **The control plane.** The segment's `length` still spans the whole segment, holes included, so the
+  next segment starts exactly where it ends. The stretches go into the seal as `lost`, each with its
+  `from`, its `count` and whether that count is `exact` or an `upper_bound`. At most 64 per seal: past
+  that, the nearest stretches are joined, and the log line says how many readable records the joins
+  hid. The stretches never change after the seal.
+- **The log.** An error line, `sealing single-copy segment ... past its damaged tail`, naming the
+  segment, the offsets lost exactly, the ceiling and the number of stretches. Never record contents.
+- **Metrics.** `malachi_segments_sealed_with_loss_total` counts the seals, and
+  `malachi_offsets_declared_lost_total{bound}` the offsets they declared, `bound="exact"` or
+  `bound="upper"`. Both count **offsets, not records**. Either one moving is worth a page: it is data
+  the cluster could not keep.
+- **The API.** `GET /api/v1/topics/:topic/segments` carries `lost` on each segment.
+
+What readers see: the records on both sides of every hole, with their original offsets. A consumer
+stepping over a hole is handed a skip with `cause="lost"`, counted in `malachi_retention_skips_total`
+like the other causes, and on the wire it adds to the page's `expired` count, with `expired_exact` off
+when the stretch is a ceiling. A group's lag, its unread bytes and retention by record count all count
+the records a segment holds, never the stretches declared lost, so a hole neither pins a segment nor
+trips `backlog_full`.
+
+The copy itself stays on disk as it was, damaged frames included. A `.manifest` beside each internal
+file records the readable stretches, checked on open, so a restart serves both sides of the hole
+without waiting for the control plane. A new replica, when the replication factor is raised later,
+copies only the readable stretches. Scrub, heal and settle treat the declared stretches as expected and
+still report damage anywhere else.
+
+Two limits worth knowing. A frame that is readable but whose offset field rotted (a batch's
+`base_offset`, which the checksum does not cover) or whose length field rotted is declared lost with
+the damaged frames, because nothing proves its offset. And at RF 2 or more, when no copy is intact, the
+range still waits for an operator.
+
+To recover a blocked range by hand, on the node that reported the damage, when the heal pass cannot
+seal it (no intact copy at RF 2 or more; or damage that is not rot, such as a newer frame format or an
+I/O error, which the log line names):
 
 1. Stop the node and copy the segment's `.log` file somewhere safe. The frames after the damage are
    still in it.
 2. Either truncate the file at the `position` the integrity log line reported, accepting the loss of
-   everything from there on, or, with a replica elsewhere, remove this node's copy of the segment
-   directory and let the cluster re-replicate it.
+   everything from there on and that the offsets past it are issued again to new records, or, with a
+   replica elsewhere, remove this node's copy of the segment directory and let the cluster
+   re-replicate it.
 3. Start the node again.
 
 ## Chaos certification
@@ -329,7 +390,7 @@ invariants above, the storage run requires **physical reconvergence**: every nod
 chaos-topic segment must be readable and hold the same records, byte for byte over the valid part of
 its files, and a sealed segment exactly its sealed length. The files themselves need not match: only
 a fenced copy has its preallocated tail trimmed, and each node rolls its internal files at its own
-sync points. Corruption always targets follower copies;
+sync points. Corruption in the RF 3 phases always targets follower copies;
 corruption of a primary copy is seal-on-failure territory (roadmap). A storage FAILURE is not: when a
 write or read fails on a node (a full volume, a failing device), that node stops using the segment's
 copy, answers `{:error, {:storage, reason}}` for it, counts it in `malachi_storage_failures_total`, and
@@ -342,6 +403,13 @@ last event fills a node's volume to certify it. In-place corruption that keeps t
 (bit rot) and a rotted sparse index are covered too, by the integrity scrub described above. The run
 sets `MALACHI_SEGMENT_MAX_BYTES` and `MALACHI_LOG_ROLL_MAX_BYTES` low so segments seal and roll
 within the window; both knobs are available to any deployment that wants smaller roll sizes.
+
+A last phase runs a fresh cluster at RF 1. With the node that holds an active segment stopped, it
+writes down what that only copy holds, inverts a byte in the middle of its records and starts the node
+again. The phase passes when the segment is sealed with the rotted stretch declared lost and a new
+segment follows it in its range, produce comes back, the node logged the seal, the copy still serves
+every record it held outside the declared stretches with the same value and nothing inside them, and a
+full read misses no acknowledged write except those the seal declared lost.
 
 `scripts/docker-config-chaos.sh` certifies config deployments, the way this repo deploys them (one
 image, config via env): a harmless setting is rolled across the nodes one at a time, requiring the
@@ -468,8 +536,9 @@ The readers:
 - **`malachi_retention_skips_total{topic,reader,group,origin,span,cause}`**: how many times a reader was
   moved past data no longer served. `cause="expired"` is data retention expired or an operator deleted;
   `cause="purged"` is a stretch below the range's logical start, which an operator's purge removed from
-  every reader on purpose (see [Purging a topic](purging-a-topic.md)). Each distinct skip is
-  counted once, however often a group re-reads it before committing. `reader` says which kind of reader
+  every reader on purpose (see [Purging a topic](purging-a-topic.md)); `cause="lost"` is a stretch a
+  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets)).
+  Each distinct skip is counted once, however often a group re-reads it before committing. `reader` says which kind of reader
   it was: `group` names it in `group`, `none` is a fetch outside a group and `other` a group folded by
   the label cap, both with an empty `group`. Nothing reserves a group name, so `reader` is what keeps a
   group that calls itself `__other__` apart from those two buckets. **`origin="cursor"` is the

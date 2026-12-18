@@ -196,6 +196,7 @@ not conflate them.
 | `length` | Record count; **nil while active** |
 | `byte_size` | **nil while active**; set from the seal command |
 | `sealed_at` | Epoch ms; nil while active |
+| `lost` | Stretches a single-copy seal declared lost, `{from, count, exact or upper_bound}`; empty otherwise |
 
 **On disk**, `Malachi.Log.Segment` (`log/segment.ex:23-45`): `byte_size` and `record_count` count
 **flushed** bytes and records only. Files are `<base_offset>.log`, `.idx`, `.sealed`, with a
@@ -212,6 +213,7 @@ whole log `SEALED` marker written with fsync of the directory (`log.ex:186-199`)
 | Failed | The storage failure latch; reported by `failed_segments/3` |
 | Short copy | Stored bytes below the sealed `byte_size` (`SelfHealing`) |
 | Ahead of sealed end | #175, a copy holding a record past the sealed length |
+| Declared hole | The readable stretches in the `.manifest` (version 2) beside a file with damaged frames, trusted on open |
 
 SOURCE: `GET /api/v1/topics/:topic/segments` (#230) reports, per copy, `failed` (the failure latch) and
 `damaged` (`Scrubber.damaged/1`), each node answering for its own copies, and per segment whether it is
@@ -648,7 +650,7 @@ consecutive values answers "how long was this copy in this state", and a status 
 merges answers "how did each scrub pass turn out". Both exist, on different screens.
 
 SOURCE (#230): `GET /api/v1/topics/:topic/segments`, paged, with `range`, `segment`, `state`,
-`start_offset`, `length`, `byte_size`, `opened_at`, `sealed_at`, `primary` and `replica_set` **as node
+`start_offset`, `length`, `byte_size`, `lost`, `opened_at`, `sealed_at`, `primary` and `replica_set` **as node
 names** (a single node's pid replicas included, which used to arrive as `"#PID<0.807.0>"`), each copy with
 its conditions from the vocabulary above that the cluster can tell today (`active`, `sealed`, `failed`,
 `damaged`, `unknown`), `under_replicated`, and a resolved `health` label and severity. GAP: `fenced`,
