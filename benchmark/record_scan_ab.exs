@@ -101,7 +101,7 @@ defmodule RecordScanAB do
     consumer = start_consumer(root)
     latencies = TcpProducer.run(@topic, seconds)
     consumed = stop(consumer)
-    read = if scan, do: stop_searches(scan), else: %{reads: 0, charged_bytes: 0}
+    read = if scan, do: stop_searches(scan), else: %{reads: 0, charged_bytes: 0, duration_ms_sum: 0}
     sorted = Enum.sort(latencies)
 
     latencies
@@ -162,9 +162,10 @@ defmodule RecordScanAB do
   # --- the searches ---
 
   # Searches in a loop, each by a user of its own (a user may hold two), until they are stopped. What they
-  # read comes from the governor's telemetry, which every read reports.
+  # read comes from the governor's telemetry, which every read reports, with how long it took: the node's
+  # pause after a read is four times that, so the durations say why the searches read as much as they did.
   defp start_searches do
-    {:ok, counter} = Agent.start_link(fn -> %{reads: 0, charged_bytes: 0, refused: %{}} end)
+    {:ok, counter} = Agent.start_link(fn -> %{reads: 0, charged_bytes: 0, durations: [], refused: %{}} end)
     handler = "record-scan-ab-#{System.unique_integer([:positive])}"
 
     :telemetry.attach(
@@ -172,7 +173,12 @@ defmodule RecordScanAB do
       [:malachi, :record_scan, :read],
       fn _event, measurements, _meta, _config ->
         Agent.update(counter, fn seen ->
-          %{reads: seen.reads + 1, charged_bytes: seen.charged_bytes + measurements.charged_bytes}
+          %{
+            seen
+            | reads: seen.reads + 1,
+              charged_bytes: seen.charged_bytes + measurements.charged_bytes,
+              durations: [measurements.duration_ms | seen.durations]
+          }
         end)
       end,
       nil
@@ -222,7 +228,16 @@ defmodule RecordScanAB do
       raise "the searches read nothing; refused: #{inspect(seen.refused)}"
     end
 
-    Map.take(seen, [:reads, :charged_bytes])
+    durations = Enum.sort(seen.durations)
+
+    seen
+    |> Map.take([:reads, :charged_bytes])
+    |> Map.merge(%{
+      duration_ms_sum: Enum.sum(durations),
+      duration_ms_p50: PairedStats.pctl(durations, 50),
+      duration_ms_max: List.last(durations),
+      refused: seen.refused
+    })
   end
 
   # --- the consumer ---
