@@ -1,0 +1,142 @@
+defmodule Malachi.Log.Holes do
+  @moduledoc """
+  The stretches of offsets a sealed segment declares lost, and every count that has to step over them.
+
+  A segment with a single copy whose tail rotted is sealed above every offset it ever assigned, and the
+  frames it can no longer read are declared lost in the control plane at that seal. From then on the
+  segment's `length` spans the readable records AND the lost ones, so the successor starts exactly where
+  the segment ends, and `length` is no longer how many records the segment holds. Anything that counts
+  records, decides where a read goes next, or checks a copy against the seal asks this module, so the
+  arithmetic exists once.
+
+  A hole is `{from, count, bound}`:
+
+    * `from` is the first lost offset and `count` how many follow it, `count >= 1`;
+    * `bound` is `:exact` when every offset in it is known to have been assigned (the frames on both
+      sides of it were read), or `:upper_bound` when `count` is a ceiling taken from the bytes the damage
+      covers, which is what the end of a segment whose last frames are unreadable gets.
+
+  A list of holes is sorted by `from`, its holes are disjoint and do not touch, and there are at most
+  `max/0` of them, which keeps a seal command and the metadata that replicates it bounded. A list longer
+  than that is brought down by `coalesce/2`, which declares the readable records between the closest
+  holes lost too, and says how many.
+
+  Pure: no I/O, no process, no clock. Every function here takes the list exactly as the control plane
+  holds it.
+  """
+
+  @max_holes 64
+
+  @typedoc "One lost stretch: the first offset, how many offsets, and whether the count is exact or a ceiling."
+  @type hole :: {non_neg_integer(), pos_integer(), bound()}
+  @type bound :: :exact | :upper_bound
+  @type t :: [hole()]
+
+  @doc "The most holes one segment declares."
+  @spec max() :: pos_integer()
+  def max, do: @max_holes
+
+  @doc """
+  How many records a segment of `length` offsets holds once its holes are taken out. A segment with no
+  holes holds `length`.
+  """
+  @spec held(non_neg_integer(), t()) :: non_neg_integer()
+  def held(length, holes), do: length - lost_count(holes)
+
+  @doc "How many offsets `holes` declare lost, in all."
+  @spec lost_count(t()) :: non_neg_integer()
+  def lost_count(holes), do: Enum.reduce(holes, 0, fn {_from, count, _bound}, acc -> acc + count end)
+
+  @doc """
+  The first offset at or after `offset` that is not lost: `offset` itself when no hole covers it, or the
+  offset right after the hole that does. The holes never touch, so one step is enough.
+  """
+  @spec next_readable(non_neg_integer(), t()) :: non_neg_integer()
+  def next_readable(offset, holes) do
+    case Enum.find(holes, fn {from, count, _bound} -> offset >= from and offset < from + count end) do
+      nil -> offset
+      {from, count, _bound} -> from + count
+    end
+  end
+
+  @doc """
+  How many offsets in `[from, to)` are lost. Zero for an empty or inverted range.
+  """
+  @spec lost_between(non_neg_integer(), non_neg_integer(), t()) :: non_neg_integer()
+  def lost_between(from, to, _holes) when to <= from, do: 0
+
+  def lost_between(from, to, holes) do
+    Enum.reduce(holes, 0, fn {start, count, _bound}, acc ->
+      acc + max(0, min(to, start + count) - max(from, start))
+    end)
+  end
+
+  @doc """
+  Whether any hole in `[from, to)` is only a ceiling, so a count taken over that range is one too.
+  """
+  @spec upper_bound_between?(non_neg_integer(), non_neg_integer(), t()) :: boolean()
+  def upper_bound_between?(from, to, holes) do
+    Enum.any?(holes, fn {start, count, bound} -> bound == :upper_bound and start < to and start + count > from end)
+  end
+
+  @doc """
+  Brings `holes` down to at most `limit` holes, and answers how many readable offsets that declared lost.
+
+  While there are too many, the two neighbours with the smallest gap between them become one hole
+  spanning both and the gap; ties go to the earliest pair, so the answer is the same on every node. A
+  merged hole is `:upper_bound` when either side was, and `:exact` otherwise: every offset in the gap was
+  assigned, since it was read. No hole ever shrinks and none moves, so every offset declared lost before
+  is still declared lost after.
+
+  A list already within `limit` comes back unchanged, with 0.
+  """
+  @spec coalesce(t(), pos_integer()) :: {t(), non_neg_integer()}
+  def coalesce(holes, limit \\ @max_holes) when is_integer(limit) and limit >= 1, do: coalesce(holes, limit, 0)
+
+  defp coalesce(holes, limit, hidden) when length(holes) <= limit, do: {holes, hidden}
+
+  defp coalesce(holes, limit, hidden) do
+    index = closest_pair(holes)
+    {before, [{from, count, bound}, {next_from, next_count, next_bound} | rest]} = Enum.split(holes, index)
+    gap = next_from - (from + count)
+    merged = {from, next_from + next_count - from, merged_bound(bound, next_bound)}
+    coalesce(before ++ [merged | rest], limit, hidden + gap)
+  end
+
+  # The index of the first hole of the pair with the smallest gap between them.
+  defp closest_pair(holes) do
+    holes
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.with_index()
+    |> Enum.min_by(fn {[{from, count, _}, {next_from, _, _}], index} -> {next_from - (from + count), index} end)
+    |> elem(1)
+  end
+
+  defp merged_bound(:exact, :exact), do: :exact
+  defp merged_bound(_bound, _other), do: :upper_bound
+
+  @doc """
+  Whether `holes` is a list a seal may declare for the segment that starts at `start_offset` and spans
+  `length` offsets: not empty, at most `max/0` holes, each well formed and inside the segment, sorted,
+  and neither overlapping nor touching its neighbour. Touching holes would be one hole written as two,
+  which `next_readable/2` steps over in a single step only when there is none.
+  """
+  @spec valid?(term(), non_neg_integer(), non_neg_integer()) :: boolean()
+  def valid?([_ | _] = holes, start_offset, length) when length(holes) <= @max_holes do
+    Enum.all?(holes, &well_formed?(&1, start_offset, start_offset + length)) and apart?(holes)
+  end
+
+  def valid?(_holes, _start_offset, _length), do: false
+
+  defp well_formed?({from, count, bound}, first, past)
+       when is_integer(from) and is_integer(count) and count >= 1 and bound in [:exact, :upper_bound],
+       do: from >= first and from + count <= past
+
+  defp well_formed?(_hole, _first, _past), do: false
+
+  defp apart?(holes) do
+    holes
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.all?(fn [{from, count, _}, {next_from, _, _}] -> from + count < next_from end)
+  end
+end
