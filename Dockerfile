@@ -46,16 +46,12 @@ LABEL org.opencontainers.image.title="Malachi" \
 
 # zlib, libssl3, libcrypto3 and the busybox packages carry explicit minimum versions, each the release
 # of this Alpine branch that carries the latest security fix. The pinned base image already ships zlib and
-# OpenSSL at their minimums; its busybox is older, so this step upgrades the busybox packages. A fix
+# OpenSSL at their minimums; its busybox is older, so the second step upgrades the busybox packages. A fix
 # Alpine releases after the pinned digest reaches the image only when a minimum names it: apk add
 # does not upgrade an installed package that already satisfies its constraint, and it fails the build
 # if the repository no longer has the version. The OpenSSL
 # libraries are overwritten by the builder's copy below; pinning them here keeps the apk database, which
-# image scanners read, honest about what ships. busybox, busybox-binsh and ssl_client are built from one
-# source and are patched together, so they share one minimum. The busybox version named in
-# .vex/malachi.openvex.json is that minimum, not what a newer base digest may install: a digest bump
-# that brings a newer busybox moves the minimum with it. Each future CVE in these packages moves these
-# minimums.
+# image scanners read, honest about what ships. Each future CVE in these packages moves these minimums.
 RUN apk add --no-cache \
         libstdc++ \
         libgcc \
@@ -63,10 +59,20 @@ RUN apk add --no-cache \
         ca-certificates \
         'zlib>=1.4-r0' \
         'libssl3>=3.5.10-r0' \
-        'libcrypto3>=3.5.10-r0' \
-        'busybox>=1.38.0-r13' \
-        'busybox-binsh>=1.38.0-r13' \
-        'ssl_client>=1.38.0-r13'
+        'libcrypto3>=3.5.10-r0'
+
+# busybox, busybox-binsh and ssl_client are built from one source and are patched together, so they share
+# one minimum per architecture. The busybox versions named in .vex/malachi.openvex.json are these minimums,
+# not what a newer base digest may install: a digest bump that brings a newer busybox moves them with it.
+# The aarch64 branch is a temporary exception: Alpine's ARM build host has been unreachable since 2026-12-15,
+# so its aarch64 repository holds nothing newer than 1.38.0-r9, and requiring the fixed release there would
+# fail the linux/arm64 build. SECURITY.md lists what that leaves open. Once the aarch64 repository has the
+# other branch's version, delete the exception and go back to one minimum. apk --print-arch rather than
+# TARGETARCH, which a build without BuildKit leaves empty.
+RUN case "$(apk --print-arch)" in \
+      aarch64) apk add --no-cache 'busybox>=1.38.0-r9' 'busybox-binsh>=1.38.0-r9' 'ssl_client>=1.38.0-r9' ;; \
+      *) apk add --no-cache 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' ;; \
+    esac
 
 # Copy OpenSSL libraries from builder to ensure binary compatibility with crypto.so. The
 # elixir:1.19-otp-28-alpine image has crypto.so compiled against its own Alpine release's OpenSSL, and the

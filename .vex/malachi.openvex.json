@@ -20,7 +20,41 @@
         }
       ],
       "status": "fixed",
-      "status_notes": "Alpine fixed this in busybox 1.38.0-r11. The image installs busybox 1.38.0-r13 or newer, the minimum version its Dockerfile requires."
+      "status_notes": "Alpine fixed this in busybox 1.38.0-r11. The linux/amd64 image installs busybox 1.38.0-r13 or newer, the minimum version its Dockerfile requires there; the linux/arm64 image has its own statement."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2025-60876",
+        "description": "BusyBox wget accepts raw CR (0x0D)/LF (0x0A) and other C0 control bytes in the HTTP request-target, allowing the request line to be split and attacker-controlled headers to be injected when wget is given an attacker-controlled URL."
+      },
+      "products": [
+        {
+          "@id": "pkg:docker/hectorcardoso/malachi@latest",
+          "subcomponents": [
+            { "@id": "pkg:apk/alpine/busybox@1.38.0-r9?arch=aarch64" }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The linux/arm64 image still ships busybox 1.38.0-r9, because Alpine has published no newer aarch64 package. The image invokes busybox wget in exactly one place, the Docker HEALTHCHECK, with a fixed literal URL (http://127.0.0.1:4041/health) on the container's own loopback interface, so no attacker-controlled URL ever reaches wget."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-124747",
+        "description": "Heap buffer overflow in BusyBox wget when it resumes an FTP download."
+      },
+      "products": [
+        {
+          "@id": "pkg:docker/hectorcardoso/malachi@latest",
+          "subcomponents": [
+            { "@id": "pkg:apk/alpine/busybox@1.38.0-r9?arch=aarch64" }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The linux/arm64 image still ships busybox 1.38.0-r9, because Alpine has published no newer aarch64 package. The image invokes busybox wget in exactly one place, the Docker HEALTHCHECK, with a fixed literal URL (http://127.0.0.1:4041/health) on the container's own loopback interface, so wget never opens an FTP connection and never resumes a download."
     }
   ]
 }
