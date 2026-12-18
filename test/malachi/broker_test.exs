@@ -233,6 +233,18 @@ defmodule Malachi.BrokerTest do
       assert offsets(page) == [2]
     end
 
+    test "a scan view ends a retired range where it was sealed, though this frontend has no end for it",
+         %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+      # a node that has not probed the parent at all yet
+      broker = %{broker | offsets: Map.delete(broker.offsets, root_id)}
+
+      {:ok, view} = Broker.scan_view(broker, "events")
+      assert ReadView.fetch_end(view, root_id) == {:ok, 3}
+    end
+
     test "steps over a missing segment and a purge, and reports each as a skip", %{store: store} do
       {broker, root_id} = range_with_hole(store)
 
