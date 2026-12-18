@@ -479,9 +479,14 @@ defmodule Malachi.Console.ApiRecordsTest do
   end
 
   describe "one record by its cursor" do
-    # The value route answers raw bytes, which the shared helper would try to read as JSON.
+    # The value route answers raw bytes, which the shared helper would try to read as JSON. A read of a large
+    # value leaves the node's read budget below zero, so the next one waits for it to refill: longer than the
+    # shared helper waits for an answer.
     defp get(token, path) do
-      response = HttpClient.get(Endpoint.port(), path, [{"Authorization", "Bearer #{token}"}])
+      {:ok, socket} = HttpClient.connect(Endpoint.port())
+      :ok = HttpClient.send_raw(socket, HttpClient.encode("GET", path, [{"Authorization", "Bearer #{token}"}]))
+      {:ok, response, ""} = HttpClient.recv(socket, "", timeout: 15_000)
+      :gen_tcp.close(socket)
       headers = Map.new(response.headers)
       json = if headers["content-type"] =~ ~r/json/, do: Jason.decode!(response.body)
       %{status: response.status, headers: headers, body: response.body, json: json}
