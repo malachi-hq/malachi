@@ -262,6 +262,15 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
       assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}, 1_000
     end
 
+    defp await_work_ended(_server, 0), do: flunk("the work never ended")
+
+    defp await_work_ended(server, tries) do
+      if :sys.get_state(server).damaged_work.running != nil do
+        Process.sleep(10)
+        await_work_ended(server, tries - 1)
+      end
+    end
+
     test "a crash in the work reaches the server as a message, never as an exit" do
       {name, _metadata, segment_id, log_file, _directory} = rotted_single_copy(2, store: FaultySegmentStore)
       directory = Path.dirname(log_file)
@@ -270,14 +279,13 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
       FaultySegmentStore.fail(directory, :measure, :not_a_measurement)
 
       server = Process.whereis(name)
-      {:links, before} = Process.info(server, :links)
 
       capture_log(fn ->
         assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
-        {:links, now} = Process.info(server, :links)
-        assert [worker] = now -- before
-        monitor = Process.monitor(worker)
-        assert_receive {:DOWN, ^monitor, :process, ^worker, _crash}, 5_000
+        # The crash may come before any call returns, so what is waited for is the server recording that the work
+        # ended, never the worker itself.
+        await_work_ended(server, 500)
+
         # Answered by the server that started it, which asks again on the next call.
         assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
       end)
