@@ -61,6 +61,20 @@ defmodule Malachi.HTTP.Problem do
     "errors.policies.duplicate_policy_field" => 400,
     "errors.policies.missing_policy_field" => 400,
     "errors.policies.timeout" => 503,
+    "errors.records.forbidden" => 403,
+    "errors.records.invalid_parameter" => 400,
+    "errors.records.invalid_cursor" => 400,
+    "errors.records.invalid_next" => 400,
+    "errors.records.unknown_range" => 400,
+    "errors.records.too_many_ranges" => 400,
+    "errors.records.not_found" => 404,
+    "errors.records.gone" => 410,
+    "errors.records.busy" => 429,
+    "errors.records.unsupported_node" => 503,
+    "errors.records.node_unavailable" => 503,
+    "errors.records.audit_unavailable" => 503,
+    "errors.records.unavailable" => 503,
+    "errors.records.read_failed" => 503,
     "errors.http.unavailable" => 503
   }
 
@@ -177,6 +191,49 @@ defmodule Malachi.HTTP.Problem do
   defp classify({field_reason, field})
        when field_reason in [:unknown_policy_field, :invalid_policy_field, :duplicate_policy_field],
        do: {"errors.policies.#{field_reason}", %{"field" => field}}
+
+  # A record search refused before its stream opened (`Malachi.Console.Records`).
+  defp classify({:records, {kind, parameter}})
+       when kind in [
+              :unknown_parameter,
+              :repeated_parameter,
+              :missing_parameter,
+              :invalid_parameter,
+              :unsupported_parameter
+            ],
+       do: {"errors.records.invalid_parameter", %{"parameter" => parameter, "reason" => Atom.to_string(kind)}}
+
+  defp classify({:records, {:conflicting_parameters, first, second}}),
+    do:
+      {"errors.records.invalid_parameter",
+       %{"parameter" => first, "conflicts_with" => second, "reason" => "conflicting_parameters"}}
+
+  defp classify({:records, reason}) when reason in [:too_many_active_ranges, :too_many_ranges],
+    do: {"errors.records.too_many_ranges", %{"reason" => Atom.to_string(reason)}}
+
+  # a reader that found the topic gone, or the broker without metadata, after the search was planned
+  defp classify({:records, reason}) when reason in [:no_such_topic, :metadata_unavailable],
+    do: {"errors.records.unavailable", %{}}
+
+  defp classify({:records, {:gone, cause}}), do: {"errors.records.gone", %{"reason" => Atom.to_string(cause)}}
+
+  defp classify({:records, reason}) when reason in [:busy, :user_busy],
+    do: {"errors.records.busy", %{"reason" => Atom.to_string(reason), "retry_after_ms" => 1_000}}
+
+  defp classify({:records, reason})
+       when reason in [
+              :forbidden,
+              :not_found,
+              :invalid_cursor,
+              :invalid_next,
+              :unknown_range,
+              :unsupported_node,
+              :node_unavailable,
+              :audit_unavailable,
+              :unavailable,
+              :read_failed
+            ],
+       do: {"errors.records.#{reason}", %{}}
 
   # unavailable for a reason the response can name, such as the nodes that did not answer
   defp classify({:unavailable, members}) when is_map(members), do: {"errors.http.unavailable", members}

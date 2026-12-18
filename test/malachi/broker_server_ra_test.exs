@@ -1223,6 +1223,9 @@ defmodule Malachi.BrokerServerRaTest do
     [ghost_topic | _] = for {name, {:error, :metadata_unavailable}} <- Enum.zip(names, results), do: name
     assert BrokerServer.purge(control, ghost_topic, {:before, 0}) == {:error, :metadata_unavailable}
 
+    # A record search's view is refused the same way, rather than showing a topic it cannot see as empty.
+    assert BrokerServer.scan_view(control, ghost_topic) == {:error, :metadata_unavailable}
+
     # And the node says it is not ready, so an orchestrator stops routing to it rather than letting it
     # answer half its keyspace with a successful lie.
     refute BrokerServer.metadata_ready?(control)

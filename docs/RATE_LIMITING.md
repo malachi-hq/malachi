@@ -79,6 +79,27 @@ Prometheus export (a refusal counts under the quota that refused it), and the to
 blocked identifiers under `/rate_limits`. Before this was enforced those counters could only ever read
 zero, which was indistinguishable from "nobody hit the limit".
 
+### Record search on the console
+
+Reading records back on the console (`GET /api/v1/records` and the single record routes) is not rationed
+by the rate limiter above but by a governor of its own on each node (`Malachi.RecordScan.Governor`),
+because what it protects is not a request rate but the process that appends to a range, which a search's
+reads go through:
+
+| limit | keyed by | applied at | default |
+|---|---|---|---|
+| read rate | node, every search together | each read, charged after it ends | 1 MiB/s (`MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC`) |
+| one read at a time | node | each read, then a pause of four times its duration, at most 5 s | always |
+| readers | node | a search's reader on the node that serves its ranges | 8 |
+| searches | node that receives them, and user | a search request | 8, 2 per user |
+| record reads | node, and user | a single record read | 4, 2 per user |
+| one request | the request | a search | 256 MiB charged or 60 s, then `done` with a `next` |
+
+A read is charged what the store handed back before any filter (at least 256 KiB), plus 256 KiB for the
+store's read window and, on a sealed segment, 256 KiB for the index it reads again. A request over a slot
+limit is answered `429` (`errors.records.busy`) before anything is read. The limits are per node, like the
+others here; `docs/guides/operations.md` says what they do not bound.
+
 ## Features
 
 ### Rate Limiting

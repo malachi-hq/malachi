@@ -17,7 +17,22 @@ defmodule Malachi.Auth.Authorization do
   produce/consume hot path pays for an ACL lookup only when the decision actually needs it (strict mode, or a
   user without the global permission), never when admin or a global permission already settles it. Pure and
   total; `strict?` comes from config, so this module has no dependencies and is exhaustively testable.
+
+  `topic_access/3` and `topic_allowed?/3` are the same decision for a principal and a topic, with strict
+  mode read from the configuration and the grant read from `Malachi.Auth.AclStore`: the one check the wire
+  protocol and the console both make. The protocol fails closed (`topic_allowed?/3`); the console tells an
+  ACL store that could not answer apart from a refusal (`topic_access/3`), so a search can end with an
+  error instead of reporting a revocation that did not happen.
   """
+
+  alias Malachi.Auth.AclStore
+
+  @typedoc "Who asks: a user name (`nil` for none) and the user's global permissions."
+  @type principal :: %{
+          required(:username) => String.t() | nil,
+          required(:permissions) => [atom()],
+          optional(atom()) => term()
+        }
 
   @doc """
   Whether `permissions` make a **superuser**: `:admin` holds every wire operation and every console role.
@@ -34,10 +49,36 @@ defmodule Malachi.Auth.Authorization do
   @spec allow?([atom()], atom(), boolean(), (-> boolean())) :: boolean()
   def allow?(permissions, operation, strict?, acl_grant_fun)
       when is_list(permissions) and is_boolean(strict?) and is_function(acl_grant_fun, 0) do
+    decide(permissions, operation, strict?, fn -> {:ok, acl_grant_fun.()} end) == {:ok, true}
+  end
+
+  @doc """
+  Whether `principal` may perform `operation` on `topic`, or `{:error, :unavailable}` when the decision fell
+  to the ACL store and the store could not answer.
+  """
+  @spec topic_access(principal(), atom(), String.t()) :: {:ok, boolean()} | {:error, :unavailable}
+  def topic_access(%{permissions: permissions} = principal, operation, topic) do
+    decide(permissions, operation, strict?(), fn -> grant(principal.username, operation, topic) end)
+  end
+
+  @doc """
+  Whether `principal` may perform `operation` on `topic`. Fails closed: an ACL store that cannot answer
+  denies, since authorization must not grant access it cannot verify.
+  """
+  @spec topic_allowed?(principal(), atom(), String.t()) :: boolean()
+  def topic_allowed?(principal, operation, topic), do: topic_access(principal, operation, topic) == {:ok, true}
+
+  defp decide(permissions, operation, strict?, grant) do
     cond do
-      superuser?(permissions) -> true
-      not strict? and operation in permissions -> true
-      true -> acl_grant_fun.()
+      superuser?(permissions) -> {:ok, true}
+      not strict? and operation in permissions -> {:ok, true}
+      true -> grant.()
     end
   end
+
+  # No user, no grant: there is nobody an ACL could name.
+  defp grant(nil, _operation, _topic), do: {:ok, false}
+  defp grant(username, operation, topic), do: AclStore.check(username, operation, topic)
+
+  defp strict?, do: Application.get_env(:malachi, :acl_strict, false)
 end

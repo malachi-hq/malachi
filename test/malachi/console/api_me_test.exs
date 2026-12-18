@@ -14,8 +14,8 @@ defmodule Malachi.Console.ApiMeTest do
     test "a viewer, an editor and an admin are told their role and what it lets them do" do
       for {role, capabilities} <- [
             viewer: ["read_cluster"],
-            editor: ["read_cluster", "manage_policies"],
-            admin: ["read_cluster", "manage_policies", "manage_users", "manage_acls", "diagnostics"]
+            editor: ["read_cluster", "manage_policies", "inspect_records"],
+            admin: ["read_cluster", "manage_policies", "inspect_records", "manage_users", "manage_acls", "diagnostics"]
           ] do
         token = AccessHelper.account!("me_#{role}", [], role)
         response = me(token)

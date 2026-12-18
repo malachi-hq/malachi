@@ -169,6 +169,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.GroupsView
   alias Malachi.Console.Page
   alias Malachi.Console.Reads
+  alias Malachi.Console.Records
   alias Malachi.Console.Samples
   alias Malachi.Console.TopicsView
   alias Malachi.HTTP.Problem
@@ -232,7 +233,10 @@ defmodule Malachi.Console.Api do
 
     case Access.admit(token, Access.required_role(conn.method, conn.request_path), request) do
       {:ok, subject} ->
-        serve(fetch_query_params(conn), path, subject)
+        conn
+        |> put_private(:malachi_console_origin, %{token: token, ip: request.ip, user_agent: request.user_agent})
+        |> fetch_query_params()
+        |> serve(path, subject)
 
       {:error, :api_rate_limit_exceeded, retry_after_ms, _digest, _username} ->
         problem(conn, {:rate_limited, retry_after_ms})
@@ -244,6 +248,18 @@ defmodule Malachi.Console.Api do
         problem(conn, reason)
     end
   end
+
+  defp serve(conn, ["records"], subject) do
+    case Records.search(conn, subject, conn.private.malachi_console_origin) do
+      %Plug.Conn{} = conn -> conn
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
+
+  defp serve(conn, ["topics", topic, "records", cursor], subject), do: record(conn, topic, cursor, subject, :json)
+
+  defp serve(conn, ["topics", topic, "records", cursor, "value"], subject),
+    do: record(conn, topic, cursor, subject, :value)
 
   defp serve(conn, ["me"], subject) do
     json(conn, 200, %{
@@ -486,6 +502,16 @@ defmodule Malachi.Console.Api do
       json(conn, 200, page |> Page.to_json(name, render) |> Map.merge(members) |> Map.merge(sample_members))
     else
       {:error, error} -> problem(conn, error)
+    end
+  end
+
+  defp record(conn, raw_topic, cursor, subject, form) do
+    with {:ok, topic} <- decode_segment(raw_topic),
+         %Plug.Conn{} = conn <- Records.record(conn, subject, conn.private.malachi_console_origin, topic, cursor, form) do
+      conn
+    else
+      :error -> problem(conn, :invalid_request)
+      {:error, reason} -> problem(conn, reason)
     end
   end
 

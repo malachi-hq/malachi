@@ -376,6 +376,11 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CONSOLE_PORT` | 4042 | Operator console port |
 | `MALACHI_CONSOLE_ENABLED` | true | `false` starts no console listener |
 | `MALACHI_CONSOLE_SAMPLE_MS` | 1000 | How old a sample of costly state the console API reads may be before it is taken again |
+| `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` | 1048576 | What record searches may read on a node, all of them together, in charged bytes a second |
+| `MALACHI_RECORD_SCAN_READERS` | 8 | Search readers a node runs at once |
+| `MALACHI_RECORD_SCAN_SEARCHES` / `_SEARCHES_PER_USER` | 8 / 2 | Searches a node receives at once, in all and from one user |
+| `MALACHI_RECORD_SCAN_RECORD_READS` / `_RECORD_READS_PER_USER` | 4 / 2 | Single record reads a node runs at once, in all and for one user |
+| `MALACHI_RECORD_SCAN_REQUEST_BYTES` / `_REQUEST_MS` | 268435456 / 60000 | What one search request may read, and for how long, before it stops with a `next` to resume from |
 | `MALACHI_LOCALE` | en_US | Language (en_US, pt_BR) |
 | `MALACHI_ADMIN_PASS` | admin123 | Admin password |
 | `MALACHI_PRODUCER_PASS` | producer123 | Producer password |

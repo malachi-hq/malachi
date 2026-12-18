@@ -15,7 +15,6 @@ defmodule Malachi.TCPProtocol do
   the connection.
   """
 
-  alias Malachi.Auth.AclStore
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
   alias Malachi.BrokerServer
@@ -930,13 +929,7 @@ defmodule Malachi.TCPProtocol do
       else: Wire.encode_error(correlation_id, :permission_denied)
   end
 
-  defp topic_allowed?(session, operation, topic) do
-    strict? = Application.get_env(:malachi, :acl_strict, false)
-
-    Authorization.allow?(session.permissions, operation, strict?, fn ->
-      AclStore.authorized?(session.username, operation, topic)
-    end)
-  end
+  defp topic_allowed?(session, operation, topic), do: Authorization.topic_allowed?(session, operation, topic)
 
   # Whether the session's user is within the configured limit for `action`: `:ok`, or `{:error,
   # :rate_limited}` and a bump of the matching blocked counter, which is what makes

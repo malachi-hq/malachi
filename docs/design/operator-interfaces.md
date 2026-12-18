@@ -601,8 +601,8 @@ SOURCE (#230): `GET /api/v1/groups` lists every group its coordinator or the con
 the coordinator's node, the generation, the member count, the committed range count and the fence epoch;
 `GET /api/v1/groups/:group?topic=` adds each member with how long it has been silent and its ranges, and
 each range's committed position (`GroupCoordinator.describe/2` and the metadata's committed offsets). The
-position is served decomposed, as `start` or a source index and offset, not as the cursor token of 3.4,
-which a broker mints for its range (#232 settles the token on the read API). The same answer carries how long
+position is served decomposed, as `start` or a source index and offset, and beside it as the cursor token of
+3.4 (`cursor`, null at `start`), which the record routes of 6.7 open and a record search starts at. The same answer carries how long
 ago the group last committed (`last_commit_age_ms`), and for each committed range the sealed bytes its reader
 is behind (`behind`, marked as an estimate) and its `headroom`: `reserved` while no retention rule reaches
 what it has not read, `extended` while a rule does and the pin or a legal hold keeps it (`reason`),
@@ -754,9 +754,35 @@ globals allow list, and no per record VM reset**, so state one record's script s
 next. Any Malachi equivalent declares its resource limits explicitly and resets between records, or
 it uses a language that cannot carry state at all, which is what Kafbat UI chose with CEL.
 
-GAP: all of it. The wire reads one range from a cursor (`fetch_range`, 31), but nothing filters or
-searches records, and there is no HTTP route. This is the single largest
-feature gap between Malachi and every product studied.
+SOURCE: the read API is served; the screen comes with the React console.
+
+- `GET /api/v1/records?topic=` searches a topic and streams what it finds (10.5). It seeks by `earliest`,
+  `latest` (the default; with a `limit`, the newest records, newest first), `timestamp` with `at` in
+  RFC 3339, `at_cursor` or `after_cursor` with `cursor`; filters by an exact `key` or a `key_prefix`
+  (`key_encoding=base64` for binary keys) and by one `range`; and takes a `limit` from 1 to 500 (100 by
+  default) and `max_inline_bytes` up to 1 MiB (64 KiB by default). `next` resumes it, and `Last-Event-ID`
+  wins over the URL, so a reconnect with the URL it started from still resumes. No field takes a number for
+  an offset. An unknown, repeated, malformed or conflicting parameter is `400`.
+- A record arrives with its range, its cursor, its timestamp (RFC 3339, or null with the milliseconds kept
+  when no date holds them), its key, headers and value as `{encoding: utf8 | base64, data}`, and its size. A
+  value above the inline limit, or past the 32 MiB a response carries inline, is `too_large` with a
+  `value_url`.
+- `GET /api/v1/topics/:topic/records/:cursor` answers one record as JSON, and `/value` its whole value as an
+  attachment (`application/octet-stream`, `nosniff`, `no-store`). Only the record at that very offset is
+  answered: one retention or a purge removed is `410` with the cause, a position where no record was ever
+  written is `404`. A cursor still opens its record after the range split or merged.
+- A range's history is what its consumers read: its slice of each ancestor, then its own records. A
+  `range` search reads that, and a search from a cursor follows the history of the range that issued it,
+  so a group's committed position on a child never reads the sibling's keys; resumed, its `next` carries
+  that range. An exact key reads only the lineage of the range that owns it (`Malachi.Keyspace`). A search
+  over more than 32 active ranges needs a `range` or a `key`, and one over more than 128 ranges is refused,
+  since that many may be open at once and a `next` names each. A timestamp search
+  picks its segments by the server's clock (`opened_at`, `sealed_at`) and refines by the records'
+  timestamps, and says `approximate: true`.
+- Who may read, what it costs and what is audited: `docs/guides/operations.md`, "Reading records back".
+
+GAP: the screen itself, views, per topic decoders, a filter language and reproduce, all with the React
+console. Live tail is specified in 10.5 and comes once its cost on the produce path is measured.
 
 ### 6.8 Cluster
 
@@ -1245,7 +1271,7 @@ Two more members recur, and the client renders both (#230):
 |---|---|---|---|
 | 1 | Split the rate limit buckets | Everything | Not an endpoint, a precondition |
 | 2 | `GET /api/v1/me` | The whole shell | Role, permissions, locale, cluster identity. **Delivered (#228)** |
-| 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. Nothing exists |
+| 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. **Delivered**, with the single record routes; live tail is a gap |
 | 4 | `GET /api/v1/ranges/blocked`, `POST .../seal` | 6.4, #91 | #91 already carries the plan, including sealing at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
 | 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes` |
 | 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**; the four position numbers are a gap |
@@ -1272,7 +1298,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace | Domain violations, the activity sparkline, retention in force, its source and last sweep (#194) |
 | Ranges | Key slice, state, lineage | Blocked ranges (#91), split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
-| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range, the age of the last commit, sealed bytes behind and the headroom state | The cursor token the cursor chip shows (#232), time lag, records behind, the bytes left before the headroom changes |
+| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, sealed bytes behind and the headroom state | Time lag, records behind, the bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
 | Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (from `/ring/vnodes`), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
 | Signals | | The whole screen: no signal route yet |
@@ -1320,7 +1346,9 @@ Required corrections to the current stream:
   `dropped` the exact count lost, and one the server does not recognise a `gap` with reason `unknown` and
   `dropped: null`; both are followed by a `snapshot` to resynchronise from. A client without an id starts
   from a `snapshot` whose id is the sequence it is current as of. One id is enough for the overview, and a
-  record tail (#232) puts its position in the events the ring keeps, so the same id resumes it. While no
+  record tail does **not** ride this stream: the hub sends every event to every subscriber, and this stream is
+open to a `viewer`, who may not read records. A tail is a record search (`GET /api/v1/records`), with its own
+ids. While no
   stream is open the node samples nothing, so a client that returns after a quiet period receives what
   changed during it as one delta.
 - A single sampler broadcasting through `:pg` or a `Registry`, replacing today's per connection
@@ -1335,19 +1363,30 @@ Required corrections to the current stream:
 `{type: "gap", from, to, dropped | null, reason}`, rendered as a full width seam in the record list.
 `dropped: null` renders as "unknown", never zero.
 
-A scan stream carries five frame kinds, following Redpanda Console's `oneof`, so progress, phase and
-completion share one channel with the rows:
+A scan stream (`GET /api/v1/records`) carries seven frame kinds, following the frame kinds of Redpanda
+Console's search stream, so progress, phase and completion share one channel with the rows:
 
 | Frame | Carries |
 |---|---|
 | `data` | The records |
-| `phase` | A human name for what the scan is doing now |
-| `progress` | Records scanned, bytes scanned |
-| `done` | Elapsed, **cancelled or exhausted**, scanned totals, next cursor |
-| `error` | The reason |
+| `phase` | The ranges the scan waits on, and whether it still seeks the start of a timestamp search |
+| `progress` | `matching`, `scanned`, `consumed_bytes`, `elapsed_ms`, `next` |
+| `gap` | A stretch retention or a purge removed: `from` and `to` as record cursors, `dropped` (null when unknown), `reason` |
+| `seam` | A range read to its end, and the ranges it split or merged into, which the scan goes on with |
+| `done` | Why it ended, the totals, `next` |
+| `error` | A translation key, `next` |
 
-`done` carrying an explicit cancelled flag is what makes the distinction in 6.7 real rather than
-inferred, and the next cursor on the same frame is what makes Stop resumable.
+`done` says why the scan ended, and only `exhausted` means the end of the data. The others are stops:
+`limit`, `scan_budget` and `time_limit` (one request read 256 MiB or for 60 s), `revoked` (the user may no
+longer read the topic), `node_unavailable` (a node that reads a range did not answer), `lineage_changed`
+(a range split or merged after the search was planned: resuming plans again and reads on into the ranges
+that continue it). That is what makes the distinction in 6.7 real rather than inferred, and the `next` on
+the same frame is what makes Stop resumable. A scan stops for its budget only once it moved, so resuming always goes further; an empty page
+never ends one. `data`, `gap`, `seam`, `phase` and `progress` carry as `id:` the `next` of that point and
+how many records the `limit` still owes, so a reconnect does not start the count again. `done` and `error`
+carry the id `end`, and a reconnect with it is answered `204`: the client stops instead of paging on its own.
+The stream opens with `retry: 5000`. A client that goes away gets nothing more, and resumes from the last
+`next` it saw.
 
 **Progress frames double as the keep alive, and tick faster when the query is slower.** Redpanda
 sends one every 30 seconds normally and **every second while a filter is active**, with the reason

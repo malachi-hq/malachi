@@ -3,6 +3,9 @@ defmodule Malachi.Console.GroupsViewTest do
 
   alias Malachi.Console.GroupsView
   alias Malachi.Metadata
+  alias Malachi.Position
+  alias Malachi.RangeHistory
+  alias Malachi.RecordScan.Lookup
 
   defp apply!(state, command) do
     {state, reply} = Metadata.apply(state, command)
@@ -72,6 +75,7 @@ defmodule Malachi.Console.GroupsViewTest do
                "at" => "position",
                "source_index" => 0,
                "source_offset" => 120,
+               "cursor" => Base.url_encode64(Position.encode({"orders", 1}, {0, 120}), padding: false),
                "time_lag_ms" => nil,
                "behind" => nil,
                "headroom" => nil
@@ -81,6 +85,7 @@ defmodule Malachi.Console.GroupsViewTest do
                "at" => "start",
                "source_index" => nil,
                "source_offset" => nil,
+               "cursor" => nil,
                "time_lag_ms" => nil,
                "behind" => nil,
                "headroom" => nil
@@ -88,6 +93,18 @@ defmodule Malachi.Console.GroupsViewTest do
            ]
 
     assert %{"generation" => 9, "epoch" => 2, "committed_ranges" => 2} = detail
+  end
+
+  test "a position's cursor names the record there, which the record routes resolve to its physical range" do
+    gathered = %{fanout: fanout([]), metadata: metadata()}
+    [billing] = GroupsView.groups(gathered)
+    [%{"cursor" => cursor} | _] = GroupsView.render_detail(billing, %{}, 0)["positions"]
+    ranges = Metadata.ranges_of_topic(metadata(), "orders")
+
+    # index 0 of range 1's history is the physical range that holds the record
+    range = Enum.find(ranges, &(&1.id == {"orders", 1}))
+    source = range |> RangeHistory.sources() |> Enum.at(0)
+    assert {:ok, %{id: ^source}, 120} = Lookup.resolve("orders", cursor, ranges)
   end
 
   test "a group no coordinator holds has no members in its detail" do
