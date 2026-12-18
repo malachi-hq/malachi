@@ -69,6 +69,8 @@ defmodule Malachi.RecordScan.Reader do
 
     * `:owner`, the search process the pages are sent to (and whose exit ends the reader), required;
     * `:topic`, `:user` and `:search_id`, required;
+    * `:slice`, the range whose history the search reads, whose key slice every record must fall in (nil
+      for none);
     * `:direction` (`:forward` by default), `:key` (a `Malachi.RecordScan.Query` key filter), `:time` (a
       timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, `:tail`, or
       `:record` for the read of one record);
@@ -152,6 +154,7 @@ defmodule Malachi.RecordScan.Reader do
          segments: view.segments |> Map.values() |> List.flatten() |> Map.new(&{&1.id, &1}),
          direction: Keyword.get(opts, :direction, :forward),
          key: Keyword.get(opts, :key),
+         slice: Keyword.get(opts, :slice),
          time: Keyword.get(opts, :time),
          max_inline_bytes: Keyword.get(opts, :max_inline_bytes, 65_536),
          page_records: Keyword.get(opts, :page_records),
@@ -286,7 +289,10 @@ defmodule Malachi.RecordScan.Reader do
     {records, seeking} = seek(state, range_id, position, source)
 
     items =
-      for record <- records, Page.keep?(record, state.key), do: Page.item(record, state.max_inline_bytes)
+      for record <- records,
+          Page.in_slice?(record, state.slice),
+          Page.keep?(record, state.key),
+          do: Page.item(record, state.max_inline_bytes)
 
     {items, cut_at} = Page.cut(items, state.direction)
 

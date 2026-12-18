@@ -12,7 +12,8 @@ defmodule Malachi.RecordScan.Plan do
     * `timestamp`, the seek by time, in every range of the search, so a range that opens later looks for
       its starting point by the same time;
     * `at_cursor` and `after_cursor`, the record's own range from that record (or the one after it), and
-      every range that descends from it from its oldest record.
+      every range after it in the history the cursor's issuer follows, from its oldest record
+      (`Malachi.RecordScan.Scope`).
 
   A `next` must come from a search with the same topic, `range` and key filter: one that does not is
   refused, rather than reading positions that belong to another search.
@@ -33,7 +34,9 @@ defmodule Malachi.RecordScan.Plan do
           merge: Merge.t(),
           digest: binary(),
           time: non_neg_integer() | nil,
-          approximate: boolean()
+          approximate: boolean(),
+          focus: non_neg_integer() | nil,
+          slice: Metadata.range_meta() | nil
         }
 
   @type error ::
@@ -47,10 +50,10 @@ defmodule Malachi.RecordScan.Plan do
   def build(%Query{} = query, ranges, segments) do
     digest = Cursor.digest(query.topic, query.range, query.key)
     by_id = Map.new(ranges, &{&1.id, &1})
-    with_data = for %{id: {_topic, seq} = id} <- ranges, Map.get(segments, id, []) != [], into: MapSet.new(), do: seq
 
-    with {:ok, from} <- from_cursor(query, by_id),
-         {:ok, graph} <- Scope.graph(ranges, query.range, query.key, from && elem(from, 0), with_data),
+    with {:ok, from, focus} <- from_cursor(query, by_id),
+         narrowing = %{range: query.range, key: query.key, from: from && elem(from, 0), focus: focus},
+         {:ok, graph} <- Scope.graph(ranges, narrowing),
          {:ok, direction, time} <- direction_and_time(query, digest) do
       starts = starts(query, graph, by_id, segments, direction, time, from)
 
@@ -60,20 +63,32 @@ defmodule Malachi.RecordScan.Plan do
           %{next: next} -> Merge.resume(direction, graph, starts, next.positions)
         end
 
-      {:ok, %{direction: direction, merge: merge, digest: digest, time: time, approximate: time != nil}}
+      {:ok,
+       %{
+         direction: direction,
+         merge: merge,
+         digest: digest,
+         time: time,
+         approximate: time != nil,
+         focus: focus,
+         slice: Scope.slice(ranges, query.range, focus)
+       }}
     end
   end
 
+  # Where a cursor seek starts, and the range whose history it follows (its issuer). A search that resumes
+  # has no cursor any more: its `next` carries the issuer.
   defp from_cursor(%Query{seek: {kind, raw}, topic: topic}, by_id) when kind in [:at_cursor, :after_cursor] do
     with {:ok, token} <- Base.url_decode64(raw, padding: false),
-         {:ok, source, offset} <- Cursor.resolve_record(token, topic, by_id) do
-      {:ok, {source, if(kind == :at_cursor, do: offset, else: offset + 1)}}
+         {:ok, {_topic, issuer}, source, offset} <- Cursor.resolve_issued(token, topic, by_id) do
+      {:ok, {source, if(kind == :at_cursor, do: offset, else: offset + 1)}, issuer}
     else
       _invalid -> {:error, :invalid_cursor}
     end
   end
 
-  defp from_cursor(_query, _by_id), do: {:ok, nil}
+  defp from_cursor(%Query{resume: %{next: next}}, _by_id), do: {:ok, nil, next.focus}
+  defp from_cursor(_query, _by_id), do: {:ok, nil, nil}
 
   defp direction_and_time(%Query{resume: %{next: next}}, digest) do
     if next.digest == digest, do: {:ok, next.direction, next.time}, else: {:error, :invalid_next}

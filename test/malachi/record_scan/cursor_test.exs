@@ -10,6 +10,7 @@ defmodule Malachi.RecordScan.CursorTest do
       direction: Keyword.get(opts, :direction, :forward),
       digest: Cursor.digest("orders", nil, nil),
       time: Keyword.get(opts, :time),
+      focus: Keyword.get(opts, :focus),
       positions: positions
     }
   end
@@ -18,6 +19,7 @@ defmodule Malachi.RecordScan.CursorTest do
     check all(
             direction <- member_of([:forward, :backward]),
             time <- one_of([constant(nil), integer(0..0xFFFF_FFFF_FFFF)]),
+            focus <- one_of([constant(nil), integer(0..0xFFFF_FFFF)]),
             positions <-
               map_of(
                 integer(0..0xFFFF_FFFF),
@@ -25,7 +27,7 @@ defmodule Malachi.RecordScan.CursorTest do
                 max_length: 128
               )
           ) do
-      original = decoded(positions, direction: direction, time: time)
+      original = decoded(positions, direction: direction, time: time, focus: focus)
       assert {:ok, token} = Cursor.encode(original)
       assert {:ok, ^original} = Cursor.decode(token)
       assert token =~ ~r/\A[A-Za-z0-9_-]*\z/
@@ -44,20 +46,35 @@ defmodule Malachi.RecordScan.CursorTest do
   test "anything that is not a version 1 next is refused" do
     {:ok, token} = Cursor.encode(decoded(%{3 => %{at: 9, seeking: false}}))
     {:ok, binary} = Base.url_decode64(token, padding: false)
-    <<version, direction, digest::binary-16, has_time, time::64, count::16, entry::binary>> = binary
+
+    <<version, direction, digest::binary-16, has_time, time::64, has_focus, focus::32, count::16, entry::binary>> =
+      binary
+
     reencode = &Base.url_encode64(&1, padding: false)
 
     for broken <- [
           "",
           "!!!",
-          reencode.(<<2, direction, digest::binary, has_time, time::64, count::16, entry::binary>>),
-          reencode.(<<version, 7, digest::binary, has_time, time::64, count::16, entry::binary>>),
-          reencode.(<<version, direction, digest::binary, 2, time::64, count::16, entry::binary>>),
-          reencode.(<<version, direction, digest::binary, has_time, time::64, 2::16, entry::binary>>),
-          reencode.(<<version, direction, digest::binary, has_time, time::64, 129::16>>),
+          reencode.(
+            <<2, direction, digest::binary, has_time, time::64, has_focus, focus::32, count::16, entry::binary>>
+          ),
+          reencode.(<<version, 7, digest::binary, has_time, time::64, has_focus, focus::32, count::16, entry::binary>>),
+          reencode.(
+            <<version, direction, digest::binary, 2, time::64, has_focus, focus::32, count::16, entry::binary>>
+          ),
+          reencode.(<<version, direction, digest::binary, has_time, time::64, 2, focus::32, count::16, entry::binary>>),
+          reencode.(
+            <<version, direction, digest::binary, has_time, time::64, has_focus, focus::32, 2::16, entry::binary>>
+          ),
+          reencode.(<<version, direction, digest::binary, has_time, time::64, has_focus, focus::32, 129::16>>),
           reencode.(binary_part(binary, 0, byte_size(binary) - 1)),
-          reencode.(<<version, direction, digest::binary, has_time, time::64, 1::16, 3::32, 9::64, 2>>),
-          reencode.(<<version, direction, digest::binary, has_time, time::64, 2::16, entry::binary, entry::binary>>)
+          reencode.(
+            <<version, direction, digest::binary, has_time, time::64, has_focus, focus::32, 1::16, 3::32, 9::64, 2>>
+          ),
+          reencode.(
+            <<version, direction, digest::binary, has_time, time::64, has_focus, focus::32, 2::16, entry::binary,
+              entry::binary>>
+          )
         ] do
       assert {:error, :invalid_next} = Cursor.decode(broken)
     end

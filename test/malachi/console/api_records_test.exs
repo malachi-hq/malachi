@@ -11,7 +11,9 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Sampler
   alias Malachi.DataPlaneRouter
+  alias Malachi.Keyspace
   alias Malachi.Log.Record
+  alias Malachi.Metadata
   alias Malachi.Position
   alias Malachi.RecordScan.Events
   alias Malachi.RecordScan.Governor
@@ -216,6 +218,45 @@ defmodule Malachi.Console.ApiRecordsTest do
     assert %{"data" => %{"range" => 0, "opened" => opened}} = Enum.find(response.events, &(&1["event"] == "seam"))
     assert length(opened) == 2
     assert %{"data" => %{"reason" => "exhausted"}} = done(response)
+  end
+
+  # A topic split once, with records in the parent and in both children: what each child's history holds.
+  defp split_topic do
+    topic = topic_with(for i <- 0..15, do: Record.new("p#{i}", key: "k#{i}"))
+    shard = DataPlaneRouter.shard_for(topic)
+    {:ok, _left, _right} = BrokerServer.split_range(shard, {topic, 0})
+    produce(topic, for(i <- 0..15, do: Record.new("c#{i}", key: "k#{i}")))
+    children = shard |> BrokerServer.metadata() |> Metadata.ranges_of_topic(topic) |> Enum.filter(&(&1.parents != []))
+    {topic, children}
+  end
+
+  # What a consumer of `child` reads: the parent's records and its own, each with a key in its slice.
+  defp history_of(child) do
+    keys = for i <- 0..15, key = "k#{i}", Keyspace.owns?(child, key), do: key
+    Enum.map(keys, &String.replace(&1, "k", "p")) ++ Enum.map(keys, &String.replace(&1, "k", "c"))
+  end
+
+  test "a range's history is its slice of the parent, as its consumers read it", ctx do
+    {topic, children} = split_topic()
+
+    for %{id: {_topic, seq}} = child <- children do
+      found = values(search(ctx.token, topic: topic, seek: "earliest", range: seq))
+      assert Enum.sort(found) == Enum.sort(history_of(child))
+    end
+  end
+
+  test "a cursor a child issued into its parent follows the child, never its sibling", ctx do
+    {topic, [%{id: {_topic, seq}} = child | _]} = split_topic()
+    # a group of the child committed at the parent's first record: index 0 of its history is the parent
+    cursor = Base.url_encode64(Position.encode({topic, seq}, {0, 0}), padding: false)
+
+    response = search(ctx.token, topic: topic, seek: "at_cursor", cursor: cursor, limit: 1)
+    assert [first] = values(response)
+    assert first in history_of(child)
+
+    # resumed, the URL holds no cursor and the next alone keeps the child's history
+    rest = values(search(ctx.token, topic: topic, next: done(response)["data"]["next"]))
+    assert Enum.sort([first | rest]) == Enum.sort(history_of(child))
   end
 
   test "a value above the inline limit goes out by size, with the URL that serves it", ctx do

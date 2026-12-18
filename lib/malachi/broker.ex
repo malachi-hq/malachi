@@ -2960,9 +2960,7 @@ defmodule Malachi.Broker do
   defp filter_records(records, nil), do: records
   defp filter_records(records, range), do: Enum.filter(records, &in_slice?(&1, range))
 
-  defp in_slice?(record, range) do
-    Keyspace.within?(Keyspace.position_of(record.key, range.keyspace_size), range.key_start, range.key_end)
-  end
+  defp in_slice?(record, range), do: Keyspace.owns?(range, record.key)
 
   # What a page takes from one read: the records in the slice (`filter_range`, nil for a range's own
   # records), at most `room` of them, and where the cursor goes next. When the read held more records in

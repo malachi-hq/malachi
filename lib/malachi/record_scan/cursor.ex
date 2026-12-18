@@ -17,12 +17,14 @@ defmodule Malachi.RecordScan.Cursor do
   happened between stopping and resuming needs nothing in the token.
 
   The token also carries the direction, the time of a `timestamp` seek (the ranges it opens later look for
-  their starting point by it too) and a digest of the topic, the `range` and the key filter: resuming with
+  their starting point by it too), the range whose history a search from a record's cursor follows (its
+  issuer: the search reads only that range's slice of its ancestors, and the URL no longer holds the cursor
+  once the search resumes) and a digest of the topic, the `range` and the key filter: resuming with
   another topic or filter is refused, rather than reading positions that belong to a different search.
 
   Version 1, base64url without padding, of:
 
-      <<1::8, direction::8, digest::binary-16, has_time::8, time::64, count::16,
+      <<1::8, direction::8, digest::binary-16, has_time::8, time::64, has_focus::8, focus::32, count::16,
         count * <<range_seq::32, offset::64, seeking::8>>>>
 
   At most 128 ranges, so a token stays near 2 KB and fits a request line.
@@ -62,6 +64,7 @@ defmodule Malachi.RecordScan.Cursor do
           direction: :forward | :backward,
           digest: binary(),
           time: non_neg_integer() | nil,
+          focus: non_neg_integer() | nil,
           positions: %{non_neg_integer() => position()}
         }
 
@@ -83,7 +86,7 @@ defmodule Malachi.RecordScan.Cursor do
   @spec encode(decoded()) :: {:ok, String.t()} | {:error, :too_many_ranges}
   def encode(%{positions: positions}) when map_size(positions) > @max_ranges, do: {:error, :too_many_ranges}
 
-  def encode(%{direction: direction, digest: <<_::binary-16>> = digest, time: time, positions: positions}) do
+  def encode(%{direction: direction, digest: <<_::binary-16>> = digest, time: time, positions: positions} = decoded) do
     entries =
       for {seq, %{at: at, seeking: seeking}} <- Enum.sort(positions), into: <<>> do
         <<seq::32, at::64, flag(seeking)::8>>
@@ -91,9 +94,15 @@ defmodule Malachi.RecordScan.Cursor do
 
     {has_time, time} = if time, do: {1, time}, else: {0, 0}
 
+    {has_focus, focus} =
+      case decoded.focus do
+        nil -> {0, 0}
+        focus -> {1, focus}
+      end
+
     binary =
-      <<@version::8, direction_byte(direction)::8, digest::binary, has_time::8, time::64, map_size(positions)::16,
-        entries::binary>>
+      <<@version::8, direction_byte(direction)::8, digest::binary, has_time::8, time::64, has_focus::8, focus::32,
+        map_size(positions)::16, entries::binary>>
 
     {:ok, Base.url_encode64(binary, padding: false)}
   end
@@ -102,12 +111,21 @@ defmodule Malachi.RecordScan.Cursor do
   @spec decode(term()) :: {:ok, decoded()} | {:error, :invalid_next}
   def decode(token) when is_binary(token) do
     with {:ok, binary} <- Base.url_decode64(token, padding: false),
-         <<@version::8, direction::8, digest::binary-16, has_time::8, time::64, count::16, entries::binary>>
-         when has_time in [0, 1] and count <= @max_ranges and byte_size(entries) == count * 13 <- binary,
+         <<@version::8, direction::8, digest::binary-16, has_time::8, time::64, has_focus::8, focus::32, count::16,
+           entries::binary>>
+         when has_time in [0, 1] and has_focus in [0, 1] and count <= @max_ranges and
+                byte_size(entries) == count * 13 <- binary,
          {:ok, direction} <- direction(direction),
          {:ok, positions} <- entries(entries, %{}),
          true <- map_size(positions) == count do
-      {:ok, %{direction: direction, digest: digest, time: if(has_time == 1, do: time), positions: positions}}
+      {:ok,
+       %{
+         direction: direction,
+         digest: digest,
+         time: if(has_time == 1, do: time),
+         focus: if(has_focus == 1, do: focus),
+         positions: positions
+       }}
     else
       _invalid -> {:error, :invalid_next}
     end
@@ -161,11 +179,22 @@ defmodule Malachi.RecordScan.Cursor do
   @spec resolve_record(term(), String.t(), %{Metadata.range_id() => Metadata.range_meta()}) ::
           {:ok, Metadata.range_id(), non_neg_integer()} | {:error, :invalid_position}
   def resolve_record(token, topic, ranges) do
+    with {:ok, _issuer, source, offset} <- resolve_issued(token, topic, ranges), do: {:ok, source, offset}
+  end
+
+  @doc """
+  As `resolve_record/3`, with the issuer too: the range whose history the token is a position in. A
+  group's committed position on a child names an offset in a parent, and only the issuer says which slice
+  of that parent the group reads.
+  """
+  @spec resolve_issued(term(), String.t(), %{Metadata.range_id() => Metadata.range_meta()}) ::
+          {:ok, Metadata.range_id(), Metadata.range_id(), non_neg_integer()} | {:error, :invalid_position}
+  def resolve_issued(token, topic, ranges) do
     with {:ok, issuer_id, {index, offset}} <- Position.resolve(token, topic),
          %{} = issuer <- Map.get(ranges, issuer_id),
          {:ok, source} <- Enum.fetch(RangeHistory.sources(issuer), index),
          true <- Map.has_key?(ranges, source) do
-      {:ok, source, offset}
+      {:ok, issuer_id, source, offset}
     else
       _invalid -> {:error, :invalid_position}
     end

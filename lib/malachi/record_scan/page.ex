@@ -40,6 +40,15 @@ defmodule Malachi.RecordScan.Page do
   def keep?(%{key: key}, {:prefix, prefix}) when is_binary(key), do: String.starts_with?(key, prefix)
   def keep?(_record, {:prefix, _prefix}), do: false
 
+  @doc """
+  Whether `record` belongs to `slice`, the range whose history a search reads (nil when it reads every
+  range whole): a parent's records are that range's only when their key falls in its slice, as a consumer
+  of the range reads them.
+  """
+  @spec in_slice?(Record.t(), Malachi.Metadata.range_meta() | nil) :: boolean()
+  def in_slice?(_record, nil), do: true
+  def in_slice?(%{key: key}, slice), do: Malachi.Keyspace.owns?(slice, key)
+
   @doc "The item a search holds for `record`, copied, with its value only when it fits `max_inline_bytes`."
   @spec item(Record.t(), pos_integer()) :: Item.t()
   def item(%Record{} = record, max_inline_bytes) do

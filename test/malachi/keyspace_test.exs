@@ -66,4 +66,12 @@ defmodule Malachi.KeyspaceTest do
       refute Keyspace.buddies?(4, 8, 8, 12)
     end
   end
+
+  test "owns?/2 tells whether a key hashes into a range's slice" do
+    left = %{keyspace_size: 2, key_start: 0, key_end: 1}
+    right = %{left | key_start: 1, key_end: 2}
+    key = "any key"
+    assert Keyspace.owns?(left, key) != Keyspace.owns?(right, key)
+    assert Keyspace.owns?(%{left | key_end: 2}, key)
+  end
 end

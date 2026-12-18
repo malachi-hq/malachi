@@ -143,6 +143,7 @@ defmodule Malachi.RecordScan.Search do
       search_id: state.search_id,
       direction: state.plan.direction,
       key: state.query.key,
+      slice: state.plan.slice,
       time: state.plan.time,
       max_inline_bytes: state.query.max_inline_bytes,
       kind: if(state.query.tail, do: :tail, else: :reader)
@@ -383,6 +384,7 @@ defmodule Malachi.RecordScan.Search do
       direction: state.plan.direction,
       digest: state.plan.digest,
       time: state.plan.time,
+      focus: state.plan.focus,
       positions: Merge.positions(state.merge)
     }
 

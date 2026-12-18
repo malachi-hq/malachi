@@ -12,6 +12,7 @@ defmodule Malachi.RecordScan.QueryTest do
         direction: direction,
         digest: Cursor.digest("orders", nil, nil),
         time: nil,
+        focus: nil,
         positions: %{0 => %{at: 4, seeking: false}}
       })
 

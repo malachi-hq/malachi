@@ -32,6 +32,19 @@ defmodule Malachi.RecordScan.PageTest do
     refute Page.keep?(none, {:prefix, ""})
   end
 
+  test "the slice keeps the records whose key a range owns, and every record without one" do
+    owner = %{keyspace_size: 16, key_start: 0, key_end: 8}
+
+    [mine, theirs] =
+      Enum.map([0, 8], fn start ->
+        Enum.find(0..1000, &(Malachi.Keyspace.position_of("k#{&1}", 16) in start..(start + 7)))
+      end)
+
+    assert Page.in_slice?(record(0, key: "k#{mine}"), owner)
+    refute Page.in_slice?(record(1, key: "k#{theirs}"), owner)
+    assert Page.in_slice?(record(2, key: "k#{theirs}"), nil)
+  end
+
   test "an item copies the record out of the block it came from, and keeps a large value by size only" do
     # slices above 64 bytes: smaller ones the runtime copies onto the heap by itself
     block = :binary.copy(String.duplicate("b", 65_536))

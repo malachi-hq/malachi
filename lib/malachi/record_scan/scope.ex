@@ -6,13 +6,20 @@ defmodule Malachi.RecordScan.Scope do
     * An exact key is owned by one active range at a time (`Malachi.Keyspace.position_of/2`), and every
       record with that key is in that range's history: only that history is read.
     * `range` restricts the search to one range's history: the range and its ancestors.
-    * A search from a record's cursor reads the range the record is in and what descends from it.
+    * A search from a record's cursor follows the history of the range that issued the cursor (its
+      `focus`): from the range the record is in, through the issuer, and on into what descends from the
+      issuer. The issuer is where the cursor came from, a group's committed position on a child included,
+      so a sibling's lineage is not read.
     * Any other search reads every range of the topic.
 
+  A history is the range's slice of its ancestors, as a consumer of the range reads it: the search keeps
+  only the records whose key falls in the slice of the `range` or the focus (`slice/3`).
+
   Two limits keep a search the size the merge and the `next` token are built for. More than 32 active ranges
-  cannot be interleaved at once (`Malachi.RecordScan.Merge`), and more than 128 ranges that still hold data
-  would make a `next` too long for a request line (`Malachi.RecordScan.Cursor`). Past either, the search
-  has to say a `range` or a `key`.
+  cannot be interleaved at once (`Malachi.RecordScan.Merge`), and more than 128 ranges would make a `next`
+  too long for a request line (`Malachi.RecordScan.Cursor`): every range the search covers counts, since
+  any of them may be open at once. Past the first, the search has to say a `range` or a key; past the
+  second it is refused.
   """
 
   alias Malachi.Keyspace
@@ -26,26 +33,27 @@ defmodule Malachi.RecordScan.Scope do
   @spec max_active() :: pos_integer()
   def max_active, do: @max_active
 
-  @doc """
-  The graph of the ranges `ranges` (every range of one topic) that a search covers, given its `range`
-  restriction, its key filter, the range a cursor seek starts in (`nil` without one), and the sequence
-  numbers of the ranges that still hold data.
+  @typedoc """
+  What narrows a search: its `range` restriction, its key filter, the range a cursor seek starts in (`nil`
+  without one) and the range whose history the search follows from a cursor (`nil` without one).
   """
-  @spec graph(
-          [Metadata.range_meta()],
-          non_neg_integer() | nil,
-          nil | {:exact | :prefix, binary()},
-          Metadata.range_id() | nil,
-          MapSet.t(non_neg_integer())
-        ) ::
+  @type narrowing :: %{
+          range: non_neg_integer() | nil,
+          key: nil | {:exact | :prefix, binary()},
+          from: Metadata.range_id() | nil,
+          focus: non_neg_integer() | nil
+        }
+
+  @doc "The graph of the ranges `ranges` (every range of one topic) that a search narrowed by `narrowing` covers."
+  @spec graph([Metadata.range_meta()], narrowing()) ::
           {:ok, %{non_neg_integer() => [non_neg_integer()]}}
           | {:error, :unknown_range | :too_many_active_ranges | :too_many_ranges}
-  def graph(ranges, range, key, from, with_data) do
+  def graph(ranges, %{range: range, key: key, from: from, focus: focus}) do
     by_id = Map.new(ranges, &{&1.id, &1})
 
-    with {:ok, covered} <- covered(ranges, by_id, range, key),
+    with {:ok, covered} <- covered(ranges, by_id, range, key, focus),
          covered = from_cursor(covered, from),
-         :ok <- within_limits(covered, range, key, with_data) do
+         :ok <- within_limits(covered, range, key) do
       ids = MapSet.new(covered, & &1.id)
 
       {:ok,
@@ -58,17 +66,35 @@ defmodule Malachi.RecordScan.Scope do
   @doc "The active range of `ranges` that owns `key` now, or `nil` when the topic has none."
   @spec owner([Metadata.range_meta()], binary()) :: Metadata.range_meta() | nil
   def owner(ranges, key) do
-    Enum.find(ranges, fn range ->
-      range.state == :active and
-        Keyspace.within?(Keyspace.position_of(key, range.keyspace_size), range.key_start, range.key_end)
-    end)
+    Enum.find(ranges, &(&1.state == :active and Keyspace.owns?(&1, key)))
   end
 
-  defp covered(ranges, by_id, range, key) do
+  @doc """
+  The range whose key slice a search's records must fall in: its `range`, else the range a cursor's history
+  follows, else none (an exact key already reads one history, and its key is in its owner's slice).
+  """
+  @spec slice([Metadata.range_meta()], non_neg_integer() | nil, non_neg_integer() | nil) ::
+          Metadata.range_meta() | nil
+  def slice(ranges, range, focus) do
+    case range || focus do
+      nil -> nil
+      seq -> Enum.find(ranges, &match?(%{id: {_topic, ^seq}}, &1))
+    end
+  end
+
+  defp covered(ranges, by_id, range, key, focus) do
     cond do
       is_integer(range) -> history(by_id, range_id(ranges, range))
       match?({:exact, _}, key) -> exact_key(ranges, by_id, key)
+      is_integer(focus) -> followed(ranges, by_id, range_id(ranges, focus))
       true -> {:ok, ranges}
+    end
+  end
+
+  # The history of `id` and every range that descends from it.
+  defp followed(ranges, by_id, id) do
+    with {:ok, history} <- history(by_id, id) do
+      {:ok, history ++ Enum.filter(ranges, &(id in &1.parents))}
     end
   end
 
@@ -94,16 +120,13 @@ defmodule Malachi.RecordScan.Scope do
   defp from_cursor(covered, nil), do: covered
   defp from_cursor(covered, from), do: Enum.filter(covered, &(&1.id == from or from in &1.parents))
 
-  # A range or an exact key already reads a single history, whose size the topic's lineage bounds.
-  defp within_limits(covered, range, key, with_data) do
+  # A range or an exact key reads a single history, with at most one active range in it.
+  defp within_limits(covered, range, key) do
     narrowed? = is_integer(range) or match?({:exact, _}, key)
-    active = Enum.count(covered, &(&1.state == :active))
-    holding = Enum.count(covered, fn %{id: {_topic, seq}} -> MapSet.member?(with_data, seq) end)
 
     cond do
-      narrowed? -> :ok
-      active > @max_active -> {:error, :too_many_active_ranges}
-      holding > Cursor.max_ranges() -> {:error, :too_many_ranges}
+      length(covered) > Cursor.max_ranges() -> {:error, :too_many_ranges}
+      not narrowed? and Enum.count(covered, &(&1.state == :active)) > @max_active -> {:error, :too_many_active_ranges}
       true -> :ok
     end
   end

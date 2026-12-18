@@ -769,8 +769,12 @@ SOURCE: the read API is served; the screen comes with the React console.
   attachment (`application/octet-stream`, `nosniff`, `no-store`). Only the record at that very offset is
   answered: one retention or a purge removed is `410` with the cause, a position where no record was ever
   written is `404`. A cursor still opens its record after the range split or merged.
-- An exact key reads only the lineage of the range that owns it (`Malachi.Keyspace`). A search over more
-  than 32 active ranges, or more than 128 physical ones, needs a `range` or a `key`. A timestamp search
+- A range's history is what its consumers read: its slice of each ancestor, then its own records. A
+  `range` search reads that, and a search from a cursor follows the history of the range that issued it,
+  so a group's committed position on a child never reads the sibling's keys; resumed, its `next` carries
+  that range. An exact key reads only the lineage of the range that owns it (`Malachi.Keyspace`). A search
+  over more than 32 active ranges needs a `range` or a `key`, and one over more than 128 ranges is refused,
+  since that many may be open at once and a `next` names each. A timestamp search
   picks its segments by the server's clock (`opened_at`, `sealed_at`) and refines by the records'
   timestamps, and says `approximate: true`.
 - Who may read, what it costs and what is audited: `docs/guides/operations.md`, "Reading records back".

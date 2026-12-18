@@ -52,6 +52,15 @@ defmodule Malachi.Keyspace do
   def within?(position, block_start, block_end),
     do: position >= block_start and position < block_end
 
+  @doc """
+  Whether `key` belongs to the slice of `range` (a map with `keyspace_size`, `key_start` and `key_end`, as
+  `t:Malachi.Metadata.range_meta/0` is): where a record with that key is written, and which of a parent's
+  records a child's history holds.
+  """
+  @spec owns?(%{keyspace_size: pos_integer(), key_start: non_neg_integer(), key_end: non_neg_integer()}, term()) ::
+          boolean()
+  def owns?(range, key), do: within?(position_of(key, range.keyspace_size), range.key_start, range.key_end)
+
   @doc "Whether the block `[block_start, block_end)` is large enough to split (size >= 2)."
   @spec splittable?(non_neg_integer(), non_neg_integer()) :: boolean()
   def splittable?(block_start, block_end), do: block_end - block_start >= 2
