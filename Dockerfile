@@ -45,8 +45,9 @@ LABEL org.opencontainers.image.title="Malachi" \
       org.opencontainers.image.vendor="HectorIFC"
 
 # zlib, libssl3, libcrypto3 and the busybox packages carry explicit minimum versions, each the release
-# of this Alpine branch that carries the latest security fix. Today the base image already ships them.
-# A fix Alpine releases after the pinned digest reaches the image only when a minimum names it: apk add
+# of this Alpine branch that carries the latest security fix. The pinned base image already ships zlib and
+# OpenSSL at their minimums; its busybox is older, so this step upgrades the busybox packages. A fix
+# Alpine releases after the pinned digest reaches the image only when a minimum names it: apk add
 # does not upgrade an installed package that already satisfies its constraint, and it fails the build
 # if the repository no longer has the version. The OpenSSL
 # libraries are overwritten by the builder's copy below; pinning them here keeps the apk database, which
@@ -63,9 +64,9 @@ RUN apk add --no-cache \
         'zlib>=1.4-r0' \
         'libssl3>=3.5.10-r0' \
         'libcrypto3>=3.5.10-r0' \
-        'busybox>=1.38.0-r9' \
-        'busybox-binsh>=1.38.0-r9' \
-        'ssl_client>=1.38.0-r9'
+        'busybox>=1.38.0-r13' \
+        'busybox-binsh>=1.38.0-r13' \
+        'ssl_client>=1.38.0-r13'
 
 # Copy OpenSSL libraries from builder to ensure binary compatibility with crypto.so. The
 # elixir:1.19-otp-28-alpine image has crypto.so compiled against its own Alpine release's OpenSSL, and the
@@ -104,7 +105,7 @@ ENV MALACHI_AUDIT_LOG_OUTPUT=stdout
 # 4040 is the wire protocol, 4041 the dashboard (health, metrics) and 4042 the operator console.
 EXPOSE 4040 4041 4042
 
-# Uses busybox wget (bundled in the Alpine base) instead of curl, so the image does not ship the curl
+# Uses busybox wget (already in the image) instead of curl, so the image does not ship the curl
 # package and its CVEs just for a liveness probe. -q silences output, -O /dev/null discards the body, and a
 # non-2xx response or a refused connection makes wget exit non-zero, which marks the container unhealthy.
 # 127.0.0.1 rather than localhost: inside the container localhost resolves to ::1 first, and the dashboard

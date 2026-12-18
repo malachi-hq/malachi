@@ -134,17 +134,17 @@ export MALACHI_GC_THRESHOLD_MB=500
 ## Container Image Vulnerabilities
 
 Scanners (Docker Scout, Trivy) report vulnerabilities in the base image packages, not only in Malachi's own
-code. Where a reported CVE is not exploitable in this image, the assessment is recorded as a machine-readable
-[OpenVEX statement](.vex/malachi.openvex.json) so scanners and auditors can see why, rather than the image
-being degraded to silence the alert.
+code. The assessment of a reported CVE, not exploitable in this image or fixed by a package update, is recorded
+as a machine-readable [OpenVEX statement](.vex/malachi.openvex.json) so scanners and auditors can see why, rather
+than the image being degraded to silence the alert.
 
 Current assessments:
 
-- **CVE-2025-60876** (BusyBox `wget`, medium): **not affected.** The flaw is HTTP header injection when
-  `wget` is handed an attacker-controlled URL. The image runs busybox `wget` only in the Docker
-  `HEALTHCHECK`, against the fixed literal URL `http://127.0.0.1:4041/health`; no attacker-controlled input
-  reaches `wget`, so the vector cannot be triggered. Alpine has published no fixed busybox version on any
-  branch, so the package cannot be upgraded to remediate. Docker Scout can consume the VEX file with
+- **CVE-2025-60876** (BusyBox `wget`): **fixed.** The flaw is HTTP header injection when `wget` is handed an
+  attacker-controlled URL. Alpine fixed it in busybox 1.38.0-r11, and the image requires a newer release than
+  that. Images published before the fix carry the flaw but are not affected: they run busybox `wget` only in the
+  Docker `HEALTHCHECK`, against the fixed literal URL `http://127.0.0.1:4041/health`, so no attacker-controlled
+  input reaches it. Docker Scout can consume the VEX file with
   `docker scout cves --vex-location .vex hectorcardoso/malachi:latest`. The VEX product PURL is qualified
   with the `latest` tag, which Scout matches against; for reliable matching across every published tag or a
   specific digest, attach this VEX to the image as an in-toto attestation during the release build.

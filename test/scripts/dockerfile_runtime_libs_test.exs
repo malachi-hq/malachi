@@ -16,7 +16,7 @@ defmodule DockerfileRuntimeLibsTest do
   @openssl ["libssl3>=3.5.10-r0", "libcrypto3>=3.5.10-r0"]
   @zlib "zlib>=1.4-r0"
   @busybox ~w(busybox busybox-binsh ssl_client)
-  @busybox_minimum "1.38.0-r9"
+  @busybox_minimum "1.38.0-r13"
   @pinned ~w(zlib libssl3 libcrypto3 busybox busybox-binsh ssl_client)
 
   setup_all do
@@ -57,6 +57,14 @@ defmodule DockerfileRuntimeLibsTest do
   test "the VEX statement names the busybox minimum of the runner", %{stages: stages} do
     {:ok, version} = busybox_minimum(stages["runner"])
     assert vex_busybox_versions(File.read!(@vex)) == [version]
+  end
+
+  # Only this CVE: a later busybox flaw with no fixed package may still carry a not_affected statement.
+  test "the VEX records CVE-2025-60876 as fixed, in one statement" do
+    statements = @vex |> File.read!() |> Jason.decode!() |> Map.fetch!("statements")
+
+    assert [%{"status" => "fixed"}] =
+             Enum.filter(statements, &(&1["vulnerability"]["name"] == "CVE-2025-60876"))
   end
 
   test "the runner stage is built from alpine pinned by digest", %{froms: froms} do
