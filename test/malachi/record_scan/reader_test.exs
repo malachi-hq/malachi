@@ -18,8 +18,7 @@ defmodule Malachi.RecordScan.ReaderTest do
     governor = :"reader_governor_#{System.unique_integer([:positive])}"
 
     start_supervised!(
-      {Governor,
-       name: governor, limits: Limits.new(readers: 2, tail_readers: 1), clock: fn -> Agent.get(clock, & &1) end}
+      {Governor, name: governor, limits: Limits.new(readers: 2), clock: fn -> Agent.get(clock, & &1) end}
     )
 
     %{governor: governor, clock: clock}

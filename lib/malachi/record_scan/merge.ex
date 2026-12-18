@@ -14,7 +14,7 @@ defmodule Malachi.RecordScan.Merge do
     * backwards, a range is ready when every one of its descendants in the search is done.
 
   The open ranges are the ones ready and not done. A forward search never finishes an active range: it stays
-  open at its end, which is where a later resume or a live tail picks it up. A retired range is done once it
+  open at its end, which is where a later resume picks it up. A retired range is done once it
   was read to its sealed end; a backward search is done with a range once it reached its first record.
   When a range is done and others become ready, the merge says so (a seam), naming them.
 
@@ -145,15 +145,6 @@ defmodule Malachi.RecordScan.Merge do
         buffers: Map.put(merge.buffers, seq, records),
         status: Map.put(merge.status, seq, status)
     }
-  end
-
-  @doc """
-  Marks `seq`, an open range that caught up with its end, as having more to read: a live tail does this when
-  new records are produced on it.
-  """
-  @spec wake(t(), seq()) :: t()
-  def wake(%__MODULE__{} = merge, seq) do
-    if Map.get(merge.status, seq) == :caught_up, do: %{merge | status: Map.put(merge.status, seq, :more)}, else: merge
   end
 
   @doc """

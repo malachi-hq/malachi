@@ -28,7 +28,6 @@ defmodule Malachi.RecordScan.QueryTest do
              key: nil,
              range: nil,
              limit: 100,
-             tail: false,
              resume: nil,
              max_inline_bytes: 65_536
            }
@@ -131,7 +130,7 @@ defmodule Malachi.RecordScan.QueryTest do
   end
 
   test "a live tail is not served yet: tail=true is refused, and tail=false is the search itself" do
-    assert {:ok, %{tail: false, limit: 100}} = parse([{"topic", "t"}, {"tail", "false"}])
+    assert {:ok, %{limit: 100}} = parse([{"topic", "t"}, {"tail", "false"}])
     assert {:error, {:unsupported_parameter, "tail"}} = parse([{"topic", "t"}, {"tail", "true"}])
     assert {:error, {:invalid_parameter, "tail"}} = parse([{"topic", "t"}, {"tail", "yes"}])
   end

@@ -261,26 +261,6 @@ defmodule Malachi.RecordScan.MergeTest do
     assert Merge.positions(merge) == %{0 => %{at: 7, seeking: true}}
   end
 
-  test "wake reads a caught up range again, and leaves any other one as it was" do
-    topic = Topic.new([records([{0, 1}])])
-    merge = Merge.new(:forward, Topic.graph(topic), Topic.starts(topic, :forward))
-    merge = Merge.put_page(merge, 0, [], %{at: 1, seeking: false}, :caught_up)
-    assert Merge.next(merge) == :exhausted
-    assert {:need, [0]} = merge |> Merge.wake(0) |> Merge.next()
-    assert Merge.wake(merge, 9) == Merge.wake(merge, 9)
-
-    more =
-      Merge.put_page(
-        Merge.new(:forward, %{0 => []}, %{0 => %{at: 0, seeking: false}}),
-        0,
-        [],
-        %{at: 0, seeking: false},
-        :more
-      )
-
-    assert Merge.wake(more, 0) == more
-  end
-
   test "put_page refuses a range that is not open, or whose last page is still being handed out" do
     topic = [records([{0, 1}])] |> Topic.new() |> Topic.split(0, [], [])
     merge = Merge.new(:forward, Topic.graph(topic), Topic.starts(topic, :forward))

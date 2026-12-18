@@ -72,7 +72,7 @@ defmodule Malachi.RecordScan.Reader do
     * `:slice`, the range whose history the search reads, whose key slice every record must fall in (nil
       for none);
     * `:direction` (`:forward` by default), `:key` (a `Malachi.RecordScan.Query` key filter), `:time` (a
-      timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, `:tail`, or
+      timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, or
       `:record` for the read of one record);
     * `:claim_ms`, how long the reader waits to be claimed (`claim/1`) before it ends on its own and gives
       its slot back, nil (the default) for a reader that needs no claim. A reader started across nodes

@@ -11,16 +11,13 @@ defmodule Malachi.RecordScan.Limits do
   | Field | Default | Where it holds |
   |---|---|---|
   | `read_bytes_per_sec` | 2 MiB | the node that runs the reads, all searches together |
-  | `readers` | 8 | readers running on a node, tails included |
-  | `tail_readers` | 4 | of those, readers following a live tail |
+  | `readers` | 8 | readers running on a node |
   | `searches` | 8 | searches a node has received and is answering |
   | `searches_per_user` | 2 | searches of one user on one node, counted once per search |
   | `record_reads` | 4 | single record reads on a node |
   | `record_reads_per_user` | 2 | single record reads of one user on one node |
   | `request_bytes` | 256 MiB | read cost one request may charge before it stops |
   | `request_ms` | 60 s | how long one request reads before it stops |
-  | `tail_ms` | 30 min | how long a live tail runs |
-  | `tail_lag_ms` | 30 s | how long a live tail may stay behind before it jumps to the end |
   """
 
   alias Malachi.Config
@@ -30,15 +27,12 @@ defmodule Malachi.RecordScan.Limits do
   @defaults [
     read_bytes_per_sec: 2 * @mib,
     readers: 8,
-    tail_readers: 4,
     searches: 8,
     searches_per_user: 2,
     record_reads: 4,
     record_reads_per_user: 2,
     request_bytes: 256 * @mib,
-    request_ms: 60_000,
-    tail_ms: 30 * 60_000,
-    tail_lag_ms: 30_000
+    request_ms: 60_000
   ]
 
   @fields Keyword.keys(@defaults)
@@ -49,15 +43,12 @@ defmodule Malachi.RecordScan.Limits do
   @type t :: %__MODULE__{
           read_bytes_per_sec: pos_integer(),
           readers: pos_integer(),
-          tail_readers: pos_integer(),
           searches: pos_integer(),
           searches_per_user: pos_integer(),
           record_reads: pos_integer(),
           record_reads_per_user: pos_integer(),
           request_bytes: pos_integer(),
-          request_ms: pos_integer(),
-          tail_ms: pos_integer(),
-          tail_lag_ms: pos_integer()
+          request_ms: pos_integer()
         }
 
   @doc "The limits with every field at its default."
@@ -65,8 +56,8 @@ defmodule Malachi.RecordScan.Limits do
   def defaults, do: struct!(__MODULE__, @defaults)
 
   @doc """
-  The limits from `overrides` over the defaults. Raises `ArgumentError` for a field that does not exist, a
-  value that is not a positive whole number, or more tail readers than readers.
+  The limits from `overrides` over the defaults. Raises `ArgumentError` for a field that does not exist or a
+  value that is not a positive whole number.
   """
   @spec new(keyword()) :: t()
   def new(overrides \\ []) do
@@ -78,14 +69,7 @@ defmodule Malachi.RecordScan.Limits do
       end
     end)
 
-    limits = struct!(__MODULE__, Keyword.merge(@defaults, overrides))
-
-    if limits.tail_readers > limits.readers do
-      raise ArgumentError,
-            "#{env_var(:tail_readers)} (#{limits.tail_readers}) is above #{env_var(:readers)} (#{limits.readers})"
-    end
-
-    limits
+    struct!(__MODULE__, Keyword.merge(@defaults, overrides))
   end
 
   @doc """

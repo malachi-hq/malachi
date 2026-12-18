@@ -43,7 +43,7 @@ defmodule Malachi.RecordScan.Query do
   @max_inline 1_048_576
   @max_range_seq 0xFFFF_FFFF
 
-  @enforce_keys [:topic, :seek, :key, :range, :limit, :tail, :resume, :max_inline_bytes]
+  @enforce_keys [:topic, :seek, :key, :range, :limit, :resume, :max_inline_bytes]
   defstruct @enforce_keys
 
   @typedoc "Where a search starts, when it is not resumed."
@@ -69,7 +69,6 @@ defmodule Malachi.RecordScan.Query do
           key: key(),
           range: non_neg_integer() | nil,
           limit: pos_integer() | nil,
-          tail: boolean(),
           resume: resume(),
           max_inline_bytes: pos_integer()
         }
@@ -98,7 +97,7 @@ defmodule Malachi.RecordScan.Query do
   @doc "Whether the search reads backwards: `latest`, or a resumed backward search."
   @spec backward?(t()) :: boolean()
   def backward?(%__MODULE__{resume: %{next: %{direction: direction}}}), do: direction == :backward
-  def backward?(%__MODULE__{seek: :latest, tail: false}), do: true
+  def backward?(%__MODULE__{seek: :latest}), do: true
   def backward?(%__MODULE__{}), do: false
 
   defp collect(pairs) do
@@ -128,7 +127,7 @@ defmodule Malachi.RecordScan.Query do
     params = if reconnect, do: Map.drop(params, ~w(seek at cursor next)), else: params
 
     with {:ok, topic} <- topic(params),
-         {:ok, tail} <- tail(params),
+         :ok <- tail(params),
          {:ok, limit} <- limit(params),
          {:ok, key} <- key(params),
          {:ok, range} <- range(params),
@@ -141,7 +140,6 @@ defmodule Malachi.RecordScan.Query do
          key: key,
          range: range,
          limit: owed(limit, resume),
-         tail: tail,
          resume: resume,
          max_inline_bytes: inline
        }}
@@ -153,9 +151,9 @@ defmodule Malachi.RecordScan.Query do
   defp topic(_params), do: {:error, {:missing_parameter, "topic"}}
 
   defp tail(%{"tail" => "true"}), do: {:error, {:unsupported_parameter, "tail"}}
-  defp tail(%{"tail" => "false"}), do: {:ok, false}
+  defp tail(%{"tail" => "false"}), do: :ok
   defp tail(%{"tail" => _other}), do: {:error, {:invalid_parameter, "tail"}}
-  defp tail(_params), do: {:ok, false}
+  defp tail(_params), do: :ok
 
   defp limit(%{"limit" => limit}) do
     case integer(limit) do

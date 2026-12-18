@@ -156,7 +156,7 @@ defmodule Malachi.RecordScan.Search do
       slice: state.plan.slice,
       time: state.plan.time,
       max_inline_bytes: state.query.max_inline_bytes,
-      kind: if(state.query.tail, do: :tail, else: :reader)
+      kind: :reader
     ]
   end
 

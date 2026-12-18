@@ -33,33 +33,26 @@ defmodule Malachi.RecordScan.BudgetTest do
   end
 
   describe "admit/5" do
-    test "searches received, readers, tails and record reads each have their own node limit" do
-      b = budget(searches: 1, readers: 2, tail_readers: 1, record_reads: 1, searches_per_user: 9)
+    test "searches received, readers and record reads each have their own node limit" do
+      b = budget(searches: 1, readers: 1, record_reads: 1, searches_per_user: 9)
 
       b = admit!(b, :s1, :search, "u", 1)
       assert Budget.admit(b, :s2, :search, "u", 2) == {:error, :busy}
 
-      b = admit!(b, :t1, :tail, "u", 3)
-      assert Budget.admit(b, :t2, :tail, "u", 4) == {:error, :busy}
       b = admit!(b, :r1, :reader, "u", 5)
       assert Budget.admit(b, :r2, :reader, "u", 6) == {:error, :busy}
 
       b = admit!(b, :c1, :record, "u", 7)
       assert Budget.admit(b, :c2, :record, "u", 8) == {:error, :busy}
 
-      assert Budget.in_use(b) == %{search: 1, reader: 1, tail: 1, record: 1}
-      assert Budget.slot(b, :t1) == {:tail, "u", 3}
+      assert Budget.in_use(b) == %{search: 1, reader: 1, record: 1}
+      assert Budget.slot(b, :r1) == {:reader, "u", 5}
       assert Budget.slot(b, :nobody) == nil
-    end
-
-    test "a tail is refused when every reader is taken, even below the tail limit" do
-      b = budget(readers: 1, tail_readers: 1) |> admit!(:r1, :reader, "u", 1)
-      assert Budget.admit(b, :t1, :tail, "v", 2) == {:error, :busy}
     end
 
     test "a user's searches count once per search on the node, whatever their kind" do
       b = budget(searches_per_user: 2)
-      b = b |> admit!(:s1, :search, "u", :a) |> admit!(:r1, :reader, "u", :a) |> admit!(:t1, :tail, "u", :b)
+      b = b |> admit!(:s1, :search, "u", :a) |> admit!(:r1, :reader, "u", :a) |> admit!(:t1, :record, "u", :b)
 
       # the same two searches take more slots, a third search does not
       b = admit!(b, :r2, :reader, "u", :b)

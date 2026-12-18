@@ -8,8 +8,7 @@ defmodule Malachi.RecordScan.Budget do
   Every process that searches takes a slot first (`admit/5`), and a refusal costs no read:
 
     * `:search`, on the node that received the request, at most `searches` of them;
-    * `:reader` and `:tail`, on the node that runs the reads, at most `readers` together and `tail_readers`
-      of the second kind;
+    * `:reader`, on the node that runs the reads, at most `readers`;
     * `:record`, a single record read, at most `record_reads`, apart from the others so that open searches
       never keep a record from opening.
 
@@ -36,7 +35,7 @@ defmodule Malachi.RecordScan.Budget do
   @pause_factor 4
   @max_pause_ms 5_000
 
-  @type kind :: :search | :reader | :tail | :record
+  @type kind :: :search | :reader | :record
   @type holder :: term()
   @type user :: String.t()
 
@@ -85,7 +84,7 @@ defmodule Malachi.RecordScan.Budget do
   slot of that kind left, `{:error, :user_busy}` when the user has none left on this node.
   """
   @spec admit(t(), holder(), kind(), user(), term()) :: {:ok, t()} | {:error, :busy | :user_busy | :already_admitted}
-  def admit(%__MODULE__{} = budget, holder, kind, user, search_id) when kind in [:search, :reader, :tail, :record] do
+  def admit(%__MODULE__{} = budget, holder, kind, user, search_id) when kind in [:search, :reader, :record] do
     cond do
       Map.has_key?(budget.slots, holder) -> {:error, :already_admitted}
       node_full?(budget, kind) -> {:error, :busy}
@@ -97,10 +96,7 @@ defmodule Malachi.RecordScan.Budget do
   defp node_full?(budget, :search), do: count(budget, &(&1 == :search)) >= budget.limits.searches
   defp node_full?(budget, :record), do: count(budget, &(&1 == :record)) >= budget.limits.record_reads
 
-  defp node_full?(budget, :reader), do: count(budget, &(&1 in [:reader, :tail])) >= budget.limits.readers
-
-  defp node_full?(budget, :tail),
-    do: node_full?(budget, :reader) or count(budget, &(&1 == :tail)) >= budget.limits.tail_readers
+  defp node_full?(budget, :reader), do: count(budget, &(&1 == :reader)) >= budget.limits.readers
 
   defp count(budget, kind?), do: Enum.count(budget.slots, fn {_holder, {kind, _user, _id}} -> kind?.(kind) end)
 
@@ -123,7 +119,7 @@ defmodule Malachi.RecordScan.Budget do
   @doc "How many slots of each kind are taken."
   @spec in_use(t()) :: %{kind() => non_neg_integer()}
   def in_use(%__MODULE__{} = budget) do
-    Enum.reduce(budget.slots, %{search: 0, reader: 0, tail: 0, record: 0}, fn {_holder, {kind, _user, _id}}, acc ->
+    Enum.reduce(budget.slots, %{search: 0, reader: 0, record: 0}, fn {_holder, {kind, _user, _id}}, acc ->
       Map.update!(acc, kind, &(&1 + 1))
     end)
   end
