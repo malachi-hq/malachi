@@ -767,7 +767,7 @@ defmodule Malachi.Broker do
   view for the whole topic, so a search that reads many ranges takes the topic's segments once rather than
   once per range (a child's view also holds its ancestors' segments, and a hundred children would copy the
   same history a hundred times). An active range's end is its durable end, as a consume view's is, and a
-  retired range's the end this frontend holds for it. `{:error, :no_such_topic}` for a topic with no range.
+  retired range's at least where its last segment was sealed. `{:error, :no_such_topic}` for a topic with no range.
   """
   @spec scan_view(t(), Metadata.topic_name()) :: {:ok, ReadView.t()} | {:error, :no_such_topic}
   def scan_view(%__MODULE__{} = broker, topic) do
@@ -778,13 +778,23 @@ defmodule Malachi.Broker do
       ranges ->
         view = ReadView.new(broker, Enum.map(ranges, & &1.id))
 
-        view =
-          ranges
-          |> Enum.filter(&(&1.state == :active))
-          |> Enum.reduce(view, &ReadView.put_end(&2, &1.id, durable_end(broker, &1.id)))
-
-        {:ok, view}
+        {:ok, Enum.reduce(ranges, view, &put_scan_end(broker, &1, &2))}
     end
+  end
+
+  defp put_scan_end(broker, %{state: :active, id: id}, view), do: ReadView.put_end(view, id, durable_end(broker, id))
+
+  # A retired range ends where its last segment was sealed: the control plane recorded it. This frontend's
+  # own end for it moves only at its next probe pass, so on a node that learned of the split from a
+  # reconcile it may still be behind, and reading up to it would take the stored rest for expired.
+  defp put_scan_end(_broker, %{id: id}, view) do
+    known =
+      case ReadView.fetch_end(view, id) do
+        {:ok, known} -> known
+        :error -> 0
+      end
+
+    ReadView.put_end(view, id, max(known, ReadView.sealed_end(view, id)))
   end
 
   @doc """
@@ -2121,19 +2131,37 @@ defmodule Malachi.Broker do
     start = Enum.max([floor, segment.start_offset, top - max_records])
     sealed? = is_integer(segment.length)
 
-    case read_segment(segment, start, top - start, read_fun) do
+    case read_span(segment, start, top, read_fun, []) do
       {:ok, []} when sealed? ->
         {:error, :sealed_segment_unreadable}
 
       {:ok, records} ->
-        records = records |> Enum.filter(&(&1.offset < top)) |> Enum.reverse()
         {:ok, %{records: records, next: start, skips: [], status: below_status(start, floor)}}
 
       {:error, _reason} = error ->
         error
+    end
+  end
+
+  # Every stored record of `[from, top)`, newest first. A copy answers from the one file of its log that
+  # holds `from` and stops at that file's end, so a page that spans a file boundary comes back short: the
+  # read goes on from past the last record until it reaches `top` or the copy has nothing more. A page
+  # handed back with `next` at its start must hold everything above it, or what it left out is never read.
+  defp read_span(_segment, from, top, _read_fun, acc) when from >= top, do: {:ok, acc}
+
+  defp read_span(segment, from, top, read_fun, acc) do
+    case read_segment(segment, from, top - from, read_fun) do
+      {:ok, records} ->
+        case Enum.filter(records, &(&1.offset < top)) do
+          [] -> {:ok, acc}
+          kept -> read_span(segment, List.last(kept).offset + 1, top, read_fun, Enum.reverse(kept, acc))
+        end
 
       :eof ->
-        {:ok, %{records: [], next: start, skips: [], status: below_status(start, floor)}}
+        {:ok, acc}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 

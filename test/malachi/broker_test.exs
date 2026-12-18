@@ -211,6 +211,28 @@ defmodule Malachi.BrokerTest do
       assert {:ok, %{records: [], next: 3, status: :end}} = source(broker, root_id, 3, 10, read_fun(store))
     end
 
+    test "a scan view ends a retired range where it was sealed, though this frontend's end for it lags",
+         %{store: store} do
+      {broker, root_id} = small_segments(store, 3)
+      broker = seal_active(broker, store, root_id)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root_id)
+      # a node that learned of the split from a reconcile, before its probe pass moved its end
+      broker = %{broker | offsets: Map.put(broker.offsets, root_id, 1)}
+
+      {:ok, view} = Broker.scan_view(broker, "events")
+      assert ReadView.fetch_end(view, root_id) == {:ok, 3}
+
+      assert {:ok, %{next: 2, status: :more, skips: []} = page} =
+               Broker.read_source(view, root_id, 1, 10, read_fun(store))
+
+      assert offsets(page) == [1]
+
+      assert {:ok, %{next: 3, status: :end, skips: []} = page} =
+               Broker.read_source(view, root_id, 2, 10, read_fun(store))
+
+      assert offsets(page) == [2]
+    end
+
     test "steps over a missing segment and a purge, and reports each as a skip", %{store: store} do
       {broker, root_id} = range_with_hole(store)
 
@@ -292,6 +314,22 @@ defmodule Malachi.BrokerTest do
       assert {:ok, %{records: [], next: 0, status: :end}} = source_before(broker, root_id, 0, 10, read_fun(store))
       assert {:ok, %{next: 4} = page} = source_before(broker, root_id, 99, 10, read_fun(store))
       assert offsets(page) == [4]
+    end
+
+    test "backwards, a copy that answers only up to its log file's end is read again until the page is whole",
+         %{store: store} do
+      {broker, root_id} = broker_with_topic("events")
+      records = for i <- 0..9, do: record("v#{i}", "k#{i}")
+      {broker, {:ok, _placements}} = produce(broker, store, "events", records)
+
+      # A copy's log rolls its file at offset 6: one read stops there, as a file of the store does.
+      boundary = fn ref, seg, offset, max ->
+        max = if offset < 6, do: min(max, 6 - offset), else: max
+        FakeSegmentStore.read(store, ref, seg, offset, max)
+      end
+
+      assert {:ok, %{next: 2, status: :more} = page} = source_before(broker, root_id, 10, 8, boundary)
+      assert offsets(page) == [9, 8, 7, 6, 5, 4, 3, 2]
     end
 
     test "backwards, a missing segment is stepped over as a skip and a purge is where the range ends", %{store: store} do
