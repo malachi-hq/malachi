@@ -575,23 +575,27 @@ defmodule Malachi.Cluster.Scrubber do
     confirm_range(source, segment, from, to_offset, deadline, state.confirm_clock)
   end
 
-  defp confirm_range(_source, _segment, offset, to_offset, _deadline, _clock) when offset >= to_offset, do: :ok
-
   defp confirm_range(source, segment, offset, to_offset, deadline, clock) do
+    # Nothing in a stretch the seal declared lost is read: the refetch steps over it too.
+    offset = Holes.next_readable(offset, Metadata.lost(segment))
     now = clock.()
 
-    if now >= deadline do
-      {:deferred, offset}
-    else
-      # Each read gets the time left in the budget, capped at one read's bound, so a read started just before the
-      # deadline cannot run past it by a whole bound.
-      timeout = min(@confirm_timeout, deadline - now)
+    cond do
+      offset >= to_offset -> :ok
+      now >= deadline -> {:deferred, offset}
+      true -> confirm_next(source, segment, {offset, to_offset}, {deadline, now}, clock)
+    end
+  end
 
-      case confirm_read(source, segment, offset, to_offset, timeout) do
-        {:ok, next_offset} -> confirm_range(source, segment, next_offset, to_offset, deadline, clock)
-        {:error, :unreachable} -> {:deferred, offset}
-        other -> {:error, other}
-      end
+  # Each read gets the time left in the budget, capped at one read's bound, so a read started just before the
+  # deadline cannot run past it by a whole bound.
+  defp confirm_next(source, segment, {offset, to_offset}, {deadline, now}, clock) do
+    timeout = min(@confirm_timeout, deadline - now)
+
+    case confirm_read(source, segment, offset, to_offset, timeout) do
+      {:ok, next_offset} -> confirm_range(source, segment, next_offset, to_offset, deadline, clock)
+      {:error, :unreachable} -> {:deferred, offset}
+      other -> {:error, other}
     end
   end
 
@@ -606,7 +610,7 @@ defmodule Malachi.Cluster.Scrubber do
 
   defp confirm_read({peer, false}, segment, offset, _to_offset, timeout) do
     case ReplicationServer.read(peer, segment.id, offset, @confirm_batch, timeout) do
-      {:ok, [_record | _] = records} -> {:ok, offset + length(records)}
+      {:ok, [_record | _] = records} -> {:ok, List.last(records).offset + 1}
       other -> other
     end
   end
@@ -686,7 +690,7 @@ defmodule Malachi.Cluster.Scrubber do
     # recorded, so the verify only has to confirm the frames landed readable.
     # A rebuilt copy comes back without its seal marker, so it is sealed again here, at the length the control
     # plane recorded: the marker is what fences the copy, and a copy that is not fenced takes writes it must refuse.
-    opts = [format: Malachi.Metadata.segment_format(segment), verbatim: verbatim?]
+    opts = [format: Malachi.Metadata.segment_format(segment), verbatim: verbatim?, lost: Metadata.lost(segment)]
 
     with {:ok, ^to_offset} <-
            Catchup.run(state.resolved_ref, peer, segment.id, segment.start_offset, to_offset, opts),
@@ -730,15 +734,20 @@ defmodule Malachi.Cluster.Scrubber do
         no_answer -> no_answer
       end
 
-    case answer do
-      {:ok, ^to_offset, _bytes} ->
-        Logger.info(I18n.t(:scrub_rebuilt_sealed, segment_id: inspect(segment.id), end_offset: to_offset))
-        :ok
-
-      other ->
-        {:error, {:seal, other}, latch_rebuilt(state, segment.id, {:rebuilt_unsealed, other})}
+    if sealed_at_end?(answer, to_offset, segment) do
+      Logger.info(I18n.t(:scrub_rebuilt_sealed, segment_id: inspect(segment.id), end_offset: to_offset))
+      :ok
+    else
+      {:error, {:seal, answer}, latch_rebuilt(state, segment.id, {:rebuilt_unsealed, answer})}
     end
   end
+
+  # The rebuilt copy sealed where the segment ends, or, for a segment whose last stretch was lost, where that
+  # stretch starts: the copy holds nothing of it.
+  defp sealed_at_end?({:ok, end_offset, _bytes}, to_offset, segment) when end_offset <= to_offset,
+    do: Holes.reaches?(end_offset, to_offset, Metadata.lost(segment))
+
+  defp sealed_at_end?(_answer, _to_offset, _segment), do: false
 
   # A latch that does not answer leaves the rebuilt copy in service unfenced, and a restart would lose the pending
   # entry. So the copy is taken away instead: nothing unfenced stays here, and the next pass repairs the segment again.

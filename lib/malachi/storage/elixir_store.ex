@@ -1144,30 +1144,42 @@ defmodule Malachi.Storage.ElixirStore do
   end
 
   # The declared stretches with where reading resumes past each, when every damaged frame the file holds lies
-  # inside one of them and each starts and ends where the damage it covers does (a stretch joined from two
-  # (`Malachi.Log.Holes.coalesce/2`) covers the readable frames between them too, and resumes past the last).
+  # inside one of them and each that covers any starts and ends where the damage it covers does (a stretch joined
+  # from two (`Malachi.Log.Holes.coalesce/2`) covers the readable frames between them too, and resumes past the last).
+  # A stretch none of whose offsets are in the file is dropped (`match_stretch/3`).
   # `{:error, :undeclared_damage}` otherwise: the file changed since its seal declared what it lost.
   defp matched_holes(segment, path, file_descriptor, format, {declared, end_limit}) do
     with {:ok, %{size: file_size}} <- File.stat(path),
          scan = %{file_descriptor: file_descriptor, format: format, file_size: file_size, limit: end_limit},
-         {:ok, _end_offset, _totals, measured} <- measure_from(scan, segment.base_offset, 0, empty_totals(), []) do
+         {:ok, end_offset, _totals, measured} <- measure_from(scan, segment.base_offset, 0, empty_totals(), []) do
       measured = Enum.reverse(measured)
-
-      matched =
-        for {from, count, bound} <- declared do
-          case Enum.filter(measured, &(&1.from >= from and &1.from + &1.count <= from + count)) do
-            [%{from: ^from} | _] = inside -> resumed(List.last(inside), from, count, bound)
-            _uncovered -> nil
-          end
-        end
-
+      matched = Enum.map(declared, &match_stretch(&1, measured, end_offset))
       covered = Enum.count(measured, fn hole -> Enum.any?(declared, &inside?(hole, &1)) end)
 
       if Enum.all?(matched, & &1) and covered == length(measured),
-        do: {:ok, matched},
+        do: {:ok, Enum.reject(matched, &(&1 == :absent))},
         else: {:error, :undeclared_damage}
     end
   end
+
+  # One declared stretch against what the file holds: the hole to read across, `:absent` when none of its offsets
+  # is in the file, or nil when it does not match. A file that ends cleanly below the next file's base holds a gap
+  # there (`clean_end/4`), offsets in no file, as does everything past where the last file ends: a copy that
+  # stepped over a hole starts its next file past it, and one whose last stretch was lost ends where it starts.
+  # Those are declared, with nothing to read across. A stretch over readable frames is not absent, and does not
+  # match.
+  defp match_stretch({from, count, bound} = stretch, measured, end_offset) do
+    {gaps, damaged} = Enum.split_with(measured, &Map.get(&1, :gap, false))
+
+    case Enum.filter(damaged, &inside?(&1, stretch)) do
+      [%{from: ^from} | _] = inside -> resumed(List.last(inside), from, count, bound)
+      [_starts_inside | _] -> nil
+      [] -> if from >= end_offset or Enum.any?(gaps, &covers?(&1, stretch)), do: :absent
+    end
+  end
+
+  defp covers?(%{from: gap_from, count: gap_count}, {from, count, _bound}),
+    do: gap_from <= from and gap_from + gap_count >= from + count
 
   defp resumed(%{from: last_from, count: last_count, resume: resume}, from, count, bound)
        when last_from + last_count == from + count,
@@ -1290,7 +1302,7 @@ defmodule Malachi.Storage.ElixirStore do
   # A tail that reads as clean ends the file exactly, unless the next file of the log starts above it: the
   # offsets in between were assigned here, and nothing that holds them is left to read.
   defp clean_end(%{limit: limit} = scan, next, totals, holes) when is_integer(limit) and limit > next,
-    do: {:ok, limit, totals, [hole(next, limit - next, :exact, scan.file_size) | holes]}
+    do: {:ok, limit, totals, [Map.put(hole(next, limit - next, :exact, scan.file_size), :gap, true) | holes]}
 
   defp clean_end(_scan, next, totals, holes), do: {:ok, next, totals, holes}
 
@@ -1951,24 +1963,36 @@ defmodule Malachi.Storage.ElixirStore do
   # The index is a hint here too, for the reason above: damage or a gap met from where it led is looked at again
   # from the start of the segment before it is reported. The frame it leads to must start at the offset it claims,
   # because a batch frame's base offset is outside its CRC. A device that cannot be read is answered as it is.
+  # Read one readable stretch at a time, as `do_read/3` reads records: from where the stretch holding `offset`
+  # starts, never past the next declared hole, whose damaged frame is never handed out. An offset inside a hole is
+  # `{:offset_gap, offset, past_it}`, the answer for a run that does not start where it was asked to: no frame starts
+  # there that a copy could follow, and nothing is wrong with the copy, so the caller is not told it failed.
   defp do_read_frames(store, offset, to_offset, max_bytes) do
-    base = store.segment.base_offset
+    {target, region_start, stop} = readable_region(store.holes, store.segment.base_offset, offset)
+    to_offset = if stop, do: min(to_offset, stop), else: to_offset
 
     from = fn position, expected, window ->
       with {:ok, position} <- seek_frame(store, position, expected, offset, window),
            do: frames_at(store, position, offset, to_offset, max_bytes)
     end
 
-    case floor_entry(store.index, offset) do
-      {_offset, 0} ->
-        from.(0, base, @read_window_bytes)
+    from_region = fn -> from.(region_start.position, region_start.offset, @read_window_bytes) end
 
-      # A frame with no entry of its own starts less than one interval after the entry before it.
-      {indexed_offset, position} ->
-        case from.(position, indexed_offset, store.index_interval) do
-          {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from.(0, base, @read_window_bytes)
-          answer -> answer
-        end
+    if target != offset do
+      {:error, {:offset_gap, offset, target}}
+    else
+      case floor_entry(store.index, offset) do
+        # A frame with no entry of its own starts less than one interval after the entry before it. An entry before
+        # the stretch would lead into the hole, so the stretch is walked from its start instead.
+        {indexed_offset, position} when indexed_offset >= region_start.offset and position != region_start.position ->
+          case from.(position, indexed_offset, store.index_interval) do
+            {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from_region.()
+            answer -> answer
+          end
+
+        _stretch_start ->
+          from_region.()
+      end
     end
   end
 

@@ -712,6 +712,25 @@ defmodule Malachi.Log do
   defp measured(error), do: error
 
   @doc """
+  Moves the log's end from where it is to `offset`, past offsets a seal declared lost, so a copy of a segment
+  with a hole holds the readable records on both sides of it and none in it: the file being written is closed
+  (`roll/1`), and the next append opens a file that starts at `offset`. Idempotent at `offset`; an `offset`
+  below the end is `{:error, :below_end}`, since the records there are held.
+
+  `Malachi.Cluster.Catchup` is the only caller, and moves only across a stretch the control plane declared
+  lost, never one it inferred: nothing here can tell the two apart.
+  """
+  @spec skip_to(t(), non_neg_integer()) :: {:ok, t()} | {:error, term()}
+  def skip_to(%__MODULE__{next_offset: offset} = log, offset), do: {:ok, log}
+  def skip_to(%__MODULE__{next_offset: next_offset}, offset) when offset < next_offset, do: {:error, :below_end}
+
+  def skip_to(%__MODULE__{} = log, offset) do
+    with {:ok, log} <- sync(log),
+         {:ok, log} <- roll(log),
+         do: {:ok, %{log | next_offset: offset}}
+  end
+
+  @doc """
   Seals, on disk, a log whose files hold damage, as the control plane sealed its segment: `lost` is the
   segment's declared stretches (`Malachi.Metadata.lost/1`) and `end_offset` its recorded end.
 

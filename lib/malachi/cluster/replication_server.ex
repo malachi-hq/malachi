@@ -444,6 +444,23 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   @doc """
+  Moves this replica's end for `segment_id` from `from` to `to`, past a stretch of offsets the segment's seal
+  declared lost (`Malachi.Log.skip_to/2`): the copy's next file starts at `to`, so a copy of a segment with a hole
+  holds the records on both sides of it. Only from exactly this replica's end, as `follow/5` appends, and
+  idempotent once the end is `to`: `{:ok, to}`, or `{:error, :out_of_sync}` at any other end.
+
+  `Malachi.Cluster.Catchup` calls it with a stretch the control plane recorded, never one inferred from the
+  source: a batch's base offset is outside its checksum, so a gap in what a source hands out proves nothing.
+  """
+  @spec follow_past(term(), term(), non_neg_integer(), non_neg_integer(), Malachi.Log.Frames.format()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def follow_past(ref, segment_id, from, to, format \\ :record) do
+    GenServer.call(ref, {:follow_past, segment_id, from, to, format})
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
   Like `follow/5`, for frames: writes `run` byte for byte once everything it claims verifies, and only when it
   starts exactly at this replica's end. A run that does not verify answers `{:error, :bad_frames}`, with nothing
   written and the copy still in service. A fenced copy takes it, as it takes `follow/5`, because repair must be
@@ -952,6 +969,25 @@ defmodule Malachi.Cluster.ReplicationServer do
 
     reply = if state.lost_unflushed == %{}, do: :ok, else: {:error, Enum.sort(state.lost_unflushed)}
     {:reply, reply, %{state | lost_unflushed: %{}}}
+  end
+
+  def handle_call({:follow_past, segment_id, from, to, format}, _from, state) when to > from do
+    case open_segment(state, segment_id, from, format) do
+      {:ok, state, %Log{next_offset: ^to}} ->
+        {:reply, {:ok, to}, state}
+
+      {:ok, state, %Log{next_offset: ^from} = log} ->
+        case run_log(state, segment_id, log, &Log.skip_to(&1, to)) do
+          {:ok, state, _log} -> {:reply, {:ok, to}, state}
+          {:error, reason, state} -> {:reply, {:error, reason}, state}
+        end
+
+      {:ok, state, _log_at_another_offset} ->
+        {:reply, {:error, :out_of_sync}, state}
+
+      {:error, reason, state} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   def handle_call({:follow, segment_id, expected_first, records, format}, _from, state) do

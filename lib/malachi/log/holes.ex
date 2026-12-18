@@ -60,6 +60,33 @@ defmodule Malachi.Log.Holes do
   end
 
   @doc """
+  Where the first hole at or after `offset` starts, or `nil` when none does: where a read from `offset` must
+  stop, since nothing past it is served until the hole ends.
+
+      iex> Malachi.Log.Holes.next_hole(3, [{2, 1, :exact}, {6, 2, :exact}])
+      6
+      iex> Malachi.Log.Holes.next_hole(8, [{2, 1, :exact}, {6, 2, :exact}])
+      nil
+  """
+  @spec next_hole(non_neg_integer(), t()) :: non_neg_integer() | nil
+  def next_hole(offset, holes) do
+    Enum.find_value(holes, fn {from, _count, _bound} -> if from >= offset, do: from end)
+  end
+
+  @doc """
+  Whether a copy that holds every offset below `end_offset` holds every readable offset below `target`: it
+  does when the offsets between the two are all lost, which is how a copy of a segment whose last stretch
+  was lost ends.
+
+      iex> Malachi.Log.Holes.reaches?(6, 9, [{6, 3, :upper_bound}])
+      true
+      iex> Malachi.Log.Holes.reaches?(5, 9, [{6, 3, :upper_bound}])
+      false
+  """
+  @spec reaches?(non_neg_integer(), non_neg_integer(), t()) :: boolean()
+  def reaches?(end_offset, target, holes), do: next_readable(end_offset, holes) >= target
+
+  @doc """
   How many offsets in `[from, to)` are lost. Zero for an empty or inverted range.
   """
   @spec lost_between(non_neg_integer(), non_neg_integer(), t()) :: non_neg_integer()

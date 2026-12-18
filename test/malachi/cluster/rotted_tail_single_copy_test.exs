@@ -15,18 +15,15 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
   alias Malachi.Log.Manifest
-  alias Malachi.Log.Record
   alias Malachi.Metadata
-  alias Malachi.Storage.Layout
   alias Malachi.Test.FaultySegmentStore
+  alias Malachi.Test.RottedCopy
   alias Malachi.Test.SegmentBytes
-  alias Malachi.Test.SegmentFilesHelper
   alias Malachi.Test.TmpDir
 
-  defp records(values), do: for(value <- values, do: Record.new(value, key: value))
+  import Malachi.Test.RottedCopy, only: [records: 1, start_server: 2, flip_byte: 2]
 
-  defp start_server(name, directory, opts \\ []),
-    do: start_supervised!({ReplicationServer, [name: name, directory: directory] ++ opts}, id: name)
+  defp rotted_single_copy(damaged, server_opts \\ []), do: RottedCopy.single(damaged, server_opts)
 
   defp metadata_store(metadata) do
     {:ok, agent} = start_supervised({Agent, fn -> metadata end}, id: {:meta, System.unique_integer([:positive])})
@@ -35,49 +32,20 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
     {source, apply}
   end
 
-  defp flip_byte(path, position) do
-    {:ok, fd} = :file.open(path, [:read, :write, :raw, :binary])
-    {:ok, <<byte>>} = :file.pread(fd, position, 1)
-    :ok = :file.pwrite(fd, position, <<Bitwise.bxor(byte, 0xFF)>>)
-    :ok = :file.close(fd)
-  end
-
-  # One copy holding five records of an active segment, one frame each, then a byte flipped inside the
-  # payload of frame `damaged` with the server stopped, so the restart recovers it with rot there.
-  defp rotted_single_copy(damaged, server_opts \\ []) do
-    name = :"single_#{System.unique_integer([:positive])}"
-    directory = TmpDir.path("malachi_single_rot")
-    on_exit(fn -> File.rm_rf!(directory) end)
-
-    {metadata, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "events", 4})
-    segment_id = {root, 0}
-    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, segment_id, [name], 0})
-
-    start_server(name, directory, server_opts)
-
-    for {value, offset} <- Enum.with_index(~w(a b c d e)) do
-      assert {:ok, ^offset} = ReplicationServer.replicate(name, segment_id, [name], offset, records([value]))
-    end
-
-    :ok = stop_supervised(name)
-    [log_file] = SegmentFilesHelper.log_files(Layout.segment_directory(directory, segment_id))
-    {frames, _valid_bytes} = Record.decode_all(File.read!(log_file))
-    {_record, position} = Enum.at(frames, damaged)
-    flip_byte(log_file, position + 12)
-    start_server(name, directory, server_opts)
-
-    {name, metadata, segment_id, log_file, directory}
-  end
-
-  defp coordinator(name, source, apply) do
+  defp coordinator(name, source, apply, opts \\ []) do
     start_supervised!(
       {HealCoordinator,
-       interval: 60_000,
-       replication_factor: 1,
-       live_brokers: fn -> [name] end,
-       metadata_source: source,
-       apply_command: apply,
-       probe_timeout: 500}
+       Keyword.merge(
+         [
+           interval: 60_000,
+           replication_factor: 1,
+           live_brokers: fn -> [name] end,
+           metadata_source: source,
+           apply_command: apply,
+           probe_timeout: 500
+         ],
+         opts
+       )}
     )
   end
 
@@ -169,19 +137,8 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
     assert ReplicationServer.read(name, segment_id, 3, 100) == :eof
   end
 
-  # The copy of `rotted_single_copy(2)` with its damaged frame declared lost, as a release leaves it, and the
-  # segment sealed in the control plane with that stretch.
-  defp released_single_copy do
-    {name, metadata, segment_id, log_file, directory} = rotted_single_copy(2)
-    :ok = stop_supervised(name)
-    measured = SegmentBytes.declare_holes!(Path.dirname(log_file), :record)
-    start_server(name, directory)
-
-    lost = [{2, 1, :exact}]
-    command = {:seal_segment, segment_id, 5, measured.logical_bytes, measured.stored_bytes, 1, lost}
-    {metadata, :ok} = Metadata.apply(metadata, command)
-    {name, metadata, segment_id, log_file, directory}
-  end
+  # The copy of `rotted_single_copy(2)` released, with its segment sealed with what it lost.
+  defp released_single_copy, do: elem(RottedCopy.released(), 0)
 
   defp scrubber(name, metadata, directory) do
     start_supervised!(
@@ -489,6 +446,33 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
 
       assert {:ok, past} = ReplicationServer.read(name, segment_id, 3, 100)
       assert Enum.map(past, & &1.value) == ~w(d e)
+    end
+
+    test "resumes a release with the replication raised since, and the new replica gets both sides of the hole" do
+      {name, metadata, segment_id, _log_file, directory} = rotted_single_copy(2)
+      {source, apply} = metadata_store(metadata)
+      coordinator = coordinator(name, source, apply)
+      produce_refused(name, segment_id)
+      heal_until(coordinator, source, &(Metadata.get_segment(&1, segment_id).state == :sealed))
+      :ok = stop_supervised(HealCoordinator)
+
+      # The release a restart cut short is resumed by a pass that now wants a second replica too.
+      :ok = stop_supervised(name)
+      start_server(name, directory)
+      target = :"raised_#{System.unique_integer([:positive])}"
+      target_directory = TmpDir.path("malachi_raised")
+      on_exit(fn -> File.rm_rf!(target_directory) end)
+      start_server(target, target_directory)
+      raised = coordinator(name, source, apply, replication_factor: 2, live_brokers: fn -> [name, target] end)
+
+      heal_until(raised, source, &(Metadata.get_segment(&1, segment_id).replica_set == [name, target]))
+
+      for replica <- [name, target] do
+        assert {:ok, before} = ReplicationServer.read(replica, segment_id, 0, 100)
+        assert Enum.map(before, & &1.value) == ~w(a b)
+        assert {:ok, past} = ReplicationServer.read(replica, segment_id, 3, 100)
+        assert Enum.map(past, & &1.value) == ~w(d e)
+      end
     end
 
     test "never measures a copy latched for a failing disk" do
