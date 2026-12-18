@@ -147,6 +147,35 @@ defmodule Malachi.BrokerTest do
   # across nodes can drop a middle segment while its neighbours survive, and `delete_segment/2` is
   # exposed to operators. Shared by the read, consume and history tests rather than rebuilt in each,
   # so a change to how segments roll is edited once.
+  # A topic whose root holds one single-copy segment of `produced` records, sealed at `length` offsets with
+  # `lost` declared lost, as the heal pass seals a copy whose tail rotted.
+  defp sealed_with_lost(store, length, lost, produced \\ nil) do
+    {broker, root_id} = broker_with_topic()
+    produced = produced || length
+
+    broker =
+      produce_durable(broker, store, "events", for(i <- 0..(produced - 1), do: record("v#{i}", "k#{i}")))
+
+    {broker, :ok} = Broker.apply_heal_reply(broker, [{:seal_segment, {root_id, 0}, length, 1, 1, 9, lost}])
+    {broker, root_id}
+  end
+
+  # What a copy whose seal declared `lost` serves: a read stops where a lost stretch starts, and one that starts
+  # inside it starts past it.
+  defp holed_read_fun(store, lost) do
+    lost? = fn offset -> Enum.any?(lost, fn {from, count, _bound} -> offset >= from and offset < from + count end) end
+
+    fn ref, segment, offset, max ->
+      case FakeSegmentStore.read(store, ref, segment, offset, max) do
+        {:ok, records} ->
+          {:ok, records |> Enum.drop_while(&lost?.(&1.offset)) |> Enum.take_while(&(not lost?.(&1.offset)))}
+
+        other ->
+          other
+      end
+    end
+  end
+
   defp range_with_hole(store) do
     # Measured from the record shape produced here, so each record fills a segment and rolls the next:
     # a threshold taken from a larger record would quietly never be crossed.
@@ -1294,6 +1323,82 @@ defmodule Malachi.BrokerTest do
 
       assert {:ok, [], {1, 0}, [%Skip{source_range_id: ^root_id, from: 0, offsets: 3, cause: :purged}]} =
                Broker.read_consume(broker, left_id, :start, 100, read_fun(store))
+    end
+
+    test "a stretch a seal declared lost is stepped over and reported as lost", %{store: store} do
+      {broker, root_id} = sealed_with_lost(store, 6, [{2, 1, :exact}])
+      reader = holed_read_fun(store, [{2, 1, :exact}])
+
+      assert {:ok, records, {0, 6}, [skip]} = Broker.read_consume(broker, root_id, {0, 0}, 100, reader)
+      assert Enum.map(records, & &1.value) == ~w(v0 v1 v3 v4 v5)
+
+      assert skip == %Skip{
+               range_id: root_id,
+               source_range_id: root_id,
+               from: 2,
+               offsets: 1,
+               origin: :cursor,
+               source: :self,
+               cause: :lost,
+               bound: :exact
+             }
+
+      assert Skip.span(skip) == :exact
+    end
+
+    test "a cursor inside a lost stretch moves past it with a skip from where it stood", %{store: store} do
+      lost = [{1, 3, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+
+      assert {:ok, [%{value: "v4"}, %{value: "v5"}], {0, 6}, [skip]} =
+               Broker.read_consume(broker, root_id, {0, 2}, 100, holed_read_fun(store, lost))
+
+      assert %Skip{from: 2, offsets: 2, cause: :lost} = skip
+    end
+
+    test "a page full before a lost stretch stops there, and the next one reports it", %{store: store} do
+      lost = [{2, 1, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, [_, _], {0, 2}, []} = Broker.read_consume(broker, root_id, {0, 0}, 2, reader)
+
+      assert {:ok, [%{value: "v3"}], {0, 4}, [%Skip{from: 2, cause: :lost}]} =
+               Broker.read_consume(broker, root_id, {0, 2}, 1, reader)
+    end
+
+    test "a lost stretch counted as a ceiling is reported as one", %{store: store} do
+      lost = [{4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+
+      assert {:ok, records, {0, 14}, [skip]} =
+               Broker.read_consume(broker, root_id, {0, 0}, 100, holed_read_fun(store, lost))
+
+      assert Enum.map(records, & &1.value) == ~w(v0 v1 v2 v3)
+      assert %Skip{from: 4, offsets: 10, cause: :lost, bound: :upper_bound} = skip
+      assert Skip.span(skip) == :upper_bound
+    end
+
+    test "the backlog does not count a stretch declared lost", %{store: store} do
+      lost = [{1, 2, :exact}, {4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+      view = ReadView.new(broker, [root_id])
+
+      assert Broker.consume_backlog(view, root_id, {0, 0}) == 2
+      assert Broker.consume_backlog(view, root_id, {0, 2}) == 1
+      assert Broker.consume_backlog(view, root_id, {0, 3}) == 1
+      assert Broker.consume_backlog(view, root_id, {0, 5}) == 0
+    end
+
+    test "an ancestor that ends in a lost stretch reports it before the reader moves on", %{store: store} do
+      lost = [{3, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 13, lost, 3)
+      {broker, {:ok, left_id, _right_id}} = Broker.split_range(broker, root_id)
+
+      assert {:ok, _records, _cursor, skips} =
+               Broker.read_consume(broker, left_id, :start, 100, holed_read_fun(store, lost))
+
+      assert [%Skip{source_range_id: ^root_id, source: :ancestor, from: 3, offsets: 10, cause: :lost}] = skips
     end
 
     test "the backlog does not count what a reader is never served", %{store: store} do

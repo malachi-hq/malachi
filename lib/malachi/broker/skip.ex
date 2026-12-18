@@ -1,7 +1,8 @@
 defmodule Malachi.Broker.Skip do
   @moduledoc """
   One stretch of a range's history that a consume read moved a consumer past because it was no longer
-  served: expired by retention, removed by an operator, or purged below the range's logical start (#198). `Malachi.Broker.read_consume/5` returns one
+  served: expired by retention, removed by an operator, purged below the range's logical start, or lost with the
+  damaged frames a segment's seal declared. `Malachi.Broker.read_consume/5` returns one
   per stretch it stepped over, so the layers above can tell an operator which reader lost data.
 
   The fields:
@@ -20,7 +21,11 @@ defmodule Malachi.Broker.Skip do
       (#198); `:expired` for a stretch at or above it: data retention or an operator removed, or a hole
       between segments. A step that crosses the logical start is reported as two skips. The rule is by
       position: below the start the purge is the cause even where retention had already deleted the
-      segments, and a purged stretch stays `:purged` after retention reclaims its segments.
+      segments, and a purged stretch stays `:purged` after retention reclaims its segments. `:lost` for a
+      stretch the segment's seal declared lost (`Malachi.Metadata.lost/1`): the frames that held it rotted on
+      the only copy, and the records on both sides of it are served.
+    * `bound` - `:exact`, or `:upper_bound` for a lost stretch whose size the seal only bounded (the damage
+      ran to the end of the file, so its size is counted from the bytes it took).
 
   The count comes from segment boundaries, never from the gaps between record offsets, so a segment
   whose offsets are sparse by design is not reported. It counts OFFSETS, not records lost: reading an
@@ -29,7 +34,7 @@ defmodule Malachi.Broker.Skip do
   """
 
   @enforce_keys [:range_id, :source_range_id, :from, :offsets, :origin, :source, :cause]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [bound: :exact]
 
   @type t :: %__MODULE__{
           range_id: Malachi.Metadata.range_id(),
@@ -38,21 +43,24 @@ defmodule Malachi.Broker.Skip do
           offsets: pos_integer() | :unknown,
           origin: :start | :cursor,
           source: :self | :ancestor,
-          cause: cause()
+          cause: cause(),
+          bound: Malachi.Log.Holes.bound()
         }
 
   @typedoc "Why the stretch was no longer served."
-  @type cause :: :expired | :purged
+  @type cause :: :expired | :purged | :lost
 
   @typedoc "How far `offsets` can be trusted as a count of what this reader missed."
   @type span :: :exact | :upper_bound | :unknown
 
   @doc """
   `:unknown` when the size of the skip is not known, `:upper_bound` for a skip over an ancestor (the
-  reader would only have received its own key slice of it), `:exact` otherwise.
+  reader would only have received its own key slice of it) or one whose size is itself a ceiling, `:exact`
+  otherwise.
   """
   @spec span(t()) :: span()
   def span(%__MODULE__{offsets: :unknown}), do: :unknown
+  def span(%__MODULE__{bound: :upper_bound}), do: :upper_bound
   def span(%__MODULE__{source: :ancestor}), do: :upper_bound
   def span(%__MODULE__{source: :self}), do: :exact
 end

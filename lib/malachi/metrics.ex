@@ -191,8 +191,8 @@ defmodule Malachi.Metrics do
   @doc """
   Records one skip (from the retention skip telemetry event): a reader of `group` on `topic` was moved
   past `offsets` offsets no longer served. Counted as one event and as the offsets, under the reader's
-  `origin`, the skip's `span` and its `cause` (`:expired` or `:purged`, see `Malachi.Broker.Skip`), so a
-  loss to retention is never counted together with an operator's purge.
+  `origin`, the skip's `span` and its `cause` (`:expired`, `:purged` or `:lost`, see `Malachi.Broker.Skip`), so a
+  loss to retention is never counted together with an operator's purge or with damage.
 
   The series carry WHICH KIND of reader they count (`reader`) beside the name (`group`): `:group` with
   the name as it is, `:none` with an empty name for a fetch outside a group (`group` is `nil`), and

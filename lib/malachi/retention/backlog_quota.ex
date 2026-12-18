@@ -129,14 +129,15 @@ defmodule Malachi.Retention.BacklogQuota do
 
   defp furthest({bytes, _group} = slowest, {more, _other} = other), do: if(more > bytes, do: other, else: slowest)
 
-  # The broker sends each segment as a tuple, to keep what it copies small.
+  # The broker sends each segment as a tuple, to keep what it copies small. The stretches its seal declared lost
+  # go along, or a reader whose mark sits in one would hold the backlog up for records nobody can read.
   defp marks_view(%{ranges: ranges, sealed: sealed}) do
     sealed =
       Map.new(sealed, fn {range_id, segments} ->
         {range_id,
          for(
-           {start, length, bytes} <- segments,
-           do: %{state: :sealed, start_offset: start, length: length, stored_bytes: bytes}
+           {start, length, bytes, lost} <- segments,
+           do: %{state: :sealed, start_offset: start, length: length, stored_bytes: bytes, lost: lost}
          )}
       end)
 

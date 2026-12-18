@@ -1541,6 +1541,18 @@ defmodule Malachi.I18n do
         "✂️ Group %{group} on topic %{topic} was moved past %{offsets} offsets an operator purged " <>
           "(range %{range}, source range %{source_range}, origin %{origin}, span %{span}); " <>
           "%{held} more skips of this reader were counted without a line since the last one"
+    },
+    lost_consumer_skipped: %{
+      "pt_BR" =>
+        "🩹 O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets declarados perdidos " <>
+          "quando o segmento foi selado com a cauda danificada (range %{range}, range de origem " <>
+          "%{source_range}, origem %{origin}, extensão %{span}); %{held} outros pulos deste leitor foram " <>
+          "contados sem linha desde a última",
+      "en_US" =>
+        "🩹 Group %{group} on topic %{topic} was moved past %{offsets} offsets declared lost when their " <>
+          "segment was sealed with a damaged tail (range %{range}, source range %{source_range}, origin " <>
+          "%{origin}, span %{span}); %{held} more skips of this reader were counted without a line since the " <>
+          "last one"
     }
   }
 

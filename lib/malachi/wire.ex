@@ -920,8 +920,9 @@ defmodule Malachi.Wire do
   starts twice, as the token a reader resumes from and commits (`next`) and as the raw position it acks
   with (`ack`, see `encode_consume_ack_req/1`), how many leading records of the batch the reader already
   had (`skip`, for a position inside a stored batch), how many records the range still holds past this page
-  (`backlog`), the records retention removed before this page (`expired`, exact or an upper bound; a
-  stretch an operator purged is not counted there), and the batch of positioned records.
+  (`backlog`), the records before this page that can no longer be read, removed by retention or declared lost
+  when their segment sealed with a damaged tail (`expired`, exact or an upper bound; a stretch an operator
+  purged is not counted there), and the batch of positioned records.
 
       <<len::8, next::binary-size(len), ack_source::16, ack_offset::64, skip::32, backlog::64, expired::64,
         expired_exact::8, batch::binary>>

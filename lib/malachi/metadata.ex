@@ -1122,7 +1122,9 @@ defmodule Malachi.Metadata do
           required(:topic) => topic_name(),
           required(:policy) => policy_name(),
           required(:ranges) => [range_meta()],
-          required(:sealed) => %{range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]},
+          required(:sealed) => %{
+            range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer(), Holes.t()}]
+          },
           required(:groups) => [%{name: group(), stopped_at: offsets(), active_at: non_neg_integer() | nil}],
           optional(:age_ms) => non_neg_integer()
         }
@@ -1155,7 +1157,7 @@ defmodule Malachi.Metadata do
 
   defp sealed_spans(state, range_id) do
     for %{state: :sealed} = segment <- segments_of_range(state, range_id),
-        do: {segment.start_offset, segment.length, stored_bytes(segment)}
+        do: {segment.start_offset, segment.length, stored_bytes(segment), lost(segment)}
   end
 
   @doc "A consumer group's committed offsets for a topic, or `%{}` if it has never committed."

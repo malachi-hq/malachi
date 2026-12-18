@@ -44,6 +44,7 @@ defmodule Malachi.Broker do
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Keyspace
+  alias Malachi.Log.Holes
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Position
@@ -2102,14 +2103,24 @@ defmodule Malachi.Broker do
         |> Enum.with_index()
         |> Enum.drop(index)
         |> Enum.map(fn
-          {source_id, ^index} ->
-            max(view_end(view, source_id) - max(offset, ReadView.logical_start(view, source_id)), 0)
-
-          {source_id, _later} ->
-            max(view_end(view, source_id) - ReadView.logical_start(view, source_id), 0)
+          {source_id, ^index} -> unread_in(view, source_id, max(offset, ReadView.logical_start(view, source_id)))
+          {source_id, _later} -> unread_in(view, source_id, ReadView.logical_start(view, source_id))
         end)
         |> Enum.sum()
     end
+  end
+
+  # The offsets of `source_id` from `from` to its end that a reader will still be served: the stretches its
+  # sealed segments declared lost are never read, so they are not backlog.
+  defp unread_in(view, source_id, from) do
+    to = view_end(view, source_id)
+
+    lost =
+      view
+      |> ReadView.segments(source_id)
+      |> Enum.reduce(0, fn segment, acc -> acc + Holes.lost_between(from, to, Metadata.lost(segment)) end)
+
+    max(to - from - lost, 0)
   end
 
   # --- routing & replication ---
@@ -2780,6 +2791,39 @@ defmodule Malachi.Broker do
     stored = clamp_to_stored(page.view, source_range_id, offset)
     logical = ReadView.logical_start(page.view, source_range_id)
 
+    case declared_lost(page.view, source_range_id, stored) do
+      nil ->
+        consume_stored(
+          page,
+          {index, source_range_id, filter_range, source},
+          offset,
+          stored,
+          logical,
+          {acc, count, skips}
+        )
+
+      # The stretch holding `stored` was declared lost when its segment sealed: nothing there can be read, so the
+      # reader steps over exactly that stretch and is told so, and goes on reading the records past it.
+      {past, bound} ->
+        skips =
+          skips
+          |> add_step_skips(page, source_range_id, source, offset, stored, logical)
+          |> add_skip(page, source_range_id, source, stored, past - stored, :lost, bound)
+
+        consume_page(page, index, past, acc, count, skips)
+    end
+  end
+
+  defp consume_stored(
+         page,
+         {index, source_range_id, filter_range, source},
+         offset,
+         stored,
+         logical,
+         {acc, count, skips}
+       ) do
+    last_index = length(page.sources) - 1
+
     # Every read asks for a whole page, not for what is left of this one: on an ancestor most of what a
     # read returns can belong to the sibling slice, and asking for the remainder made each read smaller
     # as the page filled, down to one record per call (a call that can go to a remote primary, and runs
@@ -2844,9 +2888,11 @@ defmodule Malachi.Broker do
     |> add_skip(page, source_range_id, source, purged_to, to - purged_to, :expired)
   end
 
-  defp add_skip(skips, _page, _source_range_id, _source, _from, 0, _cause), do: skips
+  defp add_skip(skips, page, source_range_id, source, from, offsets, cause, bound \\ :exact)
 
-  defp add_skip(skips, page, source_range_id, source, from, offsets, cause) do
+  defp add_skip(skips, _page, _source_range_id, _source, _from, 0, _cause, _bound), do: skips
+
+  defp add_skip(skips, page, source_range_id, source, from, offsets, cause, bound) do
     skip = %Skip{
       range_id: page.range_id,
       source_range_id: source_range_id,
@@ -2854,10 +2900,22 @@ defmodule Malachi.Broker do
       offsets: offsets,
       origin: page.origin,
       source: source,
-      cause: cause
+      cause: cause,
+      bound: bound
     }
 
     [skip | skips]
+  end
+
+  # The end of the stretch a sealed segment of `range_id` declared lost around `offset`, and whether its size is
+  # exact, or `nil` when `offset` is not in one.
+  defp declared_lost(view, range_id, offset) do
+    Enum.find_value(ReadView.segments(view, range_id), fn segment ->
+      Enum.find_value(Metadata.lost(segment), fn
+        {from, count, bound} when offset >= from and offset < from + count -> {from + count, bound}
+        _elsewhere -> nil
+      end)
+    end)
   end
 
   # What an exhausted ancestor still owed a reader positioned at `offset`: the offsets between the end

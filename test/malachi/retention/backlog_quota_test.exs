@@ -59,7 +59,7 @@ defmodule Malachi.Retention.BacklogQuotaTest do
         topic: "t",
         policy: "p",
         ranges: [range(@root)],
-        sealed: %{@root => [{0, 10, 100}, {10, 10, 100}]},
+        sealed: %{@root => [{0, 10, 100, []}, {10, 10, 100, []}]},
         groups: groups,
         age_ms: 0
       },
@@ -106,7 +106,7 @@ defmodule Malachi.Retention.BacklogQuotaTest do
 
       split = %{
         ranges: [range(@root), range(left, [@root]), range(right, [@root])],
-        sealed: %{@root => [{0, 10, 100}], left => [{0, 10, 100}], right => [{0, 10, 30}]}
+        sealed: %{@root => [{0, 10, 100, []}], left => [{0, 10, 100, []}], right => [{0, 10, 30, []}]}
       }
 
       # the left child's reader is past the parent and done with its own; nothing was ever committed on the right
@@ -116,7 +116,11 @@ defmodule Malachi.Retention.BacklogQuotaTest do
     test "a split does not open the topic of a group that was behind, nor refuse one that had read it all" do
       [left, right] = [{"t", 1}, {"t", 2}]
       ranges = [range(@root), range(left, [@root]), range(right, [@root])]
-      after_split = %{ranges: ranges, sealed: %{@root => [{0, 10, 100}, {10, 10, 100}], left => [], right => []}}
+
+      after_split = %{
+        ranges: ranges,
+        sealed: %{@root => [{0, 10, 100, []}, {10, 10, 100, []}], left => [], right => []}
+      }
 
       for {at, unread} <- [{5, 150}, {20, 0}] do
         group = group("g", %{@root => {0, at}})
@@ -285,6 +289,42 @@ defmodule Malachi.Retention.BacklogQuotaTest do
       assert view.sealed == %{{"a", 0} => []}
       assert groups == [%{name: "g", stopped_at: %{}, active_at: 42}]
       assert Metadata.backlog_views(state, %{}) == []
+    end
+
+    test "a stretch a seal declared lost weighs nothing, and a mark in it at the end has read the segment" do
+      root = {"a", 0}
+      generation = Bitwise.bsl(1, 32)
+      # 10 offsets, of which 6 to 9 rotted: 6 records hold the 600 bytes.
+      lost = [{6, 4, :upper_bound}]
+
+      base =
+        Enum.reduce(
+          [
+            {:create_topic, "a", 4},
+            {:bind_topic_policy, "a", "p"},
+            {:open_group, "g", "a"},
+            {:register_segment, root, {root, 0}, [:b1], 0},
+            {:seal_segment, {root, 0}, 10, 600, 600, 1, lost}
+          ],
+          Metadata.new(),
+          fn command, state ->
+            {state, reply} = Metadata.apply(state, command, @now)
+            refute match?({:error, _}, reply)
+            state
+          end
+        )
+
+      backlog_at = fn offset ->
+        {state, :ok} = Metadata.apply(base, {:commit_offset, "g", "a", %{root => {0, offset}}, generation}, @now)
+        [view] = Metadata.backlog_views(state, %{"p" => ["g"]})
+        assert view.sealed == %{root => [{0, 10, 600, lost}]}
+        BacklogQuota.backlog(view, %{max_age_ms: @max_age, limit: 100}, @now).bytes
+      end
+
+      assert backlog_at.(0) == 600
+      assert backlog_at.(3) == 300
+      assert backlog_at.(6) == 0
+      assert backlog_at.(8) == 0
     end
 
     test "a group that had read a range before it split leaves the topic open, whatever it commits next" do

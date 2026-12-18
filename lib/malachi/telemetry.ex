@@ -85,7 +85,8 @@ defmodule Malachi.Telemetry do
       origin, span, cause}` - a consumer was moved past data that is no longer served, once per distinct
       skip (a re-read before the commit is not counted again). `cause` is `:expired` for data that
       retention expired or an operator removed, and `:purged` for a stretch below the range's logical
-      start, set by an operator's purge (#198), whose records may still be on disk. `group` is `nil` for
+      start, set by an operator's purge (#198), whose records may still be on disk, and `:lost` for a
+      stretch a segment's seal declared lost to a damaged tail. `group` is `nil` for
       a fetch outside a group. `origin` is `:start` for a reader that had
       no position (a new group, or a child range after a split) and `:cursor` for one that resumed from
       a position, which is the reader that fell behind retention. `span` says how far `offsets` can be

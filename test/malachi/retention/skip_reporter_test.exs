@@ -69,6 +69,18 @@ defmodule Malachi.Retention.SkipReporterTest do
     refute log =~ "no longer stored"
   end
 
+  test "a lost skip is logged with its own line, and its ceiling is its span", %{reporter: reporter} do
+    log =
+      capture_log(fn ->
+        SkipReporter.report(reporter, "orders", "billing", [skip(cause: :lost, bound: :upper_bound)])
+        flush(reporter)
+      end)
+
+    assert log =~ "declared lost when their segment was sealed with a damaged tail"
+    refute log =~ "no longer stored"
+    assert_receive {:skip_event, %{count: 1, offsets: 2}, %{cause: :lost, span: :upper_bound}}
+  end
+
   test "a purge line does not hold back the warning for a retention loss on the same reader",
        %{reporter: reporter} do
     # The two skips one step across the logical start produces, in the same window.

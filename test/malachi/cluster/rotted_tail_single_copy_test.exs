@@ -16,6 +16,7 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
+  alias Malachi.Test.SegmentBytes
   alias Malachi.Test.SegmentFilesHelper
   alias Malachi.Test.TmpDir
 
@@ -62,12 +63,12 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
     flip_byte(log_file, position + 12)
     start_server(name, directory)
 
-    {name, metadata, segment_id, log_file}
+    {name, metadata, segment_id, log_file, directory}
   end
 
   @tag :skip
   test "the heal pass seals the segment above every acknowledged offset, so the range takes writes again" do
-    {name, metadata, segment_id, _log_file} = rotted_single_copy(2)
+    {name, metadata, segment_id, _log_file, _directory} = rotted_single_copy(2)
     {source, apply} = metadata_store(metadata)
 
     coordinator =
@@ -88,15 +89,28 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
     assert sealed.length >= 5
   end
 
-  test "a copy with rot inside a frame serves only up to the damage" do
-    # Pinned as it stands: the records after the damaged frame are on disk and intact, and no reader can
-    # reach them, because nothing says the damaged frame is a hole to step over rather than the end. Past
-    # the damage the copy answers :eof, which a broker reading a sealed segment turns into
-    # `:sealed_segment_unreadable`, so the reader stays where it is.
-    {name, _metadata, segment_id, _log_file} = rotted_single_copy(2)
+  test "a copy with rot inside a frame that no seal declared serves only up to the damage" do
+    # Nothing says the damaged frame is a hole to step over rather than the end, so past the damage the copy
+    # answers :eof, which a broker reading a sealed segment turns into `:sealed_segment_unreadable`.
+    {name, _metadata, segment_id, _log_file, _directory} = rotted_single_copy(2)
 
     assert {:ok, served} = ReplicationServer.read(name, segment_id, 0, 100)
     assert Enum.map(served, & &1.value) == ~w(a b)
     assert ReplicationServer.read(name, segment_id, 3, 100) == :eof
+  end
+
+  test "a copy whose damaged frame was declared lost serves both sides of it, and nothing in it" do
+    {name, _metadata, segment_id, log_file, directory} = rotted_single_copy(2)
+    :ok = stop_supervised(name)
+    assert [%{from: 2, count: 1, bound: :exact}] = SegmentBytes.declare_holes!(Path.dirname(log_file), :record).holes
+    start_server(name, directory)
+
+    assert {:ok, served} = ReplicationServer.read(name, segment_id, 0, 100)
+    assert Enum.map(served, & &1.value) == ~w(a b)
+    assert {:ok, served} = ReplicationServer.read(name, segment_id, 3, 100)
+    assert Enum.map(served, & &1.value) == ~w(d e)
+    assert {:ok, served} = ReplicationServer.read(name, segment_id, 2, 100)
+    assert Enum.map(served, & &1.value) == ~w(d e)
+    assert ReplicationServer.read(name, segment_id, 5, 100) == :eof
   end
 end

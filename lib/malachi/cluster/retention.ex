@@ -88,6 +88,7 @@ defmodule Malachi.Cluster.Retention do
   """
 
   alias Malachi.Cluster.Policy
+  alias Malachi.Log.Holes
   alias Malachi.Metadata
   alias Malachi.RangeHistory
   alias Malachi.Retention.ConsumerMarks
@@ -790,8 +791,12 @@ defmodule Malachi.Cluster.Retention do
   # compressed segment counts what it actually occupies (`Malachi.Metadata.stored_bytes/1`).
   defp bytes(segment), do: Malachi.Metadata.stored_bytes(segment)
 
-  # The offsets of `segment` at or above its range's logical start `start`. A sealed segment's `length` is its
-  # offset span, which is its record count while nothing removes records from inside a segment.
-  defp records(segment, start),
-    do: max(0, segment.start_offset + segment.length - max(segment.start_offset, start))
+  # The records of `segment` at or above its range's logical start `start`: its offsets there, less those its seal
+  # declared lost (`Malachi.Metadata.lost/1`). A ceiling of a lost stretch can be far larger than what the frames
+  # held, and counting it as records would expire every older segment of the range under `max_records`.
+  defp records(segment, start) do
+    from = max(segment.start_offset, start)
+    to = segment.start_offset + segment.length
+    max(0, to - from - Holes.lost_between(from, to, Metadata.lost(segment)))
+  end
 end

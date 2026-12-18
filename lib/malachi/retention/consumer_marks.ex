@@ -26,12 +26,13 @@ defmodule Malachi.Retention.ConsumerMarks do
   """
 
   alias Malachi.Broker
+  alias Malachi.Log.Holes
   alias Malachi.Metadata
   alias Malachi.RangeHistory
 
   @typedoc """
-  What is read of a sealed segment: where its offsets are, when it was sealed (epoch ms) and its size on disk
-  (`Malachi.Metadata.stored_bytes/1`).
+  What is read of a sealed segment: where its offsets are, when it was sealed (epoch ms), its size on disk
+  (`Malachi.Metadata.stored_bytes/1`) and the stretches its seal declared lost (`Malachi.Metadata.lost/1`).
   """
   @type segment :: %{
           required(:state) => :sealed,
@@ -121,12 +122,15 @@ defmodule Malachi.Retention.ConsumerMarks do
   Whether a group whose mark for the segment's range is `mark` (`nil` for a range it needs nothing of) has
   read all of `segment`.
 
-  The one place that decides it. Offsets that a segment's span covers but no record holds would be handled
-  here: a mark among them, with no record after it, has read the segment.
+  The one place that decides it. Offsets that a segment's span covers but no record holds, the stretches its
+  seal declared lost, are never read: a mark among them, with no record after it, has read the segment.
 
       iex> segment = %{state: :sealed, start_offset: 5, length: 5}
       iex> Enum.map([nil, 4, 9, 10], &Malachi.Retention.ConsumerMarks.read?(segment, &1))
       [true, false, false, true]
+      iex> holed = %{state: :sealed, start_offset: 5, length: 5, lost: [{7, 3, :upper_bound}]}
+      iex> Enum.map([6, 7], &Malachi.Retention.ConsumerMarks.read?(holed, &1))
+      [false, true]
   """
   @spec read?(segment(), non_neg_integer() | nil) :: boolean()
   def read?(_segment, nil), do: true
@@ -136,9 +140,10 @@ defmodule Malachi.Retention.ConsumerMarks do
   The sealed segments of each range that hold something a group with `marks` has not read, oldest first, each
   with the bytes of it that are unread. Records below the range's logical start are nobody's to read.
 
-  A segment read in part counts in proportion to the offsets left, rounded up: how many bytes each record
+  A segment read in part counts in proportion to the records left, rounded up: how many bytes each record
   takes is not in the control plane, and counting it whole would hold a topic's backlog up for one segment's
-  tail.
+  tail. Records, not offsets: a stretch its seal declared lost holds no bytes anyone reads, so it weighs
+  nothing, however large a ceiling counted it.
 
       iex> segment = %{state: :sealed, start_offset: 0, length: 10, stored_bytes: 100}
       iex> view = Malachi.Retention.ConsumerMarks.view([%{id: {"t", 0}, parents: []}], %{{"t", 0} => [segment]})
@@ -164,12 +169,17 @@ defmodule Malachi.Retention.ConsumerMarks do
     end
   end
 
-  # Only for a segment with something unread, so its length is never 0.
+  # Only for a segment with something unread, so it holds at least one record.
   defp unread_bytes(segment, from) do
+    held = Holes.held(segment.length, Metadata.lost(segment))
     bytes = Metadata.stored_bytes(segment) * unread_offsets(segment, from)
-    div(bytes + segment.length - 1, segment.length)
+    div(bytes + held - 1, held)
   end
 
-  defp unread_offsets(segment, from),
-    do: max(0, segment.start_offset + segment.length - max(segment.start_offset, from))
+  # The records of `segment` at or after `from`: its offsets there, less those its seal declared lost.
+  defp unread_offsets(segment, from) do
+    from = max(segment.start_offset, from)
+    to = segment.start_offset + segment.length
+    max(0, to - from - Holes.lost_between(from, to, Metadata.lost(segment)))
+  end
 end

@@ -5,8 +5,12 @@ defmodule Malachi.Test.SegmentBytes do
   """
 
   alias Malachi.BatchCodec
+  alias Malachi.Log
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Manifest
   alias Malachi.Log.Record
+  alias Malachi.Log.SegmentFiles
+  alias Malachi.Storage.ElixirStore
 
   @doc "A record frame at `offset` holding `value`, keyed by its offset, with a fixed timestamp."
   @spec record_frame(non_neg_integer(), binary(), keyword()) :: binary()
@@ -32,6 +36,35 @@ defmodule Malachi.Test.SegmentBytes do
     padding = max(prealloc - byte_size(bytes), 0)
     File.write!(path, [bytes, :binary.copy(<<0>>, padding)])
     path
+  end
+
+  @doc """
+  Seals the file `name` of `directory` with the holes `Malachi.Storage.ElixirStore.measure/3` finds in it, as a
+  release does: a version 2 manifest naming the directory and `base_offset`, then the file's seal marker and the
+  log's. Answers the
+  measurement. `opts` go to the measurement, and `:manifest` overrides fields of the manifest written.
+  """
+  @spec declare_holes!(Path.t(), :record | :batch, non_neg_integer(), keyword()) :: map()
+  def declare_holes!(directory, format, base_offset \\ 0, opts \\ []) do
+    id = SegmentFiles.id(base_offset)
+    {overrides, opts} = Keyword.pop(opts, :manifest, [])
+    {:ok, measured} = ElixirStore.measure(directory, id, [format: format, base_offset: base_offset] ++ opts)
+
+    manifest = %Manifest{
+      format: format,
+      record_count: measured.records,
+      logical_bytes: measured.logical_bytes,
+      logical_hash: measured.logical_hash,
+      stored_bytes: measured.stored_bytes,
+      holes: for(hole <- measured.holes, do: {hole.from, hole.count, hole.bound, hole.resume}),
+      segment: Path.basename(directory),
+      base_offset: base_offset
+    }
+
+    :ok = Manifest.write(SegmentFiles.path(directory, id, :manifest), struct!(manifest, overrides))
+    File.touch!(SegmentFiles.path(directory, id, :seal_marker))
+    File.touch!(Log.seal_marker_path(directory))
+    measured
   end
 
   @doc "`bytes` with the byte at `position` xored with `mask`."
