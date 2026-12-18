@@ -1696,6 +1696,62 @@ defmodule Malachi.I18n do
     "errors.http.unavailable" => %{
       "pt_BR" => "O cluster não pôde responder agora. Tente de novo em instantes.",
       "en_US" => "The cluster could not answer right now. Try again shortly."
+    },
+    "errors.records.forbidden" => %{
+      "pt_BR" => "Você precisa do papel editor e da permissão de consumir este tópico para ler os registros dele.",
+      "en_US" => "You need the editor role and the consume permission on this topic to read its records."
+    },
+    "errors.records.invalid_parameter" => %{
+      "pt_BR" => "O parâmetro %{parameter} não é válido: %{reason}.",
+      "en_US" => "The parameter %{parameter} is not valid: %{reason}."
+    },
+    "errors.records.invalid_cursor" => %{
+      "pt_BR" => "Esse cursor não aponta para um registro deste tópico.",
+      "en_US" => "That cursor does not point to a record of this topic."
+    },
+    "errors.records.invalid_next" => %{
+      "pt_BR" => "Esse ponto de retomada não pertence a esta busca.",
+      "en_US" => "That resume point does not belong to this search."
+    },
+    "errors.records.unknown_range" => %{
+      "pt_BR" => "Esse range não existe neste tópico.",
+      "en_US" => "That range does not exist in this topic."
+    },
+    "errors.records.too_many_ranges" => %{
+      "pt_BR" => "A busca cobre ranges demais (%{reason}). Restrinja com range ou key.",
+      "en_US" => "The search covers too many ranges (%{reason}). Narrow it with range or key."
+    },
+    "errors.records.not_found" => %{
+      "pt_BR" => "Nenhum registro foi gravado nessa posição.",
+      "en_US" => "No record was written at that position."
+    },
+    "errors.records.gone" => %{
+      "pt_BR" => "Esse registro não está mais guardado (%{reason}).",
+      "en_US" => "That record is no longer stored (%{reason})."
+    },
+    "errors.records.busy" => %{
+      "pt_BR" => "Buscas demais em andamento (%{reason}). Tente de novo em instantes.",
+      "en_US" => "Too many searches are running (%{reason}). Try again shortly."
+    },
+    "errors.records.unsupported_node" => %{
+      "pt_BR" => "Um nó que serve este tópico roda uma versão que não lê registros.",
+      "en_US" => "A node that serves this topic runs a release that cannot read records."
+    },
+    "errors.records.node_unavailable" => %{
+      "pt_BR" => "Um nó que serve este tópico não respondeu.",
+      "en_US" => "A node that serves this topic did not answer."
+    },
+    "errors.records.audit_unavailable" => %{
+      "pt_BR" => "A leitura não pôde ser auditada, então nada foi lido.",
+      "en_US" => "The read could not be audited, so nothing was read."
+    },
+    "errors.records.unavailable" => %{
+      "pt_BR" => "Os registros deste tópico não puderam ser lidos agora. Tente de novo em instantes.",
+      "en_US" => "The records of this topic could not be read right now. Try again shortly."
+    },
+    "errors.records.read_failed" => %{
+      "pt_BR" => "A leitura do armazenamento falhou.",
+      "en_US" => "The read from storage failed."
     }
   }
 
