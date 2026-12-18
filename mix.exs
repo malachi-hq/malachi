@@ -351,7 +351,7 @@ defmodule Malachi.MixProject do
     [
       # Runtime dependencies - PINNED to patch-level
       {:jason, "~> 1.4.4"},
-      {:argon2_elixir, "~> 4.1.3"},
+      {:argon2_elixir, "~> 5.0.0"},
       # JWT/JWS validation for the OIDC auth provider. Built on erlang-jose; handles the algorithm
       # pitfalls (alg:none, RS256/HS256 confusion) that hand-rolled JWT verification gets wrong.
       {:joken, "~> 2.8.0"},
