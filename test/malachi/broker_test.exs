@@ -2006,6 +2006,24 @@ defmodule Malachi.BrokerTest do
       assert broker.offsets[root_id] == 1
     end
 
+    test "a heal seal that declares lost offsets evicts the active segment and seats the counter at its end",
+         %{store: store} do
+      {broker, root_id, store} = one_record_topic(store)
+      {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
+      assert Map.has_key?(broker.segments, root_id)
+
+      lost = [{1, 4, :upper_bound}]
+      {broker, :ok} = Broker.apply_heal_reply(broker, [{:seal_segment, {root_id, 0}, 5, 3, 3, 500, lost}])
+
+      refute Map.has_key?(broker.segments, root_id)
+      assert broker.offsets[root_id] == 5
+      assert [%{state: :sealed, length: 5, lost: ^lost}] = segments(broker, root_id)
+
+      # Any other command of a heal goes to the control plane as it is.
+      assert {broker, :ok} = Broker.apply_heal_reply(broker, [{:delete_segment, {root_id, 0}}])
+      assert segments(broker, root_id) == []
+    end
+
     test "record_seal/5 leaves the broker untouched when the command fails, and a retry succeeds", %{store: store} do
       failing =
         fn dsrsm, topic, command ->

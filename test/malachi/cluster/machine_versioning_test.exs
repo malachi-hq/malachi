@@ -68,10 +68,10 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # fence, 9 where `Malachi.Metadata` introduced the manual purge, 10 where `Malachi.Metadata`
         # introduced the batch storage format, 11 where `Malachi.Metadata` introduced the legal hold, 12
         # where `Malachi.Cluster.Policy` introduced `retention.max_records`, 13 where `Malachi.Metadata`
-        # introduced the arc a vnode cedes in a split, and 14 where `Malachi.Cluster.Policy` introduced the
-        # consumer group fields; each time the others moved with it, paying nothing but
-        # a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 14
+        # introduced the arc a vnode cedes in a split, 14 where `Malachi.Cluster.Policy` introduced the
+        # consumer group fields, and 15 where `Malachi.Metadata` introduced the seal that declares lost
+        # offsets; each time the others moved with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 15
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -167,10 +167,15 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     {batch_state, :ok} = Metadata.apply(state, Metadata.register_command(root, {root, 0}, [:a], 1, :batch), 1)
     assert Metadata.export_topic(batch_state, "events").export_format == 10
 
-    # a legal hold is what the current format, 11, adds
+    # a legal hold is what format 11 adds
     {held_state, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "r", actor: "admin"}}, 1)
-    assert Metadata.export_topic(held_state, "events").export_format == Metadata.export_format()
-    assert Metadata.export_format() == 11
+    assert Metadata.export_topic(held_state, "events").export_format == 11
+
+    # a segment sealed with lost offsets is what the current format, 15, adds
+    assert Metadata.export_topic(sealed_with_losses(held_state, root), "events").export_format ==
+             Metadata.export_format()
+
+    assert Metadata.export_format() == 15
 
     assert {_without, ^export} = Metadata.extract_topic(state, "events")
 
@@ -204,6 +209,25 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     {inserted, :ok} = MetadataMachine.apply(meta(11), {:insert_topic, export}, empty)
     assert Metadata.legal_hold(inserted, "events") == %{reason: "case 7", actor: "admin", since_ms: 42}
     assert {_inserted, {:error, :legal_hold}} = MetadataMachine.apply(meta(11), {:delete_topic, "events"}, inserted)
+  end
+
+  test "an export with lost offsets is refused by a vnode below version 15, and keeps them at 15" do
+    {state, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "events", 2})
+    export = state |> sealed_with_losses(root) |> Metadata.export_topic("events")
+    empty = Metadata.new()
+
+    assert {^empty, {:error, {:unsupported_export_format, 15, 14}}} =
+             MetadataMachine.apply(meta(14), {:insert_topic, export}, empty)
+
+    {inserted, :ok} = MetadataMachine.apply(meta(15), {:insert_topic, export}, empty)
+    assert inserted |> Metadata.get_segment({root, 0}) |> Metadata.lost() == [{3, 2, :exact}]
+  end
+
+  # One single-copy segment of `root`, from 0 to 10, sealed with offsets 3 and 4 lost.
+  defp sealed_with_losses(state, root) do
+    {state, :ok} = Metadata.apply(state, {:register_segment, root, {root, 0}, [:a], 0}, 1)
+    {state, :ok} = Metadata.apply(state, {:seal_segment, {root, 0}, 10, 800, 800, 2, [{3, 2, :exact}]})
+    state
   end
 
   test "an export above the group's effective version is refused by the metadata machine" do

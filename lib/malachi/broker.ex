@@ -1048,14 +1048,14 @@ defmodule Malachi.Broker do
   # The counter is seated from the length the metadata ended up with (not from the command's, which a
   # conflicting re-seal can reject), and any roll this frontend owed for the same segment is cleared.
   # That is how a failover seal performed on another node unblocks a frontend caught mid-roll: without
-  # it the frontend keeps re-fencing a segment somebody else already closed.
-  defp apply_replica_command({:seal_segment, segment_id, _length, _bytes, _at} = command, broker),
-    do: apply_seal_command(segment_id, command, broker)
-
-  defp apply_replica_command({:seal_segment, segment_id, _length, _bytes, _stored, _at} = command, broker),
-    do: apply_seal_command(segment_id, command, broker)
-
-  defp apply_replica_command(command, broker), do: apply_metadata(broker, command)
+  # it the frontend keeps re-fencing a segment somebody else already closed. Every seal shape takes this
+  # path, the one that declares lost offsets included (`Metadata.sealed_segment_id/1`).
+  defp apply_replica_command(command, broker) do
+    case Metadata.sealed_segment_id(command) do
+      nil -> apply_metadata(broker, command)
+      segment_id -> apply_seal_command(segment_id, command, broker)
+    end
+  end
 
   defp apply_seal_command(segment_id, command, broker) do
     {broker, reply} = apply_metadata(broker, command)
