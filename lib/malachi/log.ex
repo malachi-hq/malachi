@@ -250,11 +250,15 @@ defmodule Malachi.Log do
   # Already sealed, so the marker is on disk. Its directory is fsynced again all the same: a seal whose
   # marker was written and whose directory fsync failed leaves the marker visible but not durable, and
   # answering `:ok` here is what tells the caller the fence is final.
-  def seal(%__MODULE__{sealed?: true} = log) do
+  def seal(%__MODULE__{} = log) do
+    if damaged?(log), do: {:error, :damaged_tail}, else: seal_undamaged(log)
+  end
+
+  defp seal_undamaged(%__MODULE__{sealed?: true} = log) do
     with :ok <- Directory.sync(log.directory), do: {:ok, log}
   end
 
-  def seal(%__MODULE__{} = log) do
+  defp seal_undamaged(%__MODULE__{} = log) do
     with {:ok, log} <- sync(log),
          {:ok, log} <- roll(log),
          :ok <- write_seal_marker(log.directory) do
@@ -299,6 +303,20 @@ defmodule Malachi.Log do
       log
     end
   end
+
+  @doc """
+  Whether recovery kept a damaged tail in the log's last file: rot, a frame in a format this release does
+  not know, or a torn write in a file that was already sealed. Such a log reads up to the damage and holds
+  bytes past it that it cannot read, so it cannot say where it ends. Everything that would vouch for an end
+  refuses it, `seal/1` included, whether or not the file carries a seal marker: an end taken below the
+  damage would be below records the copy may hold.
+
+  A torn tail on an active file is not damage: recovery discarded it, and the log ends where it says.
+  """
+  @spec damaged?(t()) :: boolean()
+  def damaged?(%__MODULE__{integrity: :ok}), do: false
+  def damaged?(%__MODULE__{integrity: %{reason: :incomplete, sealed?: false}}), do: false
+  def damaged?(%__MODULE__{integrity: %{}}), do: true
 
   @doc "Whether the log as a whole is sealed (no further append will ever be accepted for it)."
   @spec sealed?(t()) :: boolean()

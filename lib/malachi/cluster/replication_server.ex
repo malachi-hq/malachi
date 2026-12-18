@@ -70,6 +70,14 @@ defmodule Malachi.Cluster.ReplicationServer do
       seals the segment on its surviving replicas so producers move to a new one, as NorthGuard does
       when a replica fails.
 
+  A copy whose recovery kept a damaged tail (rot, or a frame of a newer format) latches as `:damaged_tail` the
+  first time anything asks it for an end: a fence (`seal/4`, `seal_at/5`, `seal_async/5`, the fence check a
+  write makes), `durable_end/4`, `durable_stats/4` or `fenced_segments/3`. It reads up to the damage and holds
+  bytes past it that it cannot read, so any end it gave could be below records it acknowledged. It is the one
+  latch that still serves reads, through a log kept apart from the ones in service, so a prefix that was
+  readable before stays readable. `failed_segment_reasons/3` tells it apart from a failing disk, which is what
+  lets `Malachi.Cluster.Scrubber` refetch it from an intact copy.
+
   A latched copy is never retried. This store writes through the page cache (no Direct I/O), and after a
   failed fsync the cache can claim bytes are written that never reached the device, so a retry could
   report success over lost data.
@@ -170,6 +178,7 @@ defmodule Malachi.Cluster.ReplicationServer do
            verbatim: (-> boolean()),
            pending_acks: %{{term(), term()} => non_neg_integer()},
            failed: %{term() => term()},
+           damaged_logs: %{term() => Log.t()},
            lost_unflushed: %{term() => term()},
            unexpected_shapes: UnexpectedMessage.seen()
          }
@@ -698,6 +707,23 @@ defmodule Malachi.Cluster.ReplicationServer do
     :exit, _reason -> {:error, :unreachable}
   end
 
+  @doc """
+  Why each of `segment_ids` that FAILED on this server failed, as `%{segment_id => reason}`: the same latch as
+  `failed_segments/3`, with the reason it was latched for. Read-only and free of disk access.
+
+  Kept beside `failed_segments/3` rather than replacing it, because that one's answer is what an older heal
+  pass walks during a rolling upgrade. A caller that needs the reason (`:damaged_tail` is the one a repair or a
+  seal can act on, where a failing disk is not) asks only about the ids that call already reported failed. A
+  server that does not know the call answers `{:error, :unknown_call}`, and one that does not answer
+  `{:error, :unreachable}`.
+  """
+  @spec failed_segment_reasons(term(), [term()], timeout()) :: {:ok, %{optional(term()) => term()}} | {:error, term()}
+  def failed_segment_reasons(ref, segment_ids, timeout \\ 5_000) do
+    GenServer.call(ref, {:failed_segment_reasons, segment_ids}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
   # --- GenServer ---
 
   @impl true
@@ -758,6 +784,8 @@ defmodule Malachi.Cluster.ReplicationServer do
       pending_acks: %{},
       # The failure latch (see "Storage failures"): segment => the reason its copy failed here.
       failed: %{},
+      # The reader of each copy latched for a damaged tail that a read reopened (see `read_damaged/3`).
+      damaged_logs: %{},
       # Segments that failed while holding buffered records, which `:flush` has to report because those
       # appends were already answered `{:ok, last}`. One entry per segment, cleared by the flush.
       lost_unflushed: %{},
@@ -929,7 +957,7 @@ defmodule Malachi.Cluster.ReplicationServer do
     # Deleting clears the failure latch too: the copy is gone, and a segment that comes back under this id later is a
     # new copy with nothing wrong with it.
     state = %{
-      state
+      close_damaged(state, segment_id)
       | failed: Map.delete(state.failed, segment_id),
         lost_unflushed: Map.delete(state.lost_unflushed, segment_id)
     }
@@ -977,7 +1005,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   def handle_call({:durable_end, segment_id, base_offset}, _from, state) do
-    case open_segment(state, segment_id, base_offset) do
+    case vouching_segment(state, segment_id, base_offset) do
       {:ok, state, log} -> {:reply, log.next_offset, state}
       {:error, reason, state} -> {:reply, {:error, reason}, state}
     end
@@ -1038,11 +1066,15 @@ defmodule Malachi.Cluster.ReplicationServer do
     {:reply, {:ok, failed}, state}
   end
 
+  def handle_call({:failed_segment_reasons, segment_ids}, _from, state) do
+    {:reply, {:ok, Map.take(state.failed, segment_ids)}, state}
+  end
+
   def handle_call({:durable_stats, segment_id, base_offset}, _from, state) do
     # The same measurement as the seal above, without the latch: flush so the answer describes readable
     # records, then report. Sharing the flush matters more than sharing the code, since a probe that
     # answered unflushed would hand a failover pass a seal point its own replicas could not serve.
-    with {:ok, state, log} <- open_segment(state, segment_id, base_offset),
+    with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset),
          {:ok, state, log} <- flush_log(state, segment_id, log) do
       {:reply, {:ok, log.next_offset, segment_sizes(state, segment_id)}, state}
     else
@@ -1365,7 +1397,7 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   @impl true
   def terminate(_reason, state) do
-    Enum.each(state.logs, fn {_segment_id, log} -> Log.close(log) end)
+    Enum.each(Map.values(state.logs) ++ Map.values(state.damaged_logs), &Log.close/1)
     :ok
   end
 
@@ -1841,7 +1873,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   # `:seal` a failover, a split or merge, or a scrubbed copy, which those callers name in their own lines.
   # A fence of a segment already fenced logs nothing.
   defp seal_segment(state, segment_id, base_offset, target, requester, via) do
-    with {:ok, state, log} <- open_segment(state, segment_id, base_offset),
+    with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset),
          was_fenced = Log.sealed?(log),
          held = log.next_offset,
          {:ok, state, log} <- trim_copy(state, segment_id, log, target, held, base_offset),
@@ -2000,7 +2032,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   # The end a refused writer should seat itself at, so its retry opens the successor where this segment
   # closed instead of racing the control plane's tiling rule.
   defp fenced_end(state, segment_id, base_offset) do
-    with {:ok, state, log} <- open_segment(state, segment_id, base_offset) do
+    with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset) do
       {:ok, state, log.next_offset}
     end
   end
@@ -2042,6 +2074,19 @@ defmodule Malachi.Cluster.ReplicationServer do
         {:ok, state, log} -> {:ok, state, log}
         {:error, reason} -> open_failed(state, segment_id, reason)
       end
+    end
+  end
+
+  # `open_segment/4` for a caller that is about to report where the segment ends, or to fence it there. A copy
+  # whose recovery kept a damaged tail cannot say: it reads up to the damage and holds bytes past it that it
+  # cannot read, and an end taken there may be below records it acknowledged. So it is refused and latched as
+  # failed (`:damaged_tail`), which is what `failed_segments/3` reports and what the heal pass acts on. Without
+  # the latch the refusal would be silent, and no pass would seal the segment or replace the copy.
+  defp vouching_segment(state, segment_id, base_offset) do
+    with {:ok, state, log} <- open_segment(state, segment_id, base_offset) do
+      if Log.damaged?(log),
+        do: {:error, {:storage, :damaged_tail}, fail_segment(state, segment_id, :damaged_tail)},
+        else: {:ok, state, log}
     end
   end
 
@@ -2180,6 +2225,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   # `failed_segments/3`.
   @spec fail_segment(state(), term(), term()) :: state()
   defp fail_segment(state, segment_id, reason) do
+    # A reader kept open for a copy latched earlier is closed too: whether the new latch still lets it read is
+    # decided on the next read (`read_segment/3`), which opens it again.
+    state = close_damaged(state, segment_id)
     {log, logs} = Map.pop(state.logs, segment_id)
     lost_buffer? = log != nil and Log.pending?(log)
     if log, do: :ok = Log.close(log)
@@ -2216,6 +2264,12 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   defp read_segment(state, segment_id, read) do
     cond do
+      # A copy latched for its damaged tail still reads up to the damage, as it did before anything asked it for
+      # an end: the latch stops writes and every answer about where the segment ends, not the records it can
+      # vouch for. A copy latched for anything else is the disk failing, and is not read.
+      Map.get(state.failed, segment_id) == :damaged_tail ->
+        read_damaged(state, segment_id, read)
+
       Map.has_key?(state.failed, segment_id) ->
         {:reply, storage_error(state, segment_id), state}
 
@@ -2245,8 +2299,49 @@ defmodule Malachi.Cluster.ReplicationServer do
   # Reads from a segment whose log is open. `:out_of_range` is the log's own answer for an offset below
   # its start (`Malachi.Log.read/3`), not a failure, and frames that stop at a gap or damage are only reported
   # (`read_frames/5`); any other error is the copy failing to be read.
-  defp read_open(state, segment_id, read) do
-    case read.(Map.fetch!(state.logs, segment_id)) do
+  # The log a latched copy is read through is kept apart from `state.logs`, which holds only copies in service: every
+  # write, fence and end report looks there, and none of them may find this one. It is opened on the first read after
+  # the latch, closed when the copy is deleted or latched again, and never written to.
+  defp read_damaged(state, segment_id, read) do
+    case damaged_log(state, segment_id) do
+      {:ok, state, log} -> answer_read(state, segment_id, read.(log))
+      :eof -> {:reply, :eof, state}
+      {:error, reason} -> {:reply, {:error, {:storage, reason}}, state}
+    end
+  end
+
+  defp damaged_log(state, segment_id) do
+    directory = segment_directory(state.directory, segment_id)
+
+    with :error <- Map.fetch(state.damaged_logs, segment_id),
+         {:ok, [_ | _]} <- Log.segment_offsets(directory),
+         {:ok, log} <- Log.recover(directory, state.log_opts) do
+      {:ok, put_in(state.damaged_logs[segment_id], log), log}
+    else
+      {:ok, %Log{} = log} -> {:ok, state, log}
+      {:ok, []} -> :eof
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp close_damaged(state, segment_id) do
+    case Map.pop(state.damaged_logs, segment_id) do
+      {nil, _damaged_logs} ->
+        state
+
+      {log, damaged_logs} ->
+        _ = Log.close(log)
+        %{state | damaged_logs: damaged_logs}
+    end
+  end
+
+  defp read_open(state, segment_id, read), do: answer_read(state, segment_id, read.(Map.fetch!(state.logs, segment_id)))
+
+  # One answer for a read of a copy in service and of one latched for its damaged tail. A storage error latches the
+  # copy, and for a latched one it replaces the reason: a disk that fails a read is no longer only a rotted tail, and
+  # a copy latched for it is not one the scrubber refetches onto the same disk.
+  defp answer_read(state, segment_id, answer) do
+    case answer do
       {:error, :out_of_range} = out_of_range ->
         {:reply, out_of_range, state}
 
@@ -2306,6 +2401,10 @@ defmodule Malachi.Cluster.ReplicationServer do
   # opened again from disk if anything writes to it, and the next sweep retries it through the branch
   # below, where it is no longer open here.
   defp drop_directory(state, name) do
+    Enum.each(state.damaged_logs, fn {segment_id, log} ->
+      if in_directory?(state, segment_id, name), do: Log.close(log)
+    end)
+
     case open_log_in(state, name) do
       {_segment_id, log} ->
         _ = Log.close(log)
@@ -2324,6 +2423,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   defp forget_directory(state, name) do
+    state = %{state | damaged_logs: Map.reject(state.damaged_logs, fn {id, _log} -> in_directory?(state, id, name) end)}
+
     case open_log_in(state, name) do
       {segment_id, _log} ->
         %{
@@ -2341,8 +2442,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   # `state.logs` is keyed by segment id and the directory mapping is one-way, so the only way to ask
   # "which open log lives in this directory" is to map every open id forward and compare.
   defp open_log_in(state, name) do
-    Enum.find(state.logs, fn {segment_id, _log} ->
-      Path.basename(segment_directory(state.directory, segment_id)) == name
-    end)
+    Enum.find(state.logs, fn {segment_id, _log} -> in_directory?(state, segment_id, name) end)
   end
+
+  defp in_directory?(state, segment_id, name), do: Path.basename(segment_directory(state.directory, segment_id)) == name
 end

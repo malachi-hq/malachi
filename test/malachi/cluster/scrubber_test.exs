@@ -196,6 +196,139 @@ defmodule Malachi.Cluster.ScrubberTest do
     end
   end
 
+  describe "a copy latched for its rotted tail" do
+    # Sealed everywhere, then the last replica's copy rots and its server restarts, so recovery keeps the damaged
+    # tail and the first request for an end latches the copy as `:damaged_tail`. Every other replica keeps its own
+    # scrubber, reachable through `:peer_scrubber_for`.
+    defp rotted_and_latched(peers, values) do
+      {{name, _node} = damaged, damaged_directory} = start_replica()
+      replica_set = peers ++ [damaged]
+      metadata = sealed_everywhere(replica_set, values)
+      rot_copy(damaged_directory)
+
+      :ok = stop_supervised(name)
+      start_supervised!({ReplicationServer, [name: name, directory: damaged_directory]}, id: name)
+
+      capture_log(fn ->
+        assert ReplicationServer.durable_end(damaged, @segment, 0) == {:error, {:storage, :damaged_tail}}
+      end)
+
+      {damaged, damaged_directory, metadata}
+    end
+
+    defp peer_scrubbers(peers, metadata) do
+      Map.new(peers, fn {replica, directory} ->
+        {replica, start_scrubber(metadata_source: fn -> metadata end, local_ref: replica, directory: directory)}
+      end)
+    end
+
+    test "is repaired from an intact copy, and reads return every record again" do
+      peers = [start_replica(), start_replica()]
+      values = ["a", "b", "c", "d"]
+      {damaged, damaged_directory, metadata} = rotted_and_latched(Enum.map(peers, &elem(&1, 0)), values)
+      scrubbers = peer_scrubbers(peers, metadata)
+
+      scrubber =
+        start_scrubber(
+          metadata_source: fn -> metadata end,
+          local_ref: damaged,
+          directory: damaged_directory,
+          peer_scrubber_for: &Map.fetch!(scrubbers, &1)
+        )
+
+      {result, _log} = with_log(fn -> Scrubber.scrub_now(scrubber) end)
+
+      assert result.skipped == []
+      assert [{@segment, _verdict}] = result.damaged
+      assert result.repaired == [@segment]
+      assert result.unrepairable == []
+      assert read_values(damaged) == values
+      assert ReplicationServer.failed_segments(damaged, [@segment]) == {:ok, MapSet.new()}
+    end
+
+    test "is still not a repair source for a peer" do
+      {peer, _peer_directory} = start_replica()
+      {damaged, damaged_directory, metadata} = rotted_and_latched([peer], ["a", "b", "c"])
+      scrubber = start_scrubber(metadata_source: fn -> metadata end, local_ref: damaged, directory: damaged_directory)
+
+      assert Scrubber.verify_segment(scrubber, @segment) == {:error, :failed_copy}
+    end
+
+    test "a copy latched for a failing disk is skipped, rot or not" do
+      {peer, _peer_directory} = start_replica()
+      {damaged, damaged_directory, metadata} = rotted_and_latched([peer], ["a", "b", "c"])
+      capture_log(fn -> :ok = ReplicationServer.fail_copy(damaged, @segment, :eio) end)
+      scrubber = start_scrubber(metadata_source: fn -> metadata end, local_ref: damaged, directory: damaged_directory)
+
+      assert %{skipped: [@segment], damaged: [], repaired: []} = Scrubber.scrub_now(scrubber)
+      assert ReplicationServer.failed_segment_reasons(damaged, [@segment]) == {:ok, %{@segment => :eio}}
+    end
+
+    test "a reason that changes while the source is confirmed deletes nothing" do
+      {peer, peer_directory} = start_replica()
+      {damaged, damaged_directory, metadata} = rotted_and_latched([peer], ["a", "b", "c", "d"])
+      scrubbers = peer_scrubbers([{peer, peer_directory}], metadata)
+      latched? = :atomics.new(1, [])
+
+      # The confirmation reads the clock before each batch it asks the peer for. The first reading latches the copy
+      # for a failing disk, which is what the check right before the delete has to see.
+      confirm_clock = fn ->
+        if :atomics.compare_exchange(latched?, 1, 0, 1) == :ok,
+          do: capture_log(fn -> :ok = ReplicationServer.fail_copy(damaged, @segment, :eio) end)
+
+        System.monotonic_time(:millisecond)
+      end
+
+      scrubber =
+        start_scrubber(
+          metadata_source: fn -> metadata end,
+          local_ref: damaged,
+          directory: damaged_directory,
+          confirm_clock: confirm_clock,
+          peer_scrubber_for: &Map.fetch!(scrubbers, &1)
+        )
+
+      {result, _log} = with_log(fn -> Scrubber.scrub_now(scrubber) end)
+
+      assert result.repaired == []
+      assert result.unrepairable == [{@segment, :latched_before_delete}]
+      assert ReplicationServer.failed_segment_reasons(damaged, [@segment]) == {:ok, %{@segment => :eio}}
+
+      assert [_log_file] =
+               damaged_directory |> Layout.segment_directory(@segment) |> SegmentFilesHelper.log_files()
+    end
+
+    test "a latch whose reason cannot be read is skipped" do
+      {peer, _peer_directory} = start_replica()
+      {{name, _node} = damaged, damaged_directory, metadata} = rotted_and_latched([peer], ["a", "b", "c"])
+      # A reference that answers `failed_segments/3` but not the reason: the copy counts as latched for a reason
+      # nobody knows, which is never repaired here.
+      only_failed = {:only_failed, node()}
+      relay = spawn_link(fn -> relay_only_failed(name) end)
+      Process.register(relay, :only_failed)
+      {metadata, :ok} = Metadata.apply(metadata, {:set_segment_replicas, @segment, [peer, only_failed]})
+
+      scrubber =
+        start_scrubber(metadata_source: fn -> metadata end, local_ref: only_failed, directory: damaged_directory)
+
+      assert %{skipped: [@segment], damaged: [], repaired: []} = Scrubber.scrub_now(scrubber)
+      assert ReplicationServer.failed_segment_reasons(damaged, [@segment]) == {:ok, %{@segment => :damaged_tail}}
+    end
+  end
+
+  # Answers `failed_segments` from the real server and every other call as a server that does not know it.
+  defp relay_only_failed(name) do
+    receive do
+      {:"$gen_call", from, {:failed_segments, _ids} = message} ->
+        GenServer.reply(from, GenServer.call(name, message))
+
+      {:"$gen_call", from, _other} ->
+        GenServer.reply(from, {:error, :unknown_call})
+    end
+
+    relay_only_failed(name)
+  end
+
   test "verifies the node's sealed copies and reports them clean" do
     {replica, directory} = start_replica()
     metadata = sealed_everywhere([replica], ["a", "b", "c"])

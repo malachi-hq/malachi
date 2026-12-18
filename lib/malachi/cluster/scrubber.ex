@@ -52,6 +52,12 @@ defmodule Malachi.Cluster.Scrubber do
   For the same reason a peer asked about a latched copy answers `{:error, :failed_copy}`, so it is never
   chosen as a repair source: this node would delete its own copy and then be refused by the peer.
 
+  The one latch repaired here is `:damaged_tail`: recovery kept a tail it could not read, and the copy
+  refused to report an end. That is the bytes rotting, not the disk failing, so the refetch does not run
+  into it again, and without the repair a segment sealed with no broker to spare would keep that copy out
+  of service for good. Every other reason, a failed read or write above all, is still skipped. The reason
+  is read again right before the delete, since the confirmation before it can run for its whole budget.
+
   A latch that cannot be read (the replication server is slow, restarting or gone) is UNKNOWN, never
   absent, because the repair is the one step here that destroys something. The pass still verifies the
   copies and reports their damage, but repairs nothing from a peer (`:latch_unknown` under
@@ -290,15 +296,15 @@ defmodule Malachi.Cluster.Scrubber do
   defp scrub_batch(segments, state) do
     state = retry_unlatched(state)
 
-    {failed, state} =
-      case latched(state.resolved_ref, Enum.map(segments, & &1.id)) do
-        {:ok, failed} -> {failed, %{state | latches_unknown?: false}}
+    {skipped, state} =
+      case latch_reasons(state.resolved_ref, Enum.map(segments, & &1.id)) do
+        {:ok, reasons} -> {unrepairable_latches(reasons), %{state | latches_unknown?: false}}
         :unknown -> {MapSet.new(), %{state | latches_unknown?: true}}
       end
 
     {result, state} =
       Enum.reduce(segments, {empty_result(), state}, fn segment, {acc, acc_state} ->
-        if segment.id in failed do
+        if segment.id in skipped do
           {%{acc | skipped: [segment.id | acc.skipped]}, acc_state}
         else
           scrub_segment(segment, acc, acc_state)
@@ -632,14 +638,14 @@ defmodule Malachi.Cluster.Scrubber do
   # is accepted rather than closed: a single conditional delete would close it at the cost of a new server call shape.
   defp delete_and_refetch(segment, source, acc, state) do
     answer =
-      case bounded(fn -> latched(state.resolved_ref, [segment.id]) end) do
+      case bounded(fn -> latch_reasons(state.resolved_ref, [segment.id]) end) do
         {:ok, answer} -> answer
         _no_answer -> :unknown
       end
 
     case answer do
-      {:ok, failed} ->
-        if MapSet.member?(failed, segment.id) do
+      {:ok, reasons} ->
+        if MapSet.member?(unrepairable_latches(reasons), segment.id) do
           unrepairable(acc, state, segment.id, :latched_before_delete)
         else
           delete_then_refetch(segment, source, acc, state)
@@ -881,6 +887,30 @@ defmodule Malachi.Cluster.Scrubber do
       {:ok, {:ok, failed}} -> {:ok, failed}
       _no_answer_or_error -> :unknown
     end
+  end
+
+  # The reason each latched one of `segment_ids` was latched for, as `{:ok, %{segment_id => reason}}`, or `:unknown`
+  # when the latch cannot be read. The reasons are asked only about the ids `latched/2` reported, so a pass with no
+  # latched copy costs the one call it always did. A latched copy whose reason cannot be read counts as latched for
+  # an unknown reason, which is never repaired here.
+  defp latch_reasons(ref, segment_ids) do
+    with {:ok, failed} <- latched(ref, segment_ids) do
+      {:ok, reasons_of(ref, MapSet.to_list(failed))}
+    end
+  end
+
+  defp reasons_of(_ref, []), do: %{}
+
+  defp reasons_of(ref, failed) do
+    case bounded(fn -> ReplicationServer.failed_segment_reasons(ref, failed) end) do
+      {:ok, {:ok, reasons}} -> Map.merge(Map.new(failed, &{&1, :unknown}), Map.take(reasons, failed))
+      _no_answer_or_error -> Map.new(failed, &{&1, :unknown})
+    end
+  end
+
+  # The latched copies this worker must leave alone: every one but a rotted tail (see the moduledoc).
+  defp unrepairable_latches(reasons) do
+    for {segment_id, reason} <- reasons, reason != :damaged_tail, into: MapSet.new(), do: segment_id
   end
 
   defp empty_result, do: %{verified: [], damaged: [], repaired: [], unrepairable: [], skipped: []}
