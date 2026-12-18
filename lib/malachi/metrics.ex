@@ -191,8 +191,8 @@ defmodule Malachi.Metrics do
   @doc """
   Records one skip (from the retention skip telemetry event): a reader of `group` on `topic` was moved
   past `offsets` offsets no longer served. Counted as one event and as the offsets, under the reader's
-  `origin`, the skip's `span` and its `cause` (`:expired` or `:purged`, see `Malachi.Broker.Skip`), so a
-  loss to retention is never counted together with an operator's purge.
+  `origin`, the skip's `span` and its `cause` (`:expired`, `:purged` or `:lost`, see `Malachi.Broker.Skip`), so a
+  loss to retention is never counted together with an operator's purge or with damage.
 
   The series carry WHICH KIND of reader they count (`reader`) beside the name (`group`): `:group` with
   the name as it is, `:none` with an empty name for a fetch outside a group (`group` is `nil`), and
@@ -534,6 +534,17 @@ defmodule Malachi.Metrics do
   def record_storage_failure(reason) do
     key = {:storage_failure, storage_failure_bucket(reason)}
     :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
+  @doc """
+  Records a single-copy segment sealed with lost offsets (`[:malachi, :storage, :sealed_with_loss]`): one more
+  segment, `exact` offsets lost counted exactly and `ceiling` as an upper bound.
+  """
+  def record_sealed_with_loss(exact, ceiling) do
+    :ets.update_counter(@metrics_table, :sealed_with_loss, {2, 1}, {:sealed_with_loss, 0})
+    :ets.update_counter(@metrics_table, {:offsets_lost, :exact}, {2, exact}, {{:offsets_lost, :exact}, 0})
+    :ets.update_counter(@metrics_table, {:offsets_lost, :upper}, {2, ceiling}, {{:offsets_lost, :upper}, 0})
     :ok
   end
 
@@ -893,6 +904,9 @@ defmodule Malachi.Metrics do
         storage_failure_eio: get_counter({:storage_failure, :eio}),
         storage_failure_eacces: get_counter({:storage_failure, :eacces}),
         storage_failure_other: get_counter({:storage_failure, :other}),
+        segments_sealed_with_loss: get_counter(:sealed_with_loss),
+        offsets_lost_exact: get_counter({:offsets_lost, :exact}),
+        offsets_lost_upper: get_counter({:offsets_lost, :upper}),
         purges: purge_counts(),
         purged_offsets: get_counter(:purged_offsets),
         scrub_segments_verified: get_counter(:scrub_segments_verified),

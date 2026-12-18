@@ -196,6 +196,18 @@ defmodule Malachi.Log.Record do
 
   def claimed_size(_bytes), do: 0
 
+  @doc "The bytes before a record's payload: magic, payload length and CRC."
+  @spec frame_header_size() :: pos_integer()
+  def frame_header_size, do: @frame_header_size
+
+  @doc """
+  The smallest record frame: the header and the fixed payload fields, with an empty value and no key or
+  headers. Every record frame on disk takes at least this many bytes, which is what bounds how many offsets
+  a stretch of unreadable bytes can have held.
+  """
+  @spec min_frame_size() :: pos_integer()
+  def min_frame_size, do: @frame_header_size + @fixed_payload_size
+
   @doc "The magic number that opens every record frame."
   @spec magic() :: non_neg_integer()
   def magic, do: @magic

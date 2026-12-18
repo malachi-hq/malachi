@@ -68,6 +68,9 @@ defmodule Malachi.Log.BatchFrame do
   @max_stored_inflated 268_435_456
   # Where `size` starts in the body: every fixed field before it.
   @size_at 40
+  # The smallest entry a batch holds: flags(1) + an absent key(1) + value_length(4) + timestamp(8) +
+  # header_count(4), with an empty value and no headers.
+  @min_entry_size 18
 
   @typedoc "A frame's header fields, its payload, and where it sits in the offsets."
   @type header :: %{
@@ -95,6 +98,21 @@ defmodule Malachi.Log.BatchFrame do
   @doc "The bytes before the body: magic, base offset, CRC and body length."
   @spec header_size() :: pos_integer()
   def header_size, do: @header_size
+
+  @doc """
+  The smallest batch frame: the header and the fixed body fields, with an empty payload. Every batch frame
+  on disk takes at least this many bytes.
+  """
+  @spec min_frame_size() :: pos_integer()
+  def min_frame_size, do: @header_size + @fixed_body_size
+
+  @doc """
+  The most records one stored batch frame can hold: its entries inflate to at most `max_stored_inflated/0`
+  bytes, and none is smaller than 18. With `min_frame_size/0`, it bounds how many offsets a stretch of
+  unreadable batch bytes can have held.
+  """
+  @spec max_count() :: pos_integer()
+  def max_count, do: div(@max_stored_inflated, @min_entry_size)
 
   @doc "The magic number that opens every batch frame."
   @spec magic() :: non_neg_integer()

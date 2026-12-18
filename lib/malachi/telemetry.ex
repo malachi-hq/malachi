@@ -39,6 +39,12 @@ defmodule Malachi.Telemetry do
       so `Malachi.Cluster.ReplicationServer` stopped using that copy and the heal pass will seal the
       segment on its other replicas. A failed WRITE, unlike `:integrity`, which is damage found by
       reading. Alert on any: a volume that fills or a device that fails shows up here first.
+    * `[:malachi, :storage, :sealed_with_loss]`. `%{count: 1, exact, ceiling}` / `%{segment}` - the heal pass
+      sealed a single-copy segment whose tail rotted, and the control plane recorded the offsets it declared
+      lost: `exact` counted exactly, `ceiling` as an upper bound past a stretch that could not be read. Records
+      on both sides stay readable, and a reader that crosses the stretch is moved past it (a `:lost` skip).
+      Counted from what the control plane recorded, re-read after the pass, so a seal whose re-read failed is
+      not counted. Alert on any: it is acknowledged data that can no longer be read.
     * `[:malachi, :cluster, :orphaned_fence]`. `%{count: 1}` / `%{segment, reason}` - a segment's store
       was fenced but the control-plane seal that had to follow it FAILED, so the segment is closed to
       writes while the metadata still calls it active and its range accepts nothing until a heal pass
@@ -85,7 +91,8 @@ defmodule Malachi.Telemetry do
       origin, span, cause}` - a consumer was moved past data that is no longer served, once per distinct
       skip (a re-read before the commit is not counted again). `cause` is `:expired` for data that
       retention expired or an operator removed, and `:purged` for a stretch below the range's logical
-      start, set by an operator's purge (#198), whose records may still be on disk. `group` is `nil` for
+      start, set by an operator's purge (#198), whose records may still be on disk, and `:lost` for a
+      stretch a segment's seal declared lost to a damaged tail. `group` is `nil` for
       a fetch outside a group. `origin` is `:start` for a reader that had
       no position (a new group, or a child range after a split) and `:cursor` for one that resumed from
       a position, which is the reader that fell behind retention. `span` says how far `offsets` can be
@@ -218,6 +225,17 @@ defmodule Malachi.Telemetry do
   @spec storage_failure(term(), term()) :: :ok
   def storage_failure(segment_id, reason) do
     :telemetry.execute([:malachi, :storage, :failure], %{count: 1}, %{segment: segment_id, reason: reason})
+  end
+
+  @doc """
+  The control plane recorded the seal of `segment_id`, a single-copy segment whose tail rotted, declaring
+  offsets lost (`Malachi.Cluster.RottedTail`): `exact` of them counted exactly and `ceiling` as an upper bound.
+  """
+  @spec sealed_with_loss(term(), non_neg_integer(), non_neg_integer()) :: :ok
+  def sealed_with_loss(segment_id, exact, ceiling) do
+    :telemetry.execute([:malachi, :storage, :sealed_with_loss], %{count: 1, exact: exact, ceiling: ceiling}, %{
+      segment: segment_id
+    })
   end
 
   @doc """

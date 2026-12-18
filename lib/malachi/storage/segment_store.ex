@@ -219,6 +219,15 @@ defmodule Malachi.Storage.SegmentStore do
               | {:error, %{position: non_neg_integer(), reason: atom(), file: Path.t()} | :enoent}
 
   @doc """
+  Reads a damaged segment through to its end, **read-only**, stepping over every damaged frame whose end can
+  be proven, and answers every offset the segment ever assigned: its readable frames, and the stretches of
+  offsets it lost, each exact or a ceiling. `:end_limit` is the base offset of the file that follows in the
+  same log, when there is one. See `Malachi.Storage.ElixirStore.measure/3`.
+  """
+  @callback measure(directory :: Path.t(), segment_id :: term(), opts :: keyword()) ::
+              {:ok, Malachi.Storage.ElixirStore.measurement()} | {:error, term()}
+
+  @doc """
   Rewrites the segment's index from the segment itself, replacing whatever was there.
 
   This is the repair for a damaged index, and it needs no replica: the index is **derived** from the

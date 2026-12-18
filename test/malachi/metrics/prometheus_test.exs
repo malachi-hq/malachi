@@ -116,6 +116,10 @@ defmodule Malachi.Metrics.PrometheusTest do
     assert out =~ ~s(malachi_storage_failures_total{reason="eio"} 1)
     assert out =~ ~s(malachi_storage_failures_total{reason="eacces"} 0)
     assert out =~ ~s(malachi_storage_failures_total{reason="other"} 2)
+    assert out =~ "# TYPE malachi_segments_sealed_with_loss_total counter\n"
+    assert out =~ "malachi_segments_sealed_with_loss_total 3"
+    assert out =~ ~s(malachi_offsets_declared_lost_total{bound="exact"} 7)
+    assert out =~ ~s(malachi_offsets_declared_lost_total{bound="upper"} 40)
     assert out =~ ~s(malachi_storage_scrub_segments_total{result="verified"} 4200)
     assert out =~ ~s(malachi_storage_scrub_segments_total{result="repaired"} 3)
     assert out =~ ~s(malachi_storage_scrub_segments_total{result="unrepairable"} 2)

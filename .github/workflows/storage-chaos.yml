@@ -28,6 +28,8 @@ on:
       - lib/malachi/cluster/scrubber.ex
       - lib/malachi/cluster/self_healing.ex
       - lib/malachi/cluster/heal_coordinator.ex
+      - lib/malachi/cluster/rotted_tail.ex
+      - lib/malachi/cluster/sealed_overrun.ex
       - .github/workflows/storage-chaos.yml
   schedule:
     - cron: '17 5 * * 1'
@@ -40,8 +42,8 @@ jobs:
   storage-chaos:
     name: Storage chaos certification
     runs-on: ubuntu-latest
-    # Two clusters, two checker windows (150s and 180s) and six node restarts: estimated at 10 to 14 minutes,
-    # to be replaced by the first measured run. Twice that is stuck rather than slow.
+    # Three clusters, three checker windows (150s, 180s and 150s) and seven node restarts: estimated at 14 to 19
+    # minutes, to be replaced by the first measured run. Well past that is stuck rather than slow.
     timeout-minutes: 30
 
     steps:

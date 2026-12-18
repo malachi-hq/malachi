@@ -404,6 +404,17 @@ defmodule Malachi.Cluster.RetentionTest do
       assert by_count(metadata, 1) == ["s0", "s1"]
     end
 
+    test "a stretch a seal declared lost is not counted as records, however large its ceiling" do
+      metadata = counted([{"s0", 10}, {"s1", 10}])
+      {metadata, :ok} = Metadata.apply(metadata, {:register_segment, @range, "s2", [:b1], 20})
+      lost = [{25, 1_000_005, :upper_bound}]
+      {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, "s2", 1_000_010, 100, 100, 0, lost})
+
+      # s2 holds 5 records: with s1 that is 15, so only s0 goes; counted by its span, s1 would go too.
+      assert by_count(metadata, 15) == ["s0"]
+      assert by_count(metadata, 25) == []
+    end
+
     test "a range under or exactly at the bound expires nothing" do
       metadata = counted([{"s0", 10}, {"s1", 10}, {"s2", 10}])
 

@@ -68,6 +68,9 @@ defmodule Malachi.Test.MetricsFixtures do
         storage_failure_eio: 1,
         storage_failure_eacces: 0,
         storage_failure_other: 2,
+        segments_sealed_with_loss: 3,
+        offsets_lost_exact: 7,
+        offsets_lost_upper: 40,
         purges: [
           %{result: "applied", kind: "position", request: "true", count: 3},
           %{result: "refused", kind: "group", request: "false", count: 1}

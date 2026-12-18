@@ -40,6 +40,14 @@
 #                    healthy), the failures really happened (the node logged them), a segment whose
 #                    copy failed is sealed on the other replicas, and after freeing the space the
 #                    closing invariants hold.
+#   k. single copy - a THIRD phase, on a fresh cluster at RF=1, where a segment's only copy is the segment. A
+#                    byte inside the written records of an active segment is inverted with its node stopped,
+#                    so the restart recovers a rotted tail that no replica can repair, and the range stayed
+#                    blocked behind it until the heal pass learned to seal it. Certified here: the segment is
+#                    sealed with the rotted stretch declared lost and a new segment follows it in the range,
+#                    produce comes back, the copy still serves every record it held outside the declared
+#                    stretches with the value it had and nothing inside them, and a full read misses no
+#                    acknowledged write except those the seal declared lost.
 #
 # Invariants certified on top of the fatia-1 set (acked durability, convergence, clean produce):
 #   4. The damaged copies physically reconverge: every node's copy of every chaos-topic segment is
@@ -85,6 +93,8 @@ export MALACHI_SCRUB_SEGMENTS_PER_TICK="${MALACHI_SCRUB_SEGMENTS_PER_TICK:-200}"
 CHECKER_WINDOW_S="${CHECKER_WINDOW_S:-150}"
 CHAOS_TOPIC=chaos_acked
 source "$(dirname "$0")/chaos_lib.sh"
+# Phase 2 adds its own compose file; phase 3 goes back to the cluster without it.
+BASE_COMPOSE="$COMPOSE"
 
 DATA_DIR=/data/malachi_log
 
@@ -103,13 +113,21 @@ follower_of() {
   seg_field "$1" replicas | tr ',' '\n' | grep -v "^${primary}$" | head -1
 }
 
+# The node whose copy of the SEGMENT line $1 an event damages: its first follower, or its primary when the
+# segment has no other replica (phase 3, at RF=1).
+copy_holder() {
+  holder=$(follower_of "$1")
+  [ -n "$holder" ] || holder=$(seg_field "$1" primary)
+  echo "$holder"
+}
+
 seg_dir() { echo "$DATA_DIR/${CHAOS_TOPIC}-r$(seg_field "$1" range)-s$(seg_field "$1" seq)"; }
 
-# Whether the follower of the SEGMENT line $1 holds a log file of it. A follower creates its copy with the
+# Whether the copy holder of the SEGMENT line $1 holds a log file of it. A follower creates its copy with the
 # first record it is sent, so a segment opened a moment ago has none there yet, and a damage aimed at it
 # finds nothing to damage: the event then fails over a copy that was never there to break.
-follower_holds_copy() {
-  docker exec "$(container_of "$(follower_of "$1")")" sh -c "test -n \"\$(ls $(seg_dir "$1")/*.log 2>/dev/null)\"" >/dev/null 2>&1
+holder_holds_copy() {
+  docker exec "$(container_of "$(copy_holder "$1")")" sh -c "test -n \"\$(ls $(seg_dir "$1")/*.log 2>/dev/null)\"" >/dev/null 2>&1
 }
 
 # Prints the first SEGMENT line in state $1 whose follower holds a copy to damage, waiting up to a minute for
@@ -122,7 +140,7 @@ pick_segment() {
   for _ in $(seq 1 12); do
     checker_run "topology $CHAOS_HOSTS $CHAOS_TOPIC" >"$WORK/topology.txt" 2>&1
     found=$(grep '^SEGMENT' "$WORK/topology.txt" | grep "state=$1" | head -1)
-    if [ -n "$found" ] && follower_holds_copy "$found"; then
+    if [ -n "$found" ] && holder_holds_copy "$found"; then
       echo "$found"
       return 0
     fi
@@ -131,8 +149,8 @@ pick_segment() {
   return 1
 }
 
-# Damages a follower copy per $2 (a shell fragment run with $dir set), with the follower node
-# STOPPED: damage is injected through a one-off container on the node's data volume, so no live
+# Damages the copy of the segment's holder (`copy_holder`, a follower unless the segment has one replica) per $2
+# (a shell fragment run with $dir set), with that node STOPPED: damage is injected through a one-off container on the node's data volume, so no live
 # server can race the injection (append past a truncation, reopen a deleted file's descriptor).
 # Then restarts the node and waits for reconvergence, unless LEAVE_STOPPED=1 (the caller restarts it).
 # Prints what it picked.
@@ -144,7 +162,7 @@ damage_follower() {
     return 1
   fi
 
-  follower=$(follower_of "$line")
+  follower=$(copy_holder "$line")
   dir=$(seg_dir "$line")
   container=$(container_of "$follower")
   echo "target: $dir on $follower (primary $(seg_field "$line" primary))"
@@ -218,6 +236,16 @@ copies() {
   copies_status=$?
   CHECKER_RUN_ARGS=()
   return "$copies_status"
+}
+
+# The checker with container $1's data volume mounted read-only at /copies, run with the arguments $2. --no-deps
+# for the reason `copies` gives: the node may be stopped.
+checker_on_copy() {
+  CHECKER_RUN_ARGS=(--no-deps -v "$(data_volume_of "$1"):/copies:ro")
+  checker_run "$2"
+  on_copy_status=$?
+  CHECKER_RUN_ARGS=()
+  return "$on_copy_status"
 }
 
 # The COPY and COPIES lines of every segment in report $1 whose copies are not identical, which is the part of a
@@ -489,6 +517,111 @@ fi
 docker exec "$FULL_NODE" rm -f /data/malachi_log/filler && echo "space freed on $FULL_NODE"
 
 close_window
+verify_acked
+check_convergence
+check_clean_produce
+
+# --- phase 3, event k: the only copy of an active segment rots (RF=1) -----------------------------------
+#
+# A cluster of its own, at RF=1: with one copy nothing can repair the damage, so what is certified is that the
+# range moves on and that only what the seal declares is gone. The node holding the copy is stopped for the
+# damage, as every event above does, and the records it held are written down first (`records`), read off its
+# volume without writing to it.
+#
+# One internal file per segment, and segments that do not fill up while the event runs: the rot has to land in
+# the file being written, which is the one recovery reads, and the segment has to be active still when its node
+# stops (a sealed single copy that rots is the scrubber's, with no peer to repair it from).
+say "phase 3: a fresh RF=1 cluster, where a segment's only copy is the segment"
+COMPOSE="$BASE_COMPOSE"
+export RF=1
+export MALACHI_SEGMENT_MAX_BYTES="${ROT_SEGMENT_MAX_BYTES:-1048576}"
+export MALACHI_LOG_ROLL_MAX_BYTES="${ROT_ROLL_MAX_BYTES:-1048576}"
+ROT_WINDOW_S="${ROT_WINDOW_S:-150}"
+rm -f "$WORK/acked.log" "$WORK/rot-before.txt" "$WORK/rot-lost.txt"
+start_cluster
+enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
+start_checker "$ROT_WINDOW_S" phase3
+sleep 25
+
+event "k: rot inside the written records of the only copy of an active segment"
+# The byte is inverted rather than overwritten, so it always changes, and it sits in the middle of the written
+# records, measured the way event e2 measures them: never in the last frame, whose damage recovery may read as a
+# write cut short, with the guard asking for ten smallest frames (39 bytes each) or more.
+rot='f=$(ls $dir/*.log | tail -1); written=$(od -An -v -tx1 $f | awk "{for(i=1;i<=NF;i++){n++; if(\$i!=\"00\") last=n}} END{print last+0}"); [ "$written" -gt 390 ] || { echo "only $written bytes written in $f, too few to rot one in the middle"; exit 1; }; at=$((written / 2)); b=$(od -An -tu1 -j$at -N1 $f | tr -d " "); printf "$(printf "\\\\%03o" $((b ^ 255)))" | dd of=$f bs=1 seek=$at count=1 conv=notrunc 2>/dev/null; echo "inverted byte $at of the $written written in $f"'
+
+if LEAVE_STOPPED=1 damage_follower active 'test -n "$(ls $dir/*.log 2>/dev/null)"'; then
+  rot_node="$DAMAGED_FOLLOWER"
+  rot_copy="/copies/${DAMAGED_DIR#/data/}"
+  rot_key="range=$(seg_field "$DAMAGED_LINE" range) seq=$(seg_field "$DAMAGED_LINE" seq)"
+
+  if ! checker_on_copy "$rot_node" "records $rot_copy /chaos/rot-before.txt" >"$WORK/rot-records.txt" 2>&1; then
+    tail -3 "$WORK/rot-records.txt"
+    docker start "$rot_node" >/dev/null 2>&1
+    abort_run "the records of $DAMAGED_DIR on $rot_node could not be read before the rot"
+  fi
+  grep '^RECORDS' "$WORK/rot-records.txt"
+
+  if ! docker run --rm -v "$(data_volume_of "$rot_node"):/data" --entrypoint sh "$(image_of "$rot_node")" \
+    -c "dir=$DAMAGED_DIR; $rot"; then
+    docker start "$rot_node" >/dev/null 2>&1
+    abort_run "the rot could not be injected into $DAMAGED_DIR on $rot_node"
+  fi
+
+  acked_at_restart=$(acked_count)
+  restarted_at=$SECONDS
+  docker start "$rot_node" >/dev/null 2>&1
+  wait_healthy || fail "cluster did not reconverge after restarting $rot_node"
+
+  # Sealed with what it lost, and followed by a new segment in its range: the heal pass measured the copy,
+  # sealed the segment past every offset it ever acknowledged, and the next produce opened the successor.
+  sealed_line="" successor=""
+  for _ in $(seq 1 36); do
+    topology >"$WORK/rot-topology.txt"
+    sealed_line=$(grep "$rot_key state=sealed " "$WORK/rot-topology.txt" | head -1)
+    successor=$(awk -v range="$(seg_field "$DAMAGED_LINE" range)" -v seq="$(seg_field "$DAMAGED_LINE" seq)" \
+      '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] } }
+       f["range"] == range && f["seq"] + 0 > seq + 0 { print; exit }' "$WORK/rot-topology.txt")
+    [ -n "$sealed_line" ] && [ -n "$successor" ] && break
+    sleep 5
+  done
+
+  rot_lost=$(seg_field "${sealed_line:-}" lost)
+  if [ -z "$sealed_line" ]; then
+    grep "$rot_key " "$WORK/rot-topology.txt"
+    fail "the segment whose only copy rotted was never sealed: its range stays blocked"
+  elif [ -z "$rot_lost" ]; then
+    echo "$sealed_line"
+    fail "the segment whose only copy rotted was sealed without declaring what it lost"
+  elif [ -z "$successor" ]; then
+    echo "$sealed_line"
+    fail "no segment followed the sealed one in its range: producers did not move on"
+  else
+    echo "sealed with lost=$rot_lost after $((SECONDS - restarted_at))s; next in its range: $successor"
+    sealing_logs=$(for c in malachi-cluster-1 malachi-cluster-2 malachi-cluster-3; do docker logs "$c" 2>&1; done |
+      grep -c "sealing single-copy segment")
+    [ "$sealing_logs" -gt 0 ] || fail "the seal of the rotted single copy was not logged by any node"
+    require_progress "$acked_at_restart" "the seal of the rotted single copy" "$restarted_at"
+
+    # The release that lets the copy serve past the hole runs once the seal has landed, so the comparison is
+    # retried for a minute like every repair wait.
+    for _ in $(seq 1 12); do
+      checker_on_copy "$rot_node" "lost /chaos/rot-before.txt $rot_copy $rot_lost /chaos/rot-lost.txt" \
+        >"$WORK/rot-compare.txt" 2>&1 && break
+      sleep 5
+    done
+    if grep -q '^LOST OK' "$WORK/rot-compare.txt"; then
+      grep '^LOST OK' "$WORK/rot-compare.txt"
+      VERIFY_ALLOW="allow=/chaos/rot-lost.txt"
+    else
+      grep '^LOST' "$WORK/rot-compare.txt" || tail -5 "$WORK/rot-compare.txt"
+      fail "the rotted single copy lost more than its seal declared, or serves something else"
+    fi
+  fi
+fi
+
+close_window
+# Without a passing comparison, nothing is allowed to be missing: a read that misses the rotted records then
+# fails, as it should when no seal said they were lost.
 verify_acked
 check_convergence
 check_clean_produce

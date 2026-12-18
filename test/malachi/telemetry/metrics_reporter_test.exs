@@ -115,6 +115,18 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
     assert ops.storage_failure_other == before.storage_failure_other + 1
   end
 
+  test "a seal that declared offsets lost counts the segment and its offsets, exact and ceiling apart" do
+    before = Metrics.get_system_metrics().operations
+
+    Telemetry.sealed_with_loss({{"events", 0}, 0}, 3, 0)
+    Telemetry.sealed_with_loss({{"events", 1}, 0}, 1, 500)
+
+    ops = Metrics.get_system_metrics().operations
+    assert ops.segments_sealed_with_loss == before.segments_sealed_with_loss + 2
+    assert ops.offsets_lost_exact == before.offsets_lost_exact + 4
+    assert ops.offsets_lost_upper == before.offsets_lost_upper + 500
+  end
+
   test "an orphaned fence and its reconciliation are counted as a pair" do
     # A fence whose control-plane seal failed closes a range to writes until something reconciles it.
     # The detection alone says a split hit an `ra` error, which is survivable; it is detections that

@@ -86,6 +86,7 @@ defmodule Malachi.Console.TopicsViewTest do
              "state" => "sealed",
              "length" => 10,
              "byte_size" => 100,
+             "lost" => [],
              "sealed_at" => "2026-10-11T12:00:00.000Z",
              "primary" => "a@h",
              "replica_set" => ["a@h", "b@h"],
@@ -99,6 +100,16 @@ defmodule Malachi.Console.TopicsViewTest do
            ]
 
     assert TopicsView.render_segment(active, all_healthy(["a@h", "b@h", "c@h"]))["sealed_at"] == nil
+  end
+
+  test "a segment sealed with lost stretches shows each, with whether its count is exact" do
+    [sealed, _active] = TopicsView.segments(metadata(), "orders", [:a@h, :b@h, :c@h], 2)
+    lossy = %{sealed | lost: Metadata.lost_detail(%{lost: [{2, 1, :exact}, {8, 2, :upper_bound}]})}
+
+    assert TopicsView.render_segment(lossy, all_healthy(["a@h", "b@h"]))["lost"] == [
+             %{"from" => 2, "count" => 1, "bound" => "exact"},
+             %{"from" => 8, "count" => 2, "bound" => "upper_bound"}
+           ]
   end
 
   test "a segment with fewer replicas on alive nodes than the factor asks is under replicated" do

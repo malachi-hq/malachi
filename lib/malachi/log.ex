@@ -43,6 +43,7 @@ defmodule Malachi.Log do
 
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
+  alias Malachi.Log.Holes
   alias Malachi.Log.Manifest
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Directory
@@ -250,11 +251,15 @@ defmodule Malachi.Log do
   # Already sealed, so the marker is on disk. Its directory is fsynced again all the same: a seal whose
   # marker was written and whose directory fsync failed leaves the marker visible but not durable, and
   # answering `:ok` here is what tells the caller the fence is final.
-  def seal(%__MODULE__{sealed?: true} = log) do
+  def seal(%__MODULE__{} = log) do
+    if damaged?(log), do: {:error, :damaged_tail}, else: seal_undamaged(log)
+  end
+
+  defp seal_undamaged(%__MODULE__{sealed?: true} = log) do
     with :ok <- Directory.sync(log.directory), do: {:ok, log}
   end
 
-  def seal(%__MODULE__{} = log) do
+  defp seal_undamaged(%__MODULE__{} = log) do
     with {:ok, log} <- sync(log),
          {:ok, log} <- roll(log),
          :ok <- write_seal_marker(log.directory) do
@@ -300,6 +305,20 @@ defmodule Malachi.Log do
     end
   end
 
+  @doc """
+  Whether recovery kept a damaged tail in the log's last file: rot, a frame in a format this release does
+  not know, or a torn write in a file that was already sealed. Such a log reads up to the damage and holds
+  bytes past it that it cannot read, so it cannot say where it ends. Everything that would vouch for an end
+  refuses it, `seal/1` included, whether or not the file carries a seal marker: an end taken below the
+  damage would be below records the copy may hold.
+
+  A torn tail on an active file is not damage: recovery discarded it, and the log ends where it says.
+  """
+  @spec damaged?(t()) :: boolean()
+  def damaged?(%__MODULE__{integrity: :ok}), do: false
+  def damaged?(%__MODULE__{integrity: %{reason: :incomplete, sealed?: false}}), do: false
+  def damaged?(%__MODULE__{integrity: %{}}), do: true
+
   @doc "Whether the log as a whole is sealed (no further append will ever be accepted for it)."
   @spec sealed?(t()) :: boolean()
   def sealed?(%__MODULE__{sealed?: sealed?}), do: sealed?
@@ -327,7 +346,8 @@ defmodule Malachi.Log do
   Answers `{:error, :below_base_offset}` for an `end_offset` under the log's first record, which is a
   caller asking about the wrong log rather than a log that needs emptying. An unreadable segment directory
   answers `{:error, {:segments_unreadable, reason}}` instead, because it says nothing about the caller's number.
-  A cut that removes records flushes buffered records first, as `seal/1` flushes: they are not durable, so nothing
+  A log whose file declares lost stretches (`Malachi.Log.Manifest`) answers `{:error, :declared_holes}`: what its
+  seal declared lost never changes afterwards, so no number is the caller's to cut it to. A cut that removes records flushes buffered records first, as `seal/1` flushes: they are not durable, so nothing
   has acknowledged them, but a truncation measured against a file that a pending write is about to extend would
   answer for the wrong bytes. A no-op or a refusal answers before that flush.
 
@@ -343,6 +363,7 @@ defmodule Malachi.Log do
         cond do
           base_offsets == [] -> {:error, :below_base_offset}
           end_offset < hd(base_offsets) -> {:error, :below_base_offset}
+          declares_holes?(log.directory, base_offsets) -> {:error, :declared_holes}
           true -> do_truncate_to(log, end_offset, base_offsets)
         end
       end
@@ -545,12 +566,17 @@ defmodule Malachi.Log do
     id = segment_id_for(base_offset)
 
     with {:ok, %{size: size}} <- File.stat(log_path) do
+      # A scan that walked across declared holes is cached with them, as the version 2 it replaces: a version 1
+      # would describe the file as ending at its first hole.
       manifest = %Manifest{
         format: counts.format,
         record_count: counts.records,
         logical_bytes: counts.logical_bytes,
         logical_hash: counts.logical_hash,
-        stored_bytes: size
+        stored_bytes: size,
+        holes: Map.get(counts, :holes, []),
+        segment: Path.basename(directory),
+        base_offset: base_offset
       }
 
       temporary = SegmentFiles.path(directory, id, :manifest_cache)
@@ -626,8 +652,8 @@ defmodule Malachi.Log do
       base_offsets ->
         initial = {:ok, %{records: 0, bytes: 0, logical_bytes: 0, files: 0}}
 
-        Enum.reduce_while(base_offsets, initial, fn base_offset, {:ok, totals} ->
-          case store.verify(directory, segment_id_for(base_offset), [base_offset: base_offset] ++ segment_opts) do
+        Enum.reduce_while(file_opts(base_offsets, segment_opts), initial, fn {base_offset, opts}, {:ok, totals} ->
+          case store.verify(directory, segment_id_for(base_offset), opts) do
             {:ok, %{records: records, bytes: bytes, logical_bytes: logical}} ->
               {:cont,
                {:ok,
@@ -644,6 +670,113 @@ defmodule Malachi.Log do
           end
         end)
     end
+  end
+
+  @doc """
+  Reads a log whose files may hold damage through to its end, read-only, and answers every offset it ever
+  assigned: `end_offset`, the stretches it lost as a seal declares them (`Malachi.Log.Holes`), and what each
+  file holds (`c:Malachi.Storage.SegmentStore.measure/3`, `files`, in order).
+
+  Each file but the last is bounded by the base offset of the file after it, which is where its offsets end
+  exactly; only the last file's lost tail can be a ceiling. A stretch that runs from the end of one file into
+  the start of the next is declared once. `{:error, :enoent}` for a log with no file; a file that cannot be
+  measured answers its own error, and nothing is measured past it.
+  """
+  @spec measure(Path.t(), keyword()) ::
+          {:ok, %{end_offset: non_neg_integer(), holes: Holes.t(), files: [map()]}} | {:error, term()}
+  def measure(directory, opts \\ []) do
+    store = Keyword.get(opts, :store, @default_store)
+    segment_opts = Keyword.drop(opts, [:base_offset, :store])
+
+    with {:ok, base_offsets} <- segment_offsets(directory) do
+      base_offsets
+      |> file_opts(segment_opts)
+      |> Enum.reduce_while({:ok, []}, fn {base_offset, opts}, {:ok, files} ->
+        case store.measure(directory, segment_id_for(base_offset), opts) do
+          {:ok, file} -> {:cont, {:ok, [file | files]}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+      |> measured()
+    end
+  end
+
+  defp measured({:ok, []}), do: {:error, :enoent}
+
+  defp measured({:ok, [last | _] = reversed}) do
+    files = Enum.reverse(reversed)
+    holes = for file <- files, %{from: from, count: count, bound: bound} <- file.holes, do: {from, count, bound}
+    {:ok, %{end_offset: last.end_offset, holes: Holes.join_touching(holes), files: files}}
+  end
+
+  defp measured(error), do: error
+
+  @doc """
+  Moves the log's end from where it is to `offset`, past offsets a seal declared lost, so a copy of a segment
+  with a hole holds the readable records on both sides of it and none in it: the file being written is closed
+  (`roll/1`), and the next append opens a file that starts at `offset`. Idempotent at `offset`; an `offset`
+  below the end is `{:error, :below_end}`, since the records there are held.
+
+  `Malachi.Cluster.Catchup` is the only caller, and moves only across a stretch the control plane declared
+  lost, never one it inferred: nothing here can tell the two apart.
+  """
+  @spec skip_to(t(), non_neg_integer()) :: {:ok, t()} | {:error, term()}
+  def skip_to(%__MODULE__{next_offset: offset} = log, offset), do: {:ok, log}
+  def skip_to(%__MODULE__{next_offset: next_offset}, offset) when offset < next_offset, do: {:error, :below_end}
+
+  def skip_to(%__MODULE__{} = log, offset) do
+    with {:ok, log} <- sync(log),
+         {:ok, log} <- roll(log),
+         do: {:ok, %{log | next_offset: offset}}
+  end
+
+  @doc """
+  Seals, on disk, a log whose files hold damage, as the control plane sealed its segment: `lost` is the
+  segment's declared stretches (`Malachi.Metadata.lost/1`) and `end_offset` its recorded end.
+
+  The log is measured first (`measure/2`), and refused when the measurement and the seal disagree: a damaged
+  stretch outside every declared one is `{:error, :undeclared_damage}`, and an end past the recorded one is
+  `{:error, :end_past_seal}`. Neither happens to a copy the seal measured, which nothing has written since;
+  they are a copy that changed, and nothing is written for one. Otherwise every file is sealed on its own
+  marker, its index and manifest are rebuilt across the part of `lost` that falls in it (`rebuild_index/2`,
+  which writes a version 2 manifest for a file that declares a hole, `Malachi.Log.Manifest`), and the log's
+  marker is written last, each durable before the next. A crash between two steps leaves a log whose damage
+  is still undeclared on disk, which recovery opens as damaged, as it did before: the call is repeated.
+
+  Idempotent, and read-only until the measurement agrees. `opts` are those of `measure/2`.
+  """
+  @spec seal_over_holes(Path.t(), Holes.t(), non_neg_integer(), keyword()) :: :ok | {:error, term()}
+  def seal_over_holes(directory, lost, end_offset, opts \\ []) do
+    with {:ok, measured} <- measure(directory, opts),
+         :ok <- within_seal(measured, lost, end_offset),
+         {:ok, base_offsets} <- segment_offsets(directory),
+         :ok <- write_file_seal_markers(directory, base_offsets),
+         :ok <- rebuild_index(directory, [lost: lost] ++ opts) do
+      write_seal_marker(directory)
+    end
+  end
+
+  defp within_seal(%{end_offset: measured_end}, _lost, end_offset) when measured_end > end_offset,
+    do: {:error, :end_past_seal}
+
+  defp within_seal(%{holes: measured}, lost, _end_offset) do
+    declared? = fn {from, count, _bound} ->
+      Enum.any?(lost, fn {start, length, _bound} -> from >= start and from + count <= start + length end)
+    end
+
+    if Enum.all?(measured, declared?), do: :ok, else: {:error, :undeclared_damage}
+  end
+
+  # Each file's own marker, as a roll leaves it, synced, and the directory once for every name.
+  defp write_file_seal_markers(directory, base_offsets) do
+    base_offsets
+    |> Enum.reduce_while(:ok, fn base_offset, :ok ->
+      case File.write(SegmentFiles.path(directory, segment_id_for(base_offset), :seal_marker), <<>>, [:sync]) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> then(fn result -> with :ok <- result, do: Directory.sync(directory) end)
   end
 
   @doc """
@@ -664,9 +797,7 @@ defmodule Malachi.Log do
         {:error, :enoent}
 
       base_offsets ->
-        Enum.reduce_while(base_offsets, :ok, fn base_offset, :ok ->
-          opts = [base_offset: base_offset] ++ segment_opts
-
+        Enum.reduce_while(file_opts(base_offsets, segment_opts), :ok, fn {base_offset, opts}, :ok ->
           case store.rebuild_index(directory, segment_id_for(base_offset), opts) do
             :ok -> {:cont, :ok}
             {:error, _reason} = error -> {:halt, error}
@@ -676,6 +807,30 @@ defmodule Malachi.Log do
   end
 
   # --- internals ---
+
+  # Whether a file of the log declares lost stretches in a manifest that is believed: what a seal declared lost
+  # never changes after it, so such a log is never cut.
+  defp declares_holes?(directory, base_offsets) do
+    Enum.any?(base_offsets, fn base_offset ->
+      id = segment_id_for(base_offset)
+
+      match?(
+        {:ok, %Manifest{holes: [_ | _]}},
+        Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log))
+      )
+    end)
+  end
+
+  # Each file's options: its base offset and, for every file but the last, where the next one starts, which
+  # bounds the offsets it holds and so the part of a declared lost stretch (`:lost`) that is its.
+  defp file_opts(base_offsets, segment_opts) do
+    base_offsets
+    |> Enum.zip(Enum.drop(base_offsets, 1) ++ [nil])
+    |> Enum.map(fn
+      {base_offset, nil} -> {base_offset, [base_offset: base_offset] ++ segment_opts}
+      {base_offset, limit} -> {base_offset, [base_offset: base_offset, end_limit: limit] ++ segment_opts}
+    end)
+  end
 
   defp do_truncate_to(%__MODULE__{} = log, end_offset, base_offsets) do
     {kept, dropped} = Enum.split_with(base_offsets, &(&1 < end_offset))

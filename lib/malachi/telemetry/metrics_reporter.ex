@@ -22,6 +22,7 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :storage, :flush],
     [:malachi, :storage, :integrity],
     [:malachi, :storage, :failure],
+    [:malachi, :storage, :sealed_with_loss],
     [:malachi, :storage, :scrub],
     [:malachi, :cluster, :orphaned_fence],
     [:malachi, :cluster, :fence_reconciled],
@@ -101,6 +102,10 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :storage, :failure], _measurements, %{reason: reason}, _config) do
     Metrics.record_storage_failure(reason)
+  end
+
+  def handle_event([:malachi, :storage, :sealed_with_loss], measurements, _metadata, _config) do
+    Metrics.record_sealed_with_loss(measurements.exact, measurements.ceiling)
   end
 
   def handle_event([:malachi, :storage, :scrub], measurements, _metadata, _config) do

@@ -30,6 +30,7 @@ defmodule Malachi.Metadata do
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Policy
   alias Malachi.Keyspace
+  alias Malachi.Log.Holes
   alias Malachi.Text
 
   @type topic_name :: String.t()
@@ -101,7 +102,10 @@ defmodule Malachi.Metadata do
           # (`Malachi.Cluster.SegmentRoll`).
           required(:opened_at) => non_neg_integer() | nil,
           optional(:format) => Malachi.Log.Frames.format(),
-          optional(:stored_bytes) => non_neg_integer() | nil
+          optional(:stored_bytes) => non_neg_integer() | nil,
+          # The stretches of offsets the seal declared lost (`Malachi.Log.Holes`), present only on a segment
+          # sealed with any. `length` spans them, so the segment holds `Holes.held(length, lost)` records.
+          optional(:lost) => Malachi.Log.Holes.t()
         }
 
   @typedoc "A consumer group's name."
@@ -207,6 +211,8 @@ defmodule Malachi.Metadata do
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
+          | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
+             Malachi.Log.Holes.t()}
           | {:delete_segment, segment_id()}
           | {:set_segment_replicas, segment_id(), [broker()]}
           | {:set_segment_replicas, segment_id(), [broker()], [broker()]}
@@ -260,7 +266,11 @@ defmodule Malachi.Metadata do
   # 11 adds the legal hold (`:legal_hold` on a topic, #307). A member below 11 would store the field and
   # never act on it, expiring, purging and deleting a held topic, so an export of a held topic is refused
   # there. An export of a topic that is not held keeps the lower format.
-  @export_format 11
+  #
+  # 15 adds the stretches a seal declared lost (`:lost` on a segment). A member below 15 would read the segment's
+  # length as its record count and its lost offsets as records to serve, so an export carrying one is refused
+  # there. An export with no segment sealed with losses keeps the lower format.
+  @export_format 15
 
   @behaviour Malachi.Cluster.MachineVersion
 
@@ -363,6 +373,9 @@ defmodule Malachi.Metadata do
       # and none exists before every member applies them, so record segments keep the shapes above.
       {:register_segment, 6} => 10,
       {:seal_segment, 6} => 10,
+      # A seal that declares the stretches of offsets a single copy lost to a rotted tail. A member below 15
+      # would seal the segment as if every offset were readable, so it refuses the wider tuple.
+      {:seal_segment, 7} => 15,
       {:delete_segment, 2} => 0,
       {:set_segment_replicas, 3} => 0,
       # The compare-and-swap form (`expected` is the set the write was decided against). A wider tuple is a new
@@ -430,6 +443,7 @@ defmodule Malachi.Metadata do
   @spec sealed_segment_id(command()) :: segment_id() | nil
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _at}), do: segment_id
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at}), do: segment_id
+  def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at, _lost}), do: segment_id
   def sealed_segment_id(_command), do: nil
 
   @doc "The register command for a segment of `format`: the shape that carries one only for a batch segment."
@@ -457,7 +471,31 @@ defmodule Malachi.Metadata do
           sizes(),
           non_neg_integer()
         ) :: command()
-  def seal_command(segment, end_offset, sizes, at) do
+  def seal_command(segment, end_offset, sizes, at), do: seal_command(segment, end_offset, sizes, at, [])
+
+  @doc """
+  The seal command for `segment`, as `seal_command/4`, declaring the stretches of offsets in `lost`
+  (`Malachi.Log.Holes`). With nothing lost it is the command `seal_command/4` builds; with anything lost it is
+  the one shape that carries the list, both sizes included whatever the format.
+  """
+  @spec seal_command(
+          %{:id => segment_id(), :start_offset => non_neg_integer(), optional(atom()) => any()},
+          non_neg_integer(),
+          sizes(),
+          non_neg_integer(),
+          Malachi.Log.Holes.t()
+        ) :: command()
+  def seal_command(segment, end_offset, sizes, at, [_ | _] = lost) do
+    {logical, stored} =
+      case sizes do
+        %{logical: logical, stored: stored} -> {logical, stored}
+        bytes when is_integer(bytes) -> {bytes, bytes}
+      end
+
+    {:seal_segment, segment.id, end_offset - segment.start_offset, logical, stored, at, lost}
+  end
+
+  def seal_command(segment, end_offset, sizes, at, []) do
     length = end_offset - segment.start_offset
 
     case {segment_format(segment), sizes} do
@@ -518,6 +556,9 @@ defmodule Malachi.Metadata do
     do: topics([segment_routing_topic(segment_id)])
 
   def routed_range_topics({:seal_segment, segment_id, _len, _bytes, _stored, _at}),
+    do: topics([segment_routing_topic(segment_id)])
+
+  def routed_range_topics({:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost}),
     do: topics([segment_routing_topic(segment_id)])
 
   def routed_range_topics({:delete_segment, segment_id}), do: topics([segment_routing_topic(segment_id)])
@@ -677,6 +718,9 @@ defmodule Malachi.Metadata do
   defp command_topic(state, {:seal_segment, segment_id, _len, _bytes, _stored, _at}),
     do: segment_topic(state, segment_id)
 
+  defp command_topic(state, {:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost}),
+    do: segment_topic(state, segment_id)
+
   defp command_topic(state, {:delete_segment, segment_id}), do: segment_topic(state, segment_id)
   defp command_topic(state, {:set_segment_replicas, segment_id, _replicas}), do: segment_topic(state, segment_id)
 
@@ -766,6 +810,20 @@ defmodule Malachi.Metadata do
 
   defp do_apply(%__MODULE__{} = state, {:seal_segment, segment_id, length, byte_size, stored_bytes, sealed_at}),
     do: seal_segment(state, segment_id, length, %{byte_size: byte_size, stored_bytes: stored_bytes}, sealed_at)
+
+  defp do_apply(%__MODULE__{} = state, {:seal_segment, segment_id, length, byte_size, stored_bytes, sealed_at, lost}) do
+    sizes = %{byte_size: byte_size, stored_bytes: stored_bytes, lost: lost}
+
+    case Map.fetch(state.segments, segment_id) do
+      {:ok, %{state: :active} = segment} ->
+        if declarable?(segment, length, lost),
+          do: seal_segment(state, segment_id, length, sizes, sealed_at),
+          else: {state, {:error, :invalid_lost}}
+
+      _sealed_or_absent ->
+        seal_segment(state, segment_id, length, sizes, sealed_at)
+    end
+  end
 
   defp do_apply(%__MODULE__{} = state, {:delete_segment, segment_id}) do
     # Retention removes an expired segment from the control plane. Only sealed segments are
@@ -939,6 +997,18 @@ defmodule Malachi.Metadata do
     end
   end
 
+  # A seal may declare offsets lost only for a segment with one copy, the case no other replica can fill in: a
+  # segment with more copies is sealed on the intact ones (`Malachi.Cluster.Failover`). The list itself is checked
+  # whole (`Malachi.Log.Holes.valid?/3`), so every replica refuses the same malformed command.
+  defp declarable?(%{replica_set: [_only]} = segment, length, lost),
+    do: Holes.valid?(lost, segment.start_offset, length)
+
+  defp declarable?(_segment, _length, _lost), do: false
+
+  @doc "The stretches of offsets `segment`'s seal declared lost: `[]` for a segment sealed with none, or active."
+  @spec lost(map()) :: Holes.t()
+  def lost(segment), do: Map.get(segment, :lost, [])
+
   defp seal_segment(state, segment_id, length, sizes, sealed_at) do
     case Map.fetch(state.segments, segment_id) do
       :error ->
@@ -1052,7 +1122,9 @@ defmodule Malachi.Metadata do
           required(:topic) => topic_name(),
           required(:policy) => policy_name(),
           required(:ranges) => [range_meta()],
-          required(:sealed) => %{range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]},
+          required(:sealed) => %{
+            range_id() => [{non_neg_integer(), non_neg_integer(), non_neg_integer(), Holes.t()}]
+          },
           required(:groups) => [%{name: group(), stopped_at: offsets(), active_at: non_neg_integer() | nil}],
           optional(:age_ms) => non_neg_integer()
         }
@@ -1085,7 +1157,7 @@ defmodule Malachi.Metadata do
 
   defp sealed_spans(state, range_id) do
     for %{state: :sealed} = segment <- segments_of_range(state, range_id),
-        do: {segment.start_offset, segment.length, stored_bytes(segment)}
+        do: {segment.start_offset, segment.length, stored_bytes(segment), lost(segment)}
   end
 
   @doc "A consumer group's committed offsets for a topic, or `%{}` if it has never committed."
@@ -1182,10 +1254,24 @@ defmodule Malachi.Metadata do
   defp segment_detail(segment) do
     segment
     |> Map.take([:state, :start_offset, :length, :byte_size, :sealed_at, :opened_at])
+    |> Map.put(:lost, lost_detail(segment))
     |> Map.put(:seq, segment_seq(segment.id))
     |> Map.put(:primary, segment.replica_set |> List.first() |> broker_ref_string())
     |> Map.put(:replica_set, Enum.map(segment.replica_set, &broker_ref_string/1))
   end
+
+  @doc """
+  The stretches a segment's seal declared lost (`lost/1`), in a shape a JSON encoder takes: `from`, `count`,
+  and `bound`, `"exact"` or `"upper_bound"`. Empty for a segment that lost nothing.
+
+      iex> Malachi.Metadata.lost_detail(%{lost: [{2, 1, :exact}, {7, 3, :upper_bound}]})
+      [%{from: 2, count: 1, bound: "exact"}, %{from: 7, count: 3, bound: "upper_bound"}]
+      iex> Malachi.Metadata.lost_detail(%{state: :active})
+      []
+  """
+  @spec lost_detail(map()) :: [%{from: non_neg_integer(), count: pos_integer(), bound: String.t()}]
+  def lost_detail(segment),
+    do: for({from, count, bound} <- lost(segment), do: %{from: from, count: count, bound: Atom.to_string(bound)})
 
   @doc """
   A segment's sequence within its range (the broker's `{range_id, seq}` id shape), which with the
@@ -1398,6 +1484,7 @@ defmodule Malachi.Metadata do
   # store state it cannot act on (see `@export_format`).
   defp topic_export_format(topic, ranges, segments, fences) do
     cond do
+      Enum.any?(segments, fn {_id, segment} -> lost(segment) != [] end) -> 15
       Map.has_key?(topic, :legal_hold) -> 11
       Enum.any?(segments, fn {_id, segment} -> segment_format(segment) == :batch end) -> 10
       Enum.any?(ranges, fn {_id, range} -> logical_start(range) > 0 end) -> 9

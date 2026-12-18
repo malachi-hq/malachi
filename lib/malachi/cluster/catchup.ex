@@ -18,8 +18,9 @@ defmodule Malachi.Cluster.Catchup do
   itself behind and runs out before `to_offset`, the copy stops at what the source has and returns
   the offset reached: the caller can check it against the target and pick another source. A source whose
   next frame is damaged ends the copy with `{:error, {:source, reason}}`, and the target keeps what was copied
-  before it: the reason is `:unreadable` when copying records, and `{:damaged, offset, why}` or
-  `{:offset_gap, expected, found}` when copying frames.
+  before it: the reason is `:unreadable` when copying records, and `{:damaged, offset, why}` when copying frames.
+  Records or frames that do not start at the offset asked for, or skip one, are `{:offset_gap, expected, found}`
+  either way: the target numbers what it appends from its own end, so they would land under other offsets.
 
   ## Frames or records
 
@@ -30,10 +31,21 @@ defmodule Malachi.Cluster.Catchup do
 
   A copy made from records can end inside one of the source's batches. Frames cannot start there, so the rest
   of that one batch is copied as records, and the copy goes on with frames.
+
+  ## Holes
+
+  A segment sealed with lost stretches (`Malachi.Metadata.lost/1`, passed as `:lost`) is copied one readable
+  stretch at a time, both ways: a read never starts inside a hole nor runs across one, and where the copy
+  reaches a hole the target is moved past it (`Malachi.Cluster.ReplicationServer.follow_past/5`), so its next
+  file starts where the source's records go on. Only the stretches the control plane recorded are stepped
+  over: a source that hands out a gap anywhere else fails the follow, as it always did. A copy whose last
+  stretch was lost ends at the start of it, and the copy answers the segment's end all the same
+  (`Malachi.Log.Holes.reaches?/3`).
   """
 
   alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Log.Holes
 
   @default_batch_size 1000
 
@@ -48,6 +60,7 @@ defmodule Malachi.Cluster.Catchup do
       target creates its copy with when it holds none yet. Frames of another format are refused as a source
       error, before the target sees them.
     * `:verbatim` - whether to copy frames rather than records (default `verbatim?/0`).
+    * `:lost` - the stretches the segment's seal declared lost (default none). See "Holes".
   """
   @spec run(term(), term(), term(), non_neg_integer(), non_neg_integer(), keyword()) ::
           {:ok, non_neg_integer()} | {:error, {:source | :target, term()}}
@@ -55,7 +68,7 @@ defmodule Malachi.Cluster.Catchup do
     batch_size = Keyword.get(opts, :batch_size, @default_batch_size)
     format = Keyword.get(opts, :format, :record)
     verbatim? = Keyword.get_lazy(opts, :verbatim, &verbatim?/0)
-    settings = {batch_size, format}
+    settings = {batch_size, format, Keyword.get(opts, :lost, [])}
 
     if verbatim?,
       do: copy_frames(target, source, segment_id, from_offset, to_offset, settings),
@@ -69,8 +82,15 @@ defmodule Malachi.Cluster.Catchup do
   defp copy_frames(_target, _source, _segment_id, offset, to_offset, _settings) when offset >= to_offset,
     do: {:ok, offset}
 
-  defp copy_frames(target, source, segment_id, offset, to_offset, {_batch_size, format} = settings) do
-    case ReplicationServer.read_frames(source, segment_id, offset, to_offset) do
+  defp copy_frames(target, source, segment_id, offset, to_offset, settings) do
+    case stretch(target, segment_id, offset, to_offset, settings) do
+      {:ok, offset, stop} -> copy_frames_in(target, source, segment_id, {offset, stop}, to_offset, settings)
+      done_or_error -> done_or_error
+    end
+  end
+
+  defp copy_frames_in(target, source, segment_id, {offset, stop}, to_offset, {_batch_size, format, _lost} = settings) do
+    case ReplicationServer.read_frames(source, segment_id, offset, stop) do
       {:ok, %{format: ^format} = run} ->
         case ReplicationServer.follow_frames(target, segment_id, run) do
           {:ok, last} -> copy_frames(target, source, segment_id, last + 1, to_offset, settings)
@@ -82,7 +102,7 @@ defmodule Malachi.Cluster.Catchup do
         {:error, {:source, {:wrong_format, other}}}
 
       {:inside, frame_last} ->
-        batch_end = min(frame_last + 1, to_offset)
+        batch_end = min(frame_last + 1, stop)
 
         case copy(target, source, segment_id, offset, batch_end, settings) do
           {:ok, ^batch_end} -> copy_frames(target, source, segment_id, batch_end, to_offset, settings)
@@ -101,8 +121,15 @@ defmodule Malachi.Cluster.Catchup do
     {:ok, offset}
   end
 
-  defp copy(target, source, segment_id, offset, to_offset, {batch_size, format} = settings) do
-    limit = min(batch_size, to_offset - offset)
+  defp copy(target, source, segment_id, offset, to_offset, settings) do
+    case stretch(target, segment_id, offset, to_offset, settings) do
+      {:ok, offset, stop} -> copy_in(target, source, segment_id, {offset, stop}, to_offset, settings)
+      done_or_error -> done_or_error
+    end
+  end
+
+  defp copy_in(target, source, segment_id, {offset, stop}, to_offset, {batch_size, format, _lost} = settings) do
+    limit = min(batch_size, stop - offset)
 
     case ReplicationServer.read(source, segment_id, offset, limit) do
       :eof ->
@@ -117,8 +144,40 @@ defmodule Malachi.Cluster.Catchup do
         {:error, {:source, :unreadable}}
 
       {:ok, records} ->
-        case ReplicationServer.follow(target, segment_id, offset, records, format) do
-          {:ok, last} -> copy(target, source, segment_id, last + 1, to_offset, settings)
+        if runs_on?(records, offset) do
+          case ReplicationServer.follow(target, segment_id, offset, records, format) do
+            {:ok, last} -> copy(target, source, segment_id, last + 1, to_offset, settings)
+            {:error, reason} -> {:error, {:target, reason}}
+          end
+        else
+          {:error, {:source, {:offset_gap, offset, hd(records).offset}}}
+        end
+    end
+  end
+
+  # The target numbers what it appends from its own end, so a batch that does not run on from `offset` without a gap
+  # would land under other offsets than the source holds it at. A source steps over a hole only where its copy
+  # declares one, which a copy given the seal's stretches never reads across.
+  defp runs_on?(records, offset) do
+    records |> Enum.with_index(offset) |> Enum.all?(fn {record, expected} -> record.offset == expected end)
+  end
+
+  # Where the copy reads next and up to where: from `offset`, or past the declared hole it stands at, which the
+  # target is moved past too, up to the next hole or `to_offset`. A hole that runs to `to_offset` ends the copy.
+  defp stretch(target, segment_id, offset, to_offset, {_batch_size, format, lost}) do
+    next = Holes.next_readable(offset, lost)
+    stop = min(to_offset, Holes.next_hole(next, lost) || to_offset)
+
+    cond do
+      next == offset ->
+        {:ok, offset, stop}
+
+      next >= to_offset ->
+        {:ok, to_offset}
+
+      true ->
+        case ReplicationServer.follow_past(target, segment_id, offset, next, format) do
+          {:ok, ^next} -> {:ok, next, stop}
           {:error, reason} -> {:error, {:target, reason}}
         end
     end

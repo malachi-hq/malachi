@@ -214,6 +214,31 @@ defmodule Malachi.ConsumeStreamsUnitTest do
     assert streams.streams[1].in_flight == 0
   end
 
+  test "a stretch a seal declared lost is counted in expired, as a ceiling when it is one", ctx do
+    # one record per segment: each produce rolls the segment it filled
+    for value <- ["a", "b", "c"], do: produce(ctx.server, [value])
+    {streams, token} = open(ctx)
+
+    receive do
+      {:consume_wake, ^token, view, reporter} ->
+        # the first segment as a seal that declared its one offset lost would leave it
+        segments =
+          Map.new(view.segments, fn {id, segs} ->
+            {id, Enum.map(segs, &if(&1.start_offset == 0, do: Map.put(&1, :lost, [{0, 1, :upper_bound}]), else: &1))}
+          end)
+
+        {_streams, frames} =
+          ConsumeStreams.handle_message(streams, {:consume_wake, token, %ReadView{view | segments: segments}, reporter})
+
+        assert [{:records, page}] = Enum.map(frames, &push/1)
+        assert values(page) == [{{0, 1}, "b"}, {{0, 2}, "c"}]
+        assert page.expired == 1
+        refute page.expired_exact
+    after
+      2_000 -> flunk("no first view")
+    end
+  end
+
   test "a page cut by its byte limit reports only the expired data before its last record", ctx do
     for value <- ["v1", "v2", "v3"], do: produce(ctx.server, [value])
     [_first, middle | _rest] = sealed_segments(ctx, 2, 50)

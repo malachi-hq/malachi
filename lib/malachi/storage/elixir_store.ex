@@ -68,6 +68,7 @@ defmodule Malachi.Storage.ElixirStore do
 
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
+  alias Malachi.Log.BatchFrame
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
@@ -76,6 +77,7 @@ defmodule Malachi.Storage.ElixirStore do
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Directory
   alias Malachi.Storage.Preallocation
+  alias Malachi.Storage.TailProof
   alias Malachi.Telemetry
 
   @default_index_interval 4096
@@ -144,7 +146,8 @@ defmodule Malachi.Storage.ElixirStore do
           prealloc_step_bytes: pos_integer(),
           preallocated_to: non_neg_integer() | :deferred | nil,
           integrity: :ok | integrity_verdict(),
-          append_refusal: nil | :damaged_tail
+          append_refusal: nil | :damaged_tail,
+          holes: [Manifest.hole()]
         }
 
   @typedoc """
@@ -193,7 +196,10 @@ defmodule Malachi.Storage.ElixirStore do
     # passed. A `:deferred` handle trims too: recovery can leave a tail behind it (a crash's blank space,
     # or a torn run zeroed by `discard_tail/4`) that a seal must not count as the segment's size.
     preallocated_to: nil,
-    integrity: :ok
+    integrity: :ok,
+    # The stretches a sealed file declares lost, with where reading resumes past each (`declared_holes/2`).
+    # Reads and recovery step over exactly these, and over nothing else.
+    holes: []
   ]
 
   @impl true
@@ -324,13 +330,17 @@ defmodule Malachi.Storage.ElixirStore do
     index_interval = Keyword.get(opts, :index_interval, @default_index_interval)
     prealloc_bytes = Keyword.get(opts, :prealloc_bytes, @default_prealloc_bytes)
 
-    # Scan the file in bounded chunks (never loading it whole), counting records and
-    # building the sparse index. `valid_bytes` is where valid frames end.
-    {scanned, valid_bytes, index_entries, halt} =
-      scan_segment(file_descriptor, format, segment.base_offset, index_interval)
-
-    record_count = scanned.records
     sealed? = File.exists?(Segment.seal_marker_path(segment))
+    holes = declared_holes(segment, path)
+
+    # Scan the file in bounded chunks (never loading it whole), counting records and
+    # building the sparse index. `valid_bytes` is where valid frames end. A file with declared holes is
+    # walked across them, so its records past a hole are as much the segment's as those before it.
+    {scanned, valid_bytes, index_entries, halt, end_offset} =
+      scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes)
+
+    # The offsets the file spans, lost ones included: what its end is counted from.
+    record_count = end_offset - segment.base_offset
 
     # A scan stopped by a read error is not a finding about the bytes, it is the device failing, and it is
     # answered as one, before anything classifies or repairs the tail. Recovering around it used to hand
@@ -339,11 +349,13 @@ defmodule Malachi.Storage.ElixirStore do
     with :ok <- readable(halt),
          {:ok, %{size: file_size}} <- File.stat(path),
          {:ok, shape} <- tail_shape(file_descriptor, valid_bytes, file_size),
-         classification = classify_tail(halt, shape),
+         expected = segment.base_offset + record_count,
+         {classification, key} =
+           proven(classify_tail(halt, shape), sealed?, file_descriptor, valid_bytes, expected, file_size, halt),
          action = action_for(classification, sealed?),
          :ok <- apply_tail_action(action, file_descriptor, valid_bytes, shape, prealloc_bytes),
          {:ok, preallocated_to} <- recovered_preallocation(action, sealed?, prealloc_bytes) do
-      integrity = integrity_verdict(verdict_key(classification, halt), valid_bytes, shape, sealed?, prealloc_bytes > 0)
+      integrity = integrity_verdict(key, valid_bytes, shape, sealed?, prealloc_bytes > 0)
 
       segment = %Segment{
         segment
@@ -373,9 +385,37 @@ defmodule Malachi.Storage.ElixirStore do
          prealloc_step_bytes: step_bytes(opts),
          preallocated_to: preallocated_to,
          integrity: integrity,
-         append_refusal: append_refusal(action, sealed?)
+         append_refusal: append_refusal(action, sealed?),
+         holes: holes
        }}
     end
+  end
+
+  # The holes a sealed file declares, from its version 2 manifest (`Malachi.Log.Manifest`), and only when that
+  # manifest is believed: the file still has the size it was written for, the marker says the file is sealed,
+  # the manifest names this file's segment directory and base offset, and its stretches are in order inside
+  # the file. Anything else declares nothing, so the file reads, and is scanned, as it would without one: up to
+  # its first damaged frame.
+  defp declared_holes(%Segment{} = segment, path) do
+    with true <- File.exists?(Segment.seal_marker_path(segment)),
+         {:ok, %Manifest{holes: [_ | _] = holes} = manifest} <- Manifest.trusted(manifest_path(segment), path),
+         true <- Manifest.describes?(manifest, Path.basename(segment.directory), segment.base_offset),
+         true <- coherent_holes?(holes, segment.base_offset, manifest.stored_bytes) do
+      holes
+    else
+      _nothing_declared -> []
+    end
+  end
+
+  # Each stretch starts at or past the base offset, the next ones past the end of the one before (readable
+  # frames lie between two), and each resumes further into the file than the one before, never past its end.
+  defp coherent_holes?([{from, _count, _bound, _resume} | _] = holes, base_offset, file_size) do
+    {_offset, _position, coherent?} =
+      Enum.reduce(holes, {from, 0, from >= base_offset}, fn {from, count, _bound, resume}, {lowest, position, ok?} ->
+        {from + count + 1, resume, ok? and from >= lowest and count > 0 and resume > position and resume <= file_size}
+      end)
+
+    coherent?
   end
 
   # A preserved tail on an active segment is the one case recovery hands back a handle whose
@@ -390,6 +430,20 @@ defmodule Malachi.Storage.ElixirStore do
   # active one.
   defp append_refusal(:preserve, false), do: :damaged_tail
   defp append_refusal(_action, _sealed?), do: nil
+
+  # A tail classified torn is discarded, and a torn write is safe to discard only because it was never
+  # acknowledged. So an active segment's torn tail is first checked for proof that its frame was written
+  # whole (`Malachi.Storage.TailProof`), and kept as rot when there is any. A sealed segment skips it: its
+  # tail is preserved whatever it is called. Answers the classification and the verdict key together.
+  defp proven(:torn, false, file_descriptor, valid_bytes, expected, file_size, halt) do
+    case TailProof.prove(file_descriptor, valid_bytes, expected, file_size, halt) do
+      {:rot, reason} -> {:rot, {:rot, reason}}
+      :torn -> {:torn, :torn}
+    end
+  end
+
+  defp proven(classification, _sealed?, _file_descriptor, _valid_bytes, _expected, _file_size, halt),
+    do: {classification, verdict_key(classification, halt)}
 
   defp readable({:read_error, reason}), do: {:error, reason}
   defp readable(_halt), do: :ok
@@ -447,10 +501,14 @@ defmodule Malachi.Storage.ElixirStore do
   after its end. That is the test, and it is bounded: it looks at one window past the damage rather
   than scanning the rest of the segment.
 
-  It has one known way to be wrong, and it is deliberate: a record whose value legitimately ends in
-  NUL bytes, sitting in the last frame of a segment, rotted, would be read as torn and dropped
-  rather than reported. It is pinned by a test that names it. The trade is that the alternative,
-  calling every interrupted flush corruption, would have every unclean restart report damage.
+  The signature is not enough on its own, because some rot carries it too: a last entry with no
+  headers ends in the four zeros of its header count, and a rotted length runs the scan out of bytes.
+  So recovery checks a torn tail for proof that its frame was written whole before it discards it,
+  and keeps it as rot when there is any (`Malachi.Storage.TailProof`, which lists the rules and what
+  they cannot tell). What stays out of reach is deliberate: a last frame whose written bytes end in
+  zeros beyond its last four, rotted, is still read as torn and dropped rather than reported. It is
+  pinned by a test that names it. The trade is that the alternative, calling every interrupted flush
+  corruption, would have every unclean restart report damage.
   """
   @spec classify_tail(:eof | :blank | {:error, atom()}, map()) :: tail_classification()
   def classify_tail(:eof, %{trailing_bytes: 0}), do: :clean
@@ -538,8 +596,74 @@ defmodule Malachi.Storage.ElixirStore do
     window = min(@tail_window_bytes, trailing_bytes)
 
     case :file.pread(file_descriptor, valid_bytes, window) do
-      {:ok, chunk} -> {:ok, shape_of(chunk, trailing_bytes)}
+      {:ok, chunk} -> widen(file_descriptor, valid_bytes, file_size, chunk, shape_of(chunk, trailing_bytes))
       :eof -> {:ok, shape_of(<<>>, trailing_bytes)}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # A window with no zeros in it, opening a frame that claims more than the window, says nothing about
+  # where the write stopped: a frame larger than the window is ordinary in a batch segment. So the zeros
+  # are looked for up to the end the frame declares, when that end is inside the file, and the shape is
+  # taken from where they start. That is what lets a write interrupted past the window still read as
+  # torn, and it is what the discard zeroes up to: stopping at the window would leave the rest of the
+  # torn frame past the write position, where smaller appends would not cover it.
+  defp widen(file_descriptor, valid_bytes, file_size, chunk, %{written_bytes: written} = shape)
+       when written == byte_size(chunk) and written > 0 and shape.trailing_bytes > written do
+    claimed = claimed_frame_size(chunk, written)
+    frame_end = valid_bytes + claimed
+
+    with true <- claimed > written and frame_end <= file_size,
+         {:ok, last_written} <- last_written(file_descriptor, valid_bytes + written, frame_end),
+         true <- last_written < frame_end,
+         {:ok, blank_after?} <- blank_window_at(file_descriptor, frame_end, file_size) do
+      written = last_written - valid_bytes
+
+      {:ok,
+       %{
+         shape
+         | written_bytes: written,
+           blank_tail_bytes: if(blank_after?, do: shape.trailing_bytes - written, else: 0),
+           zeros_start_inside_frame?: true,
+           zeros_reach_the_end?: blank_after?
+       }}
+    else
+      {:error, _reason} = error -> error
+      _whole_or_beyond_the_file -> {:ok, shape}
+    end
+  end
+
+  defp widen(_file_descriptor, _valid_bytes, _file_size, _chunk, shape), do: {:ok, shape}
+
+  # Where the last written byte in `[from, to)` ends, searching back from `to` a window at a time, or
+  # `from` when the whole range is zeros.
+  defp last_written(_file_descriptor, from, to) when to <= from, do: {:ok, from}
+
+  defp last_written(file_descriptor, from, to) do
+    start = max(from, to - @tail_window_bytes)
+
+    case :file.pread(file_descriptor, start, to - start) do
+      {:ok, chunk} ->
+        case non_zero_prefix(chunk) do
+          0 -> last_written(file_descriptor, from, start)
+          length -> {:ok, start + length}
+        end
+
+      :eof ->
+        {:ok, from}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  # Whether the window at `position` is unwritten, the same bounded look `shape_of/2` takes.
+  defp blank_window_at(_file_descriptor, position, file_size) when position >= file_size, do: {:ok, true}
+
+  defp blank_window_at(file_descriptor, position, file_size) do
+    case :file.pread(file_descriptor, position, min(@tail_window_bytes, file_size - position)) do
+      {:ok, chunk} -> {:ok, all_zero?(chunk)}
+      :eof -> {:ok, true}
       {:error, _reason} = error -> error
     end
   end
@@ -711,14 +835,23 @@ defmodule Malachi.Storage.ElixirStore do
   defp verify_open(segment, path, file_descriptor, opts, preallocated?) do
     case file_format(file_descriptor, opts) do
       {:ok, format} ->
-        {scanned, valid_bytes, halt} = check_scan(file_descriptor, format, segment.base_offset)
+        # Damage the file holds beyond what is declared makes the holes moot: the scan then stops at the first
+        # damaged frame, declared or not, and reports it.
+        holes =
+          case file_holes(segment, path, file_descriptor, format, opts) do
+            {:ok, holes} -> holes
+            {:error, _undeclared_or_unreadable} -> []
+          end
+
+        {scanned, valid_bytes, halt} = check_scan(file_descriptor, format, segment.base_offset, holes)
 
         # Frames first: with the segment itself damaged the sidecar's verdict is moot, and
         # rebuilding an index over damaged frames would only bake the damage in.
         with {:ok, counts} <- verdict(file_descriptor, path, scanned, valid_bytes, halt, preallocated?),
-             counts = Map.put(counts, :format, format),
-             {:ok, counts} <- verify_index(segment, format, file_descriptor, valid_bytes, counts) do
-          verify_manifest(segment, counts)
+             counts = Map.merge(counts, %{format: format, holes: holes}),
+             {:ok, counts} <- verify_index(segment, format, file_descriptor, valid_bytes, counts),
+             {:ok, counts} <- verify_manifest(segment, counts) do
+          {:ok, reported(counts)}
         end
 
       {:error, {:format_mismatch, _found, _requested} = reason} ->
@@ -728,6 +861,10 @@ defmodule Malachi.Storage.ElixirStore do
         unreadable(path, reason)
     end
   end
+
+  # What `verify/3` answers: the scan's counts, and the holes it walked across when there were any.
+  defp reported(%{holes: []} = counts), do: Map.drop(counts, [:holes, :file_size])
+  defp reported(counts), do: Map.delete(counts, :file_size)
 
   # A segment that cannot be opened or measured is reported the way a frame that cannot be read already
   # is: damage at byte 0 carrying the POSIX reason, because to a scrub a copy nobody can read is damaged.
@@ -789,7 +926,7 @@ defmodule Malachi.Storage.ElixirStore do
 
     case Manifest.read(manifest_path) do
       {:ok, manifest} ->
-        if manifest == manifest_of(counts),
+        if manifest == manifest_of(segment, counts),
           do: {:ok, counts},
           else: {:error, manifest_damage(manifest_path, counts, :mismatch)}
 
@@ -801,7 +938,21 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
-  defp manifest_of(counts) do
+  # The manifest a scan's `counts` describe: version 1 for a file that declares no hole, and version 2, naming the
+  # file and recording its whole size, for one that does (`Malachi.Log.Manifest`).
+  defp manifest_of(segment, %{holes: [_ | _] = holes} = counts) do
+    %Manifest{} = without_holes = manifest_of(segment, %{counts | holes: []})
+
+    %{
+      without_holes
+      | stored_bytes: counts.file_size,
+        holes: holes,
+        segment: Path.basename(segment.directory),
+        base_offset: segment.base_offset
+    }
+  end
+
+  defp manifest_of(_segment, counts) do
     %Manifest{
       format: counts.format,
       record_count: counts.records,
@@ -870,7 +1021,9 @@ defmodule Malachi.Storage.ElixirStore do
   defp verdict(file_descriptor, path, scanned, valid_bytes, halt, preallocated?) do
     with {:ok, %{size: file_size}} <- File.stat(path),
          {:ok, shape} <- tail_shape(file_descriptor, valid_bytes, file_size) do
-      classified_verdict(classify_tail(halt, shape), path, scanned, valid_bytes, halt, shape, preallocated?)
+      with {:ok, counts} <-
+             classified_verdict(classify_tail(halt, shape), path, scanned, valid_bytes, halt, shape, preallocated?),
+           do: {:ok, Map.put(counts, :file_size, file_size)}
     else
       {:error, reason} -> unreadable(path, reason)
     end
@@ -900,15 +1053,11 @@ defmodule Malachi.Storage.ElixirStore do
   # The verification scan: `walk/5` with an accumulator that only totals the summaries, which verify the
   # checksum without building a record (`Malachi.Log.Frames.summarize_one/2`). A scrub walks whole segments
   # only to confirm their checksums and count what they hold.
-  defp check_scan(file_descriptor, format, base_offset) do
-    {valid_bytes, scanned, halt} =
-      walk(
-        file_descriptor,
-        format,
-        base_offset,
-        fn summary, _position, totals -> total(totals, summary) end,
-        empty_totals()
-      )
+  defp check_scan(file_descriptor, format, base_offset, holes) do
+    on_frame = fn summary, _position, totals -> total(totals, summary) end
+
+    {valid_bytes, scanned, halt, _end_offset} =
+      walk_over(file_descriptor, {format, on_frame}, base_offset, 0, empty_totals(), holes)
 
     # Unlike recovery, a scrub reports a copy it cannot read as damage, carrying the POSIX reason: to the
     # scrub a copy nobody can read IS damaged, and the replication server is not the one asking.
@@ -938,15 +1087,19 @@ defmodule Malachi.Storage.ElixirStore do
 
       with {:ok, file_descriptor} <- :file.open(path, [:read, :raw, :binary]) do
         try do
-          with {:ok, format} <- file_format(file_descriptor, opts) do
-            {scanned, valid_bytes, entries, halt} =
-              scan_segment(file_descriptor, format, segment.base_offset, index_interval)
+          with {:ok, format} <- file_format(file_descriptor, opts),
+               {:ok, holes} <- file_holes(segment, path, file_descriptor, format, opts) do
+            {scanned, valid_bytes, entries, halt, _end_offset} =
+              scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes)
 
             # A scan cut short by a read error only indexed what it reached, and writing that would replace
-            # the sidecar with a partial one while reporting success.
+            # the sidecar with a partial one while reporting success. A file that holds damage nothing declares
+            # is not rewritten either: a manifest from that scan would describe the frames before the damage
+            # as the whole file, and replace one that declared the rest.
             with :ok <- readable(halt),
+                 {:ok, counts} <- verdict(file_descriptor, path, scanned, valid_bytes, halt, false),
                  :ok <- write_index(Segment.index_path(segment), entries) do
-              rebuild_manifest(segment, format, scanned, valid_bytes)
+              rebuild_manifest(segment, Map.merge(counts, %{format: format, holes: holes}))
             end
           end
         after
@@ -960,18 +1113,254 @@ defmodule Malachi.Storage.ElixirStore do
 
   # The manifest is rewritten from the same scan when the segment has one to replace, or carries its seal
   # marker: both say the file is sealed, which is the only kind a manifest describes.
-  defp rebuild_manifest(segment, format, scanned, valid_bytes) do
+  defp rebuild_manifest(segment, counts) do
     path = manifest_path(segment)
 
-    if File.exists?(path) or File.exists?(Segment.seal_marker_path(segment)) do
-      Manifest.write(
-        path,
-        manifest_of(Map.merge(scanned, %{format: format, bytes: valid_bytes}))
-      )
-    else
-      :ok
+    if File.exists?(path) or File.exists?(Segment.seal_marker_path(segment)),
+      do: Manifest.write(path, manifest_of(segment, counts)),
+      else: :ok
+  end
+
+  # The holes a file is scanned across, with where reading resumes past each. Those the caller declares in
+  # `:lost`, the stretches the segment's seal declared (`Malachi.Metadata.lost/1`), come first: they are matched
+  # against the damage the file holds (`matched_holes/5`). A caller with none, which never knows the control
+  # plane's (`Malachi.Log.rebuild_index/2` from a directory), gets the holes the file's own manifest declares
+  # (`declared_holes/2`), and a file with neither declares nothing.
+  defp file_holes(segment, path, file_descriptor, format, opts) do
+    case clip_holes(Keyword.get(opts, :lost, []), segment.base_offset, Keyword.get(opts, :end_limit)) do
+      [] -> {:ok, declared_holes(segment, path)}
+      declared -> matched_holes(segment, path, file_descriptor, format, {declared, Keyword.get(opts, :end_limit)})
     end
   end
+
+  # The part of each stretch of `lost` that falls in this file: from its base offset up to `end_limit`, the next
+  # file's, when there is one.
+  defp clip_holes(lost, base_offset, end_limit) do
+    for {from, count, bound} <- lost,
+        first = max(from, base_offset),
+        last = if(end_limit, do: min(from + count, end_limit), else: from + count),
+        last > first,
+        do: {first, last - first, bound}
+  end
+
+  # The declared stretches with where reading resumes past each, when every damaged frame the file holds lies
+  # inside one of them and each that covers any starts and ends where the damage it covers does (a stretch joined
+  # from two (`Malachi.Log.Holes.coalesce/2`) covers the readable frames between them too, and resumes past the last).
+  # A stretch none of whose offsets are in the file is dropped (`match_stretch/3`).
+  # `{:error, :undeclared_damage}` otherwise: the file changed since its seal declared what it lost.
+  defp matched_holes(segment, path, file_descriptor, format, {declared, end_limit}) do
+    with {:ok, %{size: file_size}} <- File.stat(path),
+         scan = %{file_descriptor: file_descriptor, format: format, file_size: file_size, limit: end_limit},
+         {:ok, end_offset, _totals, measured} <- measure_from(scan, segment.base_offset, 0, empty_totals(), []) do
+      measured = Enum.reverse(measured)
+      matched = Enum.map(declared, &match_stretch(&1, measured, end_offset))
+      covered = Enum.count(measured, fn hole -> Enum.any?(declared, &inside?(hole, &1)) end)
+
+      if Enum.all?(matched, & &1) and covered == length(measured),
+        do: {:ok, Enum.reject(matched, &(&1 == :absent))},
+        else: {:error, :undeclared_damage}
+    end
+  end
+
+  # One declared stretch against what the file holds: the hole to read across, `:absent` when none of its offsets
+  # is in the file, or nil when it does not match. A file that ends cleanly below the next file's base holds a gap
+  # there (`clean_end/4`), offsets in no file, as does everything past where the last file ends: a copy that
+  # stepped over a hole starts its next file past it, and one whose last stretch was lost ends where it starts.
+  # Those are declared, with nothing to read across. A stretch over readable frames is not absent, and does not
+  # match.
+  defp match_stretch({from, count, bound} = stretch, measured, end_offset) do
+    {gaps, damaged} = Enum.split_with(measured, &Map.get(&1, :gap, false))
+
+    case Enum.filter(damaged, &inside?(&1, stretch)) do
+      [%{from: ^from} | _] = inside -> resumed(List.last(inside), from, count, bound)
+      [_starts_inside | _] -> nil
+      [] -> if from >= end_offset or Enum.any?(gaps, &covers?(&1, stretch)), do: :absent
+    end
+  end
+
+  defp covers?(%{from: gap_from, count: gap_count}, {from, count, _bound}),
+    do: gap_from <= from and gap_from + gap_count >= from + count
+
+  defp resumed(%{from: last_from, count: last_count, resume: resume}, from, count, bound)
+       when last_from + last_count == from + count,
+       do: {from, count, bound, resume}
+
+  defp resumed(_last, _from, _count, _bound), do: nil
+
+  defp inside?(%{from: from, count: count}, {start, length, _bound}),
+    do: from >= start and from + count <= start + length
+
+  @typedoc """
+  A stretch of offsets `measure/3` found no readable frame for: from `from`, `count` offsets, `bound` saying
+  whether the count is exact or a ceiling (`Malachi.Log.Holes`), and `resume`, the byte position the next
+  readable frame starts at (the file's size when nothing readable follows).
+  """
+  @type measured_hole :: %{
+          from: non_neg_integer(),
+          count: pos_integer(),
+          bound: Malachi.Log.Holes.bound(),
+          resume: non_neg_integer()
+        }
+
+  @typedoc "What `measure/3` found in one file: its frames' totals, where it ends, and what it lost."
+  @type measurement :: %{
+          format: Frames.format(),
+          base_offset: non_neg_integer(),
+          end_offset: non_neg_integer(),
+          stored_bytes: non_neg_integer(),
+          records: non_neg_integer(),
+          logical_bytes: non_neg_integer(),
+          logical_hash: non_neg_integer(),
+          holes: [measured_hole()]
+        }
+
+  @doc """
+  Reads a damaged file through to its end, read-only, and answers every offset it ever assigned: the frames
+  it can read, and the stretches it cannot (`t:measured_hole/0`).
+
+  The scan is the one every other scan runs (`walk/5`). Where it stops at a damaged frame, it jumps to where
+  that frame ends (`Malachi.Storage.TailProof.reach/4`) and resumes only if a valid frame starting there
+  carries the offsets that follow (`Malachi.Storage.TailProof.landing/5`). It never searches the bytes for a
+  frame: every position it resumes at comes from a length the broker wrote or one the CRC proves, so what a
+  producer wrote cannot choose it. Each damaged frame jumped over is a hole of exact size, and every frame
+  reached that way is readable. The scan ends in one of three ways:
+
+    * it reaches the end of the data cleanly (the end of the file, or unwritten space up to it): the end is
+      exact;
+    * the last frame is damaged and the extent it reaches is the end of the data: its offsets are counted
+      from its bytes alone, as a ceiling;
+    * a jump fails: everything from the last valid frame to the file's physical end is lost, counted from
+      those bytes as a ceiling.
+
+  A ceiling is as many offsets as the smallest frame of the format could fit in the bytes
+  (`Malachi.Log.Record.min_frame_size/0`, and for a batch `Malachi.Log.BatchFrame.min_frame_size/0` times
+  `Malachi.Log.BatchFrame.max_count/0`), so no offset written there is above it. With `:end_limit`, the base
+  offset of the file that follows this one in the same log, the end is known exactly and every lost stretch
+  that runs to it is exact, including one past a tail that reads as clean.
+
+  Not damage, and refused rather than measured: a frame of a newer format, whose CRC verifies and whose
+  version, attributes or codec this release does not know (`{:error, {:newer_format, reason}}`), and a
+  read the device fails (`{:error, posix}`). A missing file is `{:error, :enoent}`.
+  """
+  @impl true
+  @spec measure(Path.t(), term(), keyword()) :: {:ok, measurement()} | {:error, term()}
+  def measure(directory, segment_id, opts \\ []) do
+    segment = Segment.new(segment_id, directory, opts)
+    path = Segment.path(segment)
+
+    with {:ok, file_descriptor} <- :file.open(path, [:read, :raw, :binary]) do
+      try do
+        with {:ok, format} <- file_format(file_descriptor, opts),
+             {:ok, %{size: file_size}} <- File.stat(path) do
+          format = format || :record
+
+          scan = %{
+            file_descriptor: file_descriptor,
+            format: format,
+            file_size: file_size,
+            limit: Keyword.get(opts, :end_limit)
+          }
+
+          with {:ok, end_offset, totals, holes} <- measure_from(scan, segment.base_offset, 0, empty_totals(), []) do
+            {:ok,
+             %{
+               format: format,
+               base_offset: segment.base_offset,
+               end_offset: end_offset,
+               stored_bytes: file_size,
+               records: totals.records,
+               logical_bytes: totals.logical_bytes,
+               logical_hash: totals.logical_hash,
+               holes: Enum.reverse(holes)
+             }}
+          end
+        end
+      after
+        :file.close(file_descriptor)
+      end
+    end
+  end
+
+  defp measure_from(scan, expected, position, totals, holes) do
+    on_frame = fn summary, _position, {totals, _next} ->
+      {total(totals, summary), summary.base_offset + summary.count}
+    end
+
+    {valid_bytes, {totals, next}, halt} =
+      do_walk(scan.file_descriptor, {scan.format, on_frame}, expected, position, <<>>, {totals, expected})
+
+    case halt do
+      {:read_error, reason} -> {:error, reason}
+      {:error, reason} when reason in [:unknown_version, :bad_attributes] -> {:error, {:newer_format, reason}}
+      {:error, {:unknown_codec, _code} = reason} -> {:error, {:newer_format, reason}}
+      :blank -> clean_end(scan, next, totals, holes)
+      :eof when valid_bytes == scan.file_size -> clean_end(scan, next, totals, holes)
+      _damaged -> resync(scan, next, valid_bytes, totals, holes)
+    end
+  end
+
+  # A tail that reads as clean ends the file exactly, unless the next file of the log starts above it: the
+  # offsets in between were assigned here, and nothing that holds them is left to read.
+  defp clean_end(%{limit: limit} = scan, next, totals, holes) when is_integer(limit) and limit > next,
+    do: {:ok, limit, totals, [Map.put(hole(next, limit - next, :exact, scan.file_size), :gap, true) | holes]}
+
+  defp clean_end(_scan, next, totals, holes), do: {:ok, next, totals, holes}
+
+  defp resync(scan, expected, position, totals, holes) do
+    case TailProof.reach(scan.file_descriptor, scan.format, position, scan.file_size) do
+      {_proven_or_declared, extent} -> land(scan, expected, position, extent, totals, holes)
+      :none -> lost_tail(scan, expected, scan.file_size - position, totals, holes)
+    end
+  end
+
+  defp land(scan, expected, position, extent, totals, holes) do
+    target = position + extent
+
+    with {:ok, false} <- past_the_data?(scan, target),
+         {:ok, next} <- TailProof.landing(scan.file_descriptor, scan.format, target, expected, scan.file_size) do
+      measure_from(scan, next, target, totals, [hole(expected, next - expected, :exact, target) | holes])
+    else
+      {:ok, true} -> lost_tail(scan, expected, extent, totals, holes)
+      {:error, _reason} = error -> error
+      :none -> lost_tail(scan, expected, scan.file_size - position, totals, holes)
+    end
+  end
+
+  defp past_the_data?(%{file_size: file_size}, target) when target >= file_size, do: {:ok, true}
+
+  defp past_the_data?(scan, target) do
+    case blank_from(scan.file_descriptor, target) do
+      :blank -> {:ok, true}
+      :written -> {:ok, false}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # The offsets `bytes` of unreadable data can have held, from `expected` on: exactly up to the next file of
+  # the log when there is one, or the ceiling the smallest frame gives.
+  defp lost_tail(%{limit: limit} = scan, expected, _bytes, totals, holes) when is_integer(limit) do
+    if limit > expected,
+      do: {:ok, limit, totals, [hole(expected, limit - expected, :exact, scan.file_size) | holes]},
+      else: {:ok, expected, totals, holes}
+  end
+
+  defp lost_tail(scan, expected, bytes, totals, holes) do
+    count = ceiling(scan.format, bytes)
+    {:ok, expected + count, totals, [hole(expected, count, :upper_bound, scan.file_size) | holes]}
+  end
+
+  @doc """
+  The most offsets `bytes` of `format` frames can hold: as many of the smallest frame as fit, rounded up, and
+  for a batch each of those holding the most records a frame can. Never 0, so a stretch of damage always
+  declares something lost.
+  """
+  @spec ceiling(Frames.format(), non_neg_integer()) :: pos_integer()
+  def ceiling(:record, bytes), do: max(1, ceil_div(bytes, Record.min_frame_size()))
+  def ceiling(:batch, bytes), do: max(1, ceil_div(bytes, BatchFrame.min_frame_size())) * BatchFrame.max_count()
+
+  defp ceil_div(numerator, denominator), do: div(numerator + denominator - 1, denominator)
+
+  defp hole(from, count, bound, resume), do: %{from: from, count: count, bound: bound, resume: resume}
 
   @impl true
   def open_read(directory, segment_id, opts) do
@@ -1000,7 +1389,8 @@ defmodule Malachi.Storage.ElixirStore do
            next_offset: segment.base_offset + record_count,
            index: index,
            index_interval: index_interval,
-           last_indexed_position: last_indexed_position(index, index_interval)
+           last_indexed_position: last_indexed_position(index, index_interval),
+           holes: declared_holes(segment, path)
          }}
       end
     else
@@ -1484,11 +1874,63 @@ defmodule Malachi.Storage.ElixirStore do
 
   # --- reading ---
 
-  defp do_read(store, target_offset, max_records) do
+  defp do_read(%__MODULE__{holes: []} = store, target_offset, max_records) do
     case floor_position(store.index, target_offset) do
       0 -> collect(store, target_offset, max_records, 0, <<>>, [])
       start_position -> read_from_hint(store, target_offset, max_records, start_position)
     end
+  end
+
+  # A file with declared holes is read one readable stretch at a time: from where the stretch holding
+  # `target_offset` starts (the file's start, or where the hole before it resumes), up to the next hole, whose
+  # damaged frame is never decoded. A target inside a hole reads from the first offset past it, since nothing
+  # in the hole can be served; the caller learns of the hole from the segment's metadata, not from this page.
+  defp do_read(%__MODULE__{} = store, target_offset, max_records) do
+    {target_offset, region_start, stop} = readable_region(store.holes, store.segment.base_offset, target_offset)
+
+    if target_offset >= Segment.end_offset(store.segment) do
+      []
+    else
+      # The index is a hint inside the stretch only: an entry before its start would lead into the hole.
+      start_position =
+        case floor_entry(store.index, target_offset) do
+          {indexed_offset, position} when is_integer(indexed_offset) and indexed_offset >= region_start.offset ->
+            position
+
+          _before_the_stretch ->
+            region_start.position
+        end
+
+      case collect(store, target_offset, max_records, start_position, stop) do
+        [%Record{offset: offset} | _rest] = records when offset <= target_offset ->
+          records
+
+        {:error, _reason} = error ->
+          error
+
+        # The same check as `read_from_hint/4`, redone from the start of the stretch.
+        _empty_or_past_the_target when start_position != region_start.position ->
+          collect(store, target_offset, max_records, region_start.position, stop)
+
+        answer ->
+          answer
+      end
+    end
+  end
+
+  defp collect(store, target_offset, max_records, position, stop),
+    do: collect(store, target_offset, max_records, position, <<>>, [], stop)
+
+  # Where the readable stretch holding `target_offset` starts and the offset its next hole starts at (`nil` when
+  # none follows), with the target moved past a hole it falls in.
+  defp readable_region(holes, base_offset, target_offset) do
+    Enum.reduce_while(holes, {target_offset, %{offset: base_offset, position: 0}, nil}, fn
+      {from, count, _bound, resume}, {target, _start, nil} when target >= from ->
+        {:cont, {max(target, from + count), %{offset: from + count, position: resume}, nil}}
+
+      {from, _count, _bound, _resume}, {target, start, nil} ->
+        {:halt, {target, start, from}}
+    end)
   end
 
   # The sparse index is a HINT, and it comes from a sidecar file with no checksum of its own, so a
@@ -1521,24 +1963,36 @@ defmodule Malachi.Storage.ElixirStore do
   # The index is a hint here too, for the reason above: damage or a gap met from where it led is looked at again
   # from the start of the segment before it is reported. The frame it leads to must start at the offset it claims,
   # because a batch frame's base offset is outside its CRC. A device that cannot be read is answered as it is.
+  # Read one readable stretch at a time, as `do_read/3` reads records: from where the stretch holding `offset`
+  # starts, never past the next declared hole, whose damaged frame is never handed out. An offset inside a hole is
+  # `{:offset_gap, offset, past_it}`, the answer for a run that does not start where it was asked to: no frame starts
+  # there that a copy could follow, and nothing is wrong with the copy, so the caller is not told it failed.
   defp do_read_frames(store, offset, to_offset, max_bytes) do
-    base = store.segment.base_offset
+    {target, region_start, stop} = readable_region(store.holes, store.segment.base_offset, offset)
+    to_offset = if stop, do: min(to_offset, stop), else: to_offset
 
     from = fn position, expected, window ->
       with {:ok, position} <- seek_frame(store, position, expected, offset, window),
            do: frames_at(store, position, offset, to_offset, max_bytes)
     end
 
-    case floor_entry(store.index, offset) do
-      {_offset, 0} ->
-        from.(0, base, @read_window_bytes)
+    from_region = fn -> from.(region_start.position, region_start.offset, @read_window_bytes) end
 
-      # A frame with no entry of its own starts less than one interval after the entry before it.
-      {indexed_offset, position} ->
-        case from.(position, indexed_offset, store.index_interval) do
-          {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from.(0, base, @read_window_bytes)
-          answer -> answer
-        end
+    if target != offset do
+      {:error, {:offset_gap, offset, target}}
+    else
+      case floor_entry(store.index, offset) do
+        # A frame with no entry of its own starts less than one interval after the entry before it. An entry before
+        # the stretch would lead into the hole, so the stretch is walked from its start instead.
+        {indexed_offset, position} when indexed_offset >= region_start.offset and position != region_start.position ->
+          case from.(position, indexed_offset, store.index_interval) do
+            {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from_region.()
+            answer -> answer
+          end
+
+        _stretch_start ->
+          from_region.()
+      end
     end
   end
 
@@ -1639,7 +2093,7 @@ defmodule Malachi.Storage.ElixirStore do
 
   # `remaining_records` is a decreasing counter so we never call `length/1` per record
   # (which would make a large read O(max_records^2)).
-  defp collect(store, target_offset, remaining_records, position, leftover_bytes, collected) do
+  defp collect(store, target_offset, remaining_records, position, leftover_bytes, collected, stop \\ nil) do
     cond do
       remaining_records <= 0 ->
         Enum.reverse(collected)
@@ -1660,14 +2114,40 @@ defmodule Malachi.Storage.ElixirStore do
           {:ok, chunk} ->
             buffer = leftover_bytes <> chunk
             {records, consumed_bytes} = Frames.decode_all(store.format, buffer)
+            {records, at_stop?} = before_stop(records, stop)
 
             {collected, remaining_records} = take_matching(records, target_offset, remaining_records, collected)
 
             unconsumed_bytes = binary_part(buffer, consumed_bytes, byte_size(buffer) - consumed_bytes)
 
-            collect(store, target_offset, remaining_records, position + byte_size(chunk), unconsumed_bytes, collected)
+            if at_stop?,
+              do: Enum.reverse(collected),
+              else:
+                collect(
+                  store,
+                  target_offset,
+                  remaining_records,
+                  position + byte_size(chunk),
+                  unconsumed_bytes,
+                  collected,
+                  stop
+                )
         end
     end
+  end
+
+  # The records below `stop`, the offset the next declared hole starts at, and whether the read reached it. The
+  # frame there is damaged and is never served, even when it decodes: a batch frame whose base offset rotted
+  # does, its offset being outside the CRC.
+  defp before_stop(records, nil), do: {records, false}
+
+  defp before_stop(records, stop) do
+    kept = Enum.take_while(records, &(&1.offset < stop))
+
+    reached? =
+      length(kept) < length(records) or match?(%Record{offset: offset} when offset + 1 >= stop, List.last(kept))
+
+    {kept, reached?}
   end
 
   # Prepends records with offset >= target_offset to `collected`, decrementing the
@@ -1741,7 +2221,7 @@ defmodule Malachi.Storage.ElixirStore do
   # last two are kept apart because they mean different things: a bad frame is a finding about the bytes,
   # which recovery classifies, while a failed read says nothing about them and recovery answers it as a
   # storage failure. Never loads the whole file.
-  defp scan_segment(file_descriptor, format, base_offset, index_interval) do
+  defp scan_segment(file_descriptor, format, base_offset, index_interval, holes) do
     on_frame = fn summary, position, {totals, entries, last_indexed_position} ->
       if position - last_indexed_position >= index_interval do
         {total(totals, summary), [{summary.base_offset, position} | entries], position}
@@ -1751,10 +2231,41 @@ defmodule Malachi.Storage.ElixirStore do
     end
 
     # Start "behind" by one interval so the segment's first frame is always indexed.
-    {valid_bytes, {totals, entries, _last_indexed_position}, halt} =
-      walk(file_descriptor, format, base_offset, on_frame, {empty_totals(), [], -index_interval})
+    {valid_bytes, {totals, entries, _last_indexed_position}, halt, end_offset} =
+      walk_over(file_descriptor, {format, on_frame}, base_offset, 0, {empty_totals(), [], -index_interval}, holes)
 
-    {totals, valid_bytes, Enum.reverse(entries), halt}
+    {totals, valid_bytes, Enum.reverse(entries), halt, end_offset}
+  end
+
+  # `do_walk/6` across the holes a sealed file declares (`declared_holes/2`), answering where it stopped as
+  # `do_walk/6` does and the offset it stopped at. Where the walk stops at exactly the offset a hole starts at, it
+  # goes on from the byte position the hole names, at the offset past it; a hole that resumes at the end of the
+  # file ends the walk there, cleanly. Damage anywhere else stops it as it stops any walk, and so does a device
+  # that cannot be read, wherever.
+  defp walk_over(file_descriptor, {format, on_frame}, expected, position, accumulator, holes) do
+    tracked = fn summary, at, {inner, _next} -> {on_frame.(summary, at, inner), summary.base_offset + summary.count} end
+
+    {valid_bytes, {accumulator, next}, halt} =
+      do_walk(file_descriptor, {format, tracked}, expected, position, <<>>, {accumulator, expected})
+
+    case {halt, holes} do
+      {{:read_error, _reason}, _holes} ->
+        {valid_bytes, accumulator, halt, next}
+
+      {_halt, [{^next, count, _bound, resume} | rest]} ->
+        resume_after_hole(file_descriptor, {format, on_frame}, next + count, resume, accumulator, rest)
+
+      _no_hole_here ->
+        {valid_bytes, accumulator, halt, next}
+    end
+  end
+
+  defp resume_after_hole(file_descriptor, scan, next, resume, accumulator, holes) do
+    case :file.position(file_descriptor, :eof) do
+      {:ok, ^resume} -> {resume, accumulator, :eof, next}
+      {:ok, _size} -> walk_over(file_descriptor, scan, next, resume, accumulator, holes)
+      {:error, reason} -> {resume, accumulator, {:read_error, reason}, next}
+    end
   end
 
   # The one loop both scans run. It reads the file in bounded windows, hands every complete frame to
@@ -1785,11 +2296,9 @@ defmodule Malachi.Storage.ElixirStore do
         {valid_bytes, accumulator, {:error, :bad_offset}}
 
       :incomplete ->
-        case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
-          {:ok, chunk} -> do_walk(file_descriptor, scan, expected, valid_bytes, carry <> chunk, accumulator)
-          :eof -> {valid_bytes, accumulator, :eof}
-          {:error, reason} -> {valid_bytes, accumulator, {:read_error, reason}}
-        end
+        if beyond_the_file?(file_descriptor, valid_bytes, carry),
+          do: {valid_bytes, accumulator, :eof},
+          else: read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator)
 
       # Unwritten preallocated space, but only if it stays unwritten. A zero frame header with data
       # behind it is damage wearing the shape of empty room, and believing it would end the scan
@@ -1803,6 +2312,25 @@ defmodule Malachi.Storage.ElixirStore do
 
       {:error, reason} ->
         {valid_bytes, accumulator, {:error, reason}}
+    end
+  end
+
+  # A frame that claims more than one more window, checked against the file before any of it is read:
+  # a length that rotted can claim gigabytes, and gathering windows up to the end of the file to learn
+  # that it ends there held the whole file in the loop that recovers it. The answer is the one the
+  # reads would have reached, the file ending inside the frame.
+  defp beyond_the_file?(file_descriptor, valid_bytes, carry) do
+    claimed = Frames.claimed_size(carry)
+
+    claimed > byte_size(carry) + @read_window_bytes and
+      :file.pread(file_descriptor, valid_bytes + claimed - 1, 1) == :eof
+  end
+
+  defp read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator) do
+    case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
+      {:ok, chunk} -> do_walk(file_descriptor, scan, expected, valid_bytes, carry <> chunk, accumulator)
+      :eof -> {valid_bytes, accumulator, :eof}
+      {:error, reason} -> {valid_bytes, accumulator, {:read_error, reason}}
     end
   end
 

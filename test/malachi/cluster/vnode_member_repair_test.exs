@@ -34,6 +34,10 @@ defmodule Malachi.Cluster.VnodeMemberRepairTest do
     end
   end
 
+  # `capture_log` holds every process's lines and the module is async, so an assertion only ever matches text that
+  # names this test's own vnode, node or reason: a line from another test can never satisfy it, or break a refute.
+  defp unique(prefix), do: :"#{prefix}_#{System.unique_integer([:positive])}"
+
   defp tick(worker) do
     send(worker, :tick)
     :sys.get_state(worker)
@@ -58,15 +62,18 @@ defmodule Malachi.Cluster.VnodeMemberRepairTest do
   end
 
   test "each repaired member is logged, every time" do
-    worker = start(repair_fun: answering([{:ok, %{repaired: [{:vn_0, :c@h}], failed: []}}]))
+    {vnode, node} = {unique(:vn), unique(:c)}
+    worker = start(repair_fun: answering([{:ok, %{repaired: [{vnode, node}], failed: []}}]))
+    line = "repaired the member of vnode #{inspect(vnode)} on node #{inspect(node)}"
 
-    log = capture_log(fn -> VnodeMemberRepair.repair_now(worker) end)
-    assert log =~ "repaired the member of vnode :vn_0 on node :c@h"
-    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ "repaired the member"
+    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ line
+    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ line
   end
 
   test "a failure is warned about once per member and reason, again when its reason changes" do
-    failing = fn reason -> {:ok, %{repaired: [], failed: [{:vn_0, :c@h, reason}]}} end
+    {vnode, node} = {unique(:vn), unique(:c)}
+    failing = fn reason -> {:ok, %{repaired: [], failed: [{vnode, node, reason}]}} end
+    member = "could not repair the member of vnode #{inspect(vnode)} on node #{inspect(node)}"
 
     worker =
       start(
@@ -81,29 +88,32 @@ defmodule Malachi.Cluster.VnodeMemberRepairTest do
       )
 
     warn = fn -> capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) end
-    assert warn.() =~ "could not repair the member of vnode :vn_0 on node :c@h: :no_quorum"
-    refute warn.() =~ "could not repair"
-    assert warn.() =~ ":timeout"
-    refute warn.() =~ "could not repair"
+    assert warn.() =~ "#{member}: :no_quorum"
+    refute warn.() =~ member
+    assert warn.() =~ "#{member}: :timeout"
+    refute warn.() =~ member
     # cleared by the pass that had no failure, so it is news again
-    assert warn.() =~ ":timeout"
+    assert warn.() =~ "#{member}: :timeout"
   end
 
   test "a pass cut short by the lease logs what it did; not holding the lease logs nothing" do
-    lost = {:error, {:lost_lease, %{repaired: [{:vn_1, :d@h}], failed: []}}}
+    {vnode, node} = {unique(:vn), unique(:d)}
+    lost = {:error, {:lost_lease, %{repaired: [{vnode, node}], failed: []}}}
     worker = start(repair_fun: answering([lost, {:error, :not_leader}]))
 
-    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ "vnode :vn_1 on node :d@h"
-    # matched against this worker's own lines: the module is async, so a capture can hold other tests' logs
-    refute capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ ~r/repair|vnode/i
+    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ "vnode #{inspect(vnode)}"
+    refute capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ inspect(vnode)
   end
 
   test "a coordinator that is down skips the pass, warned about once, and the worker stays up" do
-    worker = start(repair_fun: fn -> exit(:noproc) end)
+    reason = {:noproc, unique(:coordinator)}
+    worker = start(repair_fun: fn -> exit(reason) end)
+    skipped = "skipped repairing the vnodes' members"
 
-    assert capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ "skipped repairing the vnodes' members"
-    assert VnodeMemberRepair.repair_now(worker) == {:error, {:coordinator_unavailable, :noproc}}
-    refute capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ "skipped"
+    log = capture_log(fn -> VnodeMemberRepair.repair_now(worker) end)
+    assert log =~ skipped and log =~ inspect(reason)
+    assert VnodeMemberRepair.repair_now(worker) == {:error, {:coordinator_unavailable, reason}}
+    refute capture_log(fn -> VnodeMemberRepair.repair_now(worker) end) =~ inspect(reason)
     assert Process.alive?(worker)
   end
 

@@ -46,14 +46,17 @@
 #                        boundary explains it: the values are gone.
 #
 # topology mode: queries the dashboard's /topic drill-down and prints one SEGMENT line per segment
-# with its range/seq (which name the on-disk directory), state, primary and replica set. The
+# with its range/seq (which name the on-disk directory), state, primary, replica set and, for a segment sealed
+# with a loss, the stretches it declared lost (lost=from:count:bound,...). The
 # storage-chaos harness uses it to pick a FOLLOWER copy to damage: primary damage is seal-on-failure
 # territory (a separate roadmap item), while follower copies must self-repair.
 #
 # Usage (run inside the cluster network or anywhere that reaches the hosts):
 #   mix run --no-start scripts/chaos_checker.exs produce  host1,host2,host3 topic duration_s acked_file
-#   mix run --no-start scripts/chaos_checker.exs verify   host1,host2,host3 topic acked_file
+#   mix run --no-start scripts/chaos_checker.exs verify   host1,host2,host3 topic acked_file [allow=<file>]
 #   mix run --no-start scripts/chaos_checker.exs topology host1,host2,host3 topic
+#   mix run --no-start scripts/chaos_checker.exs records  copy_dir out_file
+#   mix run --no-start scripts/chaos_checker.exs lost     records_file copy_dir from:count:bound,... lost_values_out
 #   mix run --no-start scripts/chaos_checker.exs copies   host1,host2,host3 topic attempts interval_ms \
 #     [segment=<dir>] node1=/path/to/its/log/root node2=... node3=...
 #   elixir --sname chaoschk --cookie <cookie> -S mix run --no-start scripts/chaos_checker.exs control-plane \
@@ -62,6 +65,11 @@
 # control-plane mode: reads every `ra` group on every node over Erlang distribution and compares the members of
 # each group at equal applied indexes, so a control plane whose replicas diverged fails even with every node
 # healthy. See `ChaosChecker.ControlPlane`.
+#
+# records and lost modes: the single-copy phase of the storage drill. `records` writes what a copy serves, one
+# `offset value` line each, read without writing to the copy; `lost` compares a copy with what `records` wrote
+# before its tail rotted, given the stretches its seal declared lost, and writes the values held inside them,
+# which `verify ... allow=<file>` then does not require. See `ChaosChecker.Lost`.
 #
 # copies mode: reads every copy of every <topic>-r<R>-s<S> segment directory under each node's log root
 # (the drill mounts the per-node data volumes read-only) and prints, per segment and per node, what the
@@ -608,6 +616,169 @@ defmodule ChaosChecker.Copies do
   defp short(md5), do: binary_part(md5, 0, @short_md5)
 end
 
+defmodule ChaosChecker.Lost do
+  @moduledoc """
+  What the only copy of a segment held before its tail rotted, against what it serves once the segment was sealed
+  with the rotted stretches declared lost.
+
+  With one copy nothing can bring a lost record back, so what is certified is that only the declared offsets are
+  gone: every offset the copy held outside the declared stretches is still there with the value it had, and nothing
+  inside a stretch is served. The values the copy held inside the stretches are the acknowledged writes a full read
+  of the topic may no longer find (`verify ... allow=<file>`).
+  """
+
+  alias Malachi.Log.SegmentFiles
+  alias Malachi.Storage.ElixirStore
+
+  @typedoc "A declared stretch: its first offset and how many offsets it covers."
+  @type stretch :: {non_neg_integer(), pos_integer()}
+
+  @typedoc "One record a copy serves: its offset and its value."
+  @type held :: {non_neg_integer(), binary()}
+
+  @doc """
+  Every record the copy in `dir` serves, in offset order, read without writing to it: the drill mounts the node's
+  volume read-only, and a recovery would trim or zero what it reads.
+  """
+  @spec records(Path.t()) :: {:ok, [held()]} | {:error, term()}
+  def records(dir) do
+    # `SegmentFiles.list/1` reads a path that is not a directory as a log with no files, which is right for a log
+    # and wrong for a copy the drill was told is there.
+    with {:ok, %{type: :directory}} <- File.stat(dir),
+         {:ok, bases} <- SegmentFiles.list(dir) do
+      bases
+      |> Enum.zip(Enum.drop(bases, 1) ++ [nil])
+      |> Enum.reduce_while({:ok, []}, fn {base, next}, {:ok, files} ->
+        case file_records(dir, base, next) do
+          {:ok, held} -> {:cont, {:ok, [held | files]}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+      |> case do
+        {:ok, files} -> {:ok, files |> Enum.reverse() |> Enum.concat()}
+        error -> error
+      end
+    else
+      {:ok, %{type: type}} -> {:error, {:not_a_directory, type}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # One file, up to where it ends (`ElixirStore.measure/3`, bounded by the next file's base), stepping over the
+  # holes its manifest declares as any read does.
+  defp file_records(dir, base, next) do
+    id = SegmentFiles.id(base)
+    limit = if next, do: [end_limit: next], else: []
+
+    with {:ok, %{end_offset: end_offset}} <- ElixirStore.measure(dir, id, [base_offset: base] ++ limit),
+         {:ok, handle} <- ElixirStore.open_read(dir, id, base_offset: base, record_count: end_offset - base) do
+      try do
+        read_from(handle, base, end_offset, [])
+      after
+        ElixirStore.close(handle)
+      end
+    end
+  end
+
+  defp read_from(_handle, offset, end_offset, held) when offset >= end_offset, do: {:ok, Enum.reverse(held)}
+
+  defp read_from(handle, offset, end_offset, held) do
+    case ElixirStore.read(handle, offset, 1_000) do
+      {:ok, [_ | _] = page} ->
+        held = Enum.reduce(page, held, &[{&1.offset, &1.value} | &2])
+        read_from(handle, List.last(page).offset + 1, end_offset, held)
+
+      {:ok, []} ->
+        {:ok, Enum.reverse(held)}
+
+      :eof ->
+        {:ok, Enum.reverse(held)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  `after_records` judged against `before`, given the declared stretches `lost`:
+
+    * `undeclared`: offsets `before` held, outside every stretch, that `after_records` lacks;
+    * `changed`: offsets both hold, with different values;
+    * `served`: offsets `after_records` serves inside a stretch;
+    * `lost_values`: the values `before` held inside the stretches.
+
+        iex> ChaosChecker.Lost.compare([{0, "a"}, {1, "b"}, {2, "c"}], [{0, "a"}, {2, "c"}], [{1, 1}])
+        %{undeclared: [], changed: [], served: [], lost_values: ["b"]}
+  """
+  @spec compare([held()], [held()], [stretch()]) :: %{
+          undeclared: [non_neg_integer()],
+          changed: [non_neg_integer()],
+          served: [non_neg_integer()],
+          lost_values: [binary()]
+        }
+  def compare(before, after_records, lost) do
+    after_map = Map.new(after_records)
+    lost? = fn offset -> Enum.any?(lost, fn {from, count} -> offset >= from and offset < from + count end) end
+
+    %{
+      undeclared: for({offset, _value} <- before, not lost?.(offset), not Map.has_key?(after_map, offset), do: offset),
+      changed: for({offset, value} <- before, Map.has_key?(after_map, offset), after_map[offset] != value, do: offset),
+      served: for({offset, _value} <- after_records, lost?.(offset), do: offset),
+      lost_values: for({offset, value} <- before, lost?.(offset), do: value)
+    }
+  end
+
+  @doc "Whether a comparison found nothing but the declared loss."
+  @spec passed?(map()) :: boolean()
+  def passed?(%{undeclared: [], changed: [], served: []}), do: true
+  def passed?(_result), do: false
+
+  @doc """
+  The stretches of a `lost=` field of a SEGMENT line (`ChaosChecker.segment_lines/1`), `-` for none.
+
+      iex> ChaosChecker.Lost.parse("2:1:exact,9:31:upper_bound")
+      [{2, 1}, {9, 31}]
+      iex> ChaosChecker.Lost.parse("-")
+      []
+  """
+  @spec parse(String.t()) :: [stretch()]
+  def parse("-"), do: []
+
+  def parse(spec) do
+    for item <- String.split(spec, ",", trim: true) do
+      [from, count | _bound] = String.split(item, ":")
+      {String.to_integer(from), String.to_integer(count)}
+    end
+  end
+
+  @doc "The verdict line of a comparison, naming at most a few offsets of each kind it found."
+  @spec lines(map(), [held()], String.t()) :: [String.t()]
+  def lines(result, before, spec) do
+    kept = length(before) - length(result.lost_values)
+
+    if passed?(result) do
+      ["LOST OK kept=#{kept} lost=#{length(result.lost_values)} declared=#{spec}"]
+    else
+      [
+        "LOST FAILED declared=#{spec} undeclared=#{sample(result.undeclared)} changed=#{sample(result.changed)} " <>
+          "served=#{sample(result.served)}"
+      ]
+    end
+  end
+
+  defp sample([]), do: "-"
+  defp sample(offsets), do: "#{length(offsets)}:" <> Enum.map_join(Enum.take(offsets, 5), ",", &to_string/1)
+
+  @doc "The records a `records` run wrote, one `offset value` line each."
+  @spec read_file(Path.t()) :: [held()]
+  def read_file(path) do
+    for line <- path |> File.read!() |> String.split("\n", trim: true) do
+      [offset, value] = String.split(line, " ", parts: 2)
+      {String.to_integer(offset), value}
+    end
+  end
+end
+
 defmodule ChaosChecker.ControlPlane do
   @moduledoc """
   Whether every member holds the same control-plane state (issue #196).
@@ -927,36 +1098,43 @@ defmodule ChaosChecker do
     IO.puts("produced #{produced} values; done")
   end
 
-  def main(["verify", hosts, topic, acked_file]) do
-    hosts = parse_hosts(hosts)
-    acked = acked_file |> File.read!() |> String.split("\n", trim: true) |> MapSet.new()
+  def main(["verify", hosts, topic, acked_file]), do: verify(hosts, topic, acked_file, MapSet.new())
 
-    {router, conn} = stream_router(hosts, System.monotonic_time(:millisecond) + 30_000)
-    Conn.close(conn)
-    scan_deadline = System.monotonic_time(:millisecond) + @verify_scan_ms
-    started = System.monotonic_time(:millisecond)
-    {read, router, scan} = read_topic(router, topic, scan_deadline)
-    scan_ms = System.monotonic_time(:millisecond) - started
-    missing = MapSet.difference(acked, read)
+  # The values a seal declared lost (`lost` below) are left out of what has to be read: with one copy, nothing
+  # can bring them back.
+  def main(["verify", hosts, topic, acked_file, "allow=" <> allowed_file]),
+    do: verify(hosts, topic, acked_file, allowed_file |> File.read!() |> String.split("\n", trim: true) |> MapSet.new())
 
-    IO.puts("acked=#{MapSet.size(acked)} read=#{MapSet.size(read)} missing=#{MapSet.size(missing)}")
+  def main(["records", dir, out_file]) do
+    # A copy with nothing in it would make the comparison after the rot vacuous, so it fails here.
+    case ChaosChecker.Lost.records(dir) do
+      {:ok, []} ->
+        IO.puts("RECORDS FAILED dir=#{dir} the copy holds no record")
+        System.halt(1)
 
-    case verdict(MapSet.size(missing), scan.status) do
-      :ok ->
-        IO.puts("VERIFY OK: every acknowledged write survived")
-        System.halt(0)
+      {:ok, held} ->
+        File.write!(out_file, Enum.map(held, fn {offset, value} -> "#{offset} #{value}\n" end))
+        IO.puts("RECORDS dir=#{dir} count=#{length(held)}")
 
-      :inconclusive ->
-        report_evidence(scan, missing, hosts, topic)
-        report_inconclusive(missing, @verify_scan_ms)
+      {:error, reason} ->
+        IO.puts("RECORDS FAILED dir=#{dir} #{inspect(reason)}")
+        System.halt(1)
+    end
+  end
 
-      :missing ->
-        # The FIRST scan's trace, not a later one: it is the pass where a skip first happened, and the
-        # revisit re-reads from the start, so its own pages describe a topic that has since moved on.
-        case skipped_at(scan.pages, missing) do
-          nil -> revisit(router, hosts, topic, acked, read, missing, revisit_budget_ms(scan_ms), scan)
-          _boundary -> confirm_skip(router, hosts, topic, acked, read, scan, scan_ms)
-        end
+  def main(["lost", before_file, dir, spec, allowed_file]) do
+    before = ChaosChecker.Lost.read_file(before_file)
+
+    case ChaosChecker.Lost.records(dir) do
+      {:ok, after_records} ->
+        result = ChaosChecker.Lost.compare(before, after_records, ChaosChecker.Lost.parse(spec))
+        File.write!(allowed_file, Enum.map(result.lost_values, &(&1 <> "\n")))
+        Enum.each(ChaosChecker.Lost.lines(result, before, spec), &IO.puts/1)
+        System.halt(if ChaosChecker.Lost.passed?(result), do: 0, else: 1)
+
+      {:error, reason} ->
+        IO.puts("LOST FAILED declared=#{spec} the copy could not be read: #{inspect(reason)}")
+        System.halt(1)
     end
   end
 
@@ -1039,8 +1217,10 @@ defmodule ChaosChecker do
 
   def main(_argv) do
     IO.puts("usage: chaos_checker.exs produce  <hosts> <topic> <duration_s> <acked_file>")
-    IO.puts("       chaos_checker.exs verify   <hosts> <topic> <acked_file>")
+    IO.puts("       chaos_checker.exs verify   <hosts> <topic> <acked_file> [allow=<file>]")
     IO.puts("       chaos_checker.exs topology <hosts> <topic>")
+    IO.puts("       chaos_checker.exs records  <copy_dir> <out_file>")
+    IO.puts("       chaos_checker.exs lost     <records_file> <copy_dir> <from:count:bound,...|-> <lost_values_out>")
 
     IO.puts(
       "       chaos_checker.exs copies   <hosts> <topic> <attempts> <interval_ms> [segment=<dir>] <node>=<root>..."
@@ -1051,6 +1231,44 @@ defmodule ChaosChecker do
     )
 
     System.halt(2)
+  end
+
+  defp verify(hosts, topic, acked_file, allowed) do
+    hosts = parse_hosts(hosts)
+    all_acked = acked_file |> File.read!() |> String.split("\n", trim: true) |> MapSet.new()
+    acked = MapSet.difference(all_acked, allowed)
+
+    if MapSet.size(allowed) > 0,
+      do:
+        IO.puts("declared lost=#{MapSet.size(allowed)} acked among them=#{MapSet.size(all_acked) - MapSet.size(acked)}")
+
+    {router, conn} = stream_router(hosts, System.monotonic_time(:millisecond) + 30_000)
+    Conn.close(conn)
+    scan_deadline = System.monotonic_time(:millisecond) + @verify_scan_ms
+    started = System.monotonic_time(:millisecond)
+    {read, router, scan} = read_topic(router, topic, scan_deadline)
+    scan_ms = System.monotonic_time(:millisecond) - started
+    missing = MapSet.difference(acked, read)
+
+    IO.puts("acked=#{MapSet.size(acked)} read=#{MapSet.size(read)} missing=#{MapSet.size(missing)}")
+
+    case verdict(MapSet.size(missing), scan.status) do
+      :ok ->
+        IO.puts("VERIFY OK: every acknowledged write survived")
+        System.halt(0)
+
+      :inconclusive ->
+        report_evidence(scan, missing, hosts, topic)
+        report_inconclusive(missing, @verify_scan_ms)
+
+      :missing ->
+        # The FIRST scan's trace, not a later one: it is the pass where a skip first happened, and the
+        # revisit re-reads from the start, so its own pages describe a topic that has since moved on.
+        case skipped_at(scan.pages, missing) do
+          nil -> revisit(router, hosts, topic, acked, read, missing, revisit_budget_ms(scan_ms), scan)
+          _boundary -> confirm_skip(router, hosts, topic, acked, read, scan, scan_ms)
+        end
+    end
   end
 
   defp parse_node_root(arg) do
@@ -1087,9 +1305,16 @@ defmodule ChaosChecker do
     for range <- ranges, segment <- range["segments"] do
       "SEGMENT range=#{range["seq"]} seq=#{segment["seq"]} state=#{segment["state"]} " <>
         "start=#{segment["start_offset"]} length=#{segment["length"]} bytes=#{segment["byte_size"]} " <>
-        "primary=#{segment["primary"]} replicas=#{Enum.join(segment["replica_set"], ",")}"
+        "primary=#{segment["primary"]} replicas=#{Enum.join(segment["replica_set"], ",")}" <>
+        lost_field(segment["lost"])
     end
   end
+
+  # The stretches a seal declared lost, as `from:count:bound`, on a segment that has any.
+  defp lost_field([_ | _] = lost),
+    do: " lost=" <> Enum.map_join(lost, ",", &"#{&1["from"]}:#{&1["count"]}:#{&1["bound"]}")
+
+  defp lost_field(_none), do: ""
 
   # The segment map at the moment a verification failed, so the next look at it starts from evidence
   # rather than from theory. Best effort by design: a topology call that fails must not replace the

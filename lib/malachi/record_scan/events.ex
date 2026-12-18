@@ -88,7 +88,9 @@ defmodule Malachi.RecordScan.Events do
 
   @doc """
   A stretch the read stepped over, as a `gap` event says it: the range, where it starts and ends as record
-  cursors (`to` is null when the read could not tell how much was lost), how many offsets it covers, and why.
+  cursors (`to` is null when the read could not tell how much was lost), how many offsets it covers, whether
+  that count is exact or a ceiling (a stretch declared lost past the last frame its segment's scan could
+  read), and why.
   """
   @spec gap(Skip.t(), Metadata.range_meta()) :: map()
   def gap(%Skip{} = skip, %{id: {_topic, seq}} = range) do
@@ -99,6 +101,7 @@ defmodule Malachi.RecordScan.Events do
       "from" => cursor(range, skip.from),
       "to" => dropped && cursor(range, skip.from + dropped),
       "dropped" => dropped,
+      "exact" => Skip.span(skip) == :exact,
       "reason" => Atom.to_string(skip.cause)
     }
   end

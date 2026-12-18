@@ -52,6 +52,12 @@ defmodule Malachi.Cluster.Scrubber do
   For the same reason a peer asked about a latched copy answers `{:error, :failed_copy}`, so it is never
   chosen as a repair source: this node would delete its own copy and then be refused by the peer.
 
+  The one latch repaired here is `:damaged_tail`: recovery kept a tail it could not read, and the copy
+  refused to report an end. That is the bytes rotting, not the disk failing, so the refetch does not run
+  into it again, and without the repair a segment sealed with no broker to spare would keep that copy out
+  of service for good. Every other reason, a failed read or write above all, is still skipped. The reason
+  is read again right before the delete, since the confirmation before it can run for its whole budget.
+
   A latch that cannot be read (the replication server is slow, restarting or gone) is UNKNOWN, never
   absent, because the repair is the one step here that destroys something. The pass still verifies the
   copies and reports their damage, but repairs nothing from a peer (`:latch_unknown` under
@@ -111,6 +117,7 @@ defmodule Malachi.Cluster.Scrubber do
   alias Malachi.I18n
   alias Malachi.Log
   alias Malachi.Log.Frames
+  alias Malachi.Log.Holes
   alias Malachi.Metadata
   alias Malachi.Storage.Layout
   alias Malachi.Telemetry
@@ -290,15 +297,15 @@ defmodule Malachi.Cluster.Scrubber do
   defp scrub_batch(segments, state) do
     state = retry_unlatched(state)
 
-    {failed, state} =
-      case latched(state.resolved_ref, Enum.map(segments, & &1.id)) do
-        {:ok, failed} -> {failed, %{state | latches_unknown?: false}}
+    {skipped, state} =
+      case latch_reasons(state.resolved_ref, Enum.map(segments, & &1.id)) do
+        {:ok, reasons} -> {unrepairable_latches(reasons), %{state | latches_unknown?: false}}
         :unknown -> {MapSet.new(), %{state | latches_unknown?: true}}
       end
 
     {result, state} =
       Enum.reduce(segments, {empty_result(), state}, fn segment, {acc, acc_state} ->
-        if segment.id in failed do
+        if segment.id in skipped do
           {%{acc | skipped: [segment.id | acc.skipped]}, acc_state}
         else
           scrub_segment(segment, acc, acc_state)
@@ -340,7 +347,7 @@ defmodule Malachi.Cluster.Scrubber do
   end
 
   defp scrub_segment(segment, acc, state) do
-    case verify(state, segment.id) do
+    case verify(state, segment.id, Metadata.lost(segment)) do
       {:ok, counts} ->
         cross_check(segment, counts, acc, state)
 
@@ -368,14 +375,15 @@ defmodule Malachi.Cluster.Scrubber do
   # Applied to this node's copy to classify it, and to a peer's copy to decide whether it can be a
   # repair source. One predicate for both on purpose: a peer we would call damaged if it were ours is
   # not a copy worth deleting ours for. `length` and `byte_size` are only set at seal time, so an
-  # unset one simply does not constrain (`register_segment` leaves them nil until the seal lands).
+  # unset one simply does not constrain (`register_segment` leaves them nil until the seal lands). A copy holds
+  # the records of the segment's span less the stretches its seal declared lost (`Malachi.Log.Holes.held/2`).
   #
   # `byte_size` is the segment's logical size, so it is compared with the copy's logical bytes, which are the
   # same on every copy that holds the same records whatever the format stores them in. A peer on a release
   # that predates the batch format reports no logical bytes, and only holds record segments, whose logical
   # size is their size on disk.
   defp short_copy?(segment, counts) do
-    (is_integer(segment.length) and counts.records < segment.length) or
+    (is_integer(segment.length) and counts.records < Holes.held(segment.length, Metadata.lost(segment))) or
       (is_integer(segment.byte_size) and Map.get(counts, :logical_bytes, counts.bytes) < segment.byte_size)
   end
 
@@ -413,7 +421,7 @@ defmodule Malachi.Cluster.Scrubber do
   defp rebuild_index(segment, acc, state) do
     directory = Layout.segment_directory(state.directory, segment.id)
 
-    case Log.rebuild_index(directory) do
+    case Log.rebuild_index(directory, lost: Metadata.lost(segment)) do
       :ok ->
         {%{acc | repaired: [segment.id | acc.repaired]}, forget_damage(state, segment.id)}
 
@@ -567,23 +575,27 @@ defmodule Malachi.Cluster.Scrubber do
     confirm_range(source, segment, from, to_offset, deadline, state.confirm_clock)
   end
 
-  defp confirm_range(_source, _segment, offset, to_offset, _deadline, _clock) when offset >= to_offset, do: :ok
-
   defp confirm_range(source, segment, offset, to_offset, deadline, clock) do
+    # Nothing in a stretch the seal declared lost is read: the refetch steps over it too.
+    offset = Holes.next_readable(offset, Metadata.lost(segment))
     now = clock.()
 
-    if now >= deadline do
-      {:deferred, offset}
-    else
-      # Each read gets the time left in the budget, capped at one read's bound, so a read started just before the
-      # deadline cannot run past it by a whole bound.
-      timeout = min(@confirm_timeout, deadline - now)
+    cond do
+      offset >= to_offset -> :ok
+      now >= deadline -> {:deferred, offset}
+      true -> confirm_next(source, segment, {offset, to_offset}, {deadline, now}, clock)
+    end
+  end
 
-      case confirm_read(source, segment, offset, to_offset, timeout) do
-        {:ok, next_offset} -> confirm_range(source, segment, next_offset, to_offset, deadline, clock)
-        {:error, :unreachable} -> {:deferred, offset}
-        other -> {:error, other}
-      end
+  # Each read gets the time left in the budget, capped at one read's bound, so a read started just before the
+  # deadline cannot run past it by a whole bound.
+  defp confirm_next(source, segment, {offset, to_offset}, {deadline, now}, clock) do
+    timeout = min(@confirm_timeout, deadline - now)
+
+    case confirm_read(source, segment, offset, to_offset, timeout) do
+      {:ok, next_offset} -> confirm_range(source, segment, next_offset, to_offset, deadline, clock)
+      {:error, :unreachable} -> {:deferred, offset}
+      other -> {:error, other}
     end
   end
 
@@ -598,7 +610,7 @@ defmodule Malachi.Cluster.Scrubber do
 
   defp confirm_read({peer, false}, segment, offset, _to_offset, timeout) do
     case ReplicationServer.read(peer, segment.id, offset, @confirm_batch, timeout) do
-      {:ok, [_record | _] = records} -> {:ok, offset + length(records)}
+      {:ok, [_record | _] = records} -> {:ok, List.last(records).offset + 1}
       other -> other
     end
   end
@@ -632,14 +644,14 @@ defmodule Malachi.Cluster.Scrubber do
   # is accepted rather than closed: a single conditional delete would close it at the cost of a new server call shape.
   defp delete_and_refetch(segment, source, acc, state) do
     answer =
-      case bounded(fn -> latched(state.resolved_ref, [segment.id]) end) do
+      case bounded(fn -> latch_reasons(state.resolved_ref, [segment.id]) end) do
         {:ok, answer} -> answer
         _no_answer -> :unknown
       end
 
     case answer do
-      {:ok, failed} ->
-        if MapSet.member?(failed, segment.id) do
+      {:ok, reasons} ->
+        if MapSet.member?(unrepairable_latches(reasons), segment.id) do
           unrepairable(acc, state, segment.id, :latched_before_delete)
         else
           delete_then_refetch(segment, source, acc, state)
@@ -678,11 +690,11 @@ defmodule Malachi.Cluster.Scrubber do
     # recorded, so the verify only has to confirm the frames landed readable.
     # A rebuilt copy comes back without its seal marker, so it is sealed again here, at the length the control
     # plane recorded: the marker is what fences the copy, and a copy that is not fenced takes writes it must refuse.
-    opts = [format: Malachi.Metadata.segment_format(segment), verbatim: verbatim?]
+    opts = [format: Malachi.Metadata.segment_format(segment), verbatim: verbatim?, lost: Metadata.lost(segment)]
 
     with {:ok, ^to_offset} <-
            Catchup.run(state.resolved_ref, peer, segment.id, segment.start_offset, to_offset, opts),
-         {:ok, _counts} <- verify(state, segment.id) do
+         {:ok, _counts} <- verify(state, segment.id, Metadata.lost(segment)) do
       case seal_rebuilt(state, segment, to_offset) do
         :ok ->
           Tracer.set_attributes(%{"malachi.repair" => "ok"})
@@ -722,15 +734,20 @@ defmodule Malachi.Cluster.Scrubber do
         no_answer -> no_answer
       end
 
-    case answer do
-      {:ok, ^to_offset, _bytes} ->
-        Logger.info(I18n.t(:scrub_rebuilt_sealed, segment_id: inspect(segment.id), end_offset: to_offset))
-        :ok
-
-      other ->
-        {:error, {:seal, other}, latch_rebuilt(state, segment.id, {:rebuilt_unsealed, other})}
+    if sealed_at_end?(answer, to_offset, segment) do
+      Logger.info(I18n.t(:scrub_rebuilt_sealed, segment_id: inspect(segment.id), end_offset: to_offset))
+      :ok
+    else
+      {:error, {:seal, answer}, latch_rebuilt(state, segment.id, {:rebuilt_unsealed, answer})}
     end
   end
+
+  # The rebuilt copy sealed where the segment ends, or, for a segment whose last stretch was lost, where that
+  # stretch starts: the copy holds nothing of it.
+  defp sealed_at_end?({:ok, end_offset, _bytes}, to_offset, segment) when end_offset <= to_offset,
+    do: Holes.reaches?(end_offset, to_offset, Metadata.lost(segment))
+
+  defp sealed_at_end?(_answer, _to_offset, _segment), do: false
 
   # A latch that does not answer leaves the rebuilt copy in service unfenced, and a restart would lose the pending
   # entry. So the copy is taken away instead: nothing unfenced stays here, and the next pass repairs the segment again.
@@ -856,10 +873,13 @@ defmodule Malachi.Cluster.Scrubber do
     end
   end
 
-  defp verify(state, segment_id) do
+  # `lost` is what the segment's seal declared lost (`Malachi.Metadata.lost/1`), so the copy is read across it and
+  # judged against it. A peer asked to verify a copy is not given it, and reads its copy across what the copy's
+  # own manifest declares.
+  defp verify(state, segment_id, lost \\ []) do
     state.directory
     |> Layout.segment_directory(segment_id)
-    |> Log.verify()
+    |> Log.verify(lost: lost)
   end
 
   # A copy that is clean or repaired forgets its confirmation progress too: progress is only valid while the same
@@ -881,6 +901,30 @@ defmodule Malachi.Cluster.Scrubber do
       {:ok, {:ok, failed}} -> {:ok, failed}
       _no_answer_or_error -> :unknown
     end
+  end
+
+  # The reason each latched one of `segment_ids` was latched for, as `{:ok, %{segment_id => reason}}`, or `:unknown`
+  # when the latch cannot be read. The reasons are asked only about the ids `latched/2` reported, so a pass with no
+  # latched copy costs the one call it always did. A latched copy whose reason cannot be read counts as latched for
+  # an unknown reason, which is never repaired here.
+  defp latch_reasons(ref, segment_ids) do
+    with {:ok, failed} <- latched(ref, segment_ids) do
+      {:ok, reasons_of(ref, MapSet.to_list(failed))}
+    end
+  end
+
+  defp reasons_of(_ref, []), do: %{}
+
+  defp reasons_of(ref, failed) do
+    case bounded(fn -> ReplicationServer.failed_segment_reasons(ref, failed) end) do
+      {:ok, {:ok, reasons}} -> Map.merge(Map.new(failed, &{&1, :unknown}), Map.take(reasons, failed))
+      _no_answer_or_error -> Map.new(failed, &{&1, :unknown})
+    end
+  end
+
+  # The latched copies this worker must leave alone: every one but a rotted tail (see the moduledoc).
+  defp unrepairable_latches(reasons) do
+    for {segment_id, reason} <- reasons, reason != :damaged_tail, into: MapSet.new(), do: segment_id
   end
 
   defp empty_result, do: %{verified: [], damaged: [], repaired: [], unrepairable: [], skipped: []}

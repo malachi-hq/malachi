@@ -109,6 +109,7 @@ defmodule Malachi.Cluster.SelfHealing do
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.I18n
+  alias Malachi.Log.Holes
   alias Malachi.Metadata
 
   # Bounds each integrity probe call, so one hung replica cannot stall the healing pass for the
@@ -390,9 +391,13 @@ defmodule Malachi.Cluster.SelfHealing do
   # heal warning shows.
   defp backfill_copy(replica, source, segment, to, opts) do
     case target_durable_end(replica, segment.id, segment.start_offset) do
-      {:ok, from} when from >= to -> {:ok, to}
-      {:ok, from} -> Catchup.run(replica, source, segment.id, from, to, with_format(opts, segment))
-      {:error, reason} -> {:error, {:target, reason}}
+      {:ok, from} ->
+        if Holes.reaches?(from, to, Malachi.Metadata.lost(segment)),
+          do: {:ok, to},
+          else: Catchup.run(replica, source, segment.id, from, to, with_format(opts, segment))
+
+      {:error, reason} ->
+        {:error, {:target, reason}}
     end
   end
 
@@ -545,7 +550,7 @@ defmodule Malachi.Cluster.SelfHealing do
     expected_end = segment.start_offset + segment.length
 
     with {:ok, from} <- probe_durable_end(replica, segment.id, segment.start_offset),
-         true <- from < expected_end,
+         true <- not Holes.reaches?(from, expected_end, Malachi.Metadata.lost(segment)),
          {:ok, ^expected_end} <-
            Catchup.run(replica, source, segment.id, from, expected_end, with_format(opts, segment)) do
       %{acc | repaired: [{segment.id, replica} | acc.repaired]}
@@ -608,5 +613,7 @@ defmodule Malachi.Cluster.SelfHealing do
   end
 
   # A copy made here takes the format the control plane registered the segment with.
-  defp with_format(opts, segment), do: Keyword.put(opts, :format, Malachi.Metadata.segment_format(segment))
+  # The segment's format, and the stretches its seal declared lost, which a copy steps over (`Malachi.Cluster.Catchup`).
+  defp with_format(opts, segment),
+    do: Keyword.merge(opts, format: Malachi.Metadata.segment_format(segment), lost: Malachi.Metadata.lost(segment))
 end

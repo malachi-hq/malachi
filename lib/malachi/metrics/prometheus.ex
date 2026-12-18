@@ -137,6 +137,19 @@ defmodule Malachi.Metrics.Prometheus do
         [{[], ops.purged_offsets}]
       ),
       metric(
+        "malachi_segments_sealed_with_loss_total",
+        :counter,
+        "Single-copy segments sealed past a rotted tail, declaring offsets lost that no copy can serve",
+        [{[], ops.segments_sealed_with_loss}]
+      ),
+      metric(
+        "malachi_offsets_declared_lost_total",
+        :counter,
+        "Offsets those seals declared lost: bound=exact counted exactly, bound=upper an upper bound past a " <>
+          "stretch that could not be read; offsets, not records",
+        [{[bound: "exact"], ops.offsets_lost_exact}, {[bound: "upper"], ops.offsets_lost_upper}]
+      ),
+      metric(
         "malachi_storage_failures_total",
         :counter,
         "Storage operations that failed on a segment copy, which was then taken out of service, by reason " <>
@@ -284,7 +297,7 @@ defmodule Malachi.Metrics.Prometheus do
         :counter,
         "Times a consumer was moved past data no longer served, counted once per distinct skip; " <>
           "cause=expired is data retention or an operator removed, cause=purged a stretch below the range's " <>
-          "logical start (an operator's purge); origin=cursor is a reader that fell behind, origin=start one " <>
+          "logical start (an operator's purge), cause=lost a stretch a seal declared lost; origin=cursor is a reader that fell behind, origin=start one " <>
           "that had no position; " <>
           "reader=group names the group, reader=none is a fetch outside a group and reader=other a group " <>
           "folded by the label cap (both with an empty group)",

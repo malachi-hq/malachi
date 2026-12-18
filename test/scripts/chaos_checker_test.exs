@@ -658,6 +658,44 @@ defmodule ChaosCheckerTest do
              ]
     end
 
+    test "a segment sealed with a loss carries the stretches it declared lost" do
+      ranges = [
+        %{
+          "seq" => 0,
+          "segments" => [
+            %{
+              "seq" => 3,
+              "state" => "sealed",
+              "start_offset" => 0,
+              "length" => 40,
+              "byte_size" => 300,
+              "primary" => "node1",
+              "replica_set" => ["node1"],
+              "lost" => [
+                %{"from" => 2, "count" => 1, "bound" => "exact"},
+                %{"from" => 9, "count" => 31, "bound" => "upper_bound"}
+              ]
+            },
+            %{
+              "seq" => 4,
+              "state" => "active",
+              "start_offset" => 40,
+              "length" => nil,
+              "byte_size" => nil,
+              "primary" => "node1",
+              "replica_set" => ["node1"],
+              "lost" => []
+            }
+          ]
+        }
+      ]
+
+      assert [sealed, active] = ChaosChecker.segment_lines(ranges)
+      assert String.ends_with?(sealed, " replicas=node1 lost=2:1:exact,9:31:upper_bound")
+      assert String.ends_with?(active, " replicas=node1")
+      assert ChaosChecker.Lost.parse("2:1:exact,9:31:upper_bound") == [{2, 1}, {9, 31}]
+    end
+
     test "a topic with no segments renders nothing rather than a placeholder line" do
       assert ChaosChecker.segment_lines([%{"seq" => 0, "segments" => []}]) == []
       assert ChaosChecker.segment_lines([]) == []
@@ -1500,6 +1538,77 @@ defmodule ChaosCheckerTest do
       assert {:error, _} = ControlPlane.parse_args(["a@b", "--bogus"])
       assert {:error, _} = ControlPlane.parse_args([""])
       assert {:error, _} = ControlPlane.parse_args([])
+    end
+  end
+
+  describe "ChaosChecker.Lost (what the only copy lost, and only that)" do
+    @describetag :tmp_dir
+
+    alias ChaosChecker.Lost
+    alias Malachi.Test.SegmentBytes
+
+    defp copy_dir(tmp_dir) do
+      dir = Path.join(tmp_dir, "chaos_acked-r0-s0")
+      File.mkdir_p!(dir)
+      dir
+    end
+
+    test "reads every record of a copy, without writing to it", %{tmp_dir: tmp_dir} do
+      dir = copy_dir(tmp_dir)
+      path = SegmentBytes.write_segment(dir, SegmentBytes.frames(:record, 4), 1024, "00000000000000000000")
+      before = File.read!(path)
+
+      assert Lost.records(dir) == {:ok, for(i <- 0..3, do: {i, "value-#{i}"})}
+      assert File.read!(path) == before
+      assert File.ls!(dir) == ["00000000000000000000.log"]
+    end
+
+    test "steps over a hole the copy's manifest declares", %{tmp_dir: tmp_dir} do
+      dir = copy_dir(tmp_dir)
+      bytes = SegmentBytes.frames(:record, 5)
+      damaged = Enum.at(SegmentBytes.frame_starts(bytes, :record), 2) + 20
+      SegmentBytes.write_segment(dir, SegmentBytes.xor(bytes, damaged, 0x01), 0, "00000000000000000000")
+      SegmentBytes.declare_holes!(dir, :record)
+
+      assert Lost.records(dir) == {:ok, [{0, "value-0"}, {1, "value-1"}, {3, "value-3"}, {4, "value-4"}]}
+    end
+
+    test "a copy that cannot be listed is an error, not an empty copy", %{tmp_dir: tmp_dir} do
+      not_a_dir = Path.join(tmp_dir, "file")
+      File.write!(not_a_dir, "x")
+
+      assert Lost.records(not_a_dir) == {:error, {:not_a_directory, :regular}}
+      assert Lost.records(Path.join(tmp_dir, "absent")) == {:error, :enoent}
+    end
+
+    test "only the declared stretch missing passes, and names what it held" do
+      before = [{0, "a"}, {1, "b"}, {2, "c"}, {3, "d"}]
+      result = Lost.compare(before, [{0, "a"}, {2, "c"}, {3, "d"}], [{1, 1}])
+
+      assert result == %{undeclared: [], changed: [], served: [], lost_values: ["b"]}
+      assert Lost.passed?(result)
+      assert Lost.lines(result, before, "1:1:exact") == ["LOST OK kept=3 lost=1 declared=1:1:exact"]
+    end
+
+    test "a record missing outside the stretches, one changed, and one served inside fail, each named" do
+      before = [{0, "a"}, {1, "b"}, {2, "c"}, {3, "d"}]
+      result = Lost.compare(before, [{1, "b"}, {2, "x"}, {3, "d"}], [{1, 1}])
+
+      assert result == %{undeclared: [0], changed: [2], served: [1], lost_values: ["b"]}
+      refute Lost.passed?(result)
+
+      assert Lost.lines(result, before, "1:1:exact") == [
+               "LOST FAILED declared=1:1:exact undeclared=1:0 changed=1:2 served=1:1"
+             ]
+    end
+
+    test "a stretch running past what the copy held holds no value", %{tmp_dir: tmp_dir} do
+      file = Path.join(tmp_dir, "before.txt")
+      File.write!(file, "0 a\n1 b c\n")
+
+      assert Lost.read_file(file) == [{0, "a"}, {1, "b c"}]
+      assert Lost.compare(Lost.read_file(file), [{0, "a"}], [{1, 99}]).lost_values == ["b c"]
+      assert Lost.parse("-") == []
     end
   end
 end

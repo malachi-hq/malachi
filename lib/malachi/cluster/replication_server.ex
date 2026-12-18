@@ -70,6 +70,14 @@ defmodule Malachi.Cluster.ReplicationServer do
       seals the segment on its surviving replicas so producers move to a new one, as NorthGuard does
       when a replica fails.
 
+  A copy whose recovery kept a damaged tail (rot, or a frame of a newer format) latches as `:damaged_tail` the
+  first time anything asks it for an end: a fence (`seal/4`, `seal_at/5`, `seal_async/5`, the fence check a
+  write makes), `durable_end/4`, `durable_stats/4` or `fenced_segments/3`. It reads up to the damage and holds
+  bytes past it that it cannot read, so any end it gave could be below records it acknowledged. It is the one
+  latch that still serves reads, through a log kept apart from the ones in service, so a prefix that was
+  readable before stays readable. `failed_segment_reasons/3` tells it apart from a failing disk, which is what
+  lets `Malachi.Cluster.Scrubber` refetch it from an intact copy.
+
   A latched copy is never retried. This store writes through the page cache (no Direct I/O), and after a
   failed fsync the cache can claim bytes are written that never reached the device, so a retry could
   report success over lost data.
@@ -151,6 +159,15 @@ defmodule Malachi.Cluster.ReplicationServer do
            timer: reference()
          }
 
+  # The one measurement or release of a copy latched for its damaged tail that runs at a time on this server
+  # (`measure_damaged/3`, `release_damaged/5`), and what each that finished answered, with the identity of the
+  # files it read.
+  @typep damaged_work :: %{
+           running: nil | %{monitor: reference(), segment_id: term(), kind: :measure | :release, stale?: boolean()},
+           done: %{term() => {:measure | :release, term(), term()}},
+           released: MapSet.t()
+         }
+
   @typep state :: %{
            ref: term(),
            directory: Path.t(),
@@ -170,6 +187,8 @@ defmodule Malachi.Cluster.ReplicationServer do
            verbatim: (-> boolean()),
            pending_acks: %{{term(), term()} => non_neg_integer()},
            failed: %{term() => term()},
+           damaged_logs: %{term() => Log.t()},
+           damaged_work: damaged_work(),
            lost_unflushed: %{term() => term()},
            unexpected_shapes: UnexpectedMessage.seen()
          }
@@ -425,6 +444,23 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   @doc """
+  Moves this replica's end for `segment_id` from `from` to `to`, past a stretch of offsets the segment's seal
+  declared lost (`Malachi.Log.skip_to/2`): the copy's next file starts at `to`, so a copy of a segment with a hole
+  holds the records on both sides of it. Only from exactly this replica's end, as `follow/5` appends, and
+  idempotent once the end is `to`: `{:ok, to}`, or `{:error, :out_of_sync}` at any other end.
+
+  `Malachi.Cluster.Catchup` calls it with a stretch the control plane recorded, never one inferred from the
+  source: a batch's base offset is outside its checksum, so a gap in what a source hands out proves nothing.
+  """
+  @spec follow_past(term(), term(), non_neg_integer(), non_neg_integer(), Malachi.Log.Frames.format()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def follow_past(ref, segment_id, from, to, format \\ :record) do
+    GenServer.call(ref, {:follow_past, segment_id, from, to, format})
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
   Like `follow/5`, for frames: writes `run` byte for byte once everything it claims verifies, and only when it
   starts exactly at this replica's end. A run that does not verify answers `{:error, :bad_frames}`, with nothing
   written and the copy still in service. A fenced copy takes it, as it takes `follow/5`, because repair must be
@@ -619,7 +655,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   An `end_offset` below the base offset the caller passed answers `{:error, :below_base_offset}` without
   opening the log and without failing the copy. An `end_offset` below the log's real base is refused by the log,
   after the log is opened and flushed; that refusal does not fail the copy, though an error opening or flushing the
-  log can.
+  log can. So is a cut of a log whose file declares lost stretches (`{:error, :declared_holes}`).
   Every storage error here takes the copy out of
   service, except a segment directory or seal marker that a read cannot list or stat. Those answer their reason and
   leave the copy in service, as opening does: bare on a log that is already open, as `{:storage, reason}` on one that
@@ -698,6 +734,64 @@ defmodule Malachi.Cluster.ReplicationServer do
     :exit, _reason -> {:error, :unreachable}
   end
 
+  @doc """
+  Why each of `segment_ids` that FAILED on this server failed, as `%{segment_id => reason}`: the same latch as
+  `failed_segments/3`, with the reason it was latched for. Read-only and free of disk access.
+
+  Kept beside `failed_segments/3` rather than replacing it, because that one's answer is what an older heal
+  pass walks during a rolling upgrade. A caller that needs the reason (`:damaged_tail` is the one a repair or a
+  seal can act on, where a failing disk is not) asks only about the ids that call already reported failed. A
+  server that does not know the call answers `{:error, :unknown_call}`, and one that does not answer
+  `{:error, :unreachable}`.
+  """
+  @spec failed_segment_reasons(term(), [term()], timeout()) :: {:ok, %{optional(term()) => term()}} | {:error, term()}
+  def failed_segment_reasons(ref, segment_ids, timeout \\ 5_000) do
+    GenServer.call(ref, {:failed_segment_reasons, segment_ids}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
+  Measures this server's copy of `segment_id`, latched as failed for its damaged tail, through to the end of
+  its files (`Malachi.Log.measure/2`): every offset it ever assigned and the stretches it lost. What a seal of
+  a single-copy segment is built from (`Malachi.Cluster.RottedTail`).
+
+  The measurement reads the whole log, so it runs outside the server's loop, one at a time on this server,
+  and the call never waits on it: `:measuring` while it runs (or while another copy's work does), then
+  `{:ok, measurement}` for as long as the files keep the identity they were measured with. A copy that is not
+  latched for its damaged tail is `{:error, :not_damaged}`. A measurement the device failed is logged and not
+  kept, so the next call measures again; any other answer is the files', and kept like a measurement.
+  """
+  @spec measure_damaged(term(), term(), timeout()) :: {:ok, map()} | :measuring | {:error, term()}
+  def measure_damaged(ref, segment_id, timeout \\ 5_000) do
+    GenServer.call(ref, {:measure_damaged, segment_id}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
+  Releases this server's copy of `segment_id` once the control plane has sealed the segment with the
+  stretches `lost` declared and `end_offset` as its end (`Malachi.Log.seal_over_holes/4`): the copy is sealed on
+  disk across its holes, the latch for its damaged tail is cleared, and the next read opens it again, serving
+  both sides of every hole.
+
+  Run outside the loop like `measure_damaged/3`: `:releasing` while it runs, and `:ok` when it is done. A copy
+  with no latch is opened once, as a read opens it, since a restart forgets every latch: one whose damage is
+  still undeclared on disk (a crash cut its release short) is latched and released, and any other has nothing to
+  release, which is remembered, so the call costs no disk access again. A copy latched for any other reason is the disk failing
+  and answers `{:error, {:storage, reason}}`; a release whose device fails latches the copy for that failure,
+  and the latch for the damaged tail is cleared only while it is still the reason. A copy whose files
+  disagree with the seal (`{:error, :undeclared_damage}`, `{:error, :end_past_seal}`) is refused, said once,
+  and answered that refusal without being measured again until its files change or it is deleted.
+  """
+  @spec release_damaged(term(), term(), Malachi.Log.Holes.t(), non_neg_integer(), timeout()) ::
+          :ok | :releasing | {:error, term()}
+  def release_damaged(ref, segment_id, lost, end_offset, timeout \\ 5_000) do
+    GenServer.call(ref, {:release_damaged, segment_id, lost, end_offset}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
   # --- GenServer ---
 
   @impl true
@@ -758,6 +852,10 @@ defmodule Malachi.Cluster.ReplicationServer do
       pending_acks: %{},
       # The failure latch (see "Storage failures"): segment => the reason its copy failed here.
       failed: %{},
+      # The reader of each copy latched for a damaged tail that a read reopened (see `read_damaged/3`).
+      damaged_logs: %{},
+      # The measurement or release of a copy latched for its damaged tail (see `measure_damaged/3`).
+      damaged_work: %{running: nil, done: %{}, released: MapSet.new()},
       # Segments that failed while holding buffered records, which `:flush` has to report because those
       # appends were already answered `{:ok, last}`. One entry per segment, cleared by the flush.
       lost_unflushed: %{},
@@ -873,6 +971,25 @@ defmodule Malachi.Cluster.ReplicationServer do
     {:reply, reply, %{state | lost_unflushed: %{}}}
   end
 
+  def handle_call({:follow_past, segment_id, from, to, format}, _from, state) when to > from do
+    case open_segment(state, segment_id, from, format) do
+      {:ok, state, %Log{next_offset: ^to}} ->
+        {:reply, {:ok, to}, state}
+
+      {:ok, state, %Log{next_offset: ^from} = log} ->
+        case run_log(state, segment_id, log, &Log.skip_to(&1, to)) do
+          {:ok, state, _log} -> {:reply, {:ok, to}, state}
+          {:error, reason, state} -> {:reply, {:error, reason}, state}
+        end
+
+      {:ok, state, _log_at_another_offset} ->
+        {:reply, {:error, :out_of_sync}, state}
+
+      {:error, reason, state} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
   def handle_call({:follow, segment_id, expected_first, records, format}, _from, state) do
     # A fresh log opens exactly where this batch starts: the caller (Catchup) copies a span it chose,
     # so there is no earlier gap for this replica to backfill. The primary's fan-out, which does have
@@ -929,9 +1046,10 @@ defmodule Malachi.Cluster.ReplicationServer do
     # Deleting clears the failure latch too: the copy is gone, and a segment that comes back under this id later is a
     # new copy with nothing wrong with it.
     state = %{
-      state
+      close_damaged(state, segment_id)
       | failed: Map.delete(state.failed, segment_id),
-        lost_unflushed: Map.delete(state.lost_unflushed, segment_id)
+        lost_unflushed: Map.delete(state.lost_unflushed, segment_id),
+        damaged_work: forget_damaged_work(state.damaged_work, &(&1 == segment_id))
     }
 
     case Map.pop(state.logs, segment_id) do
@@ -977,7 +1095,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   def handle_call({:durable_end, segment_id, base_offset}, _from, state) do
-    case open_segment(state, segment_id, base_offset) do
+    case vouching_segment(state, segment_id, base_offset) do
       {:ok, state, log} -> {:reply, log.next_offset, state}
       {:error, reason, state} -> {:reply, {:error, reason}, state}
     end
@@ -1038,11 +1156,32 @@ defmodule Malachi.Cluster.ReplicationServer do
     {:reply, {:ok, failed}, state}
   end
 
+  def handle_call({:failed_segment_reasons, segment_ids}, _from, state) do
+    {:reply, {:ok, Map.take(state.failed, segment_ids)}, state}
+  end
+
+  def handle_call({:measure_damaged, segment_id}, _from, state) do
+    if Map.get(state.failed, segment_id) == :damaged_tail,
+      do: damaged_work(state, {segment_id, :measure}, fn directory -> Log.measure(directory, work_opts(state)) end),
+      else: {:reply, {:error, :not_damaged}, state}
+  end
+
+  def handle_call({:release_damaged, segment_id, lost, end_offset}, _from, state) do
+    work = fn directory -> Log.seal_over_holes(directory, lost, end_offset, work_opts(state)) end
+    request = {segment_id, {:release, lost, end_offset}}
+
+    case Map.fetch(state.failed, segment_id) do
+      :error -> release_unlatched(state, request, work)
+      {:ok, :damaged_tail} -> damaged_work(close_damaged(state, segment_id), request, work)
+      {:ok, reason} -> {:reply, {:error, {:storage, reason}}, state}
+    end
+  end
+
   def handle_call({:durable_stats, segment_id, base_offset}, _from, state) do
     # The same measurement as the seal above, without the latch: flush so the answer describes readable
     # records, then report. Sharing the flush matters more than sharing the code, since a probe that
     # answered unflushed would hand a failover pass a seal point its own replicas could not serve.
-    with {:ok, state, log} <- open_segment(state, segment_id, base_offset),
+    with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset),
          {:ok, state, log} <- flush_log(state, segment_id, log) do
       {:reply, {:ok, log.next_offset, segment_sizes(state, segment_id)}, state}
     else
@@ -1351,6 +1490,12 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
+  def handle_info(
+        {:DOWN, monitor_ref, :process, _pid, reason},
+        %{damaged_work: %{running: %{monitor: monitor_ref}}} = state
+      ),
+      do: {:noreply, damaged_work_done(state, reason)}
+
   def handle_info({:DOWN, monitor_ref, :process, _pid, _reason}, state) do
     case Map.pop(state.catchup_monitors, monitor_ref) do
       {nil, _monitors} ->
@@ -1365,7 +1510,7 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   @impl true
   def terminate(_reason, state) do
-    Enum.each(state.logs, fn {_segment_id, log} -> Log.close(log) end)
+    Enum.each(Map.values(state.logs) ++ Map.values(state.damaged_logs), &Log.close/1)
     :ok
   end
 
@@ -1841,7 +1986,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   # `:seal` a failover, a split or merge, or a scrubbed copy, which those callers name in their own lines.
   # A fence of a segment already fenced logs nothing.
   defp seal_segment(state, segment_id, base_offset, target, requester, via) do
-    with {:ok, state, log} <- open_segment(state, segment_id, base_offset),
+    with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset),
          was_fenced = Log.sealed?(log),
          held = log.next_offset,
          {:ok, state, log} <- trim_copy(state, segment_id, log, target, held, base_offset),
@@ -1900,8 +2045,8 @@ defmodule Malachi.Cluster.ReplicationServer do
             {:ok, state, log}
 
           # A refusal removes nothing, so there is nothing to count.
-          {:error, :below_base_offset, state} ->
-            {:error, :below_base_offset, state}
+          {:error, refusal, state} when refusal in [:below_base_offset, :declared_holes] ->
+            {:error, refusal, state}
 
           {:error, reason, state} ->
             report_trim(segment_id, removed_by_failed_cut(segment_id, held, base_offset, log))
@@ -1975,8 +2120,10 @@ defmodule Malachi.Cluster.ReplicationServer do
       {:ok, log} ->
         {:ok, put_log(state, segment_id, log), log}
 
-      {:error, :below_base_offset} ->
-        {:error, :below_base_offset, state}
+      # A log whose seal declared lost stretches is never cut: refused like a wrong number, and the copy, which can
+      # still serve every record past the holes, stays in service.
+      {:error, refusal} when refusal in [:below_base_offset, :declared_holes] ->
+        {:error, refusal, state}
 
       # An unreadable directory is not the caller's number and not a failed copy: it answers its reason, and the copy
       # stays in service, as opening it does.
@@ -2000,7 +2147,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   # The end a refused writer should seat itself at, so its retry opens the successor where this segment
   # closed instead of racing the control plane's tiling rule.
   defp fenced_end(state, segment_id, base_offset) do
-    with {:ok, state, log} <- open_segment(state, segment_id, base_offset) do
+    with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset) do
       {:ok, state, log.next_offset}
     end
   end
@@ -2042,6 +2189,19 @@ defmodule Malachi.Cluster.ReplicationServer do
         {:ok, state, log} -> {:ok, state, log}
         {:error, reason} -> open_failed(state, segment_id, reason)
       end
+    end
+  end
+
+  # `open_segment/4` for a caller that is about to report where the segment ends, or to fence it there. A copy
+  # whose recovery kept a damaged tail cannot say: it reads up to the damage and holds bytes past it that it
+  # cannot read, and an end taken there may be below records it acknowledged. So it is refused and latched as
+  # failed (`:damaged_tail`), which is what `failed_segments/3` reports and what the heal pass acts on. Without
+  # the latch the refusal would be silent, and no pass would seal the segment or replace the copy.
+  defp vouching_segment(state, segment_id, base_offset) do
+    with {:ok, state, log} <- open_segment(state, segment_id, base_offset) do
+      if Log.damaged?(log),
+        do: {:error, {:storage, :damaged_tail}, fail_segment(state, segment_id, :damaged_tail)},
+        else: {:ok, state, log}
     end
   end
 
@@ -2180,6 +2340,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   # `failed_segments/3`.
   @spec fail_segment(state(), term(), term()) :: state()
   defp fail_segment(state, segment_id, reason) do
+    # A reader kept open for a copy latched earlier is closed too: whether the new latch still lets it read is
+    # decided on the next read (`read_segment/3`), which opens it again.
+    state = close_damaged(state, segment_id)
     {log, logs} = Map.pop(state.logs, segment_id)
     lost_buffer? = log != nil and Log.pending?(log)
     if log, do: :ok = Log.close(log)
@@ -2216,6 +2379,12 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   defp read_segment(state, segment_id, read) do
     cond do
+      # A copy latched for its damaged tail still reads up to the damage, as it did before anything asked it for
+      # an end: the latch stops writes and every answer about where the segment ends, not the records it can
+      # vouch for. A copy latched for anything else is the disk failing, and is not read.
+      Map.get(state.failed, segment_id) == :damaged_tail ->
+        read_damaged(state, segment_id, read)
+
       Map.has_key?(state.failed, segment_id) ->
         {:reply, storage_error(state, segment_id), state}
 
@@ -2245,8 +2414,49 @@ defmodule Malachi.Cluster.ReplicationServer do
   # Reads from a segment whose log is open. `:out_of_range` is the log's own answer for an offset below
   # its start (`Malachi.Log.read/3`), not a failure, and frames that stop at a gap or damage are only reported
   # (`read_frames/5`); any other error is the copy failing to be read.
-  defp read_open(state, segment_id, read) do
-    case read.(Map.fetch!(state.logs, segment_id)) do
+  # The log a latched copy is read through is kept apart from `state.logs`, which holds only copies in service: every
+  # write, fence and end report looks there, and none of them may find this one. It is opened on the first read after
+  # the latch, closed when the copy is deleted or latched again, and never written to.
+  defp read_damaged(state, segment_id, read) do
+    case damaged_log(state, segment_id) do
+      {:ok, state, log} -> answer_read(state, segment_id, read.(log))
+      :eof -> {:reply, :eof, state}
+      {:error, reason} -> {:reply, {:error, {:storage, reason}}, state}
+    end
+  end
+
+  defp damaged_log(state, segment_id) do
+    directory = segment_directory(state.directory, segment_id)
+
+    with :error <- Map.fetch(state.damaged_logs, segment_id),
+         {:ok, [_ | _]} <- Log.segment_offsets(directory),
+         {:ok, log} <- Log.recover(directory, state.log_opts) do
+      {:ok, put_in(state.damaged_logs[segment_id], log), log}
+    else
+      {:ok, %Log{} = log} -> {:ok, state, log}
+      {:ok, []} -> :eof
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp close_damaged(state, segment_id) do
+    case Map.pop(state.damaged_logs, segment_id) do
+      {nil, _damaged_logs} ->
+        state
+
+      {log, damaged_logs} ->
+        _ = Log.close(log)
+        %{state | damaged_logs: damaged_logs}
+    end
+  end
+
+  defp read_open(state, segment_id, read), do: answer_read(state, segment_id, read.(Map.fetch!(state.logs, segment_id)))
+
+  # One answer for a read of a copy in service and of one latched for its damaged tail. A storage error latches the
+  # copy, and for a latched one it replaces the reason: a disk that fails a read is no longer only a rotted tail, and
+  # a copy latched for it is not one the scrubber refetches onto the same disk.
+  defp answer_read(state, segment_id, answer) do
+    case answer do
       {:error, :out_of_range} = out_of_range ->
         {:reply, out_of_range, state}
 
@@ -2306,6 +2516,10 @@ defmodule Malachi.Cluster.ReplicationServer do
   # opened again from disk if anything writes to it, and the next sweep retries it through the branch
   # below, where it is no longer open here.
   defp drop_directory(state, name) do
+    Enum.each(state.damaged_logs, fn {segment_id, log} ->
+      if in_directory?(state, segment_id, name), do: Log.close(log)
+    end)
+
     case open_log_in(state, name) do
       {_segment_id, log} ->
         _ = Log.close(log)
@@ -2324,6 +2538,12 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   defp forget_directory(state, name) do
+    state = %{
+      state
+      | damaged_logs: Map.reject(state.damaged_logs, fn {id, _log} -> in_directory?(state, id, name) end),
+        damaged_work: forget_damaged_work(state.damaged_work, &in_directory?(state, &1, name))
+    }
+
     case open_log_in(state, name) do
       {segment_id, _log} ->
         %{
@@ -2341,8 +2561,168 @@ defmodule Malachi.Cluster.ReplicationServer do
   # `state.logs` is keyed by segment id and the directory mapping is one-way, so the only way to ask
   # "which open log lives in this directory" is to map every open id forward and compare.
   defp open_log_in(state, name) do
-    Enum.find(state.logs, fn {segment_id, _log} ->
-      Path.basename(segment_directory(state.directory, segment_id)) == name
-    end)
+    Enum.find(state.logs, fn {segment_id, _log} -> in_directory?(state, segment_id, name) end)
   end
+
+  defp in_directory?(state, segment_id, name), do: Path.basename(segment_directory(state.directory, segment_id)) == name
+
+  # --- the measurement and release of a copy with a damaged tail ---
+
+  # A finished answer for the same request over files that have not changed is the answer; work running, for this
+  # copy or another, is waited for; anything else starts it. Started in a monitored process that exits with its
+  # result, so a crash in it is a message here and never this server's.
+  #
+  # Linked while it runs, and unlinked before it exits: a server that stops takes its work with it, so no worker
+  # left behind writes a manifest or a seal marker into a directory a restarted server has opened, or deleted, or
+  # releases a copy in parallel with the new server's own release.
+  defp damaged_work(state, {segment_id, request}, work) do
+    directory = segment_directory(state.directory, segment_id)
+    identity = {files_identity(directory), request}
+    {kind, waiting} = if request == :measure, do: {:measure, :measuring}, else: {:release, :releasing}
+
+    case {state.damaged_work, Map.get(state.damaged_work.done, segment_id)} do
+      {_work, {^kind, ^identity, answer}} ->
+        {:reply, answer, state}
+
+      {%{running: %{}}, _done} ->
+        {:reply, waiting, state}
+
+      {%{done: done} = damaged_work, _stale_or_none} ->
+        {_pid, monitor} = spawn_monitor(linked_work(self(), identity, directory, work))
+        running = %{monitor: monitor, segment_id: segment_id, kind: kind, stale?: false}
+        damaged_work = %{damaged_work | running: running, done: Map.delete(done, segment_id)}
+        {:reply, waiting, %{state | damaged_work: damaged_work}}
+    end
+  end
+
+  defp linked_work(server, identity, directory, work) do
+    fn ->
+      Process.link(server)
+
+      result =
+        try do
+          work.(directory)
+        after
+          Process.unlink(server)
+        end
+
+      exit({:damaged_work, identity, result})
+    end
+  end
+
+  # A copy with no latch: remembered as released, absent here, or opened as a write would open it, which latches
+  # one whose damage is still undeclared.
+  defp release_unlatched(state, {segment_id, _release} = request, work) do
+    cond do
+      MapSet.member?(state.damaged_work.released, segment_id) ->
+        {:reply, :ok, state}
+
+      Log.segment_offsets(segment_directory(state.directory, segment_id)) == {:ok, []} ->
+        {:reply, :ok, state}
+
+      true ->
+        case vouching_segment(state, segment_id, 0) do
+          {:ok, state, _log} -> {:reply, :ok, mark_released(state, segment_id)}
+          {:error, {:storage, :damaged_tail}, state} -> damaged_work(state, request, work)
+          {:error, reason, state} -> {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
+  defp mark_released(state, segment_id),
+    do: update_in(state.damaged_work.released, &MapSet.put(&1, segment_id))
+
+  defp damaged_work_done(state, reason) do
+    %{running: running} = state.damaged_work
+    state = put_in(state.damaged_work.running, nil)
+
+    case reason do
+      # Work over a copy deleted while it ran describes files that are gone.
+      _any when running.stale? ->
+        state
+
+      {:damaged_work, identity, answer} ->
+        damaged_answer(state, running, identity, answer)
+
+      # A crash is this code failing, not the copy: logged, nothing kept, and the copy's latch left as it was, so
+      # the next pass asks again.
+      crash ->
+        Logger.error(
+          I18n.t(:damaged_copy_work_crashed,
+            segment_id: inspect(running.segment_id),
+            kind: running.kind,
+            reason: inspect(crash, limit: 20)
+          )
+        )
+
+        state
+    end
+  end
+
+  defp damaged_answer(state, %{kind: :release, segment_id: segment_id}, _identity, :ok) do
+    # A release clears only the latch it was for: a copy latched since for its device failing keeps that latch.
+    state = close_damaged(state, segment_id)
+
+    if Map.get(state.failed, segment_id) == :damaged_tail,
+      do: mark_released(%{state | failed: Map.delete(state.failed, segment_id)}, segment_id),
+      else: state
+  end
+
+  defp damaged_answer(state, %{kind: :release, segment_id: segment_id}, identity, {:error, refusal})
+       when refusal in [:undeclared_damage, :end_past_seal] do
+    Logger.error(I18n.t(:damaged_copy_release_refused, segment_id: inspect(segment_id), reason: refusal))
+    keep_damaged_answer(state, segment_id, {:release, identity, {:error, refusal}})
+  end
+
+  # A release the device failed is a failing copy, latched for that failure like any other write here.
+  defp damaged_answer(state, %{kind: :release, segment_id: segment_id}, _identity, {:error, reason}) do
+    if Map.get(state.failed, segment_id) == :damaged_tail,
+      do: fail_segment(state, segment_id, reason),
+      else: state
+  end
+
+  defp damaged_answer(state, %{kind: :measure, segment_id: segment_id}, identity, answer) do
+    # The device failing is not kept: the next call measures again. Any other answer is the file's, and kept.
+    if device_failure?(answer) do
+      Logger.warning(I18n.t(:damaged_copy_measure_failed, segment_id: inspect(segment_id), reason: inspect(answer)))
+      state
+    else
+      keep_damaged_answer(state, segment_id, {:measure, identity, answer})
+    end
+  end
+
+  defp keep_damaged_answer(state, segment_id, entry),
+    do: put_in(state.damaged_work.done[segment_id], entry)
+
+  defp device_failure?({:error, reason}) when is_atom(reason), do: true
+  defp device_failure?(_answer), do: false
+
+  defp forget_damaged_work(%{running: running, done: done, released: released}, forget?) do
+    running = if running && forget?.(running.segment_id), do: %{running | stale?: true}, else: running
+
+    %{
+      running: running,
+      done: Map.reject(done, fn {segment_id, _entry} -> forget?.(segment_id) end),
+      released: MapSet.reject(released, forget?)
+    }
+  end
+
+  # What a finished answer was measured over: each data file's name, size and inode. A file that grew, was cut,
+  # replaced or added since is another copy, and its answer is worked out again.
+  defp files_identity(directory) do
+    case File.ls(directory) do
+      {:ok, names} ->
+        for name <- Enum.sort(names), String.ends_with?(name, ".log") do
+          case File.stat(Path.join(directory, name)) do
+            {:ok, %{size: size, inode: inode}} -> {name, size, inode}
+            {:error, reason} -> {name, reason}
+          end
+        end
+
+      {:error, reason} ->
+        reason
+    end
+  end
+
+  defp work_opts(state), do: Keyword.take(state.log_opts, [:store])
 end

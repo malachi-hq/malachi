@@ -51,7 +51,9 @@ defmodule Malachi.Cluster.MachineVersion do
   `{:reclaim_arc, arc}`), and version 14 is where `Malachi.Cluster.Policy` introduced the consumer group
   fields (`consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
   `backlog_max_bytes`) and `Malachi.Metadata` the delete that retires a topic's ids (`{:retire_topic, topic}`
-  and `{:raise_floors, range_seq, group_epoch}`), so each time the others moved with nothing but that no-op.
+  and `{:raise_floors, range_seq, group_epoch}`), and version 15 is where `Malachi.Metadata` introduced the
+  seal that declares the offsets a single copy lost (`{:seal_segment, id, length, logical, stored, at, lost}`),
+  so each time the others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -124,7 +126,9 @@ defmodule Malachi.Cluster.MachineVersion do
   # 14 introduces the `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and
   # `backlog_max_bytes` policy fields in `Malachi.Cluster.Policy`, and `{:retire_topic, topic}` and
   # `{:raise_floors, range_seq, group_epoch}` in `Malachi.Metadata`, at the next version since 13 is released.
-  @code_version 14
+  # 15 introduces the seal that declares lost offsets in `Malachi.Metadata`: `{:seal_segment, id, length,
+  # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
+  @code_version 15
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}
