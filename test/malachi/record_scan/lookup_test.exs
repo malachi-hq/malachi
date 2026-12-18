@@ -112,7 +112,9 @@ defmodule Malachi.RecordScan.LookupTest do
   test "the reader ends with the read, and nothing it sent is left behind" do
     assert {:ok, _item} = read(fn _ -> [page([item(5)])] end, 5)
     assert_received {:started, reader, _opts}
-    refute Process.alive?(reader)
+    # the reader is told to end without waiting: it is gone once its monitor says so
+    monitor = Process.monitor(reader)
+    assert_receive {:DOWN, ^monitor, :process, ^reader, _reason}
     refute_received {:record_scan_page, _, _, _}
     refute_received {:DOWN, _, _, _, _}
   end

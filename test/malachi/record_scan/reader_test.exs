@@ -11,6 +11,7 @@ defmodule Malachi.RecordScan.ReaderTest do
   alias Malachi.RecordScan.Limits
   alias Malachi.RecordScan.Reader
   alias Malachi.Test.FakeSegmentStore
+  alias Malachi.Test.PollingHelper
 
   setup do
     {:ok, clock} = Agent.start_link(fn -> 0 end)
@@ -93,6 +94,28 @@ defmodule Malachi.RecordScan.ReaderTest do
 
     assert {:ok, %{at: 0, status: :end} = page} = page(reader, 0, %{at: 3, seeking: false})
     assert values(page) == ["v2", "v1", "v0"]
+  end
+
+  test "a page is cut at 256 KiB, and the next one starts where it was cut, in either direction", ctx do
+    big = :binary.copy("x", 100 * 1024)
+    topic = topic_with(for i <- 0..3, do: Record.new(big, key: "k#{i}"))
+    offsets = fn page -> Enum.map(page.items, & &1.offset) end
+
+    {:ok, forward} = start_reader(ctx, topic, max_inline_bytes: 1_048_576)
+    assert {:ok, %{at: 3, status: :more} = page} = page(forward, 0, %{at: 0, seeking: false})
+    assert offsets.(page) == [0, 1, 2]
+    next_turn(ctx)
+    assert {:ok, %{at: 4, status: :caught_up} = page} = page(forward, 0, %{at: 3, seeking: false})
+    assert offsets.(page) == [3]
+
+    Reader.stop(forward)
+    {:ok, backward} = start_reader(ctx, topic, direction: :backward, max_inline_bytes: 1_048_576)
+    next_turn(ctx)
+    assert {:ok, %{at: 1, status: :more} = page} = page(backward, 0, %{at: 4, seeking: false})
+    assert offsets.(page) == [3, 2, 1]
+    next_turn(ctx)
+    assert {:ok, %{at: 0, status: :end} = page} = page(backward, 0, %{at: 1, seeking: false})
+    assert offsets.(page) == [0]
   end
 
   test "a timestamp seek keeps the records from the first at or after its time", ctx do
@@ -312,7 +335,7 @@ defmodule Malachi.RecordScan.ReaderTest do
       assert GenServer.call(copies.head, :asked) == 1
 
       # once the late answer is in, the head is asked again
-      Process.sleep(600)
+      PollingHelper.wait_until!(fn -> :gen_server.reqids_size(:sys.get_state(reader).pending) == 0 end)
       :ok = GenServer.call(copies.head, {:setup, copies.primary, 0})
       next_turn(ctx)
       assert {:ok, _page} = page(reader, 0, %{at: 2, seeking: false})

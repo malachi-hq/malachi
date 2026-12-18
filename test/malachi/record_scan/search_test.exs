@@ -110,7 +110,7 @@ defmodule Malachi.RecordScan.SearchTest do
 
     search_opts =
       [governor: ctx.governor, start_reader: fn _node, reader_opts -> FakeReader.start(reader_opts, script, test) end] ++
-        Keyword.take(opts, [:limits, :progress_ms])
+        Keyword.take(opts, [:limits, :progress_ms, :revalidate_ms])
 
     task =
       Task.async(fn ->
@@ -208,6 +208,43 @@ defmodule Malachi.RecordScan.SearchTest do
 
     assert ended_with(events, "done", "revoked")
     refute_received {:read, _, _, _}
+  end
+
+  test "a response inlines at most 32 MiB of values, counted across its data events", ctx do
+    topic = topic_with(2)
+    # sized as the response sees them: two values of 20 MiB do not both fit in 32 MiB
+    large = fn offset -> %{item(offset) | value_size: 20 * 1024 * 1024} end
+
+    # one record a page, so each goes out in a data event of its own
+    script = fn
+      0, %{at: 0} -> [page([large.(0)], 1, :more)]
+      0, %{at: 1} -> [page([large.(1)], 2, :caught_up)]
+    end
+
+    {{:ended, _}, events} = run(ctx, topic, [{"seek", "earliest"}], script)
+
+    assert [first, second] = for(%{"event" => "data", "data" => %{"records" => [record]}} <- events, do: record)
+    assert %{"too_large" => false, "value" => %{"data" => "v0"}} = first
+    assert %{"too_large" => true, "value" => nil, "value_url" => "/api/v1/topics/" <> _} = second
+  end
+
+  test "the session and the role are checked again once the revalidation interval has passed", ctx do
+    topic = topic_with(1)
+    test = self()
+    script = fn 0, _position -> raise "nothing is read once the session is gone" end
+
+    check = fn kind ->
+      send(test, {:checked, kind})
+      if kind == :session, do: :revoked, else: :ok
+    end
+
+    # the search opened before the interval passed: the check before its first page is the session's
+    {{:ended, _}, events} =
+      run(ctx, topic, [{"seek", "earliest"}], script, check: check, revalidate_ms: 0)
+
+    assert_received {:checked, :session}
+    refute_received {:checked, :page}
+    assert ended_with(events, "done", "revoked")
   end
 
   test "a store that cannot say whether the user may read ends the search with an error", ctx do

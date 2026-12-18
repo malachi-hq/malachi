@@ -68,7 +68,8 @@ defmodule Malachi.RecordScan.Search do
   Opens the search of `query` over its topic's `ranges` and `segments` (by range id), planned as
   `Malachi.RecordScan.Plan` does, for `request`. Options, for a test: `:governor`, `:limits`,
   `:start_reader` (how a reader is started on a node, `Malachi.RecordScan.Reader.start/1` through `:erpc` by
-  default) and `:progress_ms` (how often a `progress` event is sent).
+  default), `:progress_ms` (how often a `progress` event is sent) and `:revalidate_ms` (how often the
+  session and the role are checked again, every #{@revalidate_ms} ms by default).
 
   `{:error, reason}` before anything was read: a plan error (`t:Malachi.RecordScan.Plan.error/0`), `:busy` or
   `:user_busy` when a node has no slot, `:unsupported_node` when a node that serves a range runs a release
@@ -80,6 +81,7 @@ defmodule Malachi.RecordScan.Search do
     limits = Keyword.get_lazy(opts, :limits, &Limits.get/0)
     start_reader = Keyword.get(opts, :start_reader, &start_remote/2)
     progress_ms = Keyword.get(opts, :progress_ms, if(query.key, do: @keyed_progress_ms, else: @progress_ms))
+    revalidate_ms = Keyword.get(opts, :revalidate_ms, @revalidate_ms)
     search_id = make_ref()
 
     with {:ok, plan} <- Plan.build(query, ranges, segments),
@@ -93,6 +95,7 @@ defmodule Malachi.RecordScan.Search do
         limits: limits,
         start_reader: start_reader,
         progress_ms: progress_ms,
+        revalidate_ms: revalidate_ms,
         search_id: search_id,
         ranges: Map.new(ranges, fn %{id: {_topic, seq}} = range -> {seq, range} end),
         readers: %{},
@@ -267,7 +270,9 @@ defmodule Malachi.RecordScan.Search do
 
   defp check_and_read(conn, state, seqs) do
     {kind, state} =
-      if now() - state.checked_at >= @revalidate_ms, do: {:session, %{state | checked_at: now()}}, else: {:page, state}
+      if now() - state.checked_at >= state.revalidate_ms,
+        do: {:session, %{state | checked_at: now()}},
+        else: {:page, state}
 
     case state.request.check.(kind) do
       :ok -> with_written(conn, state, &phase(&1, &2, seqs), &(&1 |> request_pages(&2, seqs) |> await()))

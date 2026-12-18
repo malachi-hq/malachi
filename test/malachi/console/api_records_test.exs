@@ -19,6 +19,7 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.RecordScan.Governor
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.HttpClient
+  alias Malachi.Test.PollingHelper
 
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
@@ -474,8 +475,7 @@ defmodule Malachi.Console.ApiRecordsTest do
   test "every slot is given back when the search ends", ctx do
     topic = topic_with([Record.new("a", key: "a")])
     for _ <- 1..3, do: assert(%{"data" => %{"reason" => "exhausted"}} = done(search(ctx.token, topic: topic)))
-    Process.sleep(50)
-    assert %{search: 0, reader: 0} = Governor.in_use()
+    PollingHelper.wait_until!(fn -> match?(%{search: 0, reader: 0}, Governor.in_use()) end)
   end
 
   describe "one record by its cursor" do
@@ -633,8 +633,7 @@ defmodule Malachi.Console.ApiRecordsTest do
         true = Process.register(pid, Malachi.AuditLog)
       end
 
-      Process.sleep(50)
-      assert %{record: 0} = Governor.in_use()
+      PollingHelper.wait_until!(fn -> match?(%{record: 0}, Governor.in_use()) end)
     end
 
     test "with no record slot left the read answers 429", ctx do
