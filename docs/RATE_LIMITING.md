@@ -88,7 +88,7 @@ reads go through:
 
 | limit | keyed by | applied at | default |
 |---|---|---|---|
-| read rate | node, every search together | each read, charged after it ends | 2 MiB/s (`MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC`) |
+| read rate | node, every search together | each read, charged after it ends | 1 MiB/s (`MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC`) |
 | one read at a time | node | each read, then a pause of four times its duration, at most 5 s | always |
 | readers | node | a search's reader on the node that serves its ranges | 8 |
 | searches | node that receives them, and user | a search request | 8, 2 per user |

@@ -193,7 +193,7 @@ parameters, events and answers are in `docs/design/operator-interfaces.md`, sect
 - **What a search costs, and its limits.** Searches read on the node that serves each range, outside the
   broker's loop but through the process that appends to it, so they are rationed per node: one read at a
   time, then a pause four times as long as the read took (at most 5 s), within
-  `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` (2 MiB/s) for every search together. A node runs at most 8
+  `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` (1 MiB/s) for every search together. A node runs at most 8
   readers and receives at most 8 searches, 2 per user; single record reads have 4
   slots of their own, 2 per user. Over a limit, the request is answered `429` before anything is read. One
   request reads at most 256 MiB or for 60 s, then ends with `done` and a `next` to resume from.
@@ -203,6 +203,10 @@ parameters, events and answers are in `docs/design/operator-interfaces.md`, sect
   restart, a search across many ranges is slow: search by `key`, `range` or time instead. A key search
   without a time over a large topic takes many requests; each ends at its budget and `next` goes on.
   Searches received by different nodes can add up on the node that holds a sealed segment.
+  Each read holds the process that appends to the range for a few milliseconds, so while a search reads, a
+  node's produce and consume p99 rise: measured on Linux at 2 MiB/s, by 1 to 14% from one run to another,
+  with throughput and p50 unchanged. The default is half that rate. Raise it only where a faster search is
+  worth a slower tail.
 - **Nothing a search reads is consumption.** No group, no commit, no consumer metric.
 
 ## The distribution buffer

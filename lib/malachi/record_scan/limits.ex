@@ -10,7 +10,7 @@ defmodule Malachi.RecordScan.Limits do
 
   | Field | Default | Where it holds |
   |---|---|---|
-  | `read_bytes_per_sec` | 2 MiB | the node that runs the reads, all searches together |
+  | `read_bytes_per_sec` | 1 MiB | the node that runs the reads, all searches together |
   | `readers` | 8 | readers running on a node |
   | `searches` | 8 | searches a node has received and is answering |
   | `searches_per_user` | 2 | searches of one user on one node, counted once per search |
@@ -25,7 +25,7 @@ defmodule Malachi.RecordScan.Limits do
   @mib 1024 * 1024
 
   @defaults [
-    read_bytes_per_sec: 2 * @mib,
+    read_bytes_per_sec: @mib,
     readers: 8,
     searches: 8,
     searches_per_user: 2,
