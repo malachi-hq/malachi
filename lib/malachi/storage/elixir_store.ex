@@ -76,6 +76,7 @@ defmodule Malachi.Storage.ElixirStore do
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Directory
   alias Malachi.Storage.Preallocation
+  alias Malachi.Storage.TailProof
   alias Malachi.Telemetry
 
   @default_index_interval 4096
@@ -339,11 +340,13 @@ defmodule Malachi.Storage.ElixirStore do
     with :ok <- readable(halt),
          {:ok, %{size: file_size}} <- File.stat(path),
          {:ok, shape} <- tail_shape(file_descriptor, valid_bytes, file_size),
-         classification = classify_tail(halt, shape),
+         expected = segment.base_offset + record_count,
+         {classification, key} =
+           proven(classify_tail(halt, shape), sealed?, file_descriptor, valid_bytes, expected, file_size, halt),
          action = action_for(classification, sealed?),
          :ok <- apply_tail_action(action, file_descriptor, valid_bytes, shape, prealloc_bytes),
          {:ok, preallocated_to} <- recovered_preallocation(action, sealed?, prealloc_bytes) do
-      integrity = integrity_verdict(verdict_key(classification, halt), valid_bytes, shape, sealed?, prealloc_bytes > 0)
+      integrity = integrity_verdict(key, valid_bytes, shape, sealed?, prealloc_bytes > 0)
 
       segment = %Segment{
         segment
@@ -390,6 +393,20 @@ defmodule Malachi.Storage.ElixirStore do
   # active one.
   defp append_refusal(:preserve, false), do: :damaged_tail
   defp append_refusal(_action, _sealed?), do: nil
+
+  # A tail classified torn is discarded, and a torn write is safe to discard only because it was never
+  # acknowledged. So an active segment's torn tail is first checked for proof that its frame was written
+  # whole (`Malachi.Storage.TailProof`), and kept as rot when there is any. A sealed segment skips it: its
+  # tail is preserved whatever it is called. Answers the classification and the verdict key together.
+  defp proven(:torn, false, file_descriptor, valid_bytes, expected, file_size, halt) do
+    case TailProof.prove(file_descriptor, valid_bytes, expected, file_size, halt) do
+      {:rot, reason} -> {:rot, {:rot, reason}}
+      :torn -> {:torn, :torn}
+    end
+  end
+
+  defp proven(classification, _sealed?, _file_descriptor, _valid_bytes, _expected, _file_size, halt),
+    do: {classification, verdict_key(classification, halt)}
 
   defp readable({:read_error, reason}), do: {:error, reason}
   defp readable(_halt), do: :ok
@@ -447,10 +464,14 @@ defmodule Malachi.Storage.ElixirStore do
   after its end. That is the test, and it is bounded: it looks at one window past the damage rather
   than scanning the rest of the segment.
 
-  It has one known way to be wrong, and it is deliberate: a record whose value legitimately ends in
-  NUL bytes, sitting in the last frame of a segment, rotted, would be read as torn and dropped
-  rather than reported. It is pinned by a test that names it. The trade is that the alternative,
-  calling every interrupted flush corruption, would have every unclean restart report damage.
+  The signature is not enough on its own, because some rot carries it too: a last entry with no
+  headers ends in the four zeros of its header count, and a rotted length runs the scan out of bytes.
+  So recovery checks a torn tail for proof that its frame was written whole before it discards it,
+  and keeps it as rot when there is any (`Malachi.Storage.TailProof`, which lists the rules and what
+  they cannot tell). What stays out of reach is deliberate: a last frame whose written bytes end in
+  zeros beyond its last four, rotted, is still read as torn and dropped rather than reported. It is
+  pinned by a test that names it. The trade is that the alternative, calling every interrupted flush
+  corruption, would have every unclean restart report damage.
   """
   @spec classify_tail(:eof | :blank | {:error, atom()}, map()) :: tail_classification()
   def classify_tail(:eof, %{trailing_bytes: 0}), do: :clean
@@ -538,8 +559,74 @@ defmodule Malachi.Storage.ElixirStore do
     window = min(@tail_window_bytes, trailing_bytes)
 
     case :file.pread(file_descriptor, valid_bytes, window) do
-      {:ok, chunk} -> {:ok, shape_of(chunk, trailing_bytes)}
+      {:ok, chunk} -> widen(file_descriptor, valid_bytes, file_size, chunk, shape_of(chunk, trailing_bytes))
       :eof -> {:ok, shape_of(<<>>, trailing_bytes)}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # A window with no zeros in it, opening a frame that claims more than the window, says nothing about
+  # where the write stopped: a frame larger than the window is ordinary in a batch segment. So the zeros
+  # are looked for up to the end the frame declares, when that end is inside the file, and the shape is
+  # taken from where they start. That is what lets a write interrupted past the window still read as
+  # torn, and it is what the discard zeroes up to: stopping at the window would leave the rest of the
+  # torn frame past the write position, where smaller appends would not cover it.
+  defp widen(file_descriptor, valid_bytes, file_size, chunk, %{written_bytes: written} = shape)
+       when written == byte_size(chunk) and written > 0 and shape.trailing_bytes > written do
+    claimed = claimed_frame_size(chunk, written)
+    frame_end = valid_bytes + claimed
+
+    with true <- claimed > written and frame_end <= file_size,
+         {:ok, last_written} <- last_written(file_descriptor, valid_bytes + written, frame_end),
+         true <- last_written < frame_end,
+         {:ok, blank_after?} <- blank_window_at(file_descriptor, frame_end, file_size) do
+      written = last_written - valid_bytes
+
+      {:ok,
+       %{
+         shape
+         | written_bytes: written,
+           blank_tail_bytes: if(blank_after?, do: shape.trailing_bytes - written, else: 0),
+           zeros_start_inside_frame?: true,
+           zeros_reach_the_end?: blank_after?
+       }}
+    else
+      {:error, _reason} = error -> error
+      _whole_or_beyond_the_file -> {:ok, shape}
+    end
+  end
+
+  defp widen(_file_descriptor, _valid_bytes, _file_size, _chunk, shape), do: {:ok, shape}
+
+  # Where the last written byte in `[from, to)` ends, searching back from `to` a window at a time, or
+  # `from` when the whole range is zeros.
+  defp last_written(_file_descriptor, from, to) when to <= from, do: {:ok, from}
+
+  defp last_written(file_descriptor, from, to) do
+    start = max(from, to - @tail_window_bytes)
+
+    case :file.pread(file_descriptor, start, to - start) do
+      {:ok, chunk} ->
+        case non_zero_prefix(chunk) do
+          0 -> last_written(file_descriptor, from, start)
+          length -> {:ok, start + length}
+        end
+
+      :eof ->
+        {:ok, from}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  # Whether the window at `position` is unwritten, the same bounded look `shape_of/2` takes.
+  defp blank_window_at(_file_descriptor, position, file_size) when position >= file_size, do: {:ok, true}
+
+  defp blank_window_at(file_descriptor, position, file_size) do
+    case :file.pread(file_descriptor, position, min(@tail_window_bytes, file_size - position)) do
+      {:ok, chunk} -> {:ok, all_zero?(chunk)}
+      :eof -> {:ok, true}
       {:error, _reason} = error -> error
     end
   end
@@ -1785,11 +1872,9 @@ defmodule Malachi.Storage.ElixirStore do
         {valid_bytes, accumulator, {:error, :bad_offset}}
 
       :incomplete ->
-        case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
-          {:ok, chunk} -> do_walk(file_descriptor, scan, expected, valid_bytes, carry <> chunk, accumulator)
-          :eof -> {valid_bytes, accumulator, :eof}
-          {:error, reason} -> {valid_bytes, accumulator, {:read_error, reason}}
-        end
+        if beyond_the_file?(file_descriptor, valid_bytes, carry),
+          do: {valid_bytes, accumulator, :eof},
+          else: read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator)
 
       # Unwritten preallocated space, but only if it stays unwritten. A zero frame header with data
       # behind it is damage wearing the shape of empty room, and believing it would end the scan
@@ -1803,6 +1888,25 @@ defmodule Malachi.Storage.ElixirStore do
 
       {:error, reason} ->
         {valid_bytes, accumulator, {:error, reason}}
+    end
+  end
+
+  # A frame that claims more than one more window, checked against the file before any of it is read:
+  # a length that rotted can claim gigabytes, and gathering windows up to the end of the file to learn
+  # that it ends there held the whole file in the loop that recovers it. The answer is the one the
+  # reads would have reached, the file ending inside the frame.
+  defp beyond_the_file?(file_descriptor, valid_bytes, carry) do
+    claimed = Frames.claimed_size(carry)
+
+    claimed > byte_size(carry) + @read_window_bytes and
+      :file.pread(file_descriptor, valid_bytes + claimed - 1, 1) == :eof
+  end
+
+  defp read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator) do
+    case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
+      {:ok, chunk} -> do_walk(file_descriptor, scan, expected, valid_bytes, carry <> chunk, accumulator)
+      :eof -> {valid_bytes, accumulator, :eof}
+      {:error, reason} -> {valid_bytes, accumulator, {:read_error, reason}}
     end
   end
 
