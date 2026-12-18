@@ -1283,15 +1283,19 @@ defmodule Malachi.Application do
     Malachi.LogMembership |> MembershipServer.alive_members() |> Enum.map(fn {_name, node} -> node end)
   end
 
+  @doc false
   # The retention/heal coordinators. Sharded control plane (1C-b-ii): a DynamicSupervisor plus a manager
-  # that runs one coordinator pair per vnode this node leads. Otherwise (single-node, or a single-vnode
-  # cluster): the node-wide coordinators of 1C-a: heal whenever clustered, retention when a policy is set.
-  defp coordinator_children(cluster, nil) do
+  # that runs one coordinator pair per vnode this node leads (`vnode_coordinator_children/1`). Otherwise
+  # (single-node, or a single-vnode cluster): the node-wide coordinators of 1C-a: heal whenever clustered,
+  # retention when a policy is set. A single node is a cluster of one member (`Malachi.Config.log_cluster/2`),
+  # so only the in-memory measurement mode runs without a heal pass. Whatever the replication factor.
+  @spec coordinator_children(atom() | nil, term()) :: [Supervisor.child_spec() | {module(), term()}]
+  def coordinator_children(cluster, nil) do
     heal = if cluster, do: [healer_child()], else: []
     [group_coordinator_child()] ++ heal ++ retention_children(cluster)
   end
 
-  defp coordinator_children(_cluster, _vnodes) do
+  def coordinator_children(_cluster, _vnodes) do
     [vnode_coordinator_tree_spec()]
   end
 
@@ -2020,7 +2024,7 @@ defmodule Malachi.Application do
   # restarted without the manager losing its handle), returning that supervisor's pid: the handle the
   # manager stops the vnode by.
   defp start_vnode_coordinators(vnode_id) do
-    children = [heal_vnode_child(vnode_id), group_coordinator_vnode_child(vnode_id), retention_vnode_child(vnode_id)]
+    children = vnode_coordinator_children(vnode_id)
 
     spec = %{
       id: {Malachi.LogVnodeCoordinators, vnode_id},
@@ -2032,6 +2036,12 @@ defmodule Malachi.Application do
     {:ok, pid} = DynamicSupervisor.start_child(@vnode_coordinator_supervisor, spec)
     pid
   end
+
+  @doc false
+  # The coordinators of one vnode this node leads: its heal pass, its consumer groups and its retention.
+  @spec vnode_coordinator_children(atom()) :: [Supervisor.child_spec()]
+  def vnode_coordinator_children(vnode_id),
+    do: [heal_vnode_child(vnode_id), group_coordinator_vnode_child(vnode_id), retention_vnode_child(vnode_id)]
 
   defp stop_vnode_coordinators(pid) do
     _ = DynamicSupervisor.terminate_child(@vnode_coordinator_supervisor, pid)

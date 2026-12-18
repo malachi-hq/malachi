@@ -422,10 +422,11 @@ verify_acked() {
   # never converges is still reported, by check_convergence, which owns that invariant.
   wait_healthy || echo "cluster not fully healthy before the scan; verifying anyway"
 
-  checker_run "verify $CHAOS_HOSTS $CHAOS_TOPIC /chaos/acked.log" >"$WORK/verify.log" 2>&1
+  # VERIFY_ALLOW (allow=/chaos/<file>) names acknowledged values a seal declared lost, which no read can find.
+  checker_run "verify $CHAOS_HOSTS $CHAOS_TOPIC /chaos/acked.log${VERIFY_ALLOW:+ $VERIFY_ALLOW}" >"$WORK/verify.log" 2>&1
   # The counts line comes before the verdict, so a fixed tail of 3 used to cut it off exactly when it
   # mattered most.
-  grep -E "^(acked=|VERIFY|[0-9]+ values not visible|missing |first missing)" "$WORK/verify.log" | tail -6
+  grep -E "^(declared lost=|acked=|VERIFY|[0-9]+ values not visible|missing |first missing)" "$WORK/verify.log" | tail -7
   # The checker dumps the page trace and the segment map on any non-OK verdict. Printed separately
   # from the tail above so neither can push the verdict itself out of view, and only when there is
   # one: this is the evidence a rerun cannot recover, because by then the cluster has moved on.

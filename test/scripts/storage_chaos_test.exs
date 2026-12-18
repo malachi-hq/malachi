@@ -61,10 +61,10 @@ defmodule StorageChaosTest do
       refute Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "up "))
     end
 
-    test "prints the host load and replaces only its own cluster in phase 2", ctx do
+    test "prints the host load and replaces only its own cluster in phases 2 and 3", ctx do
       assert {output, 0} = run_drill(ctx, [])
       assert output =~ ~r/host load: load average/
-      assert Enum.count(docker_calls(ctx), &String.contains?(&1, "down -v")) == 2
+      assert Enum.count(docker_calls(ctx), &String.contains?(&1, "down -v")) == 3
     end
 
     # This build always serves the stream keys: the drill starts each phase's checker on a cluster it never
@@ -76,7 +76,7 @@ defmodule StorageChaosTest do
       ups = at.(~r/^up -d/)
       checkers = at.("chaos_checker.exs produce")
 
-      assert length(ups) == 2 and length(checkers) == 2
+      assert length(ups) == 3 and length(checkers) == 3
       assert at.("malachi.flag enable producer_streams") == []
 
       for {up, checker} <- Enum.zip(ups, checkers), do: assert(up < checker)
@@ -92,7 +92,7 @@ defmodule StorageChaosTest do
       flags = at.("malachi.flag enable verbatim_replication")
       checkers = at.("chaos_checker.exs produce")
 
-      assert length(ups) == 2 and length(flags) == 2 and length(checkers) == 2
+      assert length(ups) == 3 and length(flags) == 3 and length(checkers) == 3
       for {up, flag, checker} <- Enum.zip([ups, flags, checkers]), do: assert(up < flag and flag < checker)
       assert %{"details" => %{"verbatim_replication" => true}} = result(ctx)
     end
@@ -271,7 +271,8 @@ defmodule StorageChaosTest do
 
       assert File.ls!(Path.join(evidence, "03-checker-logs")) |> Enum.sort() == [
                "checker-phase1.log",
-               "checker-phase2.log"
+               "checker-phase2.log",
+               "checker-phase3.log"
              ]
 
       assert File.read!(Path.join([evidence, "01-repair", "copies.txt"])) =~ "COPIES verdict=behind"
@@ -294,6 +295,70 @@ defmodule StorageChaosTest do
       for capture <- ["01-repair", "03-invariant-4"], n <- 1..3 do
         assert File.dir?(Path.join([evidence, capture, "malachi-cluster-#{n}"]))
       end
+    end
+  end
+
+  describe "the single-copy phase (event k)" do
+    test "rots the copy after writing down its records, and lets the read miss only what the seal declared lost",
+         ctx do
+      assert {output, 0} = run_drill(ctx, [])
+      assert output =~ "== event k: rot inside the written records of the only copy of an active segment =="
+      assert output =~ "RECORDS dir=/copies/malachi_log/chaos_acked-r0-s2 count=40"
+      assert output =~ "sealed with lost=20:1:exact after"
+      assert output =~ "next in its range: SEGMENT range=0 seq=3 state=active"
+      assert output =~ "acks kept flowing through the seal of the rotted single copy"
+      assert output =~ "LOST OK kept=39 lost=1 declared=20:1:exact"
+
+      calls = docker_calls(ctx)
+      at = fn pattern -> Enum.find_index(calls, &(&1 =~ pattern)) end
+      records = at.("chaos_checker.exs records /copies/malachi_log/chaos_acked-r0-s2 /chaos/rot-before.txt")
+      rot = at.("too few to rot one in the middle")
+
+      restart =
+        calls |> Enum.with_index() |> Enum.find(fn {call, i} -> i > rot and call == "start malachi-cluster-1" end)
+
+      lost = at.("chaos_checker.exs lost /chaos/rot-before.txt /copies/malachi_log/chaos_acked-r0-s2 20:1:exact")
+
+      assert records < rot and rot < elem(restart, 1) and elem(restart, 1) < lost
+      # Read-only, and without starting the stopped node.
+      assert Enum.at(calls, records) =~ ":/copies:ro"
+      assert Enum.at(calls, records) =~ "--no-deps"
+
+      verifies = Enum.filter(calls, &(&1 =~ "chaos_checker.exs verify"))
+      assert length(verifies) == 3
+      assert List.last(verifies) =~ "/chaos/acked.log allow=/chaos/rot-lost.txt"
+      refute Enum.any?(Enum.drop(verifies, -1), &(&1 =~ "allow="))
+    end
+
+    for {stub, message} <- [
+          {"never", "FAIL: the segment whose only copy rotted was never sealed: its range stays blocked"},
+          {"nolost", "FAIL: the segment whose only copy rotted was sealed without declaring what it lost"},
+          {"alone", "FAIL: no segment followed the sealed one in its range: producers did not move on"},
+          {"stalled", "FAIL: no produce was acknowledged through the seal of the rotted single copy"},
+          {"unlogged", "FAIL: the seal of the rotted single copy was not logged by any node"},
+          {"mismatch", "FAIL: the rotted single copy lost more than its seal declared, or serves something else"}
+        ] do
+      test "fails when #{stub}", ctx do
+        assert {output, 1} = run_drill(ctx, [{"STUB_ROT", unquote(stub)}, {"PROGRESS_TIMEOUT_S", "2"}])
+        assert output =~ unquote(message)
+      end
+    end
+
+    test "allows nothing to be missing unless the comparison passed", ctx do
+      for stub <- ~w(never mismatch) do
+        File.rm_rf!(ctx.log)
+        assert {_output, 1} = run_drill(ctx, [{"STUB_ROT", stub}])
+        refute Enum.any?(docker_calls(ctx), &(&1 =~ "allow="))
+      end
+    end
+
+    test "ends the run, with the node started again, when the records cannot be read before the rot", ctx do
+      assert {output, 1} = run_drill(ctx, [{"STUB_ROT", "unread"}])
+      assert output =~ "FAIL: the records of /data/malachi_log/chaos_acked-r0-s2 on malachi-cluster-1 could not be read"
+
+      calls = docker_calls(ctx)
+      refute Enum.any?(calls, &(&1 =~ "too few to rot one in the middle"))
+      assert List.last(Enum.filter(calls, &String.starts_with?(&1, "start "))) == "start malachi-cluster-1"
     end
   end
 
@@ -429,6 +494,10 @@ defmodule StorageChaosTest do
   #   STUB_TOPOLOGY      unreadable: every topology call fails
   #   STUB_COPY_AFTER    how many looks at a follower find no log file of the segment before one appears; a
   #                      damage run before it appears fails, as it does when its file is missing
+  #   STUB_ROT           phase 3 (RF=1), once the rot is injected: never (the segment is never sealed), nolost
+  #                      (sealed without declaring a loss), alone (no segment follows it), stalled (no ack after
+  #                      the restart), unlogged (no node logs the seal), mismatch (the copy lost more than it
+  #                      declared), unread (its records cannot be read before the rot); anything else passes
   defp docker_stub do
     ~S"""
     #!/usr/bin/env bash
@@ -501,19 +570,44 @@ defmodule StorageChaosTest do
               echo "same  /data/malachi_log/chaos_acked-r0-s1/00000000000000000000.log"
             fi ;;
         esac ;;
-      logs) echo "segment {{\"chaos_acked\", 0}, 14}'s copy on this node failed in storage (:enospc)" ;;
+      logs)
+        echo "segment {{\"chaos_acked\", 0}, 14}'s copy on this node failed in storage (:enospc)"
+        [ "${STUB_ROT:-}" = unlogged ] || echo "sealing single-copy segment {{\"chaos_acked\", 0}, 2} at 41, past its damaged tail" ;;
       run)
         case "$*" in
           *"chaos_checker.exs produce"*)
             prev=""
             for a in "$@"; do
-              if [ "$prev" = -v ] && [ "${a%:/chaos}" != "$a" ]; then echo c-1 > "${a%:/chaos}/acked.log"; fi
+              if [ "$prev" = -v ] && [ "${a%:/chaos}" != "$a" ]; then
+                echo c-1 > "${a%:/chaos}/acked.log"
+                echo "${a%:/chaos}" > "$STUB_LOG.work"
+              fi
               prev="$a"
             done ;;
           *"chaos_checker.exs verify"*)
             echo "acked=1 read=1 missing=0"
             echo "VERIFY OK: every acknowledged write survived" ;;
+          *"chaos_checker.exs records"*)
+            [ "${STUB_ROT:-}" = unread ] && { echo "RECORDS FAILED dir=x :enoent"; exit 1; }
+            echo "RECORDS dir=/copies/malachi_log/chaos_acked-r0-s2 count=40" ;;
+          *"chaos_checker.exs lost"*)
+            [ "${STUB_ROT:-}" = mismatch ] && { echo "LOST FAILED declared=20:1:exact undeclared=1:21 changed=- served=-"; exit 1; }
+            echo "LOST OK kept=39 lost=1 declared=20:1:exact" ;;
           *"chaos_checker.exs topology"*)
+            if [ "${RF:-}" = 1 ]; then
+              if grep -qF 'too few to rot one in the middle' "$STUB_LOG"; then
+                [ "${STUB_ROT:-}" = stalled ] || echo c-2 >> "$(cat "$STUB_LOG.work")/acked.log"
+                case "${STUB_ROT:-}" in
+                  never) echo "SEGMENT range=0 seq=2 state=active start=0 length= bytes= primary=malachi@malachi1 replicas=malachi@malachi1" ;;
+                  nolost) echo "SEGMENT range=0 seq=2 state=sealed start=0 length=41 bytes=1640 primary=malachi@malachi1 replicas=malachi@malachi1" ;;
+                  *) echo "SEGMENT range=0 seq=2 state=sealed start=0 length=41 bytes=1640 primary=malachi@malachi1 replicas=malachi@malachi1 lost=20:1:exact" ;;
+                esac
+                [ "${STUB_ROT:-}" = alone ] || echo "SEGMENT range=0 seq=3 state=active start=41 length= bytes= primary=malachi@malachi2 replicas=malachi@malachi2"
+              else
+                echo "SEGMENT range=0 seq=2 state=active start=0 length= bytes= primary=malachi@malachi1 replicas=malachi@malachi1"
+              fi
+              exit 0
+            fi
             calls_file="$STUB_LOG.topology"
             calls=$(( $(cat "$calls_file" 2>/dev/null || echo 0) + 1 ))
             echo "$calls" > "$calls_file"

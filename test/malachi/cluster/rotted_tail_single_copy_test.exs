@@ -11,14 +11,18 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
 
   import ExUnit.CaptureLog
 
+  alias Malachi.Broker
+  alias Malachi.Broker.Skip
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
   alias Malachi.Log.Manifest
   alias Malachi.Metadata
+  alias Malachi.Storage.Layout
   alias Malachi.Test.FaultySegmentStore
   alias Malachi.Test.RottedCopy
   alias Malachi.Test.SegmentBytes
+  alias Malachi.Test.SegmentFilesHelper
   alias Malachi.Test.TmpDir
 
   import Malachi.Test.RottedCopy, only: [records: 1, start_server: 2, flip_byte: 2]
@@ -511,6 +515,81 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
       assert first =~ "was not sealed (:nothing_lost)"
       refute second =~ "was not sealed"
       assert Metadata.get_segment(source.(), segment_id).state == :active
+    end
+  end
+
+  describe "end to end on a single node" do
+    # The broker over a real replication server: what a producer and a consumer see, not only the control plane.
+    defp replicate(ref, segment_id, replica_set, base, records, format),
+      do: ReplicationServer.replicate(ref, segment_id, replica_set, base, records, format)
+
+    defp read(ref, segment_id, offset, max), do: ReplicationServer.read(ref, segment_id, offset, max)
+
+    defp produce(broker, value), do: Broker.produce(Agent.get(broker, & &1), "events", records([value]), &replicate/6)
+
+    defp produce!(broker, value) do
+      Agent.update(broker, fn state ->
+        {state, {:ok, _placements}} = Broker.produce(state, "events", records([value]), &replicate/6)
+        state
+      end)
+    end
+
+    # Pages from the start until a page comes back empty, as a consumer does.
+    defp consume(broker, range_id), do: consume(Agent.get(broker, & &1), range_id, :start, {[], []})
+
+    defp consume(state, range_id, cursor, {values, skips}) do
+      case Broker.read_consume(state, range_id, cursor, 100, &read/4) do
+        {:ok, [], _next, page_skips} ->
+          {Enum.reverse(values), skips ++ page_skips}
+
+        {:ok, page, next, page_skips} ->
+          consume(state, range_id, next, {Enum.reverse(Enum.map(page, & &1.value)) ++ values, skips ++ page_skips})
+      end
+    end
+
+    test "a rotted tail is sealed past every acknowledged offset, writes move on, and reads cross the hole" do
+      name = :"e2e_#{System.unique_integer([:positive])}"
+      directory = TmpDir.path("malachi_rot_e2e")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      start_server(name, directory)
+
+      {:ok, opened} = Broker.open(brokers: [name])
+      {opened, {:ok, range_id}} = Broker.create_topic(opened, "events", 4)
+      broker = start_supervised!({Agent, fn -> opened end}, id: :e2e_broker)
+      Enum.each(~w(a b c d e), &produce!(broker, &1))
+
+      [segment] = Metadata.segments_of_range(Broker.metadata(Agent.get(broker, & &1)), range_id)
+      :ok = stop_supervised(name)
+      [log_file] = SegmentFilesHelper.log_files(Layout.segment_directory(directory, segment.id))
+      position = log_file |> File.read!() |> SegmentBytes.frame_starts(:record) |> Enum.at(2)
+      :ok = flip_byte(log_file, position + 20)
+      start_server(name, directory)
+
+      # The producer's next write is refused by the damaged tail, which is what latches the copy.
+      capture_log(fn -> assert {_state, {:error, {:storage, :damaged_tail}}} = produce(broker, "f") end)
+
+      source = fn -> Broker.metadata(Agent.get(broker, & &1)) end
+      apply = fn command -> Agent.update(broker, &Broker.apply_heal(&1, [command])) end
+      coordinator = coordinator(name, source, apply)
+
+      heal_until(coordinator, source, fn metadata ->
+        Metadata.get_segment(metadata, segment.id).state == :sealed and
+          match?({:ok, [_ | _]}, read(name, segment.id, 3, 10))
+      end)
+
+      assert Metadata.lost(Metadata.get_segment(source.(), segment.id)) == [{2, 1, :exact}]
+      produce!(broker, "g")
+
+      assert [_sealed, %{start_offset: 5, state: :active}] =
+               source.() |> Metadata.segments_of_range(range_id) |> Enum.sort_by(& &1.start_offset)
+
+      assert {~w(a b d e g) = values, [%Skip{from: 2, offsets: 1, cause: :lost}]} = consume(broker, range_id)
+
+      # Restarted, the copy reads the same: the hole it declared is believed on open, with nothing latched.
+      :ok = stop_supervised(name)
+      start_server(name, directory)
+      assert ReplicationServer.failed_segments(name, [segment.id]) == {:ok, MapSet.new()}
+      assert {^values, _skips} = consume(broker, range_id)
     end
   end
 end
