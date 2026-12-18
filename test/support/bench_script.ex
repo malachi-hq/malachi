@@ -74,11 +74,25 @@ defmodule Malachi.Test.BenchScript do
     after
       max(deadline - System.monotonic_time(:millisecond), 0) ->
         {_out, _status} = System.cmd(child.kill, ["-KILL", Integer.to_string(child.os_pid)], stderr_to_stdout: true)
+        output = reaped(port, [output])
 
         ExUnit.Assertions.flunk(
           "#{child.script} did not finish within #{child.wait_ms}ms and was killed; it printed:\n" <>
             IO.iodata_to_binary(output)
         )
+    end
+  end
+
+  # The port answers its exit status only once the killed child was reaped, so a test that follows finds it gone,
+  # not a zombie that still answers `kill -0`. What the child printed before it died is kept.
+  @reap_ms 10_000
+
+  defp reaped(port, output) do
+    receive do
+      {^port, {:data, data}} -> reaped(port, [output, data])
+      {^port, {:exit_status, _killed}} -> output
+    after
+      @reap_ms -> ExUnit.Assertions.flunk("the killed child was not reaped within #{@reap_ms}ms")
     end
   end
 end
