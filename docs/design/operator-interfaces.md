@@ -1376,9 +1376,10 @@ Console's search stream, so progress, phase and completion share one channel wit
 
 `done` says why the scan ended, and only `exhausted` means the end of the data. The others are stops:
 `limit`, `scan_budget` and `time_limit` (one request read 256 MiB or for 60 s), `revoked` (the user may no
-longer read the topic), `node_unavailable` (a node that reads a range did not answer). That is what makes
-the distinction in 6.7 real rather than inferred, and the `next` on the same frame is what makes Stop
-resumable. A scan stops for its budget only once it moved, so resuming always goes further; an empty page
+longer read the topic), `node_unavailable` (a node that reads a range did not answer), `lineage_changed`
+(a range split or merged after the search was planned: resuming plans again and reads on into the ranges
+that continue it). That is what makes the distinction in 6.7 real rather than inferred, and the `next` on
+the same frame is what makes Stop resumable. A scan stops for its budget only once it moved, so resuming always goes further; an empty page
 never ends one. `data`, `gap`, `seam`, `phase` and `progress` carry as `id:` the `next` of that point and
 how many records the `limit` still owes, so a reconnect does not start the count again. `done` and `error`
 carry the id `end`, and a reconnect with it is answered `204`: the client stops instead of paging on its own.

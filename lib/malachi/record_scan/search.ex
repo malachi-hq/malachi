@@ -19,7 +19,10 @@ defmodule Malachi.RecordScan.Search do
     * `limit`, the search handed out the records it was asked for;
     * `scan_budget` and `time_limit`, the request read what one request may, or for as long;
     * `revoked`, the user may no longer read the topic;
-    * `node_unavailable`, a node that reads a range did not answer.
+    * `node_unavailable`, a node that reads a range did not answer;
+    * `lineage_changed`, a range the search planned as active had split or merged by the time it was read:
+      the search was planned from metadata older than the reader's, so it did not know the ranges that
+      continue it. The range stays in the `next` at its end, and resuming plans again and reads on into them.
 
   Every other stop is an `error` event with a translation key. Both carry the `next` the search resumes
   from, and have the id `end`, so a client that reconnects with it is told the search is over. A search stops
@@ -101,6 +104,7 @@ defmodule Malachi.RecordScan.Search do
         values_left: Events.response_values(),
         remaining: query.limit,
         moved?: false,
+        lineage_changed?: false,
         buffer: [],
         progress_at: now(),
         checked_at: now()
@@ -228,7 +232,7 @@ defmodule Malachi.RecordScan.Search do
         with_written(conn, state, &flush/2, fn conn, state -> with_written(conn, state, seam, &step/2) end)
 
       :exhausted ->
-        done(conn, state, :exhausted)
+        done(conn, state, if(state.lineage_changed?, do: :lineage_changed, else: :exhausted))
 
       {:need, seqs} ->
         with_written(conn, state, &flush/2, &need(&1, &2, seqs))
@@ -309,11 +313,13 @@ defmodule Malachi.RecordScan.Search do
   defp page(conn, state, seq, {:ok, page}) do
     old = Map.fetch!(state.merge.open, seq)
     position = %{at: page.at, seeking: page.seeking}
-    merge = Merge.put_page(state.merge, seq, page.items, position, page.status)
+    {status, lineage_changed?} = settled(state, seq, page.status)
+    merge = Merge.put_page(state.merge, seq, page.items, position, status)
 
     state = %{
       state
       | merge: merge,
+        lineage_changed?: state.lineage_changed? or lineage_changed?,
         moved?: state.moved? or old != position,
         scanned: state.scanned + page.scanned,
         charged: state.charged + page.charged
@@ -329,6 +335,15 @@ defmodule Malachi.RecordScan.Search do
 
   defp page(conn, state, _seq, {:error, :metadata_unavailable}), do: fail(conn, state, "errors.records.unavailable")
   defp page(conn, state, _seq, {:error, _reason}), do: fail(conn, state, "errors.records.read_failed")
+
+  # A forward read that ends a range the plan took for active: the reader's view is newer than the plan, and
+  # the ranges that continue it are not in the search. Finishing it would end the search as if the data
+  # ended there, and drop it from the `next`; it is held at its end instead, for a resume to go on from.
+  defp settled(%{plan: %{direction: :forward}, ranges: ranges}, seq, :end) do
+    if Map.fetch!(ranges, seq).state == :active, do: {:caught_up, true}, else: {:end, false}
+  end
+
+  defp settled(_state, _seq, status), do: {status, false}
 
   defp progress_wait(state), do: max(0, state.progress_at + state.progress_ms - now())
 

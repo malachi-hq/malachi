@@ -11,6 +11,7 @@ defmodule Malachi.RecordScan.SearchTest do
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
   alias Malachi.Metadata
+  alias Malachi.RecordScan.Cursor
   alias Malachi.RecordScan.Governor
   alias Malachi.RecordScan.Item
   alias Malachi.RecordScan.Limits
@@ -158,6 +159,17 @@ defmodule Malachi.RecordScan.SearchTest do
     assert %{"event" => ^type, "id" => "end", "data" => data} = last(events)
     assert data["reason"] == reason or data["type"] == reason
     data
+  end
+
+  test "a range the plan took for active that the reader ends is held at its end, not finished", ctx do
+    topic = topic_with(2)
+    # planned from metadata where range 0 is active; the reader's newer view has it split and sealed at 2
+    script = fn 0, %{at: 0} -> [page([item(0), item(1)], 2, :end)] end
+    {{:ended, {:messages, []}}, events} = run(ctx, topic, [{"seek", "earliest"}], script)
+
+    refute Enum.any?(events, &(&1["event"] == "seam"))
+    assert %{"matching" => 2, "next" => next} = ended_with(events, "done", "lineage_changed")
+    assert {:ok, %{positions: %{0 => %{at: 2}}}} = Cursor.decode(next)
   end
 
   test "pages become data events, a skip becomes a gap, and the end of the data is exhausted", ctx do
