@@ -43,6 +43,7 @@ defmodule Malachi.Log do
 
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
+  alias Malachi.Log.Holes
   alias Malachi.Log.Manifest
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Directory
@@ -663,6 +664,47 @@ defmodule Malachi.Log do
         end)
     end
   end
+
+  @doc """
+  Reads a log whose files may hold damage through to its end, read-only, and answers every offset it ever
+  assigned: `end_offset`, the stretches it lost as a seal declares them (`Malachi.Log.Holes`), and what each
+  file holds (`c:Malachi.Storage.SegmentStore.measure/3`, `files`, in order).
+
+  Each file but the last is bounded by the base offset of the file after it, which is where its offsets end
+  exactly; only the last file's lost tail can be a ceiling. A stretch that runs from the end of one file into
+  the start of the next is declared once. `{:error, :enoent}` for a log with no file; a file that cannot be
+  measured answers its own error, and nothing is measured past it.
+  """
+  @spec measure(Path.t(), keyword()) ::
+          {:ok, %{end_offset: non_neg_integer(), holes: Holes.t(), files: [map()]}} | {:error, term()}
+  def measure(directory, opts \\ []) do
+    store = Keyword.get(opts, :store, @default_store)
+    segment_opts = Keyword.drop(opts, [:base_offset, :store])
+
+    with {:ok, base_offsets} <- segment_offsets(directory) do
+      base_offsets
+      |> Enum.zip(tl(base_offsets ++ [nil]))
+      |> Enum.reduce_while({:ok, []}, fn {base_offset, limit}, {:ok, files} ->
+        opts = [base_offset: base_offset] ++ if(limit, do: [end_limit: limit], else: []) ++ segment_opts
+
+        case store.measure(directory, segment_id_for(base_offset), opts) do
+          {:ok, file} -> {:cont, {:ok, [file | files]}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+      |> measured()
+    end
+  end
+
+  defp measured({:ok, []}), do: {:error, :enoent}
+
+  defp measured({:ok, [last | _] = reversed}) do
+    files = Enum.reverse(reversed)
+    holes = for file <- files, %{from: from, count: count, bound: bound} <- file.holes, do: {from, count, bound}
+    {:ok, %{end_offset: last.end_offset, holes: Holes.join_touching(holes), files: files}}
+  end
+
+  defp measured(error), do: error
 
   @doc """
   Rebuilds the sparse index of every segment in `directory` from the segments themselves.

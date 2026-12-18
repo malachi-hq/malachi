@@ -39,16 +39,23 @@ defmodule Malachi.Storage.TailProof do
   CRCs are taken in blocks, so a frame of any size is read through and never held.
   """
 
+  alias Malachi.Log.BatchFrame
   alias Malachi.Log.Frames
+  alias Malachi.Log.Record
 
-  @record_header 10
-  @record_fixed 29
-  @batch_header 18
-  @batch_fixed 44
+  @record_header Record.frame_header_size()
+  @batch_header BatchFrame.header_size()
+  @batch_fixed BatchFrame.min_frame_size() - @batch_header
   @block 65_536
 
   @typedoc "What one valid frame found at a position holds."
   @type frame :: %{base_offset: non_neg_integer(), count: pos_integer(), size: pos_integer()}
+
+  @typedoc """
+  How far a damaged frame reaches: an extent its CRC verifies over (`:proven`), or only the one its header
+  declares (`:declared`).
+  """
+  @type reach :: {:proven | :declared, pos_integer()}
 
   @doc """
   `{:rot, reason}` when one of the rules proves the frame at `start` was written whole, else `:torn`.
@@ -82,6 +89,59 @@ defmodule Malachi.Storage.TailProof do
       {:ok, %{base_offset: Frames.first_offset(head), count: count(kind, head), size: size}}
     else
       _no_frame -> :none
+    end
+  end
+
+  @doc """
+  How far the damaged frame of `kind` at `position` reaches, so a scan can resume where it ends, or
+  `:none` when nothing it says fits in the file.
+
+  The candidates are the extent its header declares and the one its own fields give: a batch carries its
+  payload size inside the CRC, and a record's fields add up to a payload length. One the CRC verifies over is
+  proven, whatever happened to the magic or the length outside the CRC, and it is then the only answer: a
+  length with one bit flipped points inside a producer's value, and trying it as well would let those bytes
+  choose where the scan resumes. With no proof, only the declared extent is offered. An extent that does
+  not fit in the file is never one, and the file's size is checked before anything past the head is read.
+  """
+  @spec reach(:file.io_device(), :record | :batch, non_neg_integer(), non_neg_integer()) :: reach() | :none
+  def reach(fd, kind, position, file_size) do
+    with {:ok, head} <- read(fd, position, @batch_header + @batch_fixed, file_size),
+         true <- byte_size(head) >= header_size(kind) do
+      declared = raw_extent(kind, head)
+
+      [declared | own_extents(fd, kind, head, position, file_size)]
+      |> Enum.find(&(fits?(kind, position, &1, file_size) and crc_verifies?(fd, kind, head, position, &1)))
+      |> reached(fits?(kind, position, declared, file_size), declared)
+    else
+      _unreadable_or_short -> :none
+    end
+  end
+
+  defp reached(nil, true, declared), do: {:declared, declared}
+  defp reached(nil, false, _declared), do: :none
+  defp reached(proven, _fits?, _declared), do: {:proven, proven}
+
+  @doc """
+  The offset the scan resumes at when the frame at `position` is where a damaged frame holding `expected`
+  ends, or `:none`. A record frame holds one offset, so the next one carries `expected + 1`. A batch's base
+  offset is outside its CRC, so a landing takes a frame above `expected` and a second one that chains to it,
+  the end of the data counting as the second.
+  """
+  @spec landing(:file.io_device(), :record | :batch, non_neg_integer(), non_neg_integer(), non_neg_integer()) ::
+          {:ok, non_neg_integer()} | :none
+  def landing(fd, :record, position, expected, file_size) do
+    case frame_at(fd, :record, position, file_size) do
+      {:ok, %{base_offset: base}} when base == expected + 1 -> {:ok, base}
+      _none_or_elsewhere -> :none
+    end
+  end
+
+  def landing(fd, :batch, position, expected, file_size) do
+    with {:ok, %{base_offset: base} = first} when base > expected <- frame_at(fd, :batch, position, file_size),
+         true <- chains?(fd, position + first.size, base + first.count, file_size) do
+      {:ok, base}
+    else
+      _none_behind_or_unchained -> :none
     end
   end
 
@@ -128,22 +188,9 @@ defmodule Malachi.Storage.TailProof do
   # has no length to doubt.
   defp internal_length_verifies?(_fd, _kind, _head, _start, _file_size), do: false
 
-  # Rule 2. A record frame holds exactly one offset, so the next frame carries the one after. A batch's
-  # base offset is outside its CRC, so landing on one takes two frames that chain, the end of the data
-  # counting as the second.
-  defp followed_by_next?(fd, :record, position, expected, file_size) do
-    match?({:ok, %{base_offset: base}} when base == expected + 1, frame_at(fd, :record, position, file_size))
-  end
-
-  defp followed_by_next?(fd, :batch, position, expected, file_size) do
-    case frame_at(fd, :batch, position, file_size) do
-      {:ok, %{base_offset: base} = first} when base > expected ->
-        chains?(fd, position + first.size, base + first.count, file_size)
-
-      _none_or_behind ->
-        false
-    end
-  end
+  # Rule 2: the same landing a resync takes (`landing/5`).
+  defp followed_by_next?(fd, kind, position, expected, file_size),
+    do: match?({:ok, _next}, landing(fd, kind, position, expected, file_size))
 
   defp chains?(fd, position, next, file_size) do
     end_of_data?(fd, position, file_size) or
@@ -287,8 +334,35 @@ defmodule Malachi.Storage.TailProof do
     if extent >= minimum(kind), do: extent, else: 0
   end
 
-  defp minimum(:record), do: @record_header + @record_fixed
-  defp minimum(:batch), do: @batch_header + @batch_fixed
+  defp minimum(:record), do: Record.min_frame_size()
+  defp minimum(:batch), do: BatchFrame.min_frame_size()
+
+  defp header_size(:record), do: @record_header
+  defp header_size(:batch), do: @batch_header
+
+  defp fits?(kind, position, extent, file_size), do: extent >= minimum(kind) and position + extent <= file_size
+
+  # The extent the header's length field gives, read whatever the magic says: a resync reaches a frame whose
+  # magic may be the byte that rotted.
+  defp raw_extent(:record, <<_::16, payload_length::32, _::binary>>), do: @record_header + payload_length
+  defp raw_extent(:batch, <<_::16, _::64, _::32, body_length::32, _::binary>>), do: @batch_header + body_length
+
+  # The extents a frame's own fields give, beside the one its header declares.
+  defp own_extents(_fd, :batch, <<_::binary-size(@batch_header + @batch_fixed - 4), size::32>>, _position, _size),
+    do: [@batch_header + @batch_fixed + size]
+
+  defp own_extents(_fd, :batch, _short_head, _position, _file_size), do: []
+
+  defp own_extents(fd, :record, _head, position, file_size) do
+    payload = position + @record_header
+
+    with {:ok, fixed_end, header_count} <- record_fields(fd, payload, file_size - payload),
+         {:ok, length} <- record_headers_end(fd, payload, fixed_end, header_count, file_size - payload) do
+      [@record_header + length]
+    else
+      _incoherent -> []
+    end
+  end
 
   defp count(:record, _head), do: 1
   defp count(:batch, <<_::binary-size(@batch_header + 4), count::32, _::binary>>), do: count

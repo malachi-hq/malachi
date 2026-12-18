@@ -93,6 +93,19 @@ defmodule Malachi.Log.HolesTest do
     end
   end
 
+  describe "join_touching/1" do
+    test "writes two stretches that touch as one, a ceiling when either part was" do
+      assert Holes.join_touching([{2, 2, :exact}, {4, 3, :exact}]) == [{2, 5, :exact}]
+      assert Holes.join_touching([{2, 2, :exact}, {4, 3, :upper_bound}]) == [{2, 5, :upper_bound}]
+      assert Holes.join_touching([{2, 2, :exact}, {4, 1, :exact}, {5, 1, :exact}]) == [{2, 4, :exact}]
+    end
+
+    test "leaves stretches apart as they are" do
+      assert Holes.join_touching(@holes) == @holes
+      assert Holes.join_touching([]) == []
+    end
+  end
+
   describe "valid?/3" do
     test "accepts sorted holes apart from each other, inside the segment" do
       assert Holes.valid?(@holes, 100, 50)

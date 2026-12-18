@@ -59,12 +59,86 @@ defmodule Malachi.Log.ManifestTest do
 
   test "an unknown version or format is refused even with a valid CRC" do
     <<"MLMF", _version::8, rest::binary-size(29), _crc::32>> = Manifest.encode(manifest())
-    body = <<"MLMF", 2::8, rest::binary>>
+    body = <<"MLMF", 3::8, rest::binary>>
     assert Manifest.decode(<<body::binary, :erlang.crc32(body)::32>>) == {:error, :bad_manifest}
 
     <<"MLMF", 1::8, _format::8, rest::binary-size(28), _crc::32>> = Manifest.encode(manifest())
     body = <<"MLMF", 1::8, 7::8, rest::binary>>
     assert Manifest.decode(<<body::binary, :erlang.crc32(body)::32>>) == {:error, :bad_manifest}
+  end
+
+  describe "version 2, for a file with lost stretches" do
+    defp with_holes(overrides \\ []) do
+      manifest(
+        Keyword.merge(
+          [holes: [{3, 1, :exact, 120}, {9, 40, :upper_bound, 400}], segment: "events-0-0", base_offset: 2],
+          overrides
+        )
+      )
+    end
+
+    defp resealed(body), do: <<body::binary, :erlang.crc32(body)::32>>
+    defp body_of(binary), do: binary_part(binary, 0, byte_size(binary) - 4)
+
+    property "encode then decode returns the same manifest" do
+      check all(
+              holes <-
+                list_of(
+                  tuple(
+                    {integer(0..1_000_000), integer(1..1_000_000), member_of([:exact, :upper_bound]),
+                     integer(0..1_000_000)}
+                  ),
+                  min_length: 1,
+                  max_length: 64
+                ),
+              segment <- string(:alphanumeric, min_length: 1, max_length: 80),
+              base_offset <- integer(0..1_000_000_000)
+            ) do
+        m = with_holes(holes: holes, segment: segment, base_offset: base_offset)
+        assert Manifest.decode(Manifest.encode(m)) == {:ok, m}
+      end
+    end
+
+    test "a manifest with no hole is still written as version 1, byte for byte" do
+      plain = Manifest.encode(manifest())
+
+      assert <<"MLMF", 1::8, _rest::binary>> = plain
+      assert byte_size(plain) == 38
+      assert Manifest.encode(manifest(segment: "events-0-0", base_offset: 2)) == plain
+    end
+
+    test "every single-bit flip, every cut, and anything else is refused" do
+      binary = Manifest.encode(with_holes())
+      assert <<"MLMF", 2::8, _rest::binary>> = binary
+
+      for bit <- 0..(byte_size(binary) * 8 - 1) do
+        byte = div(bit, 8)
+        <<head::binary-size(byte), b::8, tail::binary>> = binary
+        assert Manifest.decode(<<head::binary, bxor(b, 1 <<< rem(bit, 8))::8, tail::binary>>) == {:error, :bad_manifest}
+      end
+
+      for cut <- 0..(byte_size(binary) - 1),
+          do: assert(Manifest.decode(binary_part(binary, 0, cut)) == {:error, :bad_manifest})
+    end
+
+    test "an unknown bound, a hole count that disagrees with its entries, or no hole at all is refused" do
+      body = body_of(Manifest.encode(with_holes(holes: [{3, 1, :exact, 120}])))
+      bound_at = byte_size(body) - 9
+      <<head::binary-size(bound_at), _bound, tail::binary>> = body
+      assert Manifest.decode(resealed(<<head::binary, 7, tail::binary>>)) == {:error, :bad_manifest}
+
+      count_at = byte_size(body) - 25 - 2
+      <<head::binary-size(count_at), _count::16, entries::binary>> = body
+      assert Manifest.decode(resealed(<<head::binary, 2::16, entries::binary>>)) == {:error, :bad_manifest}
+      assert Manifest.decode(resealed(<<head::binary, 0::16>>)) == {:error, :bad_manifest}
+    end
+
+    test "describes only the file it names, where a version 1 manifest describes any" do
+      assert Manifest.describes?(with_holes(), "events-0-0", 2)
+      refute Manifest.describes?(with_holes(), "events-0-1", 2)
+      refute Manifest.describes?(with_holes(), "events-0-0", 3)
+      assert Manifest.describes?(manifest(), "anything", 99)
+    end
   end
 
   test "trusted only while the data file keeps the size it had", %{tmp_dir: dir} do

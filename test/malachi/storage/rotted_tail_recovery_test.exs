@@ -19,6 +19,10 @@ defmodule Malachi.Storage.RottedTailRecoveryTest do
   alias Malachi.Log.{BatchFrame, Record, Segment}
   alias Malachi.Storage.ElixirStore
   alias Malachi.Storage.TailProof
+  alias Malachi.Test.SegmentBytes
+
+  import Malachi.Test.SegmentBytes,
+    only: [record_frame: 2, record_frame: 3, batch_frame: 2, batch_frame: 3, frames: 2, write_segment: 3, xor: 3]
 
   @moduletag :tmp_dir
 
@@ -41,22 +45,8 @@ defmodule Malachi.Storage.RottedTailRecoveryTest do
   end
 
   # Where each frame starts, read from the frames' own headers.
-  defp frame_starts(path, logical_end, format) do
-    bytes = binary_part(File.read!(path), 0, logical_end)
-    walk_frames(bytes, 0, format, [])
-  end
-
-  defp walk_frames(bytes, position, _format, acc) when position >= byte_size(bytes), do: Enum.reverse(acc)
-
-  defp walk_frames(bytes, position, :record, acc) do
-    <<_::binary-size(position), _magic::16, payload_length::32, _rest::binary>> = bytes
-    walk_frames(bytes, position + 10 + payload_length, :record, [position | acc])
-  end
-
-  defp walk_frames(bytes, position, :batch, acc) do
-    <<_::binary-size(position), _magic::16, _base::64, _crc::32, body_length::32, _rest::binary>> = bytes
-    walk_frames(bytes, position + 18 + body_length, :batch, [position | acc])
-  end
+  defp frame_starts(path, logical_end, format),
+    do: path |> File.read!() |> binary_part(0, logical_end) |> SegmentBytes.frame_starts(format)
 
   defp flip(path, position) do
     {:ok, fd} = :file.open(path, [:read, :write, :raw, :binary])
@@ -108,30 +98,8 @@ defmodule Malachi.Storage.RottedTailRecoveryTest do
 
   # --- files written byte by byte ---
 
-  defp record_frame(offset, value, opts \\ []),
-    do: Record.encode(%{Record.new(value, Keyword.merge([key: "k#{offset}", timestamp: 7], opts)) | offset: offset})
-
-  defp batch_frame(base_offset, values, opts \\ []) do
-    entries = for value <- values, do: {Record.new(value, Keyword.merge([key: "k", timestamp: 7], opts)), false}
-    entries |> BatchCodec.build(:none) |> BatchFrame.encode(base_offset)
-  end
-
-  defp frames(:record, count), do: for(i <- 0..(count - 1), into: <<>>, do: record_frame(i, "value-#{i}"))
-  defp frames(:batch, count), do: for(i <- 0..(count - 1), into: <<>>, do: batch_frame(i, ["value-#{i}"]))
-
-  # The segment file holding `bytes`, followed by zeros up to `prealloc` bytes when that is more.
-  defp write_segment(directory, bytes, prealloc) do
-    padding = max(prealloc - byte_size(bytes), 0)
-    File.write!(Path.join(directory, "segment-0.log"), [bytes, :binary.copy(<<0>>, padding)])
-  end
-
   defp recover(directory, format, prealloc),
     do: ElixirStore.recover(directory, "segment-0", format: format, prealloc_bytes: prealloc)
-
-  defp xor(bytes, position, mask) do
-    <<head::binary-size(position), byte, tail::binary>> = bytes
-    <<head::binary, Bitwise.bxor(byte, mask), tail::binary>>
-  end
 
   # A torn tail is discarded and the segment stays writable; the frame counts only when its bytes, zeros
   # included, happen to be the whole frame.

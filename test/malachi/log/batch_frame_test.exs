@@ -78,6 +78,14 @@ defmodule Malachi.Log.BatchFrameTest do
     end
   end
 
+  test "the smallest frame holds one empty entry's worth of nothing, and the largest count fits the cap" do
+    empty = frame([{Record.new("", key: nil, timestamp: 0), false}], :none, 0)
+    # One entry with no key, an empty value and no headers takes 18 bytes of payload.
+    assert byte_size(empty) == BatchFrame.min_frame_size() + 18
+    assert BatchFrame.max_count() * 18 <= BatchFrame.max_stored_inflated()
+    assert (BatchFrame.max_count() + 1) * 18 > BatchFrame.max_stored_inflated()
+  end
+
   test "every single-bit flip of a small frame outside the base offset is caught, each codec" do
     for codec <- BatchCodec.codecs() do
       frame = small_frame(codec)

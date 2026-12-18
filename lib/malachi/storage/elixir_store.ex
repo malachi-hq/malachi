@@ -68,6 +68,7 @@ defmodule Malachi.Storage.ElixirStore do
 
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
+  alias Malachi.Log.BatchFrame
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
@@ -1059,6 +1060,178 @@ defmodule Malachi.Storage.ElixirStore do
       :ok
     end
   end
+
+  @typedoc """
+  A stretch of offsets `measure/3` found no readable frame for: from `from`, `count` offsets, `bound` saying
+  whether the count is exact or a ceiling (`Malachi.Log.Holes`), and `resume`, the byte position the next
+  readable frame starts at (the file's size when nothing readable follows).
+  """
+  @type measured_hole :: %{
+          from: non_neg_integer(),
+          count: pos_integer(),
+          bound: Malachi.Log.Holes.bound(),
+          resume: non_neg_integer()
+        }
+
+  @typedoc "What `measure/3` found in one file: its frames' totals, where it ends, and what it lost."
+  @type measurement :: %{
+          format: Frames.format(),
+          base_offset: non_neg_integer(),
+          end_offset: non_neg_integer(),
+          stored_bytes: non_neg_integer(),
+          records: non_neg_integer(),
+          logical_bytes: non_neg_integer(),
+          logical_hash: non_neg_integer(),
+          holes: [measured_hole()]
+        }
+
+  @doc """
+  Reads a damaged file through to its end, read-only, and answers every offset it ever assigned: the frames
+  it can read, and the stretches it cannot (`t:measured_hole/0`).
+
+  The scan is the one every other scan runs (`walk/5`). Where it stops at a damaged frame, it jumps to where
+  that frame ends (`Malachi.Storage.TailProof.reach/4`) and resumes only if a valid frame starting there
+  carries the offsets that follow (`Malachi.Storage.TailProof.landing/5`). It never searches the bytes for a
+  frame: every position it resumes at comes from a length the broker wrote or one the CRC proves, so what a
+  producer wrote cannot choose it. Each damaged frame jumped over is a hole of exact size, and every frame
+  reached that way is readable. The scan ends in one of three ways:
+
+    * it reaches the end of the data cleanly (the end of the file, or unwritten space up to it): the end is
+      exact;
+    * the last frame is damaged and the extent it reaches is the end of the data: its offsets are counted
+      from its bytes alone, as a ceiling;
+    * a jump fails: everything from the last valid frame to the file's physical end is lost, counted from
+      those bytes as a ceiling.
+
+  A ceiling is as many offsets as the smallest frame of the format could fit in the bytes
+  (`Malachi.Log.Record.min_frame_size/0`, and for a batch `Malachi.Log.BatchFrame.min_frame_size/0` times
+  `Malachi.Log.BatchFrame.max_count/0`), so no offset written there is above it. With `:end_limit`, the base
+  offset of the file that follows this one in the same log, the end is known exactly and every lost stretch
+  that runs to it is exact, including one past a tail that reads as clean.
+
+  Not damage, and refused rather than measured: a frame of a newer format, whose CRC verifies and whose
+  version, attributes or codec this release does not know (`{:error, {:newer_format, reason}}`), and a
+  read the device fails (`{:error, posix}`). A missing file is `{:error, :enoent}`.
+  """
+  @impl true
+  @spec measure(Path.t(), term(), keyword()) :: {:ok, measurement()} | {:error, term()}
+  def measure(directory, segment_id, opts \\ []) do
+    segment = Segment.new(segment_id, directory, opts)
+    path = Segment.path(segment)
+
+    with {:ok, file_descriptor} <- :file.open(path, [:read, :raw, :binary]) do
+      try do
+        with {:ok, format} <- file_format(file_descriptor, opts),
+             {:ok, %{size: file_size}} <- File.stat(path) do
+          format = format || :record
+
+          scan = %{
+            file_descriptor: file_descriptor,
+            format: format,
+            file_size: file_size,
+            limit: Keyword.get(opts, :end_limit)
+          }
+
+          with {:ok, end_offset, totals, holes} <- measure_from(scan, segment.base_offset, 0, empty_totals(), []) do
+            {:ok,
+             %{
+               format: format,
+               base_offset: segment.base_offset,
+               end_offset: end_offset,
+               stored_bytes: file_size,
+               records: totals.records,
+               logical_bytes: totals.logical_bytes,
+               logical_hash: totals.logical_hash,
+               holes: Enum.reverse(holes)
+             }}
+          end
+        end
+      after
+        :file.close(file_descriptor)
+      end
+    end
+  end
+
+  defp measure_from(scan, expected, position, totals, holes) do
+    on_frame = fn summary, _position, {totals, _next} ->
+      {total(totals, summary), summary.base_offset + summary.count}
+    end
+
+    {valid_bytes, {totals, next}, halt} =
+      do_walk(scan.file_descriptor, {scan.format, on_frame}, expected, position, <<>>, {totals, expected})
+
+    case halt do
+      {:read_error, reason} -> {:error, reason}
+      {:error, reason} when reason in [:unknown_version, :bad_attributes] -> {:error, {:newer_format, reason}}
+      {:error, {:unknown_codec, _code} = reason} -> {:error, {:newer_format, reason}}
+      :blank -> clean_end(scan, next, totals, holes)
+      :eof when valid_bytes == scan.file_size -> clean_end(scan, next, totals, holes)
+      _damaged -> resync(scan, next, valid_bytes, totals, holes)
+    end
+  end
+
+  # A tail that reads as clean ends the file exactly, unless the next file of the log starts above it: the
+  # offsets in between were assigned here, and nothing that holds them is left to read.
+  defp clean_end(%{limit: limit} = scan, next, totals, holes) when is_integer(limit) and limit > next,
+    do: {:ok, limit, totals, [hole(next, limit - next, :exact, scan.file_size) | holes]}
+
+  defp clean_end(_scan, next, totals, holes), do: {:ok, next, totals, holes}
+
+  defp resync(scan, expected, position, totals, holes) do
+    case TailProof.reach(scan.file_descriptor, scan.format, position, scan.file_size) do
+      {_proven_or_declared, extent} -> land(scan, expected, position, extent, totals, holes)
+      :none -> lost_tail(scan, expected, scan.file_size - position, totals, holes)
+    end
+  end
+
+  defp land(scan, expected, position, extent, totals, holes) do
+    target = position + extent
+
+    with {:ok, false} <- past_the_data?(scan, target),
+         {:ok, next} <- TailProof.landing(scan.file_descriptor, scan.format, target, expected, scan.file_size) do
+      measure_from(scan, next, target, totals, [hole(expected, next - expected, :exact, target) | holes])
+    else
+      {:ok, true} -> lost_tail(scan, expected, extent, totals, holes)
+      {:error, _reason} = error -> error
+      :none -> lost_tail(scan, expected, scan.file_size - position, totals, holes)
+    end
+  end
+
+  defp past_the_data?(%{file_size: file_size}, target) when target >= file_size, do: {:ok, true}
+
+  defp past_the_data?(scan, target) do
+    case blank_from(scan.file_descriptor, target) do
+      :blank -> {:ok, true}
+      :written -> {:ok, false}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # The offsets `bytes` of unreadable data can have held, from `expected` on: exactly up to the next file of
+  # the log when there is one, or the ceiling the smallest frame gives.
+  defp lost_tail(%{limit: limit} = scan, expected, _bytes, totals, holes) when is_integer(limit) do
+    if limit > expected,
+      do: {:ok, limit, totals, [hole(expected, limit - expected, :exact, scan.file_size) | holes]},
+      else: {:ok, expected, totals, holes}
+  end
+
+  defp lost_tail(scan, expected, bytes, totals, holes) do
+    count = ceiling(scan.format, bytes)
+    {:ok, expected + count, totals, [hole(expected, count, :upper_bound, scan.file_size) | holes]}
+  end
+
+  @doc """
+  The most offsets `bytes` of `format` frames can hold: as many of the smallest frame as fit, rounded up, and
+  for a batch each of those holding the most records a frame can. Never 0, so a stretch of damage always
+  declares something lost.
+  """
+  @spec ceiling(Frames.format(), non_neg_integer()) :: pos_integer()
+  def ceiling(:record, bytes), do: max(1, ceil_div(bytes, Record.min_frame_size()))
+  def ceiling(:batch, bytes), do: max(1, ceil_div(bytes, BatchFrame.min_frame_size())) * BatchFrame.max_count()
+
+  defp ceil_div(numerator, denominator), do: div(numerator + denominator - 1, denominator)
+
+  defp hole(from, count, bound, resume), do: %{from: from, count: count, bound: bound, resume: resume}
 
   @impl true
   def open_read(directory, segment_id, opts) do

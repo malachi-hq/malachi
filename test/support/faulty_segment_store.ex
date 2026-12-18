@@ -17,7 +17,7 @@ defmodule Malachi.Test.FaultySegmentStore do
       FaultySegmentStore.count(directory, :flushing_sync)
 
   Failable operations: `:open`, `:recover`, `:open_read`, `:append`, `:sync`, `:seal`, `:truncate_to`,
-  `:read`, `:verify`, `:rebuild_index`. Counted ones are the same, plus `:flushing_sync`, a sync that actually
+  `:read`, `:verify`, `:measure`, `:rebuild_index`. Counted ones are the same, plus `:flushing_sync`, a sync that actually
   had buffered records to write (a sync with nothing buffered is a no-op in the real store, and counting
   it would make a coalescing assertion meaningless).
 
@@ -32,7 +32,7 @@ defmodule Malachi.Test.FaultySegmentStore do
   @table __MODULE__
   @owner Module.concat(__MODULE__, Owner)
 
-  @failable [:open, :recover, :open_read, :append, :sync, :seal, :truncate_to, :read, :verify, :rebuild_index]
+  @failable [:open, :recover, :open_read, :append, :sync, :seal, :truncate_to, :read, :verify, :measure, :rebuild_index]
 
   @doc "Creates the rules table on this node. Idempotent."
   @spec start() :: :ok
@@ -176,6 +176,10 @@ defmodule Malachi.Test.FaultySegmentStore do
   @impl true
   def verify(directory, segment_id, opts),
     do: intercept(directory, :verify, fn -> ElixirStore.verify(directory, segment_id, opts) end)
+
+  @impl true
+  def measure(directory, segment_id, opts),
+    do: intercept(directory, :measure, fn -> ElixirStore.measure(directory, segment_id, opts) end)
 
   @impl true
   def rebuild_index(directory, segment_id, opts),

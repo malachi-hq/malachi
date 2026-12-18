@@ -4,6 +4,15 @@ defmodule Malachi.Log.RecordTest do
 
   alias Malachi.Log.Record
 
+  describe "frame sizes" do
+    test "the smallest frame is the header and the fixed fields, as an empty record encodes" do
+      empty = Record.encode(%{Record.new("", key: nil) | offset: 0})
+
+      assert Record.min_frame_size() == byte_size(empty)
+      assert Record.frame_header_size() == 10
+    end
+  end
+
   describe "encoded_size/1" do
     test "matches the encoded frame size across key/value/header shapes" do
       records = [

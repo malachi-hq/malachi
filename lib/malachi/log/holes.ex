@@ -116,6 +116,25 @@ defmodule Malachi.Log.Holes do
   defp merged_bound(_bound, _other), do: :upper_bound
 
   @doc """
+  `holes` with every pair that touches written as the one hole it is: two stretches found apart (in two
+  files of one log, one ending where the next starts) are one stretch of lost offsets. The joined hole is a
+  ceiling when either part was. Nothing else changes, so the offsets declared lost are the same.
+  """
+  @spec join_touching(t()) :: t()
+  def join_touching(holes) do
+    holes
+    |> Enum.reduce([], fn
+      {from, count, bound}, [{previous, previous_count, previous_bound} | rest]
+      when previous + previous_count == from ->
+        [{previous, previous_count + count, merged_bound(previous_bound, bound)} | rest]
+
+      hole, acc ->
+        [hole | acc]
+    end)
+    |> Enum.reverse()
+  end
+
+  @doc """
   Whether `holes` is a list a seal may declare for the segment that starts at `start_offset` and spans
   `length` offsets: not empty, at most `max/0` holes, each well formed and inside the segment, sorted,
   and neither overlapping nor touching its neighbour. Touching holes would be one hole written as two,
