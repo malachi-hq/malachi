@@ -4,8 +4,9 @@ defmodule DockerfileRuntimeLibsTest do
   # libssl.so.3 and libcrypto.so.3 from it, and that copy is what OTP's crypto NIF loads; the runner pins
   # the same packages plus zlib so the apk database image scanners read matches what ships. Dropping a
   # minimum, or turning it into a bare package name, would silently ship the vulnerable versions again.
-  # The busybox packages, built from one source, share one minimum, held here like the OpenSSL one, and
-  # the busybox version the VEX statement names is that minimum: moving the minimum without the VEX fails.
+  # The busybox packages, built from one source, share one minimum per architecture, held here like the
+  # OpenSSL one. aarch64 has its own while Alpine publishes no newer package for it. The busybox versions the
+  # VEX statements name are those minimums: moving a minimum without the VEX fails.
   # The check is against the Dockerfile, not the image, so a base digest that installs a newer busybox
   # than the minimum is not caught here.
   use ExUnit.Case, async: true
@@ -16,7 +17,7 @@ defmodule DockerfileRuntimeLibsTest do
   @openssl ["libssl3>=3.5.10-r0", "libcrypto3>=3.5.10-r0"]
   @zlib "zlib>=1.4-r0"
   @busybox ~w(busybox busybox-binsh ssl_client)
-  @busybox_minimum "1.38.0-r9"
+  @busybox_minimums %{"aarch64" => "1.38.0-r9", "*" => "1.38.0-r13"}
   @pinned ~w(zlib libssl3 libcrypto3 busybox busybox-binsh ssl_client)
 
   setup_all do
@@ -50,13 +51,29 @@ defmodule DockerfileRuntimeLibsTest do
     end
   end
 
-  test "the runner installs each busybox package with one shared minimum", %{stages: stages} do
-    assert busybox_minimum(stages["runner"]) == {:ok, @busybox_minimum}
+  test "the runner installs each busybox package with one shared minimum per architecture", %{stages: stages} do
+    assert busybox_minimums(stages["runner"]) ==
+             Map.new(@busybox_minimums, fn {arch, version} -> {arch, {:ok, version}} end)
   end
 
-  test "the VEX statement names the busybox minimum of the runner", %{stages: stages} do
-    {:ok, version} = busybox_minimum(stages["runner"])
-    assert vex_busybox_versions(File.read!(@vex)) == [version]
+  test "the busybox packages are installed only by the per-architecture step", %{stages: stages} do
+    for {stage, text} <- stages, constraint <- apk_constraints(text), package <- @busybox do
+      refute String.starts_with?(constraint, package <> ">="), "#{stage} stage also installs #{constraint}"
+    end
+  end
+
+  test "the VEX statements name the busybox minimum of each architecture" do
+    assert @vex |> File.read!() |> vex_busybox_versions() |> Enum.sort() ==
+             @busybox_minimums |> Map.values() |> Enum.sort()
+  end
+
+  # Only these CVEs: a later busybox flaw with no fixed package may still carry a not_affected statement.
+  test "the VEX records the wget flaws as fixed only where the fixed package ships" do
+    fixed = "pkg:apk/alpine/busybox@#{@busybox_minimums["*"]}"
+    arm = "pkg:apk/alpine/busybox@#{@busybox_minimums["aarch64"]}?arch=aarch64"
+
+    assert vex_statuses("CVE-2025-60876") == [{"fixed", [fixed]}, {"not_affected", [arm]}]
+    assert vex_statuses("CVE-2026-124747") == [{"not_affected", [arm]}]
   end
 
   test "the runner stage is built from alpine pinned by digest", %{froms: froms} do
@@ -102,6 +119,22 @@ defmodule DockerfileRuntimeLibsTest do
       assert {:error, %{"ssl_client" => nil}} = busybox_minimum(missing)
     end
 
+    test "each architecture's minimum is read from its own branch" do
+      text =
+        "FROM alpine AS runner\nRUN case \"$(apk --print-arch)\" in \\\n" <>
+          "      aarch64) apk add 'busybox>=1-r1' 'busybox-binsh>=1-r1' 'ssl_client>=1-r1' ;; \\\n" <>
+          "      *) apk add 'busybox>=1-r2' 'busybox-binsh>=1-r2' ssl_client ;; \\\n    esac\n"
+
+      assert %{"aarch64" => {:ok, "1-r1"}, "*" => {:error, %{"ssl_client" => nil}}} =
+               busybox_minimums(stages(text)["runner"])
+
+      assert busybox_minimums("RUN apk add 'busybox>=1-r1'\n") == %{}
+    end
+
+    test "the VEX busybox version is read without its architecture qualifier" do
+      assert vex_busybox_versions(~s("pkg:apk/alpine/busybox@1.38.0-r9?arch=aarch64")) == ["1.38.0-r9"]
+    end
+
     test "the VEX busybox version is read from every busybox subcomponent" do
       vex = ~s({"x": [{"@id": "pkg:apk/alpine/busybox@1.37.0-r31"}, {"@id": "pkg:apk/alpine/busybox-binsh@9"}]})
       assert vex_busybox_versions(vex) == ["1.37.0-r31"]
@@ -139,6 +172,30 @@ defmodule DockerfileRuntimeLibsTest do
 
   defp runner_from_pinned?(image), do: image =~ ~r/\Aalpine:[0-9][0-9.]*@sha256:[0-9a-f]{64}\z/
 
+  # `%{architecture => busybox_minimum}` from the branches of the `RUN case "$(apk --print-arch)"` step.
+  defp busybox_minimums(text) do
+    case Regex.run(~r/^RUN case "\$\(apk --print-arch\)" in(.*?)\besac\b/ms, text, capture: :all_but_first) do
+      [branches] ->
+        ~r/(\S+)\)\s+(apk add .*?);;/s
+        |> Regex.scan(branches, capture: :all_but_first)
+        |> Map.new(fn [arch, install] -> {arch, busybox_minimum("RUN " <> install)} end)
+
+      nil ->
+        %{}
+    end
+  end
+
+  # `{status, subcomponent ids}` of every statement the VEX makes about a CVE, sorted.
+  defp vex_statuses(cve) do
+    statements = @vex |> File.read!() |> Jason.decode!() |> Map.fetch!("statements")
+
+    for %{"vulnerability" => %{"name" => ^cve}} = statement <- statements do
+      {statement["status"],
+       for(product <- statement["products"], subcomponent <- product["subcomponents"], do: subcomponent["@id"])}
+    end
+    |> Enum.sort()
+  end
+
   # The one minimum every busybox package shares, or the minimum each has (nil for none) when they differ.
   defp busybox_minimum(text) do
     minimums =
@@ -162,7 +219,7 @@ defmodule DockerfileRuntimeLibsTest do
 
   # The versions of every `pkg:apk/alpine/busybox@<version>` the VEX statement names, without repeats.
   defp vex_busybox_versions(text) do
-    ~r{"pkg:apk/alpine/busybox@([^"]+)"}
+    ~r{"pkg:apk/alpine/busybox@([^"?]+)(?:\?[^"]*)?"}
     |> Regex.scan(text, capture: :all_but_first)
     |> List.flatten()
     |> Enum.uniq()

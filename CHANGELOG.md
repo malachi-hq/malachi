@@ -3,6 +3,16 @@
 Every release of Malachi, newest first. The release workflow writes each section from
 `scripts/release-notes.sh --changes-only` in the commit that bumps the version.
 
+## v0.29.3 (2026-12-18)
+
+### Fixes
+
+- busybox wget ftp cve (#483)
+
+### Documentation
+
+- **blog:** v0.29.2 release post (#467)
+
 ## v0.29.2 (2026-12-13)
 
 ### Upgrading
