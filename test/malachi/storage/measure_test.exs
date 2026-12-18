@@ -16,6 +16,7 @@ defmodule Malachi.Storage.MeasureTest do
   alias Malachi.Storage.ElixirStore
   alias Malachi.Test.FaultySegmentStore
   alias Malachi.Test.StorageFaults
+  alias Malachi.Test.TmpDir
 
   @moduletag :tmp_dir
 
@@ -379,7 +380,7 @@ defmodule Malachi.Storage.MeasureTest do
 
   property "the end is above every offset the file assigned, and a hole is exact only when it is" do
     check all({format, count, bytes, prealloc} <- damage_case(), max_runs: 300) do
-      directory = Path.join(System.tmp_dir!(), "measure_#{System.unique_integer([:positive])}")
+      directory = TmpDir.path("measure")
       File.mkdir_p!(directory)
 
       try do

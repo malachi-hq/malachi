@@ -244,6 +244,47 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
       assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
     end
 
+    test "a server that stops takes the work with it" do
+      {name, _metadata, segment_id, log_file, _directory} = rotted_single_copy(2, store: FaultySegmentStore)
+      directory = Path.dirname(log_file)
+      on_exit(fn -> FaultySegmentStore.clear(directory) end)
+      produce_refused(name, segment_id)
+      FaultySegmentStore.fail(directory, :measure, {:delay, 60_000, :run})
+
+      server = Process.whereis(name)
+      {:links, before} = Process.info(server, :links)
+      assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
+      {:links, now} = Process.info(server, :links)
+      assert [worker] = now -- before
+
+      monitor = Process.monitor(worker)
+      :ok = stop_supervised(name)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}, 1_000
+    end
+
+    test "a crash in the work reaches the server as a message, never as an exit" do
+      {name, _metadata, segment_id, log_file, _directory} = rotted_single_copy(2, store: FaultySegmentStore)
+      directory = Path.dirname(log_file)
+      on_exit(fn -> FaultySegmentStore.clear(directory) end)
+      produce_refused(name, segment_id)
+      FaultySegmentStore.fail(directory, :measure, :not_a_measurement)
+
+      server = Process.whereis(name)
+      {:links, before} = Process.info(server, :links)
+
+      capture_log(fn ->
+        assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
+        {:links, now} = Process.info(server, :links)
+        assert [worker] = now -- before
+        monitor = Process.monitor(worker)
+        assert_receive {:DOWN, ^monitor, :process, ^worker, _crash}, 5_000
+        # Answered by the server that started it, which asks again on the next call.
+        assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
+      end)
+
+      assert Process.whereis(name) == server
+    end
+
     test "a device that fails the measurement is logged and measured again on the next call" do
       {name, _metadata, segment_id, log_file, _directory} = rotted_single_copy(2, store: FaultySegmentStore)
       directory = Path.dirname(log_file)

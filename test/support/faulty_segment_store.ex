@@ -225,8 +225,16 @@ defmodule Malachi.Test.FaultySegmentStore do
     bump(directory, operation)
 
     case rule_for(directory, operation) do
-      {:ok, reply} -> reply
-      :none -> run.()
+      # `{:delay, ms, :run}` runs the operation after `ms`, which keeps the caller inside it that long.
+      {:ok, {:delay, ms, :run}} ->
+        Process.sleep(ms)
+        run.()
+
+      {:ok, reply} ->
+        reply
+
+      :none ->
+        run.()
     end
   end
 

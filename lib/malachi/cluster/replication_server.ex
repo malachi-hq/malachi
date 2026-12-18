@@ -2571,6 +2571,10 @@ defmodule Malachi.Cluster.ReplicationServer do
   # A finished answer for the same request over files that have not changed is the answer; work running, for this
   # copy or another, is waited for; anything else starts it. Started in a monitored process that exits with its
   # result, so a crash in it is a message here and never this server's.
+  #
+  # Linked while it runs, and unlinked before it exits: a server that stops takes its work with it, so no worker
+  # left behind writes a manifest or a seal marker into a directory a restarted server has opened, or deleted, or
+  # releases a copy in parallel with the new server's own release.
   defp damaged_work(state, {segment_id, request}, work) do
     directory = segment_directory(state.directory, segment_id)
     identity = {files_identity(directory), request}
@@ -2584,10 +2588,25 @@ defmodule Malachi.Cluster.ReplicationServer do
         {:reply, waiting, state}
 
       {%{done: done} = damaged_work, _stale_or_none} ->
-        {_pid, monitor} = spawn_monitor(fn -> exit({:damaged_work, identity, work.(directory)}) end)
+        {_pid, monitor} = spawn_monitor(linked_work(self(), identity, directory, work))
         running = %{monitor: monitor, segment_id: segment_id, kind: kind, stale?: false}
         damaged_work = %{damaged_work | running: running, done: Map.delete(done, segment_id)}
         {:reply, waiting, %{state | damaged_work: damaged_work}}
+    end
+  end
+
+  defp linked_work(server, identity, directory, work) do
+    fn ->
+      Process.link(server)
+
+      result =
+        try do
+          work.(directory)
+        after
+          Process.unlink(server)
+        end
+
+      exit({:damaged_work, identity, result})
     end
   end
 
