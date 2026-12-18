@@ -9,12 +9,12 @@ defmodule Malachi.RecordScan.Lookup do
   that node's governor: record reads have their own slots, so open searches do not keep anyone from
   opening a record.
 
-  Only the record at that very offset is answered. A read steps over what retention or a purge removed and
-  over offsets no record holds, and would otherwise hand back the next record under the cursor of the one
-  asked for:
+  Only the record at that very offset is answered. A read steps over what retention or a purge removed,
+  over a stretch declared lost when its segment sealed, and over offsets no record holds, and would
+  otherwise hand back the next record under the cursor of the one asked for:
 
-    * `{:error, {:gone, cause}}`, the record was removed (`cause` as the skip that covered it says,
-      `:expired` or `:purged`);
+    * `{:error, {:gone, cause}}`, the record can no longer be read (`cause` as the skip that covered it
+      says: `:expired`, `:purged` or `:lost`);
     * `{:error, :not_found}`, no record was ever written at the offset: it is at or past the end, or an
       offset a failed produce burned.
   """

@@ -2027,7 +2027,8 @@ defmodule Malachi.Broker do
   on bytes when most of an ancestor belongs to a sibling.
 
   The read is clamped to what the range still serves (its oldest segment and its logical start), and every
-  stretch it steps over for that, or for a segment missing between two, is a skip. A retired range ends at
+  stretch it steps over for that, for a segment missing between two, or for a stretch declared lost when
+  its segment sealed (cause `:lost`), is a skip. A retired range ends at
   its sealed end, which a read reaches with or without records, never on an empty page: an empty page
   below the sealed end is a copy that could not serve it, and fails the read. An active range is caught up
   at the end of `view`, its durable end when the view is a consume view.
@@ -2042,7 +2043,18 @@ defmodule Malachi.Broker do
       logical = ReadView.logical_start(view, range_id)
       range_end = source_end(view, range_id, range)
 
-      case locate_segment(view, range_id, stored) do
+      case locate_source(view, range_id, stored) do
+        # The stretch holding `stored` was declared lost when its segment sealed: the page steps over exactly
+        # that stretch and says so, as a consume read does, and the next page reads the records past it.
+        {:lost, past, bound} ->
+          skips =
+            []
+            |> add_step_skips(page, range_id, :self, offset, stored, logical)
+            |> add_skip(page, range_id, :self, stored, past - stored, :lost, bound)
+            |> Enum.reverse()
+
+          {:ok, %{records: [], next: past, skips: skips, status: source_status(range, past, range_end)}}
+
         {:ok, segment} ->
           start = max(stored, segment.start_offset)
           skips = [] |> add_step_skips(page, range_id, :self, offset, start, logical) |> Enum.reverse()
@@ -2085,8 +2097,9 @@ defmodule Malachi.Broker do
   @doc """
   A page of `range_id`'s own records just below `before`, newest first, through `view`: what a backward
   record search reads. The page lies inside one segment, so `next` is where it began, and the next page
-  ends there. It reaches `:end` at the first offset the range still serves. A segment missing between two
-  is stepped over downwards and reported as a skip; the part of the range retention or a purge removed below
+  ends there. It reaches `:end` at the first offset the range still serves. A segment missing between two,
+  and a stretch declared lost when its segment sealed, are stepped over downwards and reported as skips
+  (the second with cause `:lost`), and a page never spans one; the part of the range retention or a purge removed below
   its first served offset is where a backward search stops, and is not a skip.
   """
   @spec read_source_before(ReadView.t(), Metadata.range_id(), non_neg_integer(), pos_integer(), read_fun()) ::
@@ -2108,9 +2121,28 @@ defmodule Malachi.Broker do
 
   defp read_source_below(range, segments, floor, top, max_records, read_fun) do
     case Enum.find(segments, &(&1.start_offset < top and serves?(&1, top - 1))) do
-      nil -> step_down_hole(range, segments, floor, top)
-      segment -> read_segment_below(segment, floor, top, max_records, read_fun)
+      nil ->
+        step_down_hole(range, segments, floor, top)
+
+      segment ->
+        case lost_holding(segment, top - 1) do
+          nil -> read_segment_below(segment, floor, top, max_records, read_fun)
+          {from, _count, bound} -> step_down_lost(range, floor, top, from, bound)
+        end
     end
+  end
+
+  # The stretch of `segment` declared lost that holds `offset`, if one does.
+  defp lost_holding(segment, offset) do
+    Enum.find(Metadata.lost(segment), fn {from, count, _bound} -> offset >= from and offset < from + count end)
+  end
+
+  # `top - 1` lies in a stretch declared lost when its segment sealed: step down to where that stretch begins
+  # (or the floor, if retention reached into it) and say so, as a forward read does.
+  defp step_down_lost(range, floor, top, from, bound) do
+    to = max(from, floor)
+    skips = add_skip([], %{range_id: range.id, origin: :cursor}, range.id, :self, to, top - to, :lost, bound)
+    {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
   end
 
   # `top - 1` lies in a hole: step down to the end of the nearest segment below it. There is one: `top` is
@@ -2128,8 +2160,10 @@ defmodule Malachi.Broker do
     {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
   end
 
+  # The page never reaches below a stretch declared lost under `top`: a read from inside one finds nothing,
+  # and the records below it are the next page's, which steps over the stretch first.
   defp read_segment_below(segment, floor, top, max_records, read_fun) do
-    start = Enum.max([floor, segment.start_offset, top - max_records])
+    start = Enum.max([floor, segment.start_offset, top - max_records, lost_end_below(segment, top)])
     sealed? = is_integer(segment.length)
 
     case read_span(segment, start, top, read_fun, []) do
@@ -2142,6 +2176,14 @@ defmodule Malachi.Broker do
       {:error, _reason} = error ->
         error
     end
+  end
+
+  defp lost_end_below(segment, top) do
+    segment
+    |> Metadata.lost()
+    |> Enum.map(fn {from, count, _bound} -> from + count end)
+    |> Enum.filter(&(&1 <= top))
+    |> Enum.max(fn -> 0 end)
   end
 
   # Every stored record of `[from, top)`, newest first. A copy answers from the one file of its log that
@@ -2994,6 +3036,13 @@ defmodule Malachi.Broker do
       {with_offsets.(taken), record_offset(last, start, last_index) + 1}
     else
       {with_offsets.(indexed), last_offset(records, start) + 1}
+    end
+  end
+
+  defp locate_source(view, range_id, stored) do
+    case declared_lost(view, range_id, stored) do
+      nil -> locate_segment(view, range_id, stored)
+      {past, bound} -> {:lost, past, bound}
     end
   end
 

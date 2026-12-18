@@ -82,8 +82,8 @@ defmodule Malachi.RecordScan.EventsTest do
       source_range_id: {"orders/eu", 3},
       from: 10,
       offsets: 5,
-      origin: 10,
-      source: 10,
+      origin: :cursor,
+      source: :self,
       cause: :purged
     }
 
@@ -92,11 +92,28 @@ defmodule Malachi.RecordScan.EventsTest do
              "from" => Events.cursor(@range, 10),
              "to" => Events.cursor(@range, 15),
              "dropped" => 5,
+             "exact" => true,
              "reason" => "purged"
            }
 
     assert %{"to" => nil, "dropped" => nil, "reason" => "expired"} =
              Events.gap(%{skip | offsets: :unknown, cause: :expired}, @range)
+  end
+
+  test "a gap over a stretch declared lost says whether its size is exact or a ceiling" do
+    skip = %Skip{
+      range_id: {"orders/eu", 3},
+      source_range_id: {"orders/eu", 3},
+      from: 10,
+      offsets: 5,
+      origin: :cursor,
+      source: :self,
+      cause: :lost
+    }
+
+    assert %{"dropped" => 5, "exact" => true, "reason" => "lost"} = Events.gap(skip, @range)
+    assert %{"dropped" => 5, "exact" => false, "reason" => "lost"} = Events.gap(%{skip | bound: :upper_bound}, @range)
+    assert %{"dropped" => nil, "exact" => false} = Events.gap(%{skip | offsets: :unknown}, @range)
   end
 
   test "a response carries at most 32 MiB of values inline" do

@@ -388,6 +388,78 @@ defmodule Malachi.BrokerTest do
                source_before(broker, root_id, 3, 10, read_fun(store))
     end
 
+    test "forwards, a stretch declared lost is a page of its own with a lost skip, and the next page reads past it",
+         %{store: store} do
+      lost = [{2, 2, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, %{next: 2, status: :more, skips: []} = page} = source(broker, root_id, 0, 10, reader)
+      assert offsets(page) == [0, 1]
+
+      assert {:ok, %{records: [], next: 4, status: :more, skips: [skip]}} = source(broker, root_id, 2, 10, reader)
+
+      assert %Skip{range_id: ^root_id, source_range_id: ^root_id, from: 2, offsets: 2, cause: :lost, source: :self} =
+               skip
+
+      assert Skip.span(skip) == :exact
+
+      assert {:ok, %{records: [], next: 4, skips: [%Skip{from: 3, offsets: 1, cause: :lost}]}} =
+               source(broker, root_id, 3, 10, reader)
+
+      assert {:ok, %{next: 6, skips: []} = page} = source(broker, root_id, 4, 10, reader)
+      assert offsets(page) == [4, 5]
+    end
+
+    test "forwards, a lost stretch counted as a ceiling is reported as one", %{store: store} do
+      lost = [{4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+
+      assert {:ok, %{records: [], next: 14, skips: [skip]}} =
+               source(broker, root_id, 4, 10, holed_read_fun(store, lost))
+
+      assert %Skip{from: 4, offsets: 10, cause: :lost, bound: :upper_bound} = skip
+      assert Skip.span(skip) == :upper_bound
+    end
+
+    test "backwards, a page stops above a stretch declared lost, and the next one steps over it as lost",
+         %{store: store} do
+      lost = [{2, 2, :exact}]
+      {broker, root_id} = sealed_with_lost(store, 6, lost)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, %{next: 4, status: :more, skips: []} = page} = source_before(broker, root_id, 6, 10, reader)
+      assert offsets(page) == [5, 4]
+
+      assert {:ok, %{records: [], next: 2, status: :more, skips: [skip]}} =
+               source_before(broker, root_id, 4, 10, reader)
+
+      assert %Skip{range_id: ^root_id, from: 2, offsets: 2, cause: :lost, bound: :exact, source: :self} = skip
+
+      assert {:ok, %{next: 0, status: :end, skips: []} = page} = source_before(broker, root_id, 2, 10, reader)
+      assert offsets(page) == [1, 0]
+    end
+
+    test "backwards, a lost stretch at the end of a seal is a ceiling, and one a purge reached into ends the range",
+         %{store: store} do
+      lost = [{4, 10, :upper_bound}]
+      {broker, root_id} = sealed_with_lost(store, 14, lost, 4)
+      reader = holed_read_fun(store, lost)
+
+      assert {:ok, %{records: [], next: 4, status: :more, skips: [skip]}} =
+               source_before(broker, root_id, 14, 10, reader)
+
+      assert %Skip{from: 4, offsets: 10, cause: :lost, bound: :upper_bound} = skip
+
+      assert {:ok, %{next: 0, status: :end} = page} = source_before(broker, root_id, 4, 10, reader)
+      assert offsets(page) == [3, 2, 1, 0]
+
+      purged = purge(broker, "events", %{root_id => 6})
+
+      assert {:ok, %{records: [], next: 6, status: :end, skips: [%Skip{from: 6, offsets: 8, cause: :lost}]}} =
+               source_before(purged, root_id, 14, 10, reader)
+    end
+
     test "backwards, an empty page from a sealed copy fails, and an error is passed on", %{store: store} do
       {broker, root_id} = small_segments(store, 3)
       empty = fn _ref, _segment, _offset, _max -> {:ok, []} end

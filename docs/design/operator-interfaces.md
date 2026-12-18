@@ -769,7 +769,8 @@ SOURCE: the read API is served; the screen comes with the React console.
   `value_url`.
 - `GET /api/v1/topics/:topic/records/:cursor` answers one record as JSON, and `/value` its whole value as an
   attachment (`application/octet-stream`, `nosniff`, `no-store`). Only the record at that very offset is
-  answered: one retention or a purge removed is `410` with the cause, a position where no record was ever
+  answered: one retention or a purge removed, or one in a stretch declared lost when its segment sealed, is
+  `410` with the cause, a position where no record was ever
   written is `404`. A cursor still opens its record after the range split or merged.
 - A range's history is what its consumers read: its slice of each ancestor, then its own records. A
   `range` search reads that, and a search from a cursor follows the history of the range that issued it,
@@ -1371,7 +1372,7 @@ Console's search stream, so progress, phase and completion share one channel wit
 | `data` | The records |
 | `phase` | The ranges the scan waits on, and whether it still seeks the start of a timestamp search |
 | `progress` | `matching`, `scanned`, `consumed_bytes`, `elapsed_ms`, `next` |
-| `gap` | A stretch retention or a purge removed: `from` and `to` as record cursors, `dropped` (null when unknown), `reason` |
+| `gap` | A stretch retention or a purge removed, or one declared lost when its segment sealed: `from` and `to` as record cursors, `dropped` (null when unknown), `exact` (false when `dropped` is a ceiling), `reason` |
 | `seam` | A range read to its end, and the ranges it split or merged into, which the scan goes on with |
 | `done` | Why it ended, the totals, `next` |
 | `error` | A translation key, `next` |

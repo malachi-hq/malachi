@@ -181,8 +181,8 @@ defmodule Malachi.RecordScan.SearchTest do
       source_range_id: {topic, 0},
       from: 0,
       offsets: 3,
-      origin: 0,
-      source: 0,
+      origin: :cursor,
+      source: :self,
       cause: :expired
     }
 
@@ -360,8 +360,8 @@ defmodule Malachi.RecordScan.SearchTest do
         source_range_id: {topic, 0},
         from: 0,
         offsets: 1,
-        origin: 0,
-        source: 0,
+        origin: :cursor,
+        source: :self,
         cause: :purged
       }
     end
