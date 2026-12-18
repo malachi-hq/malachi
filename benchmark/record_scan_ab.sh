@@ -30,7 +30,10 @@ done
 export MALACHI_LOG_REPLICATION_FACTOR=1 MALACHI_GROUP_COMMIT=true MALACHI_GROUP_COMMIT_INTERVAL_MS=2 \
   MALACHI_SEGMENT_PREALLOC_BYTES=0 MALACHI_SEGMENT_MAX_BYTES=1073741824 \
   MALACHI_RATE_LIMIT_ENABLED=false MALACHI_CONNECTION_LIMIT_ENABLED=false \
-  MALACHI_LOG_DATA_DIR="$DATA/log" MALACHI_RA_DATA_DIR="$DATA/ra"
+  MALACHI_LOG_DATA_DIR="$DATA/log" MALACHI_RA_DATA_DIR="$DATA/ra" \
+  MALACHI_AUDIT_LOG_OUTPUT=file MALACHI_AUDIT_LOG_FILE="$DATA/audit.log" MALACHI_AUDIT_LOG_MAX_SIZE_MB=64
+# A search is audited durably before it reads, and refuses to read without an audit file: the default
+# path under /var/log is not writable on a runner.
 
 run_one() {
   kase=$1 rep=$2 arm=$3

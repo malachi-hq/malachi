@@ -164,7 +164,7 @@ defmodule RecordScanAB do
   # Searches in a loop, each by a user of its own (a user may hold two), until they are stopped. What they
   # read comes from the governor's telemetry, which every read reports.
   defp start_searches do
-    {:ok, counter} = Agent.start_link(fn -> %{reads: 0, charged_bytes: 0} end)
+    {:ok, counter} = Agent.start_link(fn -> %{reads: 0, charged_bytes: 0, refused: %{}} end)
     handler = "record-scan-ab-#{System.unique_integer([:positive])}"
 
     :telemetry.attach(
@@ -178,11 +178,11 @@ defmodule RecordScanAB do
       nil
     )
 
-    tasks = for i <- 1..@searches, do: Task.async(fn -> search_forever("ab-user-#{i}") end)
+    tasks = for i <- 1..@searches, do: Task.async(fn -> search_forever("ab-user-#{i}", counter) end)
     %{tasks: tasks, counter: counter, handler: handler}
   end
 
-  defp search_forever(user) do
+  defp search_forever(user, counter) do
     metadata = BrokerServer.metadata(@broker)
     ranges = Metadata.ranges_of_topic(metadata, @scan_topic)
     segments = Map.new(ranges, &{&1.id, Metadata.segments_of_range(metadata, &1.id)})
@@ -195,11 +195,17 @@ defmodule RecordScanAB do
         conn = %{Plug.Test.conn(:get, "/") | state: :chunked, adapter: {__MODULE__.Discard, nil}}
         Search.stream(conn, state)
 
-      {:error, _busy} ->
+      # a busy node is expected at the budget; every refusal is counted, and a run where the searches
+      # read nothing fails rather than passing as a run that cost nothing
+      {:error, reason} ->
+        Agent.update(counter, fn seen ->
+          update_in(seen.refused, &Map.update(&1, inspect(reason), 1, fn n -> n + 1 end))
+        end)
+
         Process.sleep(100)
     end
 
-    search_forever(user)
+    search_forever(user, counter)
   end
 
   defmodule Discard do
@@ -210,7 +216,13 @@ defmodule RecordScanAB do
   defp stop_searches(%{tasks: tasks, counter: counter, handler: handler}) do
     Enum.each(tasks, &Task.shutdown(&1, :brutal_kill))
     :telemetry.detach(handler)
-    Agent.get(counter, & &1)
+    seen = Agent.get(counter, & &1)
+
+    if seen.reads == 0 do
+      raise "the searches read nothing; refused: #{inspect(seen.refused)}"
+    end
+
+    Map.take(seen, [:reads, :charged_bytes])
   end
 
   # --- the consumer ---
