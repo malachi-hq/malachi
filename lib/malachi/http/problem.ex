@@ -194,7 +194,13 @@ defmodule Malachi.HTTP.Problem do
 
   # A record search refused before its stream opened (`Malachi.Console.Records`).
   defp classify({:records, {kind, parameter}})
-       when kind in [:unknown_parameter, :repeated_parameter, :missing_parameter, :invalid_parameter],
+       when kind in [
+              :unknown_parameter,
+              :repeated_parameter,
+              :missing_parameter,
+              :invalid_parameter,
+              :unsupported_parameter
+            ],
        do: {"errors.records.invalid_parameter", %{"parameter" => parameter, "reason" => Atom.to_string(kind)}}
 
   defp classify({:records, {:conflicting_parameters, first, second}}),

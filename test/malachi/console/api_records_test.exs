@@ -311,6 +311,10 @@ defmodule Malachi.Console.ApiRecordsTest do
 
     assert %{status: 400, json: %{"type" => "errors.records.unknown_range"}} =
              search(ctx.token, topic: topic, range: "99")
+
+    # a live tail is not served yet, and says so rather than reading the topic from its oldest record
+    assert %{status: 400, json: %{"parameter" => "tail", "reason" => "unsupported_parameter"}} =
+             search(ctx.token, topic: topic, tail: "true")
   end
 
   test "a next from another search is refused", ctx do

@@ -194,7 +194,7 @@ parameters, events and answers are in `docs/design/operator-interfaces.md`, sect
   broker's loop but through the process that appends to it, so they are rationed per node: one read at a
   time, then a pause four times as long as the read took (at most 5 s), within
   `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` (8 MiB/s) for every search together. A node runs at most 8
-  readers (4 of them live tails) and receives at most 8 searches, 2 per user; single record reads have 4
+  readers and receives at most 8 searches, 2 per user; single record reads have 4
   slots of their own, 2 per user. Over a limit, the request is answered `429` before anything is read. One
   request reads at most 256 MiB or for 60 s, then ends with `done` and a `next` to resume from.
 - **What a search does not limit.** The budget bounds the average, not one read: a page of records far

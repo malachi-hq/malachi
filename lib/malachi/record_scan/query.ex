@@ -2,7 +2,7 @@ defmodule Malachi.RecordScan.Query do
   @moduledoc """
   What a record search asks for, read from the parameters of `GET /api/v1/records`: the topic, where the
   search starts (`seek`), what it keeps (an exact key or a key prefix, one range), how much it answers
-  (`limit`, or a live tail) and how much of each value it inlines.
+  (`limit`) and how much of each value it inlines.
 
   Pure. The parameters arrive as the pairs of the query string, in order, so that a parameter given twice is
   refused rather than one of the two silently winning. Every error names the parameter it is about, and
@@ -15,15 +15,16 @@ defmodule Malachi.RecordScan.Query do
       `after_cursor` (with `cursor`, a record's token). No parameter takes a numeric offset.
     * `key` and `key_prefix` exclude each other. `key_encoding` (`utf8`, the default, or `base64`) says how
       either is written, so a binary key can be searched for.
-    * `limit` is 1 to 500 (100 by default). `tail=true` follows the topic live instead, and excludes `limit`.
+    * `limit` is 1 to 500 (100 by default).
+    * `tail=true`, a live tail, is not served yet and is refused as `unsupported_parameter`; `tail=false` is
+      the search it already is.
     * `next` resumes a search: it excludes `seek`, `at` and `cursor`, which it already carries. The
       `Last-Event-ID` header of a reconnecting event stream wins over all four, without an error, because the
       automatic reconnection repeats the original URL. It carries the records still owed to the limit, so a
       reconnection does not start the count again.
     * `max_inline_bytes` is 1 to 1048576 (65536 by default).
 
-  `latest` without `tail` reads backwards from the end, the newest records first. Every other search reads
-  forwards.
+  `latest` reads backwards from the end, the newest records first. Every other search reads forwards.
   """
 
   alias Malachi.RecordScan.Cursor
@@ -94,7 +95,7 @@ defmodule Malachi.RecordScan.Query do
     end
   end
 
-  @doc "Whether the search reads backwards: `latest` without a tail."
+  @doc "Whether the search reads backwards: `latest`, or a resumed backward search."
   @spec backward?(t()) :: boolean()
   def backward?(%__MODULE__{resume: %{next: %{direction: direction}}}), do: direction == :backward
   def backward?(%__MODULE__{seek: :latest, tail: false}), do: true
@@ -128,12 +129,11 @@ defmodule Malachi.RecordScan.Query do
 
     with {:ok, topic} <- topic(params),
          {:ok, tail} <- tail(params),
-         {:ok, limit} <- limit(params, tail),
+         {:ok, limit} <- limit(params),
          {:ok, key} <- key(params),
          {:ok, range} <- range(params),
          {:ok, inline} <- inline(params),
-         {:ok, seek, resume} <- start(params, reconnect),
-         :ok <- tail_direction(tail, seek, resume) do
+         {:ok, seek, resume} <- start(params, reconnect) do
       {:ok,
        %__MODULE__{
          topic: topic,
@@ -152,22 +152,19 @@ defmodule Malachi.RecordScan.Query do
   defp topic(%{"topic" => _empty}), do: {:error, {:invalid_parameter, "topic"}}
   defp topic(_params), do: {:error, {:missing_parameter, "topic"}}
 
-  defp tail(%{"tail" => "true"}), do: {:ok, true}
+  defp tail(%{"tail" => "true"}), do: {:error, {:unsupported_parameter, "tail"}}
   defp tail(%{"tail" => "false"}), do: {:ok, false}
   defp tail(%{"tail" => _other}), do: {:error, {:invalid_parameter, "tail"}}
   defp tail(_params), do: {:ok, false}
 
-  defp limit(%{"limit" => _limit}, true), do: {:error, {:conflicting_parameters, "limit", "tail"}}
-  defp limit(_params, true), do: {:ok, nil}
-
-  defp limit(%{"limit" => limit}, false) do
+  defp limit(%{"limit" => limit}) do
     case integer(limit) do
       {:ok, value} when value in 1..@max_limit -> {:ok, value}
       _invalid -> {:error, {:invalid_parameter, "limit"}}
     end
   end
 
-  defp limit(_params, false), do: {:ok, @default_limit}
+  defp limit(_params), do: {:ok, @default_limit}
 
   defp key(%{"key" => _key, "key_prefix" => _prefix}), do: {:error, {:conflicting_parameters, "key", "key_prefix"}}
   defp key(%{"key" => key} = params), do: key_value(:exact, key, params)
@@ -289,12 +286,6 @@ defmodule Malachi.RecordScan.Query do
       :error -> {:error, {:missing_parameter, name}}
     end
   end
-
-  # A live tail reads forwards: resuming one from a backward search's token would mean another search.
-  defp tail_direction(true, _seek, %{next: %{direction: :backward}}),
-    do: {:error, {:conflicting_parameters, "tail", "next"}}
-
-  defp tail_direction(_tail, _seek, _resume), do: :ok
 
   defp owed(limit, %{remaining: remaining}) when is_integer(remaining) and is_integer(limit), do: min(limit, remaining)
   defp owed(limit, _resume), do: limit

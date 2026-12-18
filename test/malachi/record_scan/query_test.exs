@@ -36,15 +36,11 @@ defmodule Malachi.RecordScan.QueryTest do
     assert Query.backward?(query)
   end
 
-  test "every seek but latest without a tail reads forwards" do
+  test "every seek but latest reads forwards" do
     for seek <- ["earliest"] do
       assert {:ok, query} = parse([{"topic", "t"}, {"seek", seek}])
       refute Query.backward?(query)
     end
-
-    assert {:ok, query} = parse([{"topic", "t"}, {"tail", "true"}])
-    assert query.tail and query.limit == nil
-    refute Query.backward?(query)
   end
 
   test "seek by time takes an RFC 3339 instant, as epoch milliseconds" do
@@ -134,12 +130,10 @@ defmodule Malachi.RecordScan.QueryTest do
     end
   end
 
-  test "tail is true or false, and excludes a limit" do
+  test "a live tail is not served yet: tail=true is refused, and tail=false is the search itself" do
     assert {:ok, %{tail: false, limit: 100}} = parse([{"topic", "t"}, {"tail", "false"}])
+    assert {:error, {:unsupported_parameter, "tail"}} = parse([{"topic", "t"}, {"tail", "true"}])
     assert {:error, {:invalid_parameter, "tail"}} = parse([{"topic", "t"}, {"tail", "yes"}])
-
-    assert {:error, {:conflicting_parameters, "limit", "tail"}} =
-             parse([{"topic", "t"}, {"tail", "true"}, {"limit", "5"}])
   end
 
   describe "resuming" do
@@ -157,12 +151,9 @@ defmodule Malachi.RecordScan.QueryTest do
       assert {:error, {:invalid_parameter, "next"}} = parse([{"topic", "orders"}, {"next", "garbage"}])
     end
 
-    test "a backward search's next stays backward, and cannot become a live tail" do
+    test "a backward search's next stays backward" do
       assert {:ok, query} = parse([{"topic", "orders"}, {"next", next(:backward)}])
       assert Query.backward?(query)
-
-      assert {:error, {:conflicting_parameters, "tail", "next"}} =
-               parse([{"topic", "orders"}, {"next", next(:backward)}, {"tail", "true"}])
     end
 
     test "Last-Event-ID wins over the URL's start, and carries what the limit still owes" do
@@ -174,8 +165,7 @@ defmodule Malachi.RecordScan.QueryTest do
 
       assert {:ok, %{limit: 2}} = parse([{"topic", "orders"}, {"limit", "2"}], Cursor.event_id(token, 9))
 
-      assert {:ok, %{tail: true, limit: nil}} =
-               parse([{"topic", "orders"}, {"tail", "true"}], Cursor.event_id(token, nil))
+      assert {:ok, %{limit: 100}} = parse([{"topic", "orders"}], Cursor.event_id(token, nil))
 
       assert {:ok, %{resume: nil}} = parse([{"topic", "orders"}], "")
     end
