@@ -1150,6 +1150,10 @@ defmodule Malachi.I18n do
       "en_US" =>
         "heal pass: no answer to a heal command (%{reason}); the ones not applied wait for the next pass, and a failover seal among them may not be planned again (#269)"
     },
+    group_lag_metadata_unavailable: %{
+      "pt_BR" => "lag dos consumer groups não medido: não foi possível ler a metadata (%{reason})",
+      "en_US" => "consumer group lag not measured: the metadata could not be read (%{reason})"
+    },
     retention_metadata_unavailable: %{
       "pt_BR" => "varredura de retenção pulada: não foi possível ler a metadata (%{reason})",
       "en_US" => "retention sweep skipped: the metadata could not be read (%{reason})"

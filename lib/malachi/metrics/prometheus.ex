@@ -17,11 +17,19 @@ defmodule Malachi.Metrics.Prometheus do
   @doc """
   Builds the exposition text (as iodata) from a system snapshot, the topic overview, the storage flush
   histogram (`Malachi.Metrics.storage_flush_histogram/0`) and the retention counters
-  (`Malachi.Metrics.retention_snapshot/0`; a node with none when omitted), and the machine versions of
-  the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`).
+  (`Malachi.Metrics.retention_snapshot/0`; a node with none when omitted), the machine versions of
+  the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`), and the
+  consumer group lag (`Malachi.Metrics.group_lag_snapshot/0`).
   """
-  @spec export(map(), [map()], map(), map(), [map()]) :: iodata()
-  def export(system, topics, flush, retention \\ empty_retention(), machine_versions \\ []) do
+  @spec export(map(), [map()], map(), map(), [map()], map()) :: iodata()
+  def export(
+        system,
+        topics,
+        flush,
+        retention \\ empty_retention(),
+        machine_versions \\ [],
+        group_lag \\ %{records: [], unmeasured: 0}
+      ) do
     mem = system.memory
     ops = system.operations
 
@@ -250,6 +258,7 @@ defmodule Malachi.Metrics.Prometheus do
       ),
       topic_metrics(topics),
       retention_metrics(retention),
+      group_lag_metrics(group_lag),
       machine_version_metrics(machine_versions)
     ]
   end
@@ -274,6 +283,29 @@ defmodule Malachi.Metrics.Prometheus do
     }
   end
 
+  defp group_labels(row), do: [topic: row.topic, reader: row.reader, group: row.group]
+
+  defp group_lag_metrics(group_lag) do
+    [
+      metric(
+        "malachi_group_records_behind",
+        :gauge,
+        "Records of a topic a consumer group has not read, the active segments included, for every group that " <>
+          "committed an offset there; reported by the node that leads the topic's metadata, so add the nodes up. " <>
+          "After a range splits, what a group had left of it is not counted from its first commit in one of " <>
+          "the new ranges until it commits in the others; reader=other adds up the groups past the label cap",
+        Enum.map(group_lag.records, &{group_labels(&1), &1.records})
+      ),
+      metric(
+        "malachi_group_lag_unmeasured",
+        :gauge,
+        "Consumer groups with no malachi_group_records_behind in the latest pass, because a node that leads one of " <>
+          "the ranges they read did not answer or the metadata could not be read",
+        [{[], group_lag.unmeasured}]
+      )
+    ]
+  end
+
   # The retention series. Skips carry `topic`, `reader` and `group`, which `Malachi.Metrics` keeps
   # bounded (a pair past its cap becomes reader=other with no name); expiries carry `topic` only, and
   # refusals the closed set of replies.
@@ -288,8 +320,6 @@ defmodule Malachi.Metrics.Prometheus do
         cause: skip.cause
       ]
     end
-
-    group_labels = &[topic: &1.topic, reader: &1.reader, group: &1.group]
 
     [
       metric(
@@ -368,7 +398,7 @@ defmodule Malachi.Metrics.Prometheus do
         "Bytes on disk of sealed segments a consumer group its topic's policy lists has not read, at the " <>
           "latest retention sweep; the active segment is not counted, and a segment read in part counts in " <>
           "proportion; reader=other sums the groups folded by the label cap",
-        Enum.map(retention.group_lags, &{group_labels.(&1), &1.unread_bytes})
+        Enum.map(retention.group_lags, &{group_labels(&1), &1.unread_bytes})
       ),
       metric(
         "malachi_retention_group_headroom_seconds",
@@ -376,20 +406,20 @@ defmodule Malachi.Metrics.Prometheus do
         "Time left before age retention removes the oldest sealed data that group has not read, the pin's " <>
           "max_pin_age_ms included when it is on; 0 in a sweep where max_pin_bytes releases some of it, which " <>
           "malachi_retention_pinned_bytes shows coming; no series while nothing it has not read can expire by age",
-        for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels.(lag), ms / 1000})
+        for(%{headroom_ms: ms} = lag when is_integer(ms) <- retention.group_lags, do: {group_labels(lag), ms / 1000})
       ),
       metric(
         "malachi_retention_segments_pinned",
         :gauge,
         "Sealed segments a consumer group kept from the latest retention sweep because it has not read them; " <>
           "one that two groups keep counts for both",
-        Enum.map(retention.pinned, &{group_labels.(&1), &1.segments})
+        Enum.map(retention.pinned, &{group_labels(&1), &1.segments})
       ),
       metric(
         "malachi_retention_pinned_bytes",
         :gauge,
         "Bytes on disk of those segments",
-        Enum.map(retention.pinned, &{group_labels.(&1), &1.bytes})
+        Enum.map(retention.pinned, &{group_labels(&1), &1.bytes})
       ),
       metric(
         "malachi_retention_pin_overrides_total",
