@@ -1,8 +1,9 @@
-defmodule Malachi.Test.MetadataUpgradeGroup do
+defmodule Malachi.Test.UpgradeGroup do
   @moduledoc """
-  A metadata `ra` group over peer nodes, each optionally pinned to an older machine version, for the
-  rolling-upgrade tests of a metadata command (`Malachi.Cluster.MachineVersion`): start it, send it
-  commands, restart a member on another pin, and compare what every member applied.
+  A `ra` group over peer nodes running one production machine (the metadata or the user one), each
+  member optionally pinned to an older machine version, for the rolling-upgrade tests of a command
+  (`Malachi.Cluster.MachineVersion`): start it, send it commands, restart a member on another pin, and
+  compare what every member applied.
 
   The caller must be an `ExUnit` test (it registers `on_exit/1`) with distribution on
   (`Malachi.Test.RaPeers.ensure_distribution/0`).
@@ -11,16 +12,18 @@ defmodule Malachi.Test.MetadataUpgradeGroup do
   import ExUnit.Assertions
   import ExUnit.Callbacks, only: [on_exit: 1]
 
+  alias Malachi.Auth.UserMachine
+  alias Malachi.Auth.UserRegistry
   alias Malachi.Cluster.MetadataMachine
   alias Malachi.Cluster.RaCluster
   alias Malachi.Metadata
   alias Malachi.Test.RaPeers
 
-  @type t :: %{cluster: atom(), handles: pid()}
+  @type t :: %{machine: module(), cluster: atom(), handles: pid()}
 
-  @doc "Starts a group with one peer per entry of `pins` (`nil` runs this build's version)."
-  @spec start([non_neg_integer() | nil], String.t()) :: t()
-  def start(pins, prefix) do
+  @doc "Starts a group of `machine` with one peer per entry of `pins` (`nil` runs this build's version)."
+  @spec start(module(), [non_neg_integer() | nil], String.t()) :: t()
+  def start(machine, pins, prefix) do
     cluster = :"#{prefix}_#{System.unique_integer([:positive])}"
     peers = Enum.map(pins, &RaPeers.start/1)
     {:ok, handles} = Agent.start(fn -> peers |> Enum.with_index() |> Map.new(fn {peer, index} -> {index, peer} end) end)
@@ -30,8 +33,8 @@ defmodule Malachi.Test.MetadataUpgradeGroup do
       Agent.stop(handles)
     end)
 
-    {:ok, _member} = RaCluster.start(MetadataMachine, cluster, Enum.map(peers, & &1.node))
-    %{cluster: cluster, handles: handles}
+    {:ok, _member} = RaCluster.start(machine, cluster, Enum.map(peers, & &1.node))
+    %{machine: machine, cluster: cluster, handles: handles}
   end
 
   @doc "The group's peers, in the order they were started."
@@ -70,21 +73,33 @@ defmodule Malachi.Test.MetadataUpgradeGroup do
     end)
   end
 
-  @doc "Commits a marker topic and waits until every member has applied it, so their states compare."
+  @doc """
+  Commits a marker (a topic or a user, by the group's machine) and waits until every member has applied
+  it, so their states compare. Returns the marker's name.
+  """
   @spec barrier(t()) :: String.t()
   def barrier(group) do
     marker = "barrier-#{System.unique_integer([:positive])}"
-    assert {:ok, {:ok, _root}} = command(group, {:create_topic, marker, 1})
+    commit_marker(group, marker)
 
     assert RaPeers.eventually(fn ->
-             Enum.all?(peers(group), &Metadata.get_topic(RaPeers.local_state(&1.node, group.cluster), marker))
+             Enum.all?(peers(group), &marked?(group.machine, RaPeers.local_state(&1.node, group.cluster), marker))
            end)
 
     marker
   end
 
+  defp commit_marker(%{machine: MetadataMachine} = group, marker),
+    do: assert({:ok, {:ok, _root}} = command(group, {:create_topic, marker, 1}))
+
+  defp commit_marker(%{machine: UserMachine} = group, marker),
+    do: assert({:ok, :ok} = command(group, {:put_user, marker, "h", []}))
+
+  defp marked?(MetadataMachine, state, marker), do: Metadata.get_topic(state, marker) != nil
+  defp marked?(UserMachine, state, marker), do: match?({:ok, _user}, UserRegistry.get_user(state, marker))
+
   @doc "Each member's applied state."
-  @spec states(t()) :: [Metadata.t()]
+  @spec states(t()) :: [Metadata.t() | UserRegistry.t()]
   def states(group), do: Enum.map(peers(group), &RaPeers.local_state(&1.node, group.cluster))
 
   @doc "Asserts every member applied the same state."
