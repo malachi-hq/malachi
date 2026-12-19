@@ -77,8 +77,10 @@ defmodule Malachi.Console.Api do
 
   ## `GET /api/v1/ring/vnodes`
 
-  The vnodes of the ring with the nodes that hold each, in token order, paged as `/producers` is. Empty on
-  an unsharded control plane.
+  The vnodes of the ring in token order, each with its seed (`seed_nodes`: the nodes it was first formed on,
+  not where its members are now) and whether the ring marks it as formed (`formed`), paged as `/producers`
+  is. Empty on an unsharded control plane. The members each node reports now are in its `machine_versions`
+  in `GET /api/v1/cluster`.
 
   ## `GET /api/v1/topics`
 
