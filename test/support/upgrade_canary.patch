@@ -54,7 +54,7 @@ index 63c1192..1592030 100644
  
 +  @doc """
 +  UPGRADE CANARY (test/support/upgrade_canary.patch): writes `note` into `topic`'s metadata through the
-+  control plane, a command introduced at machine version 16.
++  control plane, a command introduced at machine version 17.
 +  """
 +  @spec canary_note(t(), Metadata.topic_name(), term()) :: {t(), term()}
 +  def canary_note(%__MODULE__{} = broker, topic, note), do: apply_metadata(broker, {:canary_note, topic, note})
@@ -98,15 +98,15 @@ diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machin
 index 9df9185..e723562 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
-@@ -128,7 +128,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # `{:raise_floors, range_seq, group_epoch}` in `Malachi.Metadata`, at the next version since 13 is released.
-   # 15 introduces the seal that declares lost offsets in `Malachi.Metadata`: `{:seal_segment, id, length,
+@@ -132,7 +132,10 @@ defmodule Malachi.Cluster.MachineVersion do
    # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
--  @code_version 15
+   # 16 introduces the API tokens in `Malachi.Auth.UserRegistry`: `{:put_api_token, owner, name, hash, ttl_ms}`
+   # and `{:revoke_api_token, owner, name}`. The name alphabet and the longest `ttl_ms` are frozen with them.
+-  @code_version 16
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 16 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 17 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 16
++  @code_version 17
  
    @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
    @type command_key :: {atom(), non_neg_integer()}
@@ -163,7 +163,7 @@ index 323a53f..8bbaac6 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 16
++      {:canary_note, 3} => 17
      }
    end
  

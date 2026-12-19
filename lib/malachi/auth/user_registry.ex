@@ -16,14 +16,22 @@ defmodule Malachi.Auth.UserRegistry do
   shapes stay, so a log written before version 5 replays unchanged. A record written before then has no
   `:role` key at all, and every read treats that as no role.
 
+  A user may also own **API tokens** (`Malachi.Auth.ApiToken`), kept beside the users and keyed by the
+  SHA-256 of the secret, which is all the registry ever sees of it. They arrived at machine version 16 as
+  two new shapes (`put_api_token`, `revoke_api_token`). Deleting a user deletes their tokens in the same
+  command, so a user created again under the same name inherits none; that needed no new shape, because a
+  token can only exist once every member runs version 16. A state built before then may lack the
+  `:api_tokens` key, so it is always read and written as optional.
+
   `apply/3` takes the current time from the caller: `UserMachine` passes the ra leader's `system_time`:
   and never reads a clock itself: reading a wall clock inside `apply` would be non-deterministic and break
   Raft. `created_at`/`updated_at` are therefore the leader's stamp, replicated in the log.
   """
 
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.ConsoleRole
 
-  defstruct users: %{}
+  defstruct users: %{}, api_tokens: %{}
 
   @type username :: String.t()
   @type password_hash :: String.t()
@@ -38,7 +46,21 @@ defmodule Malachi.Auth.UserRegistry do
         }
   @type role_entry :: {username(), password_hash(), permissions(), role() | nil}
   @type principal :: %{username: username(), permissions: permissions(), role: role() | nil}
-  @type t :: %__MODULE__{users: %{username() => user()}}
+  @type api_token :: %{
+          owner: username(),
+          name: String.t(),
+          created_at: integer(),
+          expires_at: integer() | nil
+        }
+  @typedoc "A token as it is listed: its record plus `Malachi.Auth.ApiToken.digest/1`, never the hash."
+  @type api_token_entry :: %{
+          owner: username(),
+          name: String.t(),
+          created_at: integer(),
+          expires_at: integer() | nil,
+          digest: String.t()
+        }
+  @type t :: %__MODULE__{users: %{username() => user()}, api_tokens: %{ApiToken.hash() => api_token()}}
 
   @type command ::
           {:put_user, username(), password_hash(), permissions()}
@@ -48,10 +70,13 @@ defmodule Malachi.Auth.UserRegistry do
           | {:put_user, username(), password_hash(), permissions(), role() | nil}
           | {:set_role, username(), role() | nil}
           | {:import_users_with_roles, [role_entry()]}
+          | {:put_api_token, username(), name :: String.t(), ApiToken.hash(), ttl_ms :: pos_integer() | nil}
+          | {:revoke_api_token, username(), name :: String.t()}
 
   @type reply ::
           :ok
           | {:error, :user_exists | :user_not_found | :invalid_role | :unknown_command}
+          | {:error, :invalid_token | :token_exists | :token_not_found}
           | {:ok, %{imported: non_neg_integer(), skipped: non_neg_integer()}}
 
   @behaviour Malachi.Cluster.MachineVersion
@@ -70,7 +95,9 @@ defmodule Malachi.Auth.UserRegistry do
       {:import_users, 2} => 0,
       {:put_user, 5} => 5,
       {:set_role, 3} => 5,
-      {:import_users_with_roles, 2} => 5
+      {:import_users_with_roles, 2} => 5,
+      {:put_api_token, 5} => 16,
+      {:revoke_api_token, 3} => 16
     }
   end
 
@@ -107,7 +134,7 @@ defmodule Malachi.Auth.UserRegistry do
 
   def apply(%__MODULE__{} = state, {:delete_user, username}, _now) do
     # idempotent: deleting an absent user is a no-op
-    {%{state | users: Map.delete(state.users, username)}, :ok}
+    {drop_api_tokens(%{state | users: Map.delete(state.users, username)}, username), :ok}
   end
 
   def apply(%__MODULE__{} = state, {:update_password, username, new_hash}, now) do
@@ -133,6 +160,36 @@ defmodule Malachi.Auth.UserRegistry do
       {_username, _hash, _permissions, _role} = entry -> entry
       _invalid -> :invalid
     end)
+  end
+
+  # Everything is validated here as well as at the surface, so a forged command cannot write a token that
+  # no surface would have accepted.
+  def apply(%__MODULE__{} = state, {:put_api_token, owner, name, hash, ttl_ms}, now) do
+    tokens = api_tokens(state)
+
+    cond do
+      not (ApiToken.valid_name?(name) and ApiToken.valid_hash?(hash) and ApiToken.valid_ttl?(ttl_ms)) ->
+        {state, {:error, :invalid_token}}
+
+      not Map.has_key?(state.users, owner) ->
+        {state, {:error, :user_not_found}}
+
+      Map.has_key?(tokens, hash) or find_api_token(tokens, owner, name) != nil ->
+        {state, {:error, :token_exists}}
+
+      true ->
+        token = %{owner: owner, name: name, created_at: now, expires_at: ttl_ms && now + ttl_ms}
+        {put_api_tokens(state, Map.put(tokens, hash, token)), :ok}
+    end
+  end
+
+  def apply(%__MODULE__{} = state, {:revoke_api_token, owner, name}, _now) do
+    tokens = api_tokens(state)
+
+    case find_api_token(tokens, owner, name) do
+      nil -> {state, {:error, :token_not_found}}
+      {hash, _token} -> {put_api_tokens(state, Map.delete(tokens, hash)), :ok}
+    end
   end
 
   # Defensive catch-all for callers outside ra (tests, direct use): an unknown command must not raise. Inside
@@ -168,24 +225,53 @@ defmodule Malachi.Auth.UserRegistry do
   end
 
   @doc """
+  The token stored under `hash` with its owner's current principal, in one read, so the two can never come
+  from different states. Expiry is the caller's to check: it depends on a clock, and this is pure.
+  """
+  @spec get_api_token(t(), ApiToken.hash()) :: {:ok, {api_token(), principal()}} | {:error, :token_not_found}
+  def get_api_token(%__MODULE__{} = state, hash) do
+    with {:ok, token} <- Map.fetch(api_tokens(state), hash),
+         {:ok, principal} <- get_principal(state, token.owner) do
+      {:ok, {token, principal}}
+    else
+      _absent -> {:error, :token_not_found}
+    end
+  end
+
+  @doc "Every API token, by owner and name. Carries the digest, never the hash it is looked up by."
+  @spec list_api_tokens(t()) :: [api_token_entry()]
+  def list_api_tokens(%__MODULE__{} = state) do
+    state
+    |> api_tokens()
+    |> Enum.map(fn {hash, token} -> Map.put(token, :digest, ApiToken.digest(hash)) end)
+    |> Enum.sort_by(&{&1.owner, &1.name})
+  end
+
+  @doc """
   Every user as a JSON-serializable map (no hashes): `%{username, permissions (as strings), role (a string
-  or nil), created_at, updated_at}`: the export shape consumed by `Malachi.Auth.UserStore.import_users/1`.
+  or nil), api_tokens, created_at, updated_at}`: the export shape consumed by
+  `Malachi.Auth.UserStore.import_users/1`. The tokens are there to be read: they carry no secret and no
+  hash, so an import cannot bring them back and ignores them.
   """
   @spec export_users(t()) :: [
           %{
             username: username(),
             permissions: [String.t()],
             role: String.t() | nil,
+            api_tokens: [map()],
             created_at: integer(),
             updated_at: integer()
           }
         ]
-  def export_users(%__MODULE__{users: users}) do
+  def export_users(%__MODULE__{users: users} = state) do
+    tokens = state |> list_api_tokens() |> Enum.group_by(& &1.owner, &Map.delete(&1, :owner))
+
     for {username, user} <- users do
       %{
         username: username,
         permissions: Enum.map(user.permissions, &to_string/1),
         role: user |> role_of() |> role_string(),
+        api_tokens: Map.get(tokens, username, []),
         created_at: user.created_at,
         updated_at: user.updated_at
       }
@@ -218,6 +304,19 @@ defmodule Malachi.Auth.UserRegistry do
   defp put(state, username, hash, permissions, role, now) do
     user = %{hash: hash, permissions: permissions, role: role, created_at: now, updated_at: now}
     %{state | users: Map.put(state.users, username, user)}
+  end
+
+  # A state built before machine version 16 has no :api_tokens key: `%{state | api_tokens: _}` would raise.
+  defp api_tokens(state), do: Map.get(state, :api_tokens, %{})
+  defp put_api_tokens(state, tokens), do: Map.put(state, :api_tokens, tokens)
+
+  defp find_api_token(tokens, owner, name),
+    do: Enum.find(tokens, fn {_hash, token} -> token.owner == owner and token.name == name end)
+
+  defp drop_api_tokens(state, owner) do
+    tokens = api_tokens(state)
+    kept = Map.reject(tokens, fn {_hash, token} -> token.owner == owner end)
+    if map_size(kept) == map_size(tokens), do: state, else: put_api_tokens(state, kept)
   end
 
   # Validated inside `apply/3` as well as at every surface, so a forged command cannot write anything but

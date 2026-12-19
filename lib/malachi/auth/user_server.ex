@@ -5,18 +5,19 @@ defmodule Malachi.Auth.UserServer do
   `Malachi.Cluster.LeaseServer`; `ra` must already be running (`:ra.start_in/1`). This module owns only the
   user cluster, not ra's lifecycle.
 
-  **Writes** (`put_user`/`set_role`/`delete_user`/`update_password`/`import_users`) go through the log, replicated by
-  consensus, so every node converges on the same users (unlike the old node-local Mnesia store). They return
+  **Writes** (`put_user`/`set_role`/`delete_user`/`update_password`/`import_users`/`put_api_token`/
+  `revoke_api_token`) go through the log, replicated by consensus, so every node converges on the same users (unlike the old node-local Mnesia store). They return
   `{:ok, machine_reply}` (e.g. `{:ok, :ok}` or `{:ok, {:error, :user_exists}}`) or `{:error, reason}` when
   the cluster is unreachable, `{:error, :timeout}` after two seconds without a commit.
 
-  **Reads** (`get_user`/`get_principal`/`list_users`/`export_users`) use `:ra.local_query` against the **local** replica:
+  **Reads** (`get_user`/`get_principal`/`get_api_token`/`list_users`/`list_api_tokens`/`export_users`) use `:ra.local_query` against the **local** replica:
   fast (no consensus round-trip) and adequate for the auth hot paths: credentials once per connection, and
   `get_principal` on every dashboard and console request (`Malachi.Console.Access`). They are eventually
   consistent: a just-written user propagates within replication lag, which is acceptable for auth; a
   caller needing linearizable reads can query the leader instead.
   """
 
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.UserMachine
   alias Malachi.Auth.UserRegistry
   alias Malachi.Cluster.RaCluster
@@ -93,6 +94,21 @@ defmodule Malachi.Auth.UserServer do
           {:ok, UserRegistry.reply()} | {:error, term()}
   def import_users_with_roles(server_id, users), do: command(server_id, {:import_users_with_roles, users})
 
+  @doc """
+  Stores an API token by its hash (machine version 16), living `ttl_ms` from the commit, or forever with
+  `nil`. Machine reply is `:ok`, `{:error, :user_not_found | :token_exists | :invalid_token}`, or a version
+  refusal.
+  """
+  @spec put_api_token(server_id(), UserRegistry.username(), String.t(), ApiToken.hash(), pos_integer() | nil) ::
+          {:ok, UserRegistry.reply()} | {:error, term()}
+  def put_api_token(server_id, owner, name, hash, ttl_ms),
+    do: command(server_id, {:put_api_token, owner, name, hash, ttl_ms})
+
+  @doc "Deletes an API token. Machine reply is `:ok`, `{:error, :token_not_found}`, or a version refusal."
+  @spec revoke_api_token(server_id(), UserRegistry.username(), String.t()) ::
+          {:ok, UserRegistry.reply()} | {:error, term()}
+  def revoke_api_token(server_id, owner, name), do: command(server_id, {:revoke_api_token, owner, name})
+
   @doc "Reads a user as `{username, hash, permissions}` from the local replica, or `{:error, :user_not_found}`."
   @spec get_user(server_id(), UserRegistry.username()) ::
           {:ok, {UserRegistry.username(), UserRegistry.password_hash(), UserRegistry.permissions()}}
@@ -114,6 +130,20 @@ defmodule Malachi.Auth.UserServer do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @doc "Reads the API token stored under `hash`, with its owner's principal, from the local replica."
+  @spec get_api_token(server_id(), ApiToken.hash()) ::
+          {:ok, {UserRegistry.api_token(), UserRegistry.principal()}} | {:error, term()}
+  def get_api_token(server_id, hash) do
+    case local_query(server_id, &UserRegistry.get_api_token(&1, hash)) do
+      {:ok, reply} -> reply
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Lists all API tokens (no hashes) from the local replica."
+  @spec list_api_tokens(server_id()) :: {:ok, [UserRegistry.api_token_entry()]} | {:error, term()}
+  def list_api_tokens(server_id), do: local_query(server_id, &UserRegistry.list_api_tokens/1)
 
   @doc "Lists all users (no hashes) from the local replica."
   @spec list_users(server_id()) :: {:ok, [map()]} | {:error, term()}

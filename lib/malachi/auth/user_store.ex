@@ -8,7 +8,8 @@ defmodule Malachi.Auth.UserStore do
   starts the ra cluster and a reconciler at boot; this module just routes CRUD to it: **writes** go through
   the log (consensus); **reads** come from the local replica (`:ra.local_query`, fast and eventually
   consistent). The public API (`insert_user`/`set_role`/`delete_user`/`update_password`/`get_user`/
-  `get_principal`/`list_users`/`export_users`/`import_users`) keeps `Malachi.Auth` and its callers agnostic
+  `get_principal`/`list_users`/`export_users`/`import_users`, and `put_api_token`/`revoke_api_token`/
+  `get_api_token`/`list_api_tokens`) keeps `Malachi.Auth` and its callers agnostic
   to the backend.
 
   The console role arrived at machine version 5 (`Malachi.Auth.UserRegistry`). A write that carries no role
@@ -16,7 +17,9 @@ defmodule Malachi.Auth.UserStore do
   still mid upgrade; only a write that carries a role can meet the version refusal.
   """
 
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.UserRegistry
   alias Malachi.Auth.UserServer
 
   # The dedicated ra cluster's name (see Malachi.Application). Reads/writes address the local member.
@@ -58,6 +61,34 @@ defmodule Malachi.Auth.UserStore do
   def update_password(username, new_password_hash) do
     unwrap(UserServer.update_password(server_id(), username, new_password_hash))
   end
+
+  @doc """
+  Stores an API token by its hash, living `ttl_ms` from the commit, or forever with `nil`. Returns `:ok`,
+  `{:error, :user_not_found | :token_exists | :invalid_token}`, a version refusal on a cluster below
+  machine version 16, or `{:error, reason}` when the store is unreachable.
+  """
+  @spec put_api_token(String.t(), String.t(), ApiToken.hash(), pos_integer() | nil) :: :ok | {:error, term()}
+  def put_api_token(owner, name, hash, ttl_ms),
+    do: unwrap(UserServer.put_api_token(server_id(), owner, name, hash, ttl_ms))
+
+  @doc "Deletes an API token. Returns `:ok`, `{:error, :token_not_found}`, or as `put_api_token/4`."
+  @spec revoke_api_token(String.t(), String.t()) :: :ok | {:error, term()}
+  def revoke_api_token(owner, name), do: unwrap(UserServer.revoke_api_token(server_id(), owner, name))
+
+  @doc """
+  Reads the API token stored under `hash` and its owner's principal from the local replica, in one query.
+  `{:error, :token_not_found}` when there is none; the caller checks expiry.
+  """
+  @spec get_api_token(ApiToken.hash()) ::
+          {:ok, {UserRegistry.api_token(), UserRegistry.principal()}} | {:error, term()}
+  def get_api_token(hash), do: UserServer.get_api_token(server_id(), hash)
+
+  @doc """
+  Lists every API token, without hashes. Unlike `list_users/0` it reports an unreachable replica: an
+  operator reading an empty list would conclude that nothing is left to revoke.
+  """
+  @spec list_api_tokens() :: {:ok, [UserRegistry.api_token_entry()]} | {:error, term()}
+  def list_api_tokens, do: UserServer.list_api_tokens(server_id())
 
   @doc "Reads a user as `{username, hash, permissions}` from the local replica, or `{:error, :user_not_found}`."
   @spec get_user(String.t()) :: {:ok, {String.t(), String.t(), [atom()]}} | {:error, atom()}
