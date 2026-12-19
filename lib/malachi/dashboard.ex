@@ -17,6 +17,7 @@ defmodule Malachi.Dashboard do
   alias Malachi.Cluster.Policy
   alias Malachi.Console.Access
   alias Malachi.Console.Reads
+  alias Malachi.Console.StreamAccess
   alias Malachi.Dashboard.Assets
   alias Malachi.Dashboard.LoginGuard
   alias Malachi.Dashboard.SecurityHeaders
@@ -758,9 +759,9 @@ defmodule Malachi.Dashboard do
     send_response(socket, status, [{"Content-Type", "application/json"}], Jason.encode!(body_map), "/users")
   end
 
-  # Apart from serve_sse/2, every response with a non-empty body is framed here, the dashboard assets and the
+  # Apart from serve_sse/3, every response with a non-empty body is framed here, the dashboard assets and the
   # logo included, so the Content-Length a client reads is the size of exactly the bytes that follow the
-  # blank line. Callers never pass Content-Length: this function owns it. serve_sse/2 sends a security-headed
+  # blank line. Callers never pass Content-Length: this function owns it. serve_sse/3 sends a security-headed
   # head with no Content-Length and then an event stream that the closing connection ends.
   # serve_cors_preflight/3 has no body at all: its 204 head goes through add_security_headers/3 directly and
   # carries no Content-Length, which a 204 must not send.
@@ -801,8 +802,8 @@ defmodule Malachi.Dashboard do
   defp handle_route(socket, %{method: :GET, path: "/topic"} = request, _headers, _client_ip, _session),
     do: serve_topic_detail(socket, request.query)
 
-  defp handle_route(socket, %{method: :GET, path: "/stream"}, headers, _client_ip, _session),
-    do: serve_sse(socket, extract_origin(headers))
+  defp handle_route(socket, %{method: :GET, path: "/stream"}, headers, _client_ip, subject),
+    do: serve_sse(socket, extract_origin(headers), StreamAccess.watch(subject, Access.required_role(:GET, "/stream")))
 
   defp handle_route(socket, %{method: :GET, path: "/rate_limits"}, _headers, _client_ip, _session),
     do: serve_rate_limits(socket)
@@ -974,7 +975,7 @@ defmodule Malachi.Dashboard do
     send_response(socket, "#{code} #{reason}", headers, Jason.encode!(%{status: status}), route)
   end
 
-  defp serve_sse(socket, request_origin) do
+  defp serve_sse(socket, request_origin, access) do
     response = """
     HTTP/1.1 200 OK\r
     Content-Type: text/event-stream\r
@@ -989,10 +990,18 @@ defmodule Malachi.Dashboard do
     :gen_tcp.send(socket, response_with_headers)
     :inet.setopts(socket, packet: :raw)
 
-    stream_metrics(socket)
+    stream_metrics(socket, access)
   end
 
-  defp stream_metrics(socket) do
+  # Checked before each event rather than after, so nothing is written on access that has ended.
+  defp stream_metrics(socket, access) do
+    case StreamAccess.check(access) do
+      {:ok, access} -> send_metrics(socket, access)
+      {:error, _no_longer_admitted} -> :gen_tcp.close(socket)
+    end
+  end
+
+  defp send_metrics(socket, access) do
     json = Jason.encode!(dashboard_metrics())
     event = "data: #{json}\n\n"
 
@@ -1001,7 +1010,7 @@ defmodule Malachi.Dashboard do
     case :gen_tcp.send(socket, event) do
       :ok ->
         Process.sleep(update_interval)
-        stream_metrics(socket)
+        stream_metrics(socket, access)
 
       {:error, _} ->
         :gen_tcp.close(socket)
@@ -1020,6 +1029,7 @@ defmodule Malachi.Dashboard do
         auth: format_top_blocked(RateLimiter.get_top_blocked(:auth, 20)),
         dashboard_auth: format_top_blocked(RateLimiter.get_top_blocked(:dashboard_auth, 20)),
         dashboard_api: format_top_blocked(RateLimiter.get_top_blocked(:dashboard_api, 20)),
+        api_token: format_top_blocked(RateLimiter.get_top_blocked(:api_token, 20)),
         publish: format_top_blocked(RateLimiter.get_top_blocked(:publish, 20)),
         publish_bytes: format_top_blocked(RateLimiter.get_top_blocked(:publish_bytes, 20)),
         subscribe: format_top_blocked(RateLimiter.get_top_blocked(:subscribe, 20)),
@@ -1037,7 +1047,8 @@ defmodule Malachi.Dashboard do
         publish: action_config_json(:publish),
         publish_bytes: action_config_json(:publish_bytes),
         subscribe: action_config_json(:subscribe),
-        dashboard_api: action_config_json(:dashboard_api)
+        dashboard_api: action_config_json(:dashboard_api),
+        api_token: action_config_json(:api_token)
       }
     }
 

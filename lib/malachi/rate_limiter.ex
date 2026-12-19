@@ -21,14 +21,16 @@ defmodule Malachi.RateLimiter do
   - `:auth` - TCP authentication attempts (tracked by IP)
   - `:dashboard_auth` - Dashboard logins, and dashboard tokens that do not validate (tracked by IP)
   - `:dashboard_api` - Authenticated dashboard requests (tracked by session, under a digest of its token)
+  - `:api_token` - HTTP requests made with an API token (tracked by token, under its digest)
   - `:publish` - Produced records (tracked by authenticated username)
   - `:publish_bytes` - Produced bytes: a stream append's inflated bytes, a produce request's as received
     (tracked by authenticated username)
   - `:subscribe` - Subscribe requests (tracked by authenticated username)
 
-  All six are **enforced**, per node. `:publish`, `:publish_bytes` and `:subscribe` are off by default
+  All seven are **enforced**, per node. `:publish`, `:publish_bytes` and `:subscribe` are off by default
   (limit `0`); an operator opts in by configuring a limit. `:dashboard_api` is on by default (300 per
-  minute per session) and a limit of `0` turns it off. Enforcement is per node, not a cluster-wide quota.
+  minute per session), as is `:api_token` (300 per minute per token), and a limit of `0` turns either off.
+  They are two actions so that a scraper or an agent can be tuned without loosening the console. Enforcement is per node, not a cluster-wide quota.
   A produce is charged its records and bytes together (`charge_in_caller/2`); every other check costs one.
 
   `:dashboard_api` is keyed by session rather than by user. The NorthGuard material this project follows
@@ -98,6 +100,8 @@ defmodule Malachi.RateLimiter do
   - `subscribe_rate_window_ms` - Subscribe window duration (default: 60000)
   - `dashboard_api_rate_limit` - Authenticated dashboard requests per window, per session (default: 300)
   - `dashboard_api_rate_window_ms` - Dashboard API window duration (default: 60000)
+  - `api_token_rate_limit` - HTTP requests per window, per API token (default: 300)
+  - `api_token_rate_window_ms` - API token window duration (default: 60000)
   - `rate_limit_cleanup_interval_ms` - Cleanup interval (default: 300000)
   """
 
@@ -117,9 +121,9 @@ defmodule Malachi.RateLimiter do
   # (see `cleanup_expired_buckets/0`).
   @bucket_ttl 3_600_000
 
-  # Actions whose identifier names something short lived (a session), not an address or a user. Their
+  # Actions whose identifier names something short lived (a session, an API token), not an address or a user. Their
   # blocked counters are reaped with their bucket; every other action keeps them as forensic history.
-  @session_scoped_actions [:dashboard_api]
+  @session_scoped_actions [:dashboard_api, :api_token]
 
   # ============================================================
   # PUBLIC API
@@ -306,8 +310,11 @@ defmodule Malachi.RateLimiter do
 
       action_config(:dashboard_api)
       #=> %{limit: 300, window_ms: 60000}  # the default
+
+      action_config(:api_token)
+      #=> %{limit: 300, window_ms: 60000}  # the default
   """
-  @spec action_config(:publish | :publish_bytes | :subscribe | :dashboard_api) ::
+  @spec action_config(:publish | :publish_bytes | :subscribe | :dashboard_api | :api_token) ::
           %{limit: pos_integer(), window_ms: pos_integer()} | nil
   def action_config(:publish), do: build_action_config(:publish_rate_limit, 0, :publish_rate_window_ms, 0)
 
@@ -318,6 +325,8 @@ defmodule Malachi.RateLimiter do
 
   def action_config(:dashboard_api),
     do: build_action_config(:dashboard_api_rate_limit, 300, :dashboard_api_rate_window_ms, 60_000)
+
+  def action_config(:api_token), do: build_action_config(:api_token_rate_limit, 300, :api_token_rate_window_ms, 60_000)
 
   @doc false
   # The window a timestamp falls in, as `{window_start, elapsed_in_window}`. The one place the window

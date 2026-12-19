@@ -28,18 +28,38 @@ defmodule Malachi.Console.Access do
   request), so a role change or a removed account takes effect on the next request each node serves once
   its replica has applied the change, not on the next login. That read is eventually consistent: a
   follower lagging the leader answers with the old role for the replication lag, and a node cut off from
-  the leader keeps answering with it until it rejoins. A Server-Sent Events stream is authorized once,
-  when it opens; a role taken away while it is open takes effect when it reconnects or its session
-  expires.
+  the leader keeps answering with it until it rejoins. A Server-Sent Events stream opened with a session
+  is authorized once, when it opens: a role taken away, or a session that ends, while it is open takes
+  effect when it reconnects. One opened with an API token is checked again while it runs
+  (`Malachi.Console.StreamAccess`).
 
   The read needs only the local replica, not a leader or a quorum. When that replica is not running (a
   member restarting, or not yet joined at boot), the request is answered 503 (`:principal_unavailable`)
   rather than served from the session, which is the price of the registry being the authority.
 
-  Two rate limit buckets are spent, split by what the request has proven. A token that validates spends
-  its session's own `:dashboard_api` budget, keyed by a digest of the token. A token that does not is
-  charged to the address's `:dashboard_auth` bucket, the one logins use, **before** it is validated,
-  since validation is what writes the expiry and hijack audit events.
+  ## API tokens are read-only
+
+  A credential shaped like an API token (`Malachi.Auth.ApiToken`) is looked up by its hash in the same
+  registry, with its owner, in one local query. It admits as its owner, but never above `:viewer` and
+  never above the role the owner holds now: an owner who loses their role takes their tokens down with
+  them. The subject carries **no wire permissions**, so no check on `permissions` can find the owner's
+  `:admin`, and `read_only?/1` is true for it. That is what a surface asks before it changes anything on a
+  path its role alone does not settle; the HTTP method does not answer it, since a read may be a `POST`.
+
+  A token is not bound to an address, unlike a session: the machine holding it may move. It ends when it
+  expires (by this node's clock), when it is revoked, or with its owner, each as soon as the local replica
+  has applied it; a node cut off from the leader goes on admitting a revoked token until it rejoins, and
+  only an expiry bounds that.
+
+  ## Rate limits
+
+  Three rate limit buckets are spent, split by what the request has proven. A session that validates spends
+  its own `:dashboard_api` budget and an API token its own `:api_token` budget, each keyed by a digest of
+  the credential. One that does not validate is charged to the address's `:dashboard_auth` bucket, the one
+  logins use, before its refusal is audited. A session is charged **before** it is validated, since
+  validation is what writes the expiry and hijack audit events. An API token has to be looked up first to
+  tell which bucket it spends, so an invented one costs a read of the local replica even from an address
+  that is out of budget: one map lookup, with nothing written.
 
   With authentication disabled (`MALACHI_DASHBOARD_AUTH_ENABLED=false`) every request is the anonymous
   subject from `anonymous/0`, which holds `:admin`: the switch exists for local work, and it lets every
@@ -48,6 +68,7 @@ defmodule Malachi.Console.Access do
 
   alias Malachi.AuditLog
   alias Malachi.Auth
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
   alias Malachi.Auth.UserStore
@@ -60,13 +81,17 @@ defmodule Malachi.Console.Access do
   @typedoc "A path pattern: literal segments, `:param` for any one non-empty segment, or `:any` for any path."
   @type pattern :: [String.t() | :param] | :any
 
-  @typedoc "Who is asking."
+  @typedoc """
+  Who is asking. `session` is the digest of the credential (`session_digest/1`), a session's or an API
+  token's; `api_token` is set only for the latter, and is what makes the subject read-only.
+  """
   @type subject :: %{
           username: String.t() | nil,
           role: ConsoleRole.t() | nil,
           permissions: [atom()],
           authenticated: boolean(),
-          session: String.t() | nil
+          session: String.t() | nil,
+          api_token: %{name: String.t(), hash: ApiToken.hash()} | nil
         }
 
   @typedoc "The request an `admit/3` decision is about, for its audit event."
@@ -76,6 +101,7 @@ defmodule Malachi.Console.Access do
   @type resolve_error ::
           {:error, :authentication_required}
           | {:error, :session_expired | :session_hijack_attempt | :invalid_session | :principal_unavailable}
+          | {:error, :invalid_api_token | :api_token_expired}
           | {:error, :rate_limit_exceeded, non_neg_integer()}
           | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t()}
 
@@ -244,14 +270,37 @@ defmodule Malachi.Console.Access do
 
   @doc "The subject of every request while authentication is disabled: no user, and every role."
   @spec anonymous() :: subject()
-  def anonymous, do: %{username: nil, role: :admin, permissions: [], authenticated: false, session: nil}
+  def anonymous do
+    %{username: nil, role: :admin, permissions: [], authenticated: false, session: nil, api_token: nil}
+  end
+
+  @doc """
+  Whether `subject` came in with an API token, and so may read and change nothing, whoever owns it. The
+  route table already refuses it every route above `:viewer`; a surface that changes something on a path
+  its role does not settle asks here.
+  """
+  @spec read_only?(subject()) :: boolean()
+  def read_only?(%{api_token: api_token}), do: api_token != nil
+
+  @doc """
+  Whether a subject admitted at `level` still would be, for work that outlives its request
+  (`Malachi.Console.StreamAccess`). An API token is resolved again, expiry and the owner's role included,
+  spending no rate limit budget; a session is not checked. An unreadable replica is an error too, so
+  access that cannot be confirmed ends.
+  """
+  @spec recheck(subject(), level()) :: :ok | {:error, term()}
+  def recheck(%{api_token: nil}, _level), do: :ok
+
+  def recheck(%{api_token: %{hash: hash}}, level) do
+    with {:ok, subject} <- api_token_subject(hash), do: authorize(subject, level)
+  end
 
   @doc "Whether authentication is enabled (`MALACHI_DASHBOARD_AUTH_ENABLED`, on unless set to false)."
   @spec auth_enabled?() :: boolean()
   def auth_enabled?, do: Application.get_env(:malachi, :dashboard_auth_enabled, true)
 
   @doc """
-  The session token in a request: the `Authorization: Bearer` header first, the primary mechanism for
+  The credential in a request, a session token or an API token: the `Authorization: Bearer` header first, the primary mechanism for
   every client, then the `malachi_token` cookie, which a browser login sets as a convenience. `nil` when
   neither is present. `authorization` and `cookie` are the raw header values, or `nil`.
   """
@@ -281,8 +330,10 @@ defmodule Malachi.Console.Access do
   subject is `anonymous/0` and nothing is spent or recorded.
 
   What is recorded: `:dashboard_access` on success; `:dashboard_auth_failure` and the failure counter for
-  an invalid session or a missing role; `:dashboard_api_rate_limited` for a session over its budget and
-  `:dashboard_auth_failure` for an address over the login budget, each with its blocked counter. A
+  an invalid credential or a missing role; `:dashboard_api_rate_limited` for a session or an API token over
+  its budget and `:dashboard_auth_failure` for an address over the login budget, each with its blocked
+  counter. A request made with an API token is recorded with the token's digest, and its name once it is
+  known, so what a machine did can be told from what its owner did. A
   request with no credentials at all records nothing, as a page load before login is not an attack.
   """
   @spec admit(String.t() | nil, level(), request()) ::
@@ -295,7 +346,7 @@ defmodule Malachi.Console.Access do
           {:ok, subject}
         end
 
-      record(outcome, request)
+      record(outcome, request, token)
     else
       {:ok, anonymous()}
     end
@@ -305,41 +356,53 @@ defmodule Malachi.Console.Access do
 
   defp refused_by({:error, missing} = refusal, subject, request) do
     Metrics.increment_dashboard_auth_failed()
-    audit(:dashboard_auth_failure, subject.username, request, :failure, %{reason: missing})
+    metadata = Map.merge(%{reason: missing}, token_metadata(subject))
+    audit(:dashboard_auth_failure, subject.username, request, :failure, metadata)
     refusal
   end
 
-  defp record({:ok, subject} = admitted, request) do
-    audit(:dashboard_access, subject.username, request, :success, %{method: request.method})
+  # What an event says of the API token behind it. A session says nothing here, as before.
+  defp token_metadata(%{api_token: %{name: name}, session: digest}), do: %{token_name: name, token_digest: digest}
+  defp token_metadata(%{api_token: nil}), do: %{}
+
+  defp token_metadata(credential) when is_binary(credential),
+    do: if(ApiToken.api_token?(credential), do: %{token_digest: session_digest(credential)}, else: %{})
+
+  defp record({:ok, subject} = admitted, request, _token) do
+    metadata = Map.merge(%{method: request.method}, token_metadata(subject))
+    audit(:dashboard_access, subject.username, request, :success, metadata)
     admitted
   end
 
   # A role refusal was recorded where it happened, with the user it belongs to.
-  defp record({:error, {:missing_role, _required, _role}} = refusal, _request), do: refusal
-  defp record({:error, :authentication_required} = refusal, _request), do: refusal
+  defp record({:error, {:missing_role, _required, _role}} = refusal, _request, _token), do: refusal
+  defp record({:error, :authentication_required} = refusal, _request, _token), do: refusal
 
-  defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request) do
+  defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request, token) do
     # Counted and audited apart from login throttling, so a busy console never reads as a brute force
-    # attempt, and recorded under the session digest (never the token) with the user it belongs to.
-    Metrics.increment_rate_limit_blocked(:dashboard_api)
+    # attempt, and recorded under the credential's digest (never the credential) with the user it belongs to.
+    action = api_bucket(token)
+    Metrics.increment_rate_limit_blocked(action)
+    key = if action == :api_token, do: :token_digest, else: :session
 
     audit(:dashboard_api_rate_limited, username, request, :rate_limited, %{
-      session: digest,
+      key => digest,
       retry_after_ms: retry_after_ms
     })
 
     refusal
   end
 
-  defp record({:error, :rate_limit_exceeded, retry_after_ms} = refusal, request) do
+  defp record({:error, :rate_limit_exceeded, retry_after_ms} = refusal, request, token) do
     Metrics.increment_dashboard_auth_blocked()
-    audit(:dashboard_auth_failure, nil, request, :rate_limited, %{retry_after_ms: retry_after_ms})
+    metadata = Map.merge(%{retry_after_ms: retry_after_ms}, token_metadata(token))
+    audit(:dashboard_auth_failure, nil, request, :rate_limited, metadata)
     refusal
   end
 
-  defp record({:error, reason} = refusal, request) do
+  defp record({:error, reason} = refusal, request, token) do
     Metrics.increment_dashboard_auth_failed()
-    audit(:dashboard_auth_failure, nil, request, :failure, %{reason: reason})
+    audit(:dashboard_auth_failure, nil, request, :failure, Map.merge(%{reason: reason}, token_metadata(token)))
     refusal
   end
 
@@ -359,12 +422,53 @@ defmodule Malachi.Console.Access do
   Resolves `token` (from `token/2`) to the subject behind it, from `client_ip` and `user_agent`, spending
   the rate limit buckets described in the module documentation. The role and permissions come from the
   registry, not the session. Every error says what happened; `Malachi.HTTP.Problem.from_error/1` names its
-  response. A request refused for lack of a role still spent its session's budget: it is authenticated work.
+  response. A request refused for lack of a role still spent its credential's budget: it is authenticated work.
   """
   @spec resolve(String.t() | nil, term(), String.t()) :: {:ok, subject()} | resolve_error()
   def resolve(nil, _client_ip, _user_agent), do: {:error, :authentication_required}
 
   def resolve(token, client_ip, user_agent) do
+    if ApiToken.api_token?(token),
+      do: resolve_api_token(token, client_ip),
+      else: resolve_session(token, client_ip, user_agent)
+  end
+
+  # Everything that is not a live token spends the address's login bucket before it is answered, an
+  # unreadable replica included: nothing has been proven then either, and each answer is audited.
+  defp resolve_api_token(token, client_ip) do
+    case token |> ApiToken.hash() |> api_token_subject() do
+      {:ok, subject} -> within_budget(token, subject.username, fn -> {:ok, subject} end)
+      {:error, reason} -> with :ok <- check_login_bucket(client_ip), do: {:error, reason}
+    end
+  end
+
+  defp api_token_subject(hash) do
+    case UserStore.get_api_token(hash) do
+      {:ok, {token, owner}} ->
+        if ApiToken.expired?(token.expires_at, System.system_time(:millisecond)),
+          do: {:error, :api_token_expired},
+          else: {:ok, read_only_subject(token, owner, hash)}
+
+      {:error, :token_not_found} ->
+        {:error, :invalid_api_token}
+
+      {:error, _unreachable} ->
+        {:error, :principal_unavailable}
+    end
+  end
+
+  defp read_only_subject(token, owner, hash) do
+    %{
+      username: owner.username,
+      role: if(ConsoleRole.includes?(effective_role(owner.permissions, owner.role), :viewer), do: :viewer),
+      permissions: [],
+      authenticated: true,
+      session: ApiToken.digest(hash),
+      api_token: %{name: token.name, hash: hash}
+    }
+  end
+
+  defp resolve_session(token, client_ip, user_agent) do
     if Auth.session_valid?(token, client_ip, user_agent) do
       token |> Auth.validate_token(client_ip, user_agent) |> admit(token)
     else
@@ -379,10 +483,14 @@ defmodule Malachi.Console.Access do
   # is answered with the reason, once.
   defp admit({:error, reason}, _token), do: {:error, reason}
 
-  defp admit({:ok, %{username: username}}, token) do
+  defp admit({:ok, %{username: username}}, token),
+    do: within_budget(token, username, fn -> principal(username, session_digest(token)) end)
+
+  # Spends one unit of the credential's own bucket, then answers with `admitted`.
+  defp within_budget(token, username, admitted) do
     case check_api_bucket(token) do
       :ok ->
-        principal(username, session_digest(token))
+        admitted.()
 
       {:error, :rate_limit_exceeded, retry_after_ms} ->
         {:error, :api_rate_limit_exceeded, retry_after_ms, session_digest(token), username}
@@ -400,7 +508,8 @@ defmodule Malachi.Console.Access do
            role: effective_role(permissions, role),
            permissions: permissions,
            authenticated: true,
-           session: digest
+           session: digest,
+           api_token: nil
          }}
 
       {:error, :user_not_found} ->
@@ -428,20 +537,22 @@ defmodule Malachi.Console.Access do
   def check_login_bucket(client_ip), do: RateLimiter.check_limit(client_ip, :dashboard_auth, login_bucket_config())
 
   defp check_api_bucket(token) do
-    case RateLimiter.action_config(:dashboard_api) do
+    action = api_bucket(token)
+
+    case RateLimiter.action_config(action) do
       nil -> :ok
-      config -> RateLimiter.check_limit(session_digest(token), :dashboard_api, config)
+      config -> RateLimiter.check_limit(session_digest(token), action, config)
     end
   end
 
+  defp api_bucket(token), do: if(ApiToken.api_token?(token), do: :api_token, else: :dashboard_api)
+
   @doc """
-  What the API bucket is keyed by: a digest of the session token, never the token. The limiter's table is
+  What the API buckets are keyed by: a digest of the session or API token, never the token. The limiter's table is
   public, and its blocked identifiers are printed by `/rate_limits`, so a raw token there would hand a live
   session to whoever reads it. 128 bits of SHA-256 cannot be reversed or collide in practice, and it is
   what the `:dashboard_api_rate_limited` audit event records, so the two can be matched.
   """
   @spec session_digest(String.t()) :: String.t()
-  def session_digest(token) do
-    :sha256 |> :crypto.hash(token) |> binary_part(0, 16) |> Base.url_encode64(padding: false)
-  end
+  def session_digest(token), do: token |> ApiToken.hash() |> ApiToken.digest()
 end

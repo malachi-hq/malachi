@@ -171,6 +171,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.Reads
   alias Malachi.Console.Records
   alias Malachi.Console.Samples
+  alias Malachi.Console.StreamAccess
   alias Malachi.Console.TopicsView
   alias Malachi.HTTP.Problem
   alias Malachi.IPAddress
@@ -430,7 +431,10 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp serve(conn, ["stream"], _subject), do: Malachi.Console.Stream.serve(conn, stream_opts())
+  defp serve(conn, ["stream"], subject) do
+    access = StreamAccess.watch(subject, Access.required_role(conn.method, conn.request_path))
+    Malachi.Console.Stream.serve(conn, access, stream_opts())
+  end
 
   defp serve(conn, ["metrics", "history"], _subject) do
     with {:ok, window} <- history_window(conn.query_params["window"]),

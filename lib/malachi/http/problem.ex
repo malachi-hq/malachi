@@ -30,6 +30,8 @@ defmodule Malachi.HTTP.Problem do
     "errors.auth.session_expired" => 401,
     "errors.auth.session_rejected" => 401,
     "errors.auth.session_invalid" => 401,
+    "errors.auth.token_invalid" => 401,
+    "errors.auth.token_expired" => 401,
     "errors.auth.missing_role" => 403,
     "errors.auth.csrf_rejected" => 403,
     "errors.auth.unavailable" => 503,
@@ -133,6 +135,8 @@ defmodule Malachi.HTTP.Problem do
   defp classify(:session_expired), do: {"errors.auth.session_expired", %{}}
   defp classify(:session_hijack_attempt), do: {"errors.auth.session_rejected", %{}}
   defp classify(:invalid_session), do: {"errors.auth.session_invalid", %{}}
+  defp classify(:invalid_api_token), do: {"errors.auth.token_invalid", %{}}
+  defp classify(:api_token_expired), do: {"errors.auth.token_expired", %{}}
   defp classify(:principal_unavailable), do: {"errors.auth.unavailable", %{}}
 
   defp classify({:missing_role, required, actual}),

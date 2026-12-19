@@ -839,6 +839,7 @@ defmodule Malachi.Metrics do
         publish_bytes_blocked: get_counter({:rate_limit_blocked, :publish_bytes}),
         subscribe_blocked: get_counter({:rate_limit_blocked, :subscribe}),
         dashboard_api_blocked: get_counter({:rate_limit_blocked, :dashboard_api}),
+        api_token_blocked: get_counter({:rate_limit_blocked, :api_token}),
         connection_blocks: get_counter(:connection_limit_blocked)
       },
       connections: %{

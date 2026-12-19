@@ -94,6 +94,60 @@ defmodule Malachi.Console.AccessMatrixTest do
     end
   end
 
+  # What an API token may reach, whoever owns it. Written out rather than read from the table or asked of
+  # `Access.authorize/2`, so a route that lets a read-only credential in is a decision made here as well.
+  @token_routes MapSet.new([
+                  {"GET", "/api/v1/me"},
+                  {"GET", "/api/v1/producers"},
+                  {"GET", "/api/v1/cluster"},
+                  {"GET", "/api/v1/ring/vnodes"},
+                  {"GET", "/api/v1/topics"},
+                  {"GET", "/api/v1/topics/matrix_absent/ranges"},
+                  {"GET", "/api/v1/topics/matrix_absent/segments"},
+                  {"GET", "/api/v1/groups"},
+                  {"GET", "/api/v1/groups/matrix_absent"},
+                  {"GET", "/api/v1/metrics/history"},
+                  {"GET", "/api/v1/stream"},
+                  {"GET", "/"},
+                  {"GET", "/stream"},
+                  {"GET", "/metrics"},
+                  {"GET", "/topic"},
+                  {"GET", "/rate_limits"},
+                  {"GET", "/policies"},
+                  {"GET", "/topics/matrix_absent/policy"}
+                ])
+
+  test "an API token reaches the reads listed here and nothing else, even when an admin owns it" do
+    for kind <- [:viewer, :editor, :editor_consume, :admin, :wire_admin] do
+      token = AccessHelper.api_token!("matrix_#{kind}")
+
+      reached =
+        for {method, pattern, level} <- Access.routes(), level != :public, into: MapSet.new() do
+          path = concrete(pattern)
+          response = AccessHelper.call(endpoint(pattern), method, path, token)
+          refute response.status == 401, "#{kind} token #{method} #{path}: not authenticated"
+
+          if response.status == 403 do
+            # Refused for its own ceiling, whatever the owner holds.
+            assert %{"type" => "errors.auth.missing_role", "role" => "viewer"} = response.json, "#{method} #{path}"
+            nil
+          else
+            if endpoint(pattern) == :console, do: assert_served(response, "#{kind} token #{method} #{path}")
+            {method, path}
+          end
+        end
+
+      assert MapSet.delete(reached, nil) == @token_routes, "a token owned by #{kind}"
+    end
+  end
+
+  test "an API token is refused a path no route matches" do
+    token = AccessHelper.api_token!("matrix_admin")
+
+    for {endpoint, method, path} <- [{:dashboard, "POST", "/metrics"}, {:dashboard, "GET", "/nowhere"}],
+        do: assert(%{status: 403} = AccessHelper.call(endpoint, method, path, token))
+  end
+
   defp records?(["api", "v1", "records" | _rest]), do: true
   defp records?(["api", "v1", "topics", :param, "records" | _rest]), do: true
   defp records?(_pattern), do: false

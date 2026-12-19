@@ -28,6 +28,7 @@ defmodule Malachi.Test.MetricsFixtures do
         publish_bytes_blocked: 6,
         subscribe_blocked: 1,
         dashboard_api_blocked: 2,
+        api_token_blocked: 4,
         connection_blocks: 3
       },
       connections: %{hand_off_failed: 11},

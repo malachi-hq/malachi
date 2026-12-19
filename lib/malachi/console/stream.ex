@@ -17,7 +17,9 @@ defmodule Malachi.Console.Stream do
   `Malachi.Console.Api`), because the client reads the stream through `fetch` and can re-authenticate on
   it. Once the 200 is sent, an error is an `error` event on the stream.
 
-  The stream is authorized once, when it opens, as `Malachi.Console.Access` describes. A subscriber that
+  The stream is authorized when it opens, as `Malachi.Console.Access` describes; one opened with an API
+  token is checked again while it runs, and ends once the token no longer admits it
+  (`Malachi.Console.StreamAccess`). A subscriber that
   falls behind (its mailbox holds more than 100 events) drops what is queued and resubscribes from the
   last event it wrote, which replays from the ring, so a slow client costs itself and nobody else; an
   event that reaches it after a replay already wrote it is not written again. A stream watches its hub: if
@@ -27,15 +29,16 @@ defmodule Malachi.Console.Stream do
 
   import Plug.Conn
 
+  alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
 
   @retry_ms 5_000
   @default_heartbeat_ms 15_000
   @behind_threshold 100
 
-  @doc "Opens the stream on an authorized `conn` and serves it until the client goes away."
-  @spec serve(Plug.Conn.t(), keyword()) :: Plug.Conn.t()
-  def serve(conn, opts \\ []) do
+  @doc "Opens the stream on an authorized `conn` and serves it until the client goes away or `access` ends."
+  @spec serve(Plug.Conn.t(), StreamAccess.t(), keyword()) :: Plug.Conn.t()
+  def serve(conn, access, opts \\ []) do
     hub = Keyword.get(opts, :hub, StreamHub)
     heartbeat = Keyword.get_lazy(opts, :heartbeat_ms, &heartbeat_ms/0)
     last_event_id = last_event_id(conn)
@@ -50,7 +53,7 @@ defmodule Malachi.Console.Stream do
     with {:ok, conn} <- chunk(conn, "retry: #{@retry_ms}\n\n"),
          {:ok, monitor} <- watch_hub(hub),
          {:ok, conn, last} <- write_events(conn, StreamHub.subscribe(last_event_id, hub), last_event_id) do
-      loop(conn, %{hub: hub, heartbeat: heartbeat, last: last, monitor: monitor})
+      loop(conn, %{hub: hub, heartbeat: heartbeat, last: last, monitor: monitor, access: access})
     else
       # no hub to stream from: the client reconnects and finds one
       :no_hub -> halt(conn)
@@ -59,8 +62,25 @@ defmodule Malachi.Console.Stream do
     end
   end
 
-  # Runs until a write fails, which is how a client that went away shows: the response is then over.
+  # Runs until a write fails, which is how a client that went away shows, or until the access it was opened
+  # with ends: the response is then over.
   defp loop(conn, state) do
+    case StreamAccess.check(state.access) do
+      {:ok, access} -> write_next(conn, %{state | access: access})
+      {:error, _no_longer_admitted} -> end_stream(conn, state)
+    end
+  end
+
+  # The client is still there, so the connection may carry another request: leave the hub and take its
+  # messages out of the mailbox, or they would pile up in a process that no longer reads them.
+  defp end_stream(conn, state) do
+    StreamHub.unsubscribe(state.hub)
+    Process.demonitor(state.monitor, [:flush])
+    drain()
+    halt(conn)
+  end
+
+  defp write_next(conn, state) do
     written =
       receive do
         {:console_stream_event, event} ->
@@ -80,7 +100,8 @@ defmodule Malachi.Console.Stream do
         {:DOWN, monitor, :process, _hub, _reason} when monitor == state.monitor ->
           resubscribe(conn, state)
       after
-        state.heartbeat -> heartbeat(conn, state.last)
+        # Waking for an access check sends a heartbeat too: one early comment costs less than keeping two clocks.
+        StreamAccess.wait_ms(state.access, state.heartbeat) -> heartbeat(conn, state.last)
       end
 
     case written do
