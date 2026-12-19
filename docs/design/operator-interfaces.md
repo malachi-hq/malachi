@@ -814,8 +814,9 @@ format marker and the effective and supported machine version of every member it
 (version, fence, vnode count, pending split) and the lease (holder, fence, renewal) on a sharded control
 plane, each with the time it was sampled. `GET /api/v1/ring/vnodes` pages the vnodes with the seed of
 each (`seed_nodes`: the nodes it was first formed on, which `ra` membership changes leave behind) and
-whether the ring marks it as formed (`formed`). `nodes` repeats `seed_nodes` and is deprecated. A node that does not answer, or runs a release without the read, is named rather than left
-out. GAP: segments held and disk per node (vnodes per node the client counts from `/ring/vnodes`), the
+whether the ring marks it as formed (`formed`). A node that does not answer, or runs a release without
+the read, is named rather than left out. GAP: segments held and disk per node (vnodes per node the client
+counts from the `machine_versions` of `/api/v1/cluster` whose `member` is a vnode `/ring/vnodes` lists), the
 leader, term, commit index and unreachable members of each state machine (the API serves only its
 versions), the compatibility page's feature flag states, the upgrade status and failure tolerance, and
 the rollback floor sentence, which needs the oldest binary the format markers still allow.
@@ -1305,7 +1306,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
 | Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, sealed bytes behind and the headroom state | Time lag, records behind, the bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
-| Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (from `/ring/vnodes`), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
+| Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
 | Signals | | The whole screen: no signal route yet |
 | Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), expiry | When a lockout began; MFA and last seen; strict ACL impact |
 

@@ -186,13 +186,10 @@ defmodule Malachi.Console.ClusterView do
   def vnodes_of({:ok, %{value: %Ring{} = ring}}), do: vnodes(ring)
   def vnodes_of(_none_or_unavailable), do: []
 
-  @doc """
-  One vnode of `vnodes/1` as JSON. `nodes` repeats `seed_nodes` and is deprecated: it reads as the nodes
-  hosting the vnode, which a seed is not.
-  """
+  @doc "One vnode of `vnodes/1` as JSON."
   @spec render_vnode(map()) :: map()
   def render_vnode(%{token: token, vnode: vnode, seed_nodes: seed_nodes, formed: formed}),
-    do: %{"token" => token, "vnode" => vnode, "seed_nodes" => seed_nodes, "nodes" => seed_nodes, "formed" => formed}
+    do: %{"token" => token, "vnode" => vnode, "seed_nodes" => seed_nodes, "formed" => formed}
 
   @doc "The ring's state for the vnode listing: `sampled_at` and whether it is stale, or why there is none."
   @spec ring_state({:ok, Sampler.sample()} | {:error, :unavailable} | :none) :: map()
