@@ -236,7 +236,9 @@ defmodule Malachi.Auth do
   defp token_call(request) do
     GenServer.call(__MODULE__, request)
   catch
-    :exit, {:timeout, _call} -> {:error, :timeout}
+    # The exit carries the request, and so the token's hash: only what it says about the write goes on.
+    :exit, {:noproc, _call} -> {:error, :persist_failed}
+    :exit, _reason -> {:error, :timeout}
   end
 
   @doc """
@@ -362,6 +364,17 @@ defmodule Malachi.Auth do
   end
 
   @impl true
+  # A crash report prints the last message, and these carry passwords and token hashes: it keeps the request's
+  # name only.
+  def format_status(status) do
+    Map.replace_lazy(status, :message, fn
+      {:"$gen_call", from, request} when is_tuple(request) -> {:"$gen_call", from, elem(request, 0)}
+      request when is_tuple(request) -> elem(request, 0)
+      request -> request
+    end)
+  end
+
+  @impl true
   def handle_call({:add_user, username, password, permissions, role}, _from, state) do
     hash = hash_password(password)
 
@@ -476,8 +489,10 @@ defmodule Malachi.Auth do
   end
 
   @doc false
-  # What a token write answers with: its own refusals and a timeout as they are, since each one tells the
-  # operator something different to do, and anything else as `store_failure/1`. Public for the same reason.
+  # What a token write answers with: its own refusals as they are, since each one tells the operator something
+  # different to do; a replica that is not running, where nothing was sent, as `store_failure/1`; and any other
+  # failure as `:timeout`, because a leader that went away after taking the command leaves it to the next one,
+  # which may still commit it. Public for the same reason.
   @spec token_failure(:ok | {:error, term()}) :: :ok | {:error, term()}
   def token_failure(:ok), do: :ok
 
@@ -485,7 +500,8 @@ defmodule Malachi.Auth do
       when reason in [:user_not_found, :no_console_role, :token_exists, :token_not_found, :invalid_token, :timeout],
       do: error
 
-  def token_failure(error), do: store_failure(error)
+  def token_failure({:error, reason} = error) when reason in [:noproc, :system_not_started], do: store_failure(error)
+  def token_failure(error), do: if(MachineVersion.refusal?(error), do: error, else: {:error, :timeout})
 
   @doc false
   # A machine version refusal is returned as it is, so a surface can tell the operator the cluster is mid

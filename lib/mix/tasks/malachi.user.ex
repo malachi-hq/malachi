@@ -204,13 +204,13 @@ defmodule Mix.Tasks.Malachi.User do
   # A timeout, the store's or this call's own, does not say whether the write happened, and the operator has
   # to act on that: a token nobody holds the secret of may exist, or the one being revoked may still work.
   defp token_failure({:ok, {:error, :timeout}}, username, name), do: ambiguous(username, name)
-  defp token_failure({:error, :timeout}, username, name), do: ambiguous(username, name)
+  defp token_failure({:error, lost}, username, name) when lost in [:timeout, :nodedown], do: ambiguous(username, name)
   defp token_failure({:ok, {:error, reason}}, username, name), do: {:error, token_error(reason, username, name)}
   defp token_failure({:error, reason}, _username, _name), do: {:error, rpc_error(reason)}
 
   defp ambiguous(username, name) do
     {:error,
-     "timed out, and the change may still have been made: check `token list #{username}`, and revoke #{name} " <>
+     "no answer, and the change may still have been made: check `token list #{username}`, and revoke #{name} " <>
        "before creating it again"}
   end
 

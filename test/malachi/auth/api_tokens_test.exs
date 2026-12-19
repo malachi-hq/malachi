@@ -125,7 +125,43 @@ defmodule Malachi.Auth.ApiTokensTest do
     for kept <- [:ok, {:error, :timeout}, {:error, :token_exists}, {:error, :token_not_found}, refusal],
         do: assert(Auth.token_failure(kept) == kept)
 
-    assert Auth.token_failure({:error, :noproc}) == {:error, :persist_failed}
+    # Nothing was sent, so nothing can have been made.
+    for unsent <- [:noproc, :system_not_started],
+        do: assert(Auth.token_failure({:error, unsent}) == {:error, :persist_failed})
+
+    # Sent to a leader that went away: the next one may still commit it.
+    for lost <- [:nodedown, :shutdown, {:nodedown, node()}],
+        do: assert(Auth.token_failure({:error, lost}) == {:error, :timeout})
+  end
+
+  # The exit a dead server leaves its caller holds the whole request, hash included.
+  test "a server that is not running or dies mid call is an answer, never an exit with the hash in it" do
+    server = Process.whereis(Auth)
+    Process.unregister(Auth)
+    on_exit(fn -> if Process.whereis(Auth) != server, do: Process.register(server, Auth) end)
+
+    assert Auth.create_api_token(@owner, "absent", nil, @actor) == {:error, :persist_failed}
+
+    dying = spawn(fn -> receive do: ({:"$gen_call", _from, _request} -> exit(:killed_mid_call)) end)
+    Process.register(dying, Auth)
+    assert Auth.revoke_api_token(@owner, "absent", @actor) == {:error, :timeout}
+
+    Process.register(server, Auth)
+  end
+
+  test "a crash report of the server names the request and none of what it carried" do
+    hash = ApiToken.hash("mlc_x")
+    request = {:create_api_token, @owner, "crash", hash, nil, @actor}
+
+    for message <- [request, {:"$gen_call", {self(), :tag}, request}] do
+      shown = %{message: message, state: %{}} |> Auth.format_status() |> inspect(limit: :infinity)
+      assert shown =~ "create_api_token"
+      refute shown =~ inspect(hash, limit: :infinity)
+      refute shown =~ "crash"
+    end
+
+    assert Auth.format_status(%{message: :tick}) == %{message: :tick}
+    assert Auth.format_status(%{state: %{}}) == %{state: %{}}
   end
 
   # Wire clients authenticate with a password or a certificate; the only session check on that path is of

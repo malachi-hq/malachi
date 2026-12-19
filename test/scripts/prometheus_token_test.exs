@@ -26,6 +26,7 @@ defmodule PrometheusTokenTest do
   esac
   printf '%s %s\n' "$step" "$args" >> "$STUB_DIR/calls"
   [ "$step" = run ] && cat > "$STUB_DIR/stdin"
+  [ -f "$STUB_DIR/$step.interrupt" ] && { kill -INT "$PPID"; exit 130; }
   [ -f "$STUB_DIR/$step.fail" ] && exit 1
   [ -f "$STUB_DIR/$step.out" ] && cat "$STUB_DIR/$step.out"
   exit 0
@@ -110,26 +111,34 @@ defmodule PrometheusTokenTest do
     end
   end
 
-  test "a token that could not be written is revoked, and the older ones are kept", ctx do
-    for failing <- ["rm", "run"] do
-      File.rm(Path.join(ctx.root, "calls"))
-      set(ctx, "#{failing}.fail")
-      {out, 1} = create(ctx)
-      assert out =~ "could not"
-      refute out =~ "mlc_"
-      assert List.last(steps(ctx)) == "revoke"
-      refute "list" in steps(ctx)
-      [{_, created} | _] = calls(ctx)
-      [name] = Regex.run(~r/compose-prometheus-\d+-\d+/, created)
-      assert {"revoke", revoked} = List.last(calls(ctx))
-      assert revoked =~ ~s(revoke_api_token("admin", "#{name}")
-      File.rm!(Path.join(ctx.root, "#{failing}.fail"))
-    end
+  test "a token whose write never started is revoked, and the older ones are kept", ctx do
+    set(ctx, "rm.fail")
+    {out, 1} = create(ctx)
+    assert out =~ "could not remove the metrics-token container"
+    refute out =~ "mlc_"
+    assert steps(ctx) == ["create", "rm", "revoke"]
+    [{_, created} | _] = calls(ctx)
+    [name] = Regex.run(~r/compose-prometheus-\d+-\d+/, created)
+    assert {"revoke", revoked} = List.last(calls(ctx))
+    assert revoked =~ ~s(revoke_api_token("admin", "#{name}")
 
-    set(ctx, "run.fail")
     set(ctx, "revoke.fail")
     {out, 1} = create(ctx)
     assert out =~ "no one holds it: revoke it once the node answers"
+  end
+
+  # The container may have replaced the file before compose failed or the operator pressed Ctrl-C, so the token
+  # on the volume may be the new one: revoking it, or an older one, would stop a scrape that works.
+  test "once the write has started nothing is revoked, whatever happens to it", ctx do
+    for outcome <- ["fail", "interrupt"] do
+      File.rm(Path.join(ctx.root, "calls"))
+      set(ctx, "run.#{outcome}")
+      {out, 1} = create(ctx)
+      assert steps(ctx) == ["create", "rm", "run"], outcome
+      refute out =~ "mlc_"
+      if outcome == "fail", do: assert(out =~ ~r/run this again \(compose-prometheus-\d+-\d+ stays valid/)
+      File.rm!(Path.join(ctx.root, "run.#{outcome}"))
+    end
   end
 
   test "older tokens that could not be revoked are a failure that says the new one is in place", ctx do

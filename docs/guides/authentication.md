@@ -245,7 +245,8 @@ bin/malachi rpc 'IO.inspect(Malachi.Auth.create_api_token("ops", "prometheus", n
 It reads what a [`viewer`](#console-roles) reads, whoever owns it, and changes nothing: a token of an `admin`
 is refused sessions, lockouts, users and every mutation with a 403. It is not a login either, and the binary
 protocol does not take it. Its owner must hold a console role, and the role is read on each request: take the
-role away and the owner's tokens stop working (403), give it back and they work again. **Changing the owner's
+role away and the owner's tokens read nothing but `GET /api/v1/me` (403 elsewhere), give it back and they work
+again. **Changing the owner's
 password does not revoke them.** Deleting the owner does, for good.
 
 | the token is | answer |
@@ -272,8 +273,9 @@ Each token has a budget of its own on each node, `MALACHI_API_TOKEN_RATE_LIMIT` 
 token that does not validate spends the login budget of its address instead. See
 [Rate limiting](../RATE_LIMITING.md).
 
-Creating and revoking are audited as `api_token_created` and `api_token_revoked`, the refused ones included,
-and a request made with a token names it. The audit log, `token list` and `/rate_limits` name a token by the
+Creating and revoking are audited as `api_token_created` and `api_token_revoked`, whether the cluster accepted
+them or not (a malformed name or expiry is turned down before that, unaudited). A request made with a token is
+audited with its digest, and with its name too once it is admitted. The audit log, `token list` and `/rate_limits` name a token by the
 same digest; none of them holds the token or the hash it is looked up by.
 
 ### Send it over TLS

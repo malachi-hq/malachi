@@ -226,8 +226,8 @@ sampler dropping every span is what makes `Tracer.with_span` free on the produce
 for a busy node (use `MALACHI_TRACING_SAMPLE_RATIO` there).
 
 The metrics side needs that second command because `/metrics` takes a credential. The script creates a
-read-only [API token](guides/authentication.md#api-tokens) inside the node and writes it to a volume only
-Prometheus mounts, which reads it through `credentials_file`. **Until it has run, the Malachi target is down**
+read-only [API token](guides/authentication.md#api-tokens) inside the node and writes it to a volume that
+only Prometheus keeps mounted, and reads through `credentials_file`. **Until it has run, the Malachi target is down**
 on http://localhost:9090/targets. Token and volume outlive restarts, so it is needed again only after
 `down -v`; running it again replaces the token, and Prometheus picks the new one up on its next scrape.
 

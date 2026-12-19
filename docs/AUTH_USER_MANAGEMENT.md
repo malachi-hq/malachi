@@ -124,14 +124,15 @@ when created or revoked, so it has none of the churn that keeps sessions out of 
 - **At rest** it is the SHA-256 of 256 random bits. A slow password hash defends a guessable secret, and this
   one is not; it would only make each scrape cost what a login costs.
 - **Its ceiling is `viewer`**, never above its owner's current role, and it carries no wire permission. There
-  is no scope per route: one route table decides, as for everyone else. `Malachi.Console.Access.read_only?/1`
-  is how a mutation refuses one whatever its route requires.
+  is no scope per route: one route table decides, as for everyone else. Mutations need
+  more than `viewer`, so the table refuses them; `Malachi.Console.Access.read_only?/1` tells a handler the same
+  thing whatever its route requires.
 - **Each request reads the local replica**, as the role already did, so admitting a token needs no leader and no
   quorum. The price is that a node cut off from the leader admits a revoked token until it rejoins.
 - **Expiry is optional and fixed at creation**, from the leader's clock; there is no renewal. Rotation is a
   second token and a revocation.
 
-Tokens join the user registry, the one Raft group with a member on every node. That is already broader global
+Tokens join the user registry, a Raft group with a member on every node. That is already broader global
 state than NorthGuard keeps, the divergence the console roles below accepted; tokens add to it and touch no
 vnode, and nothing on the produce, consume or replication paths reads them.
 

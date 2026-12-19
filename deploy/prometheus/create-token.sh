@@ -6,8 +6,8 @@
 #
 # Run it once, after `docker compose up -d`; until then the Malachi target is down. Both the token and the
 # volume survive a restart and a recreate, so it is only needed again after `down -v`, or to replace the token:
-# a second run creates a new one, writes it, and only then revokes the ones earlier runs created, so a run
-# that fails leaves the scrape as it was. Prometheus reads the file again on every scrape; nothing is restarted.
+# a second run creates a new one, writes it, and only then revokes the ones earlier runs created, so whichever of
+# them a failed run leaves on the volume still works, and the next run revokes the other. Prometheus reads the file again on every scrape; nothing is restarted.
 #
 # --cluster is docker-compose.cluster-durable.yml, whose three nodes take the same token. That file needs the
 # variables scripts/cluster_dist_lib.sh set, so run this in the shell that started it. The compose project is
@@ -52,7 +52,7 @@ fail() {
 node_rpc() { "${compose[@]}" exec -T "$service" bin/malachi rpc "$1"; }
 
 # A token nobody is left holding: created, and then not written. Revoked on every way out until the write
-# succeeds, an interrupt included. A creation that timed out may have left one as well.
+# starts, an interrupt included. A creation that timed out may have left one as well.
 abandoned=0
 cleanup() {
   [ "$abandoned" -eq 1 ] || return 0
@@ -83,9 +83,13 @@ fi
 "${compose[@]}" rm --stop --force metrics-token > /dev/null 2>&1 ||
   fail "could not remove the metrics-token container of an earlier release"
 
-printf '%s' "$token" | "${compose[@]}" run --rm --no-deps -T metrics-token ||
-  fail "could not write the token to Prometheus's volume"
+# From here on the volume may already hold the new token: an interrupt, or a compose that fails while it takes
+# the container down, says nothing about whether the file was moved into place. Revoking it would then stop a
+# scrape that works, so both stay valid and the next run revokes whichever it replaces.
 abandoned=0
+printf '%s' "$token" | "${compose[@]}" run --rm --no-deps -T metrics-token ||
+  fail "could not confirm that the token was written to Prometheus's volume: run this again ($name stays valid" \
+    "until then, and so do the older ones)"
 
 revoked=$(node_rpc "{:ok, tokens} = Malachi.Auth.list_api_tokens()
 old = for t <- tokens, t.owner == \"$owner\", t.name != \"$name\", t.name =~ ~r/\\A$prefix-\\d+-\\d+\\z/, do: t.name

@@ -460,8 +460,8 @@ stored. A session's blocked counter is reaped with its bucket, unlike the per-IP
 history.
 
 `rate_limiting.api_token_blocked` counts the requests refused because their API token spent its budget
-(`malachi_rate_limit_blocked_total{action="api_token"}`). They are audited the same way, with the token's owner,
-name and digest, and `top_blocked.api_token` lists the digests `mix malachi.user token list` shows.
+(`malachi_rate_limit_blocked_total{action="api_token"}`). They are audited the same way, with the token's owner
+and digest, and `top_blocked.api_token` lists the digests `mix malachi.user token list` shows.
 
 ## Testing
 

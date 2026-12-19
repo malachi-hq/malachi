@@ -193,15 +193,16 @@ defmodule Mix.Tasks.Malachi.UserTest do
       assert msg =~ "machine version 15 and this needs 16"
     end
 
-    test "a timeout on either side is reported as a change that may have been made" do
-      for timeout <- [{:ok, {:error, :timeout}}, {:error, :timeout}], command <- ["create", "revoke"] do
+    test "an answer that never came is reported as a change that may have been made" do
+      for timeout <- [{:ok, {:error, :timeout}}, {:error, :timeout}, {:error, :nodedown}],
+          command <- ["create", "revoke"] do
         assert {:error, msg} = User.execute(["token", command, "ops", "x"], [], recording_call(timeout))
         assert msg =~ "may still have been made"
         assert msg =~ "revoke x"
       end
 
       assert {:error, "rpc failed" <> _} =
-               User.execute(["token", "revoke", "ops", "x"], [], recording_call({:error, :nodedown}))
+               User.execute(["token", "revoke", "ops", "x"], [], recording_call({:error, {:EXIT, :undef}}))
     end
 
     test "passwd says it leaves the user's tokens working" do
