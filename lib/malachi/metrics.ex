@@ -16,6 +16,7 @@ defmodule Malachi.Metrics do
   alias Malachi.Histogram
   alias Malachi.I18n
   alias Malachi.Telemetry.MetricsReporter
+  alias Malachi.Text
   alias Malachi.UnexpectedMessage
 
   @metrics_table :malachi_metrics
@@ -38,7 +39,10 @@ defmodule Malachi.Metrics do
   # The {topic, group} pairs admitted as their own label, so the exported series stay bounded however many
   # groups clients invent (`:retention_metrics_max_groups`).
   @retention_groups_table :malachi_retention_groups
-  @default_retention_max_groups 1000
+  # The same for the consumer group lag (`:group_metrics_max_groups`), each pair with the reporter that named it.
+  # A table of its own: these groups come and go with every report, while one admitted above stays admitted.
+  @lag_groups_table :malachi_lag_groups
+  @default_max_groups 1000
   # Every refusal a delete can get, so each has a series at zero from boot (`Retention.reply_label/1`).
   @retention_failure_replies [:migrating, :segment_active, :legal_hold, :other]
 
@@ -221,16 +225,20 @@ defmodule Malachi.Metrics do
   # A fetch outside a group has no name to fold and takes no room in the cap.
   defp retention_reader(_topic, nil), do: {:none, ""}
 
-  defp retention_reader(topic, group) do
-    max = Application.get_env(:malachi, :retention_metrics_max_groups, @default_retention_max_groups)
+  defp retention_reader(topic, group),
+    do: group_label(@retention_groups_table, :retention_metrics_max_groups, {{topic, group}})
+
+  # The label of the pair that keys `row`, admitted into `table` as that row while there is room.
+  defp group_label(table, setting, row) do
+    {_topic, group} = key = elem(row, 0)
 
     cond do
-      :ets.member(@retention_groups_table, {topic, group}) ->
+      :ets.member(table, key) ->
         {:group, group}
 
-      retention_group_count() < max ->
+      :ets.info(table, :size) < Application.get_env(:malachi, setting, @default_max_groups) ->
         # `insert_new` losing a race only means another reporter admitted the same pair first.
-        _ = :ets.insert_new(@retention_groups_table, {{topic, group}})
+        _ = :ets.insert_new(table, row)
         {:group, group}
 
       # The name is dropped rather than exported: keeping it is what the cap exists to prevent.
@@ -313,15 +321,18 @@ defmodule Malachi.Metrics do
   """
   @spec record_retention_report(:held | :group_lag | :pinned | :backlog, pid(), map()) :: :ok
   def record_retention_report(kind, reporter, report) when is_pid(reporter) and is_map(report) do
-    rows = report_rows(kind, report)
-    :ets.insert(@metrics_table, for({label, row} <- rows, do: {{:retention_report, kind, reporter, label}, row}))
+    put_report(kind, reporter, report_rows(kind, report))
+  end
 
-    for [label] <- :ets.match(@metrics_table, {{:retention_report, kind, reporter, :"$1"}, :_}),
+  defp put_report(kind, reporter, rows) do
+    :ets.insert(@metrics_table, for({label, row} <- rows, do: {{:report, kind, reporter, label}, row}))
+
+    for [label] <- :ets.match(@metrics_table, {{:report, kind, reporter, :"$1"}, :_}),
         not Map.has_key?(rows, label),
-        do: :ets.delete(@metrics_table, {:retention_report, kind, reporter, label})
+        do: :ets.delete(@metrics_table, {:report, kind, reporter, label})
 
-    if :ets.insert_new(@metrics_table, {{:retention_reporter, reporter}}),
-      do: GenServer.cast(__MODULE__, {:watch_retention_reporter, reporter})
+    if :ets.insert_new(@metrics_table, {{:reporter, reporter}}),
+      do: GenServer.cast(__MODULE__, {:watch_reporter, reporter})
 
     :ok
   end
@@ -349,12 +360,66 @@ defmodule Malachi.Metrics do
   defp fold(:headroom_ms, a, b), do: min(a, b)
   defp fold(_amount, a, b), do: a + b
 
+  @doc """
+  Replaces `reporter`'s latest report of how far behind the consumer groups it measures are
+  (`Malachi.Consumer.LagReporter`): the records each has left, by `{group, topic}`, and the pairs it could not
+  measure, which are counted and have no series.
+
+  Labels are bounded as `record_retention_skip/6` bounds them, under `:group_metrics_max_groups` (default 1000)
+  and with room of their own, which a pair gives back once its reporter no longer names it. One that is only
+  unmeasured keeps its place, so a node that does not answer does not move a group in and out of `:other`.
+
+  A name that is not valid text is exported with the bad bytes replaced, since a scraper would refuse the whole
+  page for it; names that come out the same are added up.
+  """
+  @spec record_group_lag(
+          pid(),
+          %{Malachi.Metadata.group_topic() => non_neg_integer()},
+          [Malachi.Metadata.group_topic()]
+        ) :: :ok
+  def record_group_lag(reporter, lags, unmeasured) when is_pid(reporter) and is_map(lags) and is_list(unmeasured) do
+    named = MapSet.new(Map.keys(lags) ++ unmeasured, fn {group, topic} -> {topic, group} end)
+
+    for [pair] <- :ets.match(@lag_groups_table, {:"$1", reporter}),
+        pair not in named,
+        do: :ets.delete(@lag_groups_table, pair)
+
+    # A pair another reporter admitted is this one's from now on (its vnode changed hands on this node).
+    for pair <- named, do: :ets.update_element(@lag_groups_table, pair, {2, reporter})
+
+    # Sorted, so which pairs the cap admits does not depend on the order of a map.
+    rows =
+      for {{group, topic}, records} <- Enum.sort(lags), reduce: %{} do
+        rows ->
+          {reader, name} = group_label(@lag_groups_table, :group_metrics_max_groups, {{topic, group}, reporter})
+          label = {Text.printable(topic), reader, Text.printable(name)}
+          Map.update(rows, label, %{records: records}, &%{records: &1.records + records})
+      end
+
+    put_report(:group_records, reporter, rows)
+    put_report(:group_unmeasured, reporter, %{all: %{groups: length(unmeasured)}})
+  end
+
+  @doc """
+  The consumer group lag as the Prometheus exporter needs it: the `records` each group is behind on a topic
+  (`topic`, `reader`, `group`), and how many groups could not be measured in the latest pass.
+  """
+  @spec group_lag_snapshot() :: %{records: [map()], unmeasured: non_neg_integer()}
+  def group_lag_snapshot do
+    records =
+      for {{topic, reader, group}, row} <- report_snapshot(:group_records, :records),
+          do: Map.merge(row, %{topic: topic, reader: reader, group: group})
+
+    unmeasured = :ets.match(@metrics_table, {{:report, :group_unmeasured, :_, :all}, %{groups: :"$1"}})
+    %{records: Enum.sort(records), unmeasured: unmeasured |> List.flatten() |> Enum.sum()}
+  end
+
   # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
   # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
   # rather than a sum that would count the same disk twice.
   defp report_snapshot(kind, weight) do
     @metrics_table
-    |> :ets.match({{:retention_report, kind, :_, :"$1"}, :"$2"})
+    |> :ets.match({{:report, kind, :_, :"$1"}, :"$2"})
     |> Enum.group_by(&hd/1, &List.last/1)
     |> Enum.map(fn {label, rows} -> {label, Enum.max_by(rows, &Map.fetch!(&1, weight))} end)
   end
@@ -974,6 +1039,7 @@ defmodule Malachi.Metrics do
     ])
 
     :ets.new(@retention_groups_table, [:set, :public, :named_table, read_concurrency: true])
+    :ets.new(@lag_groups_table, [:set, :public, :named_table])
 
     # Before the reporter is attached, so no flush event can arrive to a missing histogram. Reused across
     # restarts: the samples are the node's history, and dropping them on a Metrics crash would silently
@@ -993,15 +1059,16 @@ defmodule Malachi.Metrics do
   end
 
   @impl true
-  def handle_cast({:watch_retention_reporter, reporter}, state) do
+  def handle_cast({:watch_reporter, reporter}, state) do
     _ref = Process.monitor(reporter)
     {:noreply, state}
   end
 
   @impl true
   def handle_info({:DOWN, _ref, :process, reporter, _reason}, state) do
-    :ets.match_delete(@metrics_table, {{:retention_report, :_, reporter, :_}, :_})
-    :ets.delete(@metrics_table, {:retention_reporter, reporter})
+    :ets.match_delete(@metrics_table, {{:report, :_, reporter, :_}, :_})
+    :ets.delete(@metrics_table, {:reporter, reporter})
+    :ets.match_delete(@lag_groups_table, {:_, reporter})
     {:noreply, state}
   end
 

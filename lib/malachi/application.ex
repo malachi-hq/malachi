@@ -72,6 +72,7 @@ defmodule Malachi.Application do
   alias Malachi.Console.HeaderDeadline
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.Consumer.GroupCoordinator
+  alias Malachi.Consumer.LagReporter
   alias Malachi.DataPlaneRouter
   alias Malachi.I18n
   alias Malachi.Metadata
@@ -1297,7 +1298,7 @@ defmodule Malachi.Application do
   @spec coordinator_children(atom() | nil, term()) :: [Supervisor.child_spec() | {module(), term()}]
   def coordinator_children(cluster, nil) do
     heal = if cluster, do: [healer_child()], else: []
-    [group_coordinator_child()] ++ heal ++ retention_children(cluster)
+    [group_coordinator_child()] ++ heal ++ retention_children(cluster) ++ [group_lag_child(cluster)]
   end
 
   def coordinator_children(_cluster, _vnodes) do
@@ -1360,6 +1361,17 @@ defmodule Malachi.Application do
 
     %{id: Malachi.LogRetention, start: {RetentionCoordinator, :start_link, [opts]}}
   end
+
+  # Measures the consumer group lag. The broker picks the topics some group committed on, so this does not copy
+  # its whole metadata every pass.
+  defp group_lag_child(cluster) do
+    views = fn -> BrokerServer.lag_views(Malachi.LogBroker) end
+    opts = [name: Malachi.LogGroupLag] ++ group_lag_opts(views, coordinator_leader?(cluster))
+    %{id: Malachi.LogGroupLag, start: {LagReporter, :start_link, [opts]}}
+  end
+
+  defp group_lag_opts(views, leader?),
+    do: [views: views, leader?: leader?, interval: Application.get_env(:malachi, :group_lag_interval_ms, 15_000)]
 
   @doc false
   # The retention coordinator opts shared by the node-wide (1C-a) and per-vnode (1C-b) coordinators; only
@@ -2043,10 +2055,16 @@ defmodule Malachi.Application do
   end
 
   @doc false
-  # The coordinators of one vnode this node leads: its heal pass, its consumer groups and its retention.
+  # The coordinators of one vnode this node leads: its heal pass, its consumer groups and their lag, and its
+  # retention.
   @spec vnode_coordinator_children(atom()) :: [Supervisor.child_spec()]
   def vnode_coordinator_children(vnode_id),
-    do: [heal_vnode_child(vnode_id), group_coordinator_vnode_child(vnode_id), retention_vnode_child(vnode_id)]
+    do: [
+      heal_vnode_child(vnode_id),
+      group_coordinator_vnode_child(vnode_id),
+      retention_vnode_child(vnode_id),
+      group_lag_vnode_child(vnode_id)
+    ]
 
   defp stop_vnode_coordinators(pid) do
     _ = DynamicSupervisor.terminate_child(@vnode_coordinator_supervisor, pid)
@@ -2058,6 +2076,13 @@ defmodule Malachi.Application do
   defp retention_vnode_child(vnode_id) do
     opts = retention_opts(vnode_metadata_source!(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogRetention, start: {RetentionCoordinator, :start_link, [opts]}}
+  end
+
+  # The lag of one vnode's consumer groups, measured by the node that leads it, as its groups are coordinated.
+  defp group_lag_vnode_child(vnode_id) do
+    metadata = vnode_metadata_source!(vnode_id)
+    opts = group_lag_opts(fn -> Metadata.lag_views(metadata.()) end, vnode_leader_gate(vnode_id))
+    %{id: Malachi.LogGroupLag, start: {LagReporter, :start_link, [opts]}}
   end
 
   # A single vnode's heal coordinator (per-vnode analogue of healer_child/0).

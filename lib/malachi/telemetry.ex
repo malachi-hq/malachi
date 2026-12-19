@@ -150,6 +150,12 @@ defmodule Malachi.Telemetry do
       worker: `backlogs` maps every topic under a quota to the sealed `bytes` its slowest counted group has
       not read, the `limit`, and that `group`. Each pass replaces the one before. Every node emits its own,
       of the same topics, so they are not to be added up.
+    * `[:malachi, :consumer, :group_lag]`. `%{groups, unmeasured}` / `%{lags, unmeasured}` - how many records
+      every consumer group that committed is behind, the active segments included
+      (`Malachi.Consumer.LagReporter`): `lags` maps `{group, topic}` to the count, and `unmeasured` lists the
+      pairs that have none in this pass, because a node that leads a range they read did not answer or the
+      metadata could not be read. Each reporter (one per vnode a node leads) emits it every pass, and empty
+      on a tick where it does not lead, so it replaces that reporter's previous one.
     * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
 
   Reserved for later retention work, not emitted yet, so that the name is chosen once:
@@ -373,6 +379,23 @@ defmodule Malachi.Telemetry do
   @spec retention_group_lag(%{Malachi.Metadata.group_topic() => Malachi.Cluster.Retention.lag()}) :: :ok
   def retention_group_lag(lags) when is_map(lags) do
     :telemetry.execute([:malachi, :retention, :group_lag], %{groups: map_size(lags)}, %{lags: lags})
+  end
+
+  @doc """
+  How many records every consumer group that committed is behind, by `{group, topic}`
+  (`Malachi.Consumer.Lag.of_views/2`), and the pairs that could not be measured; both empty when this node did
+  not measure.
+  """
+  @spec consumer_group_lag(
+          %{Malachi.Metadata.group_topic() => non_neg_integer()},
+          [Malachi.Metadata.group_topic()]
+        ) :: :ok
+  def consumer_group_lag(lags, unmeasured) when is_map(lags) and is_list(unmeasured) do
+    :telemetry.execute(
+      [:malachi, :consumer, :group_lag],
+      %{groups: map_size(lags), unmeasured: length(unmeasured)},
+      %{lags: lags, unmeasured: unmeasured}
+    )
   end
 
   @doc """

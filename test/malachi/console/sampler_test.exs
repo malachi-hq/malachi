@@ -30,6 +30,19 @@ defmodule Malachi.Console.SamplerTest do
     assert calls.() == 2
   end
 
+  test "a row that expires goes once nobody read it again for that long, and one that does not stays" do
+    keys = fn -> :malachi_console_samples |> :ets.tab2list() |> Enum.map(&elem(&1, 0)) |> Enum.sort() end
+    read = fn -> {:ok, :value} end
+
+    {:ok, _sample} = Sampler.fetch(:kept, read)
+    {:ok, _sample} = Sampler.fetch({:group, 1}, read, expire_ms: 1)
+    {:error, :unavailable} = Sampler.fetch({:group, 2}, fn -> {:error, :down} end, expire_ms: 1)
+    {:ok, _sample} = Sampler.fetch({:group, 3}, read, expire_ms: 60_000)
+    Process.sleep(5)
+    {:ok, _sample} = Sampler.fetch({:group, 4}, read, expire_ms: 60_000)
+    assert keys.() == [:kept, {:group, 3}, {:group, 4}]
+  end
+
   test "callers that ask at once share one read, however many they are" do
     parent = self()
 

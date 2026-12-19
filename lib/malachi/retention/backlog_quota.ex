@@ -115,7 +115,7 @@ defmodule Malachi.Retention.BacklogQuota do
           non_neg_integer()
         ) :: backlog()
   def backlog(view, %{max_age_ms: max_age_ms, limit: limit}, now_ms) do
-    marks_view = marks_view(view)
+    marks_view = ConsumerMarks.view_of_spans(view.ranges, view.sealed)
 
     {bytes, group} =
       for %{active_at: at} = group when is_integer(at) <- view.groups, now_ms - at <= max_age_ms, reduce: {0, nil} do
@@ -128,21 +128,6 @@ defmodule Malachi.Retention.BacklogQuota do
   end
 
   defp furthest({bytes, _group} = slowest, {more, _other} = other), do: if(more > bytes, do: other, else: slowest)
-
-  # The broker sends each segment as a tuple, to keep what it copies small. The stretches its seal declared lost
-  # go along, or a reader whose mark sits in one would hold the backlog up for records nobody can read.
-  defp marks_view(%{ranges: ranges, sealed: sealed}) do
-    sealed =
-      Map.new(sealed, fn {range_id, segments} ->
-        {range_id,
-         for(
-           {start, length, bytes, lost} <- segments,
-           do: %{state: :sealed, start_offset: start, length: length, stored_bytes: bytes, lost: lost}
-         )}
-      end)
-
-    ConsumerMarks.view(ranges, sealed)
-  end
 
   @impl true
   def init(opts) do

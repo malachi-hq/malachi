@@ -12,6 +12,7 @@ defmodule Malachi.RecordScan.LimitsTest do
              searches_per_user: 2,
              record_reads: 4,
              record_reads_per_user: 2,
+             lag_reads: 2,
              request_bytes: 268_435_456,
              request_ms: 60_000
            } = Limits.defaults()

@@ -216,6 +216,38 @@ defmodule Malachi.RecordScan.ReaderTest do
     assert Governor.in_use(governor).reader == 0
   end
 
+  describe "with a deadline" do
+    defp in_ms(ms), do: System.monotonic_time(:millisecond) + ms
+
+    test "nothing is asked of a copy once it has passed", ctx do
+      topic = topic_with([Record.new("v", key: "k")])
+      {:ok, reader} = start_reader(ctx, topic, kind: :lag, deadline: in_ms(300))
+      assert {:ok, %{items: [_]}} = page(reader, 0, %{at: 0, seeking: false})
+      Process.sleep(310)
+      next_turn(ctx)
+      assert {:error, _deadline} = page(reader, 0, %{at: 0, seeking: false})
+    end
+
+    test "it starts within it or not at all, and keeps no slot", ctx do
+      topic = topic_with([])
+      shard = DataPlaneRouter.shard_for(topic)
+      :ok = :sys.suspend(shard)
+      on_exit(fn -> :sys.resume(shard) end)
+
+      {us, refused} = :timer.tc(fn -> start_reader(ctx, topic, kind: :lag, deadline: in_ms(100)) end)
+      assert refused == {:error, :unavailable}
+      assert us < 2_000_000
+      :sys.resume(shard)
+      assert Governor.in_use(ctx.governor).lag == 0
+
+      :ok = :sys.suspend(ctx.governor)
+      assert start_reader(ctx, topic, kind: :lag, deadline: in_ms(50)) == {:error, :unavailable}
+      :ok = :sys.resume(ctx.governor)
+      # the slot it was given after it stopped waiting went back with it
+      PollingHelper.wait_until!(fn -> Governor.in_use(ctx.governor).lag == 0 end)
+    end
+  end
+
   test "a reader nobody claims in time ends and gives its slot back; a claimed one stays", ctx do
     topic = topic_with([])
 
