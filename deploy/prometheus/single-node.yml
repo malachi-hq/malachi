@@ -5,11 +5,10 @@
 # dashboard's JSON payload. Prometheus already sends both in its default Accept header, so nothing
 # here has to arrange that.
 #
-# The authentication is the part that needs arranging. /metrics requires an authenticated user, and a
-# Malachi session expires (one hour by default), so a token pasted into this file would work right up
-# until it did not, which is the worst kind of monitoring failure: silent and delayed.
-# `credentials_file` is re-read on every scrape, and the metrics-token sidecar in the compose file
-# rewrites it well inside the session lifetime.
+# The authentication is the part that needs arranging: /metrics requires a credential. It is a read-only
+# API token that deploy/prometheus/create-token.sh creates once and writes to the volume below, so it is in
+# neither this file nor the working tree. `credentials_file` is read again on every scrape, so a replaced token
+# is picked up with nothing restarted. Until the script has run, the target is down.
 
 global:
   scrape_interval: 15s

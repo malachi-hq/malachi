@@ -94,6 +94,8 @@ defmodule Malachi.HTTP.ProblemTest do
       assert {401, "errors.auth.session_expired", _} = Problem.from_error(:session_expired)
       assert {401, "errors.auth.session_rejected", _} = Problem.from_error(:session_hijack_attempt)
       assert {401, "errors.auth.session_invalid", _} = Problem.from_error(:invalid_session)
+      assert {401, "errors.auth.token_invalid", _} = Problem.from_error(:invalid_api_token)
+      assert {401, "errors.auth.token_expired", _} = Problem.from_error(:api_token_expired)
       assert {503, "errors.auth.unavailable", _} = Problem.from_error(:principal_unavailable)
 
       assert {403, "errors.auth.missing_role", %{"required_role" => "viewer", "role" => nil}} =

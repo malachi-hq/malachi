@@ -349,6 +349,14 @@ jobs:
 
           echo "✅ Dashboard is responding correctly"
 
+          # A read-only API token, created through the release's own rpc as the compose stacks' script does.
+          echo "🎟️ Checking a read-only API token..."
+          if ! scripts/docker-api-token-check.sh malachi-test "$DASHBOARD_URL"; then
+            echo "📋 Container logs:"
+            docker logs malachi-test
+            exit 1
+          fi
+
           # The image's own HEALTHCHECK must turn the container healthy (#282): every compose file used to
           # override the probe, so a broken one in the image went unseen. The container above runs with no
           # health flags, and the check refuses one that overrides the probe. Last, so its wait for the first

@@ -290,13 +290,15 @@ per-topic gauges
 (`malachi_topic_ranges`, `malachi_topic_segments`, `malachi_topic_bytes`,
 `malachi_domain_violations`: segments spanning fewer than `min_domains` failure domains, …).
 
-`/metrics` requires authentication (any user), so a scrape config passes a token:
+`/metrics` requires a credential. For a scraper that is a read-only API token, which every node accepts and
+which does not expire unless you ask it to (`mix malachi.user token create ops prometheus`, see
+[API tokens](docs/guides/authentication.md#api-tokens)):
 
 ```yaml
 scrape_configs:
   - job_name: malachi
     scheme: http
-    authorization: { credentials: "<token from POST /token>" }
+    authorization: { credentials_file: /etc/prometheus/malachi.token }
     static_configs: [{ targets: ["malachi-host:4041"] }]
 ```
 
@@ -666,6 +668,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/
 | `MALACHI_DASHBOARD_AUTH_RATE_WINDOW_MS` | `60000` | Rate limit window (1 minute) |
 | `MALACHI_DASHBOARD_API_RATE_LIMIT` | `300` | Max authenticated requests per window, per session (`0` = no limit) |
 | `MALACHI_DASHBOARD_API_RATE_WINDOW_MS` | `60000` | Dashboard API rate limit window (1 minute) |
+| `MALACHI_API_TOKEN_RATE_LIMIT` | `300` | Max HTTP requests per window, per API token and node (`0` = no limit) |
+| `MALACHI_API_TOKEN_RATE_WINDOW_MS` | `60000` | API token rate limit window (1 minute) |
 | `MALACHI_DASHBOARD_CORS_ENABLED` | `false` | Enable CORS for `/metrics` and `/stream` |
 | `MALACHI_DASHBOARD_CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
 | `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the session cookie `Secure`. Set it only behind a TLS-terminating proxy: the dashboard listener itself serves plain HTTP, and a browser refuses to store a `Secure` cookie from a plain-HTTP origin, which makes login fail with no error. |
@@ -773,6 +777,7 @@ All events are logged in JSON format with full context:
 
 - **Authentication**: `auth_success`, `auth_failure`, `auth_lockout`
 - **Sessions**: `session_created`, `session_revoked`, `session_expired`, `session_hijack_attempt`
+- **API tokens**: `api_token_created`, `api_token_revoked`
 - **Dashboard**: `dashboard_access`, `dashboard_login_success`, `dashboard_auth_failure`, `dashboard_api_rate_limited`
 - **Administrative**: `account_unlocked`, `config_validation_failed`
 

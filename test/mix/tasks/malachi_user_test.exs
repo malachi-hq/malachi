@@ -2,6 +2,7 @@ defmodule Mix.Tasks.Malachi.UserTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Auth.UserStore
+  alias Malachi.Console.Access
   alias Mix.Tasks.Malachi.User
 
   # A `call` seam that records the (module, fun, args) to the test process and returns a canned result.
@@ -116,6 +117,114 @@ defmodule Mix.Tasks.Malachi.UserTest do
     test "an unknown command returns usage" do
       assert {:error, msg} = User.execute(["bogus"], [], recording_call({:ok, :ok}))
       assert msg =~ "usage:"
+    end
+  end
+
+  describe "execute/3: API tokens" do
+    @created %{secret: "mlc_the-secret", digest: "the-digest"}
+
+    test "create passes the lifetime in ms, and prints the secret once with how long it lives" do
+      call = recording_call({:ok, {:ok, @created}})
+
+      assert {:ok, msg} = User.execute(["token", "create", "ops", "scraper"], [expires: "90d"], call)
+      assert_received {:called, Malachi.Auth, :create_api_token, ["ops", "scraper", 7_776_000_000, "mix malachi.user"]}
+      assert msg =~ "expires in 90d"
+      assert msg =~ "the-digest"
+      assert msg |> String.split("\n") |> List.last() == "mlc_the-secret"
+      assert length(String.split(msg, "mlc_the-secret")) == 2
+    end
+
+    test "create without --expires says the token never expires" do
+      assert {:ok, msg} = User.execute(["token", "create", "ops", "x"], [], recording_call({:ok, {:ok, @created}}))
+      assert_received {:called, Malachi.Auth, :create_api_token, ["ops", "x", nil, "mix malachi.user"]}
+      assert msg =~ "never expires"
+    end
+
+    test "create refuses a lifetime it cannot read, without calling" do
+      for bad <- ["0d", "-1d", "90", "soon", "4000d"] do
+        assert {:error, msg} = User.execute(["token", "create", "ops", "x"], [expires: bad], recording_call({:ok, :ok}))
+        assert msg =~ "invalid --expires"
+      end
+
+      refute_received {:called, _, _, _}
+    end
+
+    test "list names each token by digest, says when it ends, and can be narrowed to one owner" do
+      tokens = [
+        %{owner: "ci", name: "old", digest: "d1", created_at: 0, expires_at: 1_000},
+        %{owner: "ci", name: "new", digest: "d2", created_at: 0, expires_at: 32_503_680_000_000},
+        %{owner: "ops", name: "scraper", digest: "d3", created_at: 0, expires_at: nil}
+      ]
+
+      call = recording_call({:ok, {:ok, tokens}})
+      assert {:ok, msg} = User.execute(["token", "list"], [], call)
+
+      assert msg == """
+             ci\told\tdigest: d1\tcreated: 1970-01-01T00:00:00Z\tEXPIRED: 1970-01-01T00:00:01Z
+             ci\tnew\tdigest: d2\tcreated: 1970-01-01T00:00:00Z\texpires: 3000-01-01T00:00:00Z
+             ops\tscraper\tdigest: d3\tcreated: 1970-01-01T00:00:00Z\tnever expires\
+             """
+
+      assert {:ok, "ops\tscraper" <> _rest} = User.execute(["token", "list", "ops"], [], call)
+      assert {:ok, "(no API tokens)"} = User.execute(["token", "list", "nobody"], [], call)
+    end
+
+    test "a list that could not be read is an error, never an empty one" do
+      assert {:error, "noproc"} = User.execute(["token", "list"], [], recording_call({:ok, {:error, :noproc}}))
+      assert {:error, "rpc failed" <> _} = User.execute(["token", "list"], [], recording_call({:error, :nodedown}))
+    end
+
+    test "each refusal says what to do" do
+      for {reason, text} <- [
+            token_exists: "already has an API token named x",
+            token_not_found: "has no API token named x",
+            no_console_role: "set one with `role ops viewer`",
+            invalid_token: "invalid token name",
+            user_not_found: "user_not_found"
+          ],
+          command <- ["create", "revoke"] do
+        call = recording_call({:ok, {:error, reason}})
+        assert {:error, msg} = User.execute(["token", command, "ops", "x"], [], call)
+        assert msg =~ text
+      end
+
+      pending = {:unsupported_command, {:put_api_token, 5}, 16, 15}
+      assert {:error, msg} = User.execute(["token", "create", "ops", "x"], [], recording_call({:ok, {:error, pending}}))
+      assert msg =~ "machine version 15 and this needs 16"
+    end
+
+    test "an answer that never came is reported as a change that may have been made" do
+      for timeout <- [{:ok, {:error, :timeout}}, {:error, :timeout}, {:error, :nodedown}],
+          command <- ["create", "revoke"] do
+        assert {:error, msg} = User.execute(["token", command, "ops", "x"], [], recording_call(timeout))
+        assert msg =~ "may still have been made"
+        assert msg =~ "revoke x"
+      end
+
+      assert {:error, "rpc failed" <> _} =
+               User.execute(["token", "revoke", "ops", "x"], [], recording_call({:error, {:EXIT, :undef}}))
+    end
+
+    test "passwd says it leaves the user's tokens working" do
+      assert {:ok, msg} = User.execute(["passwd", "ops", "new"], [], recording_call({:ok, :ok}))
+      assert msg =~ "API tokens they own still work"
+    end
+
+    test "create, list and revoke through the real store" do
+      username = "mixtask_token_#{System.unique_integer([:positive])}"
+      on_exit(fn -> Malachi.Auth.remove_user(username) end)
+      :ok = Malachi.Auth.add_user(username, "Mix-Pass-1", [], :viewer)
+
+      assert {:ok, msg} = User.execute(["token", "create", username, "ci"], [expires: "12h"], local_call())
+      secret = msg |> String.split("\n") |> List.last()
+      assert {:ok, %{username: ^username, role: :viewer}} = Access.resolve(secret, "10.1.2.3", "")
+
+      assert {:ok, listing} = User.execute(["token", "list", username], [], local_call())
+      assert listing =~ Access.session_digest(secret)
+      refute listing =~ secret
+
+      assert {:ok, _msg} = User.execute(["token", "revoke", username, "ci"], [], local_call())
+      assert Access.resolve(secret, "10.1.2.3", "") == {:error, :invalid_api_token}
     end
   end
 

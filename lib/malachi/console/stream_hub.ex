@@ -61,6 +61,19 @@ defmodule Malachi.Console.StreamHub do
   @spec subscribe(String.t() | nil, GenServer.server()) :: [event()]
   def subscribe(last_event_id, hub \\ __MODULE__), do: GenServer.call(hub, {:subscribe, last_event_id})
 
+  @doc """
+  Stops sending events to the calling process. A stream whose client went away needs no such thing, since
+  its process ends; one the server ends does, because its connection lives on to serve other requests.
+  After it returns no further event is sent, though some may already be in the mailbox. A hub that is gone
+  has forgotten its subscribers.
+  """
+  @spec unsubscribe(GenServer.server()) :: :ok
+  def unsubscribe(hub \\ __MODULE__) do
+    GenServer.call(hub, :unsubscribe)
+  catch
+    :exit, _gone -> :ok
+  end
+
   @impl true
   def init(opts) do
     state = %{
@@ -85,6 +98,12 @@ defmodule Malachi.Console.StreamHub do
     state = if state.subscribers == %{}, do: state |> sample() |> schedule(), else: state
     state = watch(state, pid)
     {:reply, catch_up(state, last_event_id), state}
+  end
+
+  def handle_call(:unsubscribe, {pid, _tag}, state) do
+    {monitor, subscribers} = Map.pop(state.subscribers, pid)
+    if monitor, do: Process.demonitor(monitor, [:flush])
+    {:reply, :ok, %{state | subscribers: subscribers}}
   end
 
   @impl true

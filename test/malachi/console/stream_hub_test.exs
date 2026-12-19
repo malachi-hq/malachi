@@ -54,6 +54,21 @@ defmodule Malachi.Console.StreamHubTest do
     assert data == %{"system" => %{"run_queue" => 0}, "topics" => [], "available" => true}
   end
 
+  test "unsubscribing stops the events, is idempotent, and outlives a hub that is gone" do
+    %{hub: hub, source: source} = start_hub()
+    [_snapshot] = StreamHub.subscribe(nil, hub)
+
+    assert StreamHub.unsubscribe(hub) == :ok
+    assert StreamHub.unsubscribe(hub) == :ok
+    assert :sys.get_state(hub).subscribers == %{}
+    set(source, {:ok, overview(%{"run_queue" => 1})})
+    tick(hub)
+    _ = :sys.get_state(hub)
+    refute_received {:console_stream_event, _event}
+
+    assert StreamHub.unsubscribe(:"no_hub_#{System.unique_integer([:positive])}") == :ok
+  end
+
   test "each tick that changed something is one numbered delta to every subscriber, and a quiet one is none" do
     %{hub: hub, source: source} = start_hub()
     [%{id: start}] = StreamHub.subscribe(nil, hub)

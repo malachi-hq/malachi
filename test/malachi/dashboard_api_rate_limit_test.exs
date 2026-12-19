@@ -19,6 +19,7 @@ defmodule Malachi.DashboardApiRateLimitTest do
   @env_keys [
     :dashboard_api_rate_limit,
     :dashboard_api_rate_window_ms,
+    :api_token_rate_limit,
     :dashboard_auth_rate_limit,
     :dashboard_auth_rate_window_ms,
     :session_ua_binding,
@@ -187,6 +188,39 @@ defmodule Malachi.DashboardApiRateLimitTest do
 
       assert %{"identifier" => user, "count" => 1} in rate_limits["top_blocked"]["publish_bytes"]
       assert rate_limits["config"]["publish_bytes"] == %{"limit" => 100, "window_ms" => 60_000}
+    end
+  end
+
+  describe "a request made with an API token" do
+    test "spends the token's own bucket, counted, configured and listed apart from sessions" do
+      Application.put_env(:malachi, :api_token_rate_limit, 1)
+      {:ok, %{secret: secret, digest: digest}} = Auth.create_api_token(@admin, "limited", nil, "test")
+      before = Metrics.get_system_metrics().rate_limiting
+
+      assert status(get(secret, "/metrics")) == 200
+      assert status(get(secret, "/metrics")) == 429
+
+      now = Metrics.get_system_metrics().rate_limiting
+      assert now.api_token_blocked == before.api_token_blocked + 1
+      assert now.dashboard_api_blocked == before.dashboard_api_blocked
+
+      response = get(session(@admin), "/rate_limits")
+      rate_limits = json_body(response)
+      assert %{"identifier" => digest, "count" => 1} in rate_limits["top_blocked"]["api_token"]
+      assert rate_limits["config"]["api_token"] == %{"limit" => 1, "window_ms" => 60_000}
+      refute response =~ secret
+    end
+
+    test "that is unknown or expired is a 401 that says which" do
+      {:ok, %{secret: expired}} = Auth.create_api_token(@admin, "expired", 1, "test")
+      Process.sleep(5)
+
+      for {token, type} <- [{"mlc_" <> String.duplicate("a", 43), "token_invalid"}, {expired, "token_expired"}] do
+        response = get(token, "/metrics")
+        assert status(response) == 401
+        assert %{"type" => "errors.auth." <> ^type} = json_body(response)
+        assert response =~ ~s(WWW-Authenticate: Bearer realm="Malachi")
+      end
     end
   end
 

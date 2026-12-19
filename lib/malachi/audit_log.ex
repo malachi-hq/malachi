@@ -19,7 +19,7 @@ defmodule Malachi.AuditLog do
   - `:dashboard_access` - Dashboard HTTP endpoint accessed
   - `:dashboard_login_success` - Successful dashboard login
   - `:dashboard_auth_failure` - Failed dashboard authentication
-  - `:dashboard_api_rate_limited` - An authenticated dashboard session spent its request budget
+  - `:dashboard_api_rate_limited` - An authenticated dashboard session or API token spent its request budget
   - `:policy_defined` - An administrator defined or replaced a storage policy (`Malachi.Policies`)
   - `:policy_deleted` - An administrator deleted a storage policy
   - `:topic_policy_bound` - An administrator bound a topic to a storage policy, or detached it
@@ -37,6 +37,9 @@ defmodule Malachi.AuditLog do
   - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/2`); a topic under a legal
     hold is refused, and the refusal is recorded like any other
   - `:user_role_changed` - An administrator set or removed a user's console role (`Malachi.Auth.set_role/3`)
+  - `:api_token_created` - An administrator created a read-only API token (`Malachi.Auth.create_api_token/4`),
+    recorded with its owner, name, digest and lifetime, never the token
+  - `:api_token_revoked` - An administrator revoked an API token
   - `:records_inspected` - A user opened a record search or read a record on the console
     (`Malachi.Console.Records`), written durably before anything is read: the topic, the mode, the range
     asked for and the kind of key filter, never the key or a record

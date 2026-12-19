@@ -1228,6 +1228,9 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 | `GET /api/v1/sessions`, `/api/v1/lockouts` | Admin | Active sessions by digest, locked accounts (6.10) |
 | `GET /health`, `/ready` | Public | |
 
+Every Viewer route, and `GET /api/v1/me`, also takes an API token in `Authorization: Bearer`: a long lived, read
+only credential for a machine, never above `viewer` whatever its owner's role (`Malachi.Auth.ApiToken`).
+
 ### 10.2 The rate limiter, which blocks everything else
 
 The `:dashboard_auth` token bucket is consumed by **every authenticated request**, not only by
@@ -1241,6 +1244,7 @@ The split is the first item of work in this whole document:
 |---|---|
 | `POST /login`, `POST /token` | `:dashboard_auth`, unchanged, because brute force is real |
 | `/api/v1/*` | `:dashboard_api`, keyed by session rather than IP |
+| Any route, with an API token | `:api_token`, keyed by the token's digest |
 | `/stream` | No bucket. One long lived connection |
 
 ### 10.3 The API, and the gaps in priority order

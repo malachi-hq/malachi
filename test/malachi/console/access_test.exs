@@ -2,11 +2,14 @@ defmodule Malachi.Console.AccessTest do
   # Resolution reads the shared session table, the user registry and the rate limiter.
   use ExUnit.Case, async: false
 
+  alias Malachi.AuditLog
   alias Malachi.Auth
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.UserStore
   alias Malachi.Console.Access
   alias Malachi.Dashboard.Assets
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.RaPeers
 
   doctest Access
 
@@ -168,6 +171,163 @@ defmodule Malachi.Console.AccessTest do
 
       assert Access.admit(nil, :admin, @request) == {:ok, Access.anonymous()}
       assert %{username: nil, role: :admin, authenticated: false} = Access.anonymous()
+    end
+  end
+
+  describe "API tokens" do
+    @ip "10.7.7.7"
+
+    setup do
+      for ip <- ["127.0.0.1", @ip], do: Malachi.RateLimiter.reset_bucket(ip, :dashboard_auth)
+      username = "access_token_#{System.unique_integer([:positive])}"
+      _session = AccessHelper.account!(username, [:admin, :consume], :admin)
+      secret = AccessHelper.api_token!(username, "robot")
+      %{username: username, secret: secret, request: %{@request | ip: @ip}}
+    end
+
+    defp put_env(key, value) do
+      previous = Application.fetch_env(:malachi, key)
+      Application.put_env(:malachi, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, old} -> Application.put_env(:malachi, key, old)
+          :error -> Application.delete_env(:malachi, key)
+        end
+      end)
+    end
+
+    defp event(type, digest) do
+      :ok = AuditLog.flush()
+      Enum.find(AuditLog.get_events_by_type(type, 200), &(&1.metadata[:token_digest] == digest))
+    end
+
+    test "admits as its owner, read-only, with none of the owner's permissions, from any address", ctx do
+      for ip <- ["127.0.0.1", @ip] do
+        assert {:ok, subject} = Access.resolve(ctx.secret, ip, "some agent")
+        assert %{username: username, role: :viewer, permissions: [], authenticated: true} = subject
+        assert username == ctx.username
+        assert subject.session == Access.session_digest(ctx.secret)
+        assert Access.read_only?(subject)
+      end
+
+      assert Access.admit(ctx.secret, :editor, ctx.request) == {:error, {:missing_role, :editor, :viewer}}
+    end
+
+    test "a session and the anonymous subject are not read-only", ctx do
+      {:ok, session} = Auth.authenticate(ctx.username, "access-helper-pass", {127, 0, 0, 1})
+      {:ok, subject} = Access.resolve(session, "127.0.0.1", "")
+      refute Access.read_only?(subject)
+      refute Access.read_only?(Access.anonymous())
+    end
+
+    test "follows its owner down: demoted to no role, then removed", ctx do
+      :ok = Auth.remove_user(ctx.username)
+      assert Access.resolve(ctx.secret, @ip, "") == {:error, :invalid_api_token}
+
+      _session = AccessHelper.account!(ctx.username, [], :viewer)
+      secret = AccessHelper.api_token!(ctx.username, "robot")
+      :ok = Auth.set_role(ctx.username, nil, "test")
+
+      assert {:ok, %{role: nil}} = Access.admit(secret, :authenticated, ctx.request)
+      assert Access.admit(secret, :viewer, ctx.request) == {:error, {:missing_role, :viewer, nil}}
+    end
+
+    test "an expired one and a revoked one are refused, each with its own reason", ctx do
+      expiring = AccessHelper.api_token!(ctx.username, "expiring", 1)
+      Process.sleep(5)
+      assert Access.resolve(expiring, @ip, "") == {:error, :api_token_expired}
+
+      :ok = Auth.revoke_api_token(ctx.username, "robot", "test")
+      assert Access.resolve(ctx.secret, @ip, "") == {:error, :invalid_api_token}
+    end
+
+    test "a live one spends its own bucket, and not its address's or its owner's session's", ctx do
+      put_env(:api_token_rate_limit, 2)
+      other = AccessHelper.api_token!(ctx.username, "other")
+
+      assert {:ok, _subject} = Access.resolve(ctx.secret, @ip, "")
+      assert {:ok, _subject} = Access.resolve(ctx.secret, @ip, "")
+      digest = Access.session_digest(ctx.secret)
+
+      assert {:error, :api_rate_limit_exceeded, retry_after_ms, ^digest, username} =
+               Access.admit(ctx.secret, :viewer, ctx.request)
+
+      assert retry_after_ms > 0 and username == ctx.username
+      assert {:ok, _subject} = Access.resolve(other, @ip, "")
+      assert Access.check_login_bucket(@ip) == :ok
+
+      assert %{username: ^username, status: :rate_limited} = event(:dashboard_api_rate_limited, digest)
+    end
+
+    test "the limit of the token bucket is its own: 0 turns it off, and the console's does not reach it", ctx do
+      put_env(:dashboard_api_rate_limit, 1)
+      put_env(:api_token_rate_limit, 0)
+      for _request <- 1..5, do: assert({:ok, _subject} = Access.resolve(ctx.secret, @ip, ""))
+    end
+
+    test "an unknown one spends the address's login bucket until it is refused there", ctx do
+      {invented, _hash} = ApiToken.generate()
+      limit = Access.login_bucket_config().limit
+      for _attempt <- 1..limit, do: assert(Access.resolve(invented, @ip, "") == {:error, :invalid_api_token})
+
+      assert {:error, :rate_limit_exceeded, _retry} = Access.admit(invented, :viewer, ctx.request)
+      # The address is out of budget; a token that proves itself is not.
+      assert {:ok, _subject} = Access.resolve(ctx.secret, @ip, "")
+    end
+
+    test "one that is the wrong shape is judged as a session", ctx do
+      assert Access.resolve(ctx.secret <> "a", @ip, "") == {:error, :invalid_session}
+    end
+
+    test "is audited by name and digest on success, and by digest alone when refused", ctx do
+      digest = Access.session_digest(ctx.secret)
+      username = ctx.username
+
+      {:ok, _subject} = Access.admit(ctx.secret, :viewer, ctx.request)
+      assert %{username: ^username, metadata: %{token_name: "robot"}} = access = event(:dashboard_access, digest)
+
+      {:error, _missing} = Access.admit(ctx.secret, :admin, ctx.request)
+      assert %{username: ^username, metadata: %{reason: reason}} = refused = event(:dashboard_auth_failure, digest)
+      assert reason == {:missing_role, :admin, :viewer}
+
+      {invented, hash} = ApiToken.generate()
+      {:error, :invalid_api_token} = Access.admit(invented, :viewer, ctx.request)
+
+      assert %{metadata: %{reason: :invalid_api_token}} =
+               unknown = event(:dashboard_auth_failure, ApiToken.digest(hash))
+
+      for {recorded, secret} <- [{access, ctx.secret}, {refused, ctx.secret}, {unknown, invented}],
+          do: refute(inspect(recorded) =~ secret)
+    end
+
+    test "an unreadable replica answers 503 rather than unknown, and a recheck ends on it", ctx do
+      {:ok, subject} = Access.resolve(ctx.secret, @ip, "")
+      member = {UserStore.cluster_name(), node()}
+      :ok = :ra.stop_server(:default, member)
+      on_exit(fn -> :ra.restart_server(:default, member) end)
+
+      assert Access.resolve(ctx.secret, @ip, "") == {:error, :principal_unavailable}
+      assert Access.recheck(subject, :viewer) == {:error, :principal_unavailable}
+
+      :ok = :ra.restart_server(:default, member)
+      assert RaPeers.eventually(fn -> match?({:ok, _subject}, Access.resolve(ctx.secret, @ip, "")) end)
+    end
+
+    test "recheck sees a revocation and a lost role, spends nothing, and leaves a session alone", ctx do
+      put_env(:api_token_rate_limit, 1)
+      {:ok, subject} = Access.resolve(ctx.secret, @ip, "")
+      for _check <- 1..5, do: assert(Access.recheck(subject, :viewer) == :ok)
+      assert Access.recheck(Access.anonymous(), :viewer) == :ok
+
+      :ok = Auth.revoke_api_token(ctx.username, "robot", "test")
+      assert Access.recheck(subject, :viewer) == {:error, :invalid_api_token}
+
+      _session = AccessHelper.account!("access_demoted", [], :viewer)
+      put_env(:api_token_rate_limit, 300)
+      {:ok, subject} = "access_demoted" |> AccessHelper.api_token!() |> Access.resolve(@ip, "")
+      :ok = Auth.set_role("access_demoted", nil, "test")
+      assert Access.recheck(subject, :viewer) == {:error, {:missing_role, :viewer, nil}}
     end
   end
 end

@@ -33,6 +33,13 @@ defmodule Malachi.Test.AccessHelper do
     token
   end
 
+  @doc "Creates an API token named `name` for `username`, living `ttl_ms` (`nil` for ever), and returns its secret."
+  @spec api_token!(String.t(), String.t(), pos_integer() | nil) :: String.t()
+  def api_token!(username, name \\ "test", ttl_ms \\ nil) do
+    {:ok, %{secret: secret}} = Auth.create_api_token(username, name, ttl_ms, "access helper")
+    secret
+  end
+
   @doc """
   Sends `method` `path` to `endpoint` (`:dashboard` or `:console`) with `token` as a Bearer credential
   (none when `nil`) and an optional JSON `body`. Extra `headers` are a list of pairs.

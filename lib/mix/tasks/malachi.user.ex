@@ -1,5 +1,5 @@
 defmodule Mix.Tasks.Malachi.User do
-  @shortdoc "Manage Malachi users on a running node (list/create/role/passwd/delete)"
+  @shortdoc "Manage Malachi users on a running node (list/create/role/passwd/delete/token)"
 
   # The commands, listed once for the moduledoc and for the usage text.
   @commands """
@@ -8,6 +8,9 @@ defmodule Mix.Tasks.Malachi.User do
   mix malachi.user role <username> <viewer|editor|admin|none>
   mix malachi.user passwd <username> <newpassword>
   mix malachi.user delete <username>
+  mix malachi.user token create <username> <name> [--expires 90d]
+  mix malachi.user token list [<username>]
+  mix malachi.user token revoke <username> <name>
   """
 
   @moduledoc """
@@ -26,16 +29,27 @@ defmodule Mix.Tasks.Malachi.User do
       produce,consume; `--perms ""` for none)
     * `--role`: the console role for `create` (viewer|editor|admin, nested; see
       `Malachi.Auth.ConsoleRole`). `role ... none` removes it.
+    * `--expires`: how long a token created by `token create` lives, in minutes, hours or days (`30m`, `12h`,
+      `90d`; at most 3650 days). Without it the token never expires.
 
   A console role is what the dashboard and the console allow; a wire permission is what the binary
   protocol allows, and only the wire `admin` implies a console role. Setting a role on a cluster still
   rolling to the release that introduced roles is refused with what to finish first.
+
+  ## API tokens
+
+  `token create` makes a credential for a machine (a scraper, a CI job, an agent): it is sent as
+  `Authorization: Bearer <token>`, reads what a `viewer` reads, whatever its owner's role, and changes
+  nothing. It is printed once and cannot be read again. `token list` names each one by the digest the audit
+  log and `/rate_limits` use. To rotate one, create a second under another name, switch to it, and revoke
+  the first. Deleting the owner revokes their tokens; changing the owner's password does not.
 
   The target node must be **named** (a release, or `iex --name ... -S mix`); an unnamed `mix run` node is
   not reachable. Passwords are passed as plain arguments, so prefer this on a trusted host.
   """
   use Mix.Task
 
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.ConsoleRole
   alias Malachi.CLI.Options
   alias Malachi.CLI.Rpc
@@ -43,7 +57,10 @@ defmodule Mix.Tasks.Malachi.User do
 
   @invalid_role "invalid console role (allowed: viewer, editor, admin, none)"
 
-  @switches [node: :string, cookie: :string, perms: :string, role: :string]
+  @invalid_expiry "invalid --expires (minutes, hours or days, as in 30m, 12h or 90d, up to 3650d)"
+  @actor "mix malachi.user"
+
+  @switches [node: :string, cookie: :string, perms: :string, role: :string, expires: :string]
 
   @impl Mix.Task
   def run(argv) do
@@ -100,7 +117,7 @@ defmodule Mix.Tasks.Malachi.User do
     case ConsoleRole.parse(raw_role) do
       {:ok, role} ->
         finish(
-          call.(Malachi.Auth, :set_role, [username, role, "mix malachi.user"]),
+          call.(Malachi.Auth, :set_role, [username, role, @actor]),
           "set console role of #{username} to #{raw_role}"
         )
 
@@ -110,14 +127,105 @@ defmodule Mix.Tasks.Malachi.User do
   end
 
   def execute(["passwd", username, new_password], _opts, call) do
-    finish(call.(Malachi.Auth, :change_password, [username, new_password]), "changed password for #{username}")
+    finish(
+      call.(Malachi.Auth, :change_password, [username, new_password]),
+      "changed password for #{username} (any API tokens they own still work: see token list #{username})"
+    )
   end
 
   def execute(["delete", username], _opts, call) do
     finish(call.(Malachi.Auth, :remove_user, [username]), "deleted user #{username}")
   end
 
+  def execute(["token", "create", username, name], opts, call) do
+    case parse_expires(opts[:expires]) do
+      {:ok, ttl_ms} ->
+        case call.(Malachi.Auth, :create_api_token, [username, name, ttl_ms, @actor]) do
+          {:ok, {:ok, created}} -> {:ok, created_token(username, name, opts[:expires], created)}
+          failure -> token_failure(failure, username, name)
+        end
+
+      :error ->
+        {:error, @invalid_expiry}
+    end
+  end
+
+  def execute(["token", "list"], _opts, call), do: list_tokens(call, fn _token -> true end)
+  def execute(["token", "list", username], _opts, call), do: list_tokens(call, &(&1.owner == username))
+
+  def execute(["token", "revoke", username, name], _opts, call) do
+    case call.(Malachi.Auth, :revoke_api_token, [username, name, @actor]) do
+      {:ok, :ok} -> {:ok, "revoked API token #{name} of #{username}"}
+      failure -> token_failure(failure, username, name)
+    end
+  end
+
   def execute(_args, _opts, _call), do: {:error, usage()}
+
+  # --- API tokens ---
+
+  defp parse_expires(nil), do: {:ok, nil}
+  defp parse_expires(text), do: ApiToken.parse_ttl(text)
+
+  defp created_token(username, name, expires, %{secret: secret, digest: digest}) do
+    lifetime = if expires, do: "expires in #{expires}", else: "never expires: revoke it when it is no longer needed"
+
+    """
+    created read-only API token #{name} for #{username} (digest #{digest}); it #{lifetime}
+    copy it now, it is not shown again:
+    #{secret}\
+    """
+  end
+
+  defp list_tokens(call, keep?) do
+    case call.(Malachi.Auth, :list_api_tokens, []) do
+      {:ok, {:ok, tokens}} -> {:ok, tokens |> Enum.filter(keep?) |> format_tokens(System.system_time(:millisecond))}
+      {:ok, {:error, reason}} -> {:error, auth_error(reason)}
+      {:error, reason} -> {:error, rpc_error(reason)}
+    end
+  end
+
+  defp format_tokens([], _now), do: "(no API tokens)"
+
+  defp format_tokens(tokens, now) do
+    Enum.map_join(tokens, "\n", fn token ->
+      "#{token.owner}\t#{token.name}\tdigest: #{token.digest}\tcreated: #{time(token.created_at)}\t" <>
+        expiry(token.expires_at, now)
+    end)
+  end
+
+  defp expiry(nil, _now), do: "never expires"
+
+  defp expiry(expires_at, now),
+    do: if(ApiToken.expired?(expires_at, now), do: "EXPIRED: ", else: "expires: ") <> time(expires_at)
+
+  defp time(ms), do: ms |> DateTime.from_unix!(:millisecond) |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+
+  # A timeout, the store's or this call's own, does not say whether the write happened, and the operator has
+  # to act on that: a token nobody holds the secret of may exist, or the one being revoked may still work.
+  defp token_failure({:ok, {:error, :timeout}}, username, name), do: ambiguous(username, name)
+  defp token_failure({:error, lost}, username, name) when lost in [:timeout, :nodedown], do: ambiguous(username, name)
+  defp token_failure({:ok, {:error, reason}}, username, name), do: {:error, token_error(reason, username, name)}
+  defp token_failure({:error, reason}, _username, _name), do: {:error, rpc_error(reason)}
+
+  defp ambiguous(username, name) do
+    {:error,
+     "no answer, and the change may still have been made: check `token list #{username}`, and revoke #{name} " <>
+       "before creating it again"}
+  end
+
+  defp token_error(:token_exists, username, name),
+    do: "#{username} already has an API token named #{name}: revoke it, or use another name"
+
+  defp token_error(:token_not_found, username, name), do: "#{username} has no API token named #{name}"
+
+  defp token_error(:no_console_role, username, _name),
+    do: "#{username} has no console role, so the token could read nothing: set one with `role #{username} viewer`"
+
+  defp token_error(:invalid_token, _username, _name),
+    do: "invalid token name (1 to 64 letters, digits, dots, underscores or hyphens)"
+
+  defp token_error(reason, _username, _name), do: auth_error(reason)
 
   # --- result handling ---
 

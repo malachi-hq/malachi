@@ -2,6 +2,7 @@ defmodule Malachi.Auth.UserServerTest do
   # async: false: ra is global/stateful (one data dir, on-disk Raft logs).
   use ExUnit.Case, async: false
 
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.UserServer
 
   setup_all do
@@ -90,5 +91,42 @@ defmodule Malachi.Auth.UserServerTest do
     assert {:ok, %{role: :editor, permissions: [:produce]}} = UserServer.get_principal(server_id, "ed")
     # the existing user keeps its role: an import never overwrites
     assert {:ok, %{role: :editor}} = UserServer.get_principal(server_id, "ops")
+  end
+
+  test "API tokens: created, read with their owner, listed, revoked and dropped with it, all through the log" do
+    server_id = start_cluster()
+    {_secret, hash} = ApiToken.generate()
+    {_secret, other} = ApiToken.generate()
+    assert {:ok, :ok} = UserServer.put_user(server_id, "ops", "h", [:admin], :admin)
+
+    before = System.system_time(:millisecond)
+    assert {:ok, :ok} = UserServer.put_api_token(server_id, "ops", "scraper", hash, 60_000)
+    assert {:ok, :ok} = UserServer.put_api_token(server_id, "ops", "ci", other, nil)
+    assert {:ok, {:error, :token_exists}} = UserServer.put_api_token(server_id, "ops", "ci", <<9::256>>, nil)
+    assert {:ok, {:error, :user_not_found}} = UserServer.put_api_token(server_id, "ghost", "ci", <<9::256>>, nil)
+
+    assert {:ok, {%{name: "scraper"} = token, %{username: "ops", role: :admin}}} =
+             UserServer.get_api_token(server_id, hash)
+
+    # The machine's clock is in ms, the unit the expiry is checked in.
+    assert token.expires_at - token.created_at == 60_000
+    assert_in_delta token.created_at, before, 10_000
+
+    assert {:ok, [%{name: "ci"}, %{name: "scraper"}]} = UserServer.list_api_tokens(server_id)
+
+    assert {:ok, :ok} = UserServer.revoke_api_token(server_id, "ops", "scraper")
+    assert {:ok, {:error, :token_not_found}} = UserServer.revoke_api_token(server_id, "ops", "scraper")
+    assert {:error, :token_not_found} = UserServer.get_api_token(server_id, hash)
+
+    # Still the bare :ok an older node matches on.
+    assert {:ok, :ok} = UserServer.delete_user(server_id, "ops")
+    assert {:error, :token_not_found} = UserServer.get_api_token(server_id, other)
+  end
+
+  test "API token reads report an unreachable replica instead of an unknown token" do
+    nowhere = {:"users_absent_#{System.unique_integer([:positive])}", node()}
+    assert {:error, reason} = UserServer.get_api_token(nowhere, <<0::256>>)
+    assert reason != :token_not_found
+    assert {:error, _reason} = UserServer.list_api_tokens(nowhere)
   end
 end
