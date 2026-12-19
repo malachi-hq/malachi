@@ -130,6 +130,38 @@ Worth alerting on:
   counter means "a token arrived from an unexpected IP", which ordinary NAT rotation can also trigger, so
   set thresholds against that broader meaning. See `Malachi.Auth.SessionManager`.
 
+### Consumer group lag
+
+Every consumer group that committed an offset is measured, whether or not a policy lists it, every 15 seconds:
+
+- **`malachi_group_records_behind{topic,reader,group}`**: records of the topic the group has not read, the
+  active segments included. The node that leads the topic's metadata reports it, so each group comes from one
+  node: add the nodes up.
+- **`malachi_group_lag_unmeasured`**: groups with no count in the latest pass, because a node that leads one
+  of the ranges they read did not answer, or the metadata could not be read. Their series above is absent
+  meanwhile, rather than short of those ranges. **Alert on it staying over 0.**
+
+Each record counts once, however many ranges the topic split into. Two things make the number differ from
+what the group will read:
+
+- **After a split it can be short for a while.** The first commit in one of the new ranges replaces the
+  group's position in the range that split. What the readers of the others had left there is then in no count
+  until they commit too.
+- It counts offsets. A stretch declared lost or purged is left out, but a produce that failed can have used
+  offsets up without leaving a record.
+
+```bash
+MALACHI_GROUP_LAG_INTERVAL_MS=15000      # default; how often the groups are measured
+MALACHI_GROUP_METRICS_MAX_GROUPS=1000    # default; topic and group pairs with a series of their own, per node
+```
+
+`group` is a name a client chooses. Past the limit, groups are added up per topic in `reader="other"` with no
+name, so the sum over a topic stays exact. The room is this metric's own, apart from
+`MALACHI_RETENTION_METRICS_MAX_GROUPS`, and a group gives its place back once it has no commit or its topic is gone.
+
+For one group, `GET /api/v1/groups/:group?topic=` breaks the count down by range, and with `&time_lag=true`
+says how old the first unread record of each range is.
+
 ## Durability tuning (group commit)
 
 Every produce is fsynced before its ack (with rf>1, on a majority of the segment's replicas); group
