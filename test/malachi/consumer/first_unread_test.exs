@@ -6,6 +6,7 @@ defmodule Malachi.Consumer.FirstUnreadTest do
   alias Malachi.Consumer.FirstUnread
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
+  alias Malachi.Metadata
   alias Malachi.Position
   alias Malachi.RecordScan.Governor
   alias Malachi.RecordScan.Limits
@@ -39,6 +40,25 @@ defmodule Malachi.Consumer.FirstUnreadTest do
     %{root: root} = ctx
     {:ok, _plan} = BrokerServer.purge(ctx.shard, ctx.topic, {:position, Position.encode(root, {0, 3})})
     assert times(ctx, [{root, 1}]) == %{{root, 1} => 1_003}
+  end
+
+  test "goes on past a stretch a seal declared lost, which takes a read of its own", ctx do
+    %{root: root} = ctx
+    [segment] = ctx.shard |> BrokerServer.metadata() |> Metadata.segments_of_range(root)
+    lost = [{2, 2, :exact}]
+    BrokerServer.apply_heal(ctx.shard, [{:seal_segment, segment.id, 6, 600, 600, 1_000, lost}])
+
+    sealed? = fn ->
+      [segment] = ctx.shard |> BrokerServer.metadata() |> Metadata.segments_of_range(root)
+      segment.state == :sealed and segment.lost == lost
+    end
+
+    PollingHelper.wait_until!(sealed?)
+    assert times(ctx, [{root, 2}]) == %{{root, 2} => 1_004}
+
+    # the fourth read is spent on the stretch, so what comes after it is not reached
+    assert times(ctx, [{root, 0}, {root, 1}, {root, 4}, {root, 2}]) ==
+             %{{root, 0} => 1_000, {root, 1} => 1_001, {root, 4} => 1_004}
   end
 
   test "makes a few reads at most, and the first positions are the ones read", ctx do

@@ -153,6 +153,15 @@ defmodule Malachi.Consumer.LagTest do
       assert lag.missing == %{unanswered: [:b@h], unsupported: []}
     end
 
+    test "times that could not be taken again are left out, rather than answered from before" do
+      rpc = rpc(%{a@h: %{@left => 9}}, %{{@left, 4} => 14})
+      {:error, :unavailable} = Sampler.fetch({:group_times, "g", "t"}, fn -> {:error, :down} end)
+      lag = of_group(split(), %{@left => {1, 4}}, times: true, rpc: rpc)
+      assert lag.times == %{}
+      assert lag.records == %{@left => %{count: 5, estimate: false}}
+      assert lag.missing == %{unanswered: [], unsupported: []}
+    end
+
     test "a group's times are read once for everybody who asks" do
       rpc = rpc(%{a@h: %{@left => 9}}, %{{@left, 4} => 14})
       for _n <- 1..3, do: assert(of_group(split(), %{@left => {1, 4}}, times: true, rpc: rpc).times == %{@left => 14})
