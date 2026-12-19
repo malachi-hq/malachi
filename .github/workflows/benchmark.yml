@@ -111,6 +111,10 @@ on:
         description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref. About an hour.'
         type: boolean
         default: false
+      record_scan_ab_cases:
+        description: 'The cases of the record search A/B to run, by name (empty runs them all; group_lag is the consumer group lag worker)'
+        type: string
+        default: ''
       verbatim_replication_ab:
         description: 'Verbatim replication against baseline_ref: RF 3 produce in four arms, and a timed backfill. Two to three hours.'
         type: boolean
@@ -611,6 +615,8 @@ jobs:
           version-type: strict
 
       - name: Run the record search A/B
+        env:
+          AB_CASES: ${{ inputs.record_scan_ab_cases }}
         run: |
           mv record-scan-baseline "$RUNNER_TEMP/baseline"
           benchmark/record_scan_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/record-scan-ab"

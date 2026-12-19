@@ -15,7 +15,12 @@
 #                 unequal records and a 16 MiB batch, so the first reads scan cold         limit: p999 and
 #                 segments; this tree in every arm                                         the longest stall
 #   open          this tree alone: opening a search over a topic of 4000 sealed            recorded, no
-#                 segments (the metadata sample and the broker's view)                      limit
+#                 segments (the metadata sample and the broker's view), and the two         limit
+#                 broker calls of a lag pass over it
+#   group_lag     produce and consume while the consumer group lag is measured every        the 95% interval
+#                 second, 15 times as often as it ships (branch arm), or never (main       up to 5% slower
+#                 arms), with 50 groups on a topic of 4000 sealed segments and on the
+#                 topic produced to; this tree in every arm
 #
 # The searches use a key prefix nothing matches, so they read every range from the start and hand out
 # nothing: the most a search reads for the least it shows. A produce sample is 32 closed-loop producers over
@@ -46,22 +51,21 @@ defmodule RecordScanAB do
   @topic "ab-produce"
   @scan_topic "ab-scan"
   @searches 4
-  @produce_cases ~w(routes scan_record scan_batch cold)
+  @lag_groups 50
+  @produce_cases ~w(routes scan_record scan_batch cold group_lag)
   @tolerance_pct 5
 
   # --- samples ---
 
   def sample("open", _arm) do
     start_node()
-    {:ok, root} = BrokerServer.create_topic(@broker, @scan_topic, 4)
-
-    for command <- seal_commands(root, 4_000) do
-      {:ok, :ok} = MetadataServer.command(control_plane(), command, 30_000)
-    end
-
+    preload_sealed()
     sample_open = for _ <- 1..5, do: timed(fn -> fresh_sample() end)
     view = for _ <- 1..5, do: timed(fn -> {:ok, _view} = BrokerServer.scan_view(@broker, @scan_topic) end)
     {:ok, built} = BrokerServer.scan_view(@broker, @scan_topic)
+    commit_groups(@scan_topic)
+    lag_views = for _ <- 1..5, do: timed(fn -> [_view] = BrokerServer.lag_views(@broker) end)
+    range_ends = for _ <- 1..5, do: timed(fn -> BrokerServer.range_ends(@broker) end)
 
     ABRun.emit(%{
       p50: PairedStats.median(view),
@@ -69,8 +73,37 @@ defmodule RecordScanAB do
       metadata_sample_us: PairedStats.median(sample_open),
       scan_view_us: PairedStats.median(view),
       view_bytes: :erlang.external_size(built),
+      lag_views_us: PairedStats.median(lag_views),
+      range_ends_us: PairedStats.median(range_ends),
       segments: 4_000
     })
+  end
+
+  def sample("group_lag", arm) do
+    Application.put_env(:malachi, :group_lag_interval_ms, if(arm == "branch", do: 1_000, else: 3_600_000))
+    start_node()
+    preload_sealed()
+    commit_groups(@scan_topic)
+    passes = :counters.new(2, [])
+
+    :telemetry.attach(
+      "group-lag-ab",
+      [:malachi, :consumer, :group_lag],
+      fn _event, seen, _metadata, _config ->
+        :counters.add(passes, 1, 1)
+        :counters.put(passes, 2, seen.groups)
+      end,
+      nil
+    )
+
+    produce_sample(false, fn ->
+      [passes, groups] = for slot <- [1, 2], do: :counters.get(passes, slot)
+      # a worker that measured nothing would pass for one that costs nothing
+      if arm == "branch" and (passes < 5 or groups < 2 * @lag_groups),
+        do: raise("the lag worker ran #{passes} passes over #{groups} groups")
+
+      %{lag_passes: passes, lag_groups: groups}
+    end)
   end
 
   def sample("cold", arm) do
@@ -93,8 +126,10 @@ defmodule RecordScanAB do
     produce_sample(false)
   end
 
-  defp produce_sample(searching?) do
+  # `extra` is what the case itself adds to the sample, taken once the load is over.
+  defp produce_sample(searching?, extra \\ fn -> %{} end) do
     {:ok, root} = BrokerServer.create_topic(@broker, @topic, 4)
+    if System.get_env("AB_CASE") == "group_lag", do: commit_groups(@topic)
     seconds = env("AB_DUR", 12)
     watcher = watch()
     scan = if searching?, do: start_searches()
@@ -114,10 +149,26 @@ defmodule RecordScanAB do
       node: stop_watching(watcher),
       scan: read
     })
+    |> Map.merge(extra.())
     |> ABRun.emit()
   end
 
   # --- the data the searches read ---
+
+  # One range with 4000 sealed segments that exist in the control plane only.
+  defp preload_sealed do
+    {:ok, root} = BrokerServer.create_topic(@broker, @scan_topic, 4)
+
+    for command <- seal_commands(root, 4_000) do
+      {:ok, :ok} = MetadataServer.command(control_plane(), command, 30_000)
+    end
+  end
+
+  # Every group at the start of the topic's range, as far behind as it can be.
+  defp commit_groups(topic) do
+    for i <- 1..@lag_groups,
+        do: :ok = BrokerServer.commit_offset(@broker, "ab-group-#{i}", topic, %{{topic, 0} => {0, 0}}, 0)
+  end
 
   # 48 MiB in the root, sealed by a split, then 16 MiB more across its two children: the searches read a
   # sealed segment and two active ones.
@@ -365,7 +416,7 @@ defmodule RecordScanAB do
 
   def analyze(results, out) do
     ran = results |> File.ls!() |> Enum.filter(&File.dir?(Path.join(results, &1))) |> Enum.sort()
-    verdicted = Enum.filter(ran, &(&1 in ~w(routes scan_record scan_batch)))
+    verdicted = Enum.filter(ran, &(&1 in ~w(routes scan_record scan_batch group_lag)))
 
     cases =
       Enum.flat_map(verdicted, fn name ->
