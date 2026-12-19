@@ -155,6 +155,22 @@ MALACHI_GROUP_LAG_INTERVAL_MS=15000      # default; how often the groups are mea
 MALACHI_GROUP_METRICS_MAX_GROUPS=1000    # default; topic and group pairs with a series of their own, per node
 ```
 
+**A shorter interval costs the producers and consumers of the node their tail.** A pass asks the broker that
+appends for the groups and for where its ranges end. With 4,000 sealed segments that took it about 3.5 ms.
+Measured every second, 15 times as often as the default, over that many segments and 100 group and topic pairs,
+against no measuring at all (one node, replication factor 1, medians of 7 runs per arm):
+
+| | Not measured | Every second | Difference (95% interval) |
+|---|---|---|---|
+| Produce p50 | 5.58 ms | 5.67 ms | +1.8% (-1.2% to +2.4%) |
+| Produce p99 | 10.63 ms | 11.05 ms | +4.0% (+2.8% to +6.3%) |
+| Consume p50 | 1.48 ms | 1.43 ms | -3.0% (-4.3% to +9.9%) |
+| Consume p99 | 4.47 ms | 4.96 ms | +11.0% (+0.9% to +18.1%) |
+
+The default of 15 seconds was not measured. Two sets of runs without the worker differed by 5.2% at the consume
+p99, so read that row as a direction more than a size. Raise the interval if the tail matters more than a fresh
+count. The case is `group_lag` in `benchmark/record_scan_ab.sh`.
+
 `group` is a name a client chooses. Past the limit, groups are added up per topic in `reader="other"` with no
 name, so the sum over a topic stays exact. The room is this metric's own, apart from
 `MALACHI_RETENTION_METRICS_MAX_GROUPS`, and a group gives its place back once it has no commit or its topic is gone.
