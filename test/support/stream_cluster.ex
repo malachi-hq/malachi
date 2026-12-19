@@ -29,7 +29,8 @@ defmodule Malachi.Test.StreamCluster do
   Starts three peers, each running a replication server and a broker over one replicated control plane
   (replication factor 2 unless `:replication_factor` says otherwise, every peer counting all three as live),
   with segments that ask to roll once they hold three records like `Record.new("r00", key: "k")`, and creates the topic `"events"` with a 4-bit
-  keyspace. Must run in the test process: the peers are stopped and their directories removed when the
+  keyspace. `:broker` names the brokers as a node of the application does (`Malachi.LogBroker`), for a test of what
+  reads them by that name; the functions below use `broker/0`. Must run in the test process: the peers are stopped and their directories removed when the
   test exits. Returns the nodes, the replication servers' references (in the nodes' order) and the
   topic's root range.
   """
@@ -39,6 +40,7 @@ defmodule Malachi.Test.StreamCluster do
     ExUnit.Callbacks.on_exit(fn -> Enum.each(peers, &RaPeers.stop/1) end)
     nodes = Enum.map(peers, & &1.node)
     refs = Enum.map(nodes, &{@repl, &1})
+    broker = Keyword.get(opts, :broker, @broker)
     cluster = :"stream_mn_#{System.unique_integer([:positive])}"
 
     for node <- nodes do
@@ -57,7 +59,7 @@ defmodule Malachi.Test.StreamCluster do
     end
 
     for node <- nodes do
-      opts = [
+      broker_opts = [
         brokers: refs,
         replication_factor: Keyword.get(opts, :replication_factor, 2),
         metadata_cluster: cluster,
@@ -72,13 +74,24 @@ defmodule Malachi.Test.StreamCluster do
           node,
           GenServer,
           :start,
-          [BrokerServer, {Path.join(directory(node), "broker"), opts}, [name: @broker]],
+          [BrokerServer, {Path.join(directory(node), "broker"), broker_opts}, [name: broker]],
           30_000
         )
     end
 
-    {:ok, root} = BrokerServer.create_topic({@broker, hd(nodes)}, "events", 4)
+    {:ok, root} = BrokerServer.create_topic({broker, hd(nodes)}, "events", 4)
     %{nodes: nodes, refs: refs, root: root}
+  end
+
+  @doc """
+  Starts, unlinked, what answers the console's reads on this node (`Malachi.Application.console_read_children/0`),
+  as every node of the application runs it.
+  """
+  @spec start_console_reads() :: :ok
+  def start_console_reads do
+    {:ok, pid} = Supervisor.start_link(Malachi.Application.console_read_children(), strategy: :one_for_one)
+    Process.unlink(pid)
+    :ok
   end
 
   defp directory(node), do: Path.join(System.tmp_dir!(), "stream_mn_#{node}")
