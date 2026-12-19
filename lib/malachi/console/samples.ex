@@ -62,7 +62,7 @@ defmodule Malachi.Console.Samples do
 
   @doc """
   What `read` finds of how old the first record `group` has not read of `topic` is
-  (`Malachi.Consumer.Lag.first_unread_times/5`). It reads stored records, in the read turns record searches take,
+  (`Malachi.Consumer.Lag.of_group/5`). It reads stored records, in the read turns record searches take,
   so it is taken once in ten seconds for a group however many ask, and bounded at `timeout_ms`.
   """
   @spec group_times(Metadata.group(), Metadata.topic_name(), (-> {:ok, term()}), pos_integer()) :: result()
