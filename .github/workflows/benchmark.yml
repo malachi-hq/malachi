@@ -108,13 +108,13 @@ on:
         type: string
         default: '7'
       record_scan_ab:
-        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref. About an hour.'
-        type: boolean
-        default: false
-      record_scan_ab_cases:
-        description: 'The cases of the record search A/B to run, by name (empty runs them all; group_lag is the consumer group lag worker)'
-        type: string
-        default: ''
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them.'
+        type: choice
+        options:
+          - 'no'
+          - all
+          - group_lag
+        default: 'no'
       verbatim_replication_ab:
         description: 'Verbatim replication against baseline_ref: RF 3 produce in four arms, and a timed backfill. Two to three hours.'
         type: boolean
@@ -584,7 +584,7 @@ jobs:
   # baseline. Its own job, so no other work shares the runner; the runner's temp dir is ext4 on a real disk.
   record-scan-ab:
     name: Record search cost, searching against not
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab != 'no' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -616,7 +616,7 @@ jobs:
 
       - name: Run the record search A/B
         env:
-          AB_CASES: ${{ inputs.record_scan_ab_cases }}
+          AB_CASES: ${{ inputs.record_scan_ab == 'group_lag' && 'group_lag open' || '' }}
         run: |
           mv record-scan-baseline "$RUNNER_TEMP/baseline"
           benchmark/record_scan_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/record-scan-ab"
