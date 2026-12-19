@@ -206,6 +206,7 @@ Two ready-made stacks live in the repository, and both go further than the snipp
 
 ```bash
 docker compose up -d
+deploy/prometheus/create-token.sh   # once: gives Prometheus the credential it scrapes with
 ```
 
 A broker plus **Jaeger** and **Prometheus**, so the thing you just started is one you can watch:
@@ -224,18 +225,22 @@ sampler dropping every span is what makes `Tracer.with_span` free on the produce
 `MALACHI_TRACING_ENABLED=true` and samples everything, which is right for watching a trickle and wrong
 for a busy node (use `MALACHI_TRACING_SAMPLE_RATIO` there).
 
-The metrics side needs one moving part that is worth understanding before you copy it. `/metrics`
-requires an authenticated user and a Malachi session expires, so a token pasted into a scrape config
-works right up until it does not. A small `metrics-token` sidecar logs in and rewrites the file
-Prometheus reads through `credentials_file`, which Prometheus re-reads on every scrape. It shares
-Prometheus's network namespace on purpose: sessions are bound to the IP that created them
-(`MALACHI_SESSION_IP_BINDING`), so the token has to be minted from the address that will use it.
+The metrics side needs that second command because `/metrics` takes a credential. The script creates a
+read-only [API token](guides/authentication.md#api-tokens) inside the node and writes it to a volume only
+Prometheus mounts, which reads it through `credentials_file`. **Until it has run, the Malachi target is down**
+on http://localhost:9090/targets. Token and volume outlive restarts, so it is needed again only after
+`down -v`; running it again replaces the token, and Prometheus picks the new one up on its next scrape.
+
+An earlier release did this with a `metrics-token` sidecar that held the admin password and logged in again
+every half hour. The script removes its container if it is still running; until it has, that sidecar keeps
+overwriting the file.
 
 ### Durable cluster, observable
 
 ```bash
 . scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"   # a cookie and TLS certificates for this cluster
 docker compose -f docker-compose.cluster-durable.yml up -d
+deploy/prometheus/create-token.sh --cluster   # once, in the same shell
 ```
 
 The nodes refuse a committed cookie and plaintext distribution (#385), so `cluster_dist_setup` exports a random
@@ -258,9 +263,9 @@ resolves (`MALACHI_ADVERTISED_HOST`, and `MALACHI_ADVERTISED_PORT` for a port pu
 number). Every write is quorum-replicated across all three. Prometheus scrapes all three,
 because most Malachi series are per-node facts (BEAM memory, connections, the integrity scrub's
 progress over *that* node's disk) and scraping one would report a third of the cluster while looking
-complete. It uses one scrape job per node, each with its own token: users, ACLs and lockouts are
-replicated across the cluster through the auth `ra` group, but **sessions are not**, so a session
-minted on node 1 is rejected by node 2.
+complete. One API token serves the three, since tokens are replicated with the users, and the three targets
+share one job: `job` is `malachi` on each and `node` tells them apart. Releases that scraped with sessions had
+one job per node (`malachi1` to `malachi3`), so a saved query that selects by `job` there selects by `node` now.
 
 Both stacks ship with placeholder credentials in a public file, with `MALACHI_REQUIRE_TLS=false`, and
 with Jaeger and Prometheus carrying no authentication of their own. Every port they publish is bound

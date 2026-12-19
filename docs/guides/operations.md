@@ -892,7 +892,11 @@ cannot move a purged topic to a vnode below 9. Version **11** adds the legal hol
 36 and 37 are refused the same way, and a vnode split cannot move a held topic to a vnode below 11. Version
 **13** adds the arc a vnode cedes in a split (`cede_arc`): until the cluster reaches 13 a split still completes,
 with a warning in the log, but a position commit or a new topic sent by a node that does not have the new ring
-yet may be acknowledged and lost, so finalize the upgrade before resharding. Each time, the machines
+yet may be acknowledged and lost, so finalize the upgrade before resharding. Version **16** adds the
+[API tokens](authentication.md#api-tokens) to the user store (`put_api_token`, `revoke_api_token`): until the
+cluster reaches 16, creating one is refused the same way, so a compose stack being upgraded runs
+`deploy/prometheus/create-token.sh` after the last node, and finalizing it gives up rolling back below the release
+that introduced them. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 

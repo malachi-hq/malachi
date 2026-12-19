@@ -163,9 +163,10 @@ A role change takes effect on the user's **next request** on each node, as soon 
 the user store has applied it: the session only proves who the user is, and the role is read on each
 request from the replica on the node that received it. That read is eventually consistent. A follower
 behind the leader answers with the old role for the replication lag, and a node cut off from the leader by
-a partition keeps the old role, and still accepts logins under it, until it rejoins. An open `/stream`
-connection was authorized when it opened, so a role taken away reaches it when it reconnects or its
-session expires. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
+a partition keeps the old role, and still accepts logins under it, until it rejoins. An open stream
+(`/stream`, `/api/v1/stream`) that a session opened was authorized then and is not checked again, so a role
+taken away, or a session that expired, reaches it when it reconnects. One opened with an
+[API token](#api-tokens) is checked again every 10 seconds. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
 rather than falling back to the session.
 
 Which route needs which role is one table, `Malachi.Console.Access.routes/0`, read by both HTTP endpoints. A
@@ -185,8 +186,7 @@ This is a deliberate break, announced here and in the release notes:
 - An account with `admin` keeps everything, unchanged.
 - An account with only `produce` and/or `consume` **loses** dashboard reads (`/metrics`, `/topic`,
   `/rate_limits`), which it only had as a side effect. Give it `viewer` if it needs them. A Prometheus
-  scraper that logs in with such an account needs `viewer` (the scraper in `deploy/prometheus` uses
-  `admin`).
+  scraper that logs in with such an account needs `viewer`, or, better, an [API token](#api-tokens).
 - `MALACHI_DASHBOARD_REQUIRE_ADMIN` is gone: `/` and `/stream` take `viewer`, like every other read.
 - Every HTTP error, on the dashboard as on the console, is now `application/problem+json` with `type` as a
   translation key; the old `{"s": "err", "reason": ...}` body is gone. A failed login and an invalid or
@@ -214,6 +214,78 @@ a hijack attempt. If your clients sit behind NAT or a proxy whose address rotate
 an empty list, meaning **nothing** is trusted and binding applies to every session.
 
 Expired sessions are reaped lazily, on the next use of the token, not by a background sweeper.
+
+A session is for a person: one hour, one node, one address. A machine that reads over HTTP wants an API token.
+
+## API tokens
+
+An API token is a read-only credential for a machine: a Prometheus scraper, a CI job, an agent. It is sent
+like a session's, as `Authorization: Bearer <token>`, on the dashboard and the console ports. Unlike a
+session it is known to every node, survives restarts, is bound to no address, and lives until it expires or is
+revoked.
+
+```bash
+mix malachi.user token create ops prometheus                # never expires
+mix malachi.user token create ops nightly-ci --expires 90d  # 30m, 12h, 90d; at most 3650d
+mix malachi.user token list                                 # owner, name, digest, dates; never the token
+mix malachi.user token revoke ops nightly-ci
+```
+
+`create` prints the token once. Only its SHA-256 is stored, so it cannot be read again: lose it and you make
+another. It looks like `mlc_` followed by 43 characters, a shape secret scanners can be taught. Prefer an
+expiry for anything outside your own infrastructure. The image ships no `mix`: there, call the same function
+through the release, which answers `{:ok, %{secret: ..., digest: ...}}`:
+
+```bash
+bin/malachi rpc 'IO.inspect(Malachi.Auth.create_api_token("ops", "prometheus", nil, "your name"))'
+```
+
+### What a token can do
+
+It reads what a [`viewer`](#console-roles) reads, whoever owns it, and changes nothing: a token of an `admin`
+is refused sessions, lockouts, users and every mutation with a 403. It is not a login either, and the binary
+protocol does not take it. Its owner must hold a console role, and the role is read on each request: take the
+role away and the owner's tokens stop working (403), give it back and they work again. **Changing the owner's
+password does not revoke them.** Deleting the owner does, for good.
+
+| the token is | answer |
+|---|---|
+| unknown or revoked | 401 `errors.auth.token_invalid` |
+| expired | 401 `errors.auth.token_expired` |
+| good, but the route takes more than `viewer`, or the owner has no role | 403 `errors.auth.missing_role` |
+| over its rate limit | 429 |
+
+### Rotating and revoking
+
+A user may hold several tokens, so rotating one interrupts nothing: create a second under another name, switch
+the client to it, revoke the first.
+
+A revocation is effective on each node as soon as its replica has applied it, normally at once, and an open
+stream ends within 10 seconds. **A node cut off from the rest of the cluster keeps admitting a revoked token
+until it rejoins**, because it reads its own copy. Only an expiry bounds that: each node checks it against its
+own clock.
+
+### Limits and audit
+
+Each token has a budget of its own on each node, `MALACHI_API_TOKEN_RATE_LIMIT` (300 requests per
+`MALACHI_API_TOKEN_RATE_WINDOW_MS`, 60 seconds; `0` turns it off), so a busy scraper spends nobody else's. A
+token that does not validate spends the login budget of its address instead. See
+[Rate limiting](../RATE_LIMITING.md).
+
+Creating and revoking are audited as `api_token_created` and `api_token_revoked`, the refused ones included,
+and a request made with a token names it. The audit log, `token list` and `/rate_limits` name a token by the
+same digest; none of them holds the token or the hash it is looked up by.
+
+### Send it over TLS
+
+Whoever holds a token is its reader, for as long as it lives. The dashboard and the console serve plain HTTP, so
+outside a private network put a proxy that terminates TLS in front of them.
+
+### Upgrading to API tokens
+
+Tokens are stored at machine version 16. While the cluster is still rolling, or
+`MALACHI_RA_MACHINE_VERSION` pins it below 16, creating one is refused with the same "finish the rolling
+upgrade" message as a role; everything else keeps working.
 
 ## Next
 
