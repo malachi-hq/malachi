@@ -1,10 +1,10 @@
 {
   "meta": {
-    "timestamp": "2026-12-18T10:34:44Z",
+    "timestamp": "2026-12-19T10:10:05Z",
     "command": "scripts/docker-upgrade-chaos.sh",
-    "git_ref": "29552414",
-    "git_ref_date": "2026-12-17T11:02:45Z",
-    "malachi_version": "0.29.2",
+    "git_ref": "815fc5ec",
+    "git_ref_date": "2026-12-18T20:26:29Z",
+    "malachi_version": "0.29.3",
     "hardware": {
       "cpu": "x86_64",
       "cores": 4,
@@ -25,14 +25,14 @@
     "p3: node 3 started on OLD after the flip must refuse its data directory"
   ],
   "invariants": {
-    "acked_writes": 77319,
-    "post_chaos_records_per_s": 14933
+    "acked_writes": 78404,
+    "post_chaos_records_per_s": 19620
   },
   "failures": [],
   "evidence_dir": null,
   "details": {
     "old_ref": "v0.29.1",
-    "old_rule": "the newest release whose code differs from this tree, which is release v0.29.2's",
+    "old_rule": "the newest release whose code differs from this tree, which is release v0.29.3's",
     "old_sha": "f933d112ad7b759098bc78e5a33f4a4a79e3768c",
     "old_version": "0.29.1",
     "old_machine_version": 12,
@@ -45,9 +45,9 @@
     "new_patch": null,
     "negative_control": false,
     "acked_writes_by_phase": {
-      "phase1": 21995,
-      "phase2": 16366,
-      "phase3": 38958
+      "phase1": 22139,
+      "phase2": 16462,
+      "phase3": 39803
     },
     "vnodes": 4,
     "vnode_rule": "sharded: v0.29.1 resumes its vnode members after a restart",
