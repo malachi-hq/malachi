@@ -978,6 +978,45 @@ defmodule Malachi.BrokerTest do
     end
   end
 
+  describe "range_ends/2" do
+    defp committed(broker, range_id) do
+      {broker, :ok} = Broker.commit_offset(broker, "g", "events", %{range_id => {0, 0}}, 0)
+      broker
+    end
+
+    test "is the durable end of each range led here, once a group committed on the topic", %{store: store} do
+      {broker, root_id} = broker_with_topic()
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("a", "k1"), record("b", "k2")])
+      assert Broker.range_ends(broker, fn :primary -> true end) == %{}
+
+      broker = committed(broker, root_id)
+      assert Broker.range_ends(broker, fn :primary -> true end) == %{root_id => Broker.durable_end(broker, root_id)}
+      assert Broker.range_ends(broker, fn :primary -> false end) == %{}
+
+      # with the segment sealed and none opened after it, the control plane already says where the range ends
+      rolled = seal_active(broker, store, root_id)
+      assert Broker.range_ends(rolled, fn :primary -> true end) == %{}
+      {reopened, {:ok, _placements}} = produce(rolled, store, "events", [record("c", "k1")])
+      # what is not durable yet is nobody's to read
+      assert Broker.range_ends(reopened, fn :primary -> true end) == %{root_id => 2}
+      durable = Broker.mark_durable(reopened, %{root_id => {3, 2}})
+      assert Broker.range_ends(durable, fn :primary -> true end) == %{root_id => 3}
+    end
+
+    test "is unknown while a recovery has yet to learn it", %{store: store} do
+      {broker, root_id} = broker_with_topic()
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("a", "k1"), record("b", "k2")])
+      restarted = %{committed(broker, root_id) | offsets: %{}, segment_seq: %{}, durable: %{}}
+
+      unrecovered = Broker.seed_unrecovered_range(restarted, root_id, 1)
+      assert Broker.range_ends(unrecovered, fn :primary -> true end) == %{root_id => :unknown}
+
+      waiting = restarted |> Broker.seed_range_state(root_id, 2, 1) |> Broker.await_horizon(root_id, 2)
+      assert Broker.range_ends(waiting, fn :primary -> true end) == %{root_id => :unknown}
+      assert waiting |> Broker.seed_durable(root_id, 2) |> Broker.range_ends(fn _ -> true end) == %{root_id => 2}
+    end
+  end
+
   describe "ranges whose end a recovery could not learn (#273)" do
     test "an unrecovered range refuses read_consume until a seed learns its end", %{store: store} do
       {broker, root_id} = broker_with_topic()

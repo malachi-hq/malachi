@@ -76,7 +76,6 @@ defmodule Malachi.Console.GroupsViewTest do
                "source_index" => 0,
                "source_offset" => 120,
                "cursor" => Base.url_encode64(Position.encode({"orders", 1}, {0, 120}), padding: false),
-               "time_lag_ms" => nil,
                "behind" => nil,
                "headroom" => nil
              },
@@ -86,7 +85,6 @@ defmodule Malachi.Console.GroupsViewTest do
                "source_index" => nil,
                "source_offset" => nil,
                "cursor" => nil,
-               "time_lag_ms" => nil,
                "behind" => nil,
                "headroom" => nil
              }
@@ -143,7 +141,7 @@ defmodule Malachi.Console.GroupsViewTest do
     assert [%{"member" => "{:pid, 1}", "ranges" => ["r0"]}] = GroupsView.render_detail(odd, %{}, 0)["members"]
   end
 
-  describe "standings/3" do
+  describe "standings/4" do
     @root {"orders", 0}
     @left {"orders", 1}
 
@@ -171,18 +169,25 @@ defmodule Malachi.Console.GroupsViewTest do
 
     defp standing(metadata, positions, fates \\ %{}) do
       group = %{topic: "orders", positions: positions}
-      GroupsView.standings(group, metadata, fates)
+      GroupsView.standings(group, metadata, fates, %{records: %{}, times: %{}})
     end
+
+    defp sealed_behind(bytes),
+      do: %{
+        records: :unknown,
+        sealed_bytes: bytes,
+        first_unread_at: nil,
+        headroom: %{state: :reserved, reason: nil}
+      }
 
     test "counts what the range's own reader has left, its ancestors' part included" do
       metadata = orders([{@root, 0}, {@left, 0}, {@left, 10}, {{"orders", 2}, 0}], split: true)
-      reserved = %{state: :reserved, reason: nil}
 
       # the sibling's segment is not this reader's, and a range with no commit has no standing
-      assert standing(metadata, %{@left => {0, 5}}) == %{@left => %{behind: 250, headroom: reserved}}
-      assert standing(metadata, %{@left => {1, 5}}) == %{@left => %{behind: 150, headroom: reserved}}
-      assert standing(metadata, %{@left => {1, 20}}) == %{@left => %{behind: 0, headroom: reserved}}
-      assert standing(metadata, %{@left => :start}) == %{@left => %{behind: 300, headroom: reserved}}
+      assert standing(metadata, %{@left => {0, 5}}) == %{@left => sealed_behind(250)}
+      assert standing(metadata, %{@left => {1, 5}}) == %{@left => sealed_behind(150)}
+      assert standing(metadata, %{@left => {1, 20}}) == %{@left => sealed_behind(0)}
+      assert standing(metadata, %{@left => :start}) == %{@left => sealed_behind(300)}
     end
 
     test "is the worst of what a sweep would do with its unread segments" do
@@ -203,7 +208,10 @@ defmodule Malachi.Console.GroupsViewTest do
       assert standing(swept, %{@root => {0, 10}})[@root].headroom == %{state: :reserved, reason: nil}
 
       purged = orders([{@root, 0}, {@root, 10}], logical_start: %{@root => 5})
-      assert %{behind: 150, headroom: %{state: :lost, reason: :purged}} = standing(purged, %{@root => {0, 4}})[@root]
+
+      assert %{sealed_bytes: 150, headroom: %{state: :lost, reason: :purged}} =
+               standing(purged, %{@root => {0, 4}})[@root]
+
       assert standing(purged, %{@root => {0, 5}})[@root].headroom.state == :reserved
     end
 
@@ -215,11 +223,20 @@ defmodule Malachi.Console.GroupsViewTest do
     test "cannot tell a range with no segment left from one the group finished, until another opens" do
       reserved = %{state: :reserved, reason: nil}
       emptied = orders([])
-      for at <- [5, 100], do: assert(standing(emptied, %{@root => {0, at}})[@root] == %{behind: 0, headroom: reserved})
+      for at <- [5, 100], do: assert(standing(emptied, %{@root => {0, at}})[@root] == sealed_behind(0))
 
       opened = apply!(emptied, {:register_segment, @root, "next", [:b1], 100})
       assert standing(opened, %{@root => {0, 5}})[@root].headroom == %{state: :lost, reason: :expired}
       assert standing(opened, %{@root => {0, 100}})[@root].headroom == reserved
+    end
+
+    test "carries the group's lag, and has no headroom when the policies could not be read" do
+      group = %{topic: "orders", positions: %{@root => {0, 4}}}
+      lag = %{records: %{@root => %{count: 9, estimate: false}}, times: %{@root => 500}}
+
+      assert GroupsView.standings(group, orders([{@root, 0}]), nil, lag) == %{
+               @root => %{records: %{count: 9, estimate: false}, sealed_bytes: 60, first_unread_at: 500, headroom: nil}
+             }
     end
 
     test "leaves out a position in a range the topic no longer has" do
@@ -237,13 +254,42 @@ defmodule Malachi.Console.GroupsViewTest do
       last_commit_at: 900
     }
 
-    standings = %{{"orders", 1} => %{behind: 70, headroom: %{state: :extended, reason: :pin}}}
+    standing = %{
+      records: %{count: 6, estimate: true},
+      sealed_bytes: 70,
+      first_unread_at: 400,
+      headroom: %{state: :extended, reason: :pin}
+    }
+
+    standings = %{{"orders", 1} => standing}
     detail = GroupsView.render_detail(group, standings, 1_000)
     assert detail["last_commit_age_ms"] == 100
     assert [first, second] = detail["positions"]
-    assert first["behind"] == %{"sealed_bytes" => 70, "estimate" => true}
+
+    assert first["behind"] == %{
+             "records" => %{"count" => 6, "estimate" => true},
+             "sealed_bytes" => %{"count" => 70, "estimate" => true}
+           }
+
     assert first["headroom"] == %{"state" => "extended", "reason" => "pin"}
-    assert %{"behind" => nil, "headroom" => nil, "time_lag_ms" => nil} = second
+    assert %{"behind" => nil, "headroom" => nil} = second
+    for position <- detail["positions"], do: refute(is_map_key(position, "time_lag_ms"))
+
+    # asked for, it is how long ago the first unread record was produced
+    lags = fn standing, now_ms ->
+      for position <- GroupsView.render_detail(group, %{{"orders", 1} => standing}, now_ms, true)["positions"],
+          do: Map.fetch!(position, "time_lag_ms")
+    end
+
+    assert lags.(standing, 1_000) == [600, nil]
+    assert lags.(standing, 300) == [0, nil]
+    assert lags.(%{standing | records: :unknown}, 1_000) == [600, nil]
+    assert lags.(%{standing | records: %{count: 0, estimate: false}}, 1_000) == [nil, nil]
+    assert lags.(%{standing | first_unread_at: nil}, 1_000) == [nil, nil]
+
+    unknown = %{standing | records: :unknown, headroom: nil}
+    assert [first, _] = GroupsView.render_detail(group, %{{"orders", 1} => unknown}, 1_000)["positions"]
+    assert %{"behind" => %{"records" => nil, "sealed_bytes" => %{"count" => 70}}, "headroom" => nil} = first
 
     # a clock behind the leader's is not a negative age
     assert GroupsView.render_detail(group, standings, 800)["last_commit_age_ms"] == 0

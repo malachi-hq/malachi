@@ -22,6 +22,10 @@ defmodule Malachi.Console.Sampler do
   carries the time its sample was taken, which the API returns as `sampled_at`, so a client can tell how
   old what it shows is.
 
+  A sample is kept for as long as the node runs, which suits a key that names a part of the node. A key that
+  names something clients create and delete (a consumer group) is read with `:expire_ms`, and its row goes once
+  nobody has read it again for that long.
+
   Like NorthGuard's Conductor, which answers its clients' metadata reads from its own cache, the console
   reads a copy rather than the processes that own the state.
   """
@@ -45,7 +49,8 @@ defmodule Malachi.Console.Sampler do
   read may take (#{@default_timeout_ms} ms by default), `:interval_ms`, in place of the configured one, and
   `:current?`, a function of a sample's value that says whether it still answers the caller's question (a
   value built from inputs the caller has since replaced does not): a sample it rejects is old, however young,
-  and is read again on the same terms as any old sample, the failure latch included.
+  and is read again on the same terms as any old sample, the failure latch included. `:expire_ms` is how long
+  after it was last read the row of `key` is kept (for good by default).
   """
   @spec fetch(term(), (-> {:ok, term()} | {:error, term()}), keyword()) :: {:ok, sample()} | {:error, :unavailable}
   def fetch(key, read, opts \\ []) when is_function(read, 0) do
@@ -99,7 +104,7 @@ defmodule Malachi.Console.Sampler do
     timeout = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
 
     # the sampler answers after the read's own bound, so the call waits a little longer than it
-    case GenServer.call(__MODULE__, {:refresh, key, read, timeout}, timeout + 1_000) do
+    case GenServer.call(__MODULE__, {:refresh, key, read, timeout, opts[:expire_ms]}, timeout + 1_000) do
       :ok -> current(key, false)
       :failed -> current(key, true)
     end
@@ -115,10 +120,10 @@ defmodule Malachi.Console.Sampler do
   end
 
   # A key's row: its last sample as `{value, sampled_at}` (nil before the first read that worked), and when
-  # a read last failed (nil once one works again).
+  # a read last failed (nil once one works again). The row's last field is when it may be dropped (nil for never).
   defp lookup(key) do
     case :ets.lookup(@table, key) do
-      [{^key, sample, failed_at}] -> {sample, failed_at}
+      [{^key, sample, failed_at, _expires_at}] -> {sample, failed_at}
       [] -> nil
     end
   rescue
@@ -135,7 +140,7 @@ defmodule Malachi.Console.Sampler do
   end
 
   @impl true
-  def handle_call({:refresh, key, read, timeout}, from, state) do
+  def handle_call({:refresh, key, read, timeout, expire_ms}, from, state) do
     case Map.fetch(state.inflight, key) do
       {:ok, %{waiters: waiters} = inflight} ->
         {:noreply, put_in(state.inflight[key], %{inflight | waiters: [from | waiters]})}
@@ -143,7 +148,7 @@ defmodule Malachi.Console.Sampler do
       :error ->
         task = Task.Supervisor.async_nolink(Malachi.Console.SamplerTasks, fn -> run(read) end)
         timer = Process.send_after(self(), {:overrun, task.ref}, timeout)
-        {:noreply, put_in(state.inflight[key], %{task: task, timer: timer, waiters: [from]})}
+        {:noreply, put_in(state.inflight[key], %{task: task, timer: timer, waiters: [from], expire_ms: expire_ms})}
     end
   end
 
@@ -157,18 +162,18 @@ defmodule Malachi.Console.Sampler do
     Process.demonitor(ref, [:flush])
 
     case result do
-      {:ok, value} -> finish(state, ref, fn key -> :ets.insert(@table, {key, {value, now()}, nil}) end, :ok)
-      _failed -> finish(state, ref, &failed/1, :failed)
+      {:ok, value} -> finish(state, ref, &store(&1, {value, now()}, nil, &2), :ok)
+      _failed -> finish(state, ref, &failed/2, :failed)
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state), do: finish(state, ref, &failed/1, :failed)
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state), do: finish(state, ref, &failed/2, :failed)
 
   def handle_info({:overrun, ref}, state) do
     case find(state, ref) do
       {_key, %{task: task}} ->
         Task.shutdown(task, :brutal_kill)
-        finish(state, ref, &failed/1, :failed)
+        finish(state, ref, &failed/2, :failed)
 
       nil ->
         {:noreply, state}
@@ -177,9 +182,9 @@ defmodule Malachi.Console.Sampler do
 
   defp finish(state, ref, store, reply) do
     case find(state, ref) do
-      {key, %{timer: timer, waiters: waiters}} ->
+      {key, %{timer: timer, waiters: waiters, expire_ms: expire_ms}} ->
         Process.cancel_timer(timer)
-        store.(key)
+        store.(key, expire_ms)
         Enum.each(waiters, &GenServer.reply(&1, reply))
         {:noreply, %{state | inflight: Map.delete(state.inflight, key)}}
 
@@ -188,15 +193,24 @@ defmodule Malachi.Console.Sampler do
     end
   end
 
+  defp store(key, sample, failed_at, nil), do: :ets.insert(@table, {key, sample, failed_at, nil})
+
+  # Storing a row that expires is what drops the ones that have: such rows only pile up by being stored.
+  defp store(key, sample, failed_at, expire_ms) do
+    now = now()
+    :ets.insert(@table, {key, sample, failed_at, now + expire_ms})
+    :ets.select_delete(@table, [{{:_, :_, :_, :"$1"}, [{:is_integer, :"$1"}, {:<, :"$1", now}], [true]}])
+  end
+
   # A failed read keeps the last sample and remembers when it failed.
-  defp failed(key) do
+  defp failed(key, expire_ms) do
     sample =
       case :ets.lookup(@table, key) do
-        [{^key, sample, _failed_at}] -> sample
+        [{^key, sample, _failed_at, _expires_at}] -> sample
         [] -> nil
       end
 
-    :ets.insert(@table, {key, sample, now()})
+    store(key, sample, now(), expire_ms)
   end
 
   defp find(state, ref), do: Enum.find(state.inflight, fn {_key, %{task: task}} -> task.ref == ref end)

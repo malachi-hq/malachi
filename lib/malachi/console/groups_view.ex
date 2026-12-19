@@ -17,8 +17,9 @@ defmodule Malachi.Console.GroupsView do
   offset within the range), never as a number to subtract, and as the cursor of the record there, which the
   record routes open and a record search starts at (`Malachi.Console.Records`). A group that is caught up
   sits past the last record, where the record route answers 404. What it would be subtracted for is served beside it,
-  computed here (`standings/3`): the sealed bytes `behind`, and the `headroom` before retention removes
-  what the range's reader has still to read:
+  computed here (`standings/4`): how far `behind` the range's reader is, in records (the active segment
+  included, `Malachi.Consumer.Lag`) and in sealed bytes, and the `headroom` before retention removes what it has
+  still to read:
 
     * `reserved` - no retention rule reaches it yet, or there is nothing sealed to read;
     * `extended` - a rule does, and something keeps it: the pin for the consumer groups the topic's policy
@@ -32,13 +33,22 @@ defmodule Malachi.Console.GroupsView do
   `reserved` and nothing behind. Its own range shows `lost` once the next segment opens there; an ancestor never
   gets another, so a loss in one that emptied is never shown. A purge is told apart from the range's logical
   start, so it shows as `lost` with no segment left too. The active
-  segment counts in neither, since its size is not known until it seals. The time lag is not served
-  (`null`): it takes the timestamp of the oldest unread record, which the control plane does not hold (a GAP in
-  section 6.5).
+  segment counts in neither the bytes nor the headroom, since its size is not known until it seals.
+
+  The records are `null` while the node that leads the range did not say where it ends, and an estimate when some
+  of them are in a range that split, whose records the range shares with its siblings
+  (`Malachi.Retention.ConsumerMarks.unread_records/3`). A range the group has not committed in since a split has no
+  row: the row of the range that split keeps what is left there until the group commits in a range after it.
+
+  `time_lag_ms` is there only when it was asked for, since it takes a read of stored records: how long ago, by the
+  producer's clock, the first unread record was produced. It is `null` when there is none (zero records behind),
+  and also when it could not be read in time. Whoever may see the group sees it, although the record routes
+  take the editor role and leave an audit event: it is a time, and never a key or a value.
   """
 
   alias Malachi.Cluster.Retention
   alias Malachi.Console.Fanout
+  alias Malachi.Consumer.Lag
   alias Malachi.Metadata
   alias Malachi.Position
   alias Malachi.RangeHistory
@@ -54,8 +64,16 @@ defmodule Malachi.Console.GroupsView do
           reason: :pin | :legal_hold | :expired | :purged | nil
         }
 
-  @typedoc "How far behind a range's reader is, in sealed bytes, and its headroom."
-  @type standing :: %{behind: non_neg_integer(), headroom: headroom()}
+  @typedoc """
+  How far behind a range's reader is, in records and in sealed bytes, when the first record it has not read was
+  produced (epoch ms, `nil` when that was not read), and its headroom (`nil` when no policies say what it is).
+  """
+  @type standing :: %{
+          records: ConsumerMarks.records() | :unknown,
+          sealed_bytes: non_neg_integer(),
+          first_unread_at: integer() | nil,
+          headroom: headroom() | nil
+        }
 
   @typedoc "What the retention sweep would do with the segments its rules pick (`Malachi.Cluster.Retention.fates/6`)."
   @type fates :: %{Metadata.segment_id() => Retention.fate()}
@@ -86,11 +104,12 @@ defmodule Malachi.Console.GroupsView do
   end
 
   @doc """
-  The `t:standing/0` of each range `group` (a row of `groups/1`) committed a position in, from the metadata and
-  the `fates` of the topic's segments. A range the topic no longer has gets none.
+  The `t:standing/0` of each range `group` (a row of `groups/1`) committed a position in, from the metadata, the
+  `fates` of the topic's segments (`nil` when the policies they come from could not be read) and the group's `lag`.
+  A range the topic no longer has gets none.
   """
-  @spec standings(map(), Metadata.t(), fates()) :: %{Metadata.range_id() => standing()}
-  def standings(%{topic: topic, positions: positions}, metadata, fates) do
+  @spec standings(map(), Metadata.t(), fates() | nil, Lag.group_lag()) :: %{Metadata.range_id() => standing()}
+  def standings(%{topic: topic, positions: positions}, metadata, fates, lag) do
     ranges = Metadata.ranges_of_topic(metadata, topic)
     segments = Map.new(ranges, &{&1.id, Metadata.segments_of_range(metadata, &1.id)})
     sealed = Map.new(segments, fn {id, all} -> {id, Enum.filter(all, &(&1.state == :sealed))} end)
@@ -102,8 +121,14 @@ defmodule Malachi.Console.GroupsView do
     for range <- ranges, is_map_key(positions, range.id), into: %{} do
       marks = ConsumerMarks.marks(%{view | readers: [range]}, positions, :lineage)
       unread = ConsumerMarks.unread(view, marks)
-      headroom = lost(range, marks, view.starts, firsts) || headroom(unread, fates)
-      {range.id, %{behind: ConsumerMarks.total_bytes(unread), headroom: headroom}}
+
+      {range.id,
+       %{
+         records: Map.get(lag.records, range.id, :unknown),
+         sealed_bytes: ConsumerMarks.total_bytes(unread),
+         first_unread_at: Map.get(lag.times, range.id),
+         headroom: fates && (lost(range, marks, view.starts, firsts) || headroom(unread, fates))
+       }}
     end
   end
 
@@ -162,10 +187,11 @@ defmodule Malachi.Console.GroupsView do
   @doc """
   A group in full at `now_ms`: how long ago it last committed on any range (`null` if it never did, or only
   before that was recorded), its members and their ranges, and the committed position of each range with its
-  entry of `standings` (`standings/3`; `null` for a range without one).
+  entry of `standings` (`standings/4`; `null` for a range without one). `time_lag?` says whether the time lag was
+  asked for, and so whether the positions carry it.
   """
-  @spec render_detail(map(), %{Metadata.range_id() => standing()}, non_neg_integer()) :: map()
-  def render_detail(%{coordinator: coordinator, positions: positions} = group, standings, now_ms) do
+  @spec render_detail(map(), %{Metadata.range_id() => standing()}, non_neg_integer(), boolean()) :: map()
+  def render_detail(%{coordinator: coordinator, positions: positions} = group, standings, now_ms, time_lag? \\ false) do
     group
     |> render_summary()
     |> Map.merge(%{
@@ -175,7 +201,12 @@ defmodule Malachi.Console.GroupsView do
       "positions" =>
         positions
         |> Enum.map(fn {{_topic, range} = range_id, position} ->
-          Map.merge(render_position(range_id, range, position), render_standing(Map.get(standings, range_id)))
+          standing = Map.get(standings, range_id)
+
+          range_id
+          |> render_position(range, position)
+          |> Map.merge(render_standing(standing))
+          |> Map.merge(if(time_lag?, do: %{"time_lag_ms" => time_lag_ms(standing, now_ms)}, else: %{}))
         end)
         |> Enum.sort_by(& &1["range"])
     })
@@ -203,15 +234,27 @@ defmodule Malachi.Console.GroupsView do
     Map.put(decoded, "range", range)
   end
 
-  defp render_standing(nil), do: %{"time_lag_ms" => nil, "behind" => nil, "headroom" => nil}
+  defp render_standing(nil), do: %{"behind" => nil, "headroom" => nil}
 
-  defp render_standing(%{behind: bytes, headroom: %{state: state, reason: reason}}) do
+  defp render_standing(%{records: records, sealed_bytes: bytes, headroom: headroom}) do
     %{
-      "time_lag_ms" => nil,
-      "behind" => %{"sealed_bytes" => bytes, "estimate" => true},
-      "headroom" => %{"state" => Atom.to_string(state), "reason" => reason && Atom.to_string(reason)}
+      "behind" => %{
+        "records" => if(records != :unknown, do: %{"count" => records.count, "estimate" => records.estimate}),
+        # the control plane holds no size per record, so a segment read in part counts in proportion
+        "sealed_bytes" => %{"count" => bytes, "estimate" => true}
+      },
+      "headroom" =>
+        headroom &&
+          %{"state" => Atom.to_string(headroom.state), "reason" => headroom.reason && Atom.to_string(headroom.reason)}
     }
   end
+
+  # The time was read a few seconds ago at most, and the group may have caught up since.
+  defp time_lag_ms(%{first_unread_at: at, records: records}, now_ms) when is_integer(at) do
+    if not match?(%{count: 0}, records), do: max(0, now_ms - at)
+  end
+
+  defp time_lag_ms(_none_or_not_read, _now_ms), do: nil
 
   defp range_seq({_topic, seq}) when is_integer(seq), do: seq
   defp range_seq(other), do: to_text(other)

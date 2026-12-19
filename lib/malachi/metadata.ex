@@ -1155,6 +1155,70 @@ defmodule Malachi.Metadata do
     end
   end
 
+  @typedoc """
+  What measuring the lag of a topic's consumer groups takes (`Malachi.Consumer.Lag`): the topic's ranges with
+  their sealed segments as spans, the active segment of each range that has one (where it starts and the broker
+  that leads it, `nil` for a segment with no replica), and where each group that committed stopped (`last_positions/3`).
+  """
+  @type lag_view :: %{
+          topic: topic_name(),
+          ranges: [range_meta()],
+          sealed: %{range_id() => [sealed_span()]},
+          active: %{range_id() => {non_neg_integer(), broker() | nil}},
+          groups: [{group(), offsets()}]
+        }
+
+  @doc """
+  The `t:lag_view/0` of every topic a consumer group committed on, in no particular order. A group is in it once it
+  has a position there, so one that joined and never committed is not.
+  """
+  @spec lag_views(t()) :: [lag_view()]
+  def lag_views(%__MODULE__{} = state) do
+    for {topic, groups} <- committed_groups(state), is_map_key(state.topics, topic) do
+      Map.put(lag_view(state, topic), :groups, for(group <- groups, do: {group, last_positions(state, group, topic)}))
+    end
+  end
+
+  @doc "The `t:lag_view/0` of one topic, with no group in it."
+  @spec lag_view(t(), topic_name()) :: lag_view()
+  def lag_view(%__MODULE__{} = state, topic) do
+    ranges = ranges_of_topic(state, topic)
+
+    active =
+      for %{id: id} <- ranges, %{state: :active} = segment <- segments_of_range(state, id), into: %{} do
+        {id, {segment.start_offset, List.first(segment.replica_set)}}
+      end
+
+    %{
+      topic: topic,
+      ranges: ranges,
+      sealed: Map.new(ranges, &{&1.id, sealed_spans(state, &1.id)}),
+      active: active,
+      groups: []
+    }
+  end
+
+  # A fence keeps what a group had committed in ranges that split since (`left_at`), so a group whose every
+  # position went with a split is still one that committed.
+  defp committed_groups(state) do
+    committed = for {key, offsets} <- state.committed_offsets, offsets != %{}, do: key
+    left = for {key, %{left_at: left}} <- state.group_fences, left != %{}, do: key
+
+    (committed ++ left)
+    |> Enum.uniq()
+    |> Enum.group_by(&elem(&1, 1), &elem(&1, 0))
+  end
+
+  @doc "The topics some consumer group has committed on."
+  @spec committed_topics(t()) :: [topic_name()]
+  def committed_topics(%__MODULE__{} = state), do: state |> committed_groups() |> Map.keys()
+
+  @typedoc """
+  A sealed segment as a tuple, to keep a copy of many small: its start offset, its length, its size on disk
+  (`stored_bytes/1`) and the stretches its seal declared lost.
+  """
+  @type sealed_span :: {non_neg_integer(), non_neg_integer(), non_neg_integer(), Holes.t()}
+
   defp sealed_spans(state, range_id) do
     for %{state: :sealed} = segment <- segments_of_range(state, range_id),
         do: {segment.start_offset, segment.length, stored_bytes(segment), lost(segment)}

@@ -216,6 +216,22 @@ defmodule Malachi.BrokerServer do
   def backlog_views(server, groups_by_policy), do: GenServer.call(server, {:backlog_views, groups_by_policy})
 
   @doc """
+  What measuring the lag of every consumer group that committed takes (`Malachi.Metadata.lag_views/1`), as this
+  node's view of the control plane has it.
+  """
+  @spec lag_views(GenServer.server(), timeout()) :: [Malachi.Metadata.lag_view()]
+  def lag_views(server, timeout \\ 5_000), do: GenServer.call(server, :lag_views, timeout)
+
+  @doc """
+  Where each range this node leads ends for its readers, for the topics some consumer group committed on
+  (`Malachi.Broker.range_ends/2`). A range that is not in it is led elsewhere, or is one this node knows nothing of.
+  """
+  @spec range_ends(GenServer.server(), timeout()) :: %{
+          Malachi.Metadata.range_id() => non_neg_integer() | :unknown
+        }
+  def range_ends(server, timeout \\ 5_000), do: GenServer.call(server, :range_ends, timeout)
+
+  @doc """
   Those of `groups` that have neither joined nor committed on `topic` (`Malachi.Broker.unknown_groups/3`), as
   this node's view of the control plane has it, or `{:error, :metadata_unavailable}` while this node has not
   yet heard from the topic's vnode.
@@ -789,6 +805,10 @@ defmodule Malachi.BrokerServer do
 
     {:reply, views, state}
   end
+
+  def handle_call(:lag_views, _from, state), do: {:reply, Broker.lag_views(state.broker), state}
+
+  def handle_call(:range_ends, _from, state), do: {:reply, Broker.range_ends(state.broker, &local_ref?/1), state}
 
   def handle_call({:topics_bound_to, name}, _from, state) do
     {:reply, Broker.topics_bound_to(state.broker, name), state}

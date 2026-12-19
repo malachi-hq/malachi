@@ -80,9 +80,114 @@ defmodule Malachi.Console.ApiGroupsTest do
 
     assert %{status: 200, json: detail} = get("/api/v1/groups/api-group?topic=#{topic}", token)
     assert is_integer(detail["last_commit_age_ms"])
-    assert [%{"range" => 0, "time_lag_ms" => nil} = position] = detail["positions"]
-    assert position["behind"] == %{"sealed_bytes" => 0, "estimate" => true}
+    assert [%{"range" => 0} = position] = detail["positions"]
+    refute is_map_key(position, "time_lag_ms")
+
+    assert position["behind"] == %{
+             "records" => %{"count" => 0, "estimate" => false},
+             "sealed_bytes" => %{"count" => 0, "estimate" => true}
+           }
+
     assert position["headroom"] == %{"state" => "reserved", "reason" => nil}
+  end
+
+  describe "a group part of the way through a range's active segment" do
+    setup ctx do
+      {:ok, _placements} =
+        BrokerServer.produce(
+          Malachi.LogBroker,
+          ctx.topic,
+          for(i <- 0..99, do: %{Record.new("v#{i}", key: "k#{i}") | timestamp: 1_000 + i})
+        )
+
+      commit(ctx.topic, {0, 40})
+    end
+
+    defp commit(topic, position) do
+      :ok =
+        BrokerServer.commit_offset(Malachi.LogBroker, "api-group", topic, %{{topic, 0} => position}, committing(topic))
+
+      Sampler.clear()
+    end
+
+    defp only_position(ctx, query \\ "") do
+      assert %{status: 200, json: %{"positions" => [position]} = detail} =
+               get("/api/v1/groups/api-group?topic=#{ctx.topic}" <> query, ctx.token)
+
+      {position, detail}
+    end
+
+    # Answers the reads of this node as `:erpc` would, but for `function`, which `failing` stands in for.
+    defp with_failing(function, failing) do
+      rpc = fn
+        _node, _module, ^function, _args, _timeout -> failing.()
+        node, module, other, args, timeout -> :erpc.call(node, module, other, args, timeout)
+      end
+
+      Application.put_env(:malachi, :console_fanout, rpc: rpc)
+      on_exit(fn -> Application.delete_env(:malachi, :console_fanout) end)
+    end
+
+    test "has the rest of its records behind, exactly, and no bytes of a segment that did not seal", ctx do
+      assert {%{"behind" => behind}, detail} = only_position(ctx)
+      assert behind["records"] == %{"count" => 60, "estimate" => false}
+      assert behind["sealed_bytes"] == %{"count" => 0, "estimate" => true}
+      assert %{"unanswered_nodes" => [], "unsupported_nodes" => []} = detail
+    end
+
+    test "its time lag is the age of the first record it has not read, read only when asked for", ctx do
+      before = System.system_time(:millisecond)
+      assert {%{"time_lag_ms" => lag}, _detail} = only_position(ctx, "&time_lag=true")
+      assert lag in (before - 1_040)..(System.system_time(:millisecond) - 1_040)
+
+      commit(ctx.topic, {0, 100})
+      assert {%{"time_lag_ms" => nil, "behind" => behind}, _detail} = only_position(ctx, "&time_lag=true")
+      assert behind["records"]["count"] == 0
+
+      with_failing(:first_unread_times, fn -> flunk("nothing asked for the time lag") end)
+      for query <- ["", "&time_lag=false"], do: refute(is_map_key(elem(only_position(ctx, query), 0), "time_lag_ms"))
+      assert %{status: 400} = get("/api/v1/groups/api-group?topic=#{ctx.topic}&time_lag=yes", ctx.token)
+    end
+
+    test "a time that could not be read is null, with the records still counted", ctx do
+      with_failing(:first_unread_times, fn -> exit({:erpc, :timeout}) end)
+      assert {%{"time_lag_ms" => nil, "behind" => behind}, detail} = only_position(ctx, "&time_lag=true")
+      assert behind["records"]["count"] == 60
+      assert detail["unanswered_nodes"] == [Atom.to_string(node())]
+    end
+
+    test "where the leader does not answer the records are null, and the node is named", ctx do
+      me = Atom.to_string(node())
+      with_failing(:range_ends, fn -> exit({:erpc, :noconnection}) end)
+
+      assert {%{"behind" => %{"records" => nil, "sealed_bytes" => %{"count" => 0}}, "headroom" => %{}},
+              %{"unanswered_nodes" => [^me]}} = only_position(ctx)
+
+      with_failing(:range_ends, fn ->
+        :erlang.error({:exception, :undef, [{Malachi.Console.Reads, :range_ends, [[]], []}]})
+      end)
+
+      assert {%{"behind" => %{"records" => nil}}, %{"unanswered_nodes" => [], "unsupported_nodes" => [^me]}} =
+               only_position(ctx)
+    end
+
+    test "after a split it is behind in the range that split, until it commits in a child", ctx do
+      {:ok, {_topic, left}, _right} = BrokerServer.split_range(Malachi.LogBroker, {ctx.topic, 0})
+      Sampler.clear()
+      assert {%{"range" => 0, "behind" => behind}, _detail} = only_position(ctx, "&time_lag=true")
+      assert behind["records"] == %{"count" => 60, "estimate" => false}
+
+      # the child's reader is still in the records of the range that split, which its sibling shares
+      {:ok, %{generation: generation}} =
+        GroupCoordinator.join_group(Malachi.LogGroupCoordinator, "api-group", ctx.topic, "member-1")
+
+      positions = %{{ctx.topic, left} => {0, 50}}
+      :ok = BrokerServer.commit_offset(Malachi.LogBroker, "api-group", ctx.topic, positions, generation)
+      Sampler.clear()
+      assert {%{"range" => ^left} = position, _detail} = only_position(ctx, "&time_lag=true")
+      assert position["behind"]["records"] == %{"count" => 50, "estimate" => true}
+      assert is_integer(position["time_lag_ms"])
+    end
   end
 
   describe "under a policy" do
@@ -114,14 +219,15 @@ defmodule Malachi.Console.ApiGroupsTest do
 
     test "a segment only the pin keeps shows as extended", ctx do
       assert %{"headroom" => %{"state" => "extended", "reason" => "pin"}, "behind" => behind} = position(ctx)
-      assert behind["sealed_bytes"] > 0
+      assert behind["sealed_bytes"]["count"] > 0
+      assert behind["records"] == %{"count" => 1, "estimate" => false}
     end
 
-    test "with the policy store not answering, the position is served without a standing", ctx do
+    test "with the policy store not answering, how far behind it is is still served, without a headroom", ctx do
       server_id = {Malachi.LogPolicies, node()}
       :ok = :ra.stop_server(:default, server_id)
       on_exit(fn -> :ra.restart_server(:default, server_id) end)
-      assert %{"range" => 0, "behind" => nil, "headroom" => nil} = position(ctx)
+      assert %{"range" => 0, "behind" => %{"records" => %{"count" => 1}}, "headroom" => nil} = position(ctx)
     end
   end
 
