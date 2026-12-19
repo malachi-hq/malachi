@@ -131,22 +131,14 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
-  # Fetches a dashboard token and keeps the file Prometheus authenticates with fresh. /metrics needs an
-  # authenticated user and a session expires after an hour, so the alternative to this sidecar was a
-  # scrape config that quietly stops working after one. See deploy/prometheus/refresh-token.sh.
-  # Everything shared with the cluster stack lives in the extended file, including the two comments
-  # explaining why this runs as root and why it shares Prometheus's network namespace.
+  # Writes the scrape token Prometheus reads, once, when deploy/prometheus/create-token.sh runs it. It is
+  # not started with the stack; the extended file says why it runs as root.
   metrics-token:
     extends:
       file: deploy/prometheus/metrics-token.yml
       service: metrics-token
-    environment:
-      - MALACHI_TARGETS=malachi=http://malachi:4041
     volumes:
       - malachi-metrics-token:/token
-    depends_on:
-      malachi:
-        condition: service_healthy
 
   prometheus:
     image: prom/prometheus:v2.54.1
@@ -159,7 +151,7 @@ services:
       - --storage.tsdb.path=/prometheus
     volumes:
       - ./deploy/prometheus/single-node.yml:/etc/prometheus/prometheus.yml:ro
-      # Read-only: this container consumes the token, the sidecar above is the only writer.
+      # Read-only: this container consumes the token, metrics-token above is the only writer.
       - malachi-metrics-token:/etc/prometheus/token:ro
       - malachi-prometheus:/prometheus
     depends_on:
@@ -171,7 +163,7 @@ services:
 volumes:
   # Persists the broker's log segments and ra state (credentials, ACLs, lockouts) across restarts.
   malachi-data:
-  # The scrape token, written by the sidecar and read by Prometheus. A volume rather than a bind mount
+  # The scrape token, written by create-token.sh and read by Prometheus. A volume rather than a bind mount
   # so it never lands in the working tree, where a credential has no business being.
   malachi-metrics-token:
   malachi-prometheus:

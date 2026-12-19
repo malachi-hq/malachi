@@ -8,6 +8,7 @@
 # anything you want to keep, which is why this is a separate file rather than a flag on that one.
 #
 #   docker compose -f docker-compose.cluster-durable.yml up -d
+#   deploy/prometheus/create-token.sh --cluster   # once, so Prometheus may scrape the nodes
 #
 # Then: the dashboard on 4041 (node 1), traces at http://localhost:16686, metrics at
 # http://localhost:9090. Restart the whole thing and the data is still there.
@@ -146,25 +147,14 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
-  # One token PER NODE. Users, ACLs and lockouts are replicated through the auth `ra` group, but
-  # sessions are not: they live in a node-local ETS table, so a session minted on node 1 answers
-  # `invalid_session` on node 2 and the scrape 403s. Three logins, three token files, three scrape
-  # jobs in deploy/prometheus/cluster.yml.
-  # One token per node, which is a requirement rather than a flourish: sessions are node-local while
-  # users and ACLs replicate, so a token minted on node 1 is rejected by node 2. The shared definition
-  # and the reasoning behind the rest of its settings are in the extended file.
+  # Writes the scrape token Prometheus reads, once, when `deploy/prometheus/create-token.sh --cluster` runs it.
+  # One token for the three nodes: API tokens are replicated with the users, so each node knows it.
   metrics-token:
     extends:
       file: deploy/prometheus/metrics-token.yml
       service: metrics-token
-    container_name: malachi-durable-metrics-token
-    environment:
-      - MALACHI_TARGETS=malachi1=http://malachi1:4041,malachi2=http://malachi2:4041,malachi3=http://malachi3:4041
     volumes:
       - malachi-durable-token:/token
-    depends_on:
-      malachi1:
-        condition: service_healthy
 
   prometheus:
     image: prom/prometheus:v2.54.1

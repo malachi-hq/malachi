@@ -12,6 +12,13 @@ defmodule DemoScriptTest do
   printf '%s\n' "$*" >> "$STUB_DIR/docker"
   case "$*" in
     *" up "*) [ -f "$STUB_DIR/up.fail" ] && exit 1 ;;
+    # deploy/prometheus/create-token.sh, run for real against this stub.
+    *create_api_token*)
+      [ -f "$STUB_DIR/token.fail" ] && { echo "refused: :no_console_role"; exit 0; }
+      echo "mlc_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      ;;
+    *list_api_tokens*) echo "revoked: 0" ;;
+    *" run "*) printf '%s project=%s\n' "$(cat)" "$COMPOSE_PROJECT_NAME" > "$STUB_DIR/written" ;;
   esac
   exit 0
   """
@@ -93,10 +100,15 @@ defmodule DemoScriptTest do
     answers(ctx)
     {out, 0} = run(ctx)
 
-    assert [up, down] = lines(ctx, "docker")
+    calls = lines(ctx, "docker")
+    [up, down] = [hd(calls), List.last(calls)]
     prefix = "compose -p malachi-373-demo -f docker-compose.yml"
-    assert up == "#{prefix} up -d --wait malachi jaeger metrics-token prometheus"
+    assert up == "#{prefix} up -d --wait malachi jaeger prometheus"
     assert down == "#{prefix} down -v --remove-orphans"
+
+    # Prometheus gets its token in this demo's own project, and it is not shown on a screen being recorded.
+    assert lines(ctx, "written") == ["mlc_" <> String.duplicate("A", 43) <> " project=malachi-373-demo"]
+    refute out =~ "mlc_"
 
     # On this machine, against the published port the node advertises, each as its own user.
     assert [produce, consume] = lines(ctx, "node")
@@ -132,7 +144,12 @@ defmodule DemoScriptTest do
   test "never names the development stack's project, so its volumes are safe", ctx do
     answers(ctx)
     run(ctx, [], [{"COMPOSE_PROJECT_NAME", nil}])
-    assert Enum.all?(lines(ctx, "docker"), &String.starts_with?(&1, "compose -p malachi-demo "))
+
+    named = for "compose -p " <> rest <- lines(ctx, "docker"), do: rest |> String.split() |> hd()
+    assert Enum.uniq(named) == ["malachi-demo"]
+    # The token script takes the project from its environment instead.
+    assert [written] = lines(ctx, "written")
+    assert written =~ "project=malachi-demo"
   end
 
   test "a stack that does not become healthy, or a failed produce, stops the demo and still removes the stack",
@@ -147,6 +164,15 @@ defmodule DemoScriptTest do
     {out, 1} = run(ctx)
     assert out =~ "demo: the produce failed"
     refute Enum.any?(lines(ctx, "node"), &(&1 =~ "consumer.js"))
+    assert List.last(lines(ctx, "docker")) =~ " down -v"
+  end
+
+  test "a Prometheus left without a token stops the demo before it waits for a metric", ctx do
+    File.write!(Path.join(ctx.root, "token.fail"), "")
+    {out, 1} = run(ctx)
+    assert out =~ "refused: :no_console_role"
+    assert out =~ "demo: Prometheus got no token to scrape with"
+    assert lines(ctx, "node") == []
     assert List.last(lines(ctx, "docker")) =~ " down -v"
   end
 
