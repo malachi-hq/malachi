@@ -10,6 +10,8 @@ defmodule Malachi.Console.ApiClusterTest do
   alias Malachi.Console.Sampler
   alias Malachi.Console.Samples
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.AppChildren
+  alias Malachi.Test.RingFixtures
 
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
@@ -66,37 +68,44 @@ defmodule Malachi.Console.ApiClusterTest do
     end
   end
 
-  test "the vnodes are paged in token order, or there are none to page without a ring", %{token: token} do
-    walk = fn walk, query, acc ->
-      assert %{status: 200, json: body} = get("/api/v1/ring/vnodes?" <> query, token)
-      acc = acc ++ body["vnodes"]
+  # Every vnode of the listing, walked one page at a time, and the last page's body.
+  defp walk_vnodes(token, query \\ "page_size=1", acc \\ []) do
+    assert %{status: 200, json: body} = get("/api/v1/ring/vnodes?" <> query, token)
+    acc = acc ++ body["vnodes"]
 
-      case body["next_page_token"] do
-        "" -> {acc, body}
-        next -> walk.(walk, "page_size=1&page_token=" <> next, acc)
-      end
+    case body["next_page_token"] do
+      "" -> {acc, body}
+      next -> walk_vnodes(token, "page_size=1&page_token=" <> next, acc)
     end
+  end
 
-    {vnodes, last} = walk.(walk, "page_size=1", [])
-    assert last["complete"] == true
-    assert Enum.map(vnodes, & &1["token"]) == vnodes |> Enum.map(& &1["token"]) |> Enum.sort()
-    assert last["total"] == %{"count" => length(vnodes), "relation" => "eq"}
+  test "the vnodes of a sharded ring are paged in token order, each with its seed and its mark", %{token: token} do
+    # registered first so it runs last: the ring this test seeded must not stay sampled
+    on_exit(fn -> Sampler.clear() end)
+    AppChildren.borrow_ring()
 
-    if sharded?() do
-      # a ring member with no topology recorded yet has no vnodes either
-      assert last["control_plane"] == "sharded"
+    AppChildren.start_ring!(
+      RingFixtures.topology([{:vn_late, 600, [:b@h]}, {:vn_early, 100, [:a@h, :b@h]}], formed: [:vn_late])
+    )
 
-      assert Enum.all?(
-               vnodes,
-               &match?(%{"vnode" => _, "seed_nodes" => [_ | _], "formed" => formed} when is_boolean(formed), &1)
-             )
+    Sampler.clear()
 
-      # `nodes` stays, deprecated, as the same seed
-      assert Enum.all?(vnodes, &(&1["nodes"] == &1["seed_nodes"]))
-    else
-      assert %{"control_plane" => "unsharded", "ring" => nil} = last
-      assert vnodes == []
-    end
+    {vnodes, last} = walk_vnodes(token)
+
+    # compared whole, so a key added to or left in an entry fails here
+    assert vnodes == [
+             %{"token" => 100, "vnode" => "vn_early", "seed_nodes" => ["a@h", "b@h"], "formed" => false},
+             %{"token" => 600, "vnode" => "vn_late", "seed_nodes" => ["b@h"], "formed" => true}
+           ]
+
+    assert %{"control_plane" => "sharded", "complete" => true} = last
+    assert last["total"] == %{"count" => 2, "relation" => "eq"}
+  end
+
+  test "there are no vnodes to page on an unsharded control plane", %{token: token} do
+    assert {[], last} = walk_vnodes(token)
+    assert %{"control_plane" => "unsharded", "ring" => nil, "complete" => true} = last
+    assert last["total"] == %{"count" => 0, "relation" => "eq"}
 
     # a token of this listing past the last token resumes after it, and finds nothing
     past = "v1.vnodes.0." <> Base.url_encode64("#{Integer.pow(2, 40)}", padding: false)
