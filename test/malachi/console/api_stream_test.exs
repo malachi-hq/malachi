@@ -5,10 +5,14 @@ defmodule Malachi.Console.ApiStreamTest do
   # async: false. The endpoint and its stream options are the node's.
   use ExUnit.Case, async: false
 
+  alias Malachi.Auth
+  alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Stream, as: ConsoleStream
+  alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.DashboardHelper
   alias Malachi.Test.HttpClient
 
   doctest Malachi.Console.Stream
@@ -265,5 +269,134 @@ defmodule Malachi.Console.ApiStreamTest do
     # the closed socket shows on the next write, the heartbeat at the latest
     next!(ctx, 1)
     wait_until(fn -> :sys.get_state(ctx.hub).subscribers == %{} end)
+  end
+
+  describe "opened with an API token" do
+    setup do
+      Application.put_env(:malachi, :api_token_recheck_ms, 100)
+      on_exit(fn -> Application.delete_env(:malachi, :api_token_recheck_ms) end)
+      %{secret: AccessHelper.api_token!("stream_viewer", "stream")}
+    end
+
+    defp read_to_end(socket, buffer) do
+      case :gen_tcp.recv(socket, 0, 5_000) do
+        {:ok, data} -> read_to_end(socket, buffer <> data)
+        {:error, reason} -> {reason, buffer}
+      end
+    end
+
+    # Reads all along rather than once at the end: a stream that was closed still has its last events to read, so
+    # only a reader that has caught up can tell.
+    defp assert_open_for(socket, ms, started \\ System.monotonic_time(:millisecond)) do
+      assert {:ok, _events} = :gen_tcp.recv(socket, 0, 5_000)
+      if System.monotonic_time(:millisecond) - started < ms, do: assert_open_for(socket, ms, started)
+    end
+
+    # The last chunk of a chunked body is empty: the response ended, rather than the connection breaking.
+    defp ended?(stream), do: await_end(stream.socket, stream.buffer)
+
+    defp await_end(socket, buffer) do
+      if String.ends_with?(buffer, "0\r\n\r\n") do
+        true
+      else
+        case :gen_tcp.recv(socket, 0, 5_000) do
+          {:ok, data} -> await_end(socket, buffer <> data)
+          {:error, _reason} -> false
+        end
+      end
+    end
+
+    test "it goes on across checks while the token lives, and ends once it is revoked", ctx do
+      stream = open(ctx.secret)
+      assert stream.status == 200
+      {_retry, stream} = next_block(stream)
+      {_snapshot, stream} = next_block(stream)
+
+      # Several checks pass, each one a heartbeat on a quiet stream, and events still arrive.
+      stream = Enum.reduce(1..4, stream, fn _check, stream -> stream |> next_block() |> elem(1) end)
+
+      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
+      assert ended?(stream)
+
+      # The connection outlives the stream and serves the next request, so the hub must have let go of it:
+      # otherwise every later event would pile up in a process that no longer reads them.
+      assert :sys.get_state(ctx.hub).subscribers == %{}
+      :ok = HttpClient.send_raw(stream.socket, HttpClient.encode("GET", "/api/v1/me", []))
+      assert {:ok, %{status: 401}, _rest} = HttpClient.recv(stream.socket)
+      assert open(ctx.secret).status == 401
+    end
+
+    test "it ends even when events never stop arriving", ctx do
+      stream = open(ctx.secret)
+      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
+      # Events for far longer than a check takes to come due, and closer together than a heartbeat.
+      busy = Task.async(fn -> for n <- 1..320, do: next!(ctx, n) && Process.sleep(25) end)
+      assert ended?(stream)
+      assert Task.yield(busy, 0) == nil, "the stream ended only once the events had stopped"
+      Task.shutdown(busy, :brutal_kill)
+    end
+
+    # Served in this process, so what the stream leaves in its mailbox can be seen: over a socket the
+    # connection process would throw it away unread.
+    test "it takes the events still queued for it along when it ends", ctx do
+      # The task below has until the first check to catch the stream, which a loaded machine can take a while to do.
+      Application.put_env(:malachi, :api_token_recheck_ms, 1_000)
+      {:ok, subject} = Access.resolve(ctx.secret, {127, 0, 0, 1}, "")
+      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
+      streaming = self()
+
+      queueing =
+        Task.async(fn ->
+          wait_until(fn -> Map.has_key?(:sys.get_state(ctx.hub).subscribers, streaming) end)
+          # Held past the check with events waiting, it writes one at most before it finds its access gone.
+          true = :erlang.suspend_process(streaming)
+          for n <- 1..5, do: next!(ctx, n)
+          Process.sleep(1_100)
+          queued = streaming |> Process.info(:message_queue_len) |> elem(1)
+          true = :erlang.resume_process(streaming)
+          queued
+        end)
+
+      conn =
+        ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), StreamAccess.watch(subject, :viewer),
+          hub: ctx.hub,
+          heartbeat_ms: 5_000
+        )
+
+      assert conn.halted
+      assert Task.await(queueing) >= 5
+      refute_received {:console_stream_event, _event}
+    end
+
+    test "a login session's stream is left open", ctx do
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      {_snapshot, stream} = next_block(stream)
+      :ok = Auth.set_role("stream_viewer", nil, "test")
+      for _beat <- 1..2, reduce: stream, do: (stream -> stream |> next_block() |> elem(1))
+      :gen_tcp.close(stream.socket)
+    end
+
+    test "the dashboard's /stream ends the same way, and not for a session", ctx do
+      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
+      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
+
+      [by_token, by_session] =
+        for credential <- [ctx.secret, ctx.token] do
+          {:ok, socket} = DashboardHelper.connect()
+          auth = [{"Authorization", "Bearer #{credential}"}]
+          :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
+          assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
+          socket
+        end
+
+      # Past several checks it is still open.
+      assert_open_for(by_token, 300)
+
+      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
+      assert {:closed, _rest} = read_to_end(by_token, "")
+      assert_open_for(by_session, 300)
+      :gen_tcp.close(by_session)
+    end
   end
 end

@@ -69,9 +69,10 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # introduced the batch storage format, 11 where `Malachi.Metadata` introduced the legal hold, 12
         # where `Malachi.Cluster.Policy` introduced `retention.max_records`, 13 where `Malachi.Metadata`
         # introduced the arc a vnode cedes in a split, 14 where `Malachi.Cluster.Policy` introduced the
-        # consumer group fields, and 15 where `Malachi.Metadata` introduced the seal that declares lost
-        # offsets; each time the others moved with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 15
+        # consumer group fields, 15 where `Malachi.Metadata` introduced the seal that declares lost offsets,
+        # and 16 where `Malachi.Auth.UserRegistry` introduced the API tokens; each time the others moved
+        # with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 16
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -338,7 +339,12 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       ),
       StreamData.tuple({StreamData.constant(:delete_user), user}),
       StreamData.tuple({StreamData.constant(:update_password), user, StreamData.constant("hash2")}),
-      StreamData.map(user, &{:import_users, [{&1, "hash", [:consume]}]})
+      StreamData.map(user, &{:import_users, [{&1, "hash", [:consume]}]}),
+      StreamData.map(
+        StreamData.tuple({user, StreamData.integer(0..3), StreamData.member_of([nil, 1_000])}),
+        fn {owner, seed, ttl} -> {:put_api_token, owner, "token", <<seed::256>>, ttl} end
+      ),
+      StreamData.map(user, &{:revoke_api_token, &1, "token"})
     ])
   end
 

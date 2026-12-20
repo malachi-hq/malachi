@@ -114,6 +114,29 @@ connection drops on restart anyway, making re-login cheap; and the only cross-no
 low-traffic dashboard. Sessions are otherwise hardened: 32 random bytes per token, IP binding on by
 default, expiry, and hijack detection (`Malachi.Auth.SessionManager`).
 
+### API tokens are replicated, hashed, and read-only
+
+A machine that reads over HTTP had only sessions, so the Prometheus stacks kept the admin password in a sidecar
+that logged in to every node again every half hour. An API token is a separate credential
+(`Malachi.Auth.ApiToken`): replicated, because it must work on every node and survive a restart; written only
+when created or revoked, so it has none of the churn that keeps sessions out of `ra`.
+
+- **At rest** it is the SHA-256 of 256 random bits. A slow password hash defends a guessable secret, and this
+  one is not; it would only make each scrape cost what a login costs.
+- **Its ceiling is `viewer`**, never above its owner's current role, and it carries no wire permission. There
+  is no scope per route: one route table decides, as for everyone else. Mutations need
+  more than `viewer`, so the table refuses them; `Malachi.Console.Access.read_only?/1` tells a handler the same
+  thing whatever its route requires.
+- **Each request reads the local replica**, as the role already did, so admitting a token needs no leader and no
+  quorum. The price is that a node cut off from the leader admits a revoked token until it rejoins.
+- **Expiry is optional and fixed at creation**, from the leader's clock; there is no renewal. Rotation is a
+  second token and a revocation. An expired token is refused, not removed: its record stays until it is revoked or
+  its owner is deleted, and nothing limits how many a user holds.
+
+Tokens join the user registry, a Raft group with a member on every node. That is already broader global
+state than NorthGuard keeps, the divergence the console roles below accepted; tokens add to it and touch no
+vnode, and nothing on the produce, consume or replication paths reads them.
+
 ### Runtime management on four surfaces
 
 User and ACL lifecycle is manageable at runtime, not only at boot, through four surfaces that share the
@@ -159,6 +182,8 @@ dashboard's `PUT /users/:u/role`, wire keys 22 (`set_role`) and 23 (`list_users_
   would remain in source. Requiring explicit provisioning for every user was rejected as too much
   onboarding friction; a generated admin is the middle path.
 - **For sessions:** replicating them was rejected for the churn and low-benefit reasons above.
+- **For machines reading over HTTP:** a longer session would still live on one node and die with it, and OIDC on
+  the HTTP side needs an identity provider a single node does not have. It remains possible beside API tokens.
 
 ## How others solve it
 

@@ -53,7 +53,8 @@ defmodule Malachi.Metrics.Prometheus do
         {[action: "subscribe"], system.rate_limiting.subscribe_blocked},
         # Login throttling has no series here: it is `malachi_dashboard_auth_total{outcome="blocked"}`, and a
         # second series for the same event would count it twice in a `sum by (action)`.
-        {[action: "dashboard_api"], system.rate_limiting.dashboard_api_blocked}
+        {[action: "dashboard_api"], system.rate_limiting.dashboard_api_blocked},
+        {[action: "api_token"], system.rate_limiting.api_token_blocked}
       ]),
       metric("malachi_connection_limit_blocked_total", :counter, "Connections blocked by limits", [
         {[], system.rate_limiting.connection_blocks}

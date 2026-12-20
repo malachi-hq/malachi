@@ -4,13 +4,14 @@ Rate limiting and connection control system for Malachi.
 
 ## Enforcement status
 
-All six actions are enforced:
+All seven actions are enforced:
 
 | action | keyed by | applied at | default |
 |---|---|---|---|
 | `:auth` | client IP | the TCP auth handshake | 10 per 60s |
-| `:dashboard_auth` | client IP | dashboard `POST /login` and `POST /token`, and dashboard tokens that do not validate | 10 per 60s |
+| `:dashboard_auth` | client IP | dashboard `POST /login` and `POST /token`, and dashboard sessions and API tokens that do not validate | 10 per 60s |
 | `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated dashboard request, `/stream` once when it opens | 300 per 60s (`0` turns it off) |
+| `:api_token` | API token (its digest) | every dashboard and console request made with an [API token](guides/authentication.md#api-tokens), a stream once when it opens | 300 per 60s (`0` turns it off) |
 | `:publish` | authenticated username | the records of a stream `append` | **off** (limit `0`) |
 | `:publish_bytes` | authenticated username | the inflated bytes of a stream `append` | **off** (limit `0`) |
 | `:subscribe` | authenticated username | an `open_consume` and a `fetch_range` (one token each) | **off** (limit `0`) |
@@ -106,9 +107,9 @@ others here; `docs/guides/operations.md` says what they do not bound.
 
 - **Token Bucket Algorithm**: Efficient, memory-optimized rate limiting
 - **Per-Action Limits**: Separate limits per action (`:auth`, `:dashboard_auth`, `:dashboard_api`,
-  `:publish`, `:subscribe`)
+  `:api_token`, `:publish`, `:subscribe`)
 - **Per-IP, per-session or per-user tracking**: the auth limits are keyed by IP, the dashboard API limit by
-  session, the publish/subscribe quotas by authenticated username (see Enforcement status)
+  session, the API token limit by token, the publish/subscribe quotas by authenticated username (see Enforcement status)
 - **Automatic Token Refill**: Time-based token replenishment
 - **Periodic Cleanup**: Automatic removal of expired buckets every 5 minutes
 - **Real-time Metrics**: Track blocked requests per action
@@ -145,6 +146,10 @@ MALACHI_DASHBOARD_AUTH_RATE_WINDOW_MS=60000 # Window duration (60 seconds)
 # Dashboard API rate limits, authenticated HTTP requests (per session) - ENFORCED
 MALACHI_DASHBOARD_API_RATE_LIMIT=300        # Max requests per window; 0 = no limit
 MALACHI_DASHBOARD_API_RATE_WINDOW_MS=60000  # Window duration (60 seconds)
+
+# API token rate limits, HTTP requests made with one (per token, per node) - ENFORCED
+MALACHI_API_TOKEN_RATE_LIMIT=300            # Max requests per window; 0 = no limit
+MALACHI_API_TOKEN_RATE_WINDOW_MS=60000      # Window duration (60 seconds)
 
 # Publish rate limits (per authenticated user, per node) - ENFORCED, OFF BY DEFAULT
 MALACHI_PUBLISH_RATE_LIMIT=0            # Max produced RECORDS per window; 0 = no limit (the default)
@@ -356,7 +361,10 @@ again.
    A session token is first checked without side effects: one that validates spends its session's
    `:dashboard_api` budget and never the address's; one that does not validate spends the address's
    `:dashboard_auth` budget **before** it is validated, so the expiry and hijack audit events that
-   validation writes are capped by the login budget
+   validation writes are capped by the login budget. An API token works the same way: a good one spends its own
+   `:api_token` budget, an unknown, revoked or expired one the address's `:dashboard_auth` budget.
+   While the node's user store cannot be read, every token spends its own and is answered 503, an invented one
+   included: a caller who sends a different one each time is not limited until the store is back
 4. **Publish/Subscribe** → RateLimiter charges the `:publish` and `:publish_bytes` quotas by authenticated
    username on a stream `append`, after the permission check, once its batch is inflated and decoded, and
    checks the `:subscribe` limit on an `open_consume` and a `fetch_range`, after the permission and routes
@@ -405,13 +413,13 @@ Returns JSON with rate limiting statistics:
 }
 ```
 
-`top_blocked` always carries the keys `auth`, `dashboard_auth`, `dashboard_api`, `publish`,
+`top_blocked` always carries the keys `auth`, `dashboard_auth`, `dashboard_api`, `api_token`, `publish`,
 `publish_bytes`, `subscribe`, `channel_publish` and `channel_subscribe`. `publish`, `publish_bytes` and
 `subscribe` fill once an operator configures those quotas, each with the users that quota refused. `channel_publish` and `channel_subscribe` are vestigial and stay empty, since
 nothing blocks on them.
 
-The `config` object lists the `auth`, `dashboard_auth`, `publish`, `publish_bytes`, `subscribe` and
-`dashboard_api` limits, read through the same
+The `config` object lists the `auth`, `dashboard_auth`, `publish`, `publish_bytes`, `subscribe`,
+`dashboard_api` and `api_token` limits, read through the same
 `RateLimiter.action_config/1` the enforcement path uses so the two can never disagree. An **unconfigured**
 action reports `null` for both fields, as `subscribe` does above, rather than a default nobody applies.
 
@@ -428,6 +436,7 @@ System metrics include rate limiting section:
       "publish_bytes_blocked": 0,
       "subscribe_blocked": 0,
       "dashboard_api_blocked": 0,
+      "api_token_blocked": 0,
       "connection_blocks": 45
     }
   }
@@ -451,6 +460,11 @@ session spent its budget. Each one is also audited as `dashboard_api_rate_limite
 session digest that `/rate_limits` lists under `top_blocked.dashboard_api`; the token itself is never
 stored. A session's blocked counter is reaped with its bucket, unlike the per-IP ones, which are kept as
 history.
+
+`rate_limiting.api_token_blocked` counts the requests refused because their API token spent its budget
+(`malachi_rate_limit_blocked_total{action="api_token"}`). They are audited the same way, with the token's
+digest, and its owner unless the node's user store could not be read, and `top_blocked.api_token` lists the
+digests `mix malachi.user token list` shows.
 
 ## Testing
 

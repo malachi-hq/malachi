@@ -53,7 +53,9 @@ defmodule Malachi.Cluster.MachineVersion do
   `backlog_max_bytes`) and `Malachi.Metadata` the delete that retires a topic's ids (`{:retire_topic, topic}`
   and `{:raise_floors, range_seq, group_epoch}`), and version 15 is where `Malachi.Metadata` introduced the
   seal that declares the offsets a single copy lost (`{:seal_segment, id, length, logical, stored, at, lost}`),
-  so each time the others moved with nothing but that no-op.
+  and version 16 is where `Malachi.Auth.UserRegistry` introduced the API tokens
+  (`{:put_api_token, owner, name, hash, ttl_ms}` and `{:revoke_api_token, owner, name}`), so each time the
+  others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -128,7 +130,9 @@ defmodule Malachi.Cluster.MachineVersion do
   # `{:raise_floors, range_seq, group_epoch}` in `Malachi.Metadata`, at the next version since 13 is released.
   # 15 introduces the seal that declares lost offsets in `Malachi.Metadata`: `{:seal_segment, id, length,
   # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
-  @code_version 15
+  # 16 introduces the API tokens in `Malachi.Auth.UserRegistry`: `{:put_api_token, owner, name, hash, ttl_ms}`
+  # and `{:revoke_api_token, owner, name}`. The name alphabet and the longest `ttl_ms` are frozen with them.
+  @code_version 16
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}

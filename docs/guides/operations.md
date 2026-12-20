@@ -88,8 +88,10 @@ curl -H 'Accept: text/plain' http://localhost:4041/metrics
 ```
 
 Without that header the same endpoint returns the JSON payload the dashboard uses. Either way it needs a
-session whose account holds the console `viewer` role or above (or the `admin` permission): a scraper
-logging in with a `produce` or `consume` account is refused with a 403.
+credential that may read as a console `viewer`: for a scraper, a read-only
+[API token](authentication.md#api-tokens), which every node accepts and which does not end with a session. A
+session works too, for as long as it lasts, if its account holds the `viewer` role or above (or the `admin`
+permission); one with only `produce` or `consume` is refused with a 403.
 
 Worth alerting on:
 
@@ -892,7 +894,11 @@ cannot move a purged topic to a vnode below 9. Version **11** adds the legal hol
 36 and 37 are refused the same way, and a vnode split cannot move a held topic to a vnode below 11. Version
 **13** adds the arc a vnode cedes in a split (`cede_arc`): until the cluster reaches 13 a split still completes,
 with a warning in the log, but a position commit or a new topic sent by a node that does not have the new ring
-yet may be acknowledged and lost, so finalize the upgrade before resharding. Each time, the machines
+yet may be acknowledged and lost, so finalize the upgrade before resharding. Version **16** adds the
+[API tokens](authentication.md#api-tokens) to the user store (`put_api_token`, `revoke_api_token`): until the
+cluster reaches 16, creating one is refused the same way, so a compose stack being upgraded runs
+`deploy/prometheus/create-token.sh` after the last node, and finalizing it gives up rolling back below the release
+that introduced them. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 

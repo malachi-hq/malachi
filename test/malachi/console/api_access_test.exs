@@ -194,4 +194,16 @@ defmodule Malachi.Console.ApiAccessTest do
 
     assert %{"ip" => "10.0.0.1", "locked_until" => "2026-10-11T12:00:00.000Z"} = AccessView.render_lockout(lockout)
   end
+
+  test "an admin's API token is read-only, and neither listing is open to it", _ctx do
+    token = AccessHelper.api_token!("sessions_admin")
+
+    for path <- ["/api/v1/sessions", "/api/v1/lockouts"] do
+      assert %{status: 403, json: %{"type" => "errors.auth.missing_role", "role" => "viewer"}} = get(path, token)
+    end
+
+    assert %{status: 200, json: me} = get("/api/v1/me", token)
+    assert %{"username" => "sessions_admin", "role" => "viewer", "permissions" => []} = me
+    assert me["capabilities"] == ["read_cluster"]
+  end
 end

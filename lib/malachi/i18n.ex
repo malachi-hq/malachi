@@ -251,6 +251,14 @@ defmodule Malachi.I18n do
       "pt_BR" => "Papel de console do usuário '%{username}' alterado para %{role}",
       "en_US" => "Console role of user '%{username}' set to %{role}"
     },
+    api_token_created: %{
+      "pt_BR" => "Token de API somente leitura '%{name}' criado para o usuário '%{username}'",
+      "en_US" => "Read-only API token '%{name}' created for user '%{username}'"
+    },
+    api_token_revoked: %{
+      "pt_BR" => "Token de API '%{name}' do usuário '%{username}' revogado",
+      "en_US" => "API token '%{name}' of user '%{username}' revoked"
+    },
     default_user_role_pending: %{
       "pt_BR" => "Usuário padrão '%{username}' não criado: ele tem papel de console e %{reason}",
       "en_US" => "Default user '%{username}' not created: it carries a console role and %{reason}"
@@ -1623,6 +1631,14 @@ defmodule Malachi.I18n do
     "errors.auth.session_invalid" => %{
       "pt_BR" => "Esta sessão não é mais válida. Entre novamente.",
       "en_US" => "This session is no longer valid. Sign in again."
+    },
+    "errors.auth.token_invalid" => %{
+      "pt_BR" => "Este token de API não é válido, ou foi revogado.",
+      "en_US" => "This API token is not valid, or was revoked."
+    },
+    "errors.auth.token_expired" => %{
+      "pt_BR" => "Este token de API expirou. Crie outro.",
+      "en_US" => "This API token has expired. Create another one."
     },
     "errors.auth.missing_role" => %{
       "pt_BR" => "Isto exige o papel %{required_role}.",

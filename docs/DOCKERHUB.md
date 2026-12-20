@@ -149,6 +149,7 @@ stack that wires them up for you:
 ```bash
 git clone https://github.com/malachi-hq/malachi.git && cd malachi
 docker compose up -d
+deploy/prometheus/create-token.sh   # once: gives Prometheus the credential it scrapes with
 ```
 
 That gives you the broker plus **Jaeger** on port 16686 and **Prometheus** on 9090. A single produce
@@ -161,6 +162,7 @@ For three nodes at replication factor 3 on durable volumes, with the same two:
 ```bash
 . scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"   # a cookie and TLS certificates for this cluster
 docker compose -f docker-compose.cluster-durable.yml up -d
+deploy/prometheus/create-token.sh --cluster   # once, in the same shell
 ```
 
 The nodes refuse a committed cookie and plaintext distribution between them, so the setup line exports a random
@@ -185,10 +187,18 @@ when you need it, and use `MALACHI_TRACING_SAMPLE_RATIO` on anything busy.
 ## Metrics
 
 `GET /metrics` on the dashboard port content-negotiates: ask for `text/plain` and you get the
-Prometheus text exposition, ask for anything else and you get the dashboard's JSON. It requires an
-authenticated user, and Malachi sessions expire, so a scraper needs a token that gets refreshed
-rather than one pasted into a config. The repository's compose stack includes a small sidecar that
-does exactly that, and it is the shortest working example to copy.
+Prometheus text exposition, ask for anything else and you get the dashboard's JSON. It requires a
+credential. For a scraper that is a read-only API token, which every node of a cluster accepts and which lives
+until it expires or is revoked:
+
+```bash
+docker exec malachi bin/malachi rpc \
+  'IO.inspect(Malachi.Auth.create_api_token("admin", "prometheus", nil, "your name"))'
+```
+
+The `secret` in the answer is shown once. Put it in a file and name that file in the scrape config's
+`authorization.credentials_file`. The repository's `deploy/prometheus/create-token.sh` does both for its compose
+stacks.
 
 ## Health
 

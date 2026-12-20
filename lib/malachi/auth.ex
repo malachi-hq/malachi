@@ -8,11 +8,13 @@ defmodule Malachi.Auth do
   alias Malachi.AdminCall
   alias Malachi.Auth.AclRegistry
   alias Malachi.Auth.AclStore
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
   alias Malachi.Auth.SessionManager
   alias Malachi.Auth.UserStore
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.Telemetry
 
@@ -190,8 +192,77 @@ defmodule Malachi.Auth do
     GenServer.call(__MODULE__, {:set_role, username, role, actor})
   end
 
+  @typedoc "A created API token: the secret, which exists only here, and the digest it is listed under."
+  @type created_api_token :: %{secret: ApiToken.secret(), digest: String.t()}
+
   @doc """
-  Removes a user.
+  Creates a read-only API token named `name` for `owner`, living `ttl_ms` (`nil` for a token that never
+  expires), on behalf of `actor`. Returns `{:ok, %{secret: secret, digest: digest}}`: the secret is made
+  here, in the caller's process, and only its hash goes any further, so this is the one time it can be read.
+
+  The token reads what a `:viewer` reads, and no more than `owner` may (`Malachi.Console.Access`), so an owner
+  without a console role is refused with `{:error, :no_console_role}`: it would be admitted nowhere. Also
+  `{:error, :user_not_found | :token_exists | :invalid_token}`, a version refusal on a cluster below machine
+  version 16, or `{:error, :persist_failed}`. `{:error, :timeout}` is ambiguous: the token may exist, with a
+  secret nobody has, so revoke the name before using it again.
+  """
+  @spec create_api_token(String.t(), String.t(), pos_integer() | nil, String.t()) ::
+          {:ok, created_api_token()} | {:error, term()}
+  def create_api_token(owner, name, ttl_ms, actor) do
+    {secret, hash} = ApiToken.generate()
+
+    with true <- AdminCall.name?(owner) and ApiToken.valid_name?(name) and ApiToken.valid_ttl?(ttl_ms),
+         {:role, :ok} <- {:role, console_role?(owner)},
+         :ok <- token_call({:create_api_token, owner, name, hash, ttl_ms, actor}) do
+      {:ok, %{secret: secret, digest: ApiToken.digest(hash)}}
+    else
+      false -> {:error, :invalid_token}
+      {:role, refusal} -> token_outcome(:api_token_created, refusal, owner, name, actor, token_metadata(hash, ttl_ms))
+      error -> error
+    end
+  end
+
+  # Read here, in the caller, and never in the server's loop: a replica that is alive but not answering holds
+  # its reader for ra's five seconds, which is as long as every caller queued behind the loop waits. A read
+  # that fails sent no command, so it is a plain failure and not the ambiguous `:timeout`.
+  defp console_role?(username) do
+    case UserStore.get_principal(username) do
+      {:ok, %{permissions: permissions, role: role}} ->
+        if Access.effective_role(permissions, role), do: :ok, else: {:error, :no_console_role}
+
+      {:error, :user_not_found} = error ->
+        error
+
+      {:error, _unreadable} ->
+        {:error, :persist_failed}
+    end
+  end
+
+  defp token_metadata(hash, ttl_ms), do: %{digest: ApiToken.digest(hash), ttl_ms: ttl_ms}
+
+  @doc """
+  Revokes `owner`'s API token `name` on behalf of `actor`. Each node stops admitting it once its replica has
+  applied the change. Returns `:ok`, `{:error, :token_not_found}`, or fails as `create_api_token/4` does.
+  """
+  @spec revoke_api_token(String.t(), String.t(), String.t()) :: :ok | {:error, term()}
+  def revoke_api_token(owner, name, actor), do: token_call({:revoke_api_token, owner, name, actor})
+
+  @doc "Lists the API tokens of every user, without secrets or hashes, from the local replica."
+  @spec list_api_tokens() :: {:ok, [map()]} | {:error, term()}
+  def list_api_tokens, do: UserStore.list_api_tokens()
+
+  # A caller queued behind other writes can give up before its own is answered. The write still happens, so
+  # that is the same ambiguous answer as a commit that timed out, and never an exit the operator has to read.
+  defp token_call(request) do
+    GenServer.call(__MODULE__, request)
+  catch
+    # The exit carries the request, and so the token's hash: only what it says about the write goes on.
+    :exit, {:noproc, _call} -> {:error, :persist_failed}
+    :exit, _reason -> {:error, :timeout}
+  end
+
+  @doc """
+  Removes a user, with their sessions, ACL grants and API tokens.
   """
   def remove_user(username) do
     GenServer.call(__MODULE__, {:remove_user, username})
@@ -313,6 +384,17 @@ defmodule Malachi.Auth do
   end
 
   @impl true
+  # A crash report prints the last message, and these carry passwords and token hashes: it keeps the request's
+  # name only.
+  def format_status(status) do
+    Map.replace_lazy(status, :message, fn
+      {:"$gen_call", from, request} when is_tuple(request) -> {:"$gen_call", from, elem(request, 0)}
+      request when is_tuple(request) -> elem(request, 0)
+      request -> request
+    end)
+  end
+
+  @impl true
   def handle_call({:add_user, username, password, permissions, role}, _from, state) do
     hash = hash_password(password)
 
@@ -358,6 +440,18 @@ defmodule Malachi.Auth do
   end
 
   @impl true
+  def handle_call({:create_api_token, owner, name, hash, ttl_ms, actor}, _from, state) do
+    result = UserStore.put_api_token(owner, name, hash, ttl_ms)
+    {:reply, token_outcome(:api_token_created, result, owner, name, actor, token_metadata(hash, ttl_ms)), state}
+  end
+
+  @impl true
+  def handle_call({:revoke_api_token, owner, name, actor}, _from, state) do
+    result = UserStore.revoke_api_token(owner, name)
+    {:reply, token_outcome(:api_token_revoked, result, owner, name, actor, %{}), state}
+  end
+
+  @impl true
   def handle_call({:remove_user, username}, _from, state) do
     case UserStore.delete_user(username) do
       :ok ->
@@ -390,6 +484,47 @@ defmodule Malachi.Auth do
         {:reply, {:error, :persist_failed}, state}
     end
   end
+
+  # Logs, audits and normalizes one API token write, whatever its outcome: in the loop, as set_role is, but for
+  # a creation `console_role?/1` refuses (no such owner, no role, or a replica that cannot say), which is audited
+  # in the caller because it never gets there.
+  defp token_outcome(event, result, owner, name, actor, metadata) do
+    result = token_failure(result)
+    if result == :ok, do: Logger.info(I18n.t(event, username: owner, name: name))
+
+    Malachi.AuditLog.log_event(
+      event,
+      %{username: actor},
+      Atom.to_string(event),
+      if(result == :ok, do: :success, else: :failure),
+      Map.merge(metadata, %{target: owner, name: name, result: inspect(result)})
+    )
+
+    result
+  end
+
+  @doc false
+  # What a token write answers with: its own refusals as they are, since each one tells the operator something
+  # different to do; a replica that is not running, where nothing was sent, as `store_failure/1`; and any other
+  # failure as `:timeout`, because a leader that went away after taking the command leaves it to the next one,
+  # which may still commit it. Public for the same reason.
+  @spec token_failure(:ok | {:error, term()}) :: :ok | {:error, term()}
+  def token_failure(:ok), do: :ok
+
+  def token_failure({:error, reason} = error)
+      when reason in [
+             :user_not_found,
+             :no_console_role,
+             :token_exists,
+             :token_not_found,
+             :invalid_token,
+             :persist_failed,
+             :timeout
+           ],
+      do: error
+
+  def token_failure({:error, reason} = error) when reason in [:noproc, :system_not_started], do: store_failure(error)
+  def token_failure(error), do: if(MachineVersion.refusal?(error), do: error, else: {:error, :timeout})
 
   @doc false
   # A machine version refusal is returned as it is, so a surface can tell the operator the cluster is mid

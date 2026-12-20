@@ -538,6 +538,53 @@ defmodule Malachi.RateLimiterTest do
     end
   end
 
+  describe "action_config(:api_token)" do
+    setup do
+      original =
+        for key <- [:api_token_rate_limit, :api_token_rate_window_ms],
+            into: %{},
+            do: {key, Application.fetch_env(:malachi, key)}
+
+      on_exit(fn ->
+        for {key, value} <- original do
+          case value do
+            {:ok, v} -> Application.put_env(:malachi, key, v)
+            :error -> Application.delete_env(:malachi, key)
+          end
+        end
+      end)
+
+      :ok
+    end
+
+    test "is on by default, unlike the opt-in throughput quotas" do
+      Application.delete_env(:malachi, :api_token_rate_limit)
+      Application.delete_env(:malachi, :api_token_rate_window_ms)
+
+      assert RateLimiter.action_config(:api_token) == %{limit: 300, window_ms: 60_000}
+    end
+
+    test "reads back the configured limit and window" do
+      Application.put_env(:malachi, :api_token_rate_limit, 42)
+      Application.put_env(:malachi, :api_token_rate_window_ms, 10_000)
+
+      assert RateLimiter.action_config(:api_token) == %{limit: 42, window_ms: 10_000}
+    end
+
+    test "a zero, negative or non-integer limit or window turns it off" do
+      Application.put_env(:malachi, :api_token_rate_window_ms, 60_000)
+
+      for bad <- [0, -1, "300", nil] do
+        Application.put_env(:malachi, :api_token_rate_limit, bad)
+        assert RateLimiter.action_config(:api_token) == nil, "expected limit #{inspect(bad)} to read as off"
+      end
+
+      Application.put_env(:malachi, :api_token_rate_limit, 300)
+      Application.put_env(:malachi, :api_token_rate_window_ms, 0)
+      assert RateLimiter.action_config(:api_token) == nil
+    end
+  end
+
   describe "retry_after_ms of the token bucket" do
     # A blocked caller is told when its next token arrives. The bucket refills continuously, one token every
     # window_ms / limit, so that is the wait; the time left in the whole window is not.
@@ -1296,6 +1343,15 @@ defmodule Malachi.RateLimiterTest do
 
       assert :ets.lookup(@table, {identifier, :dashboard_api}) == []
       assert :ets.lookup(@table, {:blocked, identifier, :dashboard_api}) == []
+    end
+
+    test "reaps an API token's blocked counter too, since a revoked token leaves no one to read it" do
+      key = {:blocked, "token_#{:rand.uniform(1_000_000)}", :api_token}
+      :ets.insert(@table, {key, 3})
+
+      run_cleanup()
+
+      assert :ets.lookup(@table, key) == []
     end
 
     test "reaps a session scoped blocked counter whose bucket is already gone" do

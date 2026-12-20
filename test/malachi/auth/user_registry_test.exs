@@ -1,6 +1,7 @@
 defmodule Malachi.Auth.UserRegistryTest do
   use ExUnit.Case, async: true
 
+  alias Malachi.Auth.ApiToken
   alias Malachi.Auth.UserRegistry, as: Reg
 
   defp put(state, username, hash, perms, now \\ 1000) do
@@ -198,6 +199,115 @@ defmodule Malachi.Auth.UserRegistryTest do
     end
   end
 
+  describe "API tokens (machine version 16)" do
+    @hash <<1::256>>
+    @other <<2::256>>
+
+    defp with_owner(username \\ "ops", role \\ :viewer) do
+      {state, :ok} = Reg.apply(Reg.new(), {:put_user, username, "secret", [:admin], role}, 1)
+      state
+    end
+
+    defp with_token(state \\ with_owner(), owner \\ "ops", name \\ "scraper", hash \\ @hash, ttl \\ nil) do
+      {state, :ok} = Reg.apply(state, {:put_api_token, owner, name, hash, ttl}, 1_000)
+      state
+    end
+
+    test "both shapes are introduced at version 16" do
+      assert %{{:put_api_token, 5} => 16, {:revoke_api_token, 3} => 16} = Reg.command_versions()
+    end
+
+    test "a token is stored by its hash, stamped with `now`, and read with its owner's principal" do
+      state = with_token()
+
+      assert Reg.get_api_token(state, @hash) ==
+               {:ok,
+                {%{owner: "ops", name: "scraper", created_at: 1_000, expires_at: nil},
+                 %{username: "ops", permissions: [:admin], role: :viewer}}}
+
+      assert Reg.get_api_token(state, @other) == {:error, :token_not_found}
+    end
+
+    test "a lifetime counts from the leader's stamp" do
+      state = with_token(with_owner(), "ops", "scraper", @hash, 500)
+      assert {:ok, {%{expires_at: 1_500}, _owner}} = Reg.get_api_token(state, @hash)
+    end
+
+    test "a refused token changes nothing: no owner, name or hash taken, anything malformed" do
+      state = with_token()
+
+      for {command, reason} <- [
+            {{:put_api_token, "ghost", "x", @other, nil}, :user_not_found},
+            {{:put_api_token, "ops", "scraper", @other, nil}, :token_exists},
+            {{:put_api_token, "ops", "x", @hash, nil}, :token_exists},
+            {{:put_api_token, "ops", "bad name", @other, nil}, :invalid_token},
+            {{:put_api_token, "ops", "x", "short", nil}, :invalid_token},
+            {{:put_api_token, "ops", "x", @other, 0}, :invalid_token},
+            {{:put_api_token, "ops", "x", @other, 3651 * 86_400_000}, :invalid_token}
+          ] do
+        assert Reg.apply(state, command, 2_000) == {state, {:error, reason}}
+      end
+    end
+
+    test "the same name is free for another owner" do
+      {state, :ok} = Reg.apply(with_token(), {:put_user, "ci", "h", []}, 1)
+      state = with_token(state, "ci", "scraper", @other)
+      assert [%{owner: "ci"}, %{owner: "ops"}] = Reg.list_api_tokens(state)
+    end
+
+    test "revoking removes exactly that token, and frees its name" do
+      state = with_token(with_token(), "ops", "ci", @other)
+
+      {revoked, :ok} = Reg.apply(state, {:revoke_api_token, "ops", "scraper"}, 2)
+      assert Reg.get_api_token(revoked, @hash) == {:error, :token_not_found}
+      assert {:ok, _token} = Reg.get_api_token(revoked, @other)
+
+      assert Reg.apply(revoked, {:revoke_api_token, "ops", "scraper"}, 3) == {revoked, {:error, :token_not_found}}
+      assert {_state, :ok} = Reg.apply(revoked, {:put_api_token, "ops", "scraper", <<3::256>>, nil}, 4)
+    end
+
+    test "deleting a user deletes their tokens and no one else's, and a recreated user inherits none" do
+      {state, :ok} = Reg.apply(with_token(), {:put_user, "ci", "h", []}, 1)
+      state = with_token(state, "ci", "scraper", @other)
+
+      {state, :ok} = Reg.apply(state, {:delete_user, "ops"}, 2)
+      {state, :ok} = Reg.apply(state, {:put_user, "ops", "h2", [], :admin}, 3)
+
+      assert Reg.get_api_token(state, @hash) == {:error, :token_not_found}
+      assert [%{owner: "ci"}] = Reg.list_api_tokens(state)
+    end
+
+    test "the owner's role is read as it is now, not as it was when the token was created" do
+      {state, :ok} = Reg.apply(with_token(), {:set_role, "ops", nil}, 2)
+      assert {:ok, {_token, %{role: nil}}} = Reg.get_api_token(state, @hash)
+    end
+
+    test "the list and the export show metadata and digest, never the hash" do
+      state = with_token()
+      entry = %{name: "scraper", created_at: 1_000, expires_at: nil, digest: ApiToken.digest(@hash)}
+
+      assert Reg.list_api_tokens(state) == [Map.put(entry, :owner, "ops")]
+      assert [%{username: "ops", api_tokens: [^entry]} = exported] = Reg.export_users(state)
+      assert {:ok, _json} = Jason.encode(exported)
+      refute inspect(exported, limit: :infinity) =~ inspect(@hash)
+    end
+
+    test "a state from before version 16, without the key, reads, deletes, creates and revokes" do
+      legacy = Map.delete(with_owner(), :api_tokens)
+
+      assert Reg.get_api_token(legacy, @hash) == {:error, :token_not_found}
+      assert Reg.list_api_tokens(legacy) == []
+      assert [%{api_tokens: []}] = Reg.export_users(legacy)
+      assert Reg.apply(legacy, {:revoke_api_token, "ops", "x"}, 2) == {legacy, {:error, :token_not_found}}
+
+      {deleted, :ok} = Reg.apply(legacy, {:delete_user, "ops"}, 2)
+      refute Map.has_key?(deleted, :api_tokens)
+
+      {created, :ok} = Reg.apply(legacy, {:put_api_token, "ops", "x", @hash, nil}, 2)
+      assert {:ok, _token} = Reg.get_api_token(created, @hash)
+    end
+  end
+
   describe "replication safety" do
     test "the same command log at the same `now` yields the same state (deterministic)" do
       log = [
@@ -208,7 +318,10 @@ defmodule Malachi.Auth.UserRegistryTest do
         {{:import_users, [{"c", "hc", [:consume]}]}, 1004},
         {{:put_user, "d", "hd", [], :viewer}, 1005},
         {{:set_role, "c", :editor}, 1006},
-        {{:import_users_with_roles, [{"e", "he", [:produce], :admin}]}, 1007}
+        {{:import_users_with_roles, [{"e", "he", [:produce], :admin}]}, 1007},
+        {{:put_api_token, "d", "scraper", <<1::256>>, 5_000}, 1008},
+        {{:put_api_token, "e", "ci", <<2::256>>, nil}, 1009},
+        {{:revoke_api_token, "e", "ci"}, 1010}
       ]
 
       replay = fn -> Enum.reduce(log, Reg.new(), fn {cmd, now}, st -> elem(Reg.apply(st, cmd, now), 0) end) end
