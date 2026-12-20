@@ -116,11 +116,13 @@ defmodule Malachi.Console.Api do
   how far the range's reader is behind (`{"records": {"count": 60, "estimate": false}, "sealed_bytes":
   {"count": 2048, "estimate": true}}`) and its headroom before retention removes what it has not read (`{"state": "extended", "reason": "pin"}`;
   `Malachi.Console.GroupsView` defines the states and when a count is an estimate). `headroom` is
-  `null` while the policy store cannot be read, since nothing then says what retention keeps, and `records` where
-  the node that leads the range did not answer, which `unanswered_nodes` or `unsupported_nodes` then names.
+  `null` while the policy store cannot be read, since nothing then says what retention keeps. `records` is `null`
+  where nobody said where the range ends: the node that leads it did not answer, and `unanswered_nodes` or
+  `unsupported_nodes` names it, or it answered and did not know, which names nobody (it restarted and has yet to
+  recover the range, or the range has just moved to another node).
   `?time_lag=true` adds `time_lag_ms` to each range, how old its first unread record is, which reads stored
-  records: at most once in ten seconds per group, within two seconds, behind any record search, and `null` where
-  that was not enough. The topic is required; an unknown group is the
+  records: at most once in ten seconds per group and topic on each node that serves this API, within two seconds,
+  behind any record search, and `null` where that was not enough. The topic is required; an unknown group is the
   `errors.groups.not_found` problem when every node and coordinator answered, and a 503
   (`errors.http.unavailable`, naming what did not answer) when one did not, since the group may be held
   there. The listing is then a lower bound (`gte`, `complete: false`).

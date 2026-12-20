@@ -258,8 +258,10 @@ pair (handed to clients as a token) against a sources list whose shape changes o
 left is counted source by source: `Malachi.Retention.ConsumerMarks.unread_records/3` adds the sealed
 segments past the position, from the control plane, and the active segment up to its durable end, which only
 the broker that leads it knows. `Malachi.Consumer.Lag` asks those brokers. This computation is Malachi's
-own design: the NorthGuard talk describes the vnode leader coordinating its metadata, which is where the
-measuring runs here, and says nothing of how a consumer's lag is measured. Section 6.5 says what is served.
+own design: the NorthGuard talk describes the vnode leader coordinating its metadata, and says nothing of how a
+consumer's lag is measured. The gauge is measured there when the control plane is sharded, and on the membership
+leader when it is not; the API measures on the node that serves the request, from its copy of the metadata.
+Section 6.5 says what is served.
 
 ### 3.6 Cluster, ring and control plane
 
@@ -616,17 +618,18 @@ what it has not read, `extended` while a rule does and the pin or a legal hold k
 - **Records** count offsets, the active segment included, less what a seal declared lost, a purge removed or
   retention expired (`headroom` is what speaks of that). It is an upper bound, with `estimate` true, where
   the range split and some of what is left is in the range that split, whose other child reads a part of it,
-  or where a lost stretch is itself an upper bound. A produce that failed can have used offsets up without
+  or where a lost stretch is itself an upper bound. What is left in ranges that merged is all the merged
+  range's, so it is exact. A produce that failed can have used offsets up without
   leaving a record, which no count sees. It is null when the node that leads the range did not
-  answer, or has yet to learn where the range ends after a restart; a node that did not answer is named in
-  `unanswered_nodes`, or in `unsupported_nodes` when its release cannot say.
+  answer, has yet to learn where the range ends after a restart, or no longer leads it; only a node that did not
+  answer is named, in `unanswered_nodes`, or in `unsupported_nodes` when its release cannot say.
 - **A range with no commit has no row.** A group that has not committed since a split still has the row of
   the range that split, with what it left there.
 
 `?time_lag=true` adds `time_lag_ms`: how long ago the first record the reader has not read was produced, by
 the producer's clock, floored at 0. It is asked for and not always served because it reads stored records:
 a read per range in the budget of the record searches, behind any search that waits for its turn, at most four per
-node within two seconds, and at most once in ten seconds per group. Null with `records.count` at 0 is caught
+node within two seconds, and at most once in ten seconds per group and topic on each node that serves the API. Null with `records.count` at 0 is caught
 up; null otherwise is not known. In a range that split, the record can be one its other child reads, so the
 time is then an upper bound.
 
