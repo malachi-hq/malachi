@@ -16,7 +16,6 @@ defmodule Malachi.Console.Samples do
   alias Malachi.Cluster.Scrubber
   alias Malachi.Console.Sampler
   alias Malachi.Consumer.GroupCoordinator
-  alias Malachi.DataPlaneRouter
   alias Malachi.Metadata
   alias Malachi.ProducerDirectory
 
@@ -44,26 +43,25 @@ defmodule Malachi.Console.Samples do
   @doc """
   Where each range this node leads ends for its readers, for the topics some consumer group committed on
   (`Malachi.BrokerServer.range_ends/2`). One sample for the node, whatever the topics asked about, so the process
-  that appends answers it once per interval.
+  that appends answers it once per interval. Only the first data plane shard is asked: consumer groups are
+  coordinated there alone (`Malachi.DataPlaneRouter`).
   """
   @spec range_ends() :: result()
   def range_ends do
     if Process.whereis(Malachi.LogBroker),
-      do: Sampler.fetch(:range_ends, fn -> {:ok, read_range_ends()} end, @sample_opts),
+      do:
+        Sampler.fetch(
+          :range_ends,
+          fn -> {:ok, BrokerServer.range_ends(Malachi.LogBroker, @read_timeout_ms)} end,
+          @sample_opts
+        ),
       else: :none
-  end
-
-  # Every broker of this node: one, or one per data plane shard, each holding its own topics.
-  defp read_range_ends do
-    for index <- 0..(DataPlaneRouter.shard_count() - 1), reduce: %{} do
-      ends -> index |> DataPlaneRouter.shard_name() |> BrokerServer.range_ends(@read_timeout_ms) |> Map.merge(ends)
-    end
   end
 
   @doc """
   What `read` finds of how old the first record `group` has not read of `topic` is
   (`Malachi.Consumer.Lag.of_group/5`). It reads stored records, in the read turns record searches take,
-  so it is taken once in ten seconds for a group however many ask, and bounded at `timeout_ms`.
+  so this node takes it once in ten seconds for a group and topic however many ask, and bounded at `timeout_ms`.
   """
   @spec group_times(Metadata.group(), Metadata.topic_name(), (-> {:ok, term()}), pos_integer()) :: result()
   def group_times(group, topic, read, timeout_ms) do

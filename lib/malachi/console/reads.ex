@@ -222,6 +222,8 @@ defmodule Malachi.Console.Reads do
   """
   @spec range_ends([Metadata.topic_name()]) :: %{Metadata.range_id() => non_neg_integer() | :unknown}
   def range_ends(topics) do
+    topics = MapSet.new(topics)
+
     case Samples.range_ends() do
       {:ok, %{value: ends, stale: false}} -> Map.filter(ends, fn {{topic, _seq}, _end} -> topic in topics end)
       :none -> %{}
