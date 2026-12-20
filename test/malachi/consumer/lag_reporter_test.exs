@@ -74,37 +74,6 @@ defmodule Malachi.Consumer.LagReporterTest do
     assert_receive {:lag, ^server, %{groups: 1, unmeasured: 1}, _report}
   end
 
-  test "metadata that was last read too long ago counts nobody, and the groups in it are unmeasured" do
-    {:ok, age_ms} = Agent.start_link(fn -> 59_999 end)
-    aged = fn topic -> topic |> view(:up@h) |> Map.put(:age_ms, Agent.get(age_ms, & &1)) end
-    # three passes of 30 s are more than the least it lasts, a minute
-    short = start(interval: 1_000, views: fn -> [aged.("a"), view("c", :up@h)] end)
-    :ok = LagReporter.run_now(short)
-    assert_receive {:lag, ^short, %{groups: 2, unmeasured: 0}, _report}
-
-    Agent.update(age_ms, fn _young -> 60_000 end)
-
-    log =
-      capture_log(fn ->
-        for _pass <- 1..2 do
-          :ok = LagReporter.run_now(short)
-          assert_receive {:lag, ^short, %{groups: 1, unmeasured: 1}, report}
-          assert report == %{lags: %{{"g", "c"} => 6}, unmeasured: [{"g", "a"}]}
-        end
-      end)
-
-    assert log =~ "last_read_ms_ago, 60000"
-    assert length(String.split(log, "consumer group lag not measured")) == 2
-
-    stop_supervised!(LagReporter)
-    long = start(interval: 30_000, views: fn -> [aged.("a")] end)
-    :ok = LagReporter.run_now(long)
-    assert_receive {:lag, ^long, %{groups: 1, unmeasured: 0}, _report}
-    Agent.update(age_ms, fn _age -> 90_000 end)
-    capture_log(fn -> :ok = LagReporter.run_now(long) end)
-    assert_receive {:lag, ^long, %{groups: 0, unmeasured: 1}, _report}
-  end
-
   test "a pass whose metadata cannot be read keeps no count, names the groups it knew, and says so once" do
     {:ok, answer} = Agent.start_link(fn -> :up end)
 
@@ -168,13 +137,26 @@ defmodule Malachi.Consumer.LagReporterTest do
     assert [_one] = ids.(Malachi.Application.vnode_coordinator_children(:v0))
     assert [_one] = ids.(Malachi.Application.coordinator_children(nil, nil))
 
-    %{start: {LagReporter, :start_link, [opts]}} =
-      Enum.find(Malachi.Application.vnode_coordinator_children(:no_such_vnode), &(&1.id == Malachi.LogGroupLag))
+    opts = fn children ->
+      %{start: {LagReporter, :start_link, [opts]}} = Enum.find(children, &match?(%{id: Malachi.LogGroupLag}, &1))
+      opts
+    end
 
-    # a vnode that cannot be read is a pass without a count, not one with nobody behind
-    assert {:error, {:vnode_metadata_unavailable, :no_such_vnode, _reason}} =
-             PeriodicWorker.ask(opts[:views])
+    # metadata that cannot be read is a pass without a count, not one with nobody behind
+    for children <- [
+          Malachi.Application.vnode_coordinator_children(:no_such_vnode),
+          Malachi.Application.coordinator_children(:no_such_vnode, nil)
+        ] do
+      assert {:error, {:vnode_metadata_unavailable, :no_such_vnode, _reason}} =
+               PeriodicWorker.ask(opts.(children)[:views])
 
-    refute opts[:leader?].()
+      refute opts.(children)[:leader?].()
+    end
+
+    # metadata in memory is the broker's own, which nobody else has
+    in_memory = opts.(Malachi.Application.coordinator_children(nil, nil))
+    assert in_memory[:leader?].()
+    assert {:ok, views} = PeriodicWorker.ask(in_memory[:views])
+    assert is_list(views)
   end
 end

@@ -1159,15 +1159,13 @@ defmodule Malachi.Metadata do
   What measuring the lag of a topic's consumer groups takes (`Malachi.Consumer.Lag`): the topic's ranges with
   their sealed segments as spans, the active segment of each range that has one (where it starts and the broker
   that leads it, `nil` for a segment with no replica), and where each group that committed stopped (`last_positions/3`).
-  A broker adds how long ago it read the topic's vnode (`age_ms`, `Malachi.BrokerServer.lag_views/2`).
   """
   @type lag_view :: %{
-          required(:topic) => topic_name(),
-          required(:ranges) => [range_meta()],
-          required(:sealed) => %{range_id() => [sealed_span()]},
-          required(:active) => %{range_id() => {non_neg_integer(), broker() | nil}},
-          required(:groups) => [{group(), offsets()}],
-          optional(:age_ms) => non_neg_integer()
+          topic: topic_name(),
+          ranges: [range_meta()],
+          sealed: %{range_id() => [sealed_span()]},
+          active: %{range_id() => {non_neg_integer(), broker() | nil}},
+          groups: [{group(), offsets()}]
         }
 
   @doc """

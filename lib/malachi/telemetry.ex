@@ -154,7 +154,7 @@ defmodule Malachi.Telemetry do
       every consumer group that committed is behind, the active segments included
       (`Malachi.Consumer.LagReporter`): `lags` maps `{group, topic}` to the count, and `unmeasured` lists the
       pairs that have none in this pass, because the node that leads a range they read did not say where it ends
-      or the metadata could not be read or is too old. Each reporter (one per vnode a node leads) emits it every pass, and empty
+      or the metadata could not be read. Each reporter (one per vnode a node leads) emits it every pass, and empty
       on a tick where it does not lead, so it replaces that reporter's previous one.
     * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
 

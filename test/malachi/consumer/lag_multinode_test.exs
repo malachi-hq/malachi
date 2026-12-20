@@ -114,4 +114,23 @@ defmodule Malachi.Consumer.LagMultinodeTest do
     assert lag.missing == %{unanswered: [third], unsupported: []}
     assert Lag.of_views(views) == %{{"g", "events"} => :unknown}
   end
+
+  test "the leader of the metadata alone measures, and with no quorum left it has nothing to measure by",
+       %{nodes: [first | _] = nodes, root: root, control_plane: cluster} do
+    :ok = BrokerServer.commit_offset({@broker, first}, "g", "events", %{root => {0, 0}}, 0)
+    sources = Map.new(nodes, &{&1, :erpc.call(&1, StreamCluster, :lag_source, [cluster])})
+    {:ok, _members, {^cluster, leader}} = :erpc.call(first, :ra, :members, [{cluster, first}])
+
+    assert for({node, {true, _views}} <- sources, do: node) == [leader]
+    assert {true, {:ok, [%{topic: "events", groups: [{"g", %{^root => {0, 0}}}]}]}} = sources[leader]
+
+    for node <- nodes -- [leader] do
+      :ok = :erpc.call(node, :init, :stop, [])
+      PollingHelper.wait_until!(fn -> Node.ping(node) == :pang end, timeout: 30_000)
+    end
+
+    # the membership would name the one node left its leader, whatever it was before
+    {_leader?, views} = :erpc.call(leader, StreamCluster, :lag_source, [cluster], 30_000)
+    assert {:error, {:vnode_metadata_unavailable, ^cluster, _reason}} = views
+  end
 end

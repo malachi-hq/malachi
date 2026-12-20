@@ -259,8 +259,8 @@ left is counted source by source: `Malachi.Retention.ConsumerMarks.unread_record
 segments past the position, from the control plane, and the active segment up to its durable end, which only
 the broker that leads it knows. `Malachi.Consumer.Lag` asks those brokers. This computation is Malachi's
 own design: the NorthGuard talk describes the vnode leader coordinating its metadata, and says nothing of how a
-consumer's lag is measured. The gauge is measured there when the control plane is sharded, and on the membership
-leader when it is not; the API measures on the node that serves the request, from its copy of the metadata.
+consumer's lag is measured. The gauge is measured on that leader, or on the leader of the one group of a
+control plane that is not sharded; the API measures on the node that serves the request, from its copy of the metadata.
 Section 6.5 says what is served.
 
 ### 3.6 Cluster, ring and control plane

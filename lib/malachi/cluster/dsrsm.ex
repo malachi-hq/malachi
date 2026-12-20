@@ -255,10 +255,6 @@ defmodule Malachi.Cluster.DSRSM do
   def backlog_views(%__MODULE__{vnodes: vnodes}, groups_by_policy),
     do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.backlog_views(&1, groups_by_policy))
 
-  @doc "The `t:Malachi.Metadata.lag_view/0` of every topic a consumer group committed on, across every vnode."
-  @spec lag_views(t()) :: [Metadata.lag_view()]
-  def lag_views(%__MODULE__{vnodes: vnodes}), do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.lag_views/1)
-
   @doc "The topics some consumer group has committed on, across every vnode."
   @spec committed_topics(t()) :: [Metadata.topic_name()]
   def committed_topics(%__MODULE__{vnodes: vnodes}),

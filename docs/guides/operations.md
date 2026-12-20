@@ -135,18 +135,16 @@ Worth alerting on:
 Every consumer group that committed an offset is measured, whether or not a policy lists it, every 15 seconds:
 
 - **`malachi_group_records_behind{topic,reader,group}`**: records of the topic the group has not read, the
-  active segments included. The node that leads the vnode of the topic reports it, or the membership leader when
-  the control plane is not sharded, so each group comes from one node: add the nodes up. In a partition of a
-  control plane that is not sharded, a node cut off from the others can report a group too, until its copy of
-  the metadata is too old (below).
+  active segments included. The node that leads the Raft group of the topic's metadata reports it (its vnode, or
+  the one group of a control plane that is not sharded), so each group comes from one node: add the nodes up. A
+  leader that the network cuts off from the others keeps its last count until its next pass.
 - **`malachi_group_lag_unmeasured`**: groups with no count in the latest pass. Either the node that leads one of
   the ranges they read did not say where it ends (it did not answer, it has yet to recover the range after a
-  restart, or the range has just moved), or the metadata could not be read, or the copy of it is older than three
-  intervals, and than a minute. Their series above is absent meanwhile, rather than short of those ranges.
+  restart, or the range has just moved), or the metadata could not be read. Their series above is absent meanwhile, rather than short of those ranges.
   **Alert on it staying over 0.**
 
-**Alert on a series that goes missing too.** A vnode with no leader has no node to measure it, so its groups are in
-neither metric until it elects one.
+**Alert on a series that goes missing too.** Metadata whose Raft group has no leader has no node to measure it, so its
+groups are in neither metric until one is elected.
 
 Each record counts once, however many ranges the topic split into. Two things make the number differ from
 what the group will read:

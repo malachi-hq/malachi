@@ -61,8 +61,6 @@ defmodule Malachi.Cluster.PeriodicWorker do
   alias Malachi.I18n
   alias Malachi.UnexpectedMessage
 
-  @least_view_ms 60_000
-
   @typedoc """
   The keys this module owns inside a host's state, alongside whatever else that host keeps.
 
@@ -118,14 +116,6 @@ defmodule Malachi.Cluster.PeriodicWorker do
     schedule(state)
     {:noreply, state}
   end
-
-  @doc """
-  How old this node's copy of the control plane may be, in ms, for a pass to act on it, or on what an earlier pass
-  found in it: three passes, and never under a minute. A refresh that fails leaves the last copy in place, so it goes
-  on answering long after it stopped being true.
-  """
-  @spec view_lasts_ms(t()) :: pos_integer()
-  def view_lasts_ms(state), do: max(@least_view_ms, 3 * state.interval)
 
   @doc """
   Runs `fun` and catches an exit into `{:error, reason}`.

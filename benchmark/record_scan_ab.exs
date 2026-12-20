@@ -16,7 +16,7 @@
 #                 segments; this tree in every arm                                         the longest stall
 #   open          this tree alone: opening a search over a topic of 4000 sealed            recorded, no
 #                 segments (the metadata sample and the broker's view), and the two         limit
-#                 broker calls of a lag pass over it
+#                 reads of a lag pass over it (the metadata, and the range ends)
 #   group_lag     produce and consume while the consumer group lag is measured every        the 95% interval
 #                 second, 15 times as often as it ships (branch arm), or never (main       up to 5% slower
 #                 arms), with 50 groups on a topic of 4000 sealed segments and on the
@@ -64,7 +64,7 @@ defmodule RecordScanAB do
     view = for _ <- 1..5, do: timed(fn -> {:ok, _view} = BrokerServer.scan_view(@broker, @scan_topic) end)
     {:ok, built} = BrokerServer.scan_view(@broker, @scan_topic)
     commit_groups(@scan_topic)
-    lag_views = for _ <- 1..5, do: timed(fn -> [_view] = BrokerServer.lag_views(@broker) end)
+    lag_views = for _ <- 1..5, do: timed(fn -> {:ok, [_view]} = MetadataServer.query(control_plane(), &Metadata.lag_views/1) end)
     range_ends = for _ <- 1..5, do: timed(fn -> BrokerServer.range_ends(@broker) end)
 
     ABRun.emit(%{

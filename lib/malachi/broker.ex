@@ -432,10 +432,6 @@ defmodule Malachi.Broker do
   def backlog_views(%__MODULE__{} = broker, groups_by_policy),
     do: DSRSM.backlog_views(broker.dsrsm, groups_by_policy)
 
-  @doc "What measuring the lag of every consumer group that committed takes (`Malachi.Metadata.lag_views/1`)."
-  @spec lag_views(t()) :: [Metadata.lag_view()]
-  def lag_views(%__MODULE__{} = broker), do: DSRSM.lag_views(broker.dsrsm)
-
   @doc """
   Where each range whose active segment is led by a broker `leads?` accepts ends for its readers
   (`durable_end/2`), for the topics some consumer group committed on: one number per range, so a caller that only

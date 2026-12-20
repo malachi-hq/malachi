@@ -8,6 +8,7 @@ defmodule Malachi.Test.StreamCluster do
   """
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Log.Record
   alias Malachi.Retention.BacklogQuota
@@ -31,10 +32,15 @@ defmodule Malachi.Test.StreamCluster do
   with segments that ask to roll once they hold three records like `Record.new("r00", key: "k")`, and creates the topic `"events"` with a 4-bit
   keyspace. `:broker` names the brokers as a node of the application does (`Malachi.LogBroker`), for a test of what
   reads them by that name; the functions below use `broker/0`. Must run in the test process: the peers are stopped and their directories removed when the
-  test exits. Returns the nodes, the replication servers' references (in the nodes' order) and the
-  topic's root range.
+  test exits. Returns the nodes, the replication servers' references (in the nodes' order), the topic's root
+  range and the name of the control plane's Raft group.
   """
-  @spec start(keyword()) :: %{nodes: [node()], refs: [{atom(), node()}], root: Malachi.Metadata.range_id()}
+  @spec start(keyword()) :: %{
+          nodes: [node()],
+          refs: [{atom(), node()}],
+          root: Malachi.Metadata.range_id(),
+          control_plane: atom()
+        }
   def start(opts \\ []) do
     peers = Enum.map(1..3, fn _ -> RaPeers.start(nil) end)
     ExUnit.Callbacks.on_exit(fn -> Enum.each(peers, &RaPeers.stop/1) end)
@@ -80,7 +86,7 @@ defmodule Malachi.Test.StreamCluster do
     end
 
     {:ok, root} = BrokerServer.create_topic({broker, hd(nodes)}, "events", 4)
-    %{nodes: nodes, refs: refs, root: root}
+    %{nodes: nodes, refs: refs, root: root, control_plane: cluster}
   end
 
   @doc """
@@ -92,6 +98,18 @@ defmodule Malachi.Test.StreamCluster do
     {:ok, pid} = Supervisor.start_link(Malachi.Application.console_read_children(), strategy: :one_for_one)
     Process.unlink(pid)
     :ok
+  end
+
+  @doc """
+  Whether the consumer group lag worker of this node would measure now, and the metadata it would measure by, as
+  the application wires it over the unsharded control plane `cluster`.
+  """
+  @spec lag_source(atom()) :: {boolean(), {:ok, [Malachi.Metadata.lag_view()]} | {:error, term()}}
+  def lag_source(cluster) do
+    %{start: {_module, :start_link, [opts]}} =
+      cluster |> Malachi.Application.coordinator_children(nil) |> Enum.find(&match?(%{id: Malachi.LogGroupLag}, &1))
+
+    {opts[:leader?].(), PeriodicWorker.ask(opts[:views])}
   end
 
   defp directory(node), do: Path.join(System.tmp_dir!(), "stream_mn_#{node}")
