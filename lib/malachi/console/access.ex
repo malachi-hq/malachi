@@ -60,7 +60,9 @@ defmodule Malachi.Console.Access do
   validation is what writes the expiry and hijack audit events. An API token has to be looked up first to
   tell which bucket it spends, so an invented one costs a read of the local replica even from an address
   that is out of budget: one map lookup, with nothing written. While the replica cannot be read no token can be
-  told from an invented one, so each spends its own `:api_token` budget and the address's is left alone.
+  told from an invented one, so each spends its own `:api_token` budget and the address's is left alone. The
+  price, for as long as that lasts: a caller who invents a new token for every request is never limited, and
+  each one leaves the limiter an entry for an hour.
 
   With authentication disabled (`MALACHI_DASHBOARD_AUTH_ENABLED=false`) every request is the anonymous
   subject from `anonymous/0`, which holds `:admin`: the switch exists for local work, and it lets every
@@ -381,7 +383,8 @@ defmodule Malachi.Console.Access do
 
   defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request, token) do
     # Counted and audited apart from login throttling, so a busy console never reads as a brute force
-    # attempt, and recorded under the credential's digest (never the credential) with the user it belongs to.
+    # attempt, and recorded under the credential's digest (never the credential) with the user it belongs to,
+    # when the registry could be read to tell.
     action = api_bucket(token)
     Metrics.increment_rate_limit_blocked(action)
     key = if action == :api_token, do: :token_digest, else: :session

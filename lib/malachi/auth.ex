@@ -486,7 +486,8 @@ defmodule Malachi.Auth do
   end
 
   # Logs, audits and normalizes one API token write, whatever its outcome: in the loop, as set_role is, but for
-  # an owner without a console role, which is refused before it gets there.
+  # a creation `console_role?/1` refuses (no such owner, no role, or a replica that cannot say), which is audited
+  # in the caller because it never gets there.
   defp token_outcome(event, result, owner, name, actor, metadata) do
     result = token_failure(result)
     if result == :ok, do: Logger.info(I18n.t(event, username: owner, name: name))

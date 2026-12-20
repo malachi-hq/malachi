@@ -363,7 +363,8 @@ again.
    `:dashboard_auth` budget **before** it is validated, so the expiry and hijack audit events that
    validation writes are capped by the login budget. An API token works the same way: a good one spends its own
    `:api_token` budget, an unknown, revoked or expired one the address's `:dashboard_auth` budget.
-   While the node's user store cannot be read, every token spends its own and is answered 503
+   While the node's user store cannot be read, every token spends its own and is answered 503, an invented one
+   included: a caller who sends a different one each time is not limited until the store is back
 4. **Publish/Subscribe** → RateLimiter charges the `:publish` and `:publish_bytes` quotas by authenticated
    username on a stream `append`, after the permission check, once its batch is inflated and decoded, and
    checks the `:subscribe` limit on an `open_consume` and a `fetch_range`, after the permission and routes
@@ -461,8 +462,9 @@ stored. A session's blocked counter is reaped with its bucket, unlike the per-IP
 history.
 
 `rate_limiting.api_token_blocked` counts the requests refused because their API token spent its budget
-(`malachi_rate_limit_blocked_total{action="api_token"}`). They are audited the same way, with the token's owner
-and digest, and `top_blocked.api_token` lists the digests `mix malachi.user token list` shows.
+(`malachi_rate_limit_blocked_total{action="api_token"}`). They are audited the same way, with the token's
+digest, and its owner unless the node's user store could not be read, and `top_blocked.api_token` lists the
+digests `mix malachi.user token list` shows.
 
 ## Testing
 
