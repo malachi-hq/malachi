@@ -253,10 +253,15 @@ makes members re-join). Committed positions are the part that is replicated, sto
 Assignment is by range, via rendezvous hashing with replication factor 1
 (`assignment.ex:28-41`). Generation increments only when the computed assignment actually changed.
 
-**Lag cannot be computed.** No function anywhere subtracts a committed position from a range end.
-The committed position is stored as a `{source_index, source_offset}` pair (and handed to clients as a
-token) against a sources list whose shape changes on every split, and the range's end offset lives in
-`Malachi.Broker.offsets`, read by the private `next_offset/2`. Section 6.5 specifies what the interface shows instead.
+**Lag is not a subtraction of two numbers.** The committed position is a `{source_index, source_offset}`
+pair (handed to clients as a token) against a sources list whose shape changes on every split, so what is
+left is counted source by source: `Malachi.Retention.ConsumerMarks.unread_records/3` adds the sealed
+segments past the position, from the control plane, and the active segment up to its durable end, which only
+the broker that leads it knows. `Malachi.Consumer.Lag` asks those brokers. This computation is Malachi's
+own design: the NorthGuard talk describes the vnode leader coordinating its metadata, and says nothing of how a
+consumer's lag is measured. The gauge is measured on that leader, or on the leader of the one group of a
+control plane that is not sharded; the API measures on the node that serves the request, from its copy of the metadata.
+Section 6.5 says what is served.
 
 ### 3.6 Cluster, ring and control plane
 
@@ -603,16 +608,40 @@ the coordinator's node, the generation, the member count, the committed range co
 each range's committed position (`GroupCoordinator.describe/2` and the metadata's committed offsets). The
 position is served decomposed, as `start` or a source index and offset, and beside it as the cursor token of
 3.4 (`cursor`, null at `start`), which the record routes of 6.7 open and a record search starts at. The same answer carries how long
-ago the group last committed (`last_commit_age_ms`), and for each committed range the sealed bytes its reader
-is behind (`behind`, marked as an estimate) and its `headroom`: `reserved` while no retention rule reaches
+ago the group last committed (`last_commit_age_ms`), and for each committed range how far its reader
+is behind (`behind`) and its `headroom`: `reserved` while no retention rule reaches
 what it has not read, `extended` while a rule does and the pin or a legal hold keeps it (`reason`),
 `unreserved` when the next sweep removes some of it, and `lost`, with whether retention or a purge took it.
+`behind` is two numbers, each with whether it is an estimate:
+`{"records": {"count": 60, "estimate": false}, "sealed_bytes": {"count": 4096, "estimate": true}}`.
+
+- **Records** count offsets, the active segment included, less what a seal declared lost, a purge removed or
+  retention expired (`headroom` is what speaks of that). It is an upper bound, with `estimate` true, where
+  the range split and some of what is left is in the range that split, whose other child reads a part of it,
+  or where a lost stretch is itself an upper bound. What is left in ranges that merged is all the merged
+  range's, so it is exact. A produce that failed can have used offsets up without
+  leaving a record, which no count sees. It is null when the node that leads the range did not
+  answer, has yet to learn where the range ends after a restart, or no longer leads it; only a node that did not
+  answer is named, in `unanswered_nodes`, or in `unsupported_nodes` when its release cannot say.
+- **A range with no commit has no row.** A group that has not committed since a split still has the row of
+  the range that split, with what it left there.
+
+`?time_lag=true` adds `time_lag_ms`: how long ago the first record the reader has not read was produced, by
+the producer's clock, floored at 0. It is asked for and not always served because it reads stored records:
+a read per range in the budget of the record searches, behind any search that waits for its turn, at most four per
+node within two seconds, and at most once in ten seconds per group and topic on each node that serves the API. Null with `records.count` at 0 is caught
+up; null otherwise is not known. In a range that split, the record can be one its other child reads, so the
+time is then an upper bound.
+
+**Every `viewer` sees `time_lag_ms`**, which is an exception to the rule of 6.7 that what is read from stored
+records takes the editor role and leaves an audit event. What it shows is the timestamp of one record, never a
+key, a header or a value, and the caller chooses neither the record nor the range.
+
 A range whose segments all expired reads as `reserved` with nothing behind, whether the group had finished it
 or not: the control plane keeps nothing that tells the two apart. The reader's own range reads as `lost` once
 another segment opens in it; a range that split or merged gets no other, so it stays `reserved`. A purge is
 told from the range's logical start, and reads as `lost` with no segment left too.
-GAP: the time lag, which the API returns as `null` because no source holds the timestamp of the oldest unread
-record; the records behind; and the bytes left before the state changes.
+GAP: the bytes left before the state changes.
 
 ### 6.6 Segments and copies
 
@@ -1280,7 +1309,7 @@ Two more members recur, and the client renders both (#230):
 | 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. **Delivered**, with the single record routes; live tail is a gap |
 | 4 | `GET /api/v1/ranges/blocked`, `POST .../seal` | 6.4, #91 | #91 already carries the plan, including sealing at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
 | 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes` |
-| 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**; the four position numbers are a gap |
+| 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**, with the records and bytes behind, the time lag and the headroom; the bytes left before the headroom changes are a gap |
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
 | 8 | `POST /api/v1/ranges/:id/split` | #30 | Plus the range map with sizes |
 | 9 | `GET /api/v1/topics/:t/segments` | 6.6 | Damaged and failed copies, under replication. **Delivered (#230)** under the topic; `ReplicaTracker` state is a gap |
@@ -1304,7 +1333,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace | Domain violations, the activity sparkline, retention in force, its source and last sweep (#194) |
 | Ranges | Key slice, state, lineage | Blocked ranges (#91), split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
-| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, sealed bytes behind and the headroom state | Time lag, records behind, the bytes left before the headroom changes |
+| Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, records and sealed bytes behind, the time lag and the headroom state | The bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
 | Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
 | Signals | | The whole screen: no signal route yet |

@@ -904,7 +904,8 @@ defmodule Malachi.Dashboard do
         topics_overview(),
         Metrics.storage_flush_histogram(),
         Metrics.retention_snapshot(),
-        Reads.machine_versions()
+        Reads.machine_versions(),
+        Metrics.group_lag_snapshot()
       )
       |> IO.iodata_to_binary()
 

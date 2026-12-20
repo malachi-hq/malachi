@@ -72,8 +72,11 @@ defmodule Malachi.RecordScan.Reader do
     * `:slice`, the range whose history the search reads, whose key slice every record must fall in (nil
       for none);
     * `:direction` (`:forward` by default), `:key` (a `Malachi.RecordScan.Query` key filter), `:time` (a
-      timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`, or
-      `:record` for the read of one record);
+      timestamp seek's time, nil for none), `:max_inline_bytes`, and `:kind` (`:reader`,
+      `:record` for the read of one record, or `:lag` for a consumer group's time lag);
+    * `:deadline`, the monotonic time in milliseconds past which nobody waits for a page any more, nil (the
+      default) for none. Starting and waiting for a copy are both cut at it, so the reader gives the node's
+      read turn back when its caller has stopped waiting, rather than when a slow copy answers;
     * `:claim_ms`, how long the reader waits to be claimed (`claim/1`) before it ends on its own and gives
       its slot back, nil (the default) for a reader that needs no claim. A reader started across nodes
       may finish starting after its caller gave up waiting, and nothing else would ever know of it;
@@ -117,8 +120,8 @@ defmodule Malachi.RecordScan.Reader do
 
   # A reader refused after it took its slot gives the slot back before it answers, so whoever started it
   # finds the slot free, not freed later by the governor's monitor.
-  defp view_or_release(governor, broker, topic) do
-    with {:error, _reason} = error <- view(broker, topic) do
+  defp view_or_release(governor, broker, topic, deadline) do
+    with {:error, _reason} = error <- view(broker, topic, deadline) do
       :ok = Governor.release(governor)
       error
     end
@@ -130,6 +133,7 @@ defmodule Malachi.RecordScan.Reader do
     topic = Keyword.fetch!(opts, :topic)
     governor = Keyword.get(opts, :governor, Governor)
     broker = Keyword.get_lazy(opts, :broker, fn -> DataPlaneRouter.shard_for(topic) end)
+    deadline = Keyword.get(opts, :deadline)
 
     # A page is cut to 256 KiB after the filter, but the store hands back whole batches before it: the most
     # a reader holds at once is one inflated batch, with room for the page it makes of it. The limit is on
@@ -140,13 +144,14 @@ defmodule Malachi.RecordScan.Reader do
     Process.flag(:max_heap_size, %{size: heap_words(), kill: true, error_logger: false})
 
     with :ok <-
-           Governor.admit(
+           admit(
              governor,
              Keyword.get(opts, :kind, :reader),
              Keyword.fetch!(opts, :user),
-             Keyword.fetch!(opts, :search_id)
+             Keyword.fetch!(opts, :search_id),
+             deadline
            ),
-         {:ok, view} <- view_or_release(governor, broker, topic) do
+         {:ok, view} <- view_or_release(governor, broker, topic, deadline) do
       Process.monitor(owner)
       claim_ms = Keyword.get(opts, :claim_ms)
       if claim_ms, do: Process.send_after(self(), :unclaimed, claim_ms)
@@ -167,6 +172,7 @@ defmodule Malachi.RecordScan.Reader do
          time: Keyword.get(opts, :time),
          max_inline_bytes: Keyword.get(opts, :max_inline_bytes, 65_536),
          page_records: Keyword.get(opts, :page_records),
+         deadline: deadline,
          jobs: :queue.new(),
          waiting: false,
          average: %{},
@@ -182,11 +188,25 @@ defmodule Malachi.RecordScan.Reader do
     div(4 * batch, :erlang.system_info(:wordsize))
   end
 
-  defp view(broker, topic) do
-    BrokerServer.scan_view(broker, topic)
+  # Without a deadline a governor that does not answer ends the reader with the exit, as it always has.
+  defp admit(governor, kind, user, search_id, nil), do: Governor.admit(governor, kind, user, search_id)
+
+  # A slot the governor gives after this stopped waiting goes back with the reader, which it monitors.
+  defp admit(governor, kind, user, search_id, deadline) do
+    Governor.admit(governor, kind, user, search_id, within(@last_wait_ms, deadline))
   catch
     :exit, _reason -> {:error, :unavailable}
   end
+
+  defp view(broker, topic, deadline) do
+    BrokerServer.scan_view(broker, topic, within(@last_wait_ms, deadline))
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  # `wait_ms`, cut at the deadline when there is one. Zero once it has passed.
+  defp within(wait_ms, nil), do: wait_ms
+  defp within(wait_ms, deadline), do: min(wait_ms, max(0, deadline - System.monotonic_time(:millisecond)))
 
   # Puts this node's copy of each sealed segment first. An active segment is read from its primary only.
   defp local_first(%ReadView{segments: segments} = view) do
@@ -336,25 +356,37 @@ defmodule Malachi.RecordScan.Reader do
     owing = state.pending
 
     fn copy, segment_id, offset, max_records ->
-      if owes?(owing, copy) do
-        {:error, :copy_busy}
-      else
-        request = :gen_server.send_request(copy, {:read, segment_id, offset, max_records})
+      wait = within(wait_ms(state.segments, segment_id, copy), state.deadline)
 
-        # `wait_response`, not `receive_response`: the second abandons the request at the timeout, and the late
-        # answer that tells the reader the copy may be asked again would never be seen.
-        case :gen_server.wait_response(request, wait_ms(state.segments, segment_id, copy)) do
-          {:reply, reply} ->
-            reply
+      cond do
+        owes?(owing, copy) ->
+          {:error, :copy_busy}
 
-          {:error, {_reason, _copy}} ->
-            {:error, :unreachable}
+        # nothing is asked of a copy once nobody waits for the answer
+        wait == 0 ->
+          {:error, :deadline}
 
-          :timeout ->
-            send(self(), {:record_scan_unanswered, copy, request})
-            {:error, :timeout}
-        end
+        true ->
+          ask_copy(copy, {:read, segment_id, offset, max_records}, wait)
       end
+    end
+  end
+
+  # `wait_response`, not `receive_response`: the second abandons the request at the timeout, and the late
+  # answer that tells the reader the copy may be asked again would never be seen.
+  defp ask_copy(copy, message, wait) do
+    request = :gen_server.send_request(copy, message)
+
+    case :gen_server.wait_response(request, wait) do
+      {:reply, reply} ->
+        reply
+
+      {:error, {_reason, _copy}} ->
+        {:error, :unreachable}
+
+      :timeout ->
+        send(self(), {:record_scan_unanswered, copy, request})
+        {:error, :timeout}
     end
   end
 

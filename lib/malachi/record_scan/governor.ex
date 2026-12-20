@@ -30,9 +30,10 @@ defmodule Malachi.RecordScan.Governor do
   end
 
   @doc "Takes a slot of `kind` for the caller, for `user`'s search `search_id` (see `Budget.admit/5`)."
-  @spec admit(server(), Budget.kind(), Budget.user(), term()) ::
+  @spec admit(server(), Budget.kind(), Budget.user(), term(), timeout()) ::
           :ok | {:error, :busy | :user_busy | :already_admitted}
-  def admit(server \\ __MODULE__, kind, user, search_id), do: GenServer.call(server, {:admit, kind, user, search_id})
+  def admit(server \\ __MODULE__, kind, user, search_id, timeout \\ 5_000),
+    do: GenServer.call(server, {:admit, kind, user, search_id}, timeout)
 
   @doc "Gives the caller's slot back, and its place in the queue and its turn with it."
   @spec release(server()) :: :ok

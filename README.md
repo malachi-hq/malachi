@@ -288,7 +288,9 @@ events (`malachi_records_produced_total`, `malachi_bytes_produced_total`, `malac
 producer streams open on the node (`malachi_producer_streams_open`), and
 per-topic gauges
 (`malachi_topic_ranges`, `malachi_topic_segments`, `malachi_topic_bytes`,
-`malachi_domain_violations`: segments spanning fewer than `min_domains` failure domains, …).
+`malachi_domain_violations`: segments spanning fewer than `min_domains` failure domains, …), and how many
+records each consumer group is behind (`malachi_group_records_behind{topic,reader,group}`, see
+[Consumer group lag](docs/guides/operations.md#consumer-group-lag)).
 
 `/metrics` requires a credential. For a scraper that is a read-only API token, which every node accepts and
 which does not expire unless you ask it to (`mix malachi.user token create ops prometheus`, see
@@ -431,6 +433,8 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_VNODE_STRAY_SWEEP_ENABLED` | true | Sweep, on every node, vnode servers running outside their group and directories of uids ra replaced |
 | `MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS` | 60000 | Interval of that sweep |
 | `MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS` | 600000 | How long a replaced uid's directory must be unchanged before the sweep removes it |
+| `MALACHI_GROUP_LAG_INTERVAL_MS` | 15000 | How often the records each consumer group is behind are measured for `/metrics` |
+| `MALACHI_GROUP_METRICS_MAX_GROUPS` | 1000 | Topic and group pairs with a lag series of their own on a node; the rest are added up per topic |
 | `MALACHI_LEASE_DURATION_MS` | 15000 | How long the rebalancing lease lasts once granted (sharded control plane only). Must be greater than `MALACHI_LEASE_RENEW_DEADLINE_MS`, or a node with a sharded control plane refuses to start; a node warns when the gap between the two is under 5000 ms, the time a member change sent just before the deadline has to land |
 | `MALACHI_LEASE_RENEW_DEADLINE_MS` | 10000 | How long a leader that cannot renew keeps the lease before giving it up. Must be less than `MALACHI_LEASE_DURATION_MS` and greater than `MALACHI_LEASE_RETRY_PERIOD_MS` |
 | `MALACHI_LEASE_RETRY_PERIOD_MS` | 2000 | How often a node tries to acquire or renew the lease. Must be greater than 0 and less than `MALACHI_LEASE_RENEW_DEADLINE_MS` |

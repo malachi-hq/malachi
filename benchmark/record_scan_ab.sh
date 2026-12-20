@@ -2,13 +2,13 @@
 # Paired A/B of what a record search costs the node that serves it, on Linux: see benchmark/record_scan_ab.exs
 # for the cases and their limits, and support/paired_stats.exs for the verdict rule. The routes case compares
 # the baseline tree with the branch tree; every other case runs the branch tree in every arm, and its branch
-# arm is the one that searches. Needs Elixir on PATH; only a Linux run counts.
+# arm is the one that searches, or measures the consumer group lag. Needs Elixir on PATH; only a Linux run counts.
 #
 # Every sample is a fresh node whose data directories start empty.
 #
 # Usage: benchmark/record_scan_ab.sh BASELINE_TREE BRANCH_TREE [OUT_DIR]
 #   AB_REPS   repetitions per arm (default 7, a verdict needs at least 5)
-#   AB_CASES  the cases to run (default: routes scan_record scan_batch cold open)
+#   AB_CASES  the cases to run (default: routes scan_record scan_batch cold group_lag open)
 #   AB_DUR    measured seconds of a produce sample (default 12)
 set -eu
 
@@ -56,7 +56,7 @@ run_one() {
 rm -rf "$OUT" && mkdir -p "$OUT"
 build "$BASELINE"
 build "$BRANCH"
-for kase in ${AB_CASES:-routes scan_record scan_batch cold open}; do run_case "$kase" "$REPS"; done
+for kase in ${AB_CASES:-routes scan_record scan_batch cold group_lag open}; do run_case "$kase" "$REPS"; done
 
 # open has one arm, which the paired analysis would refuse: its samples are read as they are
 if [ -d "$OUT/open" ]; then

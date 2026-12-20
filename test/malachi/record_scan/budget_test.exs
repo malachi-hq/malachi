@@ -45,7 +45,7 @@ defmodule Malachi.RecordScan.BudgetTest do
       b = admit!(b, :c1, :record, "u", 7)
       assert Budget.admit(b, :c2, :record, "u", 8) == {:error, :busy}
 
-      assert Budget.in_use(b) == %{search: 1, reader: 1, record: 1}
+      assert Budget.in_use(b) == %{search: 1, reader: 1, record: 1, lag: 0}
       assert Budget.slot(b, :r1) == {:reader, "u", 5}
       assert Budget.slot(b, :nobody) == nil
     end
@@ -71,6 +71,17 @@ defmodule Malachi.RecordScan.BudgetTest do
       assert {:ok, _budget} = Budget.admit(b, :c2, :record, "v", :y)
     end
 
+    test "a lag read has its own node limit, and is no user's search" do
+      b = budget(lag_reads: 2, searches_per_user: 2)
+      b = b |> admit!(:s1, :search, "u", :a) |> admit!(:s2, :search, "u", :b)
+
+      # a user with every search open does not keep one out, nor does it keep the user's searches out
+      b = b |> admit!(:l1, :lag, "u", :x) |> admit!(:l2, :lag, "u", :y)
+      assert Budget.admit(b, :l3, :lag, "v", :z) == {:error, :busy}
+      assert Budget.in_use(b) == %{search: 2, reader: 0, record: 0, lag: 2}
+      assert {:ok, _budget} = b |> Budget.drop(:s1, 0) |> Budget.admit(:s3, :search, "u", :c)
+    end
+
     test "a holder takes one slot" do
       b = budget() |> admit!(:s1, :search, "u", :a)
       assert Budget.admit(b, :s1, :reader, "u", :a) == {:error, :already_admitted}
@@ -78,6 +89,31 @@ defmodule Malachi.RecordScan.BudgetTest do
   end
 
   describe "read turns" do
+    test "a lag read waits for as long as anybody else does, and goes in order among its own" do
+      b =
+        budget()
+        |> admit!(:l1, :lag, "", 1)
+        |> admit!(:l2, :lag, "", 2)
+        |> admit!(:r1, :reader, "u", 3)
+        |> admit!(:c1, :record, "u", 4)
+
+      b =
+        Enum.reduce([:l1, :l2, :r1, :c1], b, fn holder, b ->
+          {:ok, b} = Budget.request_turn(b, holder, holder)
+          b
+        end)
+
+      {order, b} =
+        Enum.map_reduce(1..4, b, fn _turn, b ->
+          {{holder, holder}, b, nil} = Budget.grant(b, 0)
+          {:ok, b} = Budget.finish_turn(b, holder, 0, 0, 0)
+          {holder, b}
+        end)
+
+      assert order == [:r1, :c1, :l1, :l2]
+      assert Budget.grant(b, 0) == {nil, b, nil}
+    end
+
     test "a node started at a negative time grants at once" do
       b = budget([], -1_000_000) |> admit!(:r1, :reader, "u", :a)
       {:ok, b} = Budget.request_turn(b, :r1, :t)

@@ -24,6 +24,8 @@ defmodule Malachi.Console.Samples do
   @read_timeout_ms 1_000
   @sample_opts [timeout_ms: @read_timeout_ms]
 
+  @times_interval_ms 10_000
+
   @typedoc "A sampled read."
   @type result :: {:ok, Sampler.sample()} | {:error, :unavailable} | :none
 
@@ -36,6 +38,38 @@ defmodule Malachi.Console.Samples do
     if Process.whereis(Malachi.LogBroker),
       do: Sampler.fetch(:metadata, fn -> {:ok, BrokerServer.metadata(Malachi.LogBroker)} end, @sample_opts),
       else: :none
+  end
+
+  @doc """
+  Where each range this node leads ends for its readers, for the topics some consumer group committed on
+  (`Malachi.BrokerServer.range_ends/2`). One sample for the node, whatever the topics asked about, so the process
+  that appends answers it once per interval. Only the first data plane shard is asked: consumer groups are
+  coordinated there alone (`Malachi.DataPlaneRouter`).
+  """
+  @spec range_ends() :: result()
+  def range_ends do
+    if Process.whereis(Malachi.LogBroker),
+      do:
+        Sampler.fetch(
+          :range_ends,
+          fn -> {:ok, BrokerServer.range_ends(Malachi.LogBroker, @read_timeout_ms)} end,
+          @sample_opts
+        ),
+      else: :none
+  end
+
+  @doc """
+  What `read` finds of how old the first record `group` has not read of `topic` is
+  (`Malachi.Consumer.Lag.of_group/5`). It reads stored records, in the read turns record searches take,
+  so this node takes it once in ten seconds for a group and topic however many ask, and bounded at `timeout_ms`.
+  """
+  @spec group_times(Metadata.group(), Metadata.topic_name(), (-> {:ok, term()}), pos_integer()) :: result()
+  def group_times(group, topic, read, timeout_ms) do
+    Sampler.fetch({:group_times, group, topic}, read,
+      interval_ms: @times_interval_ms,
+      timeout_ms: timeout_ms,
+      expire_ms: 6 * @times_interval_ms
+    )
   end
 
   @doc """

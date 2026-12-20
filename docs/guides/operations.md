@@ -132,6 +132,65 @@ Worth alerting on:
   counter means "a token arrived from an unexpected IP", which ordinary NAT rotation can also trigger, so
   set thresholds against that broader meaning. See `Malachi.Auth.SessionManager`.
 
+### Consumer group lag
+
+Every consumer group that committed an offset is measured, whether or not a policy lists it, every 15 seconds:
+
+- **`malachi_group_records_behind{topic,reader,group}`**: records of the topic the group has not read, the
+  active segments included. The node that leads the Raft group of the topic's metadata reports it (its vnode, or
+  the one group of a control plane that is not sharded), so each group comes from one node: add the nodes up. A
+  leader that the network cuts off from the others keeps its last count until its next pass.
+- **`malachi_group_lag_unmeasured`**: groups with no count in the latest pass. Either the node that leads one of
+  the ranges they read did not say where it ends (it did not answer, it has yet to recover the range after a
+  restart, or the range has just moved), or the metadata could not be read. Their series above is absent meanwhile, rather than short of those ranges.
+  **Alert on it staying over 0.**
+
+**Alert on a series that goes missing too.** Metadata whose Raft group has no leader has no node to measure it, so its
+groups are in neither metric until one is elected.
+
+Each record counts once, however many ranges the topic split into. Two things make the number differ from
+what the group will read:
+
+- **After a split it can be short for a while.** The first commit in one of the new ranges replaces the
+  group's position in the range that split. What the readers of the others had left there is then in no count
+  until they commit too.
+- It counts offsets. A stretch declared lost or purged is left out, but a produce that failed can have used
+  offsets up without leaving a record.
+
+```bash
+MALACHI_GROUP_LAG_INTERVAL_MS=15000      # default; how often the groups are measured
+MALACHI_GROUP_METRICS_MAX_GROUPS=1000    # default; topic and group pairs with a series of their own, per node
+```
+
+**A shorter interval can cost the producers and consumers of the node.** A pass copies the metadata out of its Raft
+group, on the node that leads it, and asks the brokers that append where their ranges end. With 4,000 sealed segments
+that took about 3.6 ms and 0.8 ms. Measured every second, 15 times as often as the default, over that many segments
+and 100 group and topic pairs, against no measuring at all (one node, replication factor 1, medians of 7 runs per arm):
+
+| | Not measured | Every second | Difference (95% interval) | Two sets of runs without it |
+|---|---|---|---|---|
+| Produce, time per 1,000 records | 14.75 ms | 16.67 ms | +13.0% (+3.2% to +20.9%) | 6.7% apart |
+| Produce p50 | 4.07 ms | 4.08 ms | +0.3% (-0.5% to +1.6%) | 0.02% apart |
+| Produce p99 | 14.12 ms | 21.34 ms | +51% (-13% to +98%) | 38% apart |
+| Consume p50 | 0.134 ms | 0.129 ms | -3.7% (-21% to +2.2%) | 0.7% apart |
+| Consume p99 | 3.19 ms | 4.24 ms | +33% (-13% to +47%) | 12% apart |
+
+The limit set beforehand, an interval that ends at 5% at most, was passed at the throughput. The last column says how
+much the machine moved by itself, so these runs do not settle the size of the cost, nor rule one out at the p99. The
+default of 15 seconds was not measured. Raise the interval if throughput or the tail matters more than a fresh
+count. The case is `group_lag` in `benchmark/record_scan_ab.sh`.
+
+**With a sharded control plane each vnode is measured on its own timer**, by the node that leads it, which was not
+measured. An answer about where ranges end serves every vnode that asks within a second, so at worst, with many
+vnodes whose timers have drifted apart, a broker is asked about once a second at the default interval.
+
+`group` is a name a client chooses. Past the limit, groups are added up per topic in `reader="other"` with no
+name, so the sum over a topic stays exact. The room is this metric's own, apart from
+`MALACHI_RETENTION_METRICS_MAX_GROUPS`, and a group gives its place back once it has no commit or its topic is gone.
+
+For one group, `GET /api/v1/groups/:group?topic=` breaks the count down by range, and with `&time_lag=true`
+says how old the first unread record of each range is.
+
 ## Durability tuning (group commit)
 
 Every produce is fsynced before its ack (with rf>1, on a majority of the segment's replicas); group

@@ -14,6 +14,8 @@ defmodule Malachi.Console.Reads do
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Console.Access
   alias Malachi.Console.Samples
+  alias Malachi.Consumer.FirstUnread
+  alias Malachi.Metadata
   alias Malachi.Metrics
   alias Malachi.Storage.FormatMarker
 
@@ -209,6 +211,33 @@ defmodule Malachi.Console.Reads do
       name == @coordinator or String.starts_with?(Atom.to_string(name), @vnode_coordinator_prefix)
     end)
   end
+
+  @doc """
+  Where each range of `topics` this node leads ends for its readers, for the lag of their consumer groups
+  (`Malachi.Consumer.Lag`), `:unknown` while this node has yet to recover it. A range that is not in it is not led
+  here.
+
+  An older sample does not answer: the groups go on committing, so against an end that stopped moving they
+  would look caught up. A node that has no fresh one exits, which the fan-out counts as one that did not answer.
+  """
+  @spec range_ends([Metadata.topic_name()]) :: %{Metadata.range_id() => non_neg_integer() | :unknown}
+  def range_ends(topics) do
+    topics = MapSet.new(topics)
+
+    case Samples.range_ends() do
+      {:ok, %{value: ends, stale: false}} -> Map.filter(ends, fn {{topic, _seq}, _end} -> topic in topics end)
+      :none -> %{}
+      _stale_or_unavailable -> exit(:range_ends_unavailable)
+    end
+  end
+
+  @doc """
+  The timestamp of the record at or after each of `positions` in `topic`, read here within `timeout_ms`
+  (`Malachi.Consumer.FirstUnread.times/3`). One that was not read is left out. Nothing else of a record is in it.
+  """
+  @spec first_unread_times(Metadata.topic_name(), [FirstUnread.position()], pos_integer()) ::
+          %{FirstUnread.position() => integer()}
+  def first_unread_times(topic, positions, timeout_ms), do: FirstUnread.times(topic, positions, timeout_ms)
 
   @doc """
   The active sessions of this node, which keeps its own (`Malachi.Auth.SessionManager`), each named by

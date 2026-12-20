@@ -268,6 +268,16 @@ defmodule Malachi.Cluster.DSRSMTest do
       assert DSRSM.topics_bound_to(dsrsm, "p") == expected
       assert DSRSM.topics_bound_to(dsrsm, "ghost") == []
 
+      # so do the topics a group committed on
+      committed =
+        Enum.reduce(expected, dsrsm, fn topic, dsrsm ->
+          {dsrsm, :ok} = DSRSM.command(dsrsm, topic, {:commit_offset, "g", topic, %{{topic, 0} => {0, 1}}})
+          dsrsm
+        end)
+
+      assert DSRSM.committed_topics(dsrsm) == []
+      assert committed |> DSRSM.committed_topics() |> Enum.sort() == expected
+
       # the backlog views come from every vnode too
       assert dsrsm |> DSRSM.backlog_views(%{"p" => ["g"]}) |> Enum.map(& &1.topic) |> Enum.sort() == expected
     end

@@ -40,6 +40,50 @@ defmodule Malachi.Console.ReadsTest do
     assert Enum.any?(versions, &(&1.machine == "user" and &1.member == "users"))
   end
 
+  describe "range_ends/1" do
+    setup do
+      Sampler.clear()
+      on_exit(fn -> Sampler.clear() end)
+    end
+
+    test "is the end of each range of the topics asked about, once a group committed on them" do
+      [topic, other, idle] = for name <- ["a", "b", "c"], do: "ends_#{name}_#{System.unique_integer([:positive])}"
+
+      for name <- [topic, other, idle] do
+        {:ok, root} = BrokerServer.create_topic(Malachi.LogBroker, name, 4)
+        {:ok, _placements} = BrokerServer.produce(Malachi.LogBroker, name, [Record.new("v", key: "k")])
+        if name != idle, do: :ok = BrokerServer.commit_offset(Malachi.LogBroker, "g", name, %{root => {0, 0}}, 0)
+      end
+
+      assert Reads.range_ends([topic, idle]) == %{{topic, 0} => 1}
+    end
+
+    test "a node whose broker does not answer exits rather than giving the end it read before" do
+      original = Application.get_env(:malachi, :console_sample_ms)
+      Application.put_env(:malachi, :console_sample_ms, 500)
+      on_exit(fn -> Application.put_env(:malachi, :console_sample_ms, original) end)
+      failed = fn -> Sampler.fetch(:range_ends, fn -> {:error, :down} end, interval_ms: 0) end
+
+      assert %{} = Reads.range_ends([])
+      # the sample is past its interval, and the read that would replace it failed within it
+      Process.sleep(510)
+      assert {:ok, %{stale: true}} = failed.()
+      assert catch_exit(Reads.range_ends([])) == :range_ends_unavailable
+
+      Sampler.clear()
+      assert failed.() == {:error, :unavailable}
+      assert catch_exit(Reads.range_ends([])) == :range_ends_unavailable
+    end
+
+    test "a node that runs no broker leads nothing" do
+      broker = Process.whereis(Malachi.LogBroker)
+      Process.unregister(Malachi.LogBroker)
+      on_exit(fn -> Process.whereis(Malachi.LogBroker) || Process.register(broker, Malachi.LogBroker) end)
+      assert Reads.range_ends(["any"]) == %{}
+      Process.register(broker, Malachi.LogBroker)
+    end
+  end
+
   describe "the format marker" do
     setup do
       original = Application.get_env(:malachi, :log_data_dir)

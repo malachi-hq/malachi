@@ -396,7 +396,7 @@ the replacement replica themselves, under the placement policies. Malachi does t
 replicas**, and does it differently for the **members of a vnode's own Raft group**. Everything below describes a sharded control plane
 (`MALACHI_LOG_VNODES` above 1, in a cluster); with a single metadata group there is no lease and no
 rebalancing, and one healing and one retention coordinator run for the whole cluster on the membership
-leader.
+leader. The worker that measures consumer group lag runs on the leader of the metadata's Raft group in both.
 
 Segment replicas are replenished where NorthGuard replenishes them. The leader of the vnode that owns a
 segment re-replicates it when a replica is lost (`Malachi.Cluster.HealCoordinator`, one per vnode this node

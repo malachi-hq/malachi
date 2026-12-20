@@ -50,7 +50,8 @@ defmodule Malachi.Console.Fanout do
   @type rpc :: (node(), module(), atom(), [term()], pos_integer() -> term())
 
   @doc """
-  Calls `Malachi.Console.Reads.function(args...)` on every alive node. Options:
+  Calls `Malachi.Console.Reads.function(args...)` on every alive node. `args` is the same list for every node, or a
+  function of the node that gives its own. Options:
 
     * `:nodes`, the nodes to ask, in place of the membership's alive members;
     * `:timeout_ms`, the bound on each call, #{@default_timeout_ms} by default;
@@ -60,8 +61,10 @@ defmodule Malachi.Console.Fanout do
   node's membership view could not be read, only this node is asked and the result says so
   (`membership_unavailable`): the other nodes were not asked, so `partial?/1` is true.
   """
-  @spec call(atom(), [term()], keyword()) :: result()
-  def call(function, args, opts \\ []) when is_atom(function) and is_list(args) do
+  @spec call(atom(), [term()] | (node() -> [term()]), keyword()) :: result()
+  def call(function, args, opts \\ []) when is_atom(function) and (is_list(args) or is_function(args, 1)) do
+    args_for = if is_list(args), do: fn _node -> args end, else: args
+
     {nodes, membership_unavailable} =
       case Keyword.fetch(opts, :nodes) do
         {:ok, nodes} -> {nodes, false}
@@ -73,7 +76,7 @@ defmodule Malachi.Console.Fanout do
     rpc = Keyword.get(opts, :rpc, &:erpc.call/5)
 
     nodes
-    |> BoundedFanout.map(timeout, &ask(rpc, &1, function, args, timeout), &{&1, :unanswered})
+    |> BoundedFanout.map(timeout, &ask(rpc, &1, function, args_for.(&1), timeout), &{&1, :unanswered})
     |> Enum.reduce(%{answers: [], unanswered: [], unsupported: []}, fn
       {node, {:ok, value}}, acc -> %{acc | answers: [{node, value} | acc.answers]}
       {node, :unsupported}, acc -> %{acc | unsupported: [node | acc.unsupported]}
@@ -130,6 +133,13 @@ defmodule Malachi.Console.Fanout do
       {:error, :unavailable} ->
         {[node()], true}
     end
+  end
+
+  @doc "`result` with the nodes that did not contribute to another fan-out of the same request, each named once."
+  @spec add_missing(result(), %{unanswered: [node()], unsupported: [node()]}) :: result()
+  def add_missing(result, %{unanswered: unanswered, unsupported: unsupported}) do
+    join = &Enum.sort(Enum.uniq(&1 ++ &2))
+    %{result | unanswered: join.(result.unanswered, unanswered), unsupported: join.(result.unsupported, unsupported)}
   end
 
   @doc """

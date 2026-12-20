@@ -60,6 +60,7 @@ defmodule Malachi.UnexpectedMessage do
     :rebalance,
     :orphan_sweeper,
     :backlog_quota,
+    :group_lag,
     :vnode_coordinator,
     :vnode_member_repair,
     :vnode_stray_sweeper
@@ -82,6 +83,7 @@ defmodule Malachi.UnexpectedMessage do
           | :rebalance
           | :orphan_sweeper
           | :backlog_quota
+          | :group_lag
           | :vnode_coordinator
           | :vnode_member_repair
           | :vnode_stray_sweeper

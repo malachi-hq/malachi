@@ -1,8 +1,8 @@
 defmodule Malachi.Retention.ConsumerMarks do
   @moduledoc """
-  How far a consumer group has read the sealed segments of one topic, from its commits. Pure: the sweep
-  (`Malachi.Cluster.Retention`) and whatever else asks what a group still has to read all answer it here, so
-  none of them can disagree about it.
+  How far a consumer group has read one topic, from its commits. Pure: the sweep
+  (`Malachi.Cluster.Retention`), the lag of a group (`Malachi.Consumer.Lag`) and whatever else asks what a group
+  still has to read all answer it here, so none of them can disagree about it.
 
   A **mark** is the lowest offset of a range somebody in the group still needs (`marks/3`). Every range nothing
   descends from has one reader, whose history is the range's ancestors and then the range itself
@@ -58,6 +58,15 @@ defmodule Malachi.Retention.ConsumerMarks do
   @typedoc "The lowest offset still needed of each range. A range nobody needs anything of has no entry."
   @type marks :: %{Metadata.range_id() => non_neg_integer()}
 
+  @typedoc """
+  The active segment of each range that has one: where it starts, and the range's end on the broker that leads
+  it, `:unknown` when that broker did not say.
+  """
+  @type tails :: %{Metadata.range_id() => {non_neg_integer(), non_neg_integer() | :unknown}}
+
+  @typedoc "How many records are unread, and whether the count is only a ceiling (`unread_records/3`)."
+  @type records :: %{count: non_neg_integer(), estimate: boolean()}
+
   @doc "The view of one topic, from all its `ranges` and the sealed segments of each."
   @spec view([Metadata.range_meta()], %{Metadata.range_id() => [segment()]}) :: view()
   def view(ranges, sealed) do
@@ -68,6 +77,25 @@ defmodule Malachi.Retention.ConsumerMarks do
       sealed: sealed,
       ends: for({id, [_ | _] = segments} <- sealed, into: %{}, do: {id, Broker.last_sealed_end(segments)})
     }
+  end
+
+  @doc """
+  `view/2` from sealed segments written as tuples (`t:Malachi.Metadata.sealed_span/0`), the form a broker sends
+  them in to keep what it copies small. The stretches a seal declared lost go along, or a reader whose mark
+  sits in one would count as behind on records nobody can read.
+  """
+  @spec view_of_spans([Metadata.range_meta()], %{Metadata.range_id() => [Metadata.sealed_span()]}) :: view()
+  def view_of_spans(ranges, spans) do
+    sealed =
+      Map.new(spans, fn {range_id, segments} ->
+        {range_id,
+         for(
+           {start, length, bytes, lost} <- segments,
+           do: %{state: :sealed, start_offset: start, length: length, stored_bytes: bytes, lost: lost}
+         )}
+      end)
+
+    view(ranges, sealed)
   end
 
   @doc """
@@ -155,7 +183,7 @@ defmodule Malachi.Retention.ConsumerMarks do
   @spec unread(view(), marks()) :: %{Metadata.range_id() => [{segment(), non_neg_integer()}]}
   def unread(view, marks) do
     for {range_id, mark} <- marks,
-        from = max(mark, Map.get(view.starts, range_id, 0)),
+        from = from(view, range_id, mark),
         [_ | _] = segments <- [view.sealed |> Map.get(range_id, []) |> Enum.reject(&read?(&1, from))],
         into: %{},
         do: {range_id, Enum.map(segments, &{&1, unread_bytes(&1, from)})}
@@ -168,6 +196,124 @@ defmodule Malachi.Retention.ConsumerMarks do
       total -> total + bytes
     end
   end
+
+  @doc """
+  How many records a group with `marks` has not read, the active segments included (`tails`), or `:unknown`
+  when the end of a range it needs is.
+
+  What is counted is offsets, less the stretches a seal declared lost, what lies below a range's logical start
+  and what retention already removed. A produce that failed may have used up an offset no record holds, which
+  nothing in the control plane tells.
+
+  The count is an `estimate` when part of it is in a range that holds keys none of the view's `readers` does: an
+  ancestor holds the records of every range it split into, so one reader's share of it is at most what is counted.
+  A range that merged into a reader is all that reader's. It is one too when a stretch lost among what is unread is
+  itself only a ceiling.
+
+      iex> root = %{id: {"t", 0}, parents: []}
+      iex> sealed = %{{"t", 0} => [%{state: :sealed, start_offset: 0, length: 50, stored_bytes: 500}]}
+      iex> view = Malachi.Retention.ConsumerMarks.view([root], sealed)
+      iex> Malachi.Retention.ConsumerMarks.unread_records(view, %{{"t", 0} => 40}, %{{"t", 0} => {50, 100}})
+      %{count: 60, estimate: false}
+      iex> Malachi.Retention.ConsumerMarks.unread_records(view, %{{"t", 0} => 40}, %{{"t", 0} => {50, :unknown}})
+      :unknown
+  """
+  @spec unread_records(view(), marks(), tails()) :: records() | :unknown
+  def unread_records(view, marks, tails) do
+    Enum.reduce_while(marks, %{count: 0, estimate: false}, fn {range_id, mark}, acc ->
+      case unread_of_range(view, range_id, mark, tails) do
+        :unknown ->
+          {:halt, :unknown}
+
+        %{count: count, ceiling: ceiling} ->
+          estimate = acc.estimate or ceiling or (count > 0 and shared?(view, range_id))
+          {:cont, %{count: acc.count + count, estimate: estimate}}
+      end
+    end)
+  end
+
+  # Whether the range holds keys that none of the view's readers does. The readers of a topic never overlap, so what
+  # they have of its slice adds up.
+  defp shared?(view, range_id) do
+    not Enum.any?(view.readers, &(&1.id == range_id)) and
+      case Enum.find(view.ranges, &(&1.id == range_id)) do
+        nil ->
+          true
+
+        range ->
+          held =
+            for reader <- view.readers,
+                do: max(0, min(reader.key_end, range.key_end) - max(reader.key_start, range.key_start))
+
+          Enum.sum(held) < range.key_end - range.key_start
+      end
+  end
+
+  @doc """
+  Where the first record `reader`, a range of the view, has not read is: the range that holds it and its
+  offset, going through the range's history in order. `nil` when there is none, or
+  when the end of the range it would be in is unknown.
+
+      iex> [root, left] = [%{id: {"t", 0}, parents: []}, %{id: {"t", 1}, parents: [{"t", 0}]}]
+      iex> sealed = %{{"t", 0} => [%{state: :sealed, start_offset: 0, length: 10}]}
+      iex> view = Malachi.Retention.ConsumerMarks.view([root, left], sealed)
+      iex> tails = %{{"t", 1} => {0, 5}}
+      iex> Malachi.Retention.ConsumerMarks.first_unread(view, left, %{{"t", 0} => 7, {"t", 1} => 0}, tails)
+      {{"t", 0}, 7}
+      iex> Malachi.Retention.ConsumerMarks.first_unread(view, left, %{{"t", 0} => 10, {"t", 1} => 2}, tails)
+      {{"t", 1}, 2}
+      iex> Malachi.Retention.ConsumerMarks.first_unread(view, left, %{{"t", 0} => 10, {"t", 1} => 5}, tails)
+      nil
+  """
+  @spec first_unread(view(), Metadata.range_meta(), marks(), tails()) :: {Metadata.range_id(), non_neg_integer()} | nil
+  def first_unread(view, reader, marks, tails) do
+    Enum.find_value(RangeHistory.sources(reader), fn range_id ->
+      with mark when is_integer(mark) <- Map.get(marks, range_id),
+           offset when is_integer(offset) <- first_unread_offset(view, range_id, mark, tails),
+           do: {range_id, offset}
+    end)
+  end
+
+  defp first_unread_offset(view, range_id, mark, tails) do
+    from = from(view, range_id, mark)
+    unread = view.sealed |> Map.get(range_id, []) |> Enum.reject(&read?(&1, from))
+
+    case Enum.min_by(unread, & &1.start_offset, fn -> nil end) do
+      nil -> if tail_records(tails, range_id, from) not in [0, :unknown], do: tail_from(tails, range_id, from)
+      segment -> Holes.next_readable(max(from, segment.start_offset), Metadata.lost(segment))
+    end
+  end
+
+  defp unread_of_range(view, range_id, mark, tails) do
+    from = from(view, range_id, mark)
+    segments = Map.get(view.sealed, range_id, [])
+
+    case tail_records(tails, range_id, from) do
+      :unknown ->
+        :unknown
+
+      tail ->
+        %{
+          count: segments |> Enum.map(&unread_offsets(&1, from)) |> Enum.sum() |> Kernel.+(tail),
+          ceiling:
+            Enum.any?(segments, &Holes.upper_bound_between?(from, &1.start_offset + &1.length, Metadata.lost(&1)))
+        }
+    end
+  end
+
+  # Never below zero: the end and the mark are read at different times, and a commit may be ahead of the end.
+  defp tail_records(tails, range_id, from) do
+    case tails do
+      %{^range_id => {_start, :unknown}} -> :unknown
+      %{^range_id => {_start, tail_end}} -> max(0, tail_end - tail_from(tails, range_id, from))
+      _no_active_segment -> 0
+    end
+  end
+
+  defp tail_from(tails, range_id, from), do: tails |> Map.fetch!(range_id) |> elem(0) |> max(from)
+
+  # Records below the range's logical start are nobody's to read.
+  defp from(view, range_id, mark), do: max(mark, Map.get(view.starts, range_id, 0))
 
   # Only for a segment with something unread, so it holds at least one record.
   defp unread_bytes(segment, from) do

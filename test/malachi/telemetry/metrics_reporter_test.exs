@@ -457,6 +457,90 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert rows.() == []
     end
 
+    test "what each group is behind replaces the previous report, and the unmeasured ones are counted" do
+      topic = unique_topic()
+      report = in_process(&Telemetry.consumer_group_lag/2)
+      forget_stopped_reporters()
+      unmeasured = Metrics.group_lag_snapshot().unmeasured
+
+      report.([%{{"a", topic} => 60, {"b", topic} => 0}, [{"c", topic}]])
+
+      assert behind(topic) == [
+               %{topic: topic, reader: :group, group: "a", records: 60},
+               %{topic: topic, reader: :group, group: "b", records: 0}
+             ]
+
+      assert Metrics.group_lag_snapshot().unmeasured == unmeasured + 1
+
+      report.([%{{"c", topic} => 5}, []])
+      assert behind(topic) == [%{topic: topic, reader: :group, group: "c", records: 5}]
+      assert Metrics.group_lag_snapshot().unmeasured == unmeasured
+
+      report.([%{}, []])
+      assert behind(topic) == []
+    end
+
+    test "a group gives its place under the cap back when its reporter no longer names it, or stops" do
+      [topic, other] = [unique_topic(), unique_topic()]
+      original = Application.get_env(:malachi, :group_metrics_max_groups)
+      on_exit(fn -> restore_env(:group_metrics_max_groups, original) end)
+      forget_stopped_reporters()
+      Application.put_env(:malachi, :group_metrics_max_groups, :ets.info(:malachi_lag_groups, :size) + 1)
+      {first, stop} = in_stoppable_process(&Telemetry.consumer_group_lag/2)
+      second = in_process(&Telemetry.consumer_group_lag/2)
+      labels = fn topic -> topic |> behind() |> Enum.map(&{&1.reader, &1.group, &1.records}) |> Enum.sort() end
+
+      first.([%{{"a", topic} => 1, {"b", topic} => 2, {"c", topic} => 3}, []])
+      assert labels.(topic) == [{:group, "a", 1}, {:other, "", 5}]
+
+      # unmeasured for a pass, it keeps its place
+      first.([%{{"b", topic} => 2}, [{"a", topic}]])
+      assert labels.(topic) == [{:other, "", 2}]
+      first.([%{{"a", topic} => 1, {"b", topic} => 2}, []])
+      assert labels.(topic) == [{:group, "a", 1}, {:other, "", 2}]
+
+      # gone, it does not
+      first.([%{{"b", topic} => 2}, []])
+      assert labels.(topic) == [{:group, "b", 2}]
+      second.([%{{"d", other} => 4}, []])
+      assert labels.(other) == [{:other, "", 4}]
+
+      # the vnode changed hands on this node: the place goes with whoever reports the group now
+      second.([%{{"b", topic} => 2}, []])
+      first.([%{}, []])
+      assert labels.(topic) == [{:group, "b", 2}]
+
+      second.([%{}, []])
+      first.([%{{"b", topic} => 2}, []])
+      _ = :sys.get_state(Malachi.Metrics)
+      stop.()
+      _ = :sys.get_state(Malachi.Metrics)
+      assert labels.(topic) == []
+      second.([%{{"d", other} => 4}, []])
+      assert labels.(other) == [{:group, "d", 4}]
+    end
+
+    test "names that are not valid text are exported as text, added up where they come out the same" do
+      topic = unique_topic()
+      report = in_process(&Telemetry.consumer_group_lag/2)
+      report.([%{{<<"g", 0xFE>>, topic} => 1, {<<"g", 0xFF>>, topic} => 2, {"g", topic <> <<0xFF>>} => 4}, []])
+      assert behind(topic) == [%{topic: topic, reader: :group, group: "g\uFFFD", records: 3}]
+      assert [%{group: "g", records: 4}] = behind(topic <> "\uFFFD")
+    end
+
+    # What the reporters of an earlier test left goes when the metrics process hears that they stopped.
+    defp forget_stopped_reporters, do: :sys.get_state(Malachi.Metrics)
+
+    defp behind(topic), do: Enum.filter(Metrics.group_lag_snapshot().records, &(&1.topic == topic))
+
+    # Runs `emit` in a process of its own, as each lag reporter does, one call at a time.
+    defp in_stoppable_process(emit) do
+      agent = start_supervised!({Agent, fn -> nil end}, id: make_ref(), restart: :temporary)
+      {&Agent.get(agent, fn nil -> apply(emit, &1) end), fn -> Agent.stop(agent) end}
+    end
+
+    defp in_process(emit), do: emit |> in_stoppable_process() |> elem(0)
+
     test "a sweep lands in the duration histogram" do
       before = Metrics.retention_snapshot().sweeps.count
 
@@ -603,7 +687,7 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert reported == expected
       # One entry per server label plus `other`, times the three kinds. The count is asserted so a new
       # label has to be a deliberate change here rather than a silent widening of the exported series.
-      assert length(reported) == 42
+      assert length(reported) == 45
     end
   end
 end

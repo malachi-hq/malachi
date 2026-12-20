@@ -262,6 +262,45 @@ defmodule Malachi.Retention.BacklogQuotaTest do
     PollingHelper.wait_until!(fn -> BacklogQuota.check("t", ctx.table) == :ok end)
   end
 
+  describe "Metadata.lag_views/1" do
+    @describetag worker: false
+
+    test "takes the topics some group committed on, with the groups that did and the active segments" do
+      apply! = fn command, state ->
+        {state, reply} = Metadata.apply(state, command, 42)
+        refute match?({:error, _}, reply)
+        state
+      end
+
+      root = {"a", 0}
+
+      state =
+        Enum.reduce(
+          [
+            {:create_topic, "a", 4},
+            {:create_topic, "idle", 4},
+            {:open_group, "joined", "a"},
+            {:open_group, "joined", "idle"},
+            {:register_segment, root, {root, 0}, [:b1, :b2], 0},
+            {:seal_segment, {root, 0}, 10, 100, 1},
+            {:register_segment, root, {root, 1}, [:b2, :b1], 10},
+            {:commit_offset, "g", "a", %{root => {0, 4}}}
+          ],
+          Metadata.new(),
+          apply!
+        )
+
+      assert Metadata.committed_topics(state) == ["a"]
+
+      assert [%{topic: "a", ranges: [%{id: ^root}]} = view] = Metadata.lag_views(state)
+      assert view.sealed == %{root => [{0, 10, 100, []}]}
+      assert view.active == %{root => {10, :b2}}
+      assert view.groups == [{"g", %{root => {0, 4}}}]
+      assert Metadata.lag_view(state, "a") == %{view | groups: []}
+      assert Metadata.lag_view(state, "ghost") == %{topic: "ghost", ranges: [], sealed: %{}, active: %{}, groups: []}
+    end
+  end
+
   describe "Metadata.backlog_views/2" do
     @describetag worker: false
 

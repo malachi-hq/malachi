@@ -255,6 +255,11 @@ defmodule Malachi.Cluster.DSRSM do
   def backlog_views(%__MODULE__{vnodes: vnodes}, groups_by_policy),
     do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.backlog_views(&1, groups_by_policy))
 
+  @doc "The topics some consumer group has committed on, across every vnode."
+  @spec committed_topics(t()) :: [Metadata.topic_name()]
+  def committed_topics(%__MODULE__{vnodes: vnodes}),
+    do: vnodes |> Map.values() |> Enum.flat_map(&Metadata.committed_topics/1)
+
   @doc """
   The union of every vnode's `Metadata`: a single flat view for whole-cluster consumers (retention,
   healing) that iterate all segments. Topics/ranges/segments/offsets are disjoint across vnodes (each

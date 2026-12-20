@@ -198,6 +198,11 @@ config :malachi,
   # metadata refresh (a second by default). With no such
   # policy a pass is one read of this node's policy replica. The suite asks for its passes one by one.
   backlog_interval_ms: parse_int.("MALACHI_BACKLOG_INTERVAL_MS", if(config_env() == :test, do: 3_600_000, else: 5_000)),
+  # How often the records each consumer group is behind are measured for the metrics, and how many
+  # {topic, group} pairs keep a series of their own on a node. The suite asks for its passes one by one.
+  group_lag_interval_ms:
+    parse_int.("MALACHI_GROUP_LAG_INTERVAL_MS", if(config_env() == :test, do: 3_600_000, else: 15_000)),
+  group_metrics_max_groups: parse_int.("MALACHI_GROUP_METRICS_MAX_GROUPS", 1_000),
   # Internal roll of a segment's own log: when its file reaches this many bytes or this age, the store
   # seals that file (writing the sparse-index sidecar) and opens the next one inside the same segment
   # directory. Distinct from MALACHI_SEGMENT_MAX_BYTES below, which is the broker sealing a SEGMENT in

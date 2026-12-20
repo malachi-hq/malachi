@@ -10,7 +10,9 @@ defmodule Malachi.RecordScan.Budget do
     * `:search`, on the node that received the request, at most `searches` of them;
     * `:reader`, on the node that runs the reads, at most `readers`;
     * `:record`, a single record read, at most `record_reads`, apart from the others so that open searches
-      never keep a record from opening.
+      never keep a record from opening;
+    * `:lag`, a reader of how old the first unread records of a consumer group are
+      (`Malachi.Consumer.FirstUnread`), at most `lag_reads`. It is nobody's search, so no user's limit counts it.
 
   One user holds at most `searches_per_user` searches on a node, counting a search once however many of its
   slots are on that node, and at most `record_reads_per_user` record reads.
@@ -18,7 +20,8 @@ defmodule Malachi.RecordScan.Budget do
   ## Read turns
 
   A read runs in the process that appends to the range, so a node runs one at a time, handed out in the
-  order they were asked for (`request_turn/3`, `grant/2`). The read is charged when it ends (`finish_turn/5`):
+  order they were asked for (`request_turn/3`, `grant/2`), but a `:lag` holder waits for as long as anybody else
+  does: an operator's search is not held up by a number somebody watches. The read is charged when it ends (`finish_turn/5`):
   the charge comes off a balance refilled at `read_bytes_per_sec`, at most one second's worth, and the next
   read waits while the balance is negative. Each read also buys a pause of four times its duration, at most
   five seconds, so the reads of a node keep the append process busy about a fifth of the time whatever their
@@ -35,7 +38,7 @@ defmodule Malachi.RecordScan.Budget do
   @pause_factor 4
   @max_pause_ms 5_000
 
-  @type kind :: :search | :reader | :record
+  @type kind :: :search | :reader | :record | :lag
   @type holder :: term()
   @type user :: String.t()
 
@@ -84,7 +87,7 @@ defmodule Malachi.RecordScan.Budget do
   slot of that kind left, `{:error, :user_busy}` when the user has none left on this node.
   """
   @spec admit(t(), holder(), kind(), user(), term()) :: {:ok, t()} | {:error, :busy | :user_busy | :already_admitted}
-  def admit(%__MODULE__{} = budget, holder, kind, user, search_id) when kind in [:search, :reader, :record] do
+  def admit(%__MODULE__{} = budget, holder, kind, user, search_id) when kind in [:search, :reader, :record, :lag] do
     cond do
       Map.has_key?(budget.slots, holder) -> {:error, :already_admitted}
       node_full?(budget, kind) -> {:error, :busy}
@@ -95,10 +98,12 @@ defmodule Malachi.RecordScan.Budget do
 
   defp node_full?(budget, :search), do: count(budget, &(&1 == :search)) >= budget.limits.searches
   defp node_full?(budget, :record), do: count(budget, &(&1 == :record)) >= budget.limits.record_reads
-
+  defp node_full?(budget, :lag), do: count(budget, &(&1 == :lag)) >= budget.limits.lag_reads
   defp node_full?(budget, :reader), do: count(budget, &(&1 == :reader)) >= budget.limits.readers
 
   defp count(budget, kind?), do: Enum.count(budget.slots, fn {_holder, {kind, _user, _id}} -> kind?.(kind) end)
+
+  defp user_full?(_budget, :lag, _user, _search_id), do: false
 
   defp user_full?(budget, :record, user, _search_id) do
     held = Enum.count(budget.slots, fn {_holder, slot} -> match?({:record, ^user, _id}, slot) end)
@@ -107,7 +112,7 @@ defmodule Malachi.RecordScan.Budget do
 
   defp user_full?(budget, _search_kind, user, search_id) do
     searches =
-      for {_holder, {kind, ^user, id}} <- budget.slots, kind != :record, into: MapSet.new(), do: id
+      for {_holder, {kind, ^user, id}} <- budget.slots, kind in [:search, :reader], into: MapSet.new(), do: id
 
     not MapSet.member?(searches, search_id) and MapSet.size(searches) >= budget.limits.searches_per_user
   end
@@ -119,7 +124,7 @@ defmodule Malachi.RecordScan.Budget do
   @doc "How many slots of each kind are taken."
   @spec in_use(t()) :: %{kind() => non_neg_integer()}
   def in_use(%__MODULE__{} = budget) do
-    Enum.reduce(budget.slots, %{search: 0, reader: 0, record: 0}, fn {_holder, {kind, _user, _id}}, acc ->
+    Enum.reduce(budget.slots, %{search: 0, reader: 0, record: 0, lag: 0}, fn {_holder, {kind, _user, _id}}, acc ->
       Map.update!(acc, kind, &(&1 + 1))
     end)
   end
@@ -140,7 +145,7 @@ defmodule Malachi.RecordScan.Budget do
   defp queued?(budget, holder), do: Enum.any?(budget.waiting, &match?({^holder, _ticket}, &1))
 
   @doc """
-  Hands the turn to the first holder waiting, when no read runs, the pause is over and the balance is not
+  Hands the turn to the first holder waiting, a `:lag` one only when no other waits, when no read runs, the pause is over and the balance is not
   negative. Answers `{granted, budget, wait}`: `granted` is `{holder, ticket}` or nil, and `wait` how many
   milliseconds from `now` to ask again (nil when nobody waits or a read runs, whose end asks again).
   """
@@ -156,10 +161,12 @@ defmodule Malachi.RecordScan.Budget do
         {nil, budget, wait(budget, now)}
 
       true ->
-        [{holder, _ticket} = next | waiting] = budget.waiting
-        {next, %{budget | waiting: waiting, turn: holder}, nil}
+        {holder, _ticket} = next = Enum.find(budget.waiting, hd(budget.waiting), &(not lag?(budget, &1)))
+        {next, %{budget | waiting: List.delete(budget.waiting, next), turn: holder}, nil}
     end
   end
+
+  defp lag?(budget, {holder, _ticket}), do: match?({:lag, _user, _id}, Map.get(budget.slots, holder))
 
   defp wait(budget, now) do
     rate = budget.limits.read_bytes_per_sec

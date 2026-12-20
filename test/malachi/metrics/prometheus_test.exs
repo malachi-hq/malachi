@@ -352,6 +352,24 @@ defmodule Malachi.Metrics.PrometheusTest do
       }
     end
 
+    test "the records each group is behind, and the groups that could not be measured" do
+      records = [
+        %{topic: "orders", reader: :group, group: "billing", records: 60},
+        %{topic: "orders", reader: :other, group: "", records: 0}
+      ]
+
+      export =
+        &(MetricsFixtures.system() |> Prometheus.export([], flush(), retention(), [], &1) |> IO.iodata_to_binary())
+
+      out = export.(%{records: records, unmeasured: 2})
+
+      assert out =~ "# TYPE malachi_group_records_behind gauge\n"
+      assert out =~ ~s(malachi_group_records_behind{topic="orders",reader="group",group="billing"} 60\n)
+      assert out =~ ~s(malachi_group_records_behind{topic="orders",reader="other",group=""} 0\n)
+      assert out =~ "malachi_group_lag_unmeasured 2\n"
+      assert render_retention(retention()) =~ "malachi_group_lag_unmeasured 0\n"
+    end
+
     defp render_retention(retention),
       do: Prometheus.export(MetricsFixtures.system(), [], flush(), retention) |> IO.iodata_to_binary()
 

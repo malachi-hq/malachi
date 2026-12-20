@@ -216,6 +216,38 @@ defmodule Malachi.RecordScan.ReaderTest do
     assert Governor.in_use(governor).reader == 0
   end
 
+  describe "with a deadline" do
+    defp in_ms(ms), do: System.monotonic_time(:millisecond) + ms
+
+    test "nothing is asked of a copy once it has passed", ctx do
+      topic = topic_with([Record.new("v", key: "k")])
+      {:ok, reader} = start_reader(ctx, topic, kind: :lag, deadline: in_ms(300))
+      assert {:ok, %{items: [_]}} = page(reader, 0, %{at: 0, seeking: false})
+      Process.sleep(310)
+      next_turn(ctx)
+      assert {:error, _deadline} = page(reader, 0, %{at: 0, seeking: false})
+    end
+
+    test "it starts within it or not at all, and keeps no slot", ctx do
+      topic = topic_with([])
+      shard = DataPlaneRouter.shard_for(topic)
+      :ok = :sys.suspend(shard)
+      on_exit(fn -> :sys.resume(shard) end)
+
+      {us, refused} = :timer.tc(fn -> start_reader(ctx, topic, kind: :lag, deadline: in_ms(100)) end)
+      assert refused == {:error, :unavailable}
+      assert us < 2_000_000
+      :sys.resume(shard)
+      assert Governor.in_use(ctx.governor).lag == 0
+
+      :ok = :sys.suspend(ctx.governor)
+      assert start_reader(ctx, topic, kind: :lag, deadline: in_ms(50)) == {:error, :unavailable}
+      :ok = :sys.resume(ctx.governor)
+      # the slot it was given after it stopped waiting went back with it
+      PollingHelper.wait_until!(fn -> Governor.in_use(ctx.governor).lag == 0 end)
+    end
+  end
+
   test "a reader nobody claims in time ends and gives its slot back; a claimed one stays", ctx do
     topic = topic_with([])
 
@@ -360,6 +392,20 @@ defmodule Malachi.RecordScan.ReaderTest do
       next_turn(ctx)
       assert {:ok, _page} = page(reader, 0, %{at: 2, seeking: false})
       assert GenServer.call(copies.head, :asked) == 2
+    end
+
+    test "a copy is waited for no longer than the reader's deadline", ctx do
+      copies = sealed_on_two_copies()
+      for copy <- [copies.head, copies.other], do: :ok = GenServer.call(copy, {:setup, copies.primary, 5_000})
+
+      deadline = System.monotonic_time(:millisecond) + 300
+      {:ok, reader} = start_reader(ctx, "copies", broker: copies.server, kind: :lag, deadline: deadline)
+      assert {:error, _unanswered} = page(reader, 0, %{at: 0, seeking: false})
+
+      late = System.monotonic_time(:millisecond) - deadline
+      # the first copy would be waited for a second, 700 ms past the deadline
+      assert late < 500, "the read held the node's turn for #{late} ms past its deadline"
+      assert GenServer.call(copies.head, :asked) == 1
     end
 
     test "this node's copy is read first, wherever it stands in the replica set", ctx do

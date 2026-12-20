@@ -16,6 +16,7 @@ defmodule Malachi.RecordScan.Limits do
   | `searches_per_user` | 2 | searches of one user on one node, counted once per search |
   | `record_reads` | 4 | single record reads on a node |
   | `record_reads_per_user` | 2 | single record reads of one user on one node |
+  | `lag_reads` | 2 | reads of a consumer group's time lag on a node |
   | `request_bytes` | 256 MiB | read cost one request may charge before it stops |
   | `request_ms` | 60 s | how long one request reads before it stops |
   """
@@ -31,6 +32,7 @@ defmodule Malachi.RecordScan.Limits do
     searches_per_user: 2,
     record_reads: 4,
     record_reads_per_user: 2,
+    lag_reads: 2,
     request_bytes: 256 * @mib,
     request_ms: 60_000
   ]
@@ -47,6 +49,7 @@ defmodule Malachi.RecordScan.Limits do
           searches_per_user: pos_integer(),
           record_reads: pos_integer(),
           record_reads_per_user: pos_integer(),
+          lag_reads: pos_integer(),
           request_bytes: pos_integer(),
           request_ms: pos_integer()
         }

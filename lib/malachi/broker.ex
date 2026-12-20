@@ -432,6 +432,24 @@ defmodule Malachi.Broker do
   def backlog_views(%__MODULE__{} = broker, groups_by_policy),
     do: DSRSM.backlog_views(broker.dsrsm, groups_by_policy)
 
+  @doc """
+  Where each range whose active segment is led by a broker `leads?` accepts ends for its readers
+  (`durable_end/2`), for the topics some consumer group committed on: one number per range, so a caller that only
+  counts what is left to read does not copy the topic's segments, as a `scan_view/2` would. A range whose end
+  this frontend has yet to recover (`unrecovered?/2`, `horizon_pending?/2`) is `:unknown`.
+  """
+  @spec range_ends(t(), (Metadata.broker() -> boolean())) :: %{Metadata.range_id() => non_neg_integer() | :unknown}
+  def range_ends(%__MODULE__{} = broker, leads?) do
+    for topic <- DSRSM.committed_topics(broker.dsrsm),
+        %{id: id} <- DSRSM.ranges_of_topic(broker.dsrsm, topic),
+        segment = active_segment(broker, id),
+        leads?.(primary(segment)),
+        into: %{} do
+      unknown? = unrecovered?(broker, id) or horizon_pending?(broker, id)
+      {id, if(unknown?, do: :unknown, else: durable_end(broker, id))}
+    end
+  end
+
   @doc "Those of `groups` that have neither joined nor committed on `topic`, in the order given."
   @spec unknown_groups(t(), Metadata.topic_name(), [Metadata.group()]) :: [Metadata.group()]
   def unknown_groups(%__MODULE__{} = broker, topic, groups),
@@ -1342,7 +1360,7 @@ defmodule Malachi.Broker do
 
     case DSRSM.get_range(broker.dsrsm, topic, range_id) do
       %{state: :active} ->
-        case Map.get(broker.segments, range_id) || registered_active_segment(broker, range_id) do
+        case active_segment(broker, range_id) do
           nil -> :none
           segment -> {:active, segment.id, primary(segment)}
         end
@@ -1380,6 +1398,10 @@ defmodule Malachi.Broker do
         false
     end
   end
+
+  # The segment a range takes appends in as this frontend writes it, or as the control plane has it.
+  defp active_segment(broker, range_id),
+    do: Map.get(broker.segments, range_id) || registered_active_segment(broker, range_id)
 
   # The range's write head as the metadata records it. A segment with an empty replica set is skipped
   # rather than returned: there is no primary to fence, and `primary/1` would raise inside the broker
