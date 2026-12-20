@@ -6,8 +6,10 @@ defmodule Malachi.Console.ApiStreamTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Auth
+  alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Stream, as: ConsoleStream
+  alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.DashboardHelper
@@ -283,6 +285,13 @@ defmodule Malachi.Console.ApiStreamTest do
       end
     end
 
+    # Reads all along rather than once at the end: a stream that was closed still has its last events to read, so
+    # only a reader that has caught up can tell.
+    defp assert_open_for(socket, ms, started \\ System.monotonic_time(:millisecond)) do
+      assert {:ok, _events} = :gen_tcp.recv(socket, 0, 5_000)
+      if System.monotonic_time(:millisecond) - started < ms, do: assert_open_for(socket, ms, started)
+    end
+
     # The last chunk of a chunked body is empty: the response ended, rather than the connection breaking.
     defp ended?(stream), do: await_end(stream.socket, stream.buffer)
 
@@ -320,9 +329,41 @@ defmodule Malachi.Console.ApiStreamTest do
     test "it ends even when events never stop arriving", ctx do
       stream = open(ctx.secret)
       :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
-      busy = Task.async(fn -> for n <- 1..40, do: next!(ctx, n) && Process.sleep(25) end)
+      # Events for far longer than a check takes to come due, and closer together than a heartbeat.
+      busy = Task.async(fn -> for n <- 1..320, do: next!(ctx, n) && Process.sleep(25) end)
       assert ended?(stream)
-      Task.await(busy)
+      assert Task.yield(busy, 0) == nil, "the stream ended only once the events had stopped"
+      Task.shutdown(busy, :brutal_kill)
+    end
+
+    # Served in this process, so what the stream leaves in its mailbox can be seen: over a socket the
+    # connection process would throw it away unread.
+    test "it takes the events still queued for it along when it ends", ctx do
+      {:ok, subject} = Access.resolve(ctx.secret, {127, 0, 0, 1}, "")
+      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
+      streaming = self()
+
+      queueing =
+        Task.async(fn ->
+          wait_until(fn -> Map.has_key?(:sys.get_state(ctx.hub).subscribers, streaming) end)
+          # Held past the check with events waiting, it writes one at most before it finds its access gone.
+          true = :erlang.suspend_process(streaming)
+          for n <- 1..5, do: next!(ctx, n)
+          Process.sleep(150)
+          queued = streaming |> Process.info(:message_queue_len) |> elem(1)
+          true = :erlang.resume_process(streaming)
+          queued
+        end)
+
+      conn =
+        ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), StreamAccess.watch(subject, :viewer),
+          hub: ctx.hub,
+          heartbeat_ms: 5_000
+        )
+
+      assert conn.halted
+      assert Task.await(queueing) >= 5
+      refute_received {:console_stream_event, _event}
     end
 
     test "a login session's stream is left open", ctx do
@@ -348,12 +389,11 @@ defmodule Malachi.Console.ApiStreamTest do
         end
 
       # Past several checks it is still open.
-      Process.sleep(300)
-      assert {:ok, _events} = :gen_tcp.recv(by_token, 0, 5_000)
+      assert_open_for(by_token, 300)
 
       :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
       assert {:closed, _rest} = read_to_end(by_token, "")
-      assert {:ok, _events} = :gen_tcp.recv(by_session, 0, 5_000)
+      assert_open_for(by_session, 300)
       :gen_tcp.close(by_session)
     end
   end
