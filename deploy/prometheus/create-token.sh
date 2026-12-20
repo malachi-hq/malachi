@@ -9,6 +9,9 @@
 # a second run creates a new one, writes it, and only then revokes the ones earlier runs created, so whichever of
 # them a failed run leaves on the volume still works, and the next run revokes the other. Prometheus reads the file again on every scrape; nothing is restarted.
 #
+# Run one at a time: nothing serializes two runs, and each revokes the other's token as one it replaces, which
+# can leave a revoked one on the volume (the target is down with a 401). Running it once more repairs that.
+#
 # --cluster is docker-compose.cluster-durable.yml, whose three nodes take the same token. That file needs the
 # variables scripts/cluster_dist_lib.sh set, so run this in the shell that started it. The compose project is
 # COMPOSE_PROJECT_NAME, or compose's own default, as for `docker compose up`.
@@ -56,7 +59,9 @@ node_rpc() { "${compose[@]}" exec -T "$service" bin/malachi rpc "$1"; }
 abandoned=0
 cleanup() {
   [ "$abandoned" -eq 1 ] || return 0
-  node_rpc "Malachi.Auth.revoke_api_token(\"$owner\", \"$name\", \"$actor\")" > /dev/null 2>&1 ||
+  # A refused revocation is an answer, not a failed command, so it is the answer that is checked.
+  node_rpc "IO.inspect(Malachi.Auth.revoke_api_token(\"$owner\", \"$name\", \"$actor\"))" 2> /dev/null |
+    grep -qE '^(:ok|\{:error, :token_not_found\})' ||
     say "if a token named $name was created, no one holds it: revoke it once the node answers" >&2
 }
 trap cleanup EXIT

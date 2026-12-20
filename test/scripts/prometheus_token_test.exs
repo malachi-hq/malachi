@@ -39,6 +39,7 @@ defmodule PrometheusTokenTest do
     stub(bin, "docker", @docker_stub)
     File.write!(Path.join(root, "create.out"), "a warning\n#{@token}\n")
     File.write!(Path.join(root, "list.out"), "revoked: 2\n")
+    File.write!(Path.join(root, "revoke.out"), ":ok\n")
     on_exit(fn -> File.rm_rf!(root) end)
     %{root: root, bin: bin}
   end
@@ -122,9 +123,26 @@ defmodule PrometheusTokenTest do
     assert {"revoke", revoked} = List.last(calls(ctx))
     assert revoked =~ ~s(revoke_api_token("admin", "#{name}")
 
+    # Never created after all, so there is nothing to warn of.
+    set(ctx, "revoke.out", "{:error, :token_not_found}\n")
+    {out, 1} = create(ctx)
+    refute out =~ "no one holds it"
+
+    # A refusal is an answer of a command that succeeded.
+    set(ctx, "revoke.out", "{:error, :timeout}\n")
+    {out, 1} = create(ctx)
+    assert out =~ "no one holds it: revoke it once the node answers"
+
     set(ctx, "revoke.fail")
     {out, 1} = create(ctx)
     assert out =~ "no one holds it: revoke it once the node answers"
+  end
+
+  test "an interrupt before the write revokes the token as well", ctx do
+    set(ctx, "rm.interrupt")
+    {out, 1} = create(ctx)
+    assert steps(ctx) == ["create", "rm", "revoke"]
+    refute out =~ "mlc_"
   end
 
   # The container may have replaced the file before compose failed or the operator pressed Ctrl-C, so the token
