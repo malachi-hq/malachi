@@ -37,9 +37,11 @@ defmodule Malachi.Auth.ApiTokenUpgradeMultinodeTest do
 
   test "a member on the previous release holds the tokens back on every member, and finalizing applies them" do
     group = UpgradeGroup.start(UserMachine, [nil, nil, @older], "token_upgrade")
-    for user <- ["ops", "gone"], do: assert({:ok, :ok} = command(group, {:put_user, user, "h", [], :viewer}))
+    # A new group starts at version 0, which refuses a user with a role: the marker, in the oldest shape, goes first.
     barrier(group)
     await_effective(group, @older)
+    for user <- ["ops", "gone"], do: assert({:ok, :ok} = command(group, {:put_user, user, "h", [], :viewer}))
+    barrier(group)
 
     for {command, key} <- [
           {{:put_api_token, "ops", "scraper", @hash, nil}, {:put_api_token, 5}},
