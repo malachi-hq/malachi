@@ -212,13 +212,33 @@ defmodule Malachi.Auth do
     {secret, hash} = ApiToken.generate()
 
     with true <- AdminCall.name?(owner) and ApiToken.valid_name?(name) and ApiToken.valid_ttl?(ttl_ms),
+         {:role, :ok} <- {:role, console_role?(owner)},
          :ok <- token_call({:create_api_token, owner, name, hash, ttl_ms, actor}) do
       {:ok, %{secret: secret, digest: ApiToken.digest(hash)}}
     else
       false -> {:error, :invalid_token}
+      {:role, refusal} -> token_outcome(:api_token_created, refusal, owner, name, actor, token_metadata(hash, ttl_ms))
       error -> error
     end
   end
+
+  # Read here, in the caller, and never in the server's loop: a replica that is alive but not answering holds
+  # its reader for ra's five seconds, which is as long as every caller queued behind the loop waits. A read
+  # that fails sent no command, so it is a plain failure and not the ambiguous `:timeout`.
+  defp console_role?(username) do
+    case UserStore.get_principal(username) do
+      {:ok, %{permissions: permissions, role: role}} ->
+        if Access.effective_role(permissions, role), do: :ok, else: {:error, :no_console_role}
+
+      {:error, :user_not_found} = error ->
+        error
+
+      {:error, _unreadable} ->
+        {:error, :persist_failed}
+    end
+  end
+
+  defp token_metadata(hash, ttl_ms), do: %{digest: ApiToken.digest(hash), ttl_ms: ttl_ms}
 
   @doc """
   Revokes `owner`'s API token `name` on behalf of `actor`. Each node stops admitting it once its replica has
@@ -421,9 +441,8 @@ defmodule Malachi.Auth do
 
   @impl true
   def handle_call({:create_api_token, owner, name, hash, ttl_ms, actor}, _from, state) do
-    result = with :ok <- console_role?(owner), do: UserStore.put_api_token(owner, name, hash, ttl_ms)
-    metadata = %{digest: ApiToken.digest(hash), ttl_ms: ttl_ms}
-    {:reply, token_outcome(:api_token_created, result, owner, name, actor, metadata), state}
+    result = UserStore.put_api_token(owner, name, hash, ttl_ms)
+    {:reply, token_outcome(:api_token_created, result, owner, name, actor, token_metadata(hash, ttl_ms)), state}
   end
 
   @impl true
@@ -466,13 +485,8 @@ defmodule Malachi.Auth do
     end
   end
 
-  defp console_role?(username) do
-    with {:ok, %{permissions: permissions, role: role}} <- UserStore.get_principal(username) do
-      if Access.effective_role(permissions, role), do: :ok, else: {:error, :no_console_role}
-    end
-  end
-
-  # Logs, audits and normalizes one API token write. Audited in the loop for every outcome, as set_role is.
+  # Logs, audits and normalizes one API token write, whatever its outcome: in the loop, as set_role is, but for
+  # an owner without a console role, which is refused before it gets there.
   defp token_outcome(event, result, owner, name, actor, metadata) do
     result = token_failure(result)
     if result == :ok, do: Logger.info(I18n.t(event, username: owner, name: name))
@@ -497,7 +511,15 @@ defmodule Malachi.Auth do
   def token_failure(:ok), do: :ok
 
   def token_failure({:error, reason} = error)
-      when reason in [:user_not_found, :no_console_role, :token_exists, :token_not_found, :invalid_token, :timeout],
+      when reason in [
+             :user_not_found,
+             :no_console_role,
+             :token_exists,
+             :token_not_found,
+             :invalid_token,
+             :persist_failed,
+             :timeout
+           ],
       do: error
 
   def token_failure({:error, reason} = error) when reason in [:noproc, :system_not_started], do: store_failure(error)

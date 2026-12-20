@@ -16,7 +16,7 @@ defmodule Malachi.Console.Access do
   ## The route table
 
   `routes/0` lists every route with the level it requires: `:public` (no credentials), `:authenticated`
-  (any valid session, with or without a role), or a role. `required_role/2` reads it; a route missing
+  (any valid session or API token, with or without a role), or a role. `required_role/2` reads it; a route missing
   from it requires `:admin`, so forgetting a row denies rather than leaks. The read API (#230) adds its
   `/api/v1` rows here.
 
@@ -59,7 +59,8 @@ defmodule Malachi.Console.Access do
   logins use, before its refusal is audited. A session is charged **before** it is validated, since
   validation is what writes the expiry and hijack audit events. An API token has to be looked up first to
   tell which bucket it spends, so an invented one costs a read of the local replica even from an address
-  that is out of budget: one map lookup, with nothing written.
+  that is out of budget: one map lookup, with nothing written. While the replica cannot be read no token can be
+  told from an invented one, so each spends its own `:api_token` budget and the address's is left alone.
 
   With authentication disabled (`MALACHI_DASHBOARD_AUTH_ENABLED=false`) every request is the anonymous
   subject from `anonymous/0`, which holds `:admin`: the switch exists for local work, and it lets every
@@ -103,7 +104,7 @@ defmodule Malachi.Console.Access do
           | {:error, :session_expired | :session_hijack_attempt | :invalid_session | :principal_unavailable}
           | {:error, :invalid_api_token | :api_token_expired}
           | {:error, :rate_limit_exceeded, non_neg_integer()}
-          | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t()}
+          | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t() | nil}
 
   @capabilities %{
     viewer: [:read_cluster],
@@ -126,7 +127,7 @@ defmodule Malachi.Console.Access do
     {"GET", ["app.js"], :public},
     {"GET", ["login.js"], :public},
     {"OPTIONS", :any, :public},
-    # Any valid session: the shell needs to know who it is talking to before it knows what it may show.
+    # Any valid credential: the shell needs to know who it is talking to before it knows what it may show.
     {"GET", ["api", "v1", "me"], :authenticated},
     {"GET", ["api", "v1", "producers"], :viewer},
     {"GET", ["api", "v1", "cluster"], :viewer},
@@ -433,11 +434,13 @@ defmodule Malachi.Console.Access do
       else: resolve_session(token, client_ip, user_agent)
   end
 
-  # Everything that is not a live token spends the address's login bucket before it is answered, an
-  # unreadable replica included: nothing has been proven then either, and each answer is audited.
+  # A token known not to be live spends the address's login bucket before it is answered. An unreadable replica
+  # says nothing about the token, so that spends the token's own: a live one polling through the outage must not
+  # lock its address out of logging in, nor stop hearing the 503 that says what is wrong.
   defp resolve_api_token(token, client_ip) do
     case token |> ApiToken.hash() |> api_token_subject() do
       {:ok, subject} -> within_budget(token, subject.username, fn -> {:ok, subject} end)
+      {:error, :principal_unavailable} = error -> within_budget(token, nil, fn -> error end)
       {:error, reason} -> with :ok <- check_login_bucket(client_ip), do: {:error, reason}
     end
   end

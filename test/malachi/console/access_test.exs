@@ -307,10 +307,24 @@ defmodule Malachi.Console.AccessTest do
       :ok = :ra.stop_server(:default, member)
       on_exit(fn -> :ra.restart_server(:default, member) end)
 
+      # More times than the address may log in: none of them is charged to it, so logging in still works.
+      for _poll <- 0..Access.login_bucket_config().limit,
+          do: assert(Access.resolve(ctx.secret, @ip, "") == {:error, :principal_unavailable})
+
+      assert Access.check_login_bucket(@ip) == :ok
+
+      # They are still rationed, by the token's own budget, which names no user it could not read.
+      put_env(:api_token_rate_limit, 1)
+      digest = Access.session_digest(ctx.secret)
+      Malachi.RateLimiter.reset_bucket(digest, :api_token)
       assert Access.resolve(ctx.secret, @ip, "") == {:error, :principal_unavailable}
+      assert {:error, :api_rate_limit_exceeded, _ms, ^digest, nil} = Access.admit(ctx.secret, :viewer, ctx.request)
+
       assert Access.recheck(subject, :viewer) == {:error, :principal_unavailable}
 
       :ok = :ra.restart_server(:default, member)
+      put_env(:api_token_rate_limit, 300)
+      Malachi.RateLimiter.reset_bucket(digest, :api_token)
       assert RaPeers.eventually(fn -> match?({:ok, _subject}, Access.resolve(ctx.secret, @ip, "")) end)
     end
 

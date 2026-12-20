@@ -119,10 +119,33 @@ defmodule Malachi.Auth.ApiTokensTest do
     assert Process.whereis(Auth) == server
   end
 
+  # The owner's role is read before the server is asked: a replica that is alive and silent holds a reader for
+  # five seconds, and the server has other callers.
+  test "a silent replica holds the caller and not the server, and no token is said to exist" do
+    replica = Process.whereis(UserStore.cluster_name())
+    :ok = :sys.suspend(replica)
+    on_exit(fn -> :sys.resume(replica) end)
+
+    creating = Task.async(fn -> Auth.create_api_token(@owner, "silent", nil, @actor) end)
+    assert Task.yield(creating, 500) == nil
+    assert %{} = :sys.get_state(Auth, 1_000)
+
+    assert Task.await(creating, 10_000) == {:error, :persist_failed}
+    :ok = :sys.resume(replica)
+    refute Enum.any?(tokens_of(@owner), &(&1.name == "silent"))
+  end
+
   test "a store failure keeps what the operator can act on: its own refusals, a timeout, a pending upgrade" do
     refusal = {:error, {:unsupported_command, {:put_api_token, 5}, 16, 15}}
 
-    for kept <- [:ok, {:error, :timeout}, {:error, :token_exists}, {:error, :token_not_found}, refusal],
+    for kept <- [
+          :ok,
+          {:error, :timeout},
+          {:error, :token_exists},
+          {:error, :token_not_found},
+          {:error, :persist_failed},
+          refusal
+        ],
         do: assert(Auth.token_failure(kept) == kept)
 
     # Nothing was sent, so nothing can have been made.

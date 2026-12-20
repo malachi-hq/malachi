@@ -362,7 +362,8 @@ again.
    `:dashboard_api` budget and never the address's; one that does not validate spends the address's
    `:dashboard_auth` budget **before** it is validated, so the expiry and hijack audit events that
    validation writes are capped by the login budget. An API token works the same way: a good one spends its own
-   `:api_token` budget, an unknown, revoked or expired one the address's `:dashboard_auth` budget
+   `:api_token` budget, an unknown, revoked or expired one the address's `:dashboard_auth` budget.
+   While the node's user store cannot be read, every token spends its own and is answered 503
 4. **Publish/Subscribe** → RateLimiter charges the `:publish` and `:publish_bytes` quotas by authenticated
    username on a stream `append`, after the permission check, once its batch is inflated and decoded, and
    checks the `:subscribe` limit on an `open_consume` and a `fetch_range`, after the permission and routes
