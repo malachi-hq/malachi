@@ -130,7 +130,8 @@ when created or revoked, so it has none of the churn that keeps sessions out of 
 - **Each request reads the local replica**, as the role already did, so admitting a token needs no leader and no
   quorum. The price is that a node cut off from the leader admits a revoked token until it rejoins.
 - **Expiry is optional and fixed at creation**, from the leader's clock; there is no renewal. Rotation is a
-  second token and a revocation.
+  second token and a revocation. An expired token is refused, not removed: its record stays until it is revoked or
+  its owner is deleted, and nothing limits how many a user holds.
 
 Tokens join the user registry, a Raft group with a member on every node. That is already broader global
 state than NorthGuard keeps, the divergence the console roles below accepted; tokens add to it and touch no

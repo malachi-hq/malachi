@@ -266,17 +266,22 @@ stream ends within 10 seconds. **A node cut off from the rest of the cluster kee
 until it rejoins**, because it reads its own copy. Only an expiry bounds that: each node checks it against its
 own clock.
 
+An expired token is refused but not removed: it stays in `token list`, marked expired, and keeps its name until
+you revoke it. Something that creates a token per run, such as a CI job, should revoke it at the end of the run
+rather than leave it to expire.
+
 ### Limits and audit
 
 Each token has a budget of its own on each node, `MALACHI_API_TOKEN_RATE_LIMIT` (300 requests per
 `MALACHI_API_TOKEN_RATE_WINDOW_MS`, 60 seconds; `0` turns it off), so a busy scraper spends nobody else's. A
-token that does not validate spends the login budget of its address instead. See
+token that does not validate spends the login budget of its address instead. On a node whose replica cannot be
+read, no token can be judged: each still spends its own budget and is answered 503. See
 [Rate limiting](../RATE_LIMITING.md).
 
 Creating and revoking are audited as `api_token_created` and `api_token_revoked`, whether the cluster accepted
 them or not (a malformed name or expiry is turned down before that, unaudited). A request made with a token is
-audited with its digest, and with its name too once it is admitted. The audit log, `token list` and `/rate_limits` name a token by the
-same digest; none of them holds the token or the hash it is looked up by.
+audited with its digest, and with its name too once it is admitted. The creation and the requests, `token list` and `/rate_limits` name a
+token by the same digest, and a revocation by its owner and name; none of them holds the token or the hash it is looked up by.
 
 ### Send it over TLS
 

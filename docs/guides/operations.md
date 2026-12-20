@@ -88,8 +88,10 @@ curl -H 'Accept: text/plain' http://localhost:4041/metrics
 ```
 
 Without that header the same endpoint returns the JSON payload the dashboard uses. Either way it needs a
-session whose account holds the console `viewer` role or above (or the `admin` permission): a scraper
-logging in with a `produce` or `consume` account is refused with a 403.
+credential that may read as a console `viewer`: for a scraper, a read-only
+[API token](authentication.md#api-tokens), which every node accepts and which does not end with a session. A
+session works too, for as long as it lasts, if its account holds the `viewer` role or above (or the `admin`
+permission); one with only `produce` or `consume` is refused with a 403.
 
 Worth alerting on:
 
