@@ -205,9 +205,10 @@ defmodule Malachi.Retention.ConsumerMarks do
   and what retention already removed. A produce that failed may have used up an offset no record holds, which
   nothing in the control plane tells.
 
-  The count is an `estimate` when part of it is in a range other than the view's `readers`: an ancestor holds
-  the records of every range it split into, so one reader's share of it is at most what is counted. It is one
-  too when a stretch lost among what is unread is itself only a ceiling.
+  The count is an `estimate` when part of it is in a range that holds keys none of the view's `readers` does: an
+  ancestor holds the records of every range it split into, so one reader's share of it is at most what is counted.
+  A range that merged into a reader is all that reader's. It is one too when a stretch lost among what is unread is
+  itself only a ceiling.
 
       iex> root = %{id: {"t", 0}, parents: []}
       iex> sealed = %{{"t", 0} => [%{state: :sealed, start_offset: 0, length: 50, stored_bytes: 500}]}
@@ -219,18 +220,33 @@ defmodule Malachi.Retention.ConsumerMarks do
   """
   @spec unread_records(view(), marks(), tails()) :: records() | :unknown
   def unread_records(view, marks, tails) do
-    readers = MapSet.new(view.readers, & &1.id)
-
     Enum.reduce_while(marks, %{count: 0, estimate: false}, fn {range_id, mark}, acc ->
       case unread_of_range(view, range_id, mark, tails) do
         :unknown ->
           {:halt, :unknown}
 
         %{count: count, ceiling: ceiling} ->
-          estimate = acc.estimate or ceiling or (count > 0 and range_id not in readers)
+          estimate = acc.estimate or ceiling or (count > 0 and shared?(view, range_id))
           {:cont, %{count: acc.count + count, estimate: estimate}}
       end
     end)
+  end
+
+  # Whether the range holds keys that none of the view's readers does. The readers of a topic never overlap, so what
+  # they have of its slice adds up.
+  defp shared?(view, range_id) do
+    not Enum.any?(view.readers, &(&1.id == range_id)) and
+      case Enum.find(view.ranges, &(&1.id == range_id)) do
+        nil ->
+          true
+
+        range ->
+          held =
+            for reader <- view.readers,
+                do: max(0, min(reader.key_end, range.key_end) - max(reader.key_start, range.key_start))
+
+          Enum.sum(held) < range.key_end - range.key_start
+      end
   end
 
   @doc """

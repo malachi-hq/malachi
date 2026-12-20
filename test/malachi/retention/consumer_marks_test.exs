@@ -11,7 +11,13 @@ defmodule Malachi.Retention.ConsumerMarksTest do
   @left {"t", 1}
   @right {"t", 2}
 
-  defp range(id, parents, extra \\ %{}), do: Map.merge(%{id: id, parents: parents}, extra)
+  # The slice of the keys each range has: the root's two children have half each.
+  @slices %{@root => {0, 16}, @left => {0, 8}, @right => {8, 16}}
+
+  defp range(id, parents, extra \\ %{}) do
+    {key_start, key_end} = Map.get(@slices, id, {0, 4})
+    Map.merge(%{id: id, parents: parents, key_start: key_start, key_end: key_end}, extra)
+  end
 
   defp sealed(start, length, bytes), do: %{state: :sealed, start_offset: start, length: length, stored_bytes: bytes}
 
@@ -192,6 +198,34 @@ defmodule Malachi.Retention.ConsumerMarksTest do
       assert records(reader(split(), @root), %{@root => {0, 4}}, tails) == %{count: 6, estimate: false}
     end
 
+    test "what is unread in an ancestor is exact for a range that merged all of it back" do
+      [a, b, merged] = [{"t", 3}, {"t", 4}, {"t", 5}]
+
+      # the left child split again, and its two halves merged: the merged range has the left child's keys
+      ranges = [
+        range(@root, []),
+        range(@left, [@root]),
+        range(@right, [@root]),
+        range(a, [@root, @left]),
+        range(b, [@root, @left], %{key_start: 4, key_end: 8}),
+        range(merged, [@root, @left, a, b], %{key_start: 0, key_end: 8})
+      ]
+
+      sealed = for id <- [@root, @left, a, b], into: %{}, do: {id, [sealed(0, 10, 10)]}
+      view = ConsumerMarks.view(ranges, sealed)
+      mine = reader(view, merged)
+
+      # the right child reads the root too, and nobody else the left child and its halves
+      assert records(mine, %{merged => {0, 4}}, %{}) == %{count: 36, estimate: true}
+      assert records(mine, %{merged => {1, 4}}, %{}) == %{count: 26, estimate: false}
+      # one half alone has half of the left child, and a topic's readers together have all of every range
+      assert records(reader(view, a), %{a => {1, 4}}, %{}) == %{count: 16, estimate: true}
+      assert records(view, %{@root => {0, 4}}, %{}, :own) == %{count: 36, estimate: false}
+      # a range the metadata does not have is shared for all it says
+      gone = ConsumerMarks.view([range(@left, [@root])], %{@root => [sealed(0, 10, 10)]})
+      assert records(gone, %{@left => {0, 4}}, %{}) == %{count: 6, estimate: true}
+    end
+
     test "an unknown end makes the count unknown only for a reader that needs the range" do
       tails = %{@left => {5, :unknown}, @right => {0, 2}}
       assert records(reader(split(), @left), %{@left => {1, 5}}, tails) == :unknown
@@ -367,7 +401,9 @@ defmodule Malachi.Retention.ConsumerMarksTest do
           end)
           |> Enum.sum()
 
-        assert records(reader(view_of(built), @root), %{@root => {index, offset}}, tails_of(built)).count == left
+        counted = records(reader(view_of(built), @root), %{@root => {index, offset}}, tails_of(built))
+        assert counted.count == left
+        if not Enum.any?(built, & &1.ceiling?), do: refute(counted.estimate)
       end
     end
   end
