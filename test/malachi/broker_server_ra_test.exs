@@ -1485,6 +1485,14 @@ defmodule Malachi.BrokerServerRaTest do
     :ok = BrokerServer.reconcile_now(broker)
     assert age.() <= System.monotonic_time(:millisecond) - started
 
+    # the lag views are as old, once a group committed
+    assert BrokerServer.lag_views(broker) == []
+    :ok = BrokerServer.commit_offset(broker, "g", "events", %{{"events", 0} => {0, 0}}, 0)
+    :ok = BrokerServer.reconcile_now(broker)
+    Process.sleep(50)
+    assert [%{topic: "events", age_ms: lag_age}] = BrokerServer.lag_views(broker)
+    assert lag_age in 50..age.()
+
     # a read that takes long leaves a view as old as its start, not as its answer
     slow_refresh = fn state -> update_in(state.metadata_refresh, &slowed(&1, 300)) end
     quick = :sys.get_state(broker).metadata_refresh

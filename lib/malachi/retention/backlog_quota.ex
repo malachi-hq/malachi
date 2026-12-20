@@ -52,7 +52,6 @@ defmodule Malachi.Retention.BacklogQuota do
 
   @table :malachi_backlog_quota
   @default_interval 5_000
-  @least_verdict_ms 60_000
 
   @typedoc "The quotas to apply, by policy name: the groups that count, for how long, and the limit in bytes."
   @type quotas :: %{
@@ -192,7 +191,7 @@ defmodule Malachi.Retention.BacklogQuota do
   end
 
   defp publish(state, backlogs, ages) do
-    lasts_ms = max(@least_verdict_ms, 3 * state.interval)
+    lasts_ms = PeriodicWorker.view_lasts_ms(state)
 
     full =
       for {topic, %{bytes: bytes, limit: limit}} <- backlogs,

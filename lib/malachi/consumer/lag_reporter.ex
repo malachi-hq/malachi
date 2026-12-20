@@ -5,17 +5,20 @@ defmodule Malachi.Consumer.LagReporter do
   (see `Malachi.Telemetry`), which `Malachi.Metrics` exports.
 
   One runs per vnode of a sharded control plane, on the node that leads it, or on the cluster's membership
-  leader when the control plane is not sharded: the same placement as `Malachi.Cluster.RetentionCoordinator`, so
-  each group is reported by one node.
+  leader when the control plane is not sharded: the same placement as `Malachi.Cluster.RetentionCoordinator`. So one
+  node reports each group, except in a partition of a control plane that is not sharded: a node cut off from the
+  rest takes itself for the leader, and can go on reporting until its metadata is too old.
 
   `opts`: `:views`, `(-> [Malachi.Metadata.lag_view()])`; `:leader?`, `(-> boolean())`, whether this node should
   report (default always); `:interval`, in ms (default 15_000); `:fanout`, what
   `Malachi.Console.Fanout.call/3` takes, for a test.
 
-  Each pass replaces the one before. A group with a range whose leader did not answer is reported as unmeasured
-  and has no count in that pass, rather than one that leaves the range out. A pass whose metadata could not be
-  read has no count for any group, and reports those of the last one that was read as unmeasured. A tick where
-  this node does not lead reports nothing, so a count it made while it led does not stay.
+  Each pass replaces the one before. A group with a range whose leader did not say where it ends is reported as
+  unmeasured and has no count in that pass, rather than one that leaves the range out. A pass whose metadata could
+  not be read has no count for any group, and reports those of the last one that was read as unmeasured; so does one
+  whose metadata is older than `Malachi.Cluster.PeriodicWorker.view_lasts_ms/1`, where the positions stopped moving
+  and the ends did not. A tick where this node does not lead reports nothing, so a count it made while it led does
+  not stay. Nobody reports the groups of a vnode with no leader, not even as unmeasured.
   """
 
   use GenServer
@@ -76,13 +79,25 @@ defmodule Malachi.Consumer.LagReporter do
   defp measure(state) do
     case PeriodicWorker.ask(state.views) do
       {:ok, views} ->
-        {unmeasured, lags} = views |> Lag.of_views(state.fanout) |> Map.split_with(&match?({_key, :unknown}, &1))
-        Telemetry.consumer_group_lag(lags, Map.keys(unmeasured))
-        PeriodicWorker.resume(%{state | known: Map.keys(lags) ++ Map.keys(unmeasured)})
+        {old, fresh} = Enum.split_with(views, &(age_ms(&1) >= PeriodicWorker.view_lasts_ms(state)))
+        {unknown, lags} = fresh |> Lag.of_views(state.fanout) |> Map.split_with(&match?({_key, :unknown}, &1))
+        unmeasured = Map.keys(unknown) ++ for(view <- old, {group, _positions} <- view.groups, do: {group, view.topic})
+        Telemetry.consumer_group_lag(lags, unmeasured)
+        note_age(%{state | known: Map.keys(lags) ++ unmeasured}, old)
 
       {:error, reason} ->
         Telemetry.consumer_group_lag(%{}, state.known)
         PeriodicWorker.skip(state, :group_lag_metadata_unavailable, reason)
     end
+  end
+
+  # Only a broker's copy has an age: the metadata of a vnode is read from the vnode.
+  defp age_ms(view), do: Map.get(view, :age_ms, 0)
+
+  defp note_age(state, []), do: PeriodicWorker.resume(state)
+
+  defp note_age(state, old) do
+    oldest = old |> Enum.map(&age_ms/1) |> Enum.max()
+    PeriodicWorker.skip(state, :group_lag_metadata_unavailable, {:last_read_ms_ago, oldest})
   end
 end

@@ -291,7 +291,7 @@ defmodule Malachi.Metrics.Prometheus do
         "malachi_group_records_behind",
         :gauge,
         "Records of a topic a consumer group has not read, the active segments included, for every group that " <>
-          "committed an offset there; reported by the node that leads the topic's metadata, so add the nodes up. " <>
+          "committed an offset there; reported by the node that measures the topic, so add the nodes up. " <>
           "After a range splits, what a group had left of it is not counted from its first commit in one of " <>
           "the new ranges until it commits in the others; reader=other adds up the groups past the label cap",
         Enum.map(group_lag.records, &{group_labels(&1), &1.records})
@@ -299,8 +299,9 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_group_lag_unmeasured",
         :gauge,
-        "Consumer groups with no malachi_group_records_behind in the latest pass, because a node that leads one of " <>
-          "the ranges they read did not answer or the metadata could not be read",
+        "Consumer groups with no malachi_group_records_behind in the latest pass, because the node that leads " <>
+          "one of the ranges they read did not say where it ends (it did not answer, or has yet to recover the range), " <>
+          "or the metadata could not be read or is too old; a vnode with no leader reports nothing here",
         [{[], group_lag.unmeasured}]
       )
     ]

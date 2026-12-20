@@ -62,14 +62,47 @@ defmodule Malachi.Consumer.LagReporterTest do
   end
 
   test "a pass runs on the tick, and one that does not lead reports nothing until it is asked" do
-    server = start(interval: 20)
-    assert_receive {:lag, ^server, %{groups: 1}, _report}, 1_000
+    {:ok, leads} = Agent.start_link(fn -> true end)
+    server = start(interval: 20, leader?: fn -> Agent.get(leads, & &1) end)
+    assert_receive {:lag, ^server, %{groups: 1, unmeasured: 1}, _report}, 1_000
 
-    follower =
-      start_supervised!({LagReporter, views: fn -> [] end, leader?: fn -> false end, interval: 20}, id: :follower)
+    Agent.update(leads, fn true -> false end)
+    assert_receive {:lag, ^server, %{groups: 0, unmeasured: 0}, report}, 1_000
+    assert report == %{lags: %{}, unmeasured: []}
 
-    assert_receive {:lag, ^follower, %{groups: 0, unmeasured: 0}, %{lags: lags}}, 1_000
-    assert lags == %{}
+    :ok = LagReporter.run_now(server)
+    assert_receive {:lag, ^server, %{groups: 1, unmeasured: 1}, _report}
+  end
+
+  test "metadata that was last read too long ago counts nobody, and the groups in it are unmeasured" do
+    {:ok, age_ms} = Agent.start_link(fn -> 59_999 end)
+    aged = fn topic -> topic |> view(:up@h) |> Map.put(:age_ms, Agent.get(age_ms, & &1)) end
+    # three passes of 30 s are more than the least it lasts, a minute
+    short = start(interval: 1_000, views: fn -> [aged.("a"), view("c", :up@h)] end)
+    :ok = LagReporter.run_now(short)
+    assert_receive {:lag, ^short, %{groups: 2, unmeasured: 0}, _report}
+
+    Agent.update(age_ms, fn _young -> 60_000 end)
+
+    log =
+      capture_log(fn ->
+        for _pass <- 1..2 do
+          :ok = LagReporter.run_now(short)
+          assert_receive {:lag, ^short, %{groups: 1, unmeasured: 1}, report}
+          assert report == %{lags: %{{"g", "c"} => 6}, unmeasured: [{"g", "a"}]}
+        end
+      end)
+
+    assert log =~ "last_read_ms_ago, 60000"
+    assert length(String.split(log, "consumer group lag not measured")) == 2
+
+    stop_supervised!(LagReporter)
+    long = start(interval: 30_000, views: fn -> [aged.("a")] end)
+    :ok = LagReporter.run_now(long)
+    assert_receive {:lag, ^long, %{groups: 1, unmeasured: 0}, _report}
+    Agent.update(age_ms, fn _age -> 90_000 end)
+    capture_log(fn -> :ok = LagReporter.run_now(long) end)
+    assert_receive {:lag, ^long, %{groups: 0, unmeasured: 1}, _report}
   end
 
   test "a pass whose metadata cannot be read keeps no count, names the groups it knew, and says so once" do

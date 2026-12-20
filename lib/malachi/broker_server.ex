@@ -217,7 +217,7 @@ defmodule Malachi.BrokerServer do
 
   @doc """
   What measuring the lag of every consumer group that committed takes (`Malachi.Metadata.lag_views/1`), as this
-  node's view of the control plane has it.
+  node's view of the control plane has it, each with how old that view is (`age_ms`), as `backlog_views/2`.
   """
   @spec lag_views(GenServer.server(), timeout()) :: [Malachi.Metadata.lag_view()]
   def lag_views(server, timeout \\ 5_000), do: GenServer.call(server, :lag_views, timeout)
@@ -798,15 +798,10 @@ defmodule Malachi.BrokerServer do
   end
 
   def handle_call({:backlog_views, groups_by_policy}, _from, state) do
-    views =
-      for view <- Broker.backlog_views(state.broker, groups_by_policy),
-          age_ms = topic_metadata_age(state, view.topic),
-          do: Map.put(view, :age_ms, age_ms)
-
-    {:reply, views, state}
+    {:reply, state.broker |> Broker.backlog_views(groups_by_policy) |> with_age(state), state}
   end
 
-  def handle_call(:lag_views, _from, state), do: {:reply, Broker.lag_views(state.broker), state}
+  def handle_call(:lag_views, _from, state), do: {:reply, state.broker |> Broker.lag_views() |> with_age(state), state}
 
   def handle_call(:range_ends, _from, state), do: {:reply, Broker.range_ends(state.broker, &local_ref?/1), state}
 
@@ -2361,6 +2356,10 @@ defmodule Malachi.BrokerServer do
       _never_read -> nil
     end
   end
+
+  # Each of `views` with how old this broker's copy of its topic is, without those of a vnode it never read.
+  defp with_age(views, state),
+    do: for(view <- views, age_ms = topic_metadata_age(state, view.topic), do: Map.put(view, :age_ms, age_ms))
 
   # Synchronous produce (group commit off): replicate the batch through `replicate/5`, which fsyncs on a
   # quorum before returning, then reply and wake consumers. The historical default; unchanged behavior.
