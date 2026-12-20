@@ -460,6 +460,7 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
     test "what each group is behind replaces the previous report, and the unmeasured ones are counted" do
       topic = unique_topic()
       report = in_process(&Telemetry.consumer_group_lag/2)
+      forget_stopped_reporters()
       unmeasured = Metrics.group_lag_snapshot().unmeasured
 
       report.([%{{"a", topic} => 60, {"b", topic} => 0}, [{"c", topic}]])
@@ -483,6 +484,7 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       [topic, other] = [unique_topic(), unique_topic()]
       original = Application.get_env(:malachi, :group_metrics_max_groups)
       on_exit(fn -> restore_env(:group_metrics_max_groups, original) end)
+      forget_stopped_reporters()
       Application.put_env(:malachi, :group_metrics_max_groups, :ets.info(:malachi_lag_groups, :size) + 1)
       {first, stop} = in_stoppable_process(&Telemetry.consumer_group_lag/2)
       second = in_process(&Telemetry.consumer_group_lag/2)
@@ -525,6 +527,9 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert behind(topic) == [%{topic: topic, reader: :group, group: "g\uFFFD", records: 3}]
       assert [%{group: "g", records: 4}] = behind(topic <> "\uFFFD")
     end
+
+    # What the reporters of an earlier test left goes when the metrics process hears that they stopped.
+    defp forget_stopped_reporters, do: :sys.get_state(Malachi.Metrics)
 
     defp behind(topic), do: Enum.filter(Metrics.group_lag_snapshot().records, &(&1.topic == topic))
 

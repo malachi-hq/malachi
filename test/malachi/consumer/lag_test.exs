@@ -155,11 +155,34 @@ defmodule Malachi.Consumer.LagTest do
 
     test "times that could not be taken again are left out, rather than answered from before" do
       rpc = rpc(%{a@h: %{@left => 9}}, %{{@left, 4} => 14})
-      {:error, :unavailable} = Sampler.fetch({:group_times, "g", "t"}, fn -> {:error, :down} end)
-      lag = of_group(split(), %{@left => {1, 4}}, times: true, rpc: rpc)
-      assert lag.times == %{}
-      assert lag.records == %{@left => %{count: 5, estimate: false}}
-      assert lag.missing == %{unanswered: [], unsupported: []}
+      key = {:group_times, "g", "t"}
+      of_group = fn -> of_group(split(), %{@left => {1, 4}}, times: true, rpc: rpc) end
+
+      {:error, :unavailable} = Sampler.fetch(key, fn -> {:error, :down} end)
+
+      nothing = %{
+        records: %{@left => %{count: 5, estimate: false}},
+        times: %{},
+        missing: %{unanswered: [], unsupported: []}
+      }
+
+      assert of_group.() == nothing
+
+      # read once, a minute ago, and the read that would replace it just failed
+      Sampler.clear()
+      assert of_group.().times == %{@left => 14}
+
+      :sys.replace_state(Sampler, fn state ->
+        [{^key, {value, sampled_at}, nil, expires_at}] = :ets.lookup(:malachi_console_samples, key)
+        failed_at = System.system_time(:millisecond)
+        :ets.insert(:malachi_console_samples, {key, {value, sampled_at - 60_000}, failed_at, expires_at})
+        state
+      end)
+
+      assert {:ok, %{stale: true, value: {%{@left => 14}, _missing}}} =
+               Sampler.fetch(key, fn -> flunk("read again") end, interval_ms: 10_000)
+
+      assert of_group.() == nothing
     end
 
     test "a group's times are read once for everybody who asks" do
@@ -206,6 +229,16 @@ defmodule Malachi.Consumer.LagTest do
       # that one is in no count until the sibling commits
       moved = commit(metadata, "g", %{@left => {1, 0}})
       assert moved |> Metadata.lag_views() |> Lag.of_views(rpc: ends) == %{{"g", "t"} => 11}
+    end
+
+    test "a group whose only commit came after the split, and names the range that split, is measured from it" do
+      {state, {:ok, 1}} = Metadata.apply(split(), {:open_group, "g", "t"}, 1)
+      state = apply!(state, {:commit_offset, "g", "t", %{@root => {0, 4}}, Bitwise.bsl(1, 32)})
+      assert Metadata.committed_offsets(state, "g", "t") == %{}
+
+      assert Metadata.committed_topics(state) == ["t"]
+      ends = rpc(%{a@h: %{@left => 9}, b@h: %{@right => 2}})
+      assert state |> Metadata.lag_views() |> Lag.of_views(rpc: ends) == %{{"g", "t"} => 17}
     end
 
     test "a group with a range whose leader is silent is unknown, whichever others answered" do

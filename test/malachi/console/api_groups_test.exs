@@ -140,12 +140,24 @@ defmodule Malachi.Console.ApiGroupsTest do
       assert {%{"time_lag_ms" => lag}, _detail} = only_position(ctx, "&time_lag=true")
       assert lag in (before - 1_040)..(System.system_time(:millisecond) - 1_040)
 
+      Sampler.clear()
+      test = self()
+
+      with_failing(:first_unread_times, fn ->
+        send(test, :read)
+        %{}
+      end)
+
+      for query <- ["", "&time_lag=false"], do: refute(is_map_key(elem(only_position(ctx, query), 0), "time_lag_ms"))
+      refute_received :read
+      # the stand-in is what a request that asks for it reaches
+      only_position(ctx, "&time_lag=true")
+      assert_received :read
+
       commit(ctx.topic, {0, 100})
       assert {%{"time_lag_ms" => nil, "behind" => behind}, _detail} = only_position(ctx, "&time_lag=true")
       assert behind["records"]["count"] == 0
-
-      with_failing(:first_unread_times, fn -> flunk("nothing asked for the time lag") end)
-      for query <- ["", "&time_lag=false"], do: refute(is_map_key(elem(only_position(ctx, query), 0), "time_lag_ms"))
+      refute_received :read
       assert %{status: 400} = get("/api/v1/groups/api-group?topic=#{ctx.topic}&time_lag=yes", ctx.token)
     end
 
