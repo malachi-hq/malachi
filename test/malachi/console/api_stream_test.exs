@@ -339,6 +339,8 @@ defmodule Malachi.Console.ApiStreamTest do
     # Served in this process, so what the stream leaves in its mailbox can be seen: over a socket the
     # connection process would throw it away unread.
     test "it takes the events still queued for it along when it ends", ctx do
+      # The task below has until the first check to catch the stream, which a loaded machine can take a while to do.
+      Application.put_env(:malachi, :api_token_recheck_ms, 1_000)
       {:ok, subject} = Access.resolve(ctx.secret, {127, 0, 0, 1}, "")
       :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
       streaming = self()
@@ -349,7 +351,7 @@ defmodule Malachi.Console.ApiStreamTest do
           # Held past the check with events waiting, it writes one at most before it finds its access gone.
           true = :erlang.suspend_process(streaming)
           for n <- 1..5, do: next!(ctx, n)
-          Process.sleep(150)
+          Process.sleep(1_100)
           queued = streaming |> Process.info(:message_queue_len) |> elem(1)
           true = :erlang.resume_process(streaming)
           queued

@@ -91,6 +91,15 @@ defmodule Malachi.Auth.ApiTokensTest do
 
     assert Auth.create_api_token("token_no_role", "x", nil, @actor) == {:error, :no_console_role}
     assert Auth.create_api_token("token_ghost", "x", nil, @actor) == {:error, :user_not_found}
+
+    # Refused before the server is asked, and audited all the same.
+    for {owner, reason} <- [{"token_no_role", "no_console_role"}, {"token_ghost", "user_not_found"}] do
+      assert [%{status: :failure, metadata: %{name: "x", digest: _digest, result: result}}] =
+               Enum.filter(events(:api_token_created), &(&1.metadata.target == owner))
+
+      assert result =~ reason
+    end
+
     assert Auth.create_api_token(@owner, "taken", nil, @actor) == {:error, :token_exists}
 
     for {owner, name, ttl} <- [{@owner, "bad name", nil}, {@owner, "x", 0}, {@owner, "x", -1}, {nil, "x", nil}],
