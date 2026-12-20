@@ -160,27 +160,27 @@ MALACHI_GROUP_LAG_INTERVAL_MS=15000      # default; how often the groups are mea
 MALACHI_GROUP_METRICS_MAX_GROUPS=1000    # default; topic and group pairs with a series of their own, per node
 ```
 
-**A shorter interval costs the producers and consumers of the node their tail.** A pass asks the broker that
-appends for the groups and for where its ranges end. With 4,000 sealed segments that took it about 3.5 ms.
-Measured every second, 15 times as often as the default, over that many segments and 100 group and topic pairs,
-against no measuring at all (one node, replication factor 1, medians of 7 runs per arm):
+**A shorter interval can cost the producers and consumers of the node.** A pass copies the metadata out of its Raft
+group, on the node that leads it, and asks the brokers that append where their ranges end. With 4,000 sealed segments
+that took about 3.6 ms and 0.8 ms. Measured every second, 15 times as often as the default, over that many segments
+and 100 group and topic pairs, against no measuring at all (one node, replication factor 1, medians of 7 runs per arm):
 
-| | Not measured | Every second | Difference (95% interval) |
-|---|---|---|---|
-| Produce p50 | 5.58 ms | 5.67 ms | +1.8% (-1.2% to +2.4%) |
-| Produce p99 | 10.63 ms | 11.05 ms | +4.0% (+2.8% to +6.3%) |
-| Consume p50 | 1.48 ms | 1.43 ms | -3.0% (-4.3% to +9.9%) |
-| Consume p99 | 4.47 ms | 4.96 ms | +11.0% (+0.9% to +18.1%) |
+| | Not measured | Every second | Difference (95% interval) | Two sets of runs without it |
+|---|---|---|---|---|
+| Produce, time per 1,000 records | 14.75 ms | 16.67 ms | +13.0% (+3.2% to +20.9%) | 6.7% apart |
+| Produce p50 | 4.07 ms | 4.08 ms | +0.3% (-0.5% to +1.6%) | 0.02% apart |
+| Produce p99 | 14.12 ms | 21.34 ms | +51% (-13% to +98%) | 38% apart |
+| Consume p50 | 0.134 ms | 0.129 ms | -3.7% (-21% to +2.2%) | 0.7% apart |
+| Consume p99 | 3.19 ms | 4.24 ms | +33% (-13% to +47%) | 12% apart |
 
-The default of 15 seconds was not measured. Two sets of runs without the worker differed by 5.2% at the consume
-p99, so read that row as a direction more than a size. Raise the interval if the tail matters more than a fresh
+The limit set beforehand, an interval that ends at 5% at most, was passed at the throughput. The last column says how
+much the machine moved by itself, so these runs do not settle the size of the cost, nor rule one out at the p99. The
+default of 15 seconds was not measured. Raise the interval if throughput or the tail matters more than a fresh
 count. The case is `group_lag` in `benchmark/record_scan_ab.sh`.
 
-**With a sharded control plane the cost is another, and was not measured.** Each vnode is measured on its own
-timer, by the node that leads it, which copies the whole metadata of that vnode out of its Raft group every
-interval. The brokers that append are asked only where their ranges end. An answer serves every vnode that asks
-within a second, so at worst, with many vnodes whose timers have drifted apart, a broker is asked about once a second
-at the default interval.
+**With a sharded control plane each vnode is measured on its own timer**, by the node that leads it, which was not
+measured. An answer about where ranges end serves every vnode that asks within a second, so at worst, with many
+vnodes whose timers have drifted apart, a broker is asked about once a second at the default interval.
 
 `group` is a name a client chooses. Past the limit, groups are added up per topic in `reader="other"` with no
 name, so the sum over a topic stays exact. The room is this metric's own, apart from
