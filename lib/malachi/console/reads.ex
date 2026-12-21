@@ -78,7 +78,7 @@ defmodule Malachi.Console.Reads do
     supported = MachineVersion.version()
 
     for {name, _uid} <- registered_members(system),
-        effective = effective_version({name, node()}),
+        effective = MachineVersion.effective_version({name, node()}),
         effective != nil do
       %{
         machine: Map.get(@machines, name, "metadata"),
@@ -95,13 +95,6 @@ defmodule Malachi.Console.Reads do
     :ra_directory.list_registered(system)
   rescue
     _not_running -> []
-  end
-
-  defp effective_version(server_id) do
-    case :ra_counters.counters(server_id, [:effective_machine_version]) do
-      %{effective_machine_version: effective} -> effective
-      _not_registered -> nil
-    end
   end
 
   # `Malachi.LogRing` reads as `ring`, a vnode id as itself
