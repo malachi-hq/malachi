@@ -75,7 +75,8 @@ defmodule Malachi.Console.Mutation do
   ## Cost
 
   A request is admitted, and spends its rate limit budget, before any of this runs (`Malachi.Console.Access`).
-  What a mutation's plan costs is its own module's to say.
+  What a mutation's plan costs is its own module's to say; every plan runs at low process priority, so the
+  processes that serve produce and consume are scheduled first while one runs.
   """
 
   import Plug.Conn
@@ -304,7 +305,7 @@ defmodule Malachi.Console.Mutation do
     do: refuse_audited(conn, context, :expected_required, %{})
 
   defp planned(conn, context, request, expected) do
-    case context.module.plan(request) do
+    case plan_at_low_priority(context.module, request) do
       {:ok, plan} -> with_plan(conn, context, request, expected, plan)
       {:error, reason} -> refuse_audited(conn, context, reason, %{})
     end
@@ -350,7 +351,7 @@ defmodule Malachi.Console.Mutation do
   # The compare and set refused: the state moved between the check and the commit. Planned again to name what
   # moved; when nothing differs any more, it moved and came back.
   defp moved(conn, context, request, plan, audit_id) do
-    case context.module.plan(request) do
+    case plan_at_low_priority(context.module, request) do
       {:ok, fresh} ->
         case differences(json_form(plan.expected), json_form(fresh.expected)) do
           [] -> problem(conn, {:state_changed, [], "changed_and_restored"}, audit_id)
@@ -359,6 +360,19 @@ defmodule Malachi.Console.Mutation do
 
       {:error, reason} ->
         problem(conn, reason, audit_id)
+    end
+  end
+
+  # A plan reads and judges a lot (a policy's estimates go over this node's whole metadata sample), and many can
+  # be asked at once, so it runs at low priority: whatever serves produce and consume runs first. Only the
+  # planning: the request is back at its own priority to audit and apply.
+  defp plan_at_low_priority(module, request) do
+    previous = Process.flag(:priority, :low)
+
+    try do
+      module.plan(request)
+    after
+      Process.flag(:priority, previous)
     end
   end
 

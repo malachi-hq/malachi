@@ -15,6 +15,9 @@ defmodule Malachi.Test.SealMutation do
   @doc "Sets what the apply does with the state: a function of it answering `{result, new_state}`."
   def on_apply(fun), do: Process.put({__MODULE__, :apply}, fun)
 
+  @doc "The priority the last plan ran at, as `{:priority, level}`."
+  def planned_at, do: Process.get({__MODULE__, :planned_at})
+
   @doc "How many times `apply/4` ran."
   def applied, do: Process.get({__MODULE__, :applied}, 0)
 
@@ -33,6 +36,7 @@ defmodule Malachi.Test.SealMutation do
   def plan(%{range: "missing"}), do: {:error, :no_such_topic}
 
   def plan(%{range: range, offset: offset}) do
+    Process.put({__MODULE__, :planned_at}, Process.info(self(), :priority))
     %{accepted: accepted, reachable: reachable} = state()
 
     {:ok,

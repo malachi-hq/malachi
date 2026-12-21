@@ -73,6 +73,13 @@ defmodule Malachi.Console.MutationTest do
       assert SealMutation.applied() == 0
     end
 
+    test "the plan runs at low priority, and the request is back at its own after" do
+      priority = Process.info(self(), :priority)
+      preview()
+      assert SealMutation.planned_at() == {:priority, :low}
+      assert Process.info(self(), :priority) == priority
+    end
+
     test "with every copy in reach, the count is exact" do
       SealMutation.put_state(%{accepted: 120, reachable: true})
       assert %{"plan" => %{"records" => %{"relation" => "eq"}}} = preview()
