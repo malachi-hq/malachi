@@ -9,6 +9,7 @@ defmodule Malachi.Console.AccessMatrixTest do
 
   use ExUnit.Case, async: false
 
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Console.Access
   alias Malachi.Console.Api
   alias Malachi.Test.AccessHelper
@@ -197,6 +198,24 @@ defmodule Malachi.Console.AccessMatrixTest do
     for {method, path} <- [{"PUT", "/policies/x"}, {"DELETE", "/policies/x"}, {"PUT", "/topics/x/policy"}] do
       assert %{status: 403} = AccessHelper.call(:dashboard, method, path, token)
     end
+  end
+
+  test "an admin session finds no policy write on the dashboard: they are the console's, with a dry run" do
+    admin = AccessHelper.account!("matrix_policy_admin", [], :admin)
+    name = "matrix_gone_#{System.unique_integer([:positive])}"
+    body = %{"fields" => %{"retention.max_age_ms" => 60_000}}
+
+    for {method, path, body} <- [
+          {"PUT", "/policies/#{name}", body},
+          {"DELETE", "/policies/#{name}", nil},
+          {"PUT", "/topics/#{name}/policy", %{"policy" => name}},
+          {"DELETE", "/topics/#{name}/policy", nil}
+        ] do
+      assert %{status: 404} = AccessHelper.call(:dashboard, method, path, admin, body: body)
+    end
+
+    assert {:ok, policies} = PolicyStore.fetch_all()
+    refute Map.has_key?(policies, name)
   end
 
   test "an API token is refused a path no route matches" do
