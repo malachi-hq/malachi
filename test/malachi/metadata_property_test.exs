@@ -106,6 +106,49 @@ defmodule Malachi.MetadataPropertyTest do
     Enum.any?(segments, &(&1.state == :active)) or sealed_ends == [] or start <= Enum.max(sealed_ends)
   end
 
+  # The compare-and-set binding (machine version 17): from any state the operations reach, a binding that is
+  # not the topic's current one is refused and changes nothing, and the current one does what the plain bind
+  # does. The topic may have been retired and created again, which is what the root seq in the binding is for.
+  property "a compare-and-set binding applies only against the topic's current binding" do
+    check all(
+            ops <- StreamData.list_of(op(), max_length: 30),
+            topic <- StreamData.member_of(@topic_pool),
+            name <- StreamData.member_of([nil, "p1", "p2"]),
+            guessed <- binding_guess(),
+            max_runs: 200
+          ) do
+      state = run(ops)
+      current = Metadata.binding(state, topic)
+      cas = {:bind_topic_policy, topic, name, guessed}
+
+      cond do
+        current == nil ->
+          assert {^state, {:error, reply}} = Metadata.apply(state, cas)
+          assert reply in [:no_such_topic, :migrating]
+
+        guessed != current ->
+          assert {^state, {:error, reply}} = Metadata.apply(state, cas)
+          assert reply in [:binding_changed, :migrating]
+
+        true ->
+          assert Metadata.apply(state, cas) == Metadata.apply(state, {:bind_topic_policy, topic, name})
+      end
+
+      assert Metadata.apply(state, {:bind_topic_policy, topic, name, current || guessed}) ==
+               if(current,
+                 do: Metadata.apply(state, {:bind_topic_policy, topic, name}),
+                 else: Metadata.apply(state, cas)
+               )
+    end
+  end
+
+  defp binding_guess do
+    StreamData.fixed_map(%{
+      root: StreamData.one_of([StreamData.constant(nil), StreamData.integer(0..6)]),
+      policy: StreamData.member_of([nil, "p1", "p2"])
+    })
+  end
+
   property "the machine is deterministic (same ops -> same state)" do
     check all(ops <- StreamData.list_of(op(), max_length: 30), max_runs: 100) do
       assert run(ops) == run(ops)

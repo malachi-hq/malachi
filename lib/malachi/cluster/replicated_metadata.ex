@@ -53,6 +53,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
        when reason in [:replica_set_changed, :no_such_segment],
        do: true
 
+  # The compare-and-set binding likewise: the log may have seen the topic deleted, created again or bound
+  # through another node, and a cache still holding the topic it previewed would apply what the log refused.
+  defp cas_refused?({:bind_topic_policy, _topic, _name, _expected}, {:error, reason})
+       when reason in [:binding_changed, :no_such_topic],
+       do: true
+
   defp cas_refused?(_command, _reply), do: false
 
   @doc """
@@ -126,6 +132,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   end
 
   defp deadline({:bind_topic_policy, _topic, _name}), do: @admin_command_deadline_ms
+  defp deadline({:bind_topic_policy, _topic, _name, _expected}), do: @admin_command_deadline_ms
   defp deadline({:set_range_starts, _topic, _starts}), do: @admin_command_deadline_ms
   defp deadline({:set_topic_hold, _topic, _request}), do: @admin_command_deadline_ms
   defp deadline({:retire_topic, _topic}), do: @admin_command_deadline_ms

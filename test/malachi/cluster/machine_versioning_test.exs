@@ -70,9 +70,10 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # where `Malachi.Cluster.Policy` introduced `retention.max_records`, 13 where `Malachi.Metadata`
         # introduced the arc a vnode cedes in a split, 14 where `Malachi.Cluster.Policy` introduced the
         # consumer group fields, 15 where `Malachi.Metadata` introduced the seal that declares lost offsets,
-        # and 16 where `Malachi.Auth.UserRegistry` introduced the API tokens; each time the others moved
+        # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, and 17 where the policy store and
+        # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands; each time the others moved
         # with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 16
+        assert unquote(machine).version() == 17
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -99,8 +100,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # raises where the pure module has no clause (lease, ring) and is skipped where it has a
         # catch-all (metadata, the auth registries), which is the divergence the gate exists to stop.
         state = unquote(machine).init(%{})
-        # Taken from @type command rather than from the table, so this reads the same before and after.
-        {tag, arity} = unquote(pure) |> command_keys() |> Enum.sort() |> hd()
+        # Taken from @type command rather than from the table, so this reads the same before and after. The
+        # widest shape of the tag, so the wider one is unknown even where a later version widened it already.
+        keys = command_keys(unquote(pure))
+        {tag, _arity} = keys |> Enum.sort() |> hd()
+        arity = keys |> Enum.filter(&(elem(&1, 0) == tag)) |> Enum.map(&elem(&1, 1)) |> Enum.max()
         wider = List.to_tuple([tag | List.duplicate(:filler, arity)])
 
         assert {^state, {:error, {:unknown_command, {^tag, _wider_arity}, 1}}} =

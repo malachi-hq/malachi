@@ -290,6 +290,17 @@ defmodule Malachi.Broker do
   end
 
   @doc """
+  `bind_topic_policy/3` made compare-and-set (machine version 17): it applies only while the topic's
+  binding is still `expected` (`t:Malachi.Metadata.binding/0`), and is refused as
+  `{:error, :binding_changed}` otherwise.
+  """
+  @spec bind_topic_policy(t(), Metadata.topic_name(), Metadata.policy_name() | nil, Metadata.binding()) ::
+          {t(), term()}
+  def bind_topic_policy(%__MODULE__{} = broker, topic, policy_name, expected) do
+    apply_metadata(broker, {:bind_topic_policy, topic, policy_name, expected})
+  end
+
+  @doc """
   Places a legal hold on `topic` (`request` is `%{reason, actor}`) or releases it (`nil`), through the
   topic's own vnode (`{:set_topic_hold, topic, request}`, machine version 11, #307). The vnode validates
   the request and stamps the hold with the log entry's time.

@@ -580,6 +580,76 @@ defmodule Malachi.MetadataTest do
       assert {^state, {:error, :migrating}} = Metadata.apply(state, {:bind_topic_policy, "events", "durable"})
     end
 
+    test "binding/2 is the topic's root seq and policy name, nil for a topic that does not exist" do
+      {state, {"events", root_seq}} = create_topic()
+      assert Metadata.binding(state, "events") == %{root: root_seq, policy: nil}
+
+      {state, :ok} = apply!(state, {:bind_topic_policy, "events", "durable"})
+      assert Metadata.binding(state, "events") == %{root: root_seq, policy: "durable"}
+      assert Metadata.binding(state, "nope") == nil
+
+      # what a reader that projected topics and topic_ranges out of a vnode computes is the same
+      assert Metadata.topic_binding(state.topics["events"], state.topic_ranges["events"]) ==
+               Metadata.binding(state, "events")
+    end
+
+    test "the compare-and-set form binds while the topic's binding is the expected one" do
+      {state, _root} = create_topic()
+      expected = Metadata.binding(state, "events")
+
+      {state, :ok} = apply!(state, {:bind_topic_policy, "events", "durable", expected})
+      assert Metadata.topic_policy_name(state, "events") == "durable"
+
+      {state, :ok} = apply!(state, {:bind_topic_policy, "events", nil, Metadata.binding(state, "events")})
+      assert Metadata.topic_policy_name(state, "events") == nil
+    end
+
+    test "the compare-and-set form refuses a binding that moved, state untouched" do
+      {state, _root} = create_topic()
+      stale = Metadata.binding(state, "events")
+      {state, :ok} = apply!(state, {:bind_topic_policy, "events", "other"})
+
+      assert {^state, {:error, :binding_changed}} =
+               Metadata.apply(state, {:bind_topic_policy, "events", "durable", stale})
+    end
+
+    test "the compare-and-set form refuses a topic created again under the name it previewed" do
+      {state, _root} = create_topic()
+      previewed = Metadata.binding(state, "events")
+      {state, :ok} = apply!(state, {:retire_topic, "events"})
+      {state, _root} = create_topic(state)
+
+      # same name, same (empty) policy, another topic: its root seq tells it apart
+      assert Metadata.binding(state, "events").policy == previewed.policy
+      refute Metadata.binding(state, "events").root == previewed.root
+
+      assert {^state, {:error, :binding_changed}} =
+               Metadata.apply(state, {:bind_topic_policy, "events", "durable", previewed})
+    end
+
+    test "the compare-and-set form refuses a topic that is gone, and an invalid name once it matches" do
+      {state, _root} = create_topic()
+      expected = Metadata.binding(state, "events")
+
+      assert {^state, {:error, :no_such_topic}} =
+               Metadata.apply(state, {:bind_topic_policy, "nope", "durable", expected})
+
+      assert {^state, {:error, :invalid_policy}} = Metadata.apply(state, {:bind_topic_policy, "events", "", expected})
+    end
+
+    test "the compare-and-set form is a version 17 command routed by its topic and fenced while it migrates" do
+      expected = %{root: 0, policy: nil}
+      assert Metadata.command_versions()[{:bind_topic_policy, 4}] == 17
+      assert Metadata.command_target_topic({:bind_topic_policy, "events", "durable", expected}) == "events"
+      assert Metadata.routed_range_topics({:bind_topic_policy, "events", "durable", expected}) == []
+
+      {state, _root} = create_topic()
+      {state, :ok} = apply!(state, {:begin_migration, "events"})
+
+      assert {^state, {:error, :migrating}} =
+               Metadata.apply(state, {:bind_topic_policy, "events", "durable", Metadata.binding(state, "events")})
+    end
+
     test "the binding travels with the topic across a vnode split, with no new export format" do
       {state, _root} = create_topic()
       {state, :ok} = apply!(state, {:bind_topic_policy, "events", "durable"})

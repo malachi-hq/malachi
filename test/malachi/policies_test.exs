@@ -202,6 +202,84 @@ defmodule Malachi.PoliciesTest do
     end
   end
 
+  describe "the compare-and-set options" do
+    test "define/4 with expected applies against the definition it saw, and refuses one that moved", ctx do
+      assert Policies.define(ctx.policy, [{"retention.max_bytes", 1}], ctx.actor, expected: nil) == :ok
+
+      assert Policies.define(ctx.policy, [{"retention.max_bytes", 2}], ctx.actor, expected: nil) ==
+               {:error, :policy_changed}
+
+      assert Policies.define(ctx.policy, [{"retention.max_bytes", 2}], ctx.actor,
+               expected: %{retention: %{max_bytes: 1}}
+             ) == :ok
+
+      assert PolicyStore.get(ctx.policy) == %{retention: %{max_bytes: 2}}
+    end
+
+    test "delete/3 with expected removes only the definition it saw", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+
+      assert Policies.delete(ctx.policy, ctx.actor, expected: %{spread_by: "rack"}) == {:error, :policy_changed}
+      assert PolicyStore.get(ctx.policy) == %{}
+      assert Policies.delete(ctx.policy, ctx.actor, expected: %{}) == :ok
+      assert PolicyStore.get(ctx.policy) == nil
+    end
+
+    test "delete/3 trusts the bindings it is handed instead of asking the vnodes again", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+      :ok = Policies.bind(ctx.topic, ctx.policy, ctx.actor)
+
+      # The caller read no binding: the delete goes ahead without a second read, which would have found one.
+      assert Policies.delete(ctx.policy, ctx.actor, bound: [], expected: %{}) == :ok
+
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+      assert Policies.delete(ctx.policy, ctx.actor, bound: ["a", "b"]) == {:error, {:policy_in_use, ["a", "b"]}}
+      assert Policies.delete(ctx.policy, ctx.actor, bound: ["a"], force: true) == :ok
+    end
+
+    test "bind/4 with expected applies against the binding it saw, and refuses one that moved", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+      {:ok, %{policy: nil}} = Policies.topic_policy(ctx.topic)
+      expected = %{root: root_seq(ctx.topic), policy: nil}
+
+      assert Policies.bind(ctx.topic, ctx.policy, ctx.actor, expected: %{expected | policy: "other"}) ==
+               {:error, :binding_changed}
+
+      assert Policies.bind(ctx.topic, ctx.policy, ctx.actor, expected: expected) == :ok
+      assert {:ok, %{policy: policy}} = Policies.topic_policy(ctx.topic)
+      assert policy == ctx.policy
+
+      assert Policies.bind(ctx.topic, nil, ctx.actor, expected: expected) == {:error, :binding_changed}
+      assert Policies.bind(ctx.topic, nil, ctx.actor, expected: %{expected | policy: ctx.policy}) == :ok
+    end
+
+    test "bind/4 with expected still refuses a name nothing defines", ctx do
+      expected = %{root: root_seq(ctx.topic), policy: nil}
+      assert Policies.bind(ctx.topic, "never-defined", ctx.actor, expected: expected) == {:error, :no_such_policy}
+    end
+
+    test "the outcome entry carries the caller's audit id, and none without it", ctx do
+      :ok = Policies.define(ctx.policy, [], ctx.actor, audit_id: "A1")
+      :ok = Policies.bind(ctx.topic, ctx.policy, ctx.actor, audit_id: "A2")
+      :ok = Policies.delete(ctx.policy, ctx.actor, force: true, audit_id: "A3")
+      :ok = Policies.define(ctx.policy, [], ctx.actor)
+
+      events = audited(ctx.actor)
+      assert Enum.any?(events, &match?(%{event_type: :policy_defined, metadata: %{audit_id: "A1"}}, &1))
+      assert Enum.any?(events, &match?(%{event_type: :topic_policy_bound, metadata: %{audit_id: "A2"}}, &1))
+      assert Enum.any?(events, &match?(%{event_type: :policy_deleted, metadata: %{audit_id: "A3"}}, &1))
+      assert Enum.any?(events, &(&1.event_type == :policy_defined and not Map.has_key?(&1.metadata, :audit_id)))
+    end
+  end
+
+  defp root_seq(topic),
+    do:
+      topic
+      |> DataPlaneRouter.shard_for()
+      |> Malachi.BrokerServer.metadata()
+      |> Malachi.Metadata.binding(topic)
+      |> Map.fetch!(:root)
+
   describe "list/0" do
     test "lists every definition", ctx do
       :ok = Policies.define(ctx.policy, [{"spread_by", "rack"}], ctx.actor)
@@ -332,6 +410,16 @@ defmodule Malachi.PoliciesTest do
   end
 
   describe "reason_string/1" do
+    test "names at most 100 bound topics and counts the rest" do
+      topics = for i <- 1..250, do: "t#{i}"
+      rendered = Policies.reason_string({:policy_in_use, topics})
+
+      assert rendered =~ "policy_in_use: t1, t2"
+      assert rendered =~ "t100 and 150 more"
+      refute rendered =~ "t101"
+      assert Policies.reason_string({:policy_in_use, Enum.take(topics, 100)}) =~ ~r/t100$/
+    end
+
     test "renders every refusal with its name first" do
       assert Policies.reason_string({:missing_policy_field, "x", "y"}) ==
                "missing_policy_field: x needs y set in the same policy"

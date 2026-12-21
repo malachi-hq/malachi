@@ -1,5 +1,6 @@
 defmodule Malachi.Cluster.PolicyRegistryTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.Policy
@@ -44,6 +45,118 @@ defmodule Malachi.Cluster.PolicyRegistryTest do
     end
   end
 
+  describe "compare-and-set forms (version 17)" do
+    setup do
+      {state, :ok} = PolicyRegistry.apply(PolicyRegistry.new(), {:define_policy, "p", %{spread_by: "rack"}}, @version)
+      %{state: state}
+    end
+
+    test "define applies while the stored definition is the expected one", %{state: state} do
+      assert {state, :ok} =
+               PolicyRegistry.apply(state, {:define_policy, "p", %{spread_by: "dc"}, %{spread_by: "rack"}}, @version)
+
+      assert PolicyRegistry.get(state, "p") == %{spread_by: "dc"}
+    end
+
+    test "define of a new name expects nil, and is refused once someone else defined it", %{state: state} do
+      assert {state, :ok} = PolicyRegistry.apply(state, {:define_policy, "q", %{}, nil}, @version)
+      assert PolicyRegistry.get(state, "q") == %{}
+
+      assert {^state, {:error, :policy_changed}} =
+               PolicyRegistry.apply(state, {:define_policy, "q", %{spread_by: "dc"}, nil}, @version)
+    end
+
+    test "define against a definition that moved is refused, state untouched", %{state: state} do
+      assert {^state, {:error, :policy_changed}} =
+               PolicyRegistry.apply(state, {:define_policy, "p", %{spread_by: "dc"}, %{spread_by: "az"}}, @version)
+
+      assert {^state, {:error, :policy_changed}} =
+               PolicyRegistry.apply(state, {:define_policy, "p", %{spread_by: "dc"}, nil}, @version)
+    end
+
+    test "define that matches still validates the new definition", %{state: state} do
+      assert {^state, {:error, :invalid_policy}} =
+               PolicyRegistry.apply(state, {:define_policy, "p", %{oops: 1}, %{spread_by: "rack"}}, @version)
+    end
+
+    test "delete applies while the stored definition is the expected one", %{state: state} do
+      assert {state, :ok} = PolicyRegistry.apply(state, {:delete_policy, "p", %{spread_by: "rack"}}, @version)
+      assert PolicyRegistry.get(state, "p") == nil
+    end
+
+    test "delete of a name already gone expects nil, and a moved one is refused", %{state: state} do
+      assert {^state, :ok} = PolicyRegistry.apply(state, {:delete_policy, "gone", nil}, @version)
+
+      assert {^state, {:error, :policy_changed}} =
+               PolicyRegistry.apply(state, {:delete_policy, "p", %{spread_by: "az"}}, @version)
+
+      assert {^state, {:error, :policy_changed}} = PolicyRegistry.apply(state, {:delete_policy, "p", nil}, @version)
+    end
+
+    test "the wider shapes are version 17 commands, and the old ones keep their version" do
+      versions = PolicyRegistry.command_versions()
+      assert versions[{:define_policy, 4}] == 17
+      assert versions[{:delete_policy, 3}] == 17
+      assert versions[{:define_policy, 3}] == 3
+      assert versions[{:delete_policy, 2}] == 3
+    end
+
+    test "a group below 17 refuses the wider shapes, state untouched", %{state: state} do
+      meta = %{machine_version: 16, index: 1, term: 1, system_time: 0}
+
+      assert {^state, {:error, {:unsupported_command, {:define_policy, 4}, 17, 16}}} =
+               PolicyMachine.apply(meta, {:define_policy, "p", %{}, %{spread_by: "rack"}}, state)
+
+      assert {^state, {:error, {:unsupported_command, {:delete_policy, 3}, 17, 16}}} =
+               PolicyMachine.apply(meta, {:delete_policy, "p", %{spread_by: "rack"}}, state)
+    end
+  end
+
+  describe "compare-and-set properties" do
+    property "any expected other than the stored definition is refused and changes nothing" do
+      check all(
+              stored <- definition(),
+              expected <- definition(),
+              expected != stored,
+              new <- definition(),
+              command <- member_of([:define, :delete])
+            ) do
+        state = registry_with(stored)
+        command = cas(command, new, expected)
+        assert {^state, {:error, :policy_changed}} = PolicyRegistry.apply(state, command, @version)
+      end
+    end
+
+    property "with the stored definition expected, the command does what its plain form does" do
+      check all(stored <- definition(), new <- definition(), command <- member_of([:define, :delete])) do
+        state = registry_with(stored)
+
+        assert PolicyRegistry.apply(state, cas(command, new, stored), @version) ==
+                 PolicyRegistry.apply(state, plain(command, new), @version)
+      end
+    end
+
+    defp definition do
+      one_of([
+        constant(nil),
+        map(member_of(["rack", "dc", "az"]), &%{spread_by: &1}),
+        map(integer(1..1_000_000), &%{retention: %{max_bytes: &1}})
+      ])
+    end
+
+    defp registry_with(nil), do: PolicyRegistry.new()
+
+    defp registry_with(policy) do
+      {state, :ok} = PolicyRegistry.apply(PolicyRegistry.new(), {:define_policy, "p", policy}, @version)
+      state
+    end
+
+    defp cas(:define, new, expected), do: {:define_policy, "p", new || %{}, expected}
+    defp cas(:delete, _new, expected), do: {:delete_policy, "p", expected}
+    defp plain(:define, new), do: {:define_policy, "p", new || %{}}
+    defp plain(:delete, _new), do: {:delete_policy, "p"}
+  end
+
   describe "reads" do
     test "an undefined name, and a name that is not a name, answer nil" do
       state = PolicyRegistry.new()
@@ -67,8 +180,15 @@ defmodule Malachi.Cluster.PolicyRegistryTest do
   test "its commands are introduced at the version that ships the store, so older members refuse them" do
     table = PolicyRegistry.command_versions()
 
-    # Version 3 shipped the store. Its commands stay there forever: every entry ever written replays.
-    assert table == %{{:define_policy, 3} => 3, {:delete_policy, 2} => 3}
+    # Version 3 shipped the store. Its commands stay there forever: every entry ever written replays. Version
+    # 17 added their compare-and-set forms as new shapes, which a member below it refuses.
+    assert table == %{
+             {:define_policy, 3} => 3,
+             {:delete_policy, 2} => 3,
+             {:define_policy, 4} => 17,
+             {:delete_policy, 3} => 17
+           }
+
     assert Enum.all?(Map.values(table), &(&1 <= MachineVersion.code_version()))
   end
 

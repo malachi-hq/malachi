@@ -132,7 +132,11 @@ defmodule Malachi.Cluster.MachineVersion do
   # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
   # 16 introduces the API tokens in `Malachi.Auth.UserRegistry`: `{:put_api_token, owner, name, hash, ttl_ms}`
   # and `{:revoke_api_token, owner, name}`. The name alphabet and the longest `ttl_ms` are frozen with them.
-  @code_version 16
+  # 17 introduces the compare-and-set forms the console's mutation contract submits:
+  # `{:define_policy, name, policy, expected}` and `{:delete_policy, name, expected}` in
+  # `Malachi.Cluster.PolicyRegistry`, and `{:bind_topic_policy, topic, name, expected}` in `Malachi.Metadata`.
+  # A wider tuple is a new command, so each takes the next version, and an older member refuses it.
+  @code_version 17
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}

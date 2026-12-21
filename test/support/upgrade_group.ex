@@ -1,6 +1,6 @@
 defmodule Malachi.Test.UpgradeGroup do
   @moduledoc """
-  A `ra` group over peer nodes running one production machine (the metadata or the user one), each
+  A `ra` group over peer nodes running one production machine (the metadata, the user or the policy one), each
   member optionally pinned to an older machine version, for the rolling-upgrade tests of a command
   (`Malachi.Cluster.MachineVersion`): start it, send it commands, restart a member on another pin, and
   compare what every member applied.
@@ -15,6 +15,8 @@ defmodule Malachi.Test.UpgradeGroup do
   alias Malachi.Auth.UserMachine
   alias Malachi.Auth.UserRegistry
   alias Malachi.Cluster.MetadataMachine
+  alias Malachi.Cluster.PolicyMachine
+  alias Malachi.Cluster.PolicyRegistry
   alias Malachi.Cluster.RaCluster
   alias Malachi.Metadata
   alias Malachi.Test.RaPeers
@@ -74,7 +76,7 @@ defmodule Malachi.Test.UpgradeGroup do
   end
 
   @doc """
-  Commits a marker (a topic or a user, by the group's machine) and waits until every member has applied
+  Commits a marker (a topic, a user or a policy, by the group's machine) and waits until every member has applied
   it, so their states compare. Returns the marker's name.
   """
   @spec barrier(t()) :: String.t()
@@ -95,8 +97,12 @@ defmodule Malachi.Test.UpgradeGroup do
   defp commit_marker(%{machine: UserMachine} = group, marker),
     do: assert({:ok, :ok} = command(group, {:put_user, marker, "h", []}))
 
+  defp commit_marker(%{machine: PolicyMachine} = group, marker),
+    do: assert({:ok, :ok} = command(group, {:define_policy, marker, %{}}))
+
   defp marked?(MetadataMachine, state, marker), do: Metadata.get_topic(state, marker) != nil
   defp marked?(UserMachine, state, marker), do: match?({:ok, _user}, UserRegistry.get_user(state, marker))
+  defp marked?(PolicyMachine, state, marker), do: PolicyRegistry.get(state, marker) != nil
 
   @doc "Each member's applied state."
   @spec states(t()) :: [Metadata.t() | UserRegistry.t()]

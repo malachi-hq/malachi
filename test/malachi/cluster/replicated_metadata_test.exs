@@ -128,6 +128,39 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
              )
   end
 
+  test "a compare-and-set binding the log refuses leaves a lagging cache as it was" do
+    replicated = start()
+    {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+
+    # The binding a stale preview saw, and the cache that saw it; the log then binds the topic elsewhere.
+    lagging = replicated.cache
+    stale = Metadata.binding(lagging, "events")
+    {:ok, replicated} = command_ok(replicated, {:bind_topic_policy, "events", "other"})
+
+    # The swap matches the lagging cache, so a cache that applied it would say "durable", which the log refused.
+    assert {^lagging, {:error, :binding_changed}} =
+             ReplicatedMetadata.apply_command(
+               replicated.server_id,
+               lagging,
+               {:bind_topic_policy, "events", "durable", stale}
+             )
+  end
+
+  test "a compare-and-set binding on a topic the log no longer has leaves a lagging cache as it was" do
+    replicated = start()
+    {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    lagging = replicated.cache
+    expected = Metadata.binding(lagging, "events")
+    {:ok, replicated} = command_ok(replicated, {:delete_topic, "events"})
+
+    assert {^lagging, {:error, :no_such_topic}} =
+             ReplicatedMetadata.apply_command(
+               replicated.server_id,
+               lagging,
+               {:bind_topic_policy, "events", "durable", expected}
+             )
+  end
+
   test "a compare-and-swap on a segment the log no longer has leaves a lagging cache as it was" do
     replicated = start()
     {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})

@@ -149,6 +149,13 @@ defmodule Malachi.Metadata do
   @typedoc "A policy's name. The shape it names lives in `Malachi.Cluster.Policy`."
   @type policy_name :: Policy.name()
 
+  @typedoc """
+  What a compare-and-set binding (`{:bind_topic_policy, topic, name, expected}`) checks a topic against:
+  its root range seq, which tells it from a topic that had its name before or after it, and the policy
+  name it is bound to (`nil` for none).
+  """
+  @type binding :: %{root: non_neg_integer() | nil, policy: policy_name() | nil}
+
   @type t :: %__MODULE__{
           topics: %{topic_name() => topic_meta()},
           ranges: %{range_id() => range_meta()},
@@ -220,6 +227,7 @@ defmodule Malachi.Metadata do
           | {:commit_offset, group(), topic_name(), offsets(), non_neg_integer()}
           | {:open_group, group(), topic_name()}
           | {:bind_topic_policy, topic_name(), policy_name() | nil}
+          | {:bind_topic_policy, topic_name(), policy_name() | nil, binding()}
           | {:set_range_starts, topic_name(), %{range_id() => non_neg_integer()}}
           | {:set_topic_hold, topic_name(), hold_request()}
           | {:extract_topic, topic_name()}
@@ -348,7 +356,19 @@ defmodule Malachi.Metadata do
       nil
   """
   @spec root_seq([range_meta()]) :: non_neg_integer() | nil
-  def root_seq(ranges), do: ranges |> Enum.map(&elem(&1.id, 1)) |> Enum.min(fn -> nil end)
+  def root_seq(ranges), do: ranges |> Enum.map(& &1.id) |> root_seq_of_ids()
+
+  @doc """
+  `root_seq/1` from the range ids alone, as `topic_ranges` holds them: what a reader that projected only the
+  topic index out of a vnode's state can compute.
+
+      iex> Malachi.Metadata.root_seq_of_ids(MapSet.new([{"t", 4}, {"t", 3}]))
+      3
+      iex> Malachi.Metadata.root_seq_of_ids([])
+      nil
+  """
+  @spec root_seq_of_ids(Enumerable.t(range_id())) :: non_neg_integer() | nil
+  def root_seq_of_ids(range_ids), do: range_ids |> Enum.map(&elem(&1, 1)) |> Enum.min(fn -> nil end)
 
   @doc "Every command shape, mapped to the machine version that introduced it (see `Malachi.Cluster.MachineVersion`)."
   @impl Malachi.Cluster.MachineVersion
@@ -391,6 +411,9 @@ defmodule Malachi.Metadata do
       {:open_group, 3} => 8,
       # The binding an operator emits (#194). Policy definitions live in `Malachi.Cluster.PolicyRegistry`.
       {:bind_topic_policy, 3} => 4,
+      # The compare-and-set binding the console's mutation contract submits: it applies only while the topic
+      # is the one the caller previewed (its root range) and still bound to the name the caller saw.
+      {:bind_topic_policy, 4} => 17,
       # The manual purge (#198): moves the logical start of one or more ranges of a topic forward.
       {:set_range_starts, 3} => 9,
       # The legal hold (#307): places or releases a hold that keeps a topic's data from retention, purge
@@ -518,6 +541,7 @@ defmodule Malachi.Metadata do
   def command_target_topic({:delete_topic, name}), do: name
   def command_target_topic({:retire_topic, name}), do: name
   def command_target_topic({:bind_topic_policy, name, _policy}), do: name
+  def command_target_topic({:bind_topic_policy, name, _policy, _expected}), do: name
   def command_target_topic({:set_range_starts, name, _starts}), do: name
   def command_target_topic({:set_topic_hold, name, _request}), do: name
   def command_target_topic({:commit_offset, _group, topic, _offsets}), do: topic
@@ -701,6 +725,7 @@ defmodule Malachi.Metadata do
   defp command_topic(_state, {:delete_topic, name}), do: name
   defp command_topic(_state, {:retire_topic, name}), do: name
   defp command_topic(_state, {:bind_topic_policy, name, _policy}), do: name
+  defp command_topic(_state, {:bind_topic_policy, name, _policy, _expected}), do: name
   defp command_topic(_state, {:set_range_starts, name, _starts}), do: name
   defp command_topic(_state, {:set_topic_hold, name, _request}), do: name
   defp command_topic(_state, {:commit_offset, _group, topic, _offsets}), do: topic
@@ -879,6 +904,17 @@ defmodule Malachi.Metadata do
   # where it can be reported (`Malachi.Policies.bind/3`).
   defp do_apply(%__MODULE__{} = state, {:bind_topic_policy, topic, policy_name}),
     do: bind_policy(state, topic, policy_name)
+
+  # The compare-and-set binding (17): the topic must still be the one the caller previewed, recognised by
+  # its root range seq (a topic deleted and created again under the name has another), and still be bound
+  # to the name the caller saw. Otherwise `:binding_changed`, with the state untouched.
+  defp do_apply(%__MODULE__{} = state, {:bind_topic_policy, topic, policy_name, expected}) do
+    cond do
+      not Map.has_key?(state.topics, topic) -> {state, {:error, :no_such_topic}}
+      binding(state, topic) != expected -> {state, {:error, :binding_changed}}
+      true -> bind_policy(state, topic, policy_name)
+    end
+  end
 
   # The manual purge (#198), all or nothing: every range is checked before any start moves, so a refused
   # request leaves the topic as it was. A SEALED range accepts it (unlike `register_segment`): a range a
@@ -1378,6 +1414,31 @@ defmodule Malachi.Metadata do
     |> Enum.sort()
     |> Enum.map(&Text.printable/1)
   end
+
+  @doc """
+  The binding of `topic` (`t:binding/0`) as a compare-and-set bind checks it, or `nil` when no such topic.
+
+      iex> {state, {:ok, _root}} = Malachi.Metadata.apply(Malachi.Metadata.new(), {:create_topic, "t", 0})
+      iex> Malachi.Metadata.binding(state, "t")
+      %{root: 0, policy: nil}
+      iex> Malachi.Metadata.binding(state, "missing")
+      nil
+  """
+  @spec binding(t(), topic_name()) :: binding() | nil
+  def binding(%__MODULE__{} = state, topic) do
+    case Map.fetch(state.topics, topic) do
+      {:ok, record} -> topic_binding(record, Map.get(state.topic_ranges, topic, @empty_set))
+      :error -> nil
+    end
+  end
+
+  @doc """
+  `binding/2` from a topic's record and its range ids: what a reader that projected only `topics` and
+  `topic_ranges` out of a vnode's state can compute, the same way the vnode does.
+  """
+  @spec topic_binding(%{policy: policy_name() | nil}, Enumerable.t(range_id())) :: binding()
+  def topic_binding(%{} = record, range_ids),
+    do: %{root: root_seq_of_ids(range_ids), policy: Map.get(record, :policy)}
 
   defp bind_policy(state, topic, policy_name) do
     cond do

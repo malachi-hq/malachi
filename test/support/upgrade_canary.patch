@@ -1,8 +1,8 @@
 diff --git a/lib/malachi/application.ex b/lib/malachi/application.ex
-index a4ed506..68d6958 100644
+index f8a785e3..11c33fe4 100644
 --- a/lib/malachi/application.ex
 +++ b/lib/malachi/application.ex
-@@ -370,7 +370,28 @@ defmodule Malachi.Application do
+@@ -376,7 +376,28 @@ defmodule Malachi.Application do
  
      reconcile = fn ->
        if length(nodes) > 1, do: ClusterFlagsServer.reconcile(@log_flags, nodes)
@@ -32,7 +32,7 @@ index a4ed506..68d6958 100644
      end
  
      opts = [
-@@ -382,6 +403,11 @@ defmodule Malachi.Application do
+@@ -388,6 +409,11 @@ defmodule Malachi.Application do
      %{id: Malachi.LogClusterFlagsReconciler, start: {LeaseReconciler, :start_link, [opts]}}
    end
  
@@ -45,10 +45,10 @@ index a4ed506..68d6958 100644
    Switches the cluster feature flag named `name` on, from this running node. The entry point
    `mix malachi.flag` reaches over RPC.
 diff --git a/lib/malachi/broker.ex b/lib/malachi/broker.ex
-index 63c1192..1592030 100644
+index 612a2d50..a0242d7a 100644
 --- a/lib/malachi/broker.ex
 +++ b/lib/malachi/broker.ex
-@@ -449,6 +449,13 @@ defmodule Malachi.Broker do
+@@ -479,6 +479,13 @@ defmodule Malachi.Broker do
    @spec topics_bound_to(t(), Metadata.policy_name()) :: [Metadata.topic_name()]
    def topics_bound_to(%__MODULE__{} = broker, name), do: DSRSM.topics_bound_to(broker.dsrsm, name)
  
@@ -63,10 +63,10 @@ index 63c1192..1592030 100644
    Routes each record to the active range that owns its key and replicates the batch to that
    range's active segment via `replicate_fun`. Returns `{broker, {:ok, placements}}`, or
 diff --git a/lib/malachi/broker_server.ex b/lib/malachi/broker_server.ex
-index e9404b8..0de94ab 100644
+index 6621863f..41a84105 100644
 --- a/lib/malachi/broker_server.ex
 +++ b/lib/malachi/broker_server.ex
-@@ -785,6 +785,12 @@ defmodule Malachi.BrokerServer do
+@@ -820,6 +820,12 @@ defmodule Malachi.BrokerServer do
      {:reply, Broker.topics_bound_to(state.broker, name), state}
    end
  
@@ -80,7 +80,7 @@ index e9404b8..0de94ab 100644
    # led: a node that does not lead it answers where it is, so the client talks to the primary directly.
    def handle_call({:open_stream, range_id, pid}, _from, state), do: do_open_stream(range_id, pid, state)
 diff --git a/lib/malachi/cluster/capabilities.ex b/lib/malachi/cluster/capabilities.ex
-index 95b7ab5..8a5a32a 100644
+index 95b7ab5f..8a5a32aa 100644
 --- a/lib/malachi/cluster/capabilities.ex
 +++ b/lib/malachi/cluster/capabilities.ex
 @@ -68,7 +68,9 @@ defmodule Malachi.Cluster.Capabilities do
@@ -95,26 +95,26 @@ index 95b7ab5..8a5a32a 100644
    @typedoc "A capability, which is also the name of the flag that requires it."
    @type capability :: atom()
 diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machine_version.ex
-index 9df9185..e723562 100644
+index 24da0c29..58254607 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
-@@ -132,7 +132,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
-   # 16 introduces the API tokens in `Malachi.Auth.UserRegistry`: `{:put_api_token, owner, name, hash, ttl_ms}`
-   # and `{:revoke_api_token, owner, name}`. The name alphabet and the longest `ttl_ms` are frozen with them.
--  @code_version 16
+@@ -136,7 +136,10 @@ defmodule Malachi.Cluster.MachineVersion do
+   # `{:define_policy, name, policy, expected}` and `{:delete_policy, name, expected}` in
+   # `Malachi.Cluster.PolicyRegistry`, and `{:bind_topic_policy, topic, name, expected}` in `Malachi.Metadata`.
+   # A wider tuple is a new command, so each takes the next version, and an older member refuses it.
+-  @code_version 17
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 17 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 18 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 17
++  @code_version 18
  
    @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
    @type command_key :: {atom(), non_neg_integer()}
 diff --git a/lib/malachi/cluster/replication_server.ex b/lib/malachi/cluster/replication_server.ex
-index 5948089..4d23c0b 100644
+index f73edaa1..354b29d9 100644
 --- a/lib/malachi/cluster/replication_server.ex
 +++ b/lib/malachi/cluster/replication_server.ex
-@@ -793,6 +793,8 @@ defmodule Malachi.Cluster.ReplicationServer do
+@@ -863,6 +863,8 @@ defmodule Malachi.Cluster.ReplicationServer do
        unexpected_shapes: MapSet.new()
      }
  
@@ -123,7 +123,7 @@ index 5948089..4d23c0b 100644
      {:ok, state}
    end
  
-@@ -1244,6 +1246,10 @@ defmodule Malachi.Cluster.ReplicationServer do
+@@ -1351,6 +1353,10 @@ defmodule Malachi.Cluster.ReplicationServer do
      {:noreply, state}
    end
  
@@ -134,7 +134,7 @@ index 5948089..4d23c0b 100644
    # A push or an ack in a shape this build does not know, which is what a newer primary sends an older
    # follower during a rolling upgrade. Dropping it costs that one batch its ack (the primary waits out its
    # replication timeout for it); crashing would cost every log on this node (see "Storage failures").
-@@ -1355,6 +1361,16 @@ defmodule Malachi.Cluster.ReplicationServer do
+@@ -1462,6 +1468,16 @@ defmodule Malachi.Cluster.ReplicationServer do
      {:noreply, state}
    end
  
@@ -152,10 +152,10 @@ index 5948089..4d23c0b 100644
    # no_quorum the synchronous path returned. A batch already resolved by acks is simply gone.
    def handle_info({:replicate_timeout, segment_id, batch_ref}, state) do
 diff --git a/lib/malachi/metadata.ex b/lib/malachi/metadata.ex
-index 323a53f..8bbaac6 100644
+index 4943b031..78390531 100644
 --- a/lib/malachi/metadata.ex
 +++ b/lib/malachi/metadata.ex
-@@ -403,7 +403,10 @@ defmodule Malachi.Metadata do
+@@ -426,7 +426,10 @@ defmodule Malachi.Metadata do
        # The arc a vnode split takes from this vnode, and its return when the split is undone. A member below
        # 13 would go on taking commands for topics that left, so it refuses the command.
        {:cede_arc, 2} => 13,
@@ -163,11 +163,11 @@ index 323a53f..8bbaac6 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 17
++      {:canary_note, 3} => 18
      }
    end
  
-@@ -523,6 +526,8 @@ defmodule Malachi.Metadata do
+@@ -547,6 +550,8 @@ defmodule Malachi.Metadata do
    def command_target_topic({:commit_offset, _group, topic, _offsets}), do: topic
    def command_target_topic({:commit_offset, _group, topic, _offsets, _generation}), do: topic
    def command_target_topic({:open_group, _group, topic}), do: topic
@@ -176,7 +176,7 @@ index 323a53f..8bbaac6 100644
    def command_target_topic(command), do: List.first(routed_range_topics(command))
  
    @doc """
-@@ -938,6 +943,17 @@ defmodule Malachi.Metadata do
+@@ -974,6 +979,17 @@ defmodule Malachi.Metadata do
    # unknown command must not raise. Inside ra, `Malachi.Cluster.MachineVersion` refuses an unknown or
    # not-yet-effective command before it gets here, so an older replica never skips a command that a
    # newer one applies.
@@ -195,7 +195,7 @@ index 323a53f..8bbaac6 100644
  
    # Retiring a range requires its write head to be closed FIRST, and this is the only place that
 diff --git a/lib/malachi/storage/format_marker.ex b/lib/malachi/storage/format_marker.ex
-index 0afff30..8bcde93 100644
+index 0afff30e..8bcde938 100644
 --- a/lib/malachi/storage/format_marker.ex
 +++ b/lib/malachi/storage/format_marker.ex
 @@ -68,12 +68,16 @@ defmodule Malachi.Storage.FormatMarker do

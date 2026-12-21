@@ -28,6 +28,16 @@ defmodule Malachi.Policies do
   `topic_policy/1` as `resolution: :unresolved`, and the operator's backstop bound
   (`MALACHI_RETENTION_UNRESOLVED_POLICY_MAX_AGE_MS`) is the only one that applies to it.
 
+  ## Compare and set
+
+  The console's mutation contract (`Malachi.Console.Mutation`) previews a change and then applies it only
+  against the state it previewed. For that, `define/4`, `delete/3` and `bind/4` take the state the caller
+  saw as `expected:`, and the store or the topic's vnode checks it in the same command that changes it
+  (machine version 17): `{:error, :policy_changed}` or `{:error, :binding_changed}` when it moved. `bound:`
+  hands `delete/3` the bindings the caller has already read, so the vnodes are not asked twice, and
+  `audit_id:` is the id of the caller's own durable entry, which the outcome entry here carries so one id
+  finds both. Without those options every function behaves as before: the CLI and the wire use that form.
+
   ## Upgrades
 
   Binding needs machine version 4. Until every member of a topic's metadata group runs a release that
@@ -47,6 +57,9 @@ defmodule Malachi.Policies do
   # A policy name an audit entry records as it is; a longer one, or one that is not safe text, is recorded
   # by its size (`Malachi.AdminCall.describe_text/2`).
   @max_audited_name_bytes 255
+
+  # How many bound topics a refusal names before it counts the rest (`reason_string/1`).
+  @max_named_topics 100
 
   @typedoc "Who asked for a change, as the audit log records it: a username, or `cli@<node>`."
   @type actor :: AdminCall.actor()
@@ -91,16 +104,19 @@ defmodule Malachi.Policies do
   It replaces the whole definition: a field the new one leaves out is gone, so redefining a policy without
   its `consumer_groups` stops retention waiting for them.
   """
-  @spec define(Policy.name(), Policy.t() | [{String.t(), term()}], actor()) :: :ok | {:error, reason()}
-  def define(name, policy, actor) do
+  @spec define(Policy.name(), Policy.t() | [{String.t(), term()}], actor(), keyword()) :: :ok | {:error, reason()}
+  def define(name, policy, actor, opts \\ []) do
     result =
       with :ok <- check_name(name),
            {:ok, policy} <- to_policy(policy),
            :ok <- check_groups(policy) do
-        PolicyStore.define(name, policy)
+        case Keyword.fetch(opts, :expected) do
+          {:ok, expected} -> PolicyStore.define(name, policy, expected)
+          :error -> PolicyStore.define(name, policy)
+        end
       end
 
-    audit(:policy_defined, actor, "define_policy", result, %{policy: name})
+    audit(:policy_defined, actor, "define_policy", result, with_audit_id(%{policy: name}, opts))
     log(result, :policy_defined, policy: name, actor: actor)
     result
   end
@@ -108,6 +124,9 @@ defmodule Malachi.Policies do
   @doc """
   Deletes the policy `name`. Refuses with `{:policy_in_use, topics}` while any topic is bound to it,
   unless `opts` has `force: true`. Deleting a name nothing defines is `:ok`.
+
+  `bound:` is the topics the caller already read as bound to `name`, used instead of asking the vnodes
+  again; `expected:` and `audit_id:` are described in the module doc.
   """
   @spec delete(Policy.name(), actor(), keyword()) :: :ok | {:error, reason()}
   def delete(name, actor, opts \\ []) do
@@ -115,11 +134,14 @@ defmodule Malachi.Policies do
 
     result =
       with :ok <- check_name(name),
-           :ok <- check_unbound(name, force) do
-        PolicyStore.delete(name)
+           :ok <- check_unbound(name, force, Keyword.fetch(opts, :bound)) do
+        case Keyword.fetch(opts, :expected) do
+          {:ok, expected} -> PolicyStore.delete(name, expected)
+          :error -> PolicyStore.delete(name)
+        end
       end
 
-    audit(:policy_deleted, actor, "delete_policy", result, %{policy: name, force: force})
+    audit(:policy_deleted, actor, "delete_policy", result, with_audit_id(%{policy: name, force: force}, opts))
     log(result, :policy_deleted, policy: name, actor: actor)
     result
   end
@@ -132,18 +154,20 @@ defmodule Malachi.Policies do
   Binds `topic` to the policy `name`, or detaches it with `nil`. Refuses a name the store does not
   define, so a typo is reported here rather than holding the topic's data forever.
   """
-  @spec bind(String.t(), Policy.name() | nil, actor()) :: :ok | {:error, reason()}
-  def bind(topic, name, actor) do
+  @spec bind(String.t(), Policy.name() | nil, actor(), keyword()) :: :ok | {:error, reason()}
+  def bind(topic, name, actor, opts \\ []) do
+    expected = Keyword.fetch(opts, :expected)
+
     result =
       with :ok <- check_topic(topic),
-           :ok <- check_defined(name) do
-        broker_call(fn -> BrokerServer.bind_topic_policy(DataPlaneRouter.shard_for(topic), topic, name) end)
+           :ok <- check_defined(name, expected) do
+        broker_call(fn -> submit_bind(DataPlaneRouter.shard_for(topic), topic, name, expected) end)
       end
 
     # A refused topic, and a policy name that is not short safe text, are recorded by their size: their
     # bytes are whatever the request carried, and the name is not checked at all when the topic is refused.
     audited = %{topic: AdminCall.describe_topic(topic), policy: AdminCall.describe_text(name, @max_audited_name_bytes)}
-    audit(:topic_policy_bound, actor, "bind_topic_policy", result, audited)
+    audit(:topic_policy_bound, actor, "bind_topic_policy", result, with_audit_id(audited, opts))
 
     log(result, if(name, do: :topic_policy_bound, else: :topic_policy_unbound),
       topic: topic,
@@ -223,8 +247,15 @@ defmodule Malachi.Policies do
       iex> Malachi.Policies.reason_string(:no_such_policy)
       "no_such_policy"
 
+  A policy bound to many topics names the first #{@max_named_topics} and counts the rest, so the line stays
+  bounded however many topics a refused delete found.
   """
   @spec reason_string(reason()) :: String.t()
+  def reason_string({:policy_in_use, topics}) when length(topics) > @max_named_topics do
+    shown = Enum.take(topics, @max_named_topics)
+    "policy_in_use: " <> Enum.join(shown, ", ") <> " and #{length(topics) - @max_named_topics} more"
+  end
+
   def reason_string({:policy_in_use, topics}), do: "policy_in_use: " <> Enum.join(topics, ", ")
 
   def reason_string({:bindings_unavailable, reason}),
@@ -262,17 +293,37 @@ defmodule Malachi.Policies do
   defp to_policy(policy) when is_map(policy), do: {:ok, policy}
   defp to_policy(_policy), do: {:error, :invalid_policy}
 
-  # Detaching needs no definition. A name that cannot name a policy is refused before the store is read.
-  defp check_defined(nil), do: :ok
+  # Detaching needs no definition. A name that cannot name a policy is refused before the store is read. A
+  # compare-and-set bind reads the store linearizably, as its preview did: a replica behind the change the
+  # caller saw would refuse a name the caller was shown as defined.
+  defp check_defined(nil, _expected), do: :ok
 
-  defp check_defined(name) do
+  defp check_defined(name, expected) do
     with :ok <- check_name(name),
-         {:ok, policies} <- PolicyStore.fetch_all() do
+         {:ok, policies} <- read_policies(expected) do
       if Map.has_key?(policies, name), do: :ok, else: {:error, :no_such_policy}
     end
   end
 
-  defp check_unbound(_name, true), do: :ok
+  defp read_policies({:ok, _expected}), do: PolicyStore.fetch_all_linearizable()
+  defp read_policies(:error), do: PolicyStore.fetch_all()
+
+  defp submit_bind(shard, topic, name, {:ok, expected}),
+    do: BrokerServer.bind_topic_policy(shard, topic, name, expected)
+
+  defp submit_bind(shard, topic, name, :error), do: BrokerServer.bind_topic_policy(shard, topic, name)
+
+  defp with_audit_id(metadata, opts) do
+    case Keyword.fetch(opts, :audit_id) do
+      {:ok, audit_id} -> Map.put(metadata, :audit_id, audit_id)
+      :error -> metadata
+    end
+  end
+
+  defp check_unbound(_name, true, _bound), do: :ok
+  defp check_unbound(_name, false, {:ok, []}), do: :ok
+  defp check_unbound(_name, false, {:ok, topics}), do: {:error, {:policy_in_use, topics}}
+  defp check_unbound(name, false, :error), do: check_unbound(name, false)
 
   # Asked of the vnodes that hold the bindings, never of this node's cache (`Malachi.Application.bound_topics/1`).
   # A vnode that did not answer, or a split in progress, refuses the delete: the answer that would have
