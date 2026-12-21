@@ -217,6 +217,17 @@ Expired sessions are reaped lazily, on the next use of the token, not by a backg
 
 A session is for a person: one hour, one node, one address. A machine that reads over HTTP wants an API token.
 
+### With authentication disabled
+
+`MALACHI_DASHBOARD_AUTH_ENABLED=false` serves the dashboard and the console to anyone who reaches their
+port, as an `admin` recorded as `dashboard`. One rule still applies to the console's mutations (the routes
+that change something, `POST /api/v1/...`): they are served only to a request whose `Host` is `localhost`
+or an IP address, and refused with 403 `errors.auth.host_rejected` otherwise. A web page a browser opened
+can make the browser send requests to a name that resolves to your node (DNS rebinding), and those carry
+the page's own name as their `Host`; this keeps such a page from changing anything. It is not access
+control: anyone who reaches the port can send any `Host`. Reaching the node by a name of yours means
+turning authentication on.
+
 ## API tokens
 
 An API token is a read-only credential for a machine: a Prometheus scraper, a CI job, an agent. It is sent
@@ -253,6 +264,7 @@ password does not revoke them.** Deleting the owner does, for good.
 |---|---|
 | unknown or revoked | 401 `errors.auth.token_invalid` |
 | expired | 401 `errors.auth.token_expired` |
+| good, but the route is a mutation (`POST /api/v1/.../dry_run` included), whatever the owner's role | 403 `errors.auth.read_only_token` |
 | good, but the route takes more than `viewer`, or the owner has no role | 403 `errors.auth.missing_role` |
 | over its rate limit | 429 |
 

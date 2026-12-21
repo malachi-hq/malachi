@@ -54,10 +54,33 @@ node policy.js define short --set retention.max_age_ms=3600000
 node policy.js bind clicks short
 ```
 
-On the dashboard: `GET /policies`, `PUT /policies/:name` with `{"fields": {"retention.max_age_ms": 3600000}}`,
-`DELETE /policies/:name` (add `?force=true`, see below), and `GET`, `PUT` (`{"policy": "short"}`) and
-`DELETE` on `/topics/:name/policy`. Every route needs the `admin` permission and spends the session's own
-request budget. On the wire, api keys 17 to 21 (`define_policy`, `delete_policy`, `list_policies`,
+Over HTTP, the console's API changes them in two steps: a dry run that says what the change does, then the
+change itself, sent with what the dry run expected so it only applies to the state you previewed:
+
+```bash
+# a session token, from POST /token on the dashboard port (an API token only reads)
+SESSION=...
+
+# what defining short would change, and the expected state it was computed from
+curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+  -d '{"fields": {"retention.max_age_ms": 3600000}}' \
+  http://localhost:4042/api/v1/policies/short/define/dry_run
+
+# the change, with the dry run's expected member sent back unchanged
+curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+  -d '{"fields": {"retention.max_age_ms": 3600000}, "expected": {...}}' \
+  http://localhost:4042/api/v1/policies/short/define
+```
+
+The routes are `POST /api/v1/policies/:name/define` (`{"fields": {...}}`), `POST /api/v1/policies/:name/delete`
+(`{"force": true}`, see below) and `POST /api/v1/topics/:name/policy/bind` (`{"policy": "short"}`, or `null`
+to detach), each also with `/dry_run`. The dry run lists the changes field by field, the topics bound to the
+policy, and an estimate of the records the next sweep would remove or keep because of the change. An apply
+whose state changed since its dry run is refused with 409 and the differences, and nothing is applied. They
+need the `editor` console role and a session (an API token only reads), and spend the session's own request
+budget. The dashboard reads them back with `GET /policies` and `GET /topics/:name/policy`.
+
+On the wire, api keys 17 to 21 (`define_policy`, `delete_policy`, `list_policies`,
 `bind_topic_policy`, `get_topic_policy`), also `admin` only.
 
 Each change is written to the audit log (`policy_defined`, `policy_deleted`, `topic_policy_bound`) with
@@ -85,7 +108,7 @@ wanted something other than the default, and the usual something is to keep data
 
 - `bind` refuses a name the store does not define (`no_such_policy`).
 - `delete` refuses a policy a topic is still bound to (`policy_in_use: <topics>`), and `--force` (or
-  `?force=true`, or the wire's force byte) deletes it anyway.
+  `{"force": true}` on the console, or the wire's force byte) deletes it anyway.
 
 The delete asks every vnode which topics are bound to the policy, and when one of them does not answer, or
 a vnode split is moving topics between them, it is refused (`bindings_unavailable`) rather than

@@ -80,6 +80,14 @@ Prometheus export (a refusal counts under the quota that refused it), and the to
 blocked identifiers under `/rate_limits`. Before this was enforced those counters could only ever read
 zero, which was indistinguishable from "nobody hit the limit".
 
+### Mutations on the console
+
+A mutation's dry run (`POST /api/v1/.../dry_run`) and its apply are requests like any other: each spends one
+from the session's `:dashboard_api` budget, and there is no bucket of their own. An API token never reaches
+one (it is refused before the limiter is asked). With authentication disabled, or a budget of `0`, nothing
+rations them. Each admitted dry run and apply writes one audit entry and waits for it, and a policy dry run
+asks every vnode once which topics use the policy.
+
 ### Record search on the console
 
 Reading records back on the console (`GET /api/v1/records` and the single record routes) is not rationed

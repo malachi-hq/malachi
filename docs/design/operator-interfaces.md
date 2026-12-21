@@ -950,7 +950,7 @@ SOURCE: `GET /users` (with each user's console role), `PUT /users/:u/role`, `GET
 counters, and, at the `admin` role (#230), `GET /api/v1/sessions` (every node's active sessions, each
 named by its digest and never by any part of its token) and `GET /api/v1/lockouts` (the cluster's locked
 accounts). GAP: `AclStore.list_all/0` has no surface, revoking a session and clearing a lockout are
-mutations (#234), a lockout serves when it ends but not when it began, a user's MFA state and last seen
+mutations not served yet (they will follow the contract of 10.4), a lockout serves when it ends but not when it began, a user's MFA state and last seen
 time are not recorded, and a user's `created_at` and `updated_at` are never returned by any of the three
 existing surfaces.
 
@@ -1245,7 +1245,6 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 | `GET /topic?name=` | Viewer | Ranges and segments, unpaged |
 | `GET /rate_limits` | Viewer | |
 | `GET /policies`, `GET /topics/:t/policy` | Viewer | |
-| `PUT`/`DELETE /policies/:name`, `/topics/:t/policy` | Editor | |
 | `GET /users`, `/users/:u/acls`, `PUT /users/:u/role` | Admin | Full CRUD |
 | `GET /api/v1/me` | Any session | Role, capabilities, permissions, locale, cluster identity |
 | `GET /api/v1/producers` | Viewer | The cluster's open producer streams, paged (6.8.1) |
@@ -1255,6 +1254,7 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 | `GET /api/v1/metrics/history` | Viewer | Per node per second series, as columns (6.2) |
 | `GET /api/v1/stream` | Viewer | SSE: overview deltas with resumable ids (10.5) |
 | `GET /api/v1/sessions`, `/api/v1/lockouts` | Admin | Active sessions by digest, locked accounts (6.10) |
+| `POST /api/v1/policies/:p/define`, `/policies/:p/delete`, `/topics/:t/policy/bind`, each also `.../dry_run` | Editor | The storage policy mutations, under the contract of 10.4; an API token is refused them all |
 | `GET /health`, `/ready` | Public | |
 
 Every Viewer route, and `GET /api/v1/me`, also takes an API token in `Authorization: Bearer`: a long lived, read
@@ -1313,7 +1313,7 @@ Two more members recur, and the client renders both (#230):
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
 | 8 | `POST /api/v1/ranges/:id/split` | #30 | Plus the range map with sizes |
 | 9 | `GET /api/v1/topics/:t/segments` | 6.6 | Damaged and failed copies, under replication. **Delivered (#230)** under the topic; `ReplicaTracker` state is a gap |
-| 10 | `GET /api/v1/sessions`, `/lockouts` | 6.10 | **Listing delivered (#230)**; revoking is #234 |
+| 10 | `GET /api/v1/sessions`, `/lockouts` | 6.10 | **Listing delivered (#230)**; revoking is a mutation not served yet |
 | 11 | `GET /api/v1/metrics/history` | Sparklines without waiting | **Delivered (#230)**: columns per node, a closed list of series |
 | 12 | `GET /api/v1/i18n?locale=` | 12.2 | |
 | 13 | Per range load signal | 6.4's heatmap | #29. The hardest one: the measurement does not exist |
@@ -1341,13 +1341,67 @@ routes. A field the client derives from what a route returns counts as served.
 
 ### 10.4 Mutations
 
-Every control plane mutation has a **dry run**: `POST .../:dry_run` returns the exact plan (state
-machines touched, segments sealed, copies fenced, cursors moved, records affected) rendered as a
-diff, carrying the `raft_index` at which it was computed. The apply is a compare and set against that
-index and fails with "the cluster changed since the preview".
+Every state changing route of `/api/v1` is a mutation, served by one executor
+(`Malachi.Console.Mutation`) under one contract. A mutation is declared once in the route table
+(`Malachi.Console.Access.mutations/0`), and that declaration adds both of its routes, so no mutation exists
+without its dry run, and no other `/api/v1` row takes a method other than `GET`:
 
-Every mutating request is audited through `Malachi.AuditLog`, **including the dry run**, and the
-success toast carries a copyable audit id.
+| Route | Body | Does |
+|---|---|---|
+| `POST <object>/<action>/dry_run` | The change, without `expected` | Answers the exact plan, changes nothing |
+| `POST <object>/<action>` | The change, and the `expected` the dry run returned | Applies it, only against that state |
+
+The storage policy mutations are the first: `POST /api/v1/policies/:p/define` (`{"fields": {...}}`),
+`POST /api/v1/policies/:p/delete` (`{"force": bool}`) and `POST /api/v1/topics/:t/policy/bind`
+(`{"policy": name | null}`), all at `editor`. The dashboard's `PUT` and `DELETE` writes on `/policies/:p`
+and `/topics/:t/policy` are gone; its two reads stay. The CLI and the wire frames are unchanged.
+
+**The plan.** Every dry run answers the same members, whatever the mutation: `mutation`, `target`,
+`expected`, `plan` (`state_machines`, `changes` field by field, `segments_sealed`, `copies_fenced`,
+`cursors_moved`, `topics` as `{count, names}` with at most 100 names, `records` as `{count, relation}`)
+and `audit_id`. `records` is a floor (`relation: "gte"`) when the copies that would say exactly are out of
+reach, which is what the manual seal of a blocked range answers when a majority is gone. The policy
+mutations add `records_kept` and `segments_expiring`, an estimate from this node's sampled metadata at
+`sampled_at`; with no fresh sample they are `null` and the plan says `"estimate": "unavailable"`.
+
+**Compare and set on the objects, not on an index.** `expected` is the state of the objects the change
+depends on, in JSON the client sends back unchanged: a policy's definition and the topics bound to it (as a
+count and a SHA-256 digest), a topic's binding (its root range, which tells a topic apart from one deleted
+and created again under its name, and its policy). The apply plans again from fresh state, read
+linearizably from the state machine that owns each object, never from a cache:
+
+* no `expected`: `428 errors.mutations.expected_required`;
+* a different one: `409 errors.mutations.state_changed`, with `changes: [{path, expected, actual}]` and
+  no new `expected`, so a client previews again rather than applying blindly;
+* the same: the change is submitted with the server's own expectation, which the owning state machine
+  checks in the same command that changes it (machine version 17). A refusal there means the state moved
+  between the check and the commit, answered with the same `409`, or with `changes: []` and
+  `reason: "changed_and_restored"` when it has moved back since.
+
+An index would refuse an apply for any change anywhere in the cluster; the object's own state refuses it
+only for a change that matters to it, and a value that moved and came back leaves the plan exact. A
+change that spans two state machines (binding a topic to a policy defined elsewhere) checks the second
+before it submits to the first; the window between them is documented in `Malachi.Policies`.
+
+**Audit.** An entry is written durably before anything is acted on, `:mutation_dry_run` or
+`:mutation_requested`, refusals from the plan on included; when it cannot be written, the answer is `503
+errors.mutations.audit_unavailable` and nothing happens. Its id is the response's `audit_id` (the success
+toast's copyable id), and the outcome entry of the change (such as `:policy_defined`) carries the same
+id. Refusals before any work (origin, body, malformed request) are recorded without the wait. What an
+entry records is the server's: names checked as audit text, the server's values, and of what a client
+sent only sizes and counts.
+
+**Who.** An API token is read only: every mutation refuses it before its role is looked at,
+`403 errors.auth.read_only_token`, whoever owns it. A mutation takes `application/json` only and refuses
+`Sec-Fetch-Site: cross-site` and `same-site` (section 11), both before its body is read. With
+authentication disabled, a mutation is served only to a request addressed to `localhost` or an IP literal
+(`403 errors.auth.host_rejected` otherwise), which keeps a page reached through DNS rebinding from changing
+anything; it is not access control.
+
+**Cost.** A body is at most 64 KiB, read against one deadline for the whole of it (`413`, `408`, both
+closing the connection). A dry run spends the session's request budget like any request (there is no
+separate bucket); a policy dry run reads every vnode once for the bound topics and judges retention over
+the sample restricted to those topics, in one pass.
 
 ### 10.5 The stream
 
@@ -1491,7 +1545,7 @@ different ranges are not comparable.
 | Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self' data:`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
 | Transport | The console gets TLS. Today it is plain HTTP (#70), which also caps the browser at HTTP/1.1 and its six connections per origin |
 | Auth | `Authorization: Bearer` as the single primary mechanism for all three clients, with SSE consumed through `fetch` rather than the native `EventSource`, which cannot set a header. The cookie remains a browser login convenience |
-| CSRF | A required custom header on every state changing method, since a cross site form cannot send one. `SameSite=Strict` alone is not the only brake wanted |
+| CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.Dashboard.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
 | Static serving | Only from the manifest built at startup, looked up by exact path, never a catch all over `priv/`. `Plug.Static` was measured against this contract and rejected: it serves brotli to `br;q=0`, matches `If-None-Match` only byte for byte, sets one `Cache-Control` for every file, and follows symlinks below its `:only` prefix |
 | Sobelow | Adding Plug wakes `Config.CSP`, `Config.HTTPS`, `XSS.SendResp` and `Traversal.SendDownload`, and `.sobelow-conf` sets `exit: "high"`. The first pull request will break CI for reasons unrelated to the feature unless this is handled first |
 
