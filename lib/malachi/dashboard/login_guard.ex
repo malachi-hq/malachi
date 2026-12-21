@@ -21,6 +21,9 @@ defmodule Malachi.Dashboard.LoginGuard do
   Scripts and API clients do not use this route: `POST /token` takes the same credentials and returns a
   Bearer token, and sets no cookie, so forging it from another site gains the attacker nothing it can read.
   `POST /token` still requires the JSON media type (check 1), so both routes read their bodies the same way.
+
+  Checks 1 and 2 (`check_headers/1`) also guard every mutation of the console (`Malachi.Console.Mutation`),
+  where the credential is a cookie a browser sends on its own as well as a Bearer token.
   """
 
   @field "csrf_token"

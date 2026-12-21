@@ -127,17 +127,75 @@ defmodule Malachi.Console.AccessMatrixTest do
           response = AccessHelper.call(endpoint(pattern), method, path, token)
           refute response.status == 401, "#{kind} token #{method} #{path}: not authenticated"
 
-          if response.status == 403 do
-            # Refused for its own ceiling, whatever the owner holds.
-            assert %{"type" => "errors.auth.missing_role", "role" => "viewer"} = response.json, "#{method} #{path}"
-            nil
-          else
-            if endpoint(pattern) == :console, do: assert_served(response, "#{kind} token #{method} #{path}")
-            {method, path}
+          cond do
+            Access.mutation(method, path) != nil ->
+              # Every mutation, before the role: the credential is what refuses it.
+              assert %{status: 403, json: %{"type" => "errors.auth.read_only_token"}} = response, "#{method} #{path}"
+              nil
+
+            response.status == 403 ->
+              # Refused for its own ceiling, whatever the owner holds.
+              assert %{"type" => "errors.auth.missing_role", "role" => "viewer"} = response.json, "#{method} #{path}"
+              nil
+
+            true ->
+              if endpoint(pattern) == :console, do: assert_served(response, "#{kind} token #{method} #{path}")
+              {method, path}
           end
         end
 
       assert MapSet.delete(reached, nil) == @token_routes, "a token owned by #{kind}"
+    end
+  end
+
+  # Every mutation, written out, so a new one is a decision made here as well.
+  @mutation_routes [
+    "/api/v1/policies/matrix_absent/define",
+    "/api/v1/policies/matrix_absent/delete",
+    "/api/v1/topics/matrix_absent/policy/bind"
+  ]
+
+  test "every /api/v1 row that is not a GET is a mutation declared with its dry run, and only those listed here" do
+    writes =
+      for {method, ["api", "v1" | _rest] = pattern, _level} <- Access.routes(),
+          method != "GET",
+          do: {method, concrete(pattern)}
+
+    expected = for path <- @mutation_routes, route <- [{"POST", path <> "/dry_run"}, {"POST", path}], do: route
+
+    assert Enum.sort(writes) == Enum.sort(expected)
+    for {method, path} <- writes, do: assert(Access.mutation(method, path) != nil, path)
+  end
+
+  test "the table's mutations each name a module that implements the contract" do
+    for {_path, _level, module} <- Access.mutations() do
+      assert Code.ensure_loaded?(module)
+      behaviours = module.module_info(:attributes) |> Keyword.get_values(:behaviour) |> List.flatten()
+      assert Malachi.Console.Mutation in behaviours, inspect(module)
+    end
+  end
+
+  test "an API token is refused every mutation with read_only_token, recorded as an auth failure" do
+    token = AccessHelper.api_token!("matrix_admin")
+
+    for route <- @mutation_routes, path <- [route <> "/dry_run", route] do
+      response = AccessHelper.call(:console, "POST", path, token, body: %{})
+      assert %{status: 403, json: %{"type" => "errors.auth.read_only_token"}} = response, path
+    end
+
+    _ = :sys.get_state(Malachi.AuditLog)
+
+    assert Enum.any?(
+             Malachi.AuditLog.get_events_by_user("matrix_admin"),
+             &(&1.event_type == :dashboard_auth_failure and to_string(&1.metadata[:reason]) == "read_only_token")
+           )
+  end
+
+  test "an API token never had a write to reach: the old ones are gone" do
+    token = AccessHelper.api_token!("matrix_admin")
+
+    for {method, path} <- [{"PUT", "/policies/x"}, {"DELETE", "/policies/x"}, {"PUT", "/topics/x/policy"}] do
+      assert %{status: 403} = AccessHelper.call(:dashboard, method, path, token)
     end
   end
 

@@ -107,9 +107,7 @@ defmodule Malachi.Policies do
   @spec define(Policy.name(), Policy.t() | [{String.t(), term()}], actor(), keyword()) :: :ok | {:error, reason()}
   def define(name, policy, actor, opts \\ []) do
     result =
-      with :ok <- check_name(name),
-           {:ok, policy} <- to_policy(policy),
-           :ok <- check_groups(policy) do
+      with {:ok, policy} <- prepare_definition(name, policy) do
         case Keyword.fetch(opts, :expected) do
           {:ok, expected} -> PolicyStore.define(name, policy, expected)
           :error -> PolicyStore.define(name, policy)
@@ -144,6 +142,37 @@ defmodule Malachi.Policies do
     audit(:policy_deleted, actor, "delete_policy", result, with_audit_id(%{policy: name, force: force}, opts))
     log(result, :policy_deleted, policy: name, actor: actor)
     result
+  end
+
+  @doc """
+  What every judgement of retention on this node is computed with, besides the metadata and the
+  policies: the time, the node's global limits (`Malachi.Application.retention_policy/0`) and the
+  backstop for a topic bound to a name nothing defines (`:retention_unresolved_policy_max_age_ms`).
+  """
+  @spec retention_inputs() :: %{
+          now_ms: non_neg_integer(),
+          global: Retention.policy(),
+          unresolved_max_age_ms: non_neg_integer() | nil
+        }
+  def retention_inputs do
+    %{
+      now_ms: System.system_time(:millisecond),
+      global: Malachi.Application.retention_policy(),
+      unresolved_max_age_ms: Application.get_env(:malachi, :retention_unresolved_policy_max_age_ms)
+    }
+  end
+
+  @doc """
+  The checks `define/4` makes before it asks the store, for a caller that previews a definition: the name,
+  the flat pairs (or map) as a policy, and its consumer group names. What the cluster's machine version
+  admits is the store's check (`Malachi.Cluster.Policy.validate/3`).
+  """
+  @spec prepare_definition(Policy.name(), Policy.t() | [{String.t(), term()}]) :: {:ok, Policy.t()} | {:error, reason()}
+  def prepare_definition(name, policy) do
+    with :ok <- check_name(name),
+         {:ok, policy} <- to_policy(policy),
+         :ok <- check_groups(policy),
+         do: {:ok, policy}
   end
 
   @doc "Every definition, as a map from name to policy, read from this node's replica of the store."
@@ -202,8 +231,8 @@ defmodule Malachi.Policies do
          {groups, _origin} = consumer_groups = Policy.effective_policy_only(definition, :consumer_groups),
          {:ok, unknown} <-
            broker_call(fn -> BrokerServer.unknown_groups(DataPlaneRouter.shard_for(topic), topic, groups || []) end) do
-      unresolved_backstop = Application.get_env(:malachi, :retention_unresolved_policy_max_age_ms)
-      effective = Retention.effective(name, policies, Malachi.Application.retention_policy(), unresolved_backstop)
+      inputs = retention_inputs()
+      effective = Retention.effective(name, policies, inputs.global, inputs.unresolved_max_age_ms)
 
       {:ok,
        %{

@@ -650,10 +650,6 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  # Who changed it, for the audit log: the session's user, or "dashboard" with authentication disabled.
-  defp actor(%{username: username}) when is_binary(username), do: username
-  defp actor(_anonymous), do: "dashboard"
-
   defp handle_list_policies(socket) do
     case Policies.list() do
       {:ok, policies} ->
@@ -669,22 +665,7 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  defp handle_policy(socket, :PUT, name, _request, headers, actor) do
-    case read_json_body(socket, headers) do
-      {:ok, %{"fields" => fields}} when is_map(fields) ->
-        respond_policy_result(socket, Policies.define(name, Enum.to_list(fields), actor), "200 OK")
-
-      _malformed ->
-        send_problem(socket, :invalid_request, "/users")
-    end
-  end
-
-  defp handle_policy(socket, :DELETE, name, request, _headers, actor) do
-    force = URI.decode_query(request.query)["force"] == "true"
-    respond_policy_result(socket, Policies.delete(name, actor, force: force), "200 OK")
-  end
-
-  defp handle_topic_policy(socket, :GET, topic, _headers, _actor) do
+  defp handle_topic_policy(socket, topic) do
     case Policies.topic_policy(topic) do
       {:ok, topic_policy} ->
         send_json(socket, "200 OK", %{
@@ -704,19 +685,6 @@ defmodule Malachi.Dashboard do
         respond_policy_result(socket, error, "200 OK")
     end
   end
-
-  defp handle_topic_policy(socket, :PUT, topic, headers, actor) do
-    case read_json_body(socket, headers) do
-      {:ok, %{"policy" => name}} when is_binary(name) ->
-        respond_policy_result(socket, Policies.bind(topic, name, actor), "200 OK")
-
-      _malformed ->
-        send_problem(socket, :invalid_request, "/users")
-    end
-  end
-
-  defp handle_topic_policy(socket, :DELETE, topic, _headers, actor),
-    do: respond_policy_result(socket, Policies.bind(topic, nil, actor), "200 OK")
 
   defp respond_policy_result(socket, :ok, ok_status), do: send_json(socket, ok_status, %{"s" => "ok"})
 
@@ -829,7 +797,7 @@ defmodule Malachi.Dashboard do
     do: handle_create_user(socket, headers)
 
   defp handle_route(socket, %{method: :PUT, path: "/users/" <> rest}, headers, _client_ip, session),
-    do: handle_user_update(socket, rest, headers, actor(session))
+    do: handle_user_update(socket, rest, headers, Access.actor(session))
 
   # Per-topic ACL management: /users/:username/acls: GET lists, POST grants, DELETE revokes. A DELETE
   # on a bare /users/:username (no /acls suffix) falls back to deleting the user.
@@ -845,21 +813,16 @@ defmodule Malachi.Dashboard do
         with_path_name(socket, rest, &handle_delete_user(socket, &1))
       end)
 
-  # Storage policies (#194), read by a console :viewer and written by an :editor: /policies lists, /policies/:name
-  # defines (PUT) or deletes (DELETE, `?force=true` for a policy topics are bound to), and
-  # /topics/:name/policy reads a topic's effective retention (GET), binds it (PUT) or detaches it (DELETE).
+  # Storage policies, read by a console :viewer: /policies lists them and /topics/:name/policy reads a
+  # topic's effective retention. Defining, deleting and binding are mutations of `/api/v1`
+  # (`Malachi.Console.Mutation`), with a dry run and a compare and set.
   defp handle_route(socket, %{method: :GET, path: "/policies"}, _headers, _client_ip, _session),
     do: handle_list_policies(socket)
 
-  defp handle_route(socket, %{method: method, path: "/policies/" <> name} = request, headers, _client_ip, session)
-       when method in [:PUT, :DELETE],
-       do: with_path_name(socket, name, &handle_policy(socket, method, &1, request, headers, actor(session)))
-
-  defp handle_route(socket, %{method: method, path: "/topics/" <> rest}, headers, _client_ip, session)
-       when method in [:GET, :PUT, :DELETE] do
+  defp handle_route(socket, %{method: :GET, path: "/topics/" <> rest}, _headers, _client_ip, _session) do
     case String.split(rest, "/") do
       [topic, "policy"] ->
-        with_path_name(socket, topic, &handle_topic_policy(socket, method, &1, headers, actor(session)))
+        with_path_name(socket, topic, &handle_topic_policy(socket, &1))
 
       _other ->
         serve_404(socket)

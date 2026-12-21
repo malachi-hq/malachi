@@ -271,15 +271,7 @@ defmodule Malachi.Cluster.Retention do
           non_neg_integer() | nil
         ) :: %{Metadata.segment_id() => fate()}
   def fates(%Metadata{} = metadata, topic, now_ms, global_policy, policies, unresolved_max_age_ms) do
-    of_topic = fn objects, topic_of -> Map.filter(objects, fn {_id, object} -> topic_of.(object) == topic end) end
-
-    metadata = %{
-      metadata
-      | topics: Map.take(metadata.topics, [topic]),
-        ranges: of_topic.(metadata.ranges, & &1.topic),
-        segments: of_topic.(metadata.segments, &elem(&1.range_id, 0))
-    }
-
+    metadata = restrict(metadata, [topic])
     %{by_range: by_range, pins: pins} = judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms)
 
     for {_range_id, held?, ids} <- by_range, id <- ids, into: %{} do
@@ -289,6 +281,36 @@ defmodule Malachi.Cluster.Retention do
         true -> {id, :expires}
       end
     end
+  end
+
+  @doc """
+  `metadata` with only the topics named in `topics`, their ranges and their segments: what `plan/5` and
+  `fates/6` judge a set of topics by, in one pass over the ranges and segments whatever the size of the set.
+
+      iex> metadata = %Malachi.Metadata{
+      ...>   topics: %{"a" => %{}, "b" => %{}},
+      ...>   ranges: %{{"a", 0} => %{topic: "a"}, {"b", 0} => %{topic: "b"}},
+      ...>   segments: %{{{"a", 0}, 0} => %{range_id: {"a", 0}}, {{"b", 0}, 0} => %{range_id: {"b", 0}}}
+      ...> }
+      iex> restricted = Malachi.Cluster.Retention.restrict(metadata, ["b"])
+      iex> {Map.keys(restricted.topics), Map.keys(restricted.ranges), Map.keys(restricted.segments)}
+      {["b"], [{"b", 0}], [{{"b", 0}, 0}]}
+
+  """
+  @spec restrict(Metadata.t(), Enumerable.t(Metadata.topic_name())) :: Metadata.t()
+  def restrict(%Metadata{} = metadata, topics) do
+    keep = MapSet.new(topics)
+
+    of = fn objects, topic_of ->
+      Map.filter(objects, fn {_id, object} -> MapSet.member?(keep, topic_of.(object)) end)
+    end
+
+    %{
+      metadata
+      | topics: Map.filter(metadata.topics, fn {topic, _record} -> MapSet.member?(keep, topic) end),
+        ranges: of.(metadata.ranges, & &1.topic),
+        segments: of.(metadata.segments, &elem(&1.range_id, 0))
+    }
   end
 
   # What the rules pick in each range (`by_range`, with whether its topic is under a legal hold), the topics

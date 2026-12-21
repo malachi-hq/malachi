@@ -21,8 +21,8 @@ defmodule Malachi.Topics do
   `:brokers_refresh_interval` (1 s by default), and while the vnode does not answer it keeps the view it has.
   Until then it can still accept a write for the deleted topic, which goes with that topic.
 
-  No wire key, CLI or dashboard route calls this yet: those belong to the console's mutation contract
-  (#234). It exists so the delete has one place that audits it.
+  No wire key, CLI or dashboard route calls this yet: a console mutation (`Malachi.Console.Mutation`) is
+  where it will be offered, with a dry run. It exists so the delete has one place that audits it.
   """
 
   alias Malachi.AdminCall

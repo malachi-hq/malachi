@@ -9,6 +9,14 @@ defmodule Malachi.Console.Api do
   method a route does not take is a 405 with `Allow`, both answered before any credential is read, so
   probing for routes costs no rate limit budget and learns nothing about sessions.
 
+  ## Mutations
+
+  The routes that change state, `POST <object>/<action>` and its `POST <object>/<action>/dry_run`, are each
+  declared once in `Malachi.Console.Access.mutations/0` and served by `Malachi.Console.Mutation`, which
+  holds their contract: the dry run, the compare and set on `expected`, the audit entry and the guards. The
+  storage policies are the first (`Malachi.Console.Mutations.DefinePolicy`, `DeletePolicy`,
+  `BindTopicPolicy`).
+
   ## `GET /api/v1/me`
 
   Who the console is talking to, so the shell renders by role instead of discovering a 403 after a click
@@ -175,14 +183,15 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
   alias Malachi.Console.GroupsView
+  alias Malachi.Console.Mutation
   alias Malachi.Console.Page
   alias Malachi.Console.Reads
   alias Malachi.Console.Records
+  alias Malachi.Console.Response
   alias Malachi.Console.Samples
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.Lag
-  alias Malachi.HTTP.Problem
   alias Malachi.IPAddress
 
   # How long each node waits for its connections to describe their streams; the fan-out's own bound is
@@ -243,10 +252,16 @@ defmodule Malachi.Console.Api do
 
     case Access.admit(token, Access.required_role(conn.method, conn.request_path), request) do
       {:ok, subject} ->
-        conn
-        |> put_private(:malachi_console_origin, %{token: token, ip: request.ip, user_agent: request.user_agent})
-        |> fetch_query_params()
-        |> serve(path, subject)
+        case Access.mutation(conn.method, conn.request_path) do
+          nil ->
+            conn
+            |> put_private(:malachi_console_origin, %{token: token, ip: request.ip, user_agent: request.user_agent})
+            |> fetch_query_params()
+            |> serve(path, subject)
+
+          {module, raw_params, mode} ->
+            mutate(conn, module, raw_params, subject, mode)
+        end
 
       {:error, :api_rate_limit_exceeded, retry_after_ms, _digest, _username} ->
         problem(conn, {:rate_limited, retry_after_ms})
@@ -256,6 +271,21 @@ defmodule Malachi.Console.Api do
 
       {:error, reason} ->
         problem(conn, reason)
+    end
+  end
+
+  # A mutation (`Malachi.Console.Mutation`), once its path's segments decode.
+  defp mutate(conn, module, raw_params, subject, mode) do
+    case Enum.reduce_while(raw_params, {:ok, []}, &decode_param/2) do
+      {:ok, params} -> Mutation.run(conn, module, Enum.reverse(params), subject, mode)
+      :error -> problem(conn, :invalid_request)
+    end
+  end
+
+  defp decode_param(raw, {:ok, acc}) do
+    case decode_segment(raw) do
+      {:ok, param} -> {:cont, {:ok, [param | acc]}}
+      :error -> {:halt, :error}
     end
   end
 
@@ -585,11 +615,8 @@ defmodule Malachi.Console.Api do
   defp fates(topic, metadata) do
     case PolicyStore.fetch_all() do
       {:ok, policies} ->
-        unresolved = Application.get_env(:malachi, :retention_unresolved_policy_max_age_ms)
-        now_ms = System.system_time(:millisecond)
-        global = Malachi.Application.retention_policy()
-
-        Retention.fates(metadata, topic, now_ms, global, policies, unresolved)
+        inputs = Malachi.Policies.retention_inputs()
+        Retention.fates(metadata, topic, inputs.now_ms, inputs.global, policies, inputs.unresolved_max_age_ms)
 
       {:error, _reason} ->
         nil
@@ -744,22 +771,6 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  # Responses are about one operator and change with every role change, so nothing caches them.
-  defp json(conn, status, body) do
-    conn
-    |> put_resp_header("content-type", "application/json")
-    |> put_resp_header("cache-control", "no-store")
-    |> send_resp(status, Jason.encode!(body))
-    |> halt()
-  end
-
-  defp problem(conn, error) do
-    {status, headers, body} = Problem.for_error(error)
-
-    headers
-    |> Enum.reduce(conn, fn {name, value}, acc -> put_resp_header(acc, String.downcase(name), value) end)
-    |> put_resp_header("cache-control", "no-store")
-    |> send_resp(status, body)
-    |> halt()
-  end
+  defp json(conn, status, body), do: Response.json(conn, status, body)
+  defp problem(conn, error), do: Response.problem(conn, error)
 end

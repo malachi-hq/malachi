@@ -23,6 +23,10 @@ defmodule Malachi.AuditLog do
   - `:policy_defined` - An administrator defined or replaced a storage policy (`Malachi.Policies`)
   - `:policy_deleted` - An administrator deleted a storage policy
   - `:topic_policy_bound` - An administrator bound a topic to a storage policy, or detached it
+  - `:mutation_dry_run` - A console mutation previewed (`Malachi.Console.Mutation`), written before the plan
+    is answered; its `event_id` is the response's `audit_id`
+  - `:mutation_requested` - A console mutation applied, or refused, written before anything is acted on;
+    the change's own outcome entry (such as `:policy_defined`) carries its `event_id` as `audit_id`
   - `:topic_purged` - An administrator purged a topic up to a point (`Malachi.Purge`): a logical purge,
     recorded with the point asked for and each range's logical start before and after, and the
     `request_id` of the data subject request it answers, if any. A refused field is recorded by its size only.

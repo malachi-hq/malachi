@@ -1822,6 +1822,27 @@ defmodule Malachi.Application do
     end
   end
 
+  @doc """
+  The binding of `topic` (`Malachi.Metadata.binding/2`), or `nil` when no topic has that name, asked of
+  whoever owns the truth about it, as `bound_topics/1` asks: the vnodes, linearizably
+  (`Malachi.Cluster.ReplicatedDSRSM.topic_binding_stable/3`), or the shard that owns the topic in the
+  data-plane sharding measurement mode. What a compare and set on the binding is planned from.
+  """
+  @spec topic_binding(String.t()) :: {:ok, Malachi.Metadata.binding() | nil} | {:error, term()}
+  def topic_binding(topic) do
+    case Application.get_env(:malachi, :log_cluster) do
+      nil -> local_topic_binding(topic)
+      cluster -> clustered(cluster, configured_nodes(), &ReplicatedDSRSM.topic_binding_stable(&1, topic, &2))
+    end
+  end
+
+  defp local_topic_binding(topic) do
+    shard = DataPlaneRouter.shard_for(topic)
+    {:ok, shard |> BrokerServer.metadata() |> Malachi.Metadata.binding(topic)}
+  catch
+    :exit, _reason -> {:error, {:shard_unavailable, DataPlaneRouter.shard_for(topic)}}
+  end
+
   # Every shard must answer: one that does not may hold the binding.
   defp local_bound_topics(name) do
     0..(DataPlaneRouter.shard_count() - 1)
@@ -1844,8 +1865,12 @@ defmodule Malachi.Application do
     :exit, _reason -> {:error, {:shard_unavailable, shard}}
   end
 
-  # An unsharded control plane has no topology of record; its one cluster owns every topic.
-  defp clustered_bound_topics(cluster, nodes, name) do
+  defp clustered_bound_topics(cluster, nodes, name),
+    do: clustered(cluster, nodes, &ReplicatedDSRSM.topics_bound_to_stable(&1, name, &2))
+
+  # A read of the vnodes over the topology of record. An unsharded control plane has no topology of record;
+  # its one cluster owns every topic.
+  defp clustered(cluster, nodes, read) do
     ring_server_id = {@log_ring, RaCluster.member_node(nodes)}
 
     read_topology = fn ->
@@ -1855,7 +1880,7 @@ defmodule Malachi.Application do
       end
     end
 
-    ReplicatedDSRSM.topics_bound_to_stable(read_topology, name, @orphan_owner_timeout_ms)
+    read.(read_topology, @orphan_owner_timeout_ms)
   end
 
   defp topology_of_record(ring_server_id) do

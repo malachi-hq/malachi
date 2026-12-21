@@ -72,13 +72,14 @@ defmodule Malachi.AdminCall do
   when the audit log is not running, does not answer within the timeout, fails while writing it, or, with
   file output, has no file to write it to.
 
-  Options: `:timeout` (default 5s) bounds the wait, and `:ip` is the client address the entry is recorded
-  with, for an entry written on behalf of an HTTP request.
+  Options: `:timeout` (default 5s) bounds the wait, `:ip` is the client address the entry is recorded
+  with, for an entry written on behalf of an HTTP request, and `:render` turns a refusal into the entry's
+  `reason`, as `audit/6`'s `render` does (`reason_string/1` by default).
   """
   @spec audit_durably(atom(), actor(), String.t(), result, map(), keyword()) ::
           {:ok, String.t()} | {:error, :audit_unavailable}
   def audit_durably(event, actor, action, result, metadata, opts \\ []) do
-    {status, metadata} = entry(result, metadata, &reason_string/1)
+    {status, metadata} = entry(result, metadata, Keyword.get(opts, :render, &reason_string/1))
     context = %{username: actor, ip: Keyword.get(opts, :ip)}
 
     case AuditLog.log_event_durably(event, context, action, status, metadata, Keyword.get(opts, :timeout, 5_000)) do

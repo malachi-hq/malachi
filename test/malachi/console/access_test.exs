@@ -40,8 +40,12 @@ defmodule Malachi.Console.AccessTest do
       assert Access.required_role("GET", "/rate_limits") == :viewer
       assert Access.required_role("GET", "/policies") == :viewer
       assert Access.required_role("GET", "/topics/orders/policy") == :viewer
-      assert Access.required_role("PUT", "/policies/hot") == :editor
-      assert Access.required_role("DELETE", "/topics/orders/policy") == :editor
+      assert Access.required_role("POST", "/api/v1/policies/hot/define") == :editor
+      assert Access.required_role("POST", "/api/v1/policies/hot/delete/dry_run") == :editor
+      assert Access.required_role("POST", "/api/v1/topics/orders/policy/bind") == :editor
+      # The writes the dashboard used to take are gone: no row, so the default.
+      assert Access.required_role("PUT", "/policies/hot") == :admin
+      assert Access.required_role("DELETE", "/topics/orders/policy") == :admin
       assert Access.required_role("GET", "/users") == :admin
       assert Access.required_role("PUT", "/users/alice/role") == :admin
       assert Access.required_role("DELETE", "/users/alice/acls") == :admin
@@ -52,8 +56,8 @@ defmodule Malachi.Console.AccessTest do
       assert Access.required_role("GET", "/topics/orders") == :admin
       assert Access.required_role("POST", "/metrics") == :admin
       assert Access.required_role("GET", "/api/v1/unknown") == :admin
-      assert Access.required_role("PUT", "/policies/") == :admin
-      assert Access.required_role("PUT", "/topics//policy") == :admin
+      assert Access.required_role("POST", "/api/v1/policies//define") == :admin
+      assert Access.required_role("POST", "/api/v1/topics//policy/bind") == :admin
     end
 
     test "every dashboard asset is public for GET and for nothing else, and its neighbors are not" do
