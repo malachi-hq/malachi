@@ -552,17 +552,17 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
 
   @doc """
   The binding of `topic` (`Malachi.Metadata.binding/2`: its root range and the policy it is bound to), read
-  linearizably from the vnode that holds its record, or `nil` when no vnode holds one.
+  linearizably from the vnode the ring routes `topic` to, or `nil` when that vnode holds no record of it.
 
   What a compare and set on the binding must be planned from: the vnode's own state, never a node's cached
-  copy, which misses a bind made through another node since its last refresh. The owner by the ring is
-  asked first, which is where a topic is created; when it does not list the topic, every vnode is asked,
-  as `known_segments/3` asks every vnode for an id its owner does not list, because a record can live on a
-  vnode the ring does not route to. A pending split is refused as `{:error, :split_in_progress}`, for the
-  reason `topics_bound_to/3` gives, and a vnode that does not answer fails the call as
-  `{:error, {:vnodes_unreachable, ids}}`.
+  copy, which misses a bind made through another node since its last refresh. Only the owner by the ring is
+  asked, because the bind is routed to it and nowhere else: a record that lives on a vnode the ring does not
+  route to (see `known_segments/3`) is one the bind cannot reach, so it reads as `nil` here as well, and the
+  plan and the commit answer the same. A pending split is refused as `{:error, :split_in_progress}`, for the
+  reason `topics_bound_to/3` gives, and an owner that does not answer fails the call as
+  `{:error, {:vnodes_unreachable, [owner]}}`.
 
-  Each vnode is asked for `topics` and `topic_ranges` only, projected inside the leader with a standard
+  The owner is asked for `topics` and `topic_ranges` only, projected inside the leader with a standard
   library function (`Malachi.Cluster.RaCluster.project/3`), and the binding is computed here.
   """
   @spec topic_binding(RingTopology.t() | nil, Metadata.topic_name(), pos_integer()) ::
@@ -574,7 +574,6 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     {:ok, owner} = HashRing.route(ring, topic)
 
     case binding_on(locate(owner, placements), topic, timeout) do
-      {:ok, nil} -> binding_anywhere(Map.keys(placements) -- [owner], placements, topic, timeout)
       {:ok, binding} -> {:ok, binding}
       :unreachable -> {:error, {:vnodes_unreachable, [owner]}}
     end
@@ -707,23 +706,7 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     end)
   end
 
-  # Every other vnode, concurrently: the first record found is the topic's (a topic name lives on one vnode).
-  defp binding_anywhere(vnode_ids, placements, topic, timeout) do
-    answers =
-      BoundedFanout.map(
-        vnode_ids,
-        timeout,
-        fn vnode_id -> {vnode_id, binding_on(locate(vnode_id, placements), topic, timeout)} end,
-        fn vnode_id -> {vnode_id, :unreachable} end
-      )
-
-    case for({vnode_id, :unreachable} <- answers, do: vnode_id) do
-      [] -> {:ok, Enum.find_value(answers, fn {_vnode_id, {:ok, binding}} -> binding end)}
-      silent -> {:error, {:vnodes_unreachable, Enum.sort(silent)}}
-    end
-  end
-
-  # The binding of `topic` on one vnode, from the first node that answers, as in `known_on/3`.
+  # The binding of `topic` on its vnode, from the first node that answers, as in `known_on/3`.
   defp binding_on(location, topic, timeout) do
     first_answer(location, timeout, &topic_state/2, fn %{topics: topics} = state ->
       case Map.fetch(topics, topic) do

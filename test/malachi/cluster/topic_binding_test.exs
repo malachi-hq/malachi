@@ -66,11 +66,17 @@ defmodule Malachi.Cluster.TopicBindingTest do
       assert is_integer(root)
     end
 
-    test "a topic on a vnode that does not own it by the ring is still found" do
+    test "a topic on a vnode the ring does not route it to is not found, as the bind routed to the owner finds it" do
       {state, topology, a, b} = start_vnodes()
       misplaced = create!(ReplicatedDSRSM.server_for(state, b), topic_on(state.ring, a, "mis"), "keep")
 
-      assert {:ok, %{policy: "keep"}} = ReplicatedDSRSM.topic_binding(topology, misplaced, @timeout)
+      assert ReplicatedDSRSM.topic_binding(topology, misplaced, @timeout) == {:ok, nil}
+
+      assert {:ok, {:error, :no_such_topic}} =
+               MetadataServer.command(
+                 ReplicatedDSRSM.server_for(state, a),
+                 {:bind_topic_policy, misplaced, "other", %{root: 0, policy: "keep"}}
+               )
     end
 
     test "a topic no vnode holds is nil" do
@@ -91,7 +97,7 @@ defmodule Malachi.Cluster.TopicBindingTest do
       assert later != before
     end
 
-    test "a silent owner, or a silent vnode asked for a topic its owner does not list, fails the read" do
+    test "a silent owner fails the read, and a silent vnode that does not own the topic does not" do
       {_state, topology, a, _b} = start_vnodes()
       silent = :"tb_mute_#{System.unique_integer([:positive])}"
       {:ok, _pid} = SilentRaMember.start_link(silent)
@@ -104,7 +110,7 @@ defmodule Malachi.Cluster.TopicBindingTest do
       assert ReplicatedDSRSM.topic_binding(topology, on_silent, 200) == {:error, {:vnodes_unreachable, [silent]}}
 
       absent = topic_on(ring, a, "nowhere")
-      assert ReplicatedDSRSM.topic_binding(topology, absent, 200) == {:error, {:vnodes_unreachable, [silent]}}
+      assert ReplicatedDSRSM.topic_binding(topology, absent, 200) == {:ok, nil}
     end
 
     test "a pending split is refused, and without a ring there is nothing to ask" do

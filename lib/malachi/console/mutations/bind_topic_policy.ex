@@ -5,7 +5,8 @@ defmodule Malachi.Console.Mutations.BindTopicPolicy do
 
   The body is `{"policy": "<name>"}` or `{"policy": null}`, plus `expected` on the apply.
 
-  `expected` is the topic's binding as its vnode holds it (`Malachi.Metadata.binding/2`): its root range,
+  `expected` is the topic's binding as the vnode the ring routes it to holds it, the one the bind is
+  submitted to (`Malachi.Metadata.binding/2`): its root range,
   which tells a topic apart from one deleted and created again under its name, and the policy it is bound
   to. Alongside it, the definition of the policy it is being bound to (`null` when detaching). A binding
   changed since the dry run, or a topic created again, refuses the apply with `409`; the binding is also
