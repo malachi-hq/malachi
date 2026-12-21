@@ -30,6 +30,14 @@ defmodule Malachi.Consumer.FirstUnreadTest do
   defp times(ctx, positions, timeout_ms \\ 2_000),
     do: FirstUnread.times(ctx.topic, positions, timeout_ms, governor: ctx.governor)
 
+  # The governor has one lag slot, and a reader asked to close gives it back only once it has ended and the
+  # governor has seen it go: until then another call finds no slot and nothing. Waits for the slot to be free.
+  defp slot_free!(ctx) do
+    PollingHelper.wait_until!(fn ->
+      Governor.admit(ctx.governor, :lag, "", :probe) == :ok and Governor.release(ctx.governor) == :ok
+    end)
+  end
+
   test "is the timestamp of the record at each position, and nothing for one past the end", ctx do
     %{root: root} = ctx
     assert times(ctx, [{root, 0}, {root, 4}, {root, 6}]) == %{{root, 0} => 1_000, {root, 4} => 1_004}
@@ -57,6 +65,8 @@ defmodule Malachi.Consumer.FirstUnreadTest do
     assert times(ctx, [{root, 2}]) == %{{root, 2} => 1_004}
 
     # the fourth read is spent on the stretch, so what comes after it is not reached
+    slot_free!(ctx)
+
     assert times(ctx, [{root, 0}, {root, 1}, {root, 4}, {root, 2}]) ==
              %{{root, 0} => 1_000, {root, 1} => 1_001, {root, 4} => 1_004}
   end
