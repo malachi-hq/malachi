@@ -253,8 +253,13 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
 
       server = Process.whereis(name)
       {:links, before} = Process.info(server, :links)
+
+      # Run ahead of the worker the call starts: the link must already exist when the call answers, not once
+      # the worker gets its first turn.
+      priority = Process.flag(:priority, :high)
       assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
       {:links, now} = Process.info(server, :links)
+      Process.flag(:priority, priority)
       assert [worker] = now -- before
 
       monitor = Process.monitor(worker)
