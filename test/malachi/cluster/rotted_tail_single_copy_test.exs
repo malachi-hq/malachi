@@ -251,20 +251,32 @@ defmodule Malachi.Cluster.RottedTailSingleCopyTest do
       produce_refused(name, segment_id)
       FaultySegmentStore.fail(directory, :measure, {:delay, 60_000, :run})
 
+      # The link must exist when the call answers, made by the server as it spawns the worker, not by the
+      # worker once it runs: a server stopped in between would leave the work running. The server's own trace
+      # says which came first, whatever the schedulers do.
       server = Process.whereis(name)
-      {:links, before} = Process.info(server, :links)
-
-      # Run ahead of the worker the call starts: the link must already exist when the call answers, not once
-      # the worker gets its first turn.
-      priority = Process.flag(:priority, :high)
+      1 = :erlang.trace(server, true, [:procs, :send])
       assert ReplicationServer.measure_damaged(name, segment_id) == :measuring
-      {:links, now} = Process.info(server, :links)
-      Process.flag(:priority, priority)
-      assert [worker] = now -- before
+      events = traced_until_answered(server)
+      :erlang.trace(server, false, [:procs, :send])
+
+      assert [worker] = for({:trace, ^server, :link, pid} <- events, do: pid)
 
       monitor = Process.monitor(worker)
       :ok = stop_supervised(name)
       assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}, 1_000
+    end
+
+    # What the server did up to its answer, in order: one process's trace arrives in the order it happened.
+    # The answer goes to the call's alias, not to the caller's pid, so it is told by what it says.
+    defp traced_until_answered(server, events \\ []) do
+      receive do
+        {:trace, ^server, :send, {_tag, :measuring}, _alias} = event -> Enum.reverse([event | events])
+        {:trace, ^server, _kind, _what} = event -> traced_until_answered(server, [event | events])
+        {:trace, ^server, _kind, _what, _to} = event -> traced_until_answered(server, [event | events])
+      after
+        1_000 -> flunk("the server never answered: #{inspect(Enum.reverse(events))}")
+      end
     end
 
     defp await_work_ended(_server, 0), do: flunk("the work never ended")
