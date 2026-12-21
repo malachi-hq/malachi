@@ -77,6 +77,14 @@ defmodule Malachi.Console.Mutation do
   A request is admitted, and spends its rate limit budget, before any of this runs (`Malachi.Console.Access`).
   What a mutation's plan costs is its own module's to say; every plan runs at low process priority, so the
   processes that serve produce and consume are scheduled first while one runs.
+
+  Measured on Linux in Docker over 3 CPUs, on one node holding 5,000 topics bound to the policy, each with 3
+  sealed segments, and 10,000 ranges: a policy dry run over HTTP took 58 ms at p50 and 102 ms at p99 (110 to
+  146 ms at p99 with a full 1 MiB audit file), of which reading the bound topics from the vnodes was 3 ms
+  and the retention estimate 29 ms; the planning process allocated about 48 MB. Ten dry runs in a loop
+  raised the produce p99 from 0.5 ms to 51 ms (77 ms before plans ran at low priority): the remaining cost
+  is spent outside the planning process, in the projection the `ra` server copies, the audit write and
+  garbage collection. A session's request budget is the only bound on how many run at once.
   """
 
   import Plug.Conn
