@@ -195,12 +195,12 @@ defmodule Malachi.HTTP.Problem do
             ],
        do: {"errors.policies.#{reason}", %{}}
 
-  # A policy bound to many topics names the first #{@max_named_topics} and counts them all, so the body stays
-  # bounded whatever the delete found.
+  # A policy bound to many topics names the first #{@max_named_topics} in order and counts them all, so the body
+  # stays bounded whatever the delete found, and names the same topics a dry run of it names.
   defp classify({:policy_in_use, topics}),
     do:
       {"errors.policies.policy_in_use",
-       %{"topics" => %{"count" => length(topics), "names" => Enum.take(topics, @max_named_topics)}}}
+       %{"topics" => %{"count" => length(topics), "names" => topics |> Enum.sort() |> Enum.take(@max_named_topics)}}}
 
   defp classify({:bindings_unavailable, _reason}), do: {"errors.policies.bindings_unavailable", %{}}
   defp classify(:policies_unavailable), do: {"errors.policies.unavailable", %{}}

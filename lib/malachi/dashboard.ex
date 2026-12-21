@@ -660,8 +660,8 @@ defmodule Malachi.Dashboard do
 
         send_json(socket, "200 OK", %{"s" => "ok", "policies" => listed})
 
-      error ->
-        respond_policy_result(socket, error, "200 OK")
+      {:error, reason} ->
+        send_problem(socket, reason, "/policies")
     end
   end
 
@@ -681,14 +681,10 @@ defmodule Malachi.Dashboard do
           "unknown_groups" => topic_policy.unknown_groups
         })
 
-      error ->
-        respond_policy_result(socket, error, "200 OK")
+      {:error, reason} ->
+        send_problem(socket, reason, "/policies")
     end
   end
-
-  defp respond_policy_result(socket, :ok, ok_status), do: send_json(socket, ok_status, %{"s" => "ok"})
-
-  defp respond_policy_result(socket, {:error, reason}, _ok_status), do: send_problem(socket, reason, "/policies")
 
   defp respond_user_result(socket, :ok, ok_status), do: send_json(socket, ok_status, %{"s" => "ok"})
 

@@ -16,8 +16,10 @@ defmodule Malachi.AdminCallDurableTest do
              AdminCall.audit_durably(:purge_request_recorded, actor, "record_purge_request", :ok, %{request_id: "R"})
 
     # no :sys.get_state: the call has already handled the event
-    assert [%{event_id: ^event_id, event_type: :purge_request_recorded, status: :success, metadata: %{request_id: "R"}}] =
-             Malachi.AuditLog.get_events_by_user(actor)
+    assert [event] = Malachi.AuditLog.get_events_by_user(actor)
+
+    assert %{event_id: ^event_id, event_type: :purge_request_recorded, status: :success, metadata: %{request_id: "R"}} =
+             event
 
     assert %{event_id: ^event_id, username: ^actor} = Malachi.AuditLog.get_event(event_id)
   end

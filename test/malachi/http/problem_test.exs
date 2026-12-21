@@ -139,8 +139,18 @@ defmodule Malachi.HTTP.ProblemTest do
       assert {400, "errors.policies.invalid_policy", _} = Problem.from_error(:invalid_policy)
       assert {503, "errors.policies.timeout", _} = Problem.from_error(:timeout)
 
-      assert {409, "errors.policies.policy_in_use", %{"topics" => ["a", "b"]}} =
-               Problem.from_error({:policy_in_use, ["a", "b"]})
+      assert {409, "errors.policies.policy_in_use", %{"topics" => %{"count" => 2, "names" => ["a", "b"]}}} =
+               Problem.from_error({:policy_in_use, ["b", "a"]})
+
+      many = for i <- 1..101, do: "t#{String.pad_leading(Integer.to_string(i), 3, "0")}"
+
+      assert {409, "errors.policies.policy_in_use", %{"topics" => %{"count" => 101, "names" => names}}} =
+               Problem.from_error({:policy_in_use, Enum.reverse(many)})
+
+      assert names == Enum.take(many, 100)
+
+      assert {503, "errors.policies.bindings_unavailable", %{}} =
+               Problem.from_error({:bindings_unavailable, :nodedown})
 
       assert {409, "errors.policies.unsupported_policy_field", %{"field" => "f", "introduced" => 4, "effective" => 3}} =
                Problem.from_error({:unsupported_policy_field, "f", 4, 3})
@@ -152,7 +162,7 @@ defmodule Malachi.HTTP.ProblemTest do
     end
 
     test "anything else is a 503 the same request may pass later" do
-      assert {503, "errors.http.unavailable", %{}} = Problem.from_error({:bindings_unavailable, :nodedown})
+      assert {503, "errors.http.unavailable", %{}} = Problem.from_error({:nodedown, :other@host})
       assert {503, "errors.http.unavailable", %{}} = Problem.from_error(:noproc)
     end
 
