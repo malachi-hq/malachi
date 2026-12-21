@@ -1365,9 +1365,11 @@ mutations add `records_kept` and `segments_expiring`, an estimate from this node
 `sampled_at`; with no fresh sample they are `null` and the plan says `"estimate": "unavailable"`.
 
 **Compare and set on the objects, not on an index.** `expected` is the state of the objects the change
-depends on, in JSON the client sends back unchanged: a policy's definition and the topics bound to it (as a
-count and a SHA-256 digest), a topic's binding (its root range, which tells a topic apart from one deleted
-and created again under its name, and its policy). The apply plans again from fresh state, read
+depends on, in JSON the client sends back unchanged: a policy's definition, the topics bound to a policy a
+deletion would leave without one (as a count and a SHA-256 digest), a topic's binding (its root range, which
+tells a topic apart from one deleted and created again under its name, and its policy). Defining a policy
+expects its definition alone: it touches the policy store only, so the vnodes holding the topics bound to it
+are read to describe its effect and, when they do not answer, the plan says so instead of refusing. The apply plans again from fresh state, read
 linearizably from the state machine that owns each object, never from a cache:
 
 * no `expected`: `428 errors.mutations.expected_required`;
@@ -1398,8 +1400,9 @@ authentication disabled, a mutation is served only to a request addressed to `lo
 (`403 errors.auth.host_rejected` otherwise), which keeps a page reached through DNS rebinding from changing
 anything; it is not access control.
 
-**Cost.** A body is at most 64 KiB, read against one deadline for the whole of it (`413`, `408`, both
-closing the connection). A dry run spends the session's request budget like any request (there is no
+**Cost.** A body is at most 64 KiB with its length stated, read against one deadline for the whole of it
+(`413`, `408`, and `411` for a chunked body, whose pieces would each restart the server's wait, all closing
+the connection). A dry run spends the session's request budget like any request (there is no
 separate bucket); a policy dry run reads every vnode once for the bound topics and judges retention over
 the sample restricted to those topics, in one pass.
 

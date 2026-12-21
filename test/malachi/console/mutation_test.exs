@@ -124,7 +124,16 @@ defmodule Malachi.Console.MutationTest do
       assert SealMutation.applied() == 0
 
       # The entry records the server's value and only the size of the client's.
-      assert %{status: :failure, metadata: %{changes: [change], unknown_paths: 0, sent_bytes: bytes}} = event(id)
+      assert %{
+               status: :failure,
+               metadata: %{
+                 reason: "errors.mutations.state_changed",
+                 changes: [change],
+                 unknown_paths: 0,
+                 sent_bytes: bytes
+               }
+             } = event(id)
+
       assert change == %{path: ["range", "accepted_offset"], actual: 140, expected: "<3 bytes>"}
       assert bytes == byte_size(Jason.encode!(expected))
     end

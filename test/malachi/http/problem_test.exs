@@ -107,6 +107,9 @@ defmodule Malachi.HTTP.ProblemTest do
       assert {404, "errors.http.not_found", _} = Problem.from_error(:not_found)
       assert {405, "errors.http.method_not_allowed", _} = Problem.from_error(:method_not_allowed)
       assert {431, "errors.http.header_fields_too_large", _} = Problem.from_error(:header_fields_too_large)
+      assert {413, "errors.http.payload_too_large", _} = Problem.from_error(:payload_too_large)
+      assert {411, "errors.http.length_required", _} = Problem.from_error(:length_required)
+      assert {408, "errors.http.request_timeout", _} = Problem.from_error(:request_timeout)
       assert {429, "errors.http.rate_limited", %{"retry_after_ms" => 5}} = Problem.from_error({:rate_limited, 5})
     end
 

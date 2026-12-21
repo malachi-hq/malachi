@@ -88,6 +88,16 @@ defmodule Malachi.Console.Mutations.PolicyEffectsTest do
     end
   end
 
+  test "topics that could not be read leave the plan without them and without an estimate, even with a sample" do
+    fresh = %{value: metadata(), sampled_at: 1_700_000_000_000, stale: false}
+    same = &{&1, policies(nil)}
+
+    {plan, extra} = PolicyEffects.plan(["policies"], [], :unavailable, same, same, {:ok, fresh})
+
+    assert %{"topics" => nil, "records" => nil, "segments_expiring" => nil, "estimate" => "unavailable"} = plan
+    assert extra == %{"sampled_at" => nil}
+  end
+
   test "a dry run refuses what the store's effective version would, as the apply's problem" do
     {:error, refusal} = PolicyEffects.check_version({:define_policy, 4}, 17, 16)
 

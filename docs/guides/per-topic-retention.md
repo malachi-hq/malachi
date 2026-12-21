@@ -75,13 +75,14 @@ curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: applicatio
 The routes are `POST /api/v1/policies/:name/define` (`{"fields": {...}}`), `POST /api/v1/policies/:name/delete`
 (`{"force": true}`, see below) and `POST /api/v1/topics/:name/policy/bind` (`{"policy": "short"}`, or `null`
 to detach), each also with `/dry_run`. The dry run lists the changes field by field, the topics bound to the
-policy, and an estimate of the records the next sweep would remove or keep because of the change. An apply
+policy, and an estimate of the records the next sweep would remove or keep because of the change (a
+definition goes on without the last two when the topics cannot be read, since it does not depend on them). An apply
 whose state changed since its dry run is refused with 409 and the differences, and nothing is applied. They
 need the `editor` console role and a session (an API token only reads), and spend the session's own request
 budget. The dashboard reads them back with `GET /policies` and `GET /topics/:name/policy`.
 
 On the wire, api keys 17 to 21 (`define_policy`, `delete_policy`, `list_policies`,
-`bind_topic_policy`, `get_topic_policy`), also `admin` only.
+`bind_topic_policy`, `get_topic_policy`) need the `admin` permission.
 
 Each change is written to the audit log (`policy_defined`, `policy_deleted`, `topic_policy_bound`) with
 the user who made it, or `cli@<node>` for the mix task.

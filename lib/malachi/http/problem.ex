@@ -86,6 +86,7 @@ defmodule Malachi.HTTP.Problem do
     "errors.auth.host_rejected" => 403,
     "errors.http.payload_too_large" => 413,
     "errors.http.request_timeout" => 408,
+    "errors.http.length_required" => 411,
     "errors.mutations.expected_required" => 428,
     "errors.mutations.state_changed" => 409,
     "errors.mutations.audit_unavailable" => 503,
@@ -210,6 +211,7 @@ defmodule Malachi.HTTP.Problem do
   defp classify(:host_rejected), do: {"errors.auth.host_rejected", %{}}
   defp classify(:payload_too_large), do: {"errors.http.payload_too_large", %{}}
   defp classify(:request_timeout), do: {"errors.http.request_timeout", %{}}
+  defp classify(:length_required), do: {"errors.http.length_required", %{}}
   defp classify(:expected_required), do: {"errors.mutations.expected_required", %{}}
   defp classify({:mutations, :audit_unavailable}), do: {"errors.mutations.audit_unavailable", %{}}
 

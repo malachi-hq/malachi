@@ -17,11 +17,13 @@ defmodule Malachi.Console.Mutation do
      (`Malachi.Dashboard.LoginGuard.check_headers/1`): `application/json` only, which a cross-origin page
      cannot send without a preflight the console never grants, and `Sec-Fetch-Site` `cross-site` or
      `same-site` refused. Both before the body is read.
-  2. **Body.** At most #{64 * 1024} bytes: a `content-length` above it is refused before anything is read,
-     and a body without one is read in pieces against a deadline for the whole of it
-     (`Malachi.HTTP.Limits.recv_timeout_ms/0`), so a body sent a byte at a time cannot hold the connection
-     longer than headers may. `413 errors.http.payload_too_large` and `408 errors.http.request_timeout`
-     close the connection. It must be a JSON object; an empty body is `{}`.
+  2. **Body.** At most #{64 * 1024} bytes, with its length stated: a `content-length` above it is refused
+     before anything is read, and so is a chunked body (`411 errors.http.length_required`), whose pieces
+     each restart the server's wait for the next and would let a body sent a byte at a time hold the
+     connection for hours. The stated length is read in pieces against a deadline for the whole of it
+     (`Malachi.HTTP.Limits.recv_timeout_ms/0`), so it cannot hold the connection longer than headers may.
+     `413 errors.http.payload_too_large`, `411` and `408 errors.http.request_timeout` close the connection.
+     It must be a JSON object; an empty body is `{}`.
   3. **Parse, then plan.** The mutation validates the request and plans it against fresh state, read the
      way the change will be checked (linearizably, never from a cache). A plan the change would be refused
      with is refused here too, so the dry run of a refused change is the refusal.
@@ -79,12 +81,14 @@ defmodule Malachi.Console.Mutation do
   processes that serve produce and consume are scheduled first while one runs.
 
   Measured on Linux in Docker over 3 CPUs, on one node holding 5,000 topics bound to the policy, each with 3
-  sealed segments, and 10,000 ranges: a policy dry run over HTTP took 58 ms at p50 and 102 ms at p99 (110 to
-  146 ms at p99 with a full 1 MiB audit file), of which reading the bound topics from the vnodes was 3 ms
-  and the retention estimate 29 ms; the planning process allocated about 48 MB. Ten dry runs in a loop
-  raised the produce p99 from 0.5 ms to 51 ms (77 ms before plans ran at low priority): the remaining cost
-  is spent outside the planning process, in the projection the `ra` server copies, the audit write and
-  garbage collection. A session's request budget is the only bound on how many run at once.
+  sealed segments, and 10,000 ranges, one run per case, so with no noise floor measured: over 50 policy dry
+  runs through HTTP, 58 ms at p50 and 102 ms at p99 (110 to 146 ms at p99 with a full 1 MiB audit file), of
+  which reading the bound topics from the vnodes was 3 ms and the retention estimate 29 ms; the planning
+  process allocated about 48 MB. Ten concurrent clients, each sending dry runs in a loop, raised the p99 of
+  2,000 produces from 0.5 ms to 51 ms (77 ms before plans ran at low priority): the remaining cost is spent
+  outside the planning process, in the projection the `ra` server copies, the audit write and garbage
+  collection. Nothing bounds how many run at once: a session's request budget is a rate, and with
+  authentication disabled, or a budget of `0`, there is none.
   """
 
   import Plug.Conn
@@ -255,7 +259,7 @@ defmodule Malachi.Console.Mutation do
   defp check_length(conn) do
     case get_req_header(conn, "content-length") do
       [] ->
-        {:ok, conn}
+        if get_req_header(conn, "transfer-encoding") == [], do: {:ok, conn}, else: {:error, :length_required, conn}
 
       [value | _rest] ->
         case Integer.parse(value) do
@@ -272,13 +276,22 @@ defmodule Malachi.Console.Mutation do
     if remaining <= 0 do
       {:error, :request_timeout, conn}
     else
-      case read_body(conn, length: @read_length, read_length: @read_length, read_timeout: remaining) do
+      case read_piece(conn, remaining) do
         {:ok, data, conn} -> collect(conn, [acc, data], size + byte_size(data), :done, deadline)
         {:more, data, conn} -> collect(conn, [acc, data], size + byte_size(data), :more, deadline)
         {:error, :timeout} -> {:error, :request_timeout, conn}
         {:error, _reason} -> {:error, :invalid_request, conn}
       end
     end
+  end
+
+  # Bandit raises rather than answers when a read times out, which would skip the refusal's audit entry and
+  # its problem: the timeout is answered here like any other.
+  defp read_piece(conn, remaining) do
+    read_body(conn, length: @read_length, read_length: @read_length, read_timeout: remaining)
+  rescue
+    error in Bandit.HTTPError ->
+      if error.plug_status == :request_timeout, do: {:error, :timeout}, else: reraise(error, __STACKTRACE__)
   end
 
   defp collect(conn, _acc, size, _state, _deadline) when size > @max_body_bytes, do: {:error, :payload_too_large, conn}
@@ -387,7 +400,8 @@ defmodule Malachi.Console.Mutation do
   defp state_changed(conn, context, plan, changes, sent, reason) do
     metadata = Map.merge(audit_metadata(plan), changes_audit(changes, plan.expected, sent))
 
-    case audit(context, {:error, :state_changed}, metadata) do
+    # The refusal itself, so the entry's reason is the problem the client got; its changes are the metadata's.
+    case audit(context, {:error, {:state_changed, [], reason}}, metadata) do
       {:ok, audit_id} -> problem(conn, {:state_changed, Enum.take(changes, @max_changes), reason}, audit_id)
       {:error, :audit_unavailable} -> problem(conn, {:mutations, :audit_unavailable}, nil)
     end
@@ -437,7 +451,9 @@ defmodule Malachi.Console.Mutation do
     })
 
     conn =
-      if reason in [:payload_too_large, :request_timeout], do: put_resp_header(conn, "connection", "close"), else: conn
+      if reason in [:payload_too_large, :request_timeout, :length_required],
+        do: put_resp_header(conn, "connection", "close"),
+        else: conn
 
     problem(conn, reason, nil)
   end

@@ -9,7 +9,9 @@ defmodule Malachi.Console.Mutations.PolicyEffects do
   policy store (`Malachi.Cluster.PolicyStore.fetch_all_linearizable/1`), the topics bound to a policy
   and a topic's binding from the vnodes that hold them (`Malachi.Application.bound_topics/1`,
   `Malachi.Application.topic_binding/1`). A read that fails refuses the plan: `errors.policies.unavailable`
-  or `errors.policies.bindings_unavailable`, both a `503` the same request may pass later.
+  or `errors.policies.bindings_unavailable`, both a `503` the same request may pass later. The one
+  exception is a definition's bound topics, which only say what defining it does: when they cannot be
+  read, the plan goes on without them (`plan/6` with `:unavailable`).
 
   A definition is carried in `expected` as its flat pairs (`Malachi.Cluster.Policy.to_pairs/2`), a JSON
   object from field name to value, or `null` when nothing defines the name. The topics bound to a policy
@@ -190,11 +192,13 @@ defmodule Malachi.Console.Mutations.PolicyEffects do
   sealed, fenced or moved, and the effects on retention of going from `before` to `later`, each a
   function that turns the sampled metadata, restricted to `topics`, and the policies into what
   `Malachi.Cluster.Retention.plan/5` judges. `sample` is this node's (`Malachi.Console.Samples.metadata/0`).
+  With `topics` `:unavailable` (they could not be read), `topics` is `null` and the estimate unavailable.
   Answers the plan and the members it adds to the body.
   """
-  @spec plan([String.t()], [map()], [Metadata.topic_name()], effect(), effect(), Samples.result()) :: {map(), map()}
+  @spec plan([String.t()], [map()], [Metadata.topic_name()] | :unavailable, effect(), effect(), Samples.result()) ::
+          {map(), map()}
   def plan(state_machines, changes, topics, before, later, sample \\ Samples.metadata()) do
-    {estimate, extra} = effects(sample, topics, before, later)
+    {estimate, extra} = if topics == :unavailable, do: unavailable(), else: effects(sample, topics, before, later)
 
     plan =
       Map.merge(estimate, %{
@@ -203,7 +207,7 @@ defmodule Malachi.Console.Mutations.PolicyEffects do
         "segments_sealed" => [],
         "copies_fenced" => [],
         "cursors_moved" => [],
-        "topics" => topics(topics)
+        "topics" => if(topics == :unavailable, do: nil, else: topics(topics))
       })
 
     {plan, extra}
@@ -215,10 +219,14 @@ defmodule Malachi.Console.Mutations.PolicyEffects do
         {estimate(metadata, topics, before, later, Policies.retention_inputs()), %{"sampled_at" => iso8601(at)}}
 
       _stale_or_none ->
-        {%{"records" => nil, "records_kept" => nil, "segments_expiring" => nil, "estimate" => "unavailable"},
-         %{"sampled_at" => nil}}
+        unavailable()
     end
   end
+
+  defp unavailable,
+    do:
+      {%{"records" => nil, "records_kept" => nil, "segments_expiring" => nil, "estimate" => "unavailable"},
+       %{"sampled_at" => nil}}
 
   @doc """
   The effects on retention of going from `before` to `later` over `metadata` restricted to `topics`, judged

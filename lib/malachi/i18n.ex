@@ -1845,6 +1845,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "O corpo da requisição não chegou a tempo.",
       "en_US" => "The request body did not arrive in time."
     },
+    "errors.http.length_required" => %{
+      "pt_BR" => "Uma alteração precisa informar o tamanho do corpo (Content-Length); corpo em partes não é aceito.",
+      "en_US" => "A change must state its body's length (Content-Length); a chunked body is not accepted."
+    },
     "errors.mutations.expected_required" => %{
       "pt_BR" => "Aplicar exige o estado esperado que a prévia devolveu. Faça a prévia primeiro.",
       "en_US" => "Applying needs the expected state the preview returned. Preview first."

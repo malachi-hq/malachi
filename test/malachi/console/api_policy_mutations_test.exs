@@ -7,10 +7,12 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
 
   alias Malachi.AuditLog
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Console.Endpoint
   alias Malachi.DataPlaneRouter
   alias Malachi.LogApi
   alias Malachi.Policies
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.HttpClient
 
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
@@ -53,7 +55,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
       assert %{
                "mutation" => "policies.define",
                "target" => %{"policy" => name},
-               "expected" => %{"definition" => nil, "bound_topics" => %{"count" => 0, "digest" => digest}},
+               "expected" => %{"definition" => nil},
                "plan" => %{
                  "state_machines" => ["policies"],
                  "changes" => [
@@ -69,7 +71,8 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
 
       assert name == ctx.name
       assert object == "policy:#{ctx.name}"
-      assert digest == :crypto.hash(:sha256, "") |> Base.encode16(case: :lower)
+      # A definition touches the policy store alone: nothing else is expected.
+      assert map_size(plan["expected"]) == 1
       assert Map.has_key?(plan["plan"], "records") and Map.has_key?(plan["plan"], "segments_expiring")
       assert Map.has_key?(plan, "sampled_at")
       assert :error == Map.fetch(elem(PolicyStore.fetch_all(), 1), ctx.name)
@@ -126,28 +129,45 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
       assert {:ok, %{retention: %{max_age_ms: 60_000}}} = Map.fetch(elem(PolicyStore.fetch_all(), 1), ctx.name)
     end
 
-    test "a topic bound after the dry run changes the expected bound topics", ctx do
+    test "a topic bound after the dry run does not refuse a definition: defining touches the store alone", ctx do
       :ok = Policies.define(ctx.name, [], "cli@test")
 
-      assert %{status: 200, json: %{"expected" => expected}} =
+      assert %{status: 200, json: %{"expected" => expected, "plan" => %{"topics" => %{"count" => 0}}}} =
                post(ctx.define <> "/dry_run", ctx.editor, %{"fields" => %{}})
 
       :ok = Policies.bind(ctx.topic, ctx.name, "cli@test")
 
-      assert %{status: 409, json: %{"changes" => changes}} =
-               post(ctx.define, ctx.editor, %{"fields" => %{}, "expected" => expected})
+      assert %{status: 200} = post(ctx.define, ctx.editor, %{"fields" => %{}, "expected" => expected})
+    end
 
-      assert Enum.map(changes, & &1["path"]) == [["bound_topics", "count"], ["bound_topics", "digest"]]
-      assert %{"expected" => 0, "actual" => 1} = hd(changes)
+    test "with the bound topics out of reach, a definition is still planned and applied, without them", ctx do
+      cluster = Application.get_env(:malachi, :log_cluster)
+      Application.put_env(:malachi, :log_cluster, :no_such_metadata_cluster)
+      on_exit(fn -> Application.put_env(:malachi, :log_cluster, cluster) end)
+
+      assert {:error, _unreachable} = Malachi.Application.bound_topics(ctx.name)
+
+      assert %{
+               status: 200,
+               json: %{"expected" => expected, "plan" => %{"topics" => nil, "estimate" => "unavailable"}}
+             } = post(ctx.define <> "/dry_run", ctx.editor, %{"fields" => %{}})
+
+      assert %{status: 200} = post(ctx.define, ctx.editor, %{"fields" => %{}, "expected" => expected})
+
+      # A deletion still needs them: it refuses while topics are bound, so it cannot be planned without them.
+      assert %{status: 503, json: %{"type" => "errors.policies.bindings_unavailable"}} =
+               post(ctx.delete <> "/dry_run", ctx.editor, %{})
     end
 
     test "an expected the client rewrote is a difference, even a number written as a float", ctx do
+      :ok = Policies.define(ctx.name, [{"retention.max_age_ms", 60_000}], "cli@test")
+
       assert %{status: 200, json: %{"expected" => expected}} =
                post(ctx.define <> "/dry_run", ctx.editor, %{"fields" => %{}})
 
-      rewritten = put_in(expected, ["bound_topics", "count"], 0.0)
+      rewritten = put_in(expected, ["definition", "retention.max_age_ms"], 60_000.0)
 
-      assert %{status: 409, json: %{"changes" => [%{"path" => ["bound_topics", "count"]}]}} =
+      assert %{status: 409, json: %{"changes" => [%{"path" => ["definition", "retention.max_age_ms"]}]}} =
                post(ctx.define, ctx.editor, %{"fields" => %{}, "expected" => rewritten})
 
       unknown = Map.put(expected, "extra", 1)
@@ -356,6 +376,52 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
       large = %{"fields" => %{}, "pad" => String.duplicate("x", 64 * 1024)}
       assert %{status: 413} = response = post(ctx.define <> "/dry_run", ctx.editor, large)
       assert AccessHelper.header(response, "connection") == "close"
+    end
+
+    test "a chunked body is refused before any of it is read, and the connection closed", ctx do
+      response =
+        AccessHelper.call(:console, "POST", ctx.define <> "/dry_run", ctx.editor,
+          headers: [{"Content-Type", "application/json"}, {"Transfer-Encoding", "chunked"}]
+        )
+
+      assert %{status: 411, json: %{"type" => "errors.http.length_required"}} = response
+      assert AccessHelper.header(response, "connection") == "close"
+    end
+
+    test "a body slower than the deadline is refused as the contract's own 408, and recorded", ctx do
+      original = Application.fetch_env(:malachi, :dashboard_recv_timeout_ms)
+      Application.put_env(:malachi, :dashboard_recv_timeout_ms, 300)
+
+      on_exit(fn ->
+        case original do
+          {:ok, value} -> Application.put_env(:malachi, :dashboard_recv_timeout_ms, value)
+          :error -> Application.delete_env(:malachi, :dashboard_recv_timeout_ms)
+        end
+      end)
+
+      {:ok, socket} = HttpClient.connect(Endpoint.port())
+
+      headers = [
+        {"Authorization", "Bearer #{ctx.editor}"},
+        {"Content-Type", "application/json"},
+        {"Content-Length", "100"}
+      ]
+
+      # Ten of the hundred bytes stated, and then nothing.
+      :ok = HttpClient.send_raw(socket, [HttpClient.encode("POST", ctx.define <> "/dry_run", headers), "{\"fields\":"])
+      assert {:ok, response, _rest} = HttpClient.recv(socket, "", timeout: 3_000)
+      :gen_tcp.close(socket)
+
+      assert %{status: 408} = response
+      assert %{"type" => "errors.http.request_timeout"} = Jason.decode!(response.body)
+      assert HttpClient.header(response, "connection") == "close"
+
+      _ = :sys.get_state(AuditLog)
+
+      assert Enum.any?(
+               AuditLog.get_events_by_user("mutation_editor"),
+               &match?(%{event_type: :mutation_dry_run, metadata: %{reason: "errors.http.request_timeout"}}, &1)
+             )
     end
 
     test "with authentication off, a change is the dashboard's and only localhost or an IP may ask", ctx do

@@ -83,10 +83,12 @@ zero, which was indistinguishable from "nobody hit the limit".
 ### Mutations on the console
 
 A mutation's dry run (`POST /api/v1/.../dry_run`) and its apply are requests like any other: each spends one
-from the session's `:dashboard_api` budget, and there is no bucket of their own. An API token never reaches
-one (it is refused before the limiter is asked). With authentication disabled, or a budget of `0`, nothing
-rations them. Each admitted dry run and apply writes one audit entry and waits for it, and a policy dry run
-asks every vnode once which topics use the policy.
+from the session's `:dashboard_api` budget, and there is no bucket of their own. An API token is refused
+every mutation (`403 errors.auth.read_only_token`), but only after its own `:api_token` budget is spent
+like any request of its, so a token already past that budget gets `429` instead. The budget is a rate, not
+a bound on how many run at once. With authentication disabled, or a budget of `0`, nothing rations them.
+Each admitted dry run and apply writes one audit entry and waits for it, and a policy dry run asks every
+vnode once which topics use the policy.
 
 ### Record search on the console
 
