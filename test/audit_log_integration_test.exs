@@ -169,7 +169,7 @@ defmodule Malachi.AuditLogIntegrationTest do
 
       Malachi.AuditLog.log_event(:dashboard_access, %{username: "before_durable"}, "a", :success, %{})
 
-      assert :ok =
+      assert {:ok, event_id} =
                Malachi.AuditLog.log_event_durably(:purge_request_recorded, %{username: "durable"}, "r", :success, %{
                  request_id: "DSR-1"
                })
@@ -178,6 +178,9 @@ defmodule Malachi.AuditLogIntegrationTest do
       content = File.read!(@test_log_file)
       assert content =~ "before_durable"
       assert content =~ "DSR-1"
+      # the id it answered is the one the file carries, and the one memory finds it by
+      assert content =~ ~s("event_id":"#{event_id}")
+      assert %{event_id: ^event_id, metadata: %{request_id: "DSR-1"}} = Malachi.AuditLog.get_event(event_id)
       assert String.split(content, "before_durable") |> List.last() =~ "DSR-1"
     end
 
@@ -193,7 +196,7 @@ defmodule Malachi.AuditLogIntegrationTest do
         })
       end
 
-      assert :ok =
+      assert {:ok, _event_id} =
                Malachi.AuditLog.log_event_durably(:purge_request_recorded, %{username: "rotated"}, "r", :success, %{
                  request_id: "DSR-ROTATED"
                })
@@ -223,7 +226,10 @@ defmodule Malachi.AuditLogIntegrationTest do
       Application.put_env(:malachi, :audit_log_output, :ets_only)
       _pid = restart_audit_log()
 
-      assert Malachi.AuditLog.log_event_durably(:purge_request_recorded, %{username: "u"}, "r", :success, %{}) == :ok
+      assert {:ok, event_id} =
+               Malachi.AuditLog.log_event_durably(:purge_request_recorded, %{username: "u"}, "r", :success, %{})
+
+      assert %{event_id: ^event_id} = Malachi.AuditLog.get_event(event_id)
     end
 
     test "an event cast after a durable call is not written before it" do
@@ -243,7 +249,7 @@ defmodule Malachi.AuditLogIntegrationTest do
       Malachi.AuditLog.log_event(:topic_purged, %{username: "second"}, "p", :failure, %{})
       :ok = :sys.resume(Malachi.AuditLog)
 
-      assert Task.await(durable) == :ok
+      assert {:ok, _event_id} = Task.await(durable)
       :ok = Malachi.AuditLog.flush()
 
       content = File.read!(@test_log_file)
