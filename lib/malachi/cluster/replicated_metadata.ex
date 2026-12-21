@@ -94,6 +94,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp follow(metadata, {:create_topic, _name, _bits} = command, {:ok, root_id}, now_ms),
     do: Metadata.follow_create(metadata, command, root_id, now_ms)
 
+  # A compare-and-set binding the log accepted was checked against the log's view, which this cache may lag:
+  # judged again here it could be refused and leave the cache on the binding the log just replaced. The log
+  # decided, so the cache takes the binding as it is.
+  defp follow(metadata, {:bind_topic_policy, topic, policy_name, _expected}, :ok, now_ms),
+    do: elem(Metadata.apply(metadata, {:bind_topic_policy, topic, policy_name}, now_ms), 0)
+
   defp follow(metadata, command, _reply, now_ms), do: elem(Metadata.apply(metadata, command, now_ms), 0)
 
   # A group member's commit the log refused: applied to the cache instead, it would meet the cache's own

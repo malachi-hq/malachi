@@ -146,6 +146,26 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
              )
   end
 
+  test "a compare-and-set binding the log accepts is taken by a lagging cache too" do
+    replicated = start()
+    {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+
+    # The cache has not seen the topic bound to "other" through another node, but the preview read the log,
+    # which has: the log accepts the swap, and the cache must follow it rather than judge it again.
+    lagging = replicated.cache
+    {:ok, replicated} = command_ok(replicated, {:bind_topic_policy, "events", "other"})
+    expected = Metadata.binding(replicated.cache, "events")
+
+    assert {followed, :ok} =
+             ReplicatedMetadata.apply_command(
+               replicated.server_id,
+               lagging,
+               {:bind_topic_policy, "events", "durable", expected}
+             )
+
+    assert %{policy: "durable"} = Metadata.binding(followed, "events")
+  end
+
   test "a compare-and-set binding on a topic the log no longer has leaves a lagging cache as it was" do
     replicated = start()
     {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
