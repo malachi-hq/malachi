@@ -438,9 +438,12 @@ defmodule Malachi.Metrics do
   @spec blocked_segments() :: [Malachi.Metadata.segment_id()]
   def blocked_segments, do: Enum.concat(blocked_reports())
 
+  # A node whose metrics are not up (they restart on their own) has no report, and still answers for its copies.
   defp blocked_reports do
     for [segments] <- :ets.match(@metrics_table, {{:report, :blocked_ranges, :_, :all}, %{segments: :"$1"}}),
         do: segments
+  rescue
+    ArgumentError -> []
   end
 
   # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode

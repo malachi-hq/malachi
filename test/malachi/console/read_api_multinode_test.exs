@@ -86,8 +86,8 @@ defmodule Malachi.Console.ReadApiMultinodeTest do
     assert %{uptime_seconds: uptime, format: %{state: _}, machine_versions: versions} = facts
     assert is_integer(uptime) and is_list(versions)
 
-    # a peer that runs no broker and no scrubber holds no copies and says nothing about damage
-    assert %{answers: [{^answering, %{failed: [], damaged: :not_scrubbed}}]} =
+    # a peer that runs no broker, no scrubber and no metrics holds no copies and says nothing about damage or blocks
+    assert %{answers: [{^answering, %{failed: [], damaged: :not_scrubbed, blocked: []}}]} =
              Fanout.call(:copy_health, [], nodes: [answering], timeout_ms: 2_000)
 
     # and no group coordinator, so no groups
