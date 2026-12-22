@@ -382,7 +382,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     defp blocked_after_pass(metadata, live, opts \\ []) do
       {source, apply} = metadata_store(metadata)
       seams = [live_brokers: fn -> live end, metadata_source: source, apply_command: apply, probe_timeout: 200]
-      coordinator = start_coordinator(seams ++ opts)
+      coordinator = start_coordinator(Keyword.merge(seams, opts))
       watch_blocked(coordinator)
       ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
       assert_received {:blocked_ranges, ranges}
@@ -410,6 +410,30 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
     test "says nothing over no segment, which is what metadata that could not be read looks like" do
       assert {nil, _coordinator} = blocked_after_pass(Metadata.new(), [:a])
+    end
+
+    test "names the segments, for the listing to show those the view does not" do
+      b = start_broker()
+      # every broker counts as alive, yet the primary's copy failed and one follower never answers
+      {metadata, id} = active_segment([b, :mute, :mute_too], [b], ["x"])
+      :ok = ReplicationServer.fail_copy(b, id, :eio)
+      assert {1, coordinator} = blocked_after_pass(metadata, [b, :mute, :mute_too])
+
+      assert [[%{segments: [^id]}]] =
+               :ets.match(:malachi_metrics, {{:report, :blocked_ranges, coordinator, :all}, :"$1"})
+
+      assert id in Malachi.Metrics.blocked_segments()
+    end
+
+    test "takes its count back on a pass that could not read, however long the reads keep failing" do
+      {metadata, _id} = active_segment([:gone_a, :gone_b, :gone_c], [], [])
+      {:ok, reads} = Agent.start_link(fn -> true end)
+      live = fn -> if Agent.get(reads, & &1), do: [:x], else: exit(:timeout) end
+      {1, coordinator} = blocked_after_pass(metadata, [:x], live_brokers: live)
+
+      Agent.update(reads, fn _reads -> false end)
+      ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+      assert_received {:blocked_ranges, nil}
     end
 
     test "takes its count back when it stops leading" do
@@ -1412,7 +1436,94 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       assert log =~ "(fenced_follower)"
     end
 
-    test "a fenced primary is sealed only once the seal quorum answered", ctx do
+    # The primary is the only one left of `set`, fenced, with "x" and "y"; its process has run for `started_ago` ms.
+    defp fenced_alone(ctx, set, started_ago) do
+      now = System.system_time(:millisecond)
+      {metadata, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "events", 4})
+      id = {root, 0}
+      {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, id, set, 0}, now)
+      :sys.replace_state(ctx.primary, &%{&1 | started_at: now - started_ago})
+      {:ok, _last} = ReplicationServer.replicate(ctx.primary, id, [ctx.primary], 0, records(["x", "y"]))
+      {:ok, 2, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
+      {metadata, id}
+    end
+
+    test "a fenced primary that served the whole segment is sealed without the quorum: nothing is lost", ctx do
+      {metadata, id} = fenced_alone(ctx, [ctx.primary, :b, :c], 3_600_000)
+      test = self()
+      handler = {:proof, make_ref()}
+      report = fn _event, %{ranges: ranges}, _metadata, _config -> send(test, {:blocked_ranges, self(), ranges}) end
+      :telemetry.attach(handler, [:malachi, :heal, :blocked_ranges], report, nil)
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      {healed, log} = heal(ctx, metadata, live_brokers: fn -> [ctx.primary] end)
+      assert %{state: :sealed, length: 2} = segment = Metadata.get_segment(healed, id)
+      assert Metadata.lost(segment) == []
+      assert log =~ "reconciled"
+
+      # sealed by this very pass, so it neither counts nor is said to be blocked
+      unsealed = [segment_id: inspect(id), answered: 1, replicas: 3, needed: 2]
+      refute log =~ Malachi.I18n.t(:heal_seal_no_quorum, unsealed)
+      assert_received {:blocked_ranges, _healer, 0}
+    end
+
+    test "what contradicts the primary's proof keeps the segment waiting", ctx do
+      {metadata, id} = fenced_alone(ctx, [ctx.primary, :b, :c], 3_600_000)
+      commit = {:commit_offset, "ahead", "events", %{{"events", 0} => {0, 3}}}
+      {ahead, :ok} = Metadata.apply(metadata, commit)
+      only_primary = [live_brokers: fn -> [ctx.primary] end]
+
+      {healed, _log} = heal(ctx, ahead, only_primary)
+      assert Metadata.get_segment(healed, id).state == :active
+
+      mute = [seal_evidence: fn _replica, _segment -> :unknown end]
+      {healed, _log} = heal(ctx, metadata, only_primary ++ mute)
+      assert Metadata.get_segment(healed, id).state == :active
+
+      # five replicas, so one follower that answers is not a quorum, and it holds more than the primary
+      five = [ctx.primary, ctx.b, :c, :d, :e]
+      set = {:set_segment_replicas, id, five}
+      {metadata, :ok} = Metadata.apply(metadata, set)
+      {:ok, 2} = ReplicationServer.follow(ctx.b, id, 0, records(["x", "y", "z"]))
+      {healed, _log} = heal(ctx, metadata, live_brokers: fn -> [ctx.primary, ctx.b] end)
+      assert Metadata.get_segment(healed, id).state == :active
+    end
+
+    test "a primary restarted since the segment opened proves nothing", ctx do
+      {metadata, id} = fenced_alone(ctx, [ctx.primary, :b, :c], 0)
+      {healed, _log} = heal(ctx, metadata, live_brokers: fn -> [ctx.primary] end)
+      assert Metadata.get_segment(healed, id).state == :active
+    end
+
+    test "a follower that hangs is waited for once per pass, however many fenced segments it follows", ctx do
+      {metadata, ids} =
+        Enum.reduce(["one", "two", "three"], {Metadata.new(), []}, fn topic, {metadata, ids} ->
+          {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, topic, 4})
+          id = {root, 0}
+          {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, id, [ctx.primary, :hangs, :mute], 0})
+          {:ok, 0} = ReplicationServer.replicate(ctx.primary, id, [ctx.primary], 0, records(["x"]))
+          {:ok, 1, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
+          {metadata, [id | ids]}
+        end)
+
+      test = self()
+
+      probe = fn replica, _id, _base ->
+        send(test, {:probed, replica})
+        {:error, :unreachable}
+      end
+
+      # `:hangs` answered the failure probe and then stopped; `:mute` never answered it
+      failed_state = fn replica, _ids -> if replica == :mute, do: :unknown, else: [] end
+      opts = [live_brokers: fn -> [ctx.primary, :hangs, :mute] end, probe: probe, failed_state: failed_state]
+      heal(ctx, metadata, opts)
+
+      assert length(ids) == 3
+      assert Enum.count(drain(), &(&1 == {:probed, :hangs})) == 1
+      refute_received {:probed, :mute}
+    end
+
+    test "a fenced primary without that proof is sealed only once the seal quorum answered", ctx do
       {metadata, id} = active_segment([ctx.primary, :b, :c], [ctx.primary], ["x"])
       {:ok, 1, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
 

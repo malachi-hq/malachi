@@ -139,8 +139,16 @@ defmodule Malachi.Console.Reads do
   its own bound rather than adding to the other's. A list that could not be read this time is `:unknown`
   even when an older one is kept: a copy that failed after that older list was taken must not show as
   healthy.
+
+  `blocked` is the segments the last pass of the healers on this node could not seal for lack of answers
+  (`Malachi.Metrics.blocked_segments/0`), for the blocked ranges listing. A node of a release from before the listing
+  answers without it.
   """
-  @spec copy_health() :: %{failed: [term()] | :unknown, damaged: [term()] | :unknown | :not_scrubbed}
+  @spec copy_health() :: %{
+          failed: [term()] | :unknown,
+          damaged: [term()] | :unknown | :not_scrubbed,
+          blocked: [term()]
+        }
   def copy_health do
     failed = Task.async(fn -> Samples.failed() end)
     damaged = Samples.damaged()
@@ -158,7 +166,8 @@ defmodule Malachi.Console.Reads do
           {:ok, %{value: damaged, stale: false}} -> damaged
           :none -> :not_scrubbed
           _stale_or_unavailable -> :unknown
-        end
+        end,
+      blocked: Metrics.blocked_segments()
     }
   end
 

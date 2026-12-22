@@ -415,23 +415,32 @@ defmodule Malachi.Metrics do
   end
 
   @doc """
-  Replaces `reporter`'s count of the ranges blocked for lack of replicas (one healer per vnode this node leads, or one
-  for the node), or drops it when `ranges` is `nil`: a healer that no longer leads, or that read no segment, knows
-  nothing, and a zero would say that nothing is blocked.
+  Replaces `reporter`'s list of the `segments` whose range is blocked for lack of replicas (one healer per vnode this node
+  leads, or one for the node), or drops it when it is `nil`: a healer that no longer leads, skipped its pass, or read no
+  segment, knows nothing, and a zero would say that nothing is blocked.
   """
-  @spec record_blocked_ranges(pid(), non_neg_integer() | nil) :: :ok
+  @spec record_blocked_ranges(pid(), [Malachi.Metadata.segment_id()] | nil) :: :ok
   def record_blocked_ranges(reporter, nil) when is_pid(reporter), do: put_report(:blocked_ranges, reporter, %{})
 
-  def record_blocked_ranges(reporter, ranges) when is_pid(reporter) and is_integer(ranges),
-    do: put_report(:blocked_ranges, reporter, %{all: %{ranges: ranges}})
+  def record_blocked_ranges(reporter, segments) when is_pid(reporter) and is_list(segments),
+    do: put_report(:blocked_ranges, reporter, %{all: %{segments: segments}})
 
   @doc "The blocked ranges of the vnodes this node heals, added up, or `nil` when no healer here has reported."
   @spec blocked_ranges() :: non_neg_integer() | nil
   def blocked_ranges do
-    case :ets.match(@metrics_table, {{:report, :blocked_ranges, :_, :all}, %{ranges: :"$1"}}) do
+    case blocked_reports() do
       [] -> nil
-      counts -> counts |> List.flatten() |> Enum.sum()
+      reports -> reports |> Enum.map(&length/1) |> Enum.sum()
     end
+  end
+
+  @doc "The segments behind `blocked_ranges/0`: the ones the last pass of each healer here could not seal."
+  @spec blocked_segments() :: [Malachi.Metadata.segment_id()]
+  def blocked_segments, do: Enum.concat(blocked_reports())
+
+  defp blocked_reports do
+    for [segments] <- :ets.match(@metrics_table, {{:report, :blocked_ranges, :_, :all}, %{segments: :"$1"}}),
+        do: segments
   end
 
   # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode

@@ -22,7 +22,7 @@ defmodule Malachi.Cluster.ReplicationServerSealEvidenceTest do
     end)
 
     id = {:server, System.unique_integer([:positive])}
-    ref = start_supervised!({ReplicationServer, [directory: directory, follow_timeout: 100] ++ opts}, id: id)
+    ref = start_supervised!({ReplicationServer, [directory: directory] ++ opts}, id: id)
     %{ref: ref, directory: directory, id: id}
   end
 
@@ -63,6 +63,8 @@ defmodule Malachi.Cluster.ReplicationServerSealEvidenceTest do
     assert {:ok, %{end_offset: 12, floor: 12}} = evidence(primary)
 
     stop_supervised!(follower_id)
+    # Only what comes now is meant to run out of time: a wait this short would fail the write above on a busy machine.
+    :sys.replace_state(primary, &%{&1 | follow_timeout: 20})
 
     for _retry <- 1..2 do
       assert {:error, :no_quorum} = ReplicationServer.replicate(primary, @segment, set, @base, records(["c"]))

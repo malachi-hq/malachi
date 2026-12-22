@@ -185,8 +185,8 @@ defmodule Malachi.Telemetry.MetricsReporter do
     Metrics.record_group_lag(self(), lags, unmeasured)
   end
 
-  def handle_event([:malachi, :heal, :blocked_ranges], %{ranges: ranges}, _metadata, _config) do
-    Metrics.record_blocked_ranges(self(), ranges)
+  def handle_event([:malachi, :heal, :blocked_ranges], %{ranges: ranges}, %{segments: segments}, _config) do
+    Metrics.record_blocked_ranges(self(), if(ranges, do: segments))
   end
 
   def handle_event([:malachi, :backlog, :measured], _measurements, %{backlogs: backlogs}, _config) do

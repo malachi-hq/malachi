@@ -463,13 +463,20 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       report = in_process(&Telemetry.blocked_ranges/1)
       other = in_process(&Telemetry.blocked_ranges/1)
 
-      report.([2])
-      other.([0])
+      report.([[:a, :b]])
+      other.([[]])
       assert Metrics.blocked_ranges() == before + 2
 
-      report.([5])
-      other.([1])
-      assert Metrics.blocked_ranges() == before + 6
+      report.([[:a, :b, :c]])
+      other.([[:d]])
+      assert Metrics.blocked_ranges() == before + 4
+
+      assert Enum.sort(Metrics.blocked_segments() -- [:other]) |> Enum.filter(&(&1 in [:a, :b, :c, :d])) == [
+               :a,
+               :b,
+               :c,
+               :d
+             ]
 
       report.([nil])
       assert Metrics.blocked_ranges() == before + 1

@@ -19,7 +19,7 @@ defmodule Malachi.Cluster.OrphanedFence do
   segments.
 
   So this is the level-triggered half. `candidates/2` names the copies to ask about, the caller asks each replica
-  which of them are already fenced, and `judge/3` says what each answer calls for: `plan/3` turns a fenced primary
+  which of them are already fenced, and `judge/4` says what each answer calls for: `plan/3` turns a fenced primary
   into a seal command, and a segment with a fenced follower goes to `Malachi.Cluster.Failover.plan/7`.
   Level-triggered rather than a retry at the source, because a retry only converges while the process
   that owed the seal is alive: `Malachi.BrokerServer` seeds offsets and sequence floors on restart, not
@@ -33,9 +33,13 @@ defmodule Malachi.Cluster.OrphanedFence do
   That end covers every acknowledged record only if the primary never lost any, and one whose disk was replaced did.
   So the seal waits for the quorum a failover needs (`Malachi.Cluster.Failover.seal_quorum/1`, the primary being one of
   the answers): the other replicas are MEASURED, never fenced, and if one of them ends past the primary the segment is
-  sealed the way a failover seals it, at the furthest end. Below that quorum nothing is sealed. The segment is then
-  one an operator may have fenced on the way to sealing it by hand (`Malachi.Cluster.BlockedRange`), and sealing it
-  here would record it as if nothing had been lost.
+  sealed the way a failover seals it, at the furthest end.
+
+  Below that quorum the seal needs the other proof there is: the primary's process has served the segment since before
+  it was registered, so its own copy holds every acknowledged record (`Malachi.Cluster.BlockedRange.lossless?/4`).
+  With it the segment is sealed at the primary's end, as nothing acknowledged is past it. Without it nothing is
+  sealed. The segment is then one an operator may have fenced on the way to sealing it by hand, and sealing it here
+  would record it as if nothing had been lost.
 
   ## A fenced follower
 
@@ -76,7 +80,7 @@ defmodule Malachi.Cluster.OrphanedFence do
   @typedoc "Fence answers per segment: `%{segment_id => answer}`. A segment that is not fenced is absent."
   @type answers :: %{optional(term()) => answer()}
 
-  @typedoc "What a segment with a fenced copy calls for (`judge/3`)."
+  @typedoc "What a segment with a fenced copy calls for (`judge/4`)."
   @type verdict :: {:orphan, answer()} | {:failover, :fenced_follower | :copy_past_fence} | :wait
 
   @doc """
@@ -110,31 +114,48 @@ defmodule Malachi.Cluster.OrphanedFence do
   end
 
   @doc """
-  What an active `segment` calls for, given the copies of it that answered `fenced` (`%{replica => answer}`) and the
-  function that measures the ends of its other replicas without fencing them (`%{replica => end_offset}`), called only
-  when the primary alone is fenced:
+  Whether the primary of `segment` is the only one of its replicas that answered `fenced` (`%{replica => answer}`), so
+  `judge/4` needs its followers measured.
+  """
+  @spec primary_alone?(Metadata.segment_meta(), %{Metadata.broker() => answer()}) :: boolean()
+  def primary_alone?(%{replica_set: [primary | followers]}, fenced),
+    do: Map.has_key?(fenced, primary) and not Enum.any?(followers, &Map.has_key?(fenced, &1))
+
+  @doc """
+  What an active `segment` calls for, given the copies of it that answered `fenced`, where the followers that answered
+  end (`measured`, `%{replica => end_offset}`, without fencing them) when `primary_alone?/2`, and `lossless?`, which says
+  whether the primary proves that nothing acknowledged is past its end. That one asks the primary, so it is called only
+  when the answer turns on it:
 
     * `{:failover, :fenced_follower}` when a follower is fenced, whatever the primary is;
-    * `{:orphan, answer}` when the primary is, the seal quorum answered and no copy ends past it;
-    * `{:failover, :copy_past_fence}` when one does;
-    * `:wait` below the seal quorum, or when no replica of the segment's present set is fenced.
+    * `{:orphan, answer}` when the primary is, no copy ends past it, and the seal quorum answered or the primary has
+      that proof;
+    * `{:failover, :copy_past_fence}` when the quorum answered and a copy does;
+    * `:wait` otherwise, or when no replica of the segment's present set is fenced.
   """
-  @spec judge(Metadata.segment_meta(), %{Metadata.broker() => answer()}, (-> %{
-                                                                               Metadata.broker() => non_neg_integer()
-                                                                             })) :: verdict()
-  def judge(%{replica_set: [primary | followers]}, fenced, measure) do
+  @spec judge(
+          Metadata.segment_meta(),
+          %{Metadata.broker() => answer()},
+          %{Metadata.broker() => non_neg_integer()},
+          (-> boolean())
+        ) :: verdict()
+  def judge(%{replica_set: [primary | followers] = replica_set}, fenced, measured, lossless?) do
     cond do
       Enum.any?(followers, &Map.has_key?(fenced, &1)) -> {:failover, :fenced_follower}
-      Map.has_key?(fenced, primary) -> judge_primary([primary | followers], Map.fetch!(fenced, primary), measure.())
+      Map.has_key?(fenced, primary) -> judge_primary(replica_set, Map.fetch!(fenced, primary), measured, lossless?)
       true -> :wait
     end
   end
 
-  defp judge_primary(replica_set, {end_offset, _sizes} = answer, measured) do
+  defp judge_primary(replica_set, {end_offset, _sizes} = answer, measured, lossless?) do
+    quorum? = Failover.seal_quorum?(1 + map_size(measured), replica_set)
+    past_fence? = Enum.any?(measured, fn {_replica, held} -> held > end_offset end)
+
     cond do
-      not Failover.seal_quorum?(1 + map_size(measured), replica_set) -> :wait
-      Enum.any?(measured, fn {_replica, held} -> held > end_offset end) -> {:failover, :copy_past_fence}
-      true -> {:orphan, answer}
+      quorum? and past_fence? -> {:failover, :copy_past_fence}
+      quorum? -> {:orphan, answer}
+      not past_fence? and lossless?.() -> {:orphan, answer}
+      true -> :wait
     end
   end
 

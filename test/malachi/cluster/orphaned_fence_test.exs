@@ -158,13 +158,13 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
     end
   end
 
-  describe "judge/3 (what a fenced copy calls for)" do
-    defp judge(replica_set, fenced, measured) do
+  describe "judge/4 (what a fenced copy calls for)" do
+    defp judge(replica_set, fenced, measured, lossless? \\ false) do
       test_pid = self()
 
-      OrphanedFence.judge(%{replica_set: replica_set}, fenced, fn ->
-        send(test_pid, :measured)
-        measured
+      OrphanedFence.judge(%{replica_set: replica_set}, fenced, measured, fn ->
+        send(test_pid, :asked_for_proof)
+        lossless?
       end)
     end
 
@@ -174,26 +174,35 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
       # one replica, and two (whose acknowledgements needed both), are covered by the primary alone
       assert judge([:a], %{a: {5, 50}}, %{}) == {:orphan, {5, 50}}
       assert judge([:a, :b], %{a: {5, 50}}, %{}) == {:orphan, {5, 50}}
+      refute_received :asked_for_proof
     end
 
-    test "below the seal quorum it waits, whatever the primary says" do
+    test "below the seal quorum it is one only when the primary proves that nothing acknowledged is lost" do
+      assert judge([:a, :b, :c], %{a: {5, 50}}, %{}, true) == {:orphan, {5, 50}}
+      assert judge([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 4}, true) == {:orphan, {5, 50}}
+
       assert judge([:a, :b, :c], %{a: {5, 50}}, %{}) == :wait
       assert judge([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 5}) == :wait
     end
 
-    test "a copy that ends past the fenced primary sends the segment to failover" do
+    test "a copy that ends past the fenced primary sends the segment to failover, or keeps it waiting for a quorum" do
       assert judge([:a, :b, :c], %{a: {5, 50}}, %{b: 7}) == {:failover, :copy_past_fence}
+      assert judge([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 7}, true) == :wait
+      refute_received :asked_for_proof
     end
 
-    test "a fenced follower sends it to failover, without measuring anything" do
-      assert judge([:a, :b, :c], %{b: {5, 50}}, %{}) == {:failover, :fenced_follower}
-      assert judge([:a, :b, :c], %{a: {5, 50}, c: {4, 40}}, %{}) == {:failover, :fenced_follower}
-      refute_received :measured
+    test "a fenced follower sends it to failover, and its followers need no measuring" do
+      set = [:a, :b, :c]
+      assert judge(set, %{b: {5, 50}}, %{}) == {:failover, :fenced_follower}
+      assert judge(set, %{a: {5, 50}, c: {4, 40}}, %{}) == {:failover, :fenced_follower}
+
+      assert OrphanedFence.primary_alone?(%{replica_set: set}, %{a: {5, 50}})
+      refute OrphanedFence.primary_alone?(%{replica_set: set}, %{a: {5, 50}, c: {4, 40}})
+      refute OrphanedFence.primary_alone?(%{replica_set: set}, %{b: {5, 50}})
     end
 
     test "a fenced copy that is no longer in the replica set says nothing" do
-      assert judge([:a, :b, :c], %{z: {5, 50}}, %{b: 5}) == :wait
-      refute_received :measured
+      assert judge([:a, :b, :c], %{z: {5, 50}}, %{b: 5}, true) == :wait
     end
   end
 end
