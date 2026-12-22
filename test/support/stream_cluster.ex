@@ -45,8 +45,14 @@ defmodule Malachi.Test.StreamCluster do
         }
   def start(opts \\ []) do
     peers = Enum.map(1..Keyword.get(opts, :nodes, 3), fn _ -> RaPeers.start(nil) end)
-    ExUnit.Callbacks.on_exit(fn -> Enum.each(peers, &RaPeers.stop/1) end)
     nodes = Enum.map(peers, & &1.node)
+
+    # One callback, in this order: a peer still running writes into the directory being removed.
+    ExUnit.Callbacks.on_exit(fn ->
+      Enum.each(peers, &RaPeers.stop/1)
+      Enum.each(nodes, &File.rm_rf!(directory(&1)))
+    end)
+
     refs = Enum.map(nodes, &{@repl, &1})
     broker = Keyword.get(opts, :broker, @broker)
     cluster = :"stream_mn_#{System.unique_integer([:positive])}"
@@ -57,7 +63,6 @@ defmodule Malachi.Test.StreamCluster do
       :ok = :erpc.call(node, __MODULE__, :put_live, [refs])
       :ok = :erpc.call(node, :persistent_term, :put, [@broker_key, broker])
       :ok = :erpc.call(node, __MODULE__, :start_task_supervisor, [])
-      ExUnit.Callbacks.on_exit(fn -> File.rm_rf!(directory(node)) end)
       :ok = start_replication(node)
     end
 
