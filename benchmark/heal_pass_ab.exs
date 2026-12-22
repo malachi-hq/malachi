@@ -126,7 +126,7 @@ defmodule HealPassAB do
 
   defp open_logs(metadata) do
     for {segment_id, segment} <- metadata.segments, replica <- @replicas do
-      {:ok, _stats} = ReplicationServer.durable_stats(replica, segment_id, segment.start_offset, @timeout)
+      {:ok, _end, _sizes} = ReplicationServer.durable_stats(replica, segment_id, segment.start_offset, @timeout)
     end
   end
 
