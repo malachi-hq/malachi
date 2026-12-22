@@ -1916,3 +1916,21 @@ defmodule Malachi.ApplicationLeaseTimingsTest do
     end
   end
 end
+
+defmodule Malachi.ApplicationMembershipRestartTest do
+  @moduledoc "async: false. It restarts the application's own membership server."
+  use ExUnit.Case, async: false
+
+  alias Malachi.Cluster.MembershipServer
+  alias Malachi.Cluster.ReplicaIdentity
+
+  @membership Malachi.LogMembership
+
+  test "a membership server that restarts announces the replication server that kept running" do
+    :ok = Supervisor.terminate_child(Malachi.Supervisor, @membership)
+    {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, @membership)
+
+    attributes = MembershipServer.attributes(@membership, {@membership, node()})
+    assert ReplicaIdentity.of(attributes) == :sys.get_state(Malachi.LogReplication).identity
+  end
+end

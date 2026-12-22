@@ -87,7 +87,7 @@ defmodule Malachi.Cluster.OrphanedFence do
   The copies worth asking about, grouped by the replica to ask: `[{replica, [{segment_id, start_offset}]}]`, one entry
   per live replica of the active segments whose primary is live, sorted so a pass is deterministic.
 
-  Grouped rather than flat because the question is asked in one batched call per replica
+  Grouped rather than flat because the question is asked in batches per replica
   (`Malachi.Cluster.ReplicationServer.fenced_segments/3`): this runs over every active segment on every
   pass, so a call per segment would make the poll's cost scale with the number of ranges.
 

@@ -1105,7 +1105,7 @@ defmodule Malachi.Cluster.HealCoordinator do
   # refuses its appends, so it cannot close a quorum), so the segment is kept and the seal retried, rather
   # than left with its followers closed and nothing to finish it (#269). Followers only: a fenced primary is
   # a roll, a split or an orphaned failover, which `Malachi.Cluster.OrphanedFence` finishes and reports.
-  # Asked like `probe_fences/3`, one batched call per replica, whatever the number of segments.
+  # Asked like `probe_fences/3`, batched per replica.
   defp fenced_followers(_state, [], _reachable), do: MapSet.new()
 
   defp fenced_followers(state, rescued, reachable) do

@@ -1412,22 +1412,25 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
   end
 
   defmodule FenceAnswers do
-    # A replication server that says how many segments each question about fences names, and stops answering them
-    # after `answers` of them. Any other request gets what a server that does not know it answers.
+    # A replication server that says how many segments each question about fences names, answers that the first of
+    # them is fenced, and stops answering after `answers` questions. Any other request gets what a server that does
+    # not know it answers.
     use GenServer
 
     def init({test, answers}), do: {:ok, {test, answers}}
 
     def handle_call({:fenced_segments, segments}, _from, {test, answers}) do
       send(test, {:fences_asked, length(segments)})
-      if answers > 0, do: {:reply, {:ok, %{}}, {test, answers - 1}}, else: {:noreply, {test, 0}}
+      {first, _start} = hd(segments)
+      if answers > 0, do: {:reply, {:ok, %{first => {1, 10}}}, {test, answers - 1}}, else: {:noreply, {test, 0}}
     end
 
     def handle_call(_request, _from, state), do: {:reply, {:error, :unknown_call}, state}
   end
 
   describe "asking a replica which segments are fenced" do
-    # `count` active segments, each on one replica, and what that replica was asked in a pass.
+    # `count` active segments, each on one replica: how many each question of a pass named, and how many segments the
+    # pass sealed, which is every one that replica said is fenced.
     defp fence_questions(count, answers) do
       {:ok, replica} = GenServer.start_link(FenceAnswers, {self(), answers})
 
@@ -1439,18 +1442,19 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
         end)
 
       {source, apply} = metadata_store(metadata)
-      seams = [live_brokers: fn -> [replica] end, metadata_source: source, apply_command: apply, probe_timeout: 50]
+      seams = [live_brokers: fn -> [replica] end, metadata_source: source, apply_command: apply, probe_timeout: 500]
       coordinator = start_coordinator(seams)
       ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
-      for {:fences_asked, asked} <- drain(), do: asked
+      sealed = Enum.count(source.().segments, fn {_id, segment} -> segment.state == :sealed end)
+      {for({:fences_asked, asked} <- drain(), do: asked), sealed}
     end
 
     test "is done a hundred at a time, so what waits at the replica gets its turn in between" do
-      assert fence_questions(250, 10) == [100, 100, 50]
+      assert fence_questions(250, 10) == {[100, 100, 50], 3}
     end
 
-    test "stops at the first question that gets no answer" do
-      assert fence_questions(250, 1) == [100, 100]
+    test "stops at the first question that gets no answer, and acts on what was answered before it" do
+      assert fence_questions(250, 1) == {[100, 100], 1}
     end
   end
 
@@ -1626,7 +1630,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
           metadata
         end)
 
-      {healed, _log} = heal(ctx, metadata, live_brokers: fn -> [primary] end, probe_timeout: 50)
+      {healed, _log} = heal(ctx, metadata, live_brokers: fn -> [primary] end)
       assert Enum.all?(healed.segments, fn {_id, segment} -> segment.state == :active end)
       assert Enum.count(drain(), &(&1 == :asked_for_proof)) == 1
     end
