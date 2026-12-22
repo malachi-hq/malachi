@@ -504,6 +504,15 @@ a new segment on live nodes, and whatever only the missing replicas held is give
    unchanged. When the plan says `"acknowledged_loss": "unknown"`, add `"accept_unknown_loss": true`. If anything
    moved since the dry run, the answer is a `409` and nothing is done: start again from step 1.
 
+From a node's own shell the same two steps are `mix malachi.range` (see the task's help). It shows the plan, and
+seals only when given back the number of records the plan reported:
+
+```bash
+mix malachi.range blocked
+mix malachi.range seal orders 0 --offset 5
+mix malachi.range seal orders 0 --offset 5 --discard 3 --accept-unknown-loss
+```
+
 What the plan says is given up:
 
 - `records` is what is known to be lost: how far past the seal some consumer group had read. With `"gte"` it is a

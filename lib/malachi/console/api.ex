@@ -211,12 +211,11 @@ defmodule Malachi.Console.Api do
 
   import Plug.Conn
 
-  alias Malachi.Cluster.BlockedRange
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.Retention
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
-  alias Malachi.Console.BlockedView
+  alias Malachi.Console.BlockedListing
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
   alias Malachi.Console.GroupsView
@@ -514,26 +513,19 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["ranges", "blocked"], _subject) do
     listing = blocked_listing()
-    {nodes, membership_unavailable} = blocked_nodes()
 
     with {:ok, request} <- page_request(conn, listing),
          {:ok, metadata, sample_members} <- sampled_metadata(),
-         {:membership, false} <- {:membership, membership_unavailable} do
-      health = Fanout.call(:copy_health, [], Keyword.put(fanout_opts(), :nodes, nodes))
-      failures = BlockedView.failures(health, metadata)
-      blocked = BlockedView.blocked(metadata, nodes, failures.failed)
-      # a node that could not say which of its copies failed may hide a blocked range
-      page = Page.page(blocked, request, listing, Fanout.partial?(health) or failures.unknown != [])
-
-      render = blocked_renderer(page.items, metadata, failures.failed, nodes)
+         {:ok, found} <- BlockedListing.find(metadata, fanout_opts()) do
+      page = Page.page(found.blocked, request, listing, found.partial)
+      render = BlockedListing.renderer(page.items, found, fanout_opts())
 
       json(
         conn,
         200,
-        page |> Page.to_json("ranges", render) |> Map.merge(Fanout.members(health)) |> Map.merge(sample_members)
+        page |> Page.to_json("ranges", render) |> Map.merge(Fanout.members(found.health)) |> Map.merge(sample_members)
       )
     else
-      {:membership, true} -> problem(conn, {:unavailable, %{"membership" => %{"state" => "unavailable"}}})
       {:error, error} -> problem(conn, error)
     end
   end
@@ -613,31 +605,6 @@ defmodule Malachi.Console.Api do
       json(conn, 200, page |> Page.to_json(name, render) |> Map.merge(members) |> Map.merge(sample_members))
     else
       {:error, error} -> problem(conn, error)
-    end
-  end
-
-  # The nodes this node's membership view counts alive, or the ones a test names.
-  defp blocked_nodes do
-    case Keyword.fetch(fanout_opts(), :nodes) do
-      {:ok, nodes} -> {nodes, false}
-      :error -> Fanout.nodes_to_ask()
-    end
-  end
-
-  # Asks where the copies of one page's segments end, on the alive nodes and on any other this one is connected to: a
-  # node the view gave up on may still answer, which is how a segment about to recover is told apart. A node that is
-  # not connected is not dialled, since that would hold the request for the whole timeout.
-  defp blocked_renderer(items, metadata, failed, nodes) do
-    copies = BlockedView.copies_by_node(items, Enum.uniq(nodes ++ Node.list()))
-    opts = Keyword.put(fanout_opts(), :nodes, Map.keys(copies))
-    fanout = Fanout.call(:replica_ends, fn node -> [Map.fetch!(copies, node)] end, opts)
-    ranges = for %{segment: segment} <- items, range = metadata.ranges[segment.range_id], do: range
-    positions = BlockedRange.positions(metadata, ranges)
-    segment_max_bytes = BlockedRange.segment_max_bytes()
-
-    fn %{segment: segment} = item ->
-      evidence = BlockedView.evidence(segment, fanout, failed)
-      BlockedView.render(item, evidence, Map.get(positions, segment.range_id, []), segment_max_bytes)
     end
   end
 

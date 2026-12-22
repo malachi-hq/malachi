@@ -5,6 +5,7 @@ defmodule Malachi.BlockedRangesTest do
   #
   # async: false. ra, the audit log and the application env are the node's.
   use ExUnit.Case, async: false
+  doctest Malachi.BlockedRanges
 
   alias Malachi.AuditLog
   alias Malachi.BlockedRanges

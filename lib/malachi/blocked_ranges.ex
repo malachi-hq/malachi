@@ -133,6 +133,18 @@ defmodule Malachi.BlockedRanges do
     on_leader(Map.take(view, [:topic, :range, :offset]), :seal_here, [order], @call_ms, :outcome_unknown, opts)
   end
 
+  @doc """
+  A consumer group's name as a terminal can show it: as it is when it is safe text, escaped otherwise, since the
+  consumer chose its bytes. `seal/4` accepts a group by this name too.
+
+      iex> Malachi.BlockedRanges.group_label("billing")
+      "billing"
+      iex> Malachi.BlockedRanges.group_label("a\\e[2J")
+      ~S("a\\e[2J")
+  """
+  @spec group_label(Metadata.group()) :: String.t()
+  def group_label(group), do: if(AdminCall.safe_text?(group), do: group, else: inspect(group))
+
   @doc "A refusal as text that starts with its name, for the CLI and the audit log."
   @spec reason_string(reason()) :: String.t()
   def reason_string({:topic_not_found, topic}), do: "topic_not_found: #{topic}"
@@ -382,7 +394,8 @@ defmodule Malachi.BlockedRanges do
 
   # By the name it is shown under too: a consumer chooses its group's bytes, and one that no request can carry would
   # otherwise keep the range from ever being sealed.
-  defp accepted?(group, %{groups_beyond: names}), do: group in names or Text.printable(group) in names
+  defp accepted?(group, %{groups_beyond: names}),
+    do: Enum.any?([group, Text.printable(group), group_label(group)], &(&1 in names))
 
   defp check_deadline(deadline),
     do: if(now() < deadline, do: :ok, else: {:error, {:control_plane_unavailable, :deadline}})

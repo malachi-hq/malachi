@@ -88,7 +88,7 @@ defmodule Malachi.CLI.Rpc do
 
   @doc """
   The usage text for reaching a node, which every task that does (`mix malachi.user`, `acl`, `ring`, `reshard`,
-  `flag`, `hold`, `policy`, `purge`) prints.
+  `flag`, `hold`, `policy`, `purge`, `range`) prints.
   """
   @spec connection_usage() :: String.t()
   def connection_usage do
