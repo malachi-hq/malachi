@@ -27,6 +27,12 @@ defmodule Malachi.DashboardRetentionMetricsTest do
     {:ok, token: token}
   end
 
+  test "the ranges the healers could not seal show up in an authenticated scrape", %{token: token} do
+    healer = start_supervised!({Agent, fn -> :ok end})
+    Agent.get(healer, fn _state -> Telemetry.blocked_ranges([{{"scraped", 0}, 0}, {{"scraped", 1}, 0}]) end)
+    assert value(scrape(token), "malachi_blocked_ranges") >= 2
+  end
+
   test "retention telemetry shows up in every retention series of an authenticated scrape", %{token: token} do
     topic = "retention_scrape_#{System.unique_integer([:positive])}"
     before = scrape(token)

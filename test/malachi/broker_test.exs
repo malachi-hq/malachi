@@ -8,6 +8,7 @@ defmodule Malachi.BrokerTest do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Placement
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.SegmentRoll
   alias Malachi.Keyspace
   alias Malachi.Log.Record
@@ -2826,11 +2827,12 @@ defmodule Malachi.BrokerTest do
       assert {:ok, [%{value: "v2"}]} = Broker.read(broker, root_id, 1, 1, read_fun(store))
     end
 
-    test "a frontend whose offset lags a seal is refused rather than allowed to overlap", %{store: store} do
+    test "a frontend whose offset lags a seal opens where the range ends, never over a sealed segment", %{store: store} do
       # The state a failover seal leaves on a frontend that has not caught up: the range's segments are
       # all sealed, and this frontend still thinks the range ends earlier than it does. Opening a
       # segment at that stale offset would hand out offsets the sealed one already owns, which is how
-      # one acknowledged record quietly replaces another, so the control plane refuses it.
+      # one acknowledged record quietly replaces another, so the control plane refuses it, and the refusal says
+      # where the range ends.
       one_record = Record.encoded_size(record("value", "key"))
       {broker, root_id} = broker_with_topic("events", 4, segment_max_bytes: one_record)
 
@@ -2846,10 +2848,11 @@ defmodule Malachi.BrokerTest do
       # plane does with the stale offset, not how the frontend came to hold one.
       stale = %{broker | offsets: %{root_id => 1}, segments: %{}}
 
-      assert {stale, {:error, :segment_overlap}} = produce(stale, store, "events", [record("v", "k")])
+      assert {caught_up, {:ok, %{^root_id => {3, 3}}}} = produce(stale, store, "events", [record("value", "k")])
 
-      # Refused, and nothing half-registered: the range still holds exactly the segments it did.
-      assert Enum.map(segments(stale, root_id), & &1.id) == Enum.map(before, & &1.id)
+      # The segments it lagged behind are untouched, and the one after them starts where they end.
+      assert [%{start_offset: 3}] = segments(caught_up, root_id) -- before
+      assert before -- segments(caught_up, root_id) == []
     end
 
     test "a consumer below the earliest available offset skips retention-expired data", %{store: store} do
@@ -3063,7 +3066,7 @@ defmodule Malachi.BrokerTest do
     test "a failed register command aborts the produce instead of crashing", %{store: store} do
       # a command_fun that fails register_segment (as a Raft timeout would), passing others through
       failing = fn
-        dsrsm, _topic, {:register_segment, _range, _seg, _replicas, _offset} -> {dsrsm, {:error, :ra_down}}
+        dsrsm, _topic, command when elem(command, 0) == :register_segment -> {dsrsm, {:error, :ra_down}}
         dsrsm, topic, command -> DSRSM.command(dsrsm, topic, command)
       end
 
@@ -3483,7 +3486,7 @@ defmodule Malachi.BrokerTest do
 
       {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
       {commands, broker} = Broker.take_journal(broker)
-      assert Enum.any?(commands, &match?({:register_segment, _, _, _, _}, &1))
+      assert Enum.any?(commands, &(elem(&1, 0) == :register_segment))
 
       replayed = broker |> Broker.put_cache(stale, []) |> Broker.replay_journal(commands)
 
@@ -3836,6 +3839,40 @@ defmodule Malachi.BrokerTest do
       assert_received {:format, :batch}
       assert [%{format: :batch, stored_bytes: nil}] = segments(broker, root)
       assert elem(segment_id, 0) == root
+    end
+
+    test "a segment is registered with the process of its primary, when the membership told it", %{store: store} do
+      attributes = %{a: %{ReplicaIdentity.key() => <<1::128>>}, b: %{ReplicaIdentity.key() => <<2::128>>}}
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2)
+
+      {named, {:ok, _}} =
+        broker |> Broker.set_broker_attributes(attributes) |> produce_only(store, "events", [record("a", "k")])
+
+      assert [%{replica_set: [primary | _], opened_by: identity}] = segments(named, root)
+      assert identity == attributes[primary][ReplicaIdentity.key()]
+    end
+
+    test "a control plane not finalized on the wider registration still opens the segment, unnamed", %{store: store} do
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a])
+      apply_command = broker.command_fun
+      test = self()
+
+      older = fn
+        dsrsm, _topic, {:register_segment, _, _, _, _, _, _} ->
+          send(test, :refused)
+          {dsrsm, {:error, {:unsupported_command, {:register_segment, 7}, 18, 17}}}
+
+        dsrsm, topic, command ->
+          apply_command.(dsrsm, topic, command)
+      end
+
+      broker =
+        Broker.set_broker_attributes(%{broker | command_fun: older}, %{a: %{ReplicaIdentity.key() => <<1::128>>}})
+
+      assert {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
+      assert_received :refused
+      assert [segment] = segments(broker, root)
+      refute Map.has_key?(segment, :opened_by)
     end
 
     test "a produce roll seals a batch segment with its stored size beside its logical one", %{store: store} do

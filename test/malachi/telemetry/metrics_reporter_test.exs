@@ -457,6 +457,31 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert rows.() == []
     end
 
+    test "the blocked ranges of every healer add up, and one with nothing to say leaves the count" do
+      forget_stopped_reporters()
+      before = Metrics.blocked_ranges() || 0
+      report = in_process(&Telemetry.blocked_ranges/1)
+      other = in_process(&Telemetry.blocked_ranges/1)
+
+      report.([[:a, :b]])
+      other.([[]])
+      assert Metrics.blocked_ranges() == before + 2
+
+      report.([[:a, :b, :c]])
+      other.([[:d]])
+      assert Metrics.blocked_ranges() == before + 4
+
+      assert Enum.sort(Metrics.blocked_segments() -- [:other]) |> Enum.filter(&(&1 in [:a, :b, :c, :d])) == [
+               :a,
+               :b,
+               :c,
+               :d
+             ]
+
+      report.([nil])
+      assert Metrics.blocked_ranges() == before + 1
+    end
+
     test "what each group is behind replaces the previous report, and the unmeasured ones are counted" do
       topic = unique_topic()
       report = in_process(&Telemetry.consumer_group_lag/2)

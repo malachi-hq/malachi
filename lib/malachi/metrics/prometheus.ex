@@ -18,17 +18,19 @@ defmodule Malachi.Metrics.Prometheus do
   Builds the exposition text (as iodata) from a system snapshot, the topic overview, the storage flush
   histogram (`Malachi.Metrics.storage_flush_histogram/0`) and the retention counters
   (`Malachi.Metrics.retention_snapshot/0`; a node with none when omitted), the machine versions of
-  the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`), and the
-  consumer group lag (`Malachi.Metrics.group_lag_snapshot/0`).
+  the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`), the
+  consumer group lag (`Malachi.Metrics.group_lag_snapshot/0`), and the blocked ranges
+  (`Malachi.Metrics.blocked_ranges/0`, `nil` when no healer here has counted them).
   """
-  @spec export(map(), [map()], map(), map(), [map()], map()) :: iodata()
+  @spec export(map(), [map()], map(), map(), [map()], map(), non_neg_integer() | nil) :: iodata()
   def export(
         system,
         topics,
         flush,
         retention \\ empty_retention(),
         machine_versions \\ [],
-        group_lag \\ %{records: [], unmeasured: 0}
+        group_lag \\ %{records: [], unmeasured: 0},
+        blocked_ranges \\ nil
       ) do
     mem = system.memory
     ops = system.operations
@@ -260,6 +262,7 @@ defmodule Malachi.Metrics.Prometheus do
       topic_metrics(topics),
       retention_metrics(retention),
       group_lag_metrics(group_lag),
+      blocked_ranges_metric(blocked_ranges),
       machine_version_metrics(machine_versions)
     ]
   end
@@ -306,6 +309,17 @@ defmodule Malachi.Metrics.Prometheus do
         [{[], group_lag.unmeasured}]
       )
     ]
+  end
+
+  defp blocked_ranges_metric(blocked_ranges) do
+    metric(
+      "malachi_blocked_ranges",
+      :gauge,
+      "Ranges that refuse writes because too few replicas of their active segment are left to seal it, at the latest " <>
+        "heal pass; reported by the node that heals them, so add the nodes up. No series means this node heals none, " <>
+        "or could not read them, not that none is blocked",
+      if(blocked_ranges == nil, do: [], else: [{[], blocked_ranges}])
+    )
   end
 
   # The retention series. Skips carry `topic`, `reader` and `group`, which `Malachi.Metrics` keeps

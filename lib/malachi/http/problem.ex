@@ -91,7 +91,18 @@ defmodule Malachi.HTTP.Problem do
     "errors.mutations.state_changed" => 409,
     "errors.mutations.audit_unavailable" => 503,
     "errors.policies.bindings_unavailable" => 503,
-    "errors.policies.unavailable" => 503
+    "errors.policies.unavailable" => 503,
+    # The seal of a blocked range (`Malachi.BlockedRanges`).
+    "errors.ranges.not_found" => 404,
+    "errors.ranges.not_blocked" => 409,
+    "errors.ranges.no_survivor" => 409,
+    "errors.ranges.offset_not_accepted" => 409,
+    "errors.ranges.loss_not_accepted" => 409,
+    "errors.ranges.insufficient_replicas" => 409,
+    "errors.ranges.insufficient_domains" => 409,
+    "errors.ranges.seal_interrupted" => 409,
+    "errors.topics.legal_hold" => 409,
+    "errors.cluster.control_plane_unavailable" => 503
   }
 
   @typedoc "A translation key from `types/0`."
@@ -205,6 +216,32 @@ defmodule Malachi.HTTP.Problem do
 
   defp classify({:bindings_unavailable, _reason}), do: {"errors.policies.bindings_unavailable", %{}}
   defp classify(:policies_unavailable), do: {"errors.policies.unavailable", %{}}
+
+  # The seal of a blocked range. `offset_not_accepted` carries the offset that would be.
+  defp classify({:range_not_found, topic, range}),
+    do: {"errors.ranges.not_found", %{"topic" => topic, "range" => range}}
+
+  defp classify(:not_blocked), do: {"errors.ranges.not_blocked", %{}}
+  defp classify(:no_survivor), do: {"errors.ranges.no_survivor", %{}}
+  defp classify({:offset_not_accepted, accept}), do: {"errors.ranges.offset_not_accepted", %{"accept_offset" => accept}}
+
+  defp classify({:loss_not_accepted, %{unknown: unknown, groups_beyond: count}}),
+    do: {"errors.ranges.loss_not_accepted", %{"unknown_loss" => unknown, "groups_beyond" => count}}
+
+  defp classify({:insufficient_replicas, live, needed}),
+    do: {"errors.ranges.insufficient_replicas", %{"live" => live, "needed" => needed}}
+
+  defp classify({:insufficient_domains, covered, needed}),
+    do: {"errors.ranges.insufficient_domains", %{"covered" => covered, "needed" => needed}}
+
+  # Unlike `state_changed`, which says that nothing was applied: here copies are fenced.
+  defp classify({:seal_interrupted, cause}),
+    do: {"errors.ranges.seal_interrupted", %{"cause" => Atom.to_string(cause)}}
+
+  defp classify(:legal_hold), do: {"errors.topics.legal_hold", %{}}
+
+  defp classify({:control_plane_unavailable, reason}),
+    do: {"errors.cluster.control_plane_unavailable", %{"reason" => Atom.to_string(reason)}}
 
   # The mutation contract's own refusals.
   defp classify(:read_only_token), do: {"errors.auth.read_only_token", %{}}

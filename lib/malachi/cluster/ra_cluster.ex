@@ -243,6 +243,33 @@ defmodule Malachi.Cluster.RaCluster do
   end
 
   @doc """
+  The server that leads the cluster, asked of each server of `location` in turn, all within one `timeout`. A server
+  that hangs, or whose cluster has no leader, answers nothing until its share of the wait is over: the time left is
+  divided among the servers left, so one of them never spends what the next ones need.
+  """
+  @spec leader(location(), pos_integer()) :: {:ok, server_id()} | {:error, :no_leader}
+  def leader(location, timeout \\ @default_timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    location |> List.wrap() |> ask_leader(deadline)
+  end
+
+  defp ask_leader([], _deadline), do: {:error, :no_leader}
+
+  defp ask_leader([server_id | rest] = servers, deadline) do
+    case div(deadline - System.monotonic_time(:millisecond), length(servers)) do
+      share when share > 0 ->
+        case :ra.members(server_id, share) do
+          {:ok, _members, {_name, _node} = leader} -> {:ok, leader}
+          _no_answer -> ask_leader(rest, deadline)
+        end
+
+      _spent ->
+        {:error, :no_leader}
+    end
+  end
+
+  @doc """
   Whether this node hosts a member of `server_id`'s cluster, from `ra`'s own local view.
 
   This is the live answer to "do I host this vnode", and it is deliberately **not** read from the

@@ -100,13 +100,15 @@ defmodule Malachi.Cluster.RottedTail do
 
   @doc """
   The releases to ask for: one for each live replica of each segment sealed with lost stretches, at the
-  stretches and end the control plane recorded, sorted.
+  stretches and end the control plane recorded, sorted. A segment an operator sealed while it was blocked is left
+  out: no copy of it is damaged, and its lost stretch starts where every copy ends.
   """
   @spec releases(Metadata.t(), [Metadata.broker()]) :: [work()]
   def releases(%Metadata{} = metadata, live_brokers) do
     live = MapSet.new(live_brokers)
 
     for {segment_id, %{state: :sealed} = segment} <- Enum.sort(metadata.segments),
+        not Metadata.sealed_blocked?(segment),
         (lost = Metadata.lost(segment)) != [],
         replica <- segment.replica_set,
         MapSet.member?(live, replica),

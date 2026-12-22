@@ -40,6 +40,7 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :retention, :pinned],
     [:malachi, :retention, :pin_override],
     [:malachi, :consumer, :group_lag],
+    [:malachi, :heal, :blocked_ranges],
     [:malachi, :backlog, :measured],
     [:malachi, :backlog, :refused],
     [:malachi, :retention, :sweep],
@@ -182,6 +183,10 @@ defmodule Malachi.Telemetry.MetricsReporter do
 
   def handle_event([:malachi, :consumer, :group_lag], _measurements, %{lags: lags, unmeasured: unmeasured}, _config) do
     Metrics.record_group_lag(self(), lags, unmeasured)
+  end
+
+  def handle_event([:malachi, :heal, :blocked_ranges], %{ranges: ranges}, %{segments: segments}, _config) do
+    Metrics.record_blocked_ranges(self(), if(ranges, do: segments))
   end
 
   def handle_event([:malachi, :backlog, :measured], _measurements, %{backlogs: backlogs}, _config) do

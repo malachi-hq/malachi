@@ -99,7 +99,10 @@ defmodule Malachi.Cluster.SealedOverrun do
 
   A segment that is no longer sealed in `metadata` is skipped rather than acted on: retention can drop
   a segment between the probe and this call, and a length that is not recorded is not a length to bring
-  a copy down to. So is one sealed with lost stretches (`Malachi.Metadata.lost/1`).
+  a copy down to. So is one sealed with lost stretches (`Malachi.Metadata.lost/1`), unless an operator sealed it
+  while it was blocked: its one lost stretch is what no surviving copy held, so a copy that returns with records
+  there is cut where the stretch starts (`Malachi.Metadata.readable_end/1`). What it is cut of was given up by that
+  seal, and the offsets already belong to the segment.
   """
   @spec plan(Metadata.t(), [{Metadata.segment_id(), Metadata.broker()}], pos_integer(), nil | {term(), term()}) ::
           [action()]
@@ -124,6 +127,10 @@ defmodule Malachi.Cluster.SealedOverrun do
 
   defp settle({segment_id, replica}, metadata) do
     case Map.get(metadata.segments, segment_id) do
+      # By the mark, never by the number of replicas: a rotted single copy is replicated after its seal too.
+      %{state: :sealed, sealed_blocked: true} = segment ->
+        [{replica, segment_id, segment.start_offset, Metadata.readable_end(segment)}]
+
       # A single copy sealed with lost stretches is the copy its seal measured, damage and all: its end is the
       # recorded one by construction, and it is released by the pass that sealed it
       # (`Malachi.Cluster.RottedTail`), never cut or fenced here.

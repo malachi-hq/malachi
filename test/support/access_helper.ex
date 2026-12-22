@@ -43,16 +43,17 @@ defmodule Malachi.Test.AccessHelper do
   @doc """
   Sends `method` `path` to `endpoint` (`:dashboard` or `:console`) with `token` as a Bearer credential
   (none when `nil`) and an optional JSON `body`. Extra `headers` are a list of pairs.
+  `:timeout` is how long a console request waits for its answer (2 s by default).
   """
   @spec call(:dashboard | :console, String.t(), String.t(), String.t() | nil, keyword()) :: map()
   def call(endpoint, method, path, token, opts \\ []) do
     body = opts |> Keyword.get(:body) |> encode()
     headers = auth_headers(token) ++ body_headers(body) ++ Keyword.get(opts, :headers, [])
-    response = send_to(endpoint, method, path, headers, body)
+    response = send_to(endpoint, method, path, headers, body, Keyword.take(opts, [:timeout]))
     Map.put(response, :json, decode(response))
   end
 
-  defp send_to(:dashboard, method, path, headers, body) do
+  defp send_to(:dashboard, method, path, headers, body, _opts) do
     {:ok, socket} = DashboardHelper.connect()
     :ok = :gen_tcp.send(socket, [HttpClient.encode(method, path, headers), body || ""])
     {:ok, response} = DashboardHelper.recv_framed(socket)
@@ -60,10 +61,10 @@ defmodule Malachi.Test.AccessHelper do
     response
   end
 
-  defp send_to(:console, method, path, headers, body) do
+  defp send_to(:console, method, path, headers, body, opts) do
     {:ok, socket} = HttpClient.connect(Endpoint.port())
     :ok = HttpClient.send_raw(socket, [HttpClient.encode(method, path, headers), body || ""])
-    {:ok, response, _rest} = HttpClient.recv(socket)
+    {:ok, response, _rest} = HttpClient.recv(socket, "", opts)
     :gen_tcp.close(socket)
     response
   end

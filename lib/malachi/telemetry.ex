@@ -156,6 +156,10 @@ defmodule Malachi.Telemetry do
       pairs that have none in this pass, because the node that leads a range they read did not say where it ends
       or the metadata could not be read. Each reporter (one per vnode a node leads) emits it every pass, and empty
       on a tick where it does not lead, so it replaces that reporter's previous one.
+    * `[:malachi, :heal, :blocked_ranges]`. `%{ranges}` / `%{segments}` - a heal pass found that many ranges refusing writes
+      because too few replicas of their active segment are left to seal it; `ranges` is `nil` when the healer has
+      nothing to say (it stopped leading, skipped its pass, or read no segment), and `segments` the ids of those
+      segments. Drives the blocked ranges gauge, and the listing names the segments.
     * `[:malachi, :backlog, :refused]`. `%{count: 1}` / `%{topic}` - an append was answered `backlog_full`.
 
   Reserved for later retention work, not emitted yet, so that the name is chosen once:
@@ -421,6 +425,16 @@ defmodule Malachi.Telemetry do
   def backlog(backlogs) when is_map(backlogs) do
     :telemetry.execute([:malachi, :backlog, :measured], %{topics: map_size(backlogs)}, %{backlogs: backlogs})
   end
+
+  @doc """
+  The active `segments` a heal pass found blocked for lack of replicas (`Malachi.Cluster.BlockedRange`), or `nil` when the
+  healer has nothing to say, which takes its row off the gauge.
+  """
+  @spec blocked_ranges([Malachi.Metadata.segment_id()] | nil) :: :ok
+  def blocked_ranges(nil), do: :telemetry.execute([:malachi, :heal, :blocked_ranges], %{ranges: nil}, %{segments: []})
+
+  def blocked_ranges(segments) when is_list(segments),
+    do: :telemetry.execute([:malachi, :heal, :blocked_ranges], %{ranges: length(segments)}, %{segments: segments})
 
   @doc "An append to `topic` was refused because the topic is over its backlog quota."
   @spec backlog_refused(String.t()) :: :ok

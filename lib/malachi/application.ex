@@ -46,9 +46,11 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Placement
   alias Malachi.Cluster.PolicyMachine
   alias Malachi.Cluster.PolicyServer
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.RebalanceCoordinator
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.ReshardCoordinator
@@ -1408,7 +1410,7 @@ defmodule Malachi.Application do
       replication_factor: replication_factor(),
       # The same floor the broker refuses to open an active segment below (`Malachi.Broker.replica_floor/1`),
       # over the same configured brokers, so a segment opened below it anyway is sealed by the next pass.
-      replica_floor: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes()))),
+      replica_floor: replica_floor(),
       leader?: leader?,
       # What a pass compares its live set with to tell it runs during an outage, when it logs what it did.
       expected_brokers: fn -> live_replication_refs(for n <- configured_nodes(), do: {Malachi.LogMembership, n}) end,
@@ -1457,7 +1459,8 @@ defmodule Malachi.Application do
         name: Malachi.LogMembership,
         self_ref: {Malachi.LogMembership, node()},
         peers: membership_seeds(nodes),
-        attributes: membership_attributes(),
+        # read at every start of the server: the replication server may have restarted since
+        attributes: &membership_attributes/0,
         # adopt a gossiped ring change locally: point consumer-group routing at the new topology
         on_topology: &adopt_ring_topology/1
       ] ++ initial_topology_opt(topology) ++ incarnation_opts(dir)
@@ -1557,7 +1560,7 @@ defmodule Malachi.Application do
 
   @doc """
   This node's gossiped membership attributes: the operator's `MALACHI_LOG_ATTRIBUTES` with the capability
-  set this build advertises merged in.
+  set this build advertises and the identity of its replication server (`Malachi.Cluster.ReplicaIdentity`) merged in.
 
   The seed the membership server starts with. `Malachi.Cluster.Membership.set_attributes/2` replaces the
   whole map, so attributes set without the capabilities would erase them and every cluster flag would
@@ -1566,7 +1569,12 @@ defmodule Malachi.Application do
   """
   @spec membership_attributes() :: map()
   def membership_attributes do
-    attributes = Capabilities.attributes(parse_attributes(Application.get_env(:malachi, :log_attributes)))
+    attributes =
+      :malachi
+      |> Application.get_env(:log_attributes)
+      |> parse_attributes()
+      |> Capabilities.attributes()
+      |> Map.merge(ReplicaIdentity.announced(Malachi.LogReplication))
 
     case advertised_address() do
       {:ok, address} -> Advertised.put(attributes, address)
@@ -1836,6 +1844,24 @@ defmodule Malachi.Application do
     end
   end
 
+  @doc """
+  The vnode that owns `topic` by the topology of record, and where to reach it
+  (`Malachi.Cluster.ReplicatedDSRSM.topic_vnode/2`). `{:error, :no_topology}` in the data-plane sharding measurement
+  mode, which has no control plane to ask.
+  """
+  @spec topic_vnode(String.t()) :: {:ok, {atom(), RaCluster.location()}} | {:error, term()}
+  def topic_vnode(topic) do
+    case Application.get_env(:malachi, :log_cluster) do
+      nil ->
+        {:error, :no_topology}
+
+      cluster ->
+        clustered(cluster, configured_nodes(), fn read_topology, _timeout ->
+          with {:ok, topology} <- read_topology.(), do: ReplicatedDSRSM.topic_vnode(topology, topic)
+        end)
+    end
+  end
+
   defp local_topic_binding(topic) do
     shard = DataPlaneRouter.shard_for(topic)
     {:ok, shard |> BrokerServer.metadata() |> Malachi.Metadata.binding(topic)}
@@ -1982,6 +2008,7 @@ defmodule Malachi.Application do
            [
              name: Malachi.LogReplication,
              directory: log_data_dir(),
+             announce: &ReplicaIdentity.announce(Malachi.LogReplication, &1, Malachi.LogMembership),
              # Group commit under replication (NorthGuard: fsync on every replica coalesced by
              # time/count/size before the produce ack). Its own knob, default off: it pays under many
              # producers per range on fsync-bound disks and costs reply latency otherwise, so it is an
@@ -2678,11 +2705,34 @@ defmodule Malachi.Application do
       brokers: broker_refs(nodes),
       replication_factor: replication_factor(),
       live_brokers: &live_brokers/0,
+      broker_attributes: &broker_attributes/0
+    ] ++ placement_settings()
+  end
+
+  defp placement_settings do
+    [
       spread_by: Application.get_env(:malachi, :log_spread_by),
-      broker_attributes: &broker_attributes/0,
       min_domains: Application.get_env(:malachi, :log_min_domains),
       placement_policy: Application.get_env(:malachi, :log_placement_policy, :soft)
     ]
+  end
+
+  @doc """
+  Whether a segment of a topic bound to the storage policy `policy_name` can be placed on the `live` brokers, judged as
+  the broker does when it opens one: `{:error, {:insufficient_domains, covered, required}}` under a hard placement
+  policy they do not satisfy. Asks the membership for the brokers' attributes only when there is something to enforce.
+  """
+  @spec check_placement([{module(), node()}], Metadata.policy_name() | nil) :: :ok | {:error, term()}
+  def check_placement(live, policy_name) do
+    settings = Map.new(placement_settings())
+
+    if settings.min_domains == nil or settings.placement_policy == :soft do
+      :ok
+    else
+      settings = Map.put(settings, :broker_attributes, broker_attributes())
+      opts = policy_name |> PolicyStore.get() |> Placement.segment_opts(settings)
+      with {:ok, _replica_set} <- Placement.place(:next_segment, live, replication_factor(), opts), do: :ok
+    end
   end
 
   @doc "The ReplicationServer references (one per node) that segment replicas are placed across."
@@ -2697,8 +2747,12 @@ defmodule Malachi.Application do
   @spec live_replication_refs([{term(), node()}]) :: [{module(), node()}]
   def live_replication_refs(members), do: for({_name, node} <- members, do: {Malachi.LogReplication, node})
 
-  # The currently-alive broker set, derived from SWIM membership (fed to the broker + healer).
-  defp live_brokers do
+  @doc """
+  The currently alive broker set, derived from SWIM membership: what the broker places on, the healer judges by and
+  `Malachi.BlockedRanges` checks before it seals. Exits when the membership does not answer.
+  """
+  @spec live_brokers() :: [{module(), node()}]
+  def live_brokers do
     Malachi.LogMembership |> MembershipServer.alive_members() |> live_replication_refs()
   end
 
@@ -2714,6 +2768,13 @@ defmodule Malachi.Application do
   def broker_attributes_for(members, attributes_of) do
     Map.new(members, fn {_name, node} = member -> {{Malachi.LogReplication, node}, attributes_of.(member)} end)
   end
+
+  @doc """
+  The fewest live brokers this cluster opens an active segment on (`Malachi.Cluster.ReplicaTracker.replica_floor/2` over
+  the configured nodes), or `nil` when it has no floor.
+  """
+  @spec replica_floor() :: pos_integer() | nil
+  def replica_floor, do: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes())))
 
   defp replication_factor, do: Application.get_env(:malachi, :log_replication_factor, 3)
 

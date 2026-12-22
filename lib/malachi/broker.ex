@@ -38,9 +38,10 @@ defmodule Malachi.Broker do
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.Placement
-  alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Keyspace
@@ -54,6 +55,9 @@ defmodule Malachi.Broker do
   # 64 MiB: the active segment asks to roll once it reaches this many encoded bytes (soft threshold,
   # checked at produce-batch boundaries, see `tally_bytes/3`).
   @default_segment_max_bytes 64 * 1024 * 1024
+
+  # How many registrations one produce may try for a range whose opening other frontends keep winning.
+  @open_attempts 3
 
   @typedoc "The broker's view of the open (unsealed) segment of a range."
   @type active_segment :: %{
@@ -1824,6 +1828,7 @@ defmodule Malachi.Broker do
           Metadata.command()
           | {:created, Metadata.command(), Metadata.range_id()}
           | {:retired, Metadata.topic_name(), root_seq :: non_neg_integer()}
+          | {:learned, Metadata.topic_name(), [Metadata.segment_meta()]}
 
   @doc """
   Turns the command journal on, so `take_journal/1` can report what this broker applied locally.
@@ -1882,6 +1887,7 @@ defmodule Malachi.Broker do
 
   defp entry_topic({:created, command, _root_id}), do: Metadata.command_target_topic(command)
   defp entry_topic({:retired, topic, _root_seq}), do: topic
+  defp entry_topic({:learned, topic, _segments}), do: topic
   defp entry_topic(command), do: Metadata.command_target_topic(command)
 
   # `commit_offset` merges per range in the machine, last write winning, which is correct for the Raft log,
@@ -1912,6 +1918,7 @@ defmodule Malachi.Broker do
     do: {Metadata.follow_create(metadata, command, root_id, System.system_time(:millisecond)), :ok}
 
   defp replay_apply(metadata, {:retired, topic, root_seq}), do: {Metadata.follow_retire(metadata, topic, root_seq), :ok}
+  defp replay_apply(metadata, {:learned, _topic, segments}), do: {Metadata.learn_segments(metadata, segments), :ok}
 
   # A replayed registration stamps this node's clock as its `opened_at`, as the cache did when it first
   # applied it (`Malachi.Cluster.ReplicatedMetadata`); the next re-seed installs the replicated value.
@@ -2609,7 +2616,9 @@ defmodule Malachi.Broker do
   # Registers a new segment for `range_id` starting at `start_offset`, choosing its replica set
   # via the placement policy. The id `{range_id, seq}` is globally unique (range ids are) and the
   # per-range `seq` counter persists across seals, so a sealed segment's id is never reused.
-  defp open_segment(broker, range_id, start_offset) do
+  #
+  # `attempts` bounds how many times a lost race is tried again (`after_lost_race/5`), each one a control-plane command.
+  defp open_segment(broker, range_id, start_offset, attempts \\ @open_attempts) do
     seq = Map.get(broker.segment_seq, range_id, 0)
     segment_id = {range_id, seq}
 
@@ -2620,9 +2629,36 @@ defmodule Malachi.Broker do
     with {:ok, replica_set} <-
            Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)),
          :ok <- check_replica_floor(broker, replica_set) do
-      register_segment(broker, range_id, segment_id, replica_set, start_offset, seq)
+      case register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
+        {:behind, broker, reason, segments} -> after_lost_race(broker, range_id, segments, reason, attempts - 1)
+        answer -> answer
+      end
     end
   end
+
+  # Another frontend registered first: by id (`:segment_exists`), by offset (`:segment_overlap`, this frontend derived a
+  # start below where the range already ends, typically because a failover sealed the previous segment elsewhere), or
+  # because the range already has a write head (`:active_segment_exists`, the rival's segment is the one to write to).
+  # All three say this view was stale, and the refusal brought what it lacked. A segment the range has open is adopted.
+  # With every one of them sealed, the range waits for its next segment, which this frontend opens where they end.
+  defp after_lost_race(broker, range_id, segments, reason, attempts) do
+    case adopt_active_segment(broker, range_id) do
+      {:ok, broker, _segment} ->
+        {:ok, broker}
+
+      :none when attempts > 0 ->
+        broker = Enum.reduce(segments, broker, &count_past(&2, range_id, &1))
+        open_segment(broker, range_id, next_offset(broker, range_id), attempts)
+
+      :none ->
+        {:error, reason}
+    end
+  end
+
+  defp count_past(broker, range_id, %{state: :sealed, id: {_range, seq}, start_offset: start_offset, length: length}),
+    do: seed(broker, range_id, start_offset + length, seq + 1)
+
+  defp count_past(broker, _range_id, _open), do: broker
 
   defp check_replica_floor(broker, replica_set) do
     if below_replica_floor?(broker, replica_set) do
@@ -2636,9 +2672,11 @@ defmodule Malachi.Broker do
   defp register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
     # The register command can fail when the metadata is Raft-backed (e.g. an ra timeout); surface
     # it so the produce aborts cleanly instead of crashing. The cache/seq are advanced only on :ok.
-    command = Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format)
+    format = broker.segment_format
+    named = register_command(broker, range_id, segment_id, replica_set, start_offset)
+    plain = Metadata.register_command(range_id, segment_id, replica_set, start_offset, format)
 
-    case apply_metadata(broker, command) do
+    case apply_registration(broker, named, plain) do
       {applied, :ok} ->
         active = %{
           id: segment_id,
@@ -2656,20 +2694,11 @@ defmodule Malachi.Broker do
 
         {:ok, broker}
 
-      {applied, {:error, reason}} when reason in [:segment_exists, :segment_overlap, :active_segment_exists] ->
-        # Lost the registration race to another frontend: by id (`:segment_exists`), by offset
-        # (`:segment_overlap`, this frontend derived a start below where the range already ends,
-        # typically because a failover sealed the previous segment elsewhere), or because the range
-        # already has a write head (`:active_segment_exists`, the rival registered first and its
-        # segment is the one to write to). All three say the same thing, this view is stale, and all
-        # three have the same remedy. The returned metadata may already carry the winner's segment:
-        # adopt it and carry on; when it is still stale, surface the error and let the next produce
-        # adopt after the periodic metadata refresh.
-        case adopt_active_segment(applied, range_id) do
-          {:ok, broker, _segment} -> {:ok, broker}
-          :none -> {:error, reason}
-        end
+      {applied, {:error, {:range_ahead, reason, segments}}} ->
+        {:behind, applied, reason, segments}
 
+      # A control plane not finalized on version 18 refuses a lost race with the bare reason: the produce fails, and
+      # one after the periodic metadata refresh adopts the winner's segment.
       {_applied, {:error, reason}} ->
         {:error, reason}
 
@@ -2677,6 +2706,22 @@ defmodule Malachi.Broker do
         {:error, {:unexpected_register_reply, other}}
     end
   end
+
+  # Naming the primary's process takes a wider command, which a control plane not finalized on its version refuses with
+  # the state unchanged. The segment is then registered without it: a rolling upgrade must not stop a range from
+  # opening one, and it loses a proof (`Malachi.Cluster.ReplicaIdentity`) and what the winner of a race did.
+  defp apply_registration(broker, named, plain) do
+    {applied, reply} = apply_metadata(broker, named)
+    if MachineVersion.refusal?(reply), do: apply_metadata(applied, plain), else: {applied, reply}
+  end
+
+  defp register_command(broker, range_id, segment_id, replica_set, start_offset) do
+    opened_by = opened_by(broker, replica_set)
+    Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format, opened_by)
+  end
+
+  defp opened_by(broker, [primary | _followers]),
+    do: broker.broker_attributes |> Map.get(primary, %{}) |> ReplicaIdentity.of()
 
   # Reserves `count` offsets for a batch. Optimistic on the plan path (`produce_plan/3` needs a first
   # offset for the next group before the primary has answered); on the executing path the primary's
@@ -2844,6 +2889,10 @@ defmodule Malachi.Broker do
     [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
   end
 
+  # What a refused registration put in the cache is what the log has, not the segment asked for.
+  defp journal_put(journal, command, {:error, {:range_ahead, _reason, segments}}, _applied, _previous),
+    do: [{:learned, Metadata.command_target_topic(command), segments} | journal]
+
   defp journal_put(journal, command, _reply, _applied, _previous), do: [command | journal]
 
   # Query routing: a range/segment id embeds its topic, which is how a read is dispatched to the owning
@@ -2856,20 +2905,9 @@ defmodule Malachi.Broker do
   defp topic_of_segment(segment_id), do: topic_of_range(elem(segment_id, 0))
 
   # Placement options for a new segment of `range_id`: spread it over the effective attribute
-  # (`Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
+  # (`Malachi.Cluster.Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
   # (plain rendezvous ranking), plus the failure-domain guarantee when one is configured.
-  defp place_opts(broker, range_id) do
-    spread_opts =
-      broker
-      |> topic_policy(range_id)
-      |> Policy.spread_key(broker.spread_by)
-      |> Placement.spread_opts(broker.broker_attributes)
-
-    case broker.min_domains do
-      nil -> spread_opts
-      min -> spread_opts ++ [min_domains: min, policy: broker.placement_policy]
-    end
-  end
+  defp place_opts(broker, range_id), do: broker |> topic_policy(range_id) |> Placement.segment_opts(broker)
 
   # The storage policy `range_id`'s topic is bound to, or `nil`. Its `spread_by`, when the policy sets that
   # key (an explicit nil opts the topic out of spreading), overrides the broker's global `spread_by`.

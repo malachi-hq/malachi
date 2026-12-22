@@ -708,7 +708,7 @@ defmodule Malachi.BrokerServerTest do
       # The seal records, but the successor cannot be registered.
       failing = fn dsrsm, topic, command ->
         case command do
-          {:register_segment, _range, _id, _set, _offset} -> {dsrsm, {:error, :ra_timeout}}
+          _register when elem(command, 0) == :register_segment -> {dsrsm, {:error, :ra_timeout}}
           _other -> DSRSM.command(dsrsm, topic, command)
         end
       end

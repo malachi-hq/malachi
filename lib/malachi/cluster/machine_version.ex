@@ -53,8 +53,11 @@ defmodule Malachi.Cluster.MachineVersion do
   `backlog_max_bytes`) and `Malachi.Metadata` the delete that retires a topic's ids (`{:retire_topic, topic}`
   and `{:raise_floors, range_seq, group_epoch}`), and version 15 is where `Malachi.Metadata` introduced the
   seal that declares the offsets a single copy lost (`{:seal_segment, id, length, logical, stored, at, lost}`),
-  and version 16 is where `Malachi.Auth.UserRegistry` introduced the API tokens
-  (`{:put_api_token, owner, name, hash, ttl_ms}` and `{:revoke_api_token, owner, name}`), so each time the
+  version 16 is where `Malachi.Auth.UserRegistry` introduced the API tokens
+  (`{:put_api_token, owner, name, hash, ttl_ms}` and `{:revoke_api_token, owner, name}`), version 17 is where
+  the compare-and-set forms of the policy commands and of the binding came in, and version 18 is where
+  `Malachi.Metadata` introduced the seal of a blocked segment (`:seal_blocked_segment`) and the registration that
+  names the primary's process (`:register_segment` with an `:opened_by`), so each time the
   others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
@@ -136,7 +139,11 @@ defmodule Malachi.Cluster.MachineVersion do
   # `{:define_policy, name, policy, expected}` and `{:delete_policy, name, expected}` in
   # `Malachi.Cluster.PolicyRegistry`, and `{:bind_topic_policy, topic, name, expected}` in `Malachi.Metadata`.
   # A wider tuple is a new command, so each takes the next version, and an older member refuses it.
-  @code_version 17
+  # 18 introduces the seal an operator orders for a blocked segment in `Malachi.Metadata`: `{:seal_blocked_segment,
+  # id, expected_set, head, accept_offset, next_offset, sizes, at}`, and the topic export format that carries its mark.
+  # And `{:register_segment, range, id, set, start_offset, format, opened_by}`, which names the process of the primary
+  # the segment was opened with, and whose refusal brings the segments the caller missed.
+  @code_version 18
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}

@@ -132,6 +132,13 @@ defmodule Malachi.Console.ReadsTest do
       health = Reads.copy_health()
       assert health.failed == [:seg]
       assert health.damaged in [[:other], :not_scrubbed]
+
+      # what a healer here could not seal, for the blocked ranges listing
+      {:ok, healer} = Agent.start_link(fn -> :ok end)
+      Agent.get(healer, fn _state -> Malachi.Telemetry.blocked_ranges([:stuck]) end)
+      assert :stuck in Reads.copy_health().blocked
+      Agent.get(healer, fn _state -> Malachi.Telemetry.blocked_ranges(nil) end)
+      refute :stuck in Reads.copy_health().blocked
     end
 
     test "the copies of a topic produced on this node are asked of its replication server, and none failed" do

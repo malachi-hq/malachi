@@ -153,7 +153,8 @@ defmodule Malachi.Console.AccessMatrixTest do
   @mutation_routes [
     "/api/v1/policies/matrix_absent/define",
     "/api/v1/policies/matrix_absent/delete",
-    "/api/v1/topics/matrix_absent/policy/bind"
+    "/api/v1/topics/matrix_absent/policy/bind",
+    "/api/v1/topics/matrix_absent/ranges/matrix_absent/seal"
   ]
 
   test "every /api/v1 row that is not a GET is a mutation declared with its dry run, and only those listed here" do

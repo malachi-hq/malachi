@@ -31,6 +31,7 @@ defmodule Malachi.Cluster.Placement do
   what keeps this layer pure and pins down the contract that membership will have to satisfy.
   """
 
+  alias Malachi.Cluster.Policy
   alias Malachi.Metadata
 
   @typedoc "The target replica count, clamped to the number of available brokers."
@@ -141,6 +142,35 @@ defmodule Malachi.Cluster.Placement do
   @spec spread_opts(String.t() | nil, %{Metadata.broker() => map()}) :: keyword()
   def spread_opts(nil, _attributes), do: []
   def spread_opts(key, attributes), do: [spread: {key, attributes}]
+
+  @doc """
+  The options `place/4` opens a segment of a topic with: the attribute its storage policy (`nil` when it has none)
+  spreads over, and the failure domains `settings` ask for.
+
+  ## Examples
+
+      iex> settings = %{spread_by: "rack", broker_attributes: %{}, min_domains: 2, placement_policy: :hard}
+      iex> Malachi.Cluster.Placement.segment_opts(nil, settings)
+      [spread: {"rack", %{}}, min_domains: 2, policy: :hard]
+      iex> Malachi.Cluster.Placement.segment_opts(%{spread_by: nil}, %{settings | min_domains: nil})
+      []
+
+  """
+  @spec segment_opts(Policy.t() | nil, %{
+          :spread_by => String.t() | nil,
+          :broker_attributes => %{Metadata.broker() => map()},
+          :min_domains => pos_integer() | nil,
+          :placement_policy => :soft | :hard,
+          optional(atom()) => term()
+        }) :: keyword()
+  def segment_opts(topic_policy, settings) do
+    spread = topic_policy |> Policy.spread_key(settings.spread_by) |> spread_opts(settings.broker_attributes)
+
+    case settings.min_domains do
+      nil -> spread
+      min -> spread ++ [min_domains: min, policy: settings.placement_policy]
+    end
+  end
 
   @doc """
   Places a **whole set** of `items` across `available_brokers` with **best-effort load balancing** (A2:

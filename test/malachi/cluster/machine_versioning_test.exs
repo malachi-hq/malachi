@@ -70,10 +70,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # where `Malachi.Cluster.Policy` introduced `retention.max_records`, 13 where `Malachi.Metadata`
         # introduced the arc a vnode cedes in a split, 14 where `Malachi.Cluster.Policy` introduced the
         # consumer group fields, 15 where `Malachi.Metadata` introduced the seal that declares lost offsets,
-        # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, and 17 where the policy store and
-        # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands; each time the others moved
-        # with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 17
+        # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, 17 where the policy store and
+        # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands, and 18 where
+        # `Malachi.Metadata` introduced the seal of a blocked segment; each time the others moved with it, paying
+        # nothing but a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 18
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -168,6 +169,14 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     export = Metadata.export_topic(state, "events")
     assert export.export_format == 9
 
+    # the process a segment was opened with stays behind: an older member would keep what this one forgets
+    named = Metadata.register_command(root, {root, 0}, [:a], 1, :record, <<1::128>>)
+    {named_state, :ok} = Metadata.apply(state, named, 1)
+    named_export = Metadata.export_topic(named_state, "events")
+    assert named_export.export_format == 9
+    assert %{state: :active} = segment = named_export.segments[{root, 0}]
+    refute Map.has_key?(segment, :opened_by)
+
     # a batch segment is what format 10 adds
     {batch_state, :ok} = Metadata.apply(state, Metadata.register_command(root, {root, 0}, [:a], 1, :batch), 1)
     assert Metadata.export_topic(batch_state, "events").export_format == 10
@@ -176,11 +185,15 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     {held_state, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "r", actor: "admin"}}, 1)
     assert Metadata.export_topic(held_state, "events").export_format == 11
 
-    # a segment sealed with lost offsets is what the current format, 15, adds
-    assert Metadata.export_topic(sealed_with_losses(held_state, root), "events").export_format ==
-             Metadata.export_format()
+    # a segment sealed with lost offsets is what format 15 adds
+    assert Metadata.export_topic(sealed_with_losses(held_state, root), "events").export_format == 15
 
-    assert Metadata.export_format() == 15
+    # the mark of a segment an operator sealed while it was blocked is what the current format, 18, adds
+    {blocked, :ok} = Metadata.apply(state, {:register_segment, root, {root, 0}, [:a, :b, :c], 1}, 1)
+    seal = {:seal_blocked_segment, {root, 0}, [:a, :b, :c], :b, 5, 9, 1, 1}
+    {blocked, :ok} = Metadata.apply(blocked, seal, 1)
+    assert Metadata.export_topic(blocked, "events").export_format == Metadata.export_format()
+    assert Metadata.export_format() == 18
 
     assert {_without, ^export} = Metadata.extract_topic(state, "events")
 

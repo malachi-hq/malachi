@@ -26,6 +26,9 @@ defmodule Malachi.Cluster.FailoverTest do
     {metadata, segment_id}
   end
 
+  # The head move compares against the set the plan was made on.
+  defp seen(metadata, segment_id), do: Metadata.get_segment(metadata, segment_id).replica_set
+
   # The probe result the coordinator gathers: per segment, what each live replica durably holds.
   defp probes(segment_id, ends), do: %{segment_id => ends}
 
@@ -58,7 +61,7 @@ defmodule Malachi.Cluster.FailoverTest do
 
       assert Failover.plan(metadata, [:b, :c], probes(segment_id, %{b: {7, 700}}), @now) == [
                {:seal_segment, segment_id, 7, 700, @now},
-               {:set_segment_replicas, segment_id, [:b, :a]}
+               {:set_segment_replicas, segment_id, [:b, :a], seen(metadata, segment_id)}
              ]
     end
 
@@ -70,7 +73,7 @@ defmodule Malachi.Cluster.FailoverTest do
 
       assert Failover.plan(metadata, [:a, :c], probes(segment_id, %{a: {4, 400}}), @now) == [
                {:seal_segment, segment_id, 4, 400, @now},
-               {:set_segment_replicas, segment_id, [:a, :b]}
+               {:set_segment_replicas, segment_id, [:a, :b], seen(metadata, segment_id)}
              ]
     end
 
@@ -85,7 +88,7 @@ defmodule Malachi.Cluster.FailoverTest do
 
       assert Failover.plan(metadata, [:c, :d], probes(segment_id, %{c: {5, 500}, d: {6, 600}}), @now) == [
                {:seal_segment, segment_id, 6, 600, @now},
-               {:set_segment_replicas, segment_id, [:d, :a, :b, :c]}
+               {:set_segment_replicas, segment_id, [:d, :a, :b, :c], seen(metadata, segment_id)}
              ]
     end
 
@@ -100,7 +103,7 @@ defmodule Malachi.Cluster.FailoverTest do
       # :b is live and holds the same records, so it is the one reads should route to.
       {metadata, segment_id} = segment([:a, :b, :c], false)
 
-      assert [{:seal_segment, ^segment_id, 5, 500, @now}, {:set_segment_replicas, ^segment_id, [:b | _]}] =
+      assert [{:seal_segment, ^segment_id, 5, 500, @now}, {:set_segment_replicas, ^segment_id, [:b | _], _seen}] =
                Failover.plan(metadata, [:b], probes(segment_id, %{b: {5, 500}, c: {5, 500}}), @now)
     end
 
@@ -128,7 +131,7 @@ defmodule Malachi.Cluster.FailoverTest do
 
       assert Failover.plan(metadata, live, probes(segment_id, %{a: {9, 900}}), @now, @none, @floor) == [
                {:seal_segment, segment_id, 9, 900, @now},
-               {:set_segment_replicas, segment_id, [:a]}
+               {:set_segment_replicas, segment_id, [:a], seen(metadata, segment_id)}
              ]
     end
 
@@ -262,7 +265,7 @@ defmodule Malachi.Cluster.FailoverTest do
       assert Failover.plan(metadata, [:a, :b, :c], probes(segment_id, %{b: {2, 200}, c: {5, 500}}), @now, failed) ==
                [
                  {:seal_segment, segment_id, 5, 500, @now},
-                 {:set_segment_replicas, segment_id, [:c, :a, :b]}
+                 {:set_segment_replicas, segment_id, [:c, :a, :b], seen(metadata, segment_id)}
                ]
     end
 
@@ -270,7 +273,7 @@ defmodule Malachi.Cluster.FailoverTest do
       {metadata, segment_id} = segment([:a, :b, :c], false)
       failed = MapSet.new([{segment_id, :c}])
 
-      assert [{:seal_segment, ^segment_id, 4, 400, @now}, {:set_segment_replicas, ^segment_id, [head | _]}] =
+      assert [{:seal_segment, ^segment_id, 4, 400, @now}, {:set_segment_replicas, ^segment_id, [head | _], _seen}] =
                Failover.plan(metadata, [:a, :b, :c], probes(segment_id, %{a: {4, 400}, b: {4, 400}}), @now, failed)
 
       assert head in [:a, :b]
@@ -285,7 +288,7 @@ defmodule Malachi.Cluster.FailoverTest do
       assert Failover.plan(metadata, [:a, :b, :c], probes(segment_id, ends), @now, MapSet.new([{segment_id, :a}])) ==
                [
                  {:seal_segment, segment_id, 5, 500, @now},
-                 {:set_segment_replicas, segment_id, [:c, :a, :b]}
+                 {:set_segment_replicas, segment_id, [:c, :a, :b], seen(metadata, segment_id)}
                ]
 
       # With two copies failed only one answer is left, which is no majority, however far it reaches.
@@ -299,7 +302,7 @@ defmodule Malachi.Cluster.FailoverTest do
 
       assert Failover.plan(rf2, [:a, :b], probes(rf2_id, %{b: {3, 300}}), @now, MapSet.new([{rf2_id, :a}])) == [
                {:seal_segment, rf2_id, 3, 300, @now},
-               {:set_segment_replicas, rf2_id, [:b, :a]}
+               {:set_segment_replicas, rf2_id, [:b, :a], seen(rf2, rf2_id)}
              ]
     end
 
@@ -341,7 +344,7 @@ defmodule Malachi.Cluster.FailoverTest do
       assert Failover.plan(metadata, [:b, :c], probes(segment_id, ends), @now) ==
                [
                  {:seal_segment, segment_id, 5, 500, @now},
-                 {:set_segment_replicas, segment_id, [:c, :a, :b]}
+                 {:set_segment_replicas, segment_id, [:c, :a, :b], seen(metadata, segment_id)}
                ]
     end
 
@@ -395,7 +398,7 @@ defmodule Malachi.Cluster.FailoverTest do
       {metadata, segment_id} = segment([:a, :b, :c], false)
       ends = %{b: {2, 200}, c: {5, 500}}
 
-      assert [{:seal_segment, ^segment_id, 5, 500, @now}, {:set_segment_replicas, ^segment_id, [:c | _]}] =
+      assert [{:seal_segment, ^segment_id, 5, 500, @now}, {:set_segment_replicas, ^segment_id, [:c | _], _seen}] =
                Failover.plan(metadata, [:b, :c, :d], probes(segment_id, ends), @now)
     end
 
@@ -405,7 +408,7 @@ defmodule Malachi.Cluster.FailoverTest do
       {metadata, segment_id} = segment([:a, :b, :c], false)
       ends = %{b: {0, 0}, c: {0, 0}}
 
-      assert [{:seal_segment, ^segment_id, 0, 0, @now}, {:set_segment_replicas, ^segment_id, _set}] =
+      assert [{:seal_segment, ^segment_id, 0, 0, @now}, {:set_segment_replicas, ^segment_id, _set, _seen}] =
                Failover.plan(metadata, [:b, :c], probes(segment_id, ends), @now)
     end
 
@@ -417,6 +420,39 @@ defmodule Malachi.Cluster.FailoverTest do
     test "sealed segments are left to self-healing" do
       {metadata, segment_id} = segment([:a, :b, :c], true)
       assert Failover.plan(metadata, [:b, :c], probes(segment_id, %{b: {1, 100}, c: {1, 100}}), @now) == []
+    end
+  end
+
+  describe "plan/7 with a copy already fenced" do
+    test "seals the segments it is told are closed, though no rule names them, under the same quorum" do
+      {metadata, segment_id} = segment([:a, :b, :c], false)
+      ends = %{b: {4, 400}, c: {5, 500}}
+      plan = &Failover.plan(metadata, [:a, :b, :c], probes(segment_id, &1), @now, MapSet.new(), nil, &2)
+
+      assert plan.(ends, []) == []
+
+      assert plan.(ends, [segment_id]) == [
+               {:seal_segment, segment_id, 5, 500, @now},
+               {:set_segment_replicas, segment_id, [:c, :a, :b], [:a, :b, :c]}
+             ]
+
+      assert plan.(%{c: {5, 500}}, [segment_id]) == []
+    end
+
+    test "a segment that is both a candidate and closed is sealed once" do
+      {metadata, segment_id} = segment([:a, :b, :c], false)
+      ends = %{b: {5, 500}, c: {5, 500}}
+      commands = Failover.plan(metadata, [:b, :c], probes(segment_id, ends), @now, MapSet.new(), nil, [segment_id])
+      assert [{:seal_segment, _, _, _, _}, {:set_segment_replicas, _, _, _}] = commands
+    end
+
+    test "the head move is refused once another writer moved the set" do
+      {metadata, segment_id} = segment([:a, :b, :c], false)
+      ends = %{b: {5, 500}, c: {5, 500}}
+      [seal, move] = Failover.plan(metadata, [:b, :c], probes(segment_id, ends), @now)
+      {metadata, :ok} = Metadata.apply(metadata, seal)
+      {metadata, :ok} = Metadata.apply(metadata, {:set_segment_replicas, segment_id, [:c, :b, :d]})
+      assert {^metadata, {:error, :replica_set_changed}} = Metadata.apply(metadata, move)
     end
   end
 end

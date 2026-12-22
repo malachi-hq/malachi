@@ -139,8 +139,16 @@ defmodule Malachi.Console.Reads do
   its own bound rather than adding to the other's. A list that could not be read this time is `:unknown`
   even when an older one is kept: a copy that failed after that older list was taken must not show as
   healthy.
+
+  `blocked` is the segments the last pass of the healers on this node could not seal for lack of answers
+  (`Malachi.Metrics.blocked_segments/0`), for the blocked ranges listing. A node of a release from before the listing
+  answers without it.
   """
-  @spec copy_health() :: %{failed: [term()] | :unknown, damaged: [term()] | :unknown | :not_scrubbed}
+  @spec copy_health() :: %{
+          failed: [term()] | :unknown,
+          damaged: [term()] | :unknown | :not_scrubbed,
+          blocked: [term()]
+        }
   def copy_health do
     failed = Task.async(fn -> Samples.failed() end)
     damaged = Samples.damaged()
@@ -158,8 +166,23 @@ defmodule Malachi.Console.Reads do
           {:ok, %{value: damaged, stale: false}} -> damaged
           :none -> :not_scrubbed
           _stale_or_unavailable -> :unknown
-        end
+        end,
+      blocked: Metrics.blocked_segments()
     }
+  end
+
+  @doc """
+  Where this node's copies of blocked segments end, by segment id, for the blocked ranges listing
+  (`Malachi.Console.Samples.replica_ends/1`). `copies` names each replication server of this node with the segments
+  it is asked about. A sample that could not be taken now exits, which the fan-out counts as a node that did not
+  answer: an operator decides what to give up on these numbers, so an older one is not offered as current.
+  """
+  @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: %{optional(term()) => term()}
+  def replica_ends(copies) do
+    case Samples.replica_ends(copies) do
+      {:ok, %{value: evidence, stale: false}} -> evidence
+      _stale_or_unavailable -> exit(:replica_ends_unavailable)
+    end
   end
 
   # The node-wide coordinator's name, and the prefix of each vnode's (`Malachi.Consumer.CoordinatorRouter`).

@@ -10,6 +10,7 @@ defmodule Malachi.Cluster.TopicBindingTest do
   alias Malachi.BrokerServer
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.RingTopology
   alias Malachi.DataPlaneRouter
@@ -204,6 +205,51 @@ defmodule Malachi.Cluster.TopicBindingTest do
 
     test "a ring store that cannot be read refuses the read" do
       assert {:error, {:topology_unavailable, _reason}} = App.topic_binding("t")
+    end
+  end
+
+  describe "ReplicatedDSRSM.topic_vnode/2 and Application.topic_vnode/1" do
+    test "name the vnode the ring routes a topic to, and a leader is found there" do
+      {_state, topology, a, b} = start_vnodes()
+
+      for vnode <- [a, b] do
+        topic = topic_on(topology.ring, vnode, "routed")
+        assert {:ok, {^vnode, location}} = ReplicatedDSRSM.topic_vnode(topology, topic)
+        assert RaCluster.leader(location, @timeout) == {:ok, {vnode, node()}}
+      end
+    end
+
+    test "refuse a pending split and a missing topology" do
+      {_state, topology, _a, _b} = start_vnodes()
+      splitting = %{topology | pending: %{new_vnode: :new, token: 1, nodes: [node()]}}
+      assert ReplicatedDSRSM.topic_vnode(splitting, "t") == {:error, :split_in_progress}
+      assert ReplicatedDSRSM.topic_vnode(nil, "t") == {:error, :no_topology}
+    end
+
+    test "the application's own control plane owns every topic, and the measurement mode has none" do
+      assert {:ok, {vnode, location}} = App.topic_vnode("anything")
+      assert {:ok, {^vnode, _node}} = RaCluster.leader(location, 2_000)
+
+      cluster = Application.get_env(:malachi, :log_cluster)
+      Application.put_env(:malachi, :log_cluster, nil)
+      on_exit(fn -> Application.put_env(:malachi, :log_cluster, cluster) end)
+      assert App.topic_vnode("anything") == {:error, :no_topology}
+    end
+
+    test "a server that is gone, and one that hangs, leave time to ask the next" do
+      {_state, topology, vnode, _b} = start_vnodes()
+      {:ok, {^vnode, _location}} = ReplicatedDSRSM.topic_vnode(topology, topic_on(topology.ring, vnode, "asked"))
+      led = {vnode, node()}
+      silent = :"silent_#{System.unique_integer([:positive])}"
+      start_supervised!(%{id: silent, start: {SilentRaMember, :start_link, [silent]}})
+
+      assert RaCluster.leader([{vnode, :"gone@127.0.0.1"}, led], 1_000) == {:ok, led}
+      assert RaCluster.leader([{silent, node()}, led], 1_000) == {:ok, led}
+    end
+
+    test "a cluster nobody hosts has no leader, whatever is left of the time" do
+      assert RaCluster.leader({:no_such_cluster, node()}, 200) == {:error, :no_leader}
+      assert RaCluster.leader([{:no_such_cluster, node()}, {:nor_this, node()}], 0) == {:error, :no_leader}
     end
   end
 end

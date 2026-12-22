@@ -59,7 +59,19 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
        when reason in [:binding_changed, :no_such_topic],
        do: true
 
+  # An operator's seal of a blocked segment is decided by the log alone: a cache that still holds the segment active
+  # would take, from the same command, the seal the log refused.
+  defp cas_refused?({:seal_blocked_segment, _id, _set, _head, _accept, _next, _sizes, _at}, {:error, _reason}), do: true
+
   defp cas_refused?(_command, _reply), do: false
+
+  # A registration the log refused. A cache that lags would take it, and hold a segment the control plane never placed
+  # there: this frontend would write to a primary of its own, beside the real one. The cache takes the segments the
+  # refusal says it missed instead, when it says so.
+  defp refused_registration({:error, {:range_ahead, _reason, segments}}, metadata),
+    do: Metadata.learn_segments(metadata, segments)
+
+  defp refused_registration({:error, _reason}, metadata), do: metadata
 
   @doc """
   Stateless form: submit `command` to the Raft cluster at `server_id` (a server id, or a location listing
@@ -79,8 +91,9 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
         # So was a legal hold's refusal (#307): the hold may have committed through another node, and a cache that
         # has not seen it would delete, purge or drop what the log kept. And so was a command on a topic a vnode
         # split is moving or has moved: the fence, or the arc the vnode ceded, may not be in this cache, which
-        # would hold a topic or a position the log does not. Other refusals from the metadata are
-        # deterministic and still applied, so a stale cache converges on them.
+        # would hold a topic or a position the log does not. A refused registration is followed as the log holds the
+        # range (`refused_registration/2`). Other refusals from the metadata are deterministic and still applied, so
+        # a stale cache converges on them.
         if MachineVersion.refusal?(reply) or cas_refused?(command, reply) or refused_commit?(command, reply) or
              reply in [{:error, :legal_hold}, {:error, :migrating}],
            do: {metadata, reply},
@@ -99,6 +112,20 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   # decided, so the cache takes the binding as it is.
   defp follow(metadata, {:bind_topic_policy, topic, policy_name, _expected}, :ok, now_ms),
     do: elem(Metadata.apply(metadata, {:bind_topic_policy, topic, policy_name}, now_ms), 0)
+
+  # Likewise a seal the log accepted for the replica set it holds, which this cache may lag.
+  defp follow(
+         metadata,
+         {:seal_blocked_segment, id, expected, _head, _accept, _next, _sizes, _at} = command,
+         :ok,
+         now_ms
+       ) do
+    {metadata, _reply} = Metadata.apply(metadata, {:set_segment_replicas, id, expected}, now_ms)
+    elem(Metadata.apply(metadata, command, now_ms), 0)
+  end
+
+  defp follow(metadata, command, {:error, _reason} = refused, _now_ms) when elem(command, 0) == :register_segment,
+    do: refused_registration(refused, metadata)
 
   defp follow(metadata, command, _reply, now_ms), do: elem(Metadata.apply(metadata, command, now_ms), 0)
 
@@ -142,6 +169,10 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp deadline({:set_range_starts, _topic, _starts}), do: @admin_command_deadline_ms
   defp deadline({:set_topic_hold, _topic, _request}), do: @admin_command_deadline_ms
   defp deadline({:retire_topic, _topic}), do: @admin_command_deadline_ms
+
+  defp deadline({:seal_blocked_segment, _id, _set, _head, _accept, _next, _sizes, _at}),
+    do: @admin_command_deadline_ms
+
   defp deadline({:open_group, _group, _topic}), do: @group_command_deadline_ms
   defp deadline({:commit_offset, _group, _topic, _offsets, _generation}), do: @group_command_deadline_ms
   defp deadline(_data_path), do: nil
