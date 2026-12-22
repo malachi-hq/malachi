@@ -169,10 +169,13 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     export = Metadata.export_topic(state, "events")
     assert export.export_format == 9
 
-    # the process a segment was opened with is read by nothing older, so it asks for no format of its own
+    # the process a segment was opened with stays behind: an older member would keep what this one forgets
     named = Metadata.register_command(root, {root, 0}, [:a], 1, :record, <<1::128>>)
     {named_state, :ok} = Metadata.apply(state, named, 1)
-    assert Metadata.export_topic(named_state, "events").export_format == 9
+    named_export = Metadata.export_topic(named_state, "events")
+    assert named_export.export_format == 9
+    assert %{state: :active} = segment = named_export.segments[{root, 0}]
+    refute Map.has_key?(segment, :opened_by)
 
     # a batch segment is what format 10 adds
     {batch_state, :ok} = Metadata.apply(state, Metadata.register_command(root, {root, 0}, [:a], 1, :batch), 1)

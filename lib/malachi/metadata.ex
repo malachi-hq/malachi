@@ -103,8 +103,8 @@ defmodule Malachi.Metadata do
           required(:opened_at) => non_neg_integer() | nil,
           optional(:format) => Malachi.Log.Frames.format(),
           # Which process of the primary's replication server the segment was registered with
-          # (`Malachi.Cluster.ReplicaIdentity`), absent when the registration did not say. A field an older member
-          # never reads, so a topic export carrying it keeps its format.
+          # (`Malachi.Cluster.ReplicaIdentity`), absent when the registration did not say, and once the topic
+          # moved to another vnode (`export_topic/2`).
           optional(:opened_by) => Malachi.Cluster.ReplicaIdentity.t(),
           optional(:stored_bytes) => non_neg_integer() | nil,
           # The stretches of offsets the seal declared lost (`Malachi.Log.Holes`), present only on a segment
@@ -1720,6 +1720,10 @@ defmodule Malachi.Metadata do
   groups' committed offsets (keyed by group, the topic implied): as a `topic_export`, or `nil` if the
   topic is absent. This is what a **copy-first** vnode split reads and `insert_topic/2`s into the new
   vnode *before* `extract_topic/2` removes it from the source, so a failed migration never loses a topic.
+
+  The process each segment was opened with (`:opened_by`) stays behind. This release forgets it when a segment changes
+  leader and an older one does not know to, so in a vnode that still has an older member the two would hold different
+  states. A segment that is active during the move loses its proof, and waits for a replica or an operator if blocked.
   """
   @spec export_topic(t(), topic_name()) :: topic_export() | nil
   def export_topic(%__MODULE__{} = state, name) do
@@ -1730,7 +1734,13 @@ defmodule Malachi.Metadata do
       {:ok, topic} ->
         range_ids = for {id, range} <- state.ranges, range.topic == name, into: MapSet.new(), do: id
         ranges = Map.take(state.ranges, MapSet.to_list(range_ids))
-        segments = Map.filter(state.segments, fn {_id, seg} -> MapSet.member?(range_ids, seg.range_id) end)
+
+        segments =
+          for {id, segment} <- state.segments,
+              MapSet.member?(range_ids, segment.range_id),
+              into: %{},
+              do: {id, Map.delete(segment, :opened_by)}
+
         offsets = for {{group, ^name}, offs} <- state.committed_offsets, into: %{}, do: {group, offs}
         fences = for {{group, ^name}, fence} <- state.group_fences, into: %{}, do: {group, fence}
 
