@@ -173,6 +173,16 @@ defmodule Malachi.Cluster.MachineVersionTest do
       %{name: name}
     end
 
+    test "effective_version/1 reads a running member's version and is nil for one that is not registered",
+         %{name: name} do
+      assert MachineVersion.effective_version({name, node()}) == nil
+
+      {:ok, _member} = RaCluster.start(MetadataMachine, name, [node()])
+      current = StuckRaMember.effective_version()
+
+      assert eventually(fn -> MachineVersion.effective_version({name, node()}) == current end)
+    end
+
     test "a member that supports the effective version is :ok, with telemetry and no log", %{name: name} do
       {:ok, _member} = RaCluster.start(MetadataMachine, name, [node()])
       server_id = {name, node()}

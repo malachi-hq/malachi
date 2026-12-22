@@ -23,6 +23,10 @@ defmodule Malachi.AuditLog do
   - `:policy_defined` - An administrator defined or replaced a storage policy (`Malachi.Policies`)
   - `:policy_deleted` - An administrator deleted a storage policy
   - `:topic_policy_bound` - An administrator bound a topic to a storage policy, or detached it
+  - `:mutation_dry_run` - A console mutation previewed (`Malachi.Console.Mutation`), written before the plan
+    is answered; its `event_id` is the response's `audit_id`
+  - `:mutation_requested` - A console mutation applied, or refused, written before anything is acted on;
+    the change's own outcome entry (such as `:policy_defined`) carries its `event_id` as `audit_id`
   - `:topic_purged` - An administrator purged a topic up to a point (`Malachi.Purge`): a logical purge,
     recorded with the point asked for and each range's logical start before and after, and the
     `request_id` of the data subject request it answers, if any. A refused field is recorded by its size only.
@@ -108,9 +112,11 @@ defmodule Malachi.AuditLog do
   running, this is a call: it exits when the log is not running, does not answer within `timeout`, or
   fails while writing, and with file output it answers `{:error, reason}` when the event did not reach the
   file (no file could be opened, or the sync failed), so a caller that must not act unrecorded can tell
-  (`Malachi.AdminCall.audit_durably/6`).
+  (`Malachi.AdminCall.audit_durably/6`). On success it answers the new event's id, which
+  `get_event/1` finds it by while it is kept in memory, and which the file carries as `event_id`.
   """
-  @spec log_event_durably(atom(), map(), String.t(), atom(), map(), timeout()) :: :ok | {:error, term()}
+  @spec log_event_durably(atom(), map(), String.t(), atom(), map(), timeout()) ::
+          {:ok, String.t()} | {:error, term()}
   def log_event_durably(event_type, context, action, status, metadata, timeout \\ 5_000) do
     GenServer.call(__MODULE__, {:log_event_durably, event_type, context, action, status, metadata}, timeout)
   end
@@ -142,6 +148,21 @@ defmodule Malachi.AuditLog do
     |> Enum.map(&format_event/1)
   rescue
     ArgumentError -> []
+  end
+
+  @doc """
+  The event recorded under `event_id`, as `get_events/1` formats it, or `nil` when this node's memory does
+  not hold it: it was recorded on another node, expired, or recorded before this node restarted (the file,
+  with file output, still carries it).
+  """
+  @spec get_event(String.t()) :: map() | nil
+  def get_event(event_id) when is_binary(event_id) do
+    case :ets.lookup(@table_main, event_id) do
+      [event] -> format_event(event)
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
   end
 
   @doc """
@@ -296,6 +317,11 @@ defmodule Malachi.AuditLog do
 
   @impl true
   def handle_cast({:log_event, event_type, context, action, status, metadata}, state) do
+    {_event_id, state} = record(event_type, context, action, status, metadata, state)
+    {:noreply, state}
+  end
+
+  defp record(event_type, context, action, status, metadata, state) do
     event_id = generate_event_id()
     timestamp = System.system_time(:millisecond)
     username = Map.get(context, :username, "system")
@@ -345,7 +371,7 @@ defmodule Malachi.AuditLog do
         state
       end
 
-    {:noreply, new_state}
+    {event_id, new_state}
   end
 
   @impl true
@@ -361,9 +387,9 @@ defmodule Malachi.AuditLog do
   # No drain here, unlike :flush_now: every message ahead of this call in the mailbox has already been
   # handled, so a drain could only pull in casts sent after it and write them first, out of order.
   def handle_call({:log_event_durably, event_type, context, action, status, metadata}, _from, state) do
-    {:noreply, state} = handle_cast({:log_event, event_type, context, action, status, metadata}, state)
+    {event_id, state} = record(event_type, context, action, status, metadata, state)
     {state, file_result} = flush_buffer(state, true)
-    {:reply, durable_reply(state.output_mode, file_result), state}
+    {:reply, durable_reply(state.output_mode, file_result, event_id), state}
   end
 
   @impl true
@@ -552,10 +578,10 @@ defmodule Malachi.AuditLog do
 
   # A durable call is answered :ok only when the event reached the file, with file output; stdout and
   # memory-only output have no file to answer for.
-  defp durable_reply(mode, :ok) when mode in [:file, :both], do: :ok
-  defp durable_reply(mode, :skipped) when mode in [:file, :both], do: {:error, :no_audit_file}
-  defp durable_reply(mode, {:error, _reason} = error) when mode in [:file, :both], do: error
-  defp durable_reply(_mode, _file_result), do: :ok
+  defp durable_reply(mode, :ok, event_id) when mode in [:file, :both], do: {:ok, event_id}
+  defp durable_reply(mode, :skipped, _event_id) when mode in [:file, :both], do: {:error, :no_audit_file}
+  defp durable_reply(mode, {:error, _reason} = error, _event_id) when mode in [:file, :both], do: error
+  defp durable_reply(_mode, _file_result, event_id), do: {:ok, event_id}
 
   defp write_to_file_with_rotation(file_handle, file_path, max_size_bytes, events, sync_all) do
     # Check current file size

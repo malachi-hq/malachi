@@ -53,6 +53,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
        when reason in [:replica_set_changed, :no_such_segment],
        do: true
 
+  # The compare-and-set binding likewise: the log may have seen the topic deleted, created again or bound
+  # through another node, and a cache still holding the topic it previewed would apply what the log refused.
+  defp cas_refused?({:bind_topic_policy, _topic, _name, _expected}, {:error, reason})
+       when reason in [:binding_changed, :no_such_topic],
+       do: true
+
   defp cas_refused?(_command, _reply), do: false
 
   @doc """
@@ -87,6 +93,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
 
   defp follow(metadata, {:create_topic, _name, _bits} = command, {:ok, root_id}, now_ms),
     do: Metadata.follow_create(metadata, command, root_id, now_ms)
+
+  # A compare-and-set binding the log accepted was checked against the log's view, which this cache may lag:
+  # judged again here it could be refused and leave the cache on the binding the log just replaced. The log
+  # decided, so the cache takes the binding as it is.
+  defp follow(metadata, {:bind_topic_policy, topic, policy_name, _expected}, :ok, now_ms),
+    do: elem(Metadata.apply(metadata, {:bind_topic_policy, topic, policy_name}, now_ms), 0)
 
   defp follow(metadata, command, _reply, now_ms), do: elem(Metadata.apply(metadata, command, now_ms), 0)
 
@@ -126,6 +138,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   end
 
   defp deadline({:bind_topic_policy, _topic, _name}), do: @admin_command_deadline_ms
+  defp deadline({:bind_topic_policy, _topic, _name, _expected}), do: @admin_command_deadline_ms
   defp deadline({:set_range_starts, _topic, _starts}), do: @admin_command_deadline_ms
   defp deadline({:set_topic_hold, _topic, _request}), do: @admin_command_deadline_ms
   defp deadline({:retire_topic, _topic}), do: @admin_command_deadline_ms

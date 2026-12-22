@@ -67,17 +67,23 @@ defmodule Malachi.AdminCall do
   end
 
   @doc """
-  Like `audit/6`, for an entry the caller must not act without: it answers `:ok` only once the entry is
-  written out (`Malachi.AuditLog.log_event_durably/6`), and `{:error, :audit_unavailable}` when the audit
-  log is not running, does not answer within `timeout`, fails while writing it, or, with file output,
-  has no file to write it to.
-  """
-  @spec audit_durably(atom(), actor(), String.t(), result, map(), timeout()) :: :ok | {:error, :audit_unavailable}
-  def audit_durably(event, actor, action, result, metadata, timeout \\ 5_000) do
-    {status, metadata} = entry(result, metadata, &reason_string/1)
+  Like `audit/6`, for an entry the caller must not act without: it answers `{:ok, event_id}` only once
+  the entry is written out (`Malachi.AuditLog.log_event_durably/6`), and `{:error, :audit_unavailable}`
+  when the audit log is not running, does not answer within the timeout, fails while writing it, or, with
+  file output, has no file to write it to.
 
-    case AuditLog.log_event_durably(event, %{username: actor}, action, status, metadata, timeout) do
-      :ok -> :ok
+  Options: `:timeout` (default 5s) bounds the wait, `:ip` is the client address the entry is recorded
+  with, for an entry written on behalf of an HTTP request, and `:render` turns a refusal into the entry's
+  `reason`, as `audit/6`'s `render` does (`reason_string/1` by default).
+  """
+  @spec audit_durably(atom(), actor(), String.t(), result, map(), keyword()) ::
+          {:ok, String.t()} | {:error, :audit_unavailable}
+  def audit_durably(event, actor, action, result, metadata, opts \\ []) do
+    {status, metadata} = entry(result, metadata, Keyword.get(opts, :render, &reason_string/1))
+    context = %{username: actor, ip: Keyword.get(opts, :ip)}
+
+    case AuditLog.log_event_durably(event, context, action, status, metadata, Keyword.get(opts, :timeout, 5_000)) do
+      {:ok, _event_id} = written -> written
       {:error, _not_written} -> {:error, :audit_unavailable}
     end
   catch

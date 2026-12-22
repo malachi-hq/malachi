@@ -550,6 +550,57 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     end
   end
 
+  @doc """
+  The binding of `topic` (`Malachi.Metadata.binding/2`: its root range and the policy it is bound to), read
+  linearizably from the vnode the ring routes `topic` to, or `nil` when that vnode holds no record of it.
+
+  What a compare and set on the binding must be planned from: the vnode's own state, never a node's cached
+  copy, which misses a bind made through another node since its last refresh. Only the owner by the ring is
+  asked, because the bind is routed to it and nowhere else: a record that lives on a vnode the ring does not
+  route to (see `known_segments/3`) is one the bind cannot reach, so it reads as `nil` here as well, and the
+  plan and the commit answer the same. A pending split is refused as `{:error, :split_in_progress}`, for the
+  reason `topics_bound_to/3` gives, and an owner that does not answer fails the call as
+  `{:error, {:vnodes_unreachable, [owner]}}`.
+
+  The owner is asked for `topics` and `topic_ranges` only, projected inside the leader with a standard
+  library function (`Malachi.Cluster.RaCluster.project/3`), and the binding is computed here.
+  """
+  @spec topic_binding(RingTopology.t() | nil, Metadata.topic_name(), pos_integer()) ::
+          {:ok, Metadata.binding() | nil}
+          | {:error, :no_topology | :split_in_progress | {:vnodes_unreachable, [vnode_id()]}}
+  def topic_binding(%RingTopology{pending: %{}}, _topic, _timeout), do: {:error, :split_in_progress}
+
+  def topic_binding(%RingTopology{ring: %HashRing{sorted: [_ | _]} = ring, placements: placements}, topic, timeout) do
+    {:ok, owner} = HashRing.route(ring, topic)
+
+    case binding_on(locate(owner, placements), topic, timeout) do
+      {:ok, binding} -> {:ok, binding}
+      :unreachable -> {:error, {:vnodes_unreachable, [owner]}}
+    end
+  end
+
+  def topic_binding(_no_ring, _topic, _timeout), do: {:error, :no_topology}
+
+  @doc """
+  `topic_binding/3` over the topology `read_topology` returns, read again once the vnodes answered, refused
+  as `{:topology_changed, before, after}` when it moved in between, for the reason
+  `known_segments_stable/3` gives.
+  """
+  @spec topic_binding_stable(
+          (-> {:ok, RingTopology.t() | nil} | {:error, term()}),
+          Metadata.topic_name(),
+          pos_integer()
+        ) :: {:ok, Metadata.binding() | nil} | {:error, term()}
+  def topic_binding_stable(read_topology, topic, timeout) when is_function(read_topology, 0) do
+    with {:ok, before} <- read_topology.(),
+         {:ok, binding} <- topic_binding(before, topic, timeout),
+         {:ok, now} <- read_topology.() do
+      if version(before) == version(now),
+        do: {:ok, binding},
+        else: {:error, {:topology_changed, version(before), version(now)}}
+    end
+  end
+
   @doc "The ids of the vnodes."
   @spec vnode_ids(t()) :: [vnode_id()]
   def vnode_ids(%__MODULE__{} = state), do: HashRing.vnode_ids(state.ring)
@@ -653,6 +704,24 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
     first_answer(location, timeout, &MetadataServer.segments/2, fn segments ->
       for(id <- ids, Map.has_key?(segments, id), into: MapSet.new(), do: id)
     end)
+  end
+
+  # The binding of `topic` on its vnode, from the first node that answers, as in `known_on/3`.
+  defp binding_on(location, topic, timeout) do
+    first_answer(location, timeout, &topic_state/2, fn %{topics: topics} = state ->
+      case Map.fetch(topics, topic) do
+        {:ok, record} -> Metadata.topic_binding(record, state |> Map.get(:topic_ranges, %{}) |> Map.get(topic, []))
+        :error -> nil
+      end
+    end)
+  end
+
+  defp topic_state(server_id, timeout) do
+    case RaCluster.project(server_id, {:maps, :with, [[:topics, :topic_ranges]]}, timeout) do
+      {:ok, %{topics: topics} = state} when is_map(topics) -> {:ok, state}
+      {:ok, other} -> {:error, {:unexpected_state, other}}
+      {:error, _reason} = error -> error
+    end
   end
 
   # The vnode's topic records from the first node that answers, as in `known_on/3`.

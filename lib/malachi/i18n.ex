@@ -1827,6 +1827,47 @@ defmodule Malachi.I18n do
     "errors.records.read_failed" => %{
       "pt_BR" => "A leitura do armazenamento falhou.",
       "en_US" => "The read from storage failed."
+    },
+    # The console's mutation contract (`Malachi.Console.Mutation`).
+    "errors.auth.read_only_token" => %{
+      "pt_BR" => "Um token de API só lê: ele não pode mudar nada.",
+      "en_US" => "An API token only reads: it cannot change anything."
+    },
+    "errors.auth.host_rejected" => %{
+      "pt_BR" => "Com a autenticação desligada, mudanças só são aceitas por localhost ou por um endereço IP.",
+      "en_US" => "With authentication disabled, changes are accepted only through localhost or an IP address."
+    },
+    "errors.http.payload_too_large" => %{
+      "pt_BR" => "O corpo da requisição é grande demais.",
+      "en_US" => "The request body is too large."
+    },
+    "errors.http.request_timeout" => %{
+      "pt_BR" => "O corpo da requisição não chegou a tempo.",
+      "en_US" => "The request body did not arrive in time."
+    },
+    "errors.http.length_required" => %{
+      "pt_BR" => "Uma alteração precisa informar o tamanho do corpo (Content-Length); corpo em partes não é aceito.",
+      "en_US" => "A change must state its body's length (Content-Length); a chunked body is not accepted."
+    },
+    "errors.mutations.expected_required" => %{
+      "pt_BR" => "Aplicar exige o estado esperado que a prévia devolveu. Faça a prévia primeiro.",
+      "en_US" => "Applying needs the expected state the preview returned. Preview first."
+    },
+    "errors.mutations.state_changed" => %{
+      "pt_BR" => "O estado mudou desde a prévia, então nada foi aplicado. Revise as mudanças e faça a prévia de novo.",
+      "en_US" => "The state changed since the preview, so nothing was applied. Review the changes and preview again."
+    },
+    "errors.mutations.audit_unavailable" => %{
+      "pt_BR" => "A mudança não pôde ser auditada, então nada foi feito.",
+      "en_US" => "The change could not be audited, so nothing was done."
+    },
+    "errors.policies.bindings_unavailable" => %{
+      "pt_BR" => "Nem todos os vnodes responderam quais tópicos usam esta política. Tente de novo em instantes.",
+      "en_US" => "Not every vnode answered which topics use this policy. Try again shortly."
+    },
+    "errors.policies.unavailable" => %{
+      "pt_BR" => "As políticas não puderam ser lidas agora. Tente de novo em instantes.",
+      "en_US" => "The policies could not be read right now. Try again shortly."
     }
   }
 

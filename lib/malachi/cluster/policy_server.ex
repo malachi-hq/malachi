@@ -44,6 +44,32 @@ defmodule Malachi.Cluster.PolicyServer do
   @spec delete(server_id(), Policy.name()) :: {:ok, term()} | {:error, term()}
   def delete(server_id, name), do: RaCluster.command(server_id, {:delete_policy, name})
 
+  @doc """
+  Defines the policy `name` only while its stored definition is still `expected` (`nil`: undefined).
+  Reply `:ok`, `{:error, :policy_changed}`, or the refusals of `define/3`.
+  """
+  @spec define(server_id(), Policy.name(), Policy.t(), Policy.t() | nil) :: {:ok, term()} | {:error, term()}
+  def define(server_id, name, policy, expected),
+    do: RaCluster.command(server_id, {:define_policy, name, policy, expected})
+
+  @doc "Removes the policy `name` only while its stored definition is still `expected`. Reply `:ok` or `{:error, :policy_changed}`."
+  @spec delete(server_id(), Policy.name(), Policy.t() | nil) :: {:ok, term()} | {:error, term()}
+  def delete(server_id, name, expected), do: RaCluster.command(server_id, {:delete_policy, name, expected})
+
+  @doc """
+  Every definition, read linearizably through the leader rather than from the local replica: what a
+  check that must see every committed change reads. The projection is a standard-library function, so
+  it cannot take the leader down (`Malachi.Cluster.RaCluster.project/3`).
+  """
+  @spec all_linearizable(server_id(), timeout()) :: {:ok, %{Policy.name() => Policy.t()}} | {:error, term()}
+  def all_linearizable(server_id, timeout) do
+    case RaCluster.project(server_id, {:maps, :with, [[:policies]]}, timeout) do
+      {:ok, %{policies: policies}} when is_map(policies) -> {:ok, policies}
+      {:ok, other} -> {:error, {:unexpected_state, other}}
+      {:error, _reason} = error -> error
+    end
+  end
+
   @doc "The policy named `name`, read from the local replica (`nil` when undefined)."
   @spec get(server_id(), Policy.name()) :: {:ok, Policy.t() | nil} | {:error, term()}
   def get(server_id, name), do: RaCluster.local_query(server_id, &PolicyRegistry.get(&1, name))

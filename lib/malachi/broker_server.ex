@@ -177,6 +177,16 @@ defmodule Malachi.BrokerServer do
   def bind_topic_policy(server, topic, policy_name),
     do: GenServer.call(server, {:bind_topic_policy, topic, policy_name}, @bind_call_timeout_ms)
 
+  @doc "The compare-and-set binding (`Malachi.Broker.bind_topic_policy/4`)."
+  @spec bind_topic_policy(
+          GenServer.server(),
+          Malachi.Metadata.topic_name(),
+          Malachi.Metadata.policy_name() | nil,
+          Malachi.Metadata.binding()
+        ) :: :ok | {:error, term()}
+  def bind_topic_policy(server, topic, policy_name, expected),
+    do: GenServer.call(server, {:bind_topic_policy, topic, policy_name, expected}, @bind_call_timeout_ms)
+
   @doc """
   Purges `topic` up to `point` (#198, `Malachi.Broker.purge/3`): moves the logical start of the ranges
   the point covers, in one command. `{:ok, %{range_id => {from, to}}}`, `{:ok, %{}}` when the point moves
@@ -735,6 +745,11 @@ defmodule Malachi.BrokerServer do
 
   def handle_call({:bind_topic_policy, topic, policy_name}, _from, state) do
     {broker, reply} = Broker.bind_topic_policy(state.broker, topic, policy_name)
+    {:reply, reply, %{state | broker: broker}}
+  end
+
+  def handle_call({:bind_topic_policy, topic, policy_name, expected}, _from, state) do
+    {broker, reply} = Broker.bind_topic_policy(state.broker, topic, policy_name, expected)
     {:reply, reply, %{state | broker: broker}}
   end
 

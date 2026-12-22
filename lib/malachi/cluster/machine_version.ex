@@ -132,7 +132,11 @@ defmodule Malachi.Cluster.MachineVersion do
   # byte_size, stored_bytes, at, lost}`, and the topic export format that carries them.
   # 16 introduces the API tokens in `Malachi.Auth.UserRegistry`: `{:put_api_token, owner, name, hash, ttl_ms}`
   # and `{:revoke_api_token, owner, name}`. The name alphabet and the longest `ttl_ms` are frozen with them.
-  @code_version 16
+  # 17 introduces the compare-and-set forms the console's mutation contract submits:
+  # `{:define_policy, name, policy, expected}` and `{:delete_policy, name, expected}` in
+  # `Malachi.Cluster.PolicyRegistry`, and `{:bind_topic_policy, topic, name, expected}` in `Malachi.Metadata`.
+  # A wider tuple is a new command, so each takes the next version, and an older member refuses it.
+  @code_version 17
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}
@@ -320,10 +324,18 @@ defmodule Malachi.Cluster.MachineVersion do
     end
   end
 
-  defp effective_version(server_id) do
+  @doc """
+  The machine version a local `ra` member applies with, read from its counters, or `nil` when the member's
+  counters are not registered (not started yet, or stopped).
+
+  It is the version every command the member applies is judged at (`apply/5`): a command whose shape is
+  newer than it is refused, whatever this release's code supports.
+  """
+  @spec effective_version({atom(), node()}) :: non_neg_integer() | nil
+  def effective_version(server_id) do
     case :ra_counters.counters(server_id, [:effective_machine_version]) do
       %{effective_machine_version: effective} -> effective
-      _undefined -> nil
+      _not_registered -> nil
     end
   end
 

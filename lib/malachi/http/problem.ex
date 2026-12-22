@@ -23,6 +23,9 @@ defmodule Malachi.HTTP.Problem do
 
   @content_type "application/problem+json"
 
+  # How many topics a refused policy delete names (the rest are counted).
+  @max_named_topics 100
+
   # Every key a response can carry, with its status. A client builds its catalog from this list.
   @types %{
     "errors.auth.unauthenticated" => 401,
@@ -77,7 +80,18 @@ defmodule Malachi.HTTP.Problem do
     "errors.records.audit_unavailable" => 503,
     "errors.records.unavailable" => 503,
     "errors.records.read_failed" => 503,
-    "errors.http.unavailable" => 503
+    "errors.http.unavailable" => 503,
+    # The console's mutation contract (`Malachi.Console.Mutation`).
+    "errors.auth.read_only_token" => 403,
+    "errors.auth.host_rejected" => 403,
+    "errors.http.payload_too_large" => 413,
+    "errors.http.request_timeout" => 408,
+    "errors.http.length_required" => 411,
+    "errors.mutations.expected_required" => 428,
+    "errors.mutations.state_changed" => 409,
+    "errors.mutations.audit_unavailable" => 503,
+    "errors.policies.bindings_unavailable" => 503,
+    "errors.policies.unavailable" => 503
   }
 
   @typedoc "A translation key from `types/0`."
@@ -182,7 +196,27 @@ defmodule Malachi.HTTP.Problem do
             ],
        do: {"errors.policies.#{reason}", %{}}
 
-  defp classify({:policy_in_use, topics}), do: {"errors.policies.policy_in_use", %{"topics" => topics}}
+  # A policy bound to many topics names the first #{@max_named_topics} in order and counts them all, so the body
+  # stays bounded whatever the delete found, and names the same topics a dry run of it names.
+  defp classify({:policy_in_use, topics}),
+    do:
+      {"errors.policies.policy_in_use",
+       %{"topics" => %{"count" => length(topics), "names" => topics |> Enum.sort() |> Enum.take(@max_named_topics)}}}
+
+  defp classify({:bindings_unavailable, _reason}), do: {"errors.policies.bindings_unavailable", %{}}
+  defp classify(:policies_unavailable), do: {"errors.policies.unavailable", %{}}
+
+  # The mutation contract's own refusals.
+  defp classify(:read_only_token), do: {"errors.auth.read_only_token", %{}}
+  defp classify(:host_rejected), do: {"errors.auth.host_rejected", %{}}
+  defp classify(:payload_too_large), do: {"errors.http.payload_too_large", %{}}
+  defp classify(:request_timeout), do: {"errors.http.request_timeout", %{}}
+  defp classify(:length_required), do: {"errors.http.length_required", %{}}
+  defp classify(:expected_required), do: {"errors.mutations.expected_required", %{}}
+  defp classify({:mutations, :audit_unavailable}), do: {"errors.mutations.audit_unavailable", %{}}
+
+  defp classify({:state_changed, changes, reason}),
+    do: {"errors.mutations.state_changed", %{"changes" => changes, "reason" => reason}}
 
   defp classify({:unsupported_policy_field, field, introduced, effective}) do
     {"errors.policies.unsupported_policy_field",

@@ -99,7 +99,7 @@ defmodule Malachi.Console.Records do
     metadata = %{topic: topic, mode: "record_#{form}", range: seq, key_filter: "none"}
 
     case AdminCall.audit_durably(:records_inspected, username, "record_read", :ok, metadata) do
-      :ok ->
+      {:ok, _event_id} ->
         :ok
 
       {:error, :audit_unavailable} ->

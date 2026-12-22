@@ -186,7 +186,7 @@ defmodule Malachi.RecordScan.Search do
     }
 
     case AdminCall.audit_durably(:records_inspected, state.request.username, "records_search", :ok, metadata) do
-      :ok ->
+      {:ok, _event_id} ->
         {:ok, state}
 
       {:error, :audit_unavailable} = error ->

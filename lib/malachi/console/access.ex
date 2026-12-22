@@ -20,6 +20,15 @@ defmodule Malachi.Console.Access do
   from it requires `:admin`, so forgetting a row denies rather than leaks. The read API (#230) adds its
   `/api/v1` rows here.
 
+  ## Mutations
+
+  Every route that changes state is a **mutation** (`mutations/0`), served by `Malachi.Console.Mutation`
+  under one contract: a dry run that previews it, an apply that sends back what the preview expected, and
+  an audit entry for each. A mutation is declared once, with the module that implements it, and that one
+  declaration adds both of its routes to the table: `POST <path>/dry_run` and `POST <path>`. So no
+  mutation can exist without its dry run, and no other row of `/api/v1` takes a method other than `GET`
+  (a test holds the table to that).
+
   ## Resolving a request
 
   `resolve/3` turns the credentials of a request into a subject. The session only proves identity: the
@@ -43,8 +52,9 @@ defmodule Malachi.Console.Access do
   registry, with its owner, in one local query. It admits as its owner, but never above `:viewer` and
   never above the role the owner holds now: an owner who loses their role takes their tokens down with
   them. The subject carries **no wire permissions**, so no check on `permissions` can find the owner's
-  `:admin`, and `read_only?/1` is true for it. That is what a surface asks before it changes anything on a
-  path its role alone does not settle; the HTTP method does not answer it, since a read may be a `POST`.
+  `:admin`, and `read_only?/1` is true for it. `admit/3` refuses it every mutation as
+  `{:error, :read_only_token}` before the role is looked at, so the refusal says what the credential is
+  rather than which role it lacks; the HTTP method does not answer it, since a read may be a `POST`.
 
   A token is not bound to an address, unlike a session: the machine holding it may move. It ends when it
   expires (by this node's clock), when it is revoked, or with its owner, each as soon as the local replica
@@ -114,64 +124,71 @@ defmodule Malachi.Console.Access do
     admin: [:manage_users, :manage_acls, :diagnostics]
   }
 
-  @routes [
-    # Public: the login flow (the browser's /login and the scripts' /token), the probes, the logo and the
-    # dashboard's script and stylesheet (Malachi.Dashboard.Assets: fixed files, no data) send no credentials.
-    # The login page loads its assets before there is a session.
-    {"GET", ["login"], :public},
-    {"POST", ["login"], :public},
-    {"POST", ["token"], :public},
-    {"GET", ["logout"], :public},
-    {"GET", ["health"], :public},
-    {"GET", ["ready"], :public},
-    {"GET", ["logo.svg"], :public},
-    {"GET", ["app.css"], :public},
-    {"GET", ["app.js"], :public},
-    {"GET", ["login.js"], :public},
-    {"OPTIONS", :any, :public},
-    # Any valid credential: the shell needs to know who it is talking to before it knows what it may show.
-    {"GET", ["api", "v1", "me"], :authenticated},
-    {"GET", ["api", "v1", "producers"], :viewer},
-    {"GET", ["api", "v1", "cluster"], :viewer},
-    {"GET", ["api", "v1", "ring", "vnodes"], :viewer},
-    {"GET", ["api", "v1", "topics"], :viewer},
-    {"GET", ["api", "v1", "topics", :param, "ranges"], :viewer},
-    {"GET", ["api", "v1", "topics", :param, "segments"], :viewer},
-    {"GET", ["api", "v1", "groups"], :viewer},
-    {"GET", ["api", "v1", "groups", :param], :viewer},
-    {"GET", ["api", "v1", "metrics", "history"], :viewer},
-    {"GET", ["api", "v1", "stream"], :viewer},
-    # Reading records shows the producers' data: an editor or above, and the topic's consume permission on
-    # top, which the route checks itself (`Malachi.Console.Records`).
-    {"GET", ["api", "v1", "records"], :editor},
-    {"GET", ["api", "v1", "topics", :param, "records", :param], :editor},
-    {"GET", ["api", "v1", "topics", :param, "records", :param, "value"], :editor},
-    # Who is signed in and who is locked out name users and their addresses.
-    {"GET", ["api", "v1", "sessions"], :admin},
-    {"GET", ["api", "v1", "lockouts"], :admin},
-    # Reads of the cluster's operational state.
-    {"GET", [], :viewer},
-    {"GET", ["stream"], :viewer},
-    {"GET", ["metrics"], :viewer},
-    {"GET", ["topic"], :viewer},
-    {"GET", ["rate_limits"], :viewer},
-    {"GET", ["policies"], :viewer},
-    {"GET", ["topics", :param, "policy"], :viewer},
-    # Mutations that are not security.
-    {"PUT", ["policies", :param], :editor},
-    {"DELETE", ["policies", :param], :editor},
-    {"PUT", ["topics", :param, "policy"], :editor},
-    {"DELETE", ["topics", :param, "policy"], :editor},
-    # Users and ACLs, read and written.
-    {"GET", ["users"], :admin},
-    {"POST", ["users"], :admin},
-    {"DELETE", ["users", :param], :admin},
-    {"PUT", ["users", :param, "password"], :admin},
-    {"PUT", ["users", :param, "role"], :admin},
-    {"GET", ["users", :param, "acls"], :admin},
-    {"POST", ["users", :param, "acls"], :admin},
-    {"DELETE", ["users", :param, "acls"], :admin}
+  # Every mutation, `{path, level, module}`: `module` implements `Malachi.Console.Mutation`, and the path is the
+  # apply's; its dry run is the same path with `dry_run` appended. Mutations that are not security: `:editor`.
+  @mutations [
+    {["api", "v1", "policies", :param, "define"], :editor, Malachi.Console.Mutations.DefinePolicy},
+    {["api", "v1", "policies", :param, "delete"], :editor, Malachi.Console.Mutations.DeletePolicy},
+    {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy}
   ]
+
+  @mutation_routes for {path, level, _module} <- @mutations,
+                       route <- [{"POST", path ++ ["dry_run"], level}, {"POST", path, level}],
+                       do: route
+
+  @routes [
+            # Public: the login flow (the browser's /login and the scripts' /token), the probes, the logo and the
+            # dashboard's script and stylesheet (Malachi.Dashboard.Assets: fixed files, no data) send no credentials.
+            # The login page loads its assets before there is a session.
+            {"GET", ["login"], :public},
+            {"POST", ["login"], :public},
+            {"POST", ["token"], :public},
+            {"GET", ["logout"], :public},
+            {"GET", ["health"], :public},
+            {"GET", ["ready"], :public},
+            {"GET", ["logo.svg"], :public},
+            {"GET", ["app.css"], :public},
+            {"GET", ["app.js"], :public},
+            {"GET", ["login.js"], :public},
+            {"OPTIONS", :any, :public},
+            # Any valid credential: the shell needs to know who it is talking to before it knows what it may show.
+            {"GET", ["api", "v1", "me"], :authenticated},
+            {"GET", ["api", "v1", "producers"], :viewer},
+            {"GET", ["api", "v1", "cluster"], :viewer},
+            {"GET", ["api", "v1", "ring", "vnodes"], :viewer},
+            {"GET", ["api", "v1", "topics"], :viewer},
+            {"GET", ["api", "v1", "topics", :param, "ranges"], :viewer},
+            {"GET", ["api", "v1", "topics", :param, "segments"], :viewer},
+            {"GET", ["api", "v1", "groups"], :viewer},
+            {"GET", ["api", "v1", "groups", :param], :viewer},
+            {"GET", ["api", "v1", "metrics", "history"], :viewer},
+            {"GET", ["api", "v1", "stream"], :viewer},
+            # Reading records shows the producers' data: an editor or above, and the topic's consume permission on
+            # top, which the route checks itself (`Malachi.Console.Records`).
+            {"GET", ["api", "v1", "records"], :editor},
+            {"GET", ["api", "v1", "topics", :param, "records", :param], :editor},
+            {"GET", ["api", "v1", "topics", :param, "records", :param, "value"], :editor},
+            # Who is signed in and who is locked out name users and their addresses.
+            {"GET", ["api", "v1", "sessions"], :admin},
+            {"GET", ["api", "v1", "lockouts"], :admin},
+            # Reads of the cluster's operational state.
+            {"GET", [], :viewer},
+            {"GET", ["stream"], :viewer},
+            {"GET", ["metrics"], :viewer},
+            {"GET", ["topic"], :viewer},
+            {"GET", ["rate_limits"], :viewer},
+            {"GET", ["policies"], :viewer},
+            {"GET", ["topics", :param, "policy"], :viewer},
+            # Users and ACLs, read and written.
+            {"GET", ["users"], :admin},
+            {"POST", ["users"], :admin},
+            {"DELETE", ["users", :param], :admin},
+            {"PUT", ["users", :param, "password"], :admin},
+            {"PUT", ["users", :param, "role"], :admin},
+            {"GET", ["users", :param, "acls"], :admin},
+            {"POST", ["users", :param, "acls"], :admin},
+            {"DELETE", ["users", :param, "acls"], :admin}
+          ] ++ @mutation_routes
 
   @doc "Every route as `{method, pattern, level}`, in the order `required_role/2` matches them."
   @spec routes() :: [{String.t(), pattern(), level()}]
@@ -186,7 +203,7 @@ defmodule Malachi.Console.Access do
       iex> Malachi.Console.Access.required_role("GET", "/metrics")
       :viewer
 
-      iex> Malachi.Console.Access.required_role(:PUT, "/topics/orders/policy")
+      iex> Malachi.Console.Access.required_role(:POST, "/api/v1/topics/orders/policy/bind/dry_run")
       :editor
 
       iex> Malachi.Console.Access.required_role("GET", "/not-a-route")
@@ -203,6 +220,47 @@ defmodule Malachi.Console.Access do
       if route_method == method and matches?(pattern, segments), do: level
     end)
   end
+
+  @doc """
+  Every mutation as `{path, level, module}`, with the apply's path: its dry run is the path with
+  `dry_run` appended, and `module` implements `Malachi.Console.Mutation`.
+  """
+  @spec mutations() :: [{[String.t() | :param], level(), module()}]
+  def mutations, do: @mutations
+
+  @doc """
+  The mutation `method` on `path` reaches, as `{module, params, mode}` with the path's `:param` segments in
+  order and `mode` `:dry_run` or `:apply`, or `nil` when it reaches none. `path` is split as `required_role/2`
+  splits it.
+
+  ## Examples
+
+      iex> Malachi.Console.Access.mutation("POST", "/api/v1/policies/short/define/dry_run")
+      {Malachi.Console.Mutations.DefinePolicy, ["short"], :dry_run}
+
+      iex> Malachi.Console.Access.mutation("POST", "/api/v1/topics/orders/policy/bind")
+      {Malachi.Console.Mutations.BindTopicPolicy, ["orders"], :apply}
+
+      iex> Malachi.Console.Access.mutation("GET", "/api/v1/policies/short/define")
+      nil
+
+  """
+  @spec mutation(String.t() | atom(), String.t()) :: {module(), [String.t()], :dry_run | :apply} | nil
+  def mutation(method, path) when is_atom(method), do: mutation(Atom.to_string(method), path)
+  def mutation("POST", path) when is_binary(path), do: path |> String.split("/", trim: true) |> find_mutation()
+  def mutation(_method, _path), do: nil
+
+  defp find_mutation(segments) do
+    Enum.find_value(@mutations, fn {pattern, _level, module} ->
+      cond do
+        matches?(pattern ++ ["dry_run"], segments) -> {module, params(pattern, segments), :dry_run}
+        matches?(pattern, segments) -> {module, params(pattern, segments), :apply}
+        true -> nil
+      end
+    end)
+  end
+
+  defp params(pattern, segments), do: for({:param, segment} <- Enum.zip(pattern, segments), do: segment)
 
   defp matches?(:any, _segments), do: true
   defp matches?(pattern, segments) when length(pattern) != length(segments), do: false
@@ -278,12 +336,27 @@ defmodule Malachi.Console.Access do
   end
 
   @doc """
-  Whether `subject` came in with an API token, and so may read and change nothing, whoever owns it. The
-  route table already refuses it every route above `:viewer`; a surface that changes something on a path
-  its role does not settle asks here.
+  Whether `subject` came in with an API token, and so may change nothing, whoever owns it. `admit/3` asks
+  it for every mutation (`mutation/2`) before the role, and a surface that changes something on a path
+  that is not a mutation asks here too.
   """
   @spec read_only?(subject()) :: boolean()
   def read_only?(%{api_token: api_token}), do: api_token != nil
+
+  @doc """
+  Who a change is recorded as made by: the subject's username, or `"dashboard"` for the anonymous subject
+  of a node with authentication disabled, as the dashboard has always recorded it.
+
+      iex> Malachi.Console.Access.actor(%{username: "alice"})
+      "alice"
+
+      iex> Malachi.Console.Access.actor(Malachi.Console.Access.anonymous())
+      "dashboard"
+
+  """
+  @spec actor(subject() | map()) :: String.t()
+  def actor(%{username: username}) when is_binary(username), do: username
+  def actor(_anonymous), do: "dashboard"
 
   @doc """
   Whether a subject admitted at `level` still would be, for work that outlives its request
@@ -340,11 +413,15 @@ defmodule Malachi.Console.Access do
   request with no credentials at all records nothing, as a page load before login is not an attack.
   """
   @spec admit(String.t() | nil, level(), request()) ::
-          {:ok, subject()} | resolve_error() | {:error, {:missing_role, ConsoleRole.t(), ConsoleRole.t() | nil}}
+          {:ok, subject()}
+          | resolve_error()
+          | {:error, {:missing_role, ConsoleRole.t(), ConsoleRole.t() | nil}}
+          | {:error, :read_only_token}
   def admit(token, level, request) do
     if auth_enabled?() do
       outcome =
         with {:ok, subject} <- resolve(token, request.ip, request.user_agent),
+             :ok <- refused_by(writable(subject, request), subject, request),
              :ok <- refused_by(authorize(subject, level), subject, request) do
           {:ok, subject}
         end
@@ -353,6 +430,14 @@ defmodule Malachi.Console.Access do
     else
       {:ok, anonymous()}
     end
+  end
+
+  # An API token changes nothing, whatever role its owner holds: refused on every mutation before the role is
+  # read, so the answer names the credential, not a role it would lack anyway.
+  defp writable(subject, request) do
+    if read_only?(subject) and mutation(request.method, request.path) != nil,
+      do: {:error, :read_only_token},
+      else: :ok
   end
 
   defp refused_by(:ok, _subject, _request), do: :ok
@@ -377,8 +462,10 @@ defmodule Malachi.Console.Access do
     admitted
   end
 
-  # A role refusal was recorded where it happened, with the user it belongs to.
+  # A role refusal, and a read-only token's on a mutation, were recorded where they happened, with the user
+  # they belong to.
   defp record({:error, {:missing_role, _required, _role}} = refusal, _request, _token), do: refusal
+  defp record({:error, :read_only_token} = refusal, _request, _token), do: refusal
   defp record({:error, :authentication_required} = refusal, _request, _token), do: refusal
 
   defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request, token) do

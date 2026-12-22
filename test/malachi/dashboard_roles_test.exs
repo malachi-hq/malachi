@@ -58,8 +58,6 @@ defmodule Malachi.DashboardRolesTest do
       token = AccessHelper.account!("roles_viewer_mut", [], :viewer)
 
       for {method, path, required} <- [
-            {"PUT", "/policies/roles_p", "editor"},
-            {"PUT", "/topics/roles_t/policy", "editor"},
             {"POST", "/users", "admin"},
             {"PUT", "/users/roles_viewer_mut/role", "admin"},
             {"DELETE", "/users/roles_viewer_mut", "admin"}
@@ -67,6 +65,11 @@ defmodule Malachi.DashboardRolesTest do
         response = AccessHelper.call(:dashboard, method, path, token, body: %{"role" => "admin"})
         assert response.status == 403, "#{method} #{path}"
         assert response.json["required_role"] == required
+      end
+
+      for path <- ["/api/v1/policies/roles_p/define/dry_run", "/api/v1/topics/roles_t/policy/bind"] do
+        response = AccessHelper.call(:console, "POST", path, token, body: %{})
+        assert %{status: 403, json: %{"required_role" => "editor"}} = response, path
       end
 
       # It did not promote itself.
@@ -77,7 +80,10 @@ defmodule Malachi.DashboardRolesTest do
   test "an editor writes storage policies but not users" do
     token = AccessHelper.account!("roles_editor", [], :editor)
 
-    refute AccessHelper.call(:dashboard, "DELETE", "/policies/roles_absent_policy", token).status in [401, 403]
+    response =
+      AccessHelper.call(:console, "POST", "/api/v1/policies/roles_absent_policy/delete/dry_run", token, body: %{})
+
+    refute response.status in [401, 403]
     assert AccessHelper.call(:dashboard, "GET", "/users", token).status == 403
   end
 

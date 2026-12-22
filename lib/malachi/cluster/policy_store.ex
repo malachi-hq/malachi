@@ -42,6 +42,22 @@ defmodule Malachi.Cluster.PolicyStore do
   @spec delete(Policy.name()) :: :ok | {:error, term()}
   def delete(name), do: unwrap(PolicyServer.delete(server_id(), name))
 
+  @doc "Defines `name` only while its definition is still `expected` (`Malachi.Cluster.PolicyServer.define/4`)."
+  @spec define(Policy.name(), Policy.t(), Policy.t() | nil) :: :ok | {:error, term()}
+  def define(name, policy, expected), do: unwrap(PolicyServer.define(server_id(), name, policy, expected))
+
+  @doc "Removes `name` only while its definition is still `expected` (`Malachi.Cluster.PolicyServer.delete/3`)."
+  @spec delete(Policy.name(), Policy.t() | nil) :: :ok | {:error, term()}
+  def delete(name, expected), do: unwrap(PolicyServer.delete(server_id(), name, expected))
+
+  @doc """
+  Every definition, read linearizably (`Malachi.Cluster.PolicyServer.all_linearizable/2`): what a preview
+  and the check before a compare-and-set read, where `fetch_all/0` would answer from a replica that may
+  not have seen the last change.
+  """
+  @spec fetch_all_linearizable(timeout()) :: {:ok, %{Policy.name() => Policy.t()}} | {:error, term()}
+  def fetch_all_linearizable(timeout \\ 2_000), do: PolicyServer.all_linearizable(server_id(), timeout)
+
   @doc "The policy named `name`, or `nil` when it is undefined or the store cannot be read."
   @spec get(Policy.name() | nil) :: Policy.t() | nil
   def get(name) do
