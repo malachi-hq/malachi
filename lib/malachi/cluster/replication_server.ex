@@ -703,6 +703,37 @@ defmodule Malachi.Cluster.ReplicationServer do
     :exit, _reason -> {:error, :unreachable}
   end
 
+  @typedoc """
+  What a copy must hold for `seal_if/5` to fence it: exactly the end somebody saw, or, on a segment's primary, any
+  end from there up of which nothing past the given one was acknowledged.
+  """
+  @type seal_condition :: {:exactly, non_neg_integer()} | {:down_to, non_neg_integer()}
+
+  @doc """
+  Fences this server's copy of `segment_id` only while it still holds what `condition` says, comparing and closing in
+  one call so no append can land in between: `{:ok, end_offset, sizes, dropped}`, or a refusal that fenced and cut
+  nothing. For the seal an operator orders (`Malachi.Cluster.BlockedRange`), where a fence nobody can undo must not
+  close a copy that is no longer the one the operator was shown.
+
+    * `{:exactly, end_offset}` closes a copy that ends there;
+    * `{:down_to, end_offset}` also takes a copy that ends past it, provided nothing at or past it was acknowledged
+      by this process or found on disk when it opened the log (the `floor` of `seal_evidence/4`). Every batch waiting
+      for its quorum that reaches past the cut is answered `{:error, {:sealed, end_offset}}` BEFORE its records go,
+      so none is acknowledged after them. Only for a primary with followers: a follower acknowledges nothing, and a
+      set of one acknowledges without recording how far.
+
+  A copy that holds anything else answers `{:error, {:moved, end_offset}}`, and one with no file `{:error, :missing}`,
+  leaving nothing on disk. Repeating the call on a copy it fenced answers the same end again. A server of a release
+  that does not know the request answers `{:error, :unknown_call}`.
+  """
+  @spec seal_if(term(), term(), non_neg_integer(), seal_condition(), timeout()) ::
+          {:ok, non_neg_integer(), Malachi.Metadata.sizes(), non_neg_integer()} | {:error, term()}
+  def seal_if(ref, segment_id, base_offset, condition, timeout \\ 5_000) do
+    GenServer.call(ref, {:seal_if, segment_id, base_offset, condition}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
   @doc """
   The same fence as `seal/4`, without waiting for it: the answer is DELIVERED to `notify_pid` as
   `{:seal_result, tag, {:ok, end_offset, byte_size} | {:error, reason}}`.
@@ -1160,6 +1191,20 @@ defmodule Malachi.Cluster.ReplicationServer do
   def handle_call({:seal_at, segment_id, base_offset, end_offset}, {caller, _tag}, state) do
     {reply, state} = seal_segment(state, segment_id, base_offset, end_offset, node(caller), :seal_at)
     {:reply, reply, state}
+  end
+
+  def handle_call({:seal_if, segment_id, base_offset, condition}, {caller, _tag}, state) do
+    with :ok <- copy_present(state, segment_id),
+         {:ok, state, log} <- vouching_segment(state, segment_id, base_offset),
+         {:ok, target} <- seal_target(state, segment_id, log.next_offset, condition) do
+      state = refuse_batches_past(state, segment_id, target)
+      {reply, state} = seal_segment(state, segment_id, base_offset, target, node(caller), :seal_if)
+      {:reply, reply, state}
+    else
+      :missing -> {:reply, {:error, :missing}, state}
+      {:moved, end_offset} -> {:reply, {:error, {:moved, end_offset}}, state}
+      {:error, reason, state} -> {:reply, {:error, reason}, state}
+    end
   end
 
   # The batched fence report. It seals nothing: `fenced?/2` is the same test the write paths use, and only
@@ -2003,6 +2048,33 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
+  # Where `seal_if/5` fences a copy that ends at `held`, or that it holds something else.
+  defp seal_target(_state, _segment_id, held, {_condition, held}), do: {:ok, held}
+
+  defp seal_target(state, segment_id, held, {:down_to, target}) when target < held do
+    if floor_of(state, segment_id) <= target, do: {:ok, target}, else: {:moved, held}
+  end
+
+  defp seal_target(_state, _segment_id, held, _condition), do: {:moved, held}
+
+  # Answers every batch parked on this segment that holds a record at or past `target`, which is about to be cut.
+  # Left parked, a batch whose followers had already acknowledged it would be answered `:ok` by the next flush.
+  defp refuse_batches_past(state, segment_id, target) do
+    queued = state.pending |> Map.get(segment_id, :queue.new()) |> :queue.to_list()
+    {inflight, cut} = state.inflight |> Map.get(segment_id, []) |> Enum.split_with(&(&1.last < target))
+    {queued, cut_queued} = Enum.split_with(queued, fn {batch, _push} -> batch.last < target end)
+
+    for batch <- cut ++ Enum.map(cut_queued, &elem(&1, 0)) do
+      Process.cancel_timer(batch.timer)
+      reply_batch(batch, {:error, {:sealed, target}})
+      Telemetry.replication_commit(batch.count, :no_quorum)
+    end
+
+    state
+    |> put_in([Access.key(:inflight), segment_id], inflight)
+    |> put_in([Access.key(:pending), segment_id], :queue.from_list(queued))
+  end
+
   # The trim is counted where it happens: this node holds the copy and knows what it dropped, and a settle whose
   # caller gave up still trims. A repeat seal finds nothing past the end and reports nothing.
   defp report_trim(segment_id, dropped) when dropped > 0 do
@@ -2019,8 +2091,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   # copy down to a length the control plane recorded.
   # `requester` is the node that asked and `via` the request it sent, named in the line a segment's first
   # fence logs: a fence that never reaches the control plane leaves the range refusing writes until a heal
-  # pass reconciles it, and this line is what says who closed it. The three requests have one caller kind
-  # each but one: `:seal_async` is a produce roll, `:seal_at` a sealed copy trimmed to its length, and
+  # pass reconciles it, and this line is what says who closed it. The requests have one caller kind
+  # each but one: `:seal_async` is a produce roll, `:seal_at` a copy trimmed to its segment's length, `:seal_if` an
+  # operator's seal of a blocked segment, and
   # `:seal` a failover, a split or merge, or a scrubbed copy, which those callers name in their own lines.
   # A fence of a segment already fenced logs nothing.
   defp seal_segment(state, segment_id, base_offset, target, requester, via) do

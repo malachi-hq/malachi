@@ -64,7 +64,7 @@ defmodule Malachi.Cluster.Failover do
   blocked, which is the CP choice, and recovering it is a deliberate operator decision rather than
   something this policy takes on the operator's behalf.
 
-  The probing itself lives in the caller: `candidates/3` names the segments to probe, and `plan/5`
+  The probing itself lives in the caller: `candidates/4` names the segments to probe, and `plan/7`
   turns the probe results into commands, so the policy stays pure and testable without processes.
 
   ## A segment placed below the floor
@@ -104,6 +104,14 @@ defmodule Malachi.Cluster.Failover do
   acknowledgement quorum. A segment whose live, non-failed replicas fall below it (a follower gone from a
   segment placed on two brokers) refuses every write while its primary looks healthy, so it is a
   candidate too, and it is sealed on whoever answers under the same seal quorum.
+
+  ## A copy already fenced
+
+  A fence has no inverse, and only two things fence a follower of an active segment: a pass of this policy, and the
+  seal an operator orders (`Malachi.Cluster.BlockedRange`). Either can be cut short before its seal is recorded, and
+  the replicas that were missing can come back. The segment then has a healthy primary and enough replicas, so it is
+  no candidate by the rules above, while the fenced copies refuse its appends for good. The caller finds those
+  (`Malachi.Cluster.OrphanedFence`) and names them to `plan/7`, which seals them under the same seal quorum.
   """
 
   alias Malachi.Cluster.ReplicaTracker
@@ -126,7 +134,7 @@ defmodule Malachi.Cluster.Failover do
   The active segments whose primary is dead, that have a failed copy, whose live, non-failed replicas
   are below the acknowledgement quorum, or that were placed below the replica `floor` (see "A segment
   placed below the floor"), each with the live, non-failed replicas worth probing. The caller probes these
-  and feeds the results to `plan/6`. Sorted, so a pass is deterministic.
+  and feeds the results to `plan/7`. Sorted, so a pass is deterministic.
   """
   @spec candidates(Metadata.t(), [Metadata.broker()], failed(), floor()) :: [{term(), [Metadata.broker()]}]
   def candidates(%Metadata{} = metadata, live_brokers, failed \\ MapSet.new(), floor \\ nil) do
@@ -145,13 +153,21 @@ defmodule Malachi.Cluster.Failover do
   timestamp, as the produce path already does for its own seals). A segment whose probes do not reach the
   seal quorum of its replica set is skipped: see the moduledoc on why that leaves the range blocked rather
   than risking acknowledged data. Returns a sorted (deterministic) list.
+
+  `closed` names active segments to seal although `candidates/4` does not, because a copy of each is already fenced
+  and cannot be reopened (see "A copy already fenced").
   """
-  @spec plan(Metadata.t(), [Metadata.broker()], probes(), integer(), failed(), floor()) :: [Metadata.command()]
-  def plan(%Metadata{} = metadata, live_brokers, probes, now_ms, failed \\ MapSet.new(), floor \\ nil) do
-    # `candidates/3` is already sorted, and the per-segment pair must stay in the order it is built
-    # (seal, then head), so the list is not re-sorted here.
+  @spec plan(Metadata.t(), [Metadata.broker()], probes(), integer(), failed(), floor(), [term()]) ::
+          [Metadata.command()]
+  def plan(metadata, live_brokers, probes, now_ms, failed \\ MapSet.new(), floor \\ nil, closed \\ []) do
+    # Sorted by segment; the per-segment pair must stay in the order it is built (seal, then head), so the list of
+    # commands is not sorted again.
     metadata
     |> candidates(live_brokers, failed, floor)
+    |> Enum.map(&elem(&1, 0))
+    |> Enum.concat(closed)
+    |> Enum.uniq()
+    |> Enum.sort()
     |> Enum.flat_map(&seal(&1, metadata, probes, now_ms, failed, MapSet.new(live_brokers)))
   end
 
@@ -234,11 +250,15 @@ defmodule Malachi.Cluster.Failover do
 
   defp active_copy_failed?(_segment, _failed), do: false
 
-  # The answer the seal point comes from, and the replica that becomes the head: the furthest end, and among
-  # replicas that reach it, one the membership view counts live over one it merely heard from (a caller may
-  # probe a broker the view has lost but that answered), so reads do not route to a suspected broker when a
-  # live one holds the same records. The order among equals is the answers' own, so a pass is deterministic.
-  defp head_holder(answers, live) do
+  @doc """
+  The answer the seal point comes from, and the replica that becomes the head: the furthest end, and among replicas
+  that reach it, one the membership view counts `live` over one it merely heard from (a caller may probe a broker the
+  view has lost but that answered), so reads do not route to a suspected broker when a live one holds the same
+  records. The order among equals is the answers' own, so a pass is deterministic.
+  """
+  @spec head_holder(%{Metadata.broker() => {non_neg_integer(), Metadata.sizes()}}, MapSet.t()) ::
+          {Metadata.broker(), {non_neg_integer(), Metadata.sizes()}}
+  def head_holder(answers, live) do
     furthest = answers |> Enum.map(fn {_replica, {offset, _bytes}} -> offset end) |> Enum.max()
 
     answers
@@ -265,7 +285,7 @@ defmodule Malachi.Cluster.Failover do
     Enum.filter(segment.replica_set, &(MapSet.member?(live, &1) and not MapSet.member?(failed, {segment.id, &1})))
   end
 
-  defp seal({segment_id, _live_replicas}, metadata, probes, now_ms, failed, live) do
+  defp seal(segment_id, metadata, probes, now_ms, failed, live) do
     segment = Map.fetch!(metadata.segments, segment_id)
 
     # Filtered here as well as in `candidates/3`, because the probes come from the caller: an answer that
@@ -290,8 +310,10 @@ defmodule Malachi.Cluster.Failover do
         # the sealed segment would answer `:unreachable` until re-replication got to it. Moving a replica
         # that holds everything the seal promised to the head restores reads at once.
         # Reordering is what was unsafe on an ACTIVE segment (the new head would reissue offsets); on a
-        # sealed one no append is possible at all, so it is only a routing change.
-        {:set_segment_replicas, segment_id, [holder | List.delete(segment.replica_set, holder)]}
+        # sealed one no append is possible at all, so it is only a routing change. Compared against the set this
+        # was decided on: when another seal landed first, this one is refused without stopping what follows it, and
+        # the head move must not then put back a set that a heal pass has replaced since.
+        {:set_segment_replicas, segment_id, [holder | List.delete(segment.replica_set, holder)], segment.replica_set}
       ]
     else
       []

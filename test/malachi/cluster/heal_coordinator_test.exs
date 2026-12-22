@@ -140,7 +140,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     log = ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
 
     assert_received {:applied, 0, {:seal_segment, ^segment_id, _length, _byte_size, _sealed_at}}
-    assert_received {:applied, 1, {:set_segment_replicas, ^segment_id, _set}}
+    assert_received {:applied, 1, {:set_segment_replicas, ^segment_id, _set, _seen}}
     refute log =~ "control plane refused"
     refute log =~ "no answer to a heal command"
     assert :sys.get_state(coordinator).skipping == nil
@@ -1217,8 +1217,8 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       # converges it: the primary is ALIVE, so failover does not look at the segment, and healing and
       # retention only touch sealed ones. Until this pass runs, every produce to the range is refused
       # with `{:error, {:sealed, N}}` forever.
-      primary = start_broker()
-      {metadata, segment_id} = active_segment([primary, :b, :c], [primary], ["x", "y", "z"])
+      [primary, b] = [start_broker(), start_broker()]
+      {metadata, segment_id} = active_segment([primary, b, :c], [primary, b], ["x", "y", "z"])
       {source, apply} = metadata_store(metadata)
 
       # Fence the store and leave the metadata untouched, which is exactly what a split does when its
@@ -1228,7 +1228,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       coordinator =
         start_coordinator(
-          live_brokers: fn -> [primary, :b, :c] end,
+          live_brokers: fn -> [primary, b, :c] end,
           metadata_source: source,
           apply_command: apply,
           probe_timeout: 500
@@ -1315,14 +1315,14 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       # effect and would still pass if the fence were called and happened to fail. Both states are put
       # in front of the same pass: one segment already fenced, one merely active.
       {:ok, fenced} = Agent.start_link(fn -> [] end)
-      primary = start_broker()
-      {metadata, segment_id} = active_segment([primary, :b, :c], [primary], ["x", "y"])
+      [primary, b] = [start_broker(), start_broker()]
+      {metadata, segment_id} = active_segment([primary, b, :c], [primary, b], ["x", "y"])
       {source, apply} = metadata_store(metadata)
       {:ok, 2, _bytes} = ReplicationServer.seal(primary, segment_id, 0)
 
       coordinator =
         start_coordinator(
-          live_brokers: fn -> [primary, :b, :c] end,
+          live_brokers: fn -> [primary, b, :c] end,
           metadata_source: source,
           apply_command: apply,
           fence: fn replica, _segment, _base ->
@@ -1366,8 +1366,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     end
 
     test "does not touch a segment whose primary is dead: that is failover's case, with its own rule" do
-      # Sealing a dead primary's segment needs the seal quorum `Malachi.Cluster.Failover` applies, and
-      # this pass has none, so it must never be the one to reach such a segment.
+      # A dead primary's segment is a failover candidate already, so asking its copies would tell nothing.
       b = start_broker()
       c = start_broker()
       {metadata, segment_id} = active_segment([:dead_primary, b, c], [b, c], ["x", "y"])
@@ -1385,6 +1384,80 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       # Failover still seals it, on its own seal quorum.
       HealCoordinator.heal_now(coordinator)
       assert Metadata.get_segment(source.(), segment_id).state == :sealed
+    end
+  end
+
+  describe "a fence whose seal never landed, once the replicas are back" do
+    # What a failover, or an operator's seal of a blocked range, leaves when it is cut short between its fences and
+    # its command. Every replica is in the view, so no failover rule names the segment.
+    setup do
+      [primary, b, c] = [start_broker(), start_broker(), start_broker()]
+      %{primary: primary, b: b, c: c, set: [primary, b, c]}
+    end
+
+    defp heal(ctx, metadata, opts \\ []) do
+      {source, apply} = metadata_store(metadata)
+      seams = [live_brokers: fn -> ctx.set end, metadata_source: source, apply_command: apply, probe_timeout: 500]
+      coordinator = start_coordinator(Keyword.merge(seams, opts))
+      log = ExUnit.CaptureLog.capture_log([level: :info], fn -> HealCoordinator.heal_now(coordinator) end)
+      {source.(), log}
+    end
+
+    test "a fenced follower gets the segment sealed, though its primary is healthy", ctx do
+      {metadata, id} = active_segment(ctx.set, ctx.set, ["x", "y"])
+      {:ok, 2, _bytes} = ReplicationServer.seal(ctx.c, id, 0)
+
+      {healed, log} = heal(ctx, metadata)
+      assert %{state: :sealed, length: 2} = Metadata.get_segment(healed, id)
+      assert log =~ "(fenced_follower)"
+    end
+
+    test "a fenced primary is sealed only once the seal quorum answered", ctx do
+      {metadata, id} = active_segment([ctx.primary, :b, :c], [ctx.primary], ["x"])
+      {:ok, 1, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
+
+      {healed, _log} = heal(ctx, metadata, live_brokers: fn -> [ctx.primary, :b, :c] end)
+      assert Metadata.get_segment(healed, id).state == :active
+    end
+
+    test "a copy that failed does not vouch for a fenced primary", ctx do
+      {metadata, id} = active_segment([ctx.primary, ctx.b, :c], [ctx.primary, ctx.b], ["x"])
+      {:ok, 1, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
+      :ok = ReplicationServer.fail_copy(ctx.b, id, :eio)
+
+      {healed, _log} = heal(ctx, metadata, live_brokers: fn -> [ctx.primary, ctx.b, :c] end)
+      assert Metadata.get_segment(healed, id).state == :active
+    end
+
+    test "a follower that ends past the fenced primary is not cut off: the segment is sealed at its end", ctx do
+      {metadata, id} = active_segment(ctx.set, [ctx.primary], ["x"])
+      {:ok, 1, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
+      {:ok, 2} = ReplicationServer.follow(ctx.b, id, 0, records(["x", "y", "z"]))
+
+      {healed, log} = heal(ctx, metadata)
+      assert %{state: :sealed, length: 3, replica_set: [head | _]} = Metadata.get_segment(healed, id)
+      assert head == ctx.b
+      assert log =~ "(copy_past_fence)"
+    end
+
+    test "followers of a segment that only its roll has fenced so far stay writable", ctx do
+      {metadata, id} = active_segment(ctx.set, ctx.set, ["x"])
+      {:ok, 1, _bytes} = ReplicationServer.seal(ctx.primary, id, 0)
+
+      {_healed, _log} = heal(ctx, metadata)
+      for follower <- [ctx.b, ctx.c], do: assert(ReplicationServer.fenced_segments(follower, [{id, 0}]) == {:ok, %{}})
+    end
+
+    test "a follower fenced by a seal that landed while the pass ran fences nobody else", ctx do
+      {metadata, id} = active_segment(ctx.set, ctx.set, ["x"])
+      {:ok, 1, bytes} = ReplicationServer.seal(ctx.c, id, 0)
+      segment = Metadata.get_segment(metadata, id)
+      {sealed, :ok} = Metadata.apply(metadata, Metadata.seal_command(segment, 1, bytes, 0))
+      reads = start_supervised!({Agent, fn -> 0 end}, id: :landed_reads)
+      source = fn -> if Agent.get_and_update(reads, &{&1, &1 + 1}) == 0, do: metadata, else: sealed end
+
+      heal(ctx, metadata, metadata_source: source)
+      assert ReplicationServer.fenced_segments(ctx.b, [{id, 0}]) == {:ok, %{}}
     end
   end
 
@@ -1479,14 +1552,14 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     end
 
     test "a command the broker does not answer stops the rest of them, says so once, and the coordinator stays up" do
-      primary = start_broker()
+      [primary, b] = [start_broker(), start_broker()]
 
       # Two orphaned fences, so the pass has two commands to hand over.
       metadata =
         Enum.reduce(["events", "more"], Metadata.new(), fn topic, meta ->
           {meta, {:ok, root}} = Metadata.apply(meta, {:create_topic, topic, 4})
-          {meta, :ok} = Metadata.apply(meta, {:register_segment, root, {root, 0}, [primary, :b, :c], 0})
-          {:ok, _last} = ReplicationServer.follow(primary, {root, 0}, 0, records(["x"]))
+          {meta, :ok} = Metadata.apply(meta, {:register_segment, root, {root, 0}, [primary, b, :c], 0})
+          for r <- [primary, b], do: {:ok, _last} = ReplicationServer.follow(r, {root, 0}, 0, records(["x"]))
           {:ok, 1, _bytes} = ReplicationServer.seal(primary, {root, 0}, 0)
           meta
         end)
@@ -1495,7 +1568,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       coordinator =
         start_coordinator(
-          live_brokers: fn -> [primary, :b, :c] end,
+          live_brokers: fn -> [primary, b, :c] end,
           metadata_source: fn -> metadata end,
           apply_command: fn command ->
             send(test_pid, {:handed, command})
@@ -1518,14 +1591,14 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     end
 
     test "a seal whose read-back times out is neither counted nor reported, and the coordinator stays up" do
-      primary = start_broker()
-      {metadata, segment_id} = active_segment([primary, :b, :c], [primary], ["x"])
+      [primary, b] = [start_broker(), start_broker()]
+      {metadata, segment_id} = active_segment([primary, b, :c], [primary, b], ["x"])
       {source, apply} = metadata_store(metadata)
       {:ok, 1, _bytes} = ReplicationServer.seal(primary, segment_id, 0)
 
       coordinator =
         start_coordinator(
-          live_brokers: fn -> [primary, :b, :c] end,
+          live_brokers: fn -> [primary, b, :c] end,
           # the pass's read and its re-read after the fence probe answer; the read-back after the seal does not
           metadata_source: answers(source, 2),
           apply_command: apply,
@@ -1544,14 +1617,14 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     end
 
     test "an orphan whose re-read after the fence probe times out is left for the next pass" do
-      primary = start_broker()
-      {metadata, segment_id} = active_segment([primary, :b, :c], [primary], ["x"])
+      [primary, b] = [start_broker(), start_broker()]
+      {metadata, segment_id} = active_segment([primary, b, :c], [primary, b], ["x"])
       {source, apply} = metadata_store(metadata)
       {:ok, 1, _bytes} = ReplicationServer.seal(primary, segment_id, 0)
 
       coordinator =
         start_coordinator(
-          live_brokers: fn -> [primary, :b, :c] end,
+          live_brokers: fn -> [primary, b, :c] end,
           metadata_source: answers_once(source),
           apply_command: apply,
           probe_timeout: 500

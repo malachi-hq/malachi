@@ -44,24 +44,24 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
   end
 
   describe "candidates/2 (what the coordinator must ask about)" do
-    test "names the active segments whose primary is LIVE, grouped by that primary" do
+    test "names every live copy of the active segments whose primary is LIVE, grouped by replica" do
       {metadata, id} = active_segment([:a, :b, :c])
 
-      assert OrphanedFence.candidates(metadata, [:a, :b, :c]) == [{:a, [{id, 0}]}]
+      assert OrphanedFence.candidates(metadata, [:a, :c]) == [{:a, [{id, 0}]}, {:c, [{id, 0}]}]
     end
 
-    test "groups a primary's segments into one entry, so the pass makes one call per primary" do
+    test "groups a replica's segments into one entry, so the pass makes one call per replica" do
       {metadata, [sealed, events_head, orders_head]} =
         metadata_with([
           {"events", [{0, [:a, :b], 0, 5}, {1, [:a, :b], 5, nil}]},
           {"orders", [{0, [:a, :c], 0, nil}]}
         ])
 
-      # :a is the primary of two active segments across two ranges, and they arrive as ONE entry: the
-      # pass makes a call per primary, not per segment. Each carries its START OFFSET, which is what
+      # :a holds two active segments across two ranges, and they arrive as ONE entry: the
+      # pass makes a call per replica, not per segment. Each carries its START OFFSET, which is what
       # seats a log the probed server has not opened. The sealed segment is not asked about at all.
       assert OrphanedFence.candidates(metadata, [:a, :b, :c]) ==
-               [{:a, [{events_head, 5}, {orders_head, 0}]}]
+               [{:a, [{events_head, 5}, {orders_head, 0}]}, {:b, [{events_head, 5}]}, {:c, [{orders_head, 0}]}]
 
       refute Enum.any?(OrphanedFence.candidates(metadata, [:a, :b, :c]), fn {_p, segments} ->
                Enum.any?(segments, &match?({^sealed, _offset}, &1))
@@ -78,11 +78,10 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
 
     test "is disjoint from Failover.candidates/2, so neither pass can act on the other's segments" do
       # The same metadata, the same live set: a segment belongs to exactly one of the two policies,
-      # decided by whether its primary answers. Sealing an orphaned fence uses the primary's own
-      # answer and needs no majority; failover cannot, which is why the split must be total.
+      # decided by whether its primary answers.
       {metadata, id} = active_segment([:a, :b, :c])
 
-      assert OrphanedFence.candidates(metadata, [:a, :b]) == [{:a, [{id, 0}]}]
+      assert OrphanedFence.candidates(metadata, [:a, :b]) == [{:a, [{id, 0}]}, {:b, [{id, 0}]}]
       assert Failover.candidates(metadata, [:a, :b]) == []
 
       assert OrphanedFence.candidates(metadata, [:b, :c]) == []
@@ -156,6 +155,45 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
       {metadata, id} = active_segment([:a, :b, :c])
 
       assert [{:seal_segment, ^id, _length, _bytes, @now}] = OrphanedFence.plan(metadata, %{id => {1, 10}}, @now)
+    end
+  end
+
+  describe "judge/3 (what a fenced copy calls for)" do
+    defp judge(replica_set, fenced, measured) do
+      test_pid = self()
+
+      OrphanedFence.judge(%{replica_set: replica_set}, fenced, fn ->
+        send(test_pid, :measured)
+        measured
+      end)
+    end
+
+    test "a fenced primary is an orphan once the seal quorum answered and no copy ends past it" do
+      assert judge([:a, :b, :c], %{a: {5, 50}}, %{b: 5}) == {:orphan, {5, 50}}
+      assert judge([:a, :b, :c], %{a: {5, 50}}, %{b: 3, c: 5}) == {:orphan, {5, 50}}
+      # one replica, and two (whose acknowledgements needed both), are covered by the primary alone
+      assert judge([:a], %{a: {5, 50}}, %{}) == {:orphan, {5, 50}}
+      assert judge([:a, :b], %{a: {5, 50}}, %{}) == {:orphan, {5, 50}}
+    end
+
+    test "below the seal quorum it waits, whatever the primary says" do
+      assert judge([:a, :b, :c], %{a: {5, 50}}, %{}) == :wait
+      assert judge([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 5}) == :wait
+    end
+
+    test "a copy that ends past the fenced primary sends the segment to failover" do
+      assert judge([:a, :b, :c], %{a: {5, 50}}, %{b: 7}) == {:failover, :copy_past_fence}
+    end
+
+    test "a fenced follower sends it to failover, without measuring anything" do
+      assert judge([:a, :b, :c], %{b: {5, 50}}, %{}) == {:failover, :fenced_follower}
+      assert judge([:a, :b, :c], %{a: {5, 50}, c: {4, 40}}, %{}) == {:failover, :fenced_follower}
+      refute_received :measured
+    end
+
+    test "a fenced copy that is no longer in the replica set says nothing" do
+      assert judge([:a, :b, :c], %{z: {5, 50}}, %{b: 5}) == :wait
+      refute_received :measured
     end
   end
 end

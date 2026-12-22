@@ -204,7 +204,7 @@ defmodule Malachi.Cluster.ReactiveHealingTest do
     # Sealed rather than promoted: a promoted replica could be behind the offsets the dead primary
     # already acknowledged, and would then reissue them. A sealed segment can never hand an offset out
     # twice, and the store refuses appends to it even if the old primary comes back.
-    assert [{:seal_segment, sealed_id, 1, _bytes, _at}, {:set_segment_replicas, _same, [live_head | _]}] =
+    assert [{:seal_segment, sealed_id, 1, _bytes, _at}, {:set_segment_replicas, _same, [live_head | _], _seen}] =
              result.applied
 
     # The sealed segment is read from a live replica right away: reads route at the head, and the head
