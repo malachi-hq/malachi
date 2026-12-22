@@ -370,6 +370,19 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert render_retention(retention()) =~ "malachi_group_lag_unmeasured 0\n"
     end
 
+    test "the blocked ranges are a gauge with no series while no healer here has counted them" do
+      export = fn blocked ->
+        MetricsFixtures.system()
+        |> Prometheus.export([], flush(), retention(), [], %{records: [], unmeasured: 0}, blocked)
+        |> IO.iodata_to_binary()
+      end
+
+      assert export.(3) =~ "malachi_blocked_ranges 3\n"
+      assert export.(0) =~ "malachi_blocked_ranges 0\n"
+      assert export.(nil) =~ "# TYPE malachi_blocked_ranges gauge\n"
+      refute export.(nil) =~ ~r/^malachi_blocked_ranges/m
+    end
+
     defp render_retention(retention),
       do: Prometheus.export(MetricsFixtures.system(), [], flush(), retention) |> IO.iodata_to_binary()
 

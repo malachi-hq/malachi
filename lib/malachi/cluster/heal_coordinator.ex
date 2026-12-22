@@ -176,6 +176,7 @@ defmodule Malachi.Cluster.HealCoordinator do
 
   require Logger
 
+  alias Malachi.Cluster.BlockedRange
   alias Malachi.Cluster.Failover
   alias Malachi.Cluster.OrphanedFence
   alias Malachi.Cluster.PeriodicWorker
@@ -287,7 +288,12 @@ defmodule Malachi.Cluster.HealCoordinator do
 
   # The gate belongs to the tick alone: `heal_now/1` is a manual trigger and ignores it.
   defp heal_if_leader(state) do
-    if state.leader?.(), do: state |> run() |> elem(1), else: state
+    if state.leader?.() do
+      state |> run() |> elem(1)
+    else
+      Telemetry.blocked_ranges(nil)
+      state
+    end
   end
 
   # --- internals ---
@@ -369,6 +375,7 @@ defmodule Malachi.Cluster.HealCoordinator do
     applied = healed.applied ++ seals ++ orphans ++ rotted
     state = apply_commands(state, seals ++ orphans ++ rotted ++ healed.applied)
     state = report_pass(state, metadata, live, candidates, seals, started)
+    report_blocked(metadata, live, failed, candidates)
 
     discard_replaced_copies(state, replaced_copies(healed.applied, failed))
     report_orphans(orphans, state, clock)
@@ -385,6 +392,28 @@ defmodule Malachi.Cluster.HealCoordinator do
 
     {%{applied: applied, below_min_domains: healed.below_min_domains, failed: healed.failed, repaired: healed.repaired},
      state}
+  end
+
+  # The blocked ranges gauge: the candidates this pass probed without reaching the seal quorum, and the segments with no
+  # replica left to probe, which are never candidates. A vnode whose metadata could not be read answers an empty one,
+  # which would read as nothing blocked, so a pass over no segment reports nothing.
+  defp report_blocked(%{segments: segments}, _live, _failed, _candidates) when map_size(segments) == 0,
+    do: Telemetry.blocked_ranges(nil)
+
+  defp report_blocked(metadata, live, failed, candidates) do
+    probed = MapSet.new(candidates, fn {segment, _statuses, _answered, _reason} -> segment.id end)
+
+    below =
+      Enum.count(candidates, fn {segment, _statuses, answered, _reason} ->
+        not Failover.seal_quorum?(answered, segment.replica_set)
+      end)
+
+    unreachable =
+      metadata
+      |> BlockedRange.blocked(MapSet.new(live), failed)
+      |> Enum.count(&(&1.available == 0 and &1.segment.id not in probed))
+
+    Telemetry.blocked_ranges(below + unreachable)
   end
 
   # Handed to the broker one at a time, and stopped at the first that does not answer: a broker busy past the

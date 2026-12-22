@@ -181,6 +181,8 @@ defmodule Malachi.Cluster.ReplicationServer do
            inflight: %{term() => [batch()]},
            pending: %{term() => :queue.queue()},
            committed: %{term() => non_neg_integer()},
+           started_at: integer(),
+           opened_ends: %{term() => non_neg_integer()},
            group_commit: boolean(),
            gc_interval: pos_integer(),
            gc_timer: reference() | nil,
@@ -530,6 +532,30 @@ defmodule Malachi.Cluster.ReplicationServer do
     :exit, _reason -> {:error, :unreachable}
   end
 
+  @typedoc "What `seal_evidence/4` answers of one copy."
+  @type seal_evidence :: {:ok, Malachi.Cluster.BlockedRange.copy()} | :missing | {:error, term()}
+
+  @doc """
+  What this server's copies of `segments` (each `{segment_id, base_offset}`) say about where a blocked segment may
+  be sealed (`Malachi.Cluster.BlockedRange`), as `{:ok, evidence, unmeasured}`. Nothing is fenced.
+
+  Two things set it apart from `durable_stats/4`. A copy with no file on disk is `:missing` and stays so: seating an
+  empty log at the segment's base would make a replaced disk look like a copy that ends where the segment starts.
+  And each copy says which of its records this process may have acknowledged, or found on disk when it opened the
+  log and so cannot speak for: nothing at or past its `floor` was acknowledged, provided this server is the
+  segment's primary. The floor of a follower says nothing.
+
+  Batched, with the budget and the unmeasured rest of `stored_bytes_of/4` and for the same reason: opening a copy
+  this process has not touched yet scans its file.
+  """
+  @spec seal_evidence(term(), [{term(), non_neg_integer()}], timeout(), non_neg_integer()) ::
+          {:ok, %{optional(term()) => seal_evidence()}, [term()]} | {:error, term()}
+  def seal_evidence(ref, segments, timeout \\ 5_000, budget_ms \\ 100) do
+    GenServer.call(ref, {:seal_evidence, segments, budget_ms}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
   @doc """
   Records, durably, that this server's copy of `segment_id` is settled. The caller has already checked that the
   copy holds exactly the records its seal names and measures above the recorded `byte_size`. This server does not
@@ -839,6 +865,10 @@ defmodule Malachi.Cluster.ReplicationServer do
       inflight: %{},
       pending: %{},
       committed: %{},
+      # What tells the records this process may have acknowledged from the ones it cannot have (`seal_evidence/4`):
+      # when it started, and where each log it holds open ended when it opened it.
+      started_at: System.system_time(:millisecond),
+      opened_ends: %{},
       # Group commit under replication (NorthGuard: fsync on every replica, coalesced by time/count/size,
       # before the produce ack). With it on, appends buffer, the primary defers its own tracker ack and
       # each follower defers its cumulative durable ack to the next `:gc_flush` tick (`gc_interval`),
@@ -1049,6 +1079,7 @@ defmodule Malachi.Cluster.ReplicationServer do
       close_damaged(state, segment_id)
       | failed: Map.delete(state.failed, segment_id),
         lost_unflushed: Map.delete(state.lost_unflushed, segment_id),
+        opened_ends: Map.delete(state.opened_ends, segment_id),
         damaged_work: forget_damaged_work(state.damaged_work, &(&1 == segment_id))
     }
 
@@ -1092,6 +1123,12 @@ defmodule Malachi.Cluster.ReplicationServer do
   def handle_call({:stored_bytes_of, segment_ids, budget_ms}, _from, state) do
     deadline = System.monotonic_time(:millisecond) + budget_ms
     {:reply, measure_until(state, segment_ids, deadline, %{}), state}
+  end
+
+  def handle_call({:seal_evidence, segments, budget_ms}, _from, state) do
+    deadline = System.monotonic_time(:millisecond) + budget_ms
+    {state, evidence, unmeasured} = evidence_until(state, segments, deadline, %{})
+    {:reply, {:ok, evidence, unmeasured}, state}
   end
 
   def handle_call({:durable_end, segment_id, base_offset}, _from, state) do
@@ -1875,6 +1912,7 @@ defmodule Malachi.Cluster.ReplicationServer do
         with :ok <- raise_format_marker(state, format),
              {:ok, log} <- Log.recover(segment_directory(state.directory, segment_id), opts) do
           report_integrity(log.integrity, segment_id)
+          state = put_in(state.opened_ends[segment_id], log.next_offset)
           {:ok, put_log(state, segment_id, log), log}
         end
     end
@@ -2251,6 +2289,52 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
+  defp evidence_until(state, [], _deadline, evidence), do: {state, evidence, []}
+
+  defp evidence_until(state, [{segment_id, base_offset} | rest] = segments, deadline, evidence) do
+    if map_size(evidence) > 0 and System.monotonic_time(:millisecond) >= deadline do
+      {state, evidence, Enum.map(segments, &elem(&1, 0))}
+    else
+      {answer, state} = evidence_of(state, segment_id, base_offset)
+      evidence_until(state, rest, deadline, Map.put(evidence, segment_id, answer))
+    end
+  end
+
+  defp evidence_of(state, segment_id, base_offset) do
+    with :ok <- copy_present(state, segment_id),
+         {:ok, state, log} <- vouching_segment(state, segment_id, base_offset) do
+      copy = %{
+        end_offset: log.next_offset,
+        fenced: Log.sealed?(log),
+        floor: floor_of(state, segment_id),
+        started_at: state.started_at
+      }
+
+      {{:ok, copy}, state}
+    else
+      :missing -> {:missing, state}
+      {:error, reason, state} -> {{:error, reason}, state}
+    end
+  end
+
+  # A failed copy is left to `open_segment/3`, which answers why it failed.
+  defp copy_present(state, segment_id) do
+    if Map.has_key?(state.logs, segment_id) or Map.has_key?(state.failed, segment_id) do
+      :ok
+    else
+      case Log.segment_offsets(segment_directory(state.directory, segment_id)) do
+        {:ok, []} -> :missing
+        {:ok, _base_offsets} -> :ok
+        {:error, reason} -> {:error, {:storage, reason}, state}
+      end
+    end
+  end
+
+  # The lowest end this copy can be cut to and still hold every record this process acknowledged, and every one it
+  # found on disk, which an earlier process may have acknowledged.
+  defp floor_of(state, segment_id),
+    do: max(committed_of(state, segment_id) + 1, Map.get(state.opened_ends, segment_id, 0))
+
   defp storage_answer({:ok, bytes}), do: bytes
   defp storage_answer({:error, reason}), do: {:error, {:storage, reason}}
 
@@ -2367,6 +2451,7 @@ defmodule Malachi.Cluster.ReplicationServer do
       | logs: logs,
         trackers: Map.delete(state.trackers, segment_id),
         committed: Map.delete(state.committed, segment_id),
+        opened_ends: Map.delete(state.opened_ends, segment_id),
         inflight: inflight_by_segment,
         pending: pending_by_segment,
         # Deferred follower acks for records that will now never be synced here.
@@ -2550,7 +2635,8 @@ defmodule Malachi.Cluster.ReplicationServer do
           state
           | logs: Map.delete(state.logs, segment_id),
             failed: Map.delete(state.failed, segment_id),
-            lost_unflushed: Map.delete(state.lost_unflushed, segment_id)
+            lost_unflushed: Map.delete(state.lost_unflushed, segment_id),
+            opened_ends: Map.delete(state.opened_ends, segment_id)
         }
 
       nil ->

@@ -26,6 +26,9 @@ defmodule Malachi.Console.Samples do
 
   @times_interval_ms 10_000
 
+  # How long one listing may hold a replication server (`replica_ends/1`).
+  @evidence_budget_ms 200
+
   @typedoc "A sampled read."
   @type result :: {:ok, Sampler.sample()} | {:error, :unavailable} | :none
 
@@ -184,6 +187,34 @@ defmodule Malachi.Console.Samples do
       other ->
         other
     end
+  end
+
+  @doc """
+  What the replication servers of this node hold of blocked segments
+  (`Malachi.Cluster.ReplicationServer.seal_evidence/4`), by segment id. `copies` names each server with the
+  segments to ask it about. The servers are the produce path, so a set of copies is asked about once per interval
+  however many operators look, and each is held for #{@evidence_budget_ms} ms and one copy more at most: a copy it
+  did not get to is `:unmeasured`.
+  """
+  @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: result()
+  def replica_ends(copies) do
+    Sampler.fetch(
+      {:replica_ends, copies},
+      fn -> read_evidence(copies) end,
+      Keyword.put(@sample_opts, :expire_ms, 60_000)
+    )
+  end
+
+  defp read_evidence(copies) do
+    Enum.reduce_while(copies, {:ok, %{}}, fn {ref, segments}, {:ok, acc} ->
+      case ReplicationServer.seal_evidence(ref, segments, @read_timeout_ms, @evidence_budget_ms) do
+        {:ok, evidence, unmeasured} ->
+          {:cont, {:ok, acc |> Map.merge(evidence) |> Map.merge(Map.new(unmeasured, &{&1, :unmeasured}))}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
   end
 
   # A list built from other metadata than the caller's (an older sample, or a read another caller started

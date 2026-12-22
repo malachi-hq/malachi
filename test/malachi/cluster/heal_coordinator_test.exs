@@ -361,6 +361,69 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert {:ok, 2} = ReplicationServer.replicate(b, segment_id, [b], 0, records(["late"]))
   end
 
+  describe "the blocked ranges a pass reports" do
+    # The healer's reports, by the process that made them: other coordinators run in this suite.
+    defp watch_blocked(coordinator) do
+      test = self()
+      handler = {:blocked, make_ref()}
+
+      :telemetry.attach(
+        handler,
+        [:malachi, :heal, :blocked_ranges],
+        fn _event, %{ranges: ranges}, _metadata, _config ->
+          if self() == coordinator, do: send(test, {:blocked_ranges, ranges})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+    end
+
+    defp blocked_after_pass(metadata, live, opts \\ []) do
+      {source, apply} = metadata_store(metadata)
+      seams = [live_brokers: fn -> live end, metadata_source: source, apply_command: apply, probe_timeout: 200]
+      coordinator = start_coordinator(seams ++ opts)
+      watch_blocked(coordinator)
+      ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+      assert_received {:blocked_ranges, ranges}
+      {ranges, coordinator}
+    end
+
+    test "counts a segment probed below the seal quorum, and one with no replica left to probe" do
+      b = start_broker()
+      {below, _id} = active_segment([:gone_a, b, :gone_c], [b], ["x"])
+      assert {1, _coordinator} = blocked_after_pass(below, [b])
+
+      {metadata, _id} = active_segment([:gone_a, :gone_b, :gone_c], [], [])
+      assert {1, _coordinator} = blocked_after_pass(metadata, [b])
+    end
+
+    test "does not count a segment the pass seals, or one that takes writes" do
+      [b, c] = [start_broker(), start_broker()]
+      {metadata, _id} = active_segment([:gone_a, b, c], [b, c], ["x"])
+      assert {0, _coordinator} = blocked_after_pass(metadata, [b, c])
+
+      [d, e] = [start_broker(), start_broker()]
+      {healthy, _id} = active_segment([d, e, :gone_a], [d, e], ["x"])
+      assert {0, _coordinator} = blocked_after_pass(healthy, [d, e])
+    end
+
+    test "says nothing over no segment, which is what metadata that could not be read looks like" do
+      assert {nil, _coordinator} = blocked_after_pass(Metadata.new(), [:a])
+    end
+
+    test "takes its count back when it stops leading" do
+      {:ok, leads} = Agent.start_link(fn -> true end)
+      {metadata, _id} = active_segment([:gone_a, :gone_b, :gone_c], [], [])
+      {1, coordinator} = blocked_after_pass(metadata, [:x], leader?: fn -> Agent.get(leads, & &1) end)
+
+      Agent.update(leads, fn _leads -> false end)
+      send(coordinator, :tick)
+      _ = :sys.get_state(coordinator)
+      assert_received {:blocked_ranges, nil}
+    end
+  end
+
   test "a pass below the seal quorum does not call the fence at all" do
     # The seam, watched directly, because the test above can only observe the absence of an effect and
     # would still pass if the fence were called and happened to fail.

@@ -254,6 +254,10 @@ defmodule Malachi.Broker do
      |> publish_starts()}
   end
 
+  @doc "The size at which an active segment rolls when `:segment_max_bytes` is not set."
+  @spec default_segment_max_bytes() :: pos_integer()
+  def default_segment_max_bytes, do: @default_segment_max_bytes
+
   defp validate_policy!(brokers, replication_factor, segment_max_bytes) do
     cond do
       not (is_list(brokers) and brokers != []) ->

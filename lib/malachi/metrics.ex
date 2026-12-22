@@ -414,6 +414,26 @@ defmodule Malachi.Metrics do
     %{records: Enum.sort(records), unmeasured: unmeasured |> List.flatten() |> Enum.sum()}
   end
 
+  @doc """
+  Replaces `reporter`'s count of the ranges blocked for lack of replicas (one healer per vnode this node leads, or one
+  for the node), or drops it when `ranges` is `nil`: a healer that no longer leads, or that read no segment, knows
+  nothing, and a zero would say that nothing is blocked.
+  """
+  @spec record_blocked_ranges(pid(), non_neg_integer() | nil) :: :ok
+  def record_blocked_ranges(reporter, nil) when is_pid(reporter), do: put_report(:blocked_ranges, reporter, %{})
+
+  def record_blocked_ranges(reporter, ranges) when is_pid(reporter) and is_integer(ranges),
+    do: put_report(:blocked_ranges, reporter, %{all: %{ranges: ranges}})
+
+  @doc "The blocked ranges of the vnodes this node heals, added up, or `nil` when no healer here has reported."
+  @spec blocked_ranges() :: non_neg_integer() | nil
+  def blocked_ranges do
+    case :ets.match(@metrics_table, {{:report, :blocked_ranges, :_, :all}, %{ranges: :"$1"}}) do
+      [] -> nil
+      counts -> counts |> List.flatten() |> Enum.sum()
+    end
+  end
+
   # One row per label. A topic belongs to one vnode, so one reporter names it; two do only while a vnode
   # split moves it between two vnodes this node leads, and then the larger report is the one that stands,
   # rather than a sum that would count the same disk twice.

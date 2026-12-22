@@ -162,6 +162,20 @@ defmodule Malachi.Console.Reads do
     }
   end
 
+  @doc """
+  Where this node's copies of blocked segments end, by segment id, for the blocked ranges listing
+  (`Malachi.Console.Samples.replica_ends/1`). `copies` names each replication server of this node with the segments
+  it is asked about. A sample that could not be taken now exits, which the fan-out counts as a node that did not
+  answer: an operator decides what to give up on these numbers, so an older one is not offered as current.
+  """
+  @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: %{optional(term()) => term()}
+  def replica_ends(copies) do
+    case Samples.replica_ends(copies) do
+      {:ok, %{value: evidence, stale: false}} -> evidence
+      _stale_or_unavailable -> exit(:replica_ends_unavailable)
+    end
+  end
+
   # The node-wide coordinator's name, and the prefix of each vnode's (`Malachi.Consumer.CoordinatorRouter`).
   @coordinator Malachi.LogGroupCoordinator
   @vnode_coordinator_prefix "#{@coordinator}."

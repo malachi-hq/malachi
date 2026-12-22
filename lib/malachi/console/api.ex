@@ -150,6 +150,41 @@ defmodule Malachi.Console.Api do
   lock ends and how long remains, from this node's replica of the lockout store, sampled. A store that
   could not be read is a 503, never an empty list.
 
+  ## `GET /api/v1/ranges/blocked`
+
+  The ranges that refuse writes because too few replicas of their active segment are left for the cluster to seal it
+  on its own (section 6.4, row 4 of table 10.3), at the `admin` role, sorted by topic, range and segment. Which
+  they are comes from this node's sampled metadata, its membership view and the failure latches of the alive nodes,
+  as for the segments of a topic; only the copies of the page's segments are then asked where they end, so a
+  cluster with thousands of blocked ranges costs one bounded question per node and page. Nothing is fenced.
+
+      {
+        "ranges": [{
+          "topic": "orders", "range": 0, "segment": 7, "state": "blocked", "reason": "primary_dead",
+          "start_offset": 1000, "answered": 1, "needed": 2,
+          "replicas": [
+            {"node": "malachi@10.0.0.1", "state": "down", "end_offset": null, "fenced": null},
+            {"node": "malachi@10.0.0.2", "state": "ok", "end_offset": 1450, "fenced": false},
+            {"node": "malachi@10.0.0.3", "state": "down", "end_offset": null, "fenced": null}
+          ],
+          "accept_offset": 1450, "next_offset": 3442930, "acknowledged_loss": "unknown",
+          "records": {"count": 12, "relation": "gte"},
+          "groups_ahead": {"count": 1, "groups": [{"group": "billing", "offset": 1462}]}
+        }],
+        "total": {"count": 1, "relation": "eq"}, "next_page_token": "", "complete": true
+      }
+
+  `state` is `fenced` when a copy already refuses writes (a seal that did not finish), and `recovering` when enough
+  copies answered after all, so the next heal pass seals the segment without an operator. A replica is `ok`, `empty`
+  (a copy with no record, which a replaced disk also looks like), `missing` (no file), `failed` (its storage
+  failed), `down` (not alive in this node's membership view, which is not proof that it stopped), `unanswered`,
+  `unsupported` (an older release), `unmeasured` (its node ran out of time) or `unavailable`.
+
+  `accept_offset` is where a manual seal would end the segment and `next_offset` where the next one would start.
+  `records` counts the discarded records known to have existed: 0 exactly when `acknowledged_loss` is `none`,
+  otherwise a floor taken from the consumer groups that read past the seal. All are `null` when no copy answered.
+  A membership view that could not be read is a 503: without one, every range would look blocked.
+
   ## `GET /api/v1/metrics/history`
 
   The per second history every node keeps for the last 300 seconds (row 11 of table 10.3), at the `viewer`
@@ -176,10 +211,12 @@ defmodule Malachi.Console.Api do
 
   import Plug.Conn
 
+  alias Malachi.Cluster.BlockedRange
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.Retention
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
+  alias Malachi.Console.BlockedView
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
   alias Malachi.Console.GroupsView
@@ -193,6 +230,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.Lag
   alias Malachi.IPAddress
+  alias Malachi.Metadata
 
   # How long each node waits for its connections to describe their streams; the fan-out's own bound is
   # looser, so a node whose connections are slow still answers, with them counted.
@@ -474,6 +512,32 @@ defmodule Malachi.Console.Api do
     end
   end
 
+  defp serve(conn, ["ranges", "blocked"], _subject) do
+    listing = blocked_listing()
+    {nodes, membership_unavailable} = blocked_nodes()
+
+    with {:ok, request} <- page_request(conn, listing),
+         {:ok, metadata, sample_members} <- sampled_metadata(),
+         {:membership, false} <- {:membership, membership_unavailable} do
+      health = Fanout.call(:copy_health, [], Keyword.put(fanout_opts(), :nodes, nodes))
+      failures = BlockedView.failures(health, metadata)
+      blocked = BlockedView.blocked(metadata, nodes, failures.failed)
+      # a node that could not say which of its copies failed may hide a blocked range
+      page = Page.page(blocked, request, listing, Fanout.partial?(health) or failures.unknown != [])
+
+      render = blocked_renderer(page.items, metadata, failures.failed, nodes)
+
+      json(
+        conn,
+        200,
+        page |> Page.to_json("ranges", render) |> Map.merge(Fanout.members(health)) |> Map.merge(sample_members)
+      )
+    else
+      {:membership, true} -> problem(conn, {:unavailable, %{"membership" => %{"state" => "unavailable"}}})
+      {:error, error} -> problem(conn, error)
+    end
+  end
+
   defp serve(conn, ["stream"], subject) do
     access = StreamAccess.watch(subject, Access.required_role(conn.method, conn.request_path))
     Malachi.Console.Stream.serve(conn, access, stream_opts())
@@ -549,6 +613,31 @@ defmodule Malachi.Console.Api do
       json(conn, 200, page |> Page.to_json(name, render) |> Map.merge(members) |> Map.merge(sample_members))
     else
       {:error, error} -> problem(conn, error)
+    end
+  end
+
+  # The nodes this node's membership view counts alive, or the ones a test names.
+  defp blocked_nodes do
+    case Keyword.fetch(fanout_opts(), :nodes) do
+      {:ok, nodes} -> {nodes, false}
+      :error -> Fanout.nodes_to_ask()
+    end
+  end
+
+  # Asks where the copies of one page's segments end, on the alive nodes and on any other this one is connected to: a
+  # node the view gave up on may still answer, which is how a segment about to recover is told apart. A node that is
+  # not connected is not dialled, since that would hold the request for the whole timeout.
+  defp blocked_renderer(items, metadata, failed, nodes) do
+    copies = BlockedView.copies_by_node(items, Enum.uniq(nodes ++ Node.list()))
+    opts = Keyword.put(fanout_opts(), :nodes, Map.keys(copies))
+    fanout = Fanout.call(:replica_ends, fn node -> [Map.fetch!(copies, node)] end, opts)
+    ranges = for %{segment: segment} <- items, range = metadata.ranges[segment.range_id], do: range
+    positions = BlockedRange.positions(metadata, ranges)
+    segment_max_bytes = BlockedRange.segment_max_bytes()
+
+    fn %{segment: segment} = item ->
+      evidence = BlockedView.evidence(segment, fanout, failed)
+      BlockedView.render(item, evidence, Map.get(positions, segment.range_id, []), segment_max_bytes)
     end
   end
 
@@ -674,6 +763,24 @@ defmodule Malachi.Console.Api do
 
   defp decode_text([text]), do: {:ok, text}
   defp decode_text(_fields), do: :error
+
+  # Blocked segments sort by topic, range and sequence, the order of their ids.
+  defp blocked_listing do
+    %{
+      kind: "blocked",
+      key: fn %{segment: %{range_id: {topic, range}, id: id}} -> {topic, range, Metadata.segment_seq(id)} end,
+      encode: fn {topic, range, segment} -> [topic, Integer.to_string(range), Integer.to_string(segment)] end,
+      decode: fn
+        [topic, range, segment] ->
+          with {:ok, range} <- decode_integer([range]), {:ok, segment} <- decode_integer([segment]) do
+            {:ok, {topic, range, segment}}
+          end
+
+        _fields ->
+          :error
+      end
+    }
+  end
 
   # A topic's segments sort by range, then by their sequence in it.
   defp segments_listing do

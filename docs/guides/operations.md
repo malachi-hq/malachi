@@ -132,6 +132,19 @@ Worth alerting on:
   counter means "a token arrived from an unexpected IP", which ordinary NAT rotation can also trigger, so
   set thresholds against that broader meaning. See `Malachi.Auth.SessionManager`.
 
+### Blocked ranges
+
+- **`malachi_blocked_ranges`**: ranges that refuse writes because so few replicas of their active segment are left
+  that the cluster cannot tell where its acknowledged records end, so it does not seal the segment on its own. The
+  node that heals a range counts it at each heal pass (its vnode's leader, or the membership leader of a control
+  plane that is not sharded): add the nodes up. **Alert on it staying over 0.**
+
+**No series is not zero.** A node that heals nothing, or that could not read the segments it heals, reports none. A
+vnode whose Raft group lost its own majority has no node to count its ranges, and `GET /ready` says so.
+
+`GET /api/v1/ranges/blocked` (role `admin`) names the ranges, with where each surviving copy ends. See
+[Sealing a blocked range](#sealing-a-blocked-range).
+
 ### Consumer group lag
 
 Every consumer group that committed an offset is measured, whether or not a policy lists it, every 15 seconds:
@@ -458,6 +471,28 @@ I/O error, which the log line names):
    replica elsewhere, remove this node's copy of the segment directory and let the cluster
    re-replicate it.
 3. Start the node again.
+
+## Sealing a blocked range
+
+A range takes writes while a majority of its active segment's replicas answer. When fewer are left, a heal pass
+seals the segment and a new one opens on other nodes, as long as enough of its replicas answer that at least one of
+them holds every acknowledged record (two of three at replication factor 3). Below that nobody can prove where the
+acknowledged records end, so the range stays blocked and `malachi_blocked_ranges` counts it.
+
+`GET /api/v1/ranges/blocked` lists those ranges:
+
+- `replicas` says what each one answered. `down` means that this node's membership view does not count its node
+  alive, **which is not proof that it stopped**: on the other side of a partition it may still be acknowledging
+  writes.
+- `state` is `recovering` when enough copies answer again. Nothing is left to do: the next heal pass seals the
+  segment.
+- `accept_offset` is the furthest end a surviving copy holds.
+- `acknowledged_loss` is `none` when the segment's primary is alive and has served the segment without a restart
+  since it opened: an acknowledgement always waits for the primary's own disk, so its copy holds every acknowledged
+  record. In every other case it is `unknown`, and `records` is only a floor, taken from the consumer groups that
+  read past the surviving copies.
+
+**Bring a replica back if you can.** One more copy is usually all the cluster needs, and nothing is lost.
 
 ## Chaos certification
 

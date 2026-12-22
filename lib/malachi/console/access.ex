@@ -171,6 +171,8 @@ defmodule Malachi.Console.Access do
             # Who is signed in and who is locked out name users and their addresses.
             {"GET", ["api", "v1", "sessions"], :admin},
             {"GET", ["api", "v1", "lockouts"], :admin},
+            # What a manual seal would give up, for the people who may order one.
+            {"GET", ["api", "v1", "ranges", "blocked"], :admin},
             # Reads of the cluster's operational state.
             {"GET", [], :viewer},
             {"GET", ["stream"], :viewer},
