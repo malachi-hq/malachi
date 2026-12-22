@@ -45,7 +45,7 @@ index 27adb61..435e361 100644
    Switches the cluster feature flag named `name` on, from this running node. The entry point
    `mix malachi.flag` reaches over RPC.
 diff --git a/lib/malachi/broker.ex b/lib/malachi/broker.ex
-index fc230fc..95d7d45 100644
+index efe22cf..e13234b 100644
 --- a/lib/malachi/broker.ex
 +++ b/lib/malachi/broker.ex
 @@ -480,6 +480,13 @@ defmodule Malachi.Broker do
@@ -95,13 +95,13 @@ index 95b7ab5..8a5a32a 100644
    @typedoc "A capability, which is also the name of the flag that requires it."
    @type capability :: atom()
 diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machine_version.ex
-index 461c4af..d925c31 100644
+index bc2e9ce..e887bad 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -143,7 +143,10 @@ defmodule Malachi.Cluster.MachineVersion do
    # id, expected_set, head, accept_offset, next_offset, sizes, at}`, and the topic export format that carries its mark.
    # And `{:register_segment, range, id, set, start_offset, format, opened_by}`, which names the process of the primary
-   # the segment was opened with.
+   # the segment was opened with, and whose refusal names the segment the range already has open.
 -  @code_version 18
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +  # scripts/docker-upgrade-chaos.sh, never into a release. Version 19 introduces
@@ -153,7 +153,7 @@ index dbeb287..6b7c4d6 100644
    # no_quorum the synchronous path returned. A batch already resolved by acks is simply gone.
    def handle_info({:replicate_timeout, segment_id, batch_ref}, state) do
 diff --git a/lib/malachi/metadata.ex b/lib/malachi/metadata.ex
-index ca7368b..043dcb7 100644
+index 5784be0..356302c 100644
 --- a/lib/malachi/metadata.ex
 +++ b/lib/malachi/metadata.ex
 @@ -448,7 +448,10 @@ defmodule Malachi.Metadata do
@@ -168,7 +168,7 @@ index ca7368b..043dcb7 100644
      }
    end
  
-@@ -585,6 +588,8 @@ defmodule Malachi.Metadata do
+@@ -598,6 +601,8 @@ defmodule Malachi.Metadata do
    def command_target_topic({:commit_offset, _group, topic, _offsets}), do: topic
    def command_target_topic({:commit_offset, _group, topic, _offsets, _generation}), do: topic
    def command_target_topic({:open_group, _group, topic}), do: topic
@@ -177,7 +177,7 @@ index ca7368b..043dcb7 100644
    def command_target_topic(command), do: List.first(routed_range_topics(command))
  
    @doc """
-@@ -1065,6 +1070,17 @@ defmodule Malachi.Metadata do
+@@ -1079,6 +1084,17 @@ defmodule Malachi.Metadata do
    # unknown command must not raise. Inside ra, `Malachi.Cluster.MachineVersion` refuses an unknown or
    # not-yet-effective command before it gets here, so an older replica never skips a command that a
    # newer one applies.

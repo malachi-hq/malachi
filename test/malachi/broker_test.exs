@@ -3064,7 +3064,7 @@ defmodule Malachi.BrokerTest do
     test "a failed register command aborts the produce instead of crashing", %{store: store} do
       # a command_fun that fails register_segment (as a Raft timeout would), passing others through
       failing = fn
-        dsrsm, _topic, {:register_segment, _range, _seg, _replicas, _offset} -> {dsrsm, {:error, :ra_down}}
+        dsrsm, _topic, command when elem(command, 0) == :register_segment -> {dsrsm, {:error, :ra_down}}
         dsrsm, topic, command -> DSRSM.command(dsrsm, topic, command)
       end
 
@@ -3484,7 +3484,7 @@ defmodule Malachi.BrokerTest do
 
       {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
       {commands, broker} = Broker.take_journal(broker)
-      assert Enum.any?(commands, &match?({:register_segment, _, _, _, _}, &1))
+      assert Enum.any?(commands, &(elem(&1, 0) == :register_segment))
 
       replayed = broker |> Broker.put_cache(stale, []) |> Broker.replay_journal(commands)
 

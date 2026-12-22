@@ -2637,9 +2637,11 @@ defmodule Malachi.Broker do
   defp register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
     # The register command can fail when the metadata is Raft-backed (e.g. an ra timeout); surface
     # it so the produce aborts cleanly instead of crashing. The cache/seq are advanced only on :ok.
-    register = &Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format, &1)
+    format = broker.segment_format
+    named = register_command(broker, range_id, segment_id, replica_set, start_offset)
+    plain = Metadata.register_command(range_id, segment_id, replica_set, start_offset, format)
 
-    case apply_registration(broker, register, opened_by(broker, replica_set)) do
+    case apply_registration(broker, named, plain) do
       {applied, :ok} ->
         active = %{
           id: segment_id,
@@ -2657,15 +2659,17 @@ defmodule Malachi.Broker do
 
         {:ok, broker}
 
-      {applied, {:error, reason}} when reason in [:segment_exists, :segment_overlap, :active_segment_exists] ->
+      {applied, {:error, {:range_open, reason, _segment}}} ->
         # Lost the registration race to another frontend: by id (`:segment_exists`), by offset
         # (`:segment_overlap`, this frontend derived a start below where the range already ends,
         # typically because a failover sealed the previous segment elsewhere), or because the range
         # already has a write head (`:active_segment_exists`, the rival registered first and its
         # segment is the one to write to). All three say the same thing, this view is stale, and all
-        # three have the same remedy. The returned metadata may already carry the winner's segment:
-        # adopt it and carry on; when it is still stale, surface the error and let the next produce
-        # adopt after the periodic metadata refresh.
+        # three have the same remedy. The refusal brought the winner's segment into the returned metadata:
+        # adopt it and carry on. A view that lacks an earlier segment too could not take it (a range's
+        # segments tile its offsets), so surface the error and let the next produce adopt after the
+        # periodic metadata refresh. A control plane not finalized on version 18 names no winner, and its
+        # bare reason below is that same error.
         case adopt_active_segment(applied, range_id) do
           {:ok, broker, _segment} -> {:ok, broker}
           :none -> {:error, reason}
@@ -2681,12 +2685,15 @@ defmodule Malachi.Broker do
 
   # Naming the primary's process takes a wider command, which a control plane not finalized on its version refuses with
   # the state unchanged. The segment is then registered without it: a rolling upgrade must not stop a range from
-  # opening one, and all it loses is a proof (`Malachi.Cluster.ReplicaIdentity`).
-  defp apply_registration(broker, register, nil), do: apply_metadata(broker, register.(nil))
+  # opening one, and it loses a proof (`Malachi.Cluster.ReplicaIdentity`) and the name of the winner in a race.
+  defp apply_registration(broker, named, plain) do
+    {applied, reply} = apply_metadata(broker, named)
+    if MachineVersion.refusal?(reply), do: apply_metadata(applied, plain), else: {applied, reply}
+  end
 
-  defp apply_registration(broker, register, opened_by) do
-    {applied, reply} = apply_metadata(broker, register.(opened_by))
-    if MachineVersion.refusal?(reply), do: apply_metadata(applied, register.(nil)), else: {applied, reply}
+  defp register_command(broker, range_id, segment_id, replica_set, start_offset) do
+    opened_by = opened_by(broker, replica_set)
+    Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format, opened_by)
   end
 
   defp opened_by(broker, [primary | _followers]),
@@ -2857,6 +2864,10 @@ defmodule Malachi.Broker do
     root_seq = previous |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq()
     [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
   end
+
+  # What a refused registration put in the cache is the segment the log has open, not the one asked for.
+  defp journal_put(journal, _command, {:error, {:range_open, _reason, segment}}, _applied, _previous),
+    do: [Metadata.registration(segment) | journal]
 
   defp journal_put(journal, command, _reply, _applied, _previous), do: [command | journal]
 

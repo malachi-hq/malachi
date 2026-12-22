@@ -65,6 +65,14 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
 
   defp cas_refused?(_command, _reply), do: false
 
+  # A registration the log refused. A cache that lags would take it, and hold a segment the control plane never placed
+  # there: this frontend would write to a primary of its own, beside the real one. When the refusal says which segment
+  # the range has open, the cache takes that one.
+  defp refused_registration({:error, {:range_open, _reason, segment}}, metadata, now_ms),
+    do: elem(Metadata.apply(metadata, Metadata.registration(segment), now_ms), 0)
+
+  defp refused_registration({:error, _reason}, metadata, _now_ms), do: metadata
+
   @doc """
   Stateless form: submit `command` to the Raft cluster at `server_id` (a server id, or a location listing
   several to try in order) and apply it to the **caller's**
@@ -83,8 +91,9 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
         # So was a legal hold's refusal (#307): the hold may have committed through another node, and a cache that
         # has not seen it would delete, purge or drop what the log kept. And so was a command on a topic a vnode
         # split is moving or has moved: the fence, or the arc the vnode ceded, may not be in this cache, which
-        # would hold a topic or a position the log does not. Other refusals from the metadata are
-        # deterministic and still applied, so a stale cache converges on them.
+        # would hold a topic or a position the log does not. A refused registration is followed as the log holds the
+        # range (`refused_registration/3`). Other refusals from the metadata are deterministic and still applied, so
+        # a stale cache converges on them.
         if MachineVersion.refusal?(reply) or cas_refused?(command, reply) or refused_commit?(command, reply) or
              reply in [{:error, :legal_hold}, {:error, :migrating}],
            do: {metadata, reply},
@@ -114,6 +123,9 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
     {metadata, _reply} = Metadata.apply(metadata, {:set_segment_replicas, id, expected}, now_ms)
     elem(Metadata.apply(metadata, command, now_ms), 0)
   end
+
+  defp follow(metadata, command, {:error, _reason} = refused, now_ms) when elem(command, 0) == :register_segment,
+    do: refused_registration(refused, metadata, now_ms)
 
   defp follow(metadata, command, _reply, now_ms), do: elem(Metadata.apply(metadata, command, now_ms), 0)
 

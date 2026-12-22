@@ -46,12 +46,15 @@ defmodule Malachi.Cluster.ReplicaIdentityTest do
       %{state: state, root: root, id: {root, 0}}
     end
 
+    defp older(ctx, format), do: Metadata.register_command(ctx.root, ctx.id, [:a, :b, :c], 0, format)
+
     defp register(ctx, format \\ :record, opened_by \\ @identity),
       do: Metadata.register_command(ctx.root, ctx.id, [:a, :b, :c], 0, format, opened_by)
 
     test "is the segment the older shapes register, with the process beside it", ctx do
       for format <- [:record, :batch] do
-        {plain, :ok} = Metadata.apply(ctx.state, register(ctx, format, nil), 5)
+        {plain, :ok} = Metadata.apply(ctx.state, older(ctx, format), 5)
+        assert {^plain, :ok} = Metadata.apply(ctx.state, register(ctx, format, nil), 5)
         {named, :ok} = Metadata.apply(ctx.state, register(ctx, format), 5)
         segment = Metadata.get_segment(named, ctx.id)
         assert segment.opened_by == @identity
@@ -61,7 +64,14 @@ defmodule Malachi.Cluster.ReplicaIdentityTest do
 
     test "is refused for the reasons they are, and for an identity that is not one", ctx do
       {state, :ok} = Metadata.apply(ctx.state, register(ctx), 5)
-      assert Metadata.apply(state, register(ctx), 5) == {state, {:error, :segment_exists}}
+      open = Metadata.get_segment(state, ctx.id)
+      assert Metadata.apply(state, older(ctx, :record), 5) == {state, {:error, :segment_exists}}
+      # the wider shape says which segment the range has open, whatever the reason, and only when it has one
+      assert Metadata.apply(state, register(ctx), 5) == {state, {:error, {:range_open, :segment_exists, open}}}
+      next = Metadata.register_command(ctx.root, {ctx.root, 1}, [:a], 0, :record, nil)
+      assert Metadata.apply(state, next, 5) == {state, {:error, {:range_open, :active_segment_exists, open}}}
+      {sealed, :ok} = Metadata.apply(state, {:seal_segment, ctx.id, 3, 30, 6})
+      assert Metadata.apply(sealed, register(ctx), 5) == {sealed, {:error, :segment_exists}}
       assert Metadata.apply(ctx.state, register(ctx, :avro), 5) == {ctx.state, {:error, {:unknown_format, :avro}}}
 
       not_one = {:register_segment, ctx.root, ctx.id, [:a], 0, :record, :a}

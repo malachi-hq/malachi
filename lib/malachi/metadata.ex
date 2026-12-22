@@ -225,7 +225,7 @@ defmodule Malachi.Metadata do
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer()}
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format()}
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format(),
-             Malachi.Cluster.ReplicaIdentity.t()}
+             Malachi.Cluster.ReplicaIdentity.t() | nil}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
@@ -493,9 +493,23 @@ defmodule Malachi.Metadata do
   def sealed_segment_id(_command), do: nil
 
   @doc """
-  The register command for a segment of `format`, opened by the process `opened_by` of its primary's replication server
-  (`Malachi.Cluster.ReplicaIdentity`). Without one, the shapes every release knows: the one that carries a format only
+  The register command for a segment of `format` in the shapes every release knows: the one that carries a format only
   for a batch segment.
+  """
+  @spec register_command(range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format()) ::
+          command()
+  def register_command(range_id, segment_id, replica_set, start_offset, :record),
+    do: {:register_segment, range_id, segment_id, replica_set, start_offset}
+
+  def register_command(range_id, segment_id, replica_set, start_offset, :batch),
+    do: {:register_segment, range_id, segment_id, replica_set, start_offset, :batch}
+
+  @doc """
+  The register command that names the process `opened_by` of the primary's replication server
+  (`Malachi.Cluster.ReplicaIdentity`), or `nil` when it is not known.
+
+  Refused because the range already has an open segment, it answers `{:error, {:range_open, reason, segment}}`, where
+  the older shapes answer `{:error, reason}`: whoever lost the race to open it learns which one to write to.
   """
   @spec register_command(
           range_id(),
@@ -505,16 +519,15 @@ defmodule Malachi.Metadata do
           Malachi.Log.Frames.format(),
           Malachi.Cluster.ReplicaIdentity.t() | nil
         ) :: command()
-  def register_command(range_id, segment_id, replica_set, start_offset, format, opened_by \\ nil)
-
-  def register_command(range_id, segment_id, replica_set, start_offset, :record, nil),
-    do: {:register_segment, range_id, segment_id, replica_set, start_offset}
-
-  def register_command(range_id, segment_id, replica_set, start_offset, :batch, nil),
-    do: {:register_segment, range_id, segment_id, replica_set, start_offset, :batch}
-
   def register_command(range_id, segment_id, replica_set, start_offset, format, opened_by),
     do: {:register_segment, range_id, segment_id, replica_set, start_offset, format, opened_by}
+
+  @doc "The command that registers `segment` as the control plane holds it, for a cache that missed its registration."
+  @spec registration(segment_meta()) :: command()
+  def registration(segment) do
+    %{id: id, range_id: range_id, replica_set: replica_set, start_offset: start_offset} = segment
+    register_command(range_id, id, replica_set, start_offset, segment_format(segment), segment[:opened_by])
+  end
 
   @doc """
   The seal command for `segment` ending at `end_offset` with `sizes` (`t:sizes/0`), at `at`.
@@ -741,10 +754,11 @@ defmodule Malachi.Metadata do
 
   # Registered as the shape below registers it, and only then marked, so the two cannot come to disagree on a rule.
   defp apply_unfenced(state, {:register_segment, range_id, segment_id, set, start_offset, format, opened_by}, at_ms)
-       when is_binary(opened_by) do
+       when is_binary(opened_by) or is_nil(opened_by) do
     case apply_unfenced(state, {:register_segment, range_id, segment_id, set, start_offset, format}, at_ms) do
+      {state, :ok} when is_nil(opened_by) -> {state, :ok}
       {state, :ok} -> {put_in(state.segments[segment_id][:opened_by], opened_by), :ok}
-      refused -> refused
+      {state, {:error, reason}} -> {state, {:error, with_open_segment(state, range_id, reason)}}
     end
   end
 
@@ -2200,6 +2214,14 @@ defmodule Malachi.Metadata do
   # write head, the offset is above what is sealed) is settled by the caller.
   # A record segment carries no `:format` and no `:stored_bytes`: it is what every segment was before formats
   # existed, its stored size is its logical size, and `segment_format/1` and `stored_bytes/1` answer for it.
+  # Why a registration was refused, with the segment the range has open when it has one.
+  defp with_open_segment(state, range_id, reason) do
+    case Enum.find(segments_of_range(state, range_id), &(&1.state == :active)) do
+      nil -> reason
+      segment -> {:range_open, reason, segment}
+    end
+  end
+
   defp register_new_segment(state, range_id, {segment_id, format}, replica_set, start_offset, opened_at) do
     segment = %{
       id: segment_id,

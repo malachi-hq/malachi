@@ -54,7 +54,11 @@ defmodule Malachi.BlockedRangesTest do
 
   # `opened_by` names the process of the primary, as a frontend that knows it does.
   defp register!(ctx, set, opened_by \\ nil) do
-    command = Metadata.register_command({@topic, 0}, @id, set, 0, :record, opened_by)
+    command =
+      if opened_by,
+        do: Metadata.register_command({@topic, 0}, @id, set, 0, :record, opened_by),
+        else: Metadata.register_command({@topic, 0}, @id, set, 0, :record)
+
     {:ok, :ok} = MetadataServer.command(ctx.server_id, command)
     :ok
   end
