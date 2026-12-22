@@ -148,7 +148,8 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
       {%{id("orders") => :unmeasured}, "unmeasured"},
       {%{id("orders") => :missing}, "missing"},
       {%{id("orders") => {:error, {:storage, :eio}}}, "failed"},
-      {%{id("orders") => {:error, :unknown_call}}, "unavailable"}
+      {%{id("orders") => {:error, :unknown_call}}, "unsupported"},
+      {%{id("orders") => {:error, :declared_holes}}, "unavailable"}
     ]
 
     for {answer, state} <- cases do

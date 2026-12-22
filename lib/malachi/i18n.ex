@@ -284,6 +284,12 @@ defmodule Malachi.I18n do
       "pt_BR" => "🗑️ Política de armazenamento %{policy} removida por %{actor}",
       "en_US" => "🗑️ Storage policy %{policy} deleted by %{actor}"
     },
+    blocked_range_sealed: %{
+      "pt_BR" =>
+        "🔒 Range %{range} do tópico %{topic} selado por %{actor} no offset %{offset}; %{lost} offsets declarados perdidos",
+      "en_US" =>
+        "🔒 Range %{range} of topic %{topic} sealed by %{actor} at offset %{offset}; %{lost} offsets declared lost"
+    },
     topic_policy_bound: %{
       "pt_BR" => "🔗 Tópico %{topic} vinculado à política %{policy} por %{actor}",
       "en_US" => "🔗 Topic %{topic} bound to policy %{policy} by %{actor}"
@@ -1868,6 +1874,41 @@ defmodule Malachi.I18n do
     "errors.policies.unavailable" => %{
       "pt_BR" => "As políticas não puderam ser lidas agora. Tente de novo em instantes.",
       "en_US" => "The policies could not be read right now. Try again shortly."
+    },
+    "errors.ranges.not_found" => %{
+      "pt_BR" => "O tópico não tem esse range.",
+      "en_US" => "The topic has no such range."
+    },
+    "errors.ranges.not_blocked" => %{
+      "pt_BR" =>
+        "O range não está bloqueado: há réplicas suficientes para o cluster selá-lo sozinho, ou ele já foi selado.",
+      "en_US" =>
+        "The range is not blocked: enough replicas are left for the cluster to seal it, or it is sealed already."
+    },
+    "errors.ranges.no_survivor" => %{
+      "pt_BR" => "Nenhuma réplica respondeu com uma cópia íntegra, então não há offset onde selar.",
+      "en_US" => "No replica answered with an intact copy, so there is no offset to seal at."
+    },
+    "errors.ranges.offset_not_accepted" => %{
+      "pt_BR" => "O range não pode ser selado nesse offset. O aceito é o maior fim entre as cópias que responderam.",
+      "en_US" =>
+        "The range cannot be sealed at that offset. The accepted one is the furthest end among the copies that answered."
+    },
+    "errors.ranges.loss_not_accepted" => %{
+      "pt_BR" => "O selo pode descartar registros confirmados, e isso não foi aceito.",
+      "en_US" => "The seal may discard acknowledged records, and that was not accepted."
+    },
+    "errors.ranges.insufficient_replicas" => %{
+      "pt_BR" => "Não há nós vivos suficientes para abrir o segmento seguinte.",
+      "en_US" => "Too few live nodes are left to open the next segment."
+    },
+    "errors.topics.legal_hold" => %{
+      "pt_BR" => "O tópico está sob retenção legal, que preserva os dados dele.",
+      "en_US" => "The topic is under a legal hold, which keeps its data."
+    },
+    "errors.cluster.control_plane_unavailable" => %{
+      "pt_BR" => "O plano de controle não respondeu. Leia os ranges bloqueados de novo antes de repetir.",
+      "en_US" => "The control plane did not answer. Read the blocked ranges again before retrying."
     }
   }
 

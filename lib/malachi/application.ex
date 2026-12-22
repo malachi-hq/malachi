@@ -1408,7 +1408,7 @@ defmodule Malachi.Application do
       replication_factor: replication_factor(),
       # The same floor the broker refuses to open an active segment below (`Malachi.Broker.replica_floor/1`),
       # over the same configured brokers, so a segment opened below it anyway is sealed by the next pass.
-      replica_floor: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes()))),
+      replica_floor: replica_floor(),
       leader?: leader?,
       # What a pass compares its live set with to tell it runs during an outage, when it logs what it did.
       expected_brokers: fn -> live_replication_refs(for n <- configured_nodes(), do: {Malachi.LogMembership, n}) end,
@@ -1833,6 +1833,24 @@ defmodule Malachi.Application do
     case Application.get_env(:malachi, :log_cluster) do
       nil -> local_topic_binding(topic)
       cluster -> clustered(cluster, configured_nodes(), &ReplicatedDSRSM.topic_binding_stable(&1, topic, &2))
+    end
+  end
+
+  @doc """
+  The vnode that owns `topic` by the topology of record, and where to reach it
+  (`Malachi.Cluster.ReplicatedDSRSM.topic_vnode/2`). `{:error, :no_topology}` in the data-plane sharding measurement
+  mode, which has no control plane to ask.
+  """
+  @spec topic_vnode(String.t()) :: {:ok, {atom(), RaCluster.location()}} | {:error, term()}
+  def topic_vnode(topic) do
+    case Application.get_env(:malachi, :log_cluster) do
+      nil ->
+        {:error, :no_topology}
+
+      cluster ->
+        clustered(cluster, configured_nodes(), fn read_topology, _timeout ->
+          with {:ok, topology} <- read_topology.(), do: ReplicatedDSRSM.topic_vnode(topology, topic)
+        end)
     end
   end
 
@@ -2697,8 +2715,12 @@ defmodule Malachi.Application do
   @spec live_replication_refs([{term(), node()}]) :: [{module(), node()}]
   def live_replication_refs(members), do: for({_name, node} <- members, do: {Malachi.LogReplication, node})
 
-  # The currently-alive broker set, derived from SWIM membership (fed to the broker + healer).
-  defp live_brokers do
+  @doc """
+  The currently alive broker set, derived from SWIM membership: what the broker places on, the healer judges by and
+  `Malachi.BlockedRanges` checks before it seals. Exits when the membership does not answer.
+  """
+  @spec live_brokers() :: [{module(), node()}]
+  def live_brokers do
     Malachi.LogMembership |> MembershipServer.alive_members() |> live_replication_refs()
   end
 
@@ -2714,6 +2736,13 @@ defmodule Malachi.Application do
   def broker_attributes_for(members, attributes_of) do
     Map.new(members, fn {_name, node} = member -> {{Malachi.LogReplication, node}, attributes_of.(member)} end)
   end
+
+  @doc """
+  The fewest live brokers this cluster opens an active segment on (`Malachi.Cluster.ReplicaTracker.replica_floor/2` over
+  the configured nodes), or `nil` when it has no floor.
+  """
+  @spec replica_floor() :: pos_integer() | nil
+  def replica_floor, do: ReplicaTracker.replica_floor(replication_factor(), length(Enum.uniq(configured_nodes())))
 
   defp replication_factor, do: Application.get_env(:malachi, :log_replication_factor, 3)
 

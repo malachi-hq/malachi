@@ -494,6 +494,53 @@ acknowledged records end, so the range stays blocked and `malachi_blocked_ranges
 
 **Bring a replica back if you can.** One more copy is usually all the cluster needs, and nothing is lost.
 
+When the replicas are gone for good, an administrator can seal the range at `accept_offset`. Producers then move to
+a new segment on live nodes, and whatever only the missing replicas held is given up:
+
+1. `POST /api/v1/topics/<topic>/ranges/<range>/seal/dry_run` with `{"offset": <accept_offset>}`. It changes nothing
+   and answers the plan. Read `silent_replicas` first: each of those is a node you are declaring dead. If one is
+   alive behind a partition, stop it before you go on, or it may acknowledge more writes that the seal discards.
+2. `POST /api/v1/topics/<topic>/ranges/<range>/seal` with the same offset and the `expected` member of the answer,
+   unchanged. When the plan says `"acknowledged_loss": "unknown"`, add `"accept_unknown_loss": true`. If anything
+   moved since the dry run, the answer is a `409` and nothing is done: start again from step 1.
+
+What the plan says is given up:
+
+- `records` is what is known to be lost: how far past the seal some consumer group had read. With `"gte"` it is a
+  floor, since only the missing replicas know the real number.
+- `offsets_declared_lost` is the ceiling. The next segment starts past every offset the sealed one could have
+  issued, so an offset that was acknowledged once never names another record. Consumers cross the stretch and are
+  told of it as lost. The number is large (it follows from `MALACHI_SEGMENT_MAX_BYTES`) and is not a count of
+  records.
+- `groups_beyond` names consumer groups whose committed position is past even that. A group can commit any offset,
+  so this is usually a client's mistake. Each has to be accepted by name in `accept_groups_beyond`.
+
+A missing replica that returns while it is still in the segment's replica set is cut back to the seal by the heal
+pass. One that returns after the heal pass replaced it is not cut, but its copy is no longer read.
+
+The seal is refused, with nothing fenced, when:
+
+- the vnode's own Raft group has no majority (`errors.cluster.control_plane_unavailable`). **On three nodes with
+  replication factor 3, losing two always ends here**: bring one node back;
+- no replica answered with an intact copy (`errors.ranges.no_survivor`). A copy whose files are gone is not one;
+- too few nodes are alive to open the next segment (`errors.ranges.insufficient_replicas`);
+- the topic is under a legal hold (`errors.topics.legal_hold`);
+- the cluster is not finalized on machine version 18 (`errors.cluster.upgrade_pending`).
+
+A seal that fails after it fenced a copy leaves the range blocked and listed as `fenced`. Repeat both steps, or bring
+a replica back: either finishes it. With replication factor 4 or more, a primary without proof (`unknown`) and a
+follower that both survive, a producer that keeps retrying can move the follower between the two steps every time.
+Stop that producer first.
+
+The audit log of the node that leads the vnode holds the seal's intent (`range_seal_started`) and outcome
+(`range_sealed`), both with the `audit_id` of the request: who, where, what was given up and which replicas were
+silent.
+
+Malachi acknowledges a write once a majority of the replicas has it on disk, which is why losing a majority can lose
+acknowledged records. NorthGuard's public material describes sealing a segment and moving its producers to a new one,
+and an acknowledgement after every replica has synced. The manual seal, the declared stretch and the cut of a
+returning copy are this project's own rules.
+
 ## Chaos certification
 
 `scripts/docker-chaos-test.sh` runs the certification drill on a local 3-node RF=3 Docker cluster:

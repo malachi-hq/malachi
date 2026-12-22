@@ -582,6 +582,22 @@ defmodule Malachi.Cluster.ReplicatedDSRSM do
   def topic_binding(_no_ring, _topic, _timeout), do: {:error, :no_topology}
 
   @doc """
+  The vnode `topology` routes `topic` to and the servers to try for it, best first. A pending split is refused as
+  `{:error, :split_in_progress}`: the topic may be on its way to another vnode, and a decision taken on this one could
+  be about a copy of the record that is leaving.
+  """
+  @spec topic_vnode(RingTopology.t() | nil, Metadata.topic_name()) ::
+          {:ok, {vnode_id(), RaCluster.location()}} | {:error, :no_topology | :split_in_progress}
+  def topic_vnode(%RingTopology{pending: %{}}, _topic), do: {:error, :split_in_progress}
+
+  def topic_vnode(%RingTopology{ring: %HashRing{sorted: [_ | _]} = ring, placements: placements}, topic) do
+    {:ok, owner} = HashRing.route(ring, topic)
+    {:ok, {owner, locate(owner, placements)}}
+  end
+
+  def topic_vnode(_no_ring, _topic), do: {:error, :no_topology}
+
+  @doc """
   `topic_binding/3` over the topology `read_topology` returns, read again once the vnodes answered, refused
   as `{:topology_changed, before, after}` when it moved in between, for the reason
   `known_segments_stable/3` gives.

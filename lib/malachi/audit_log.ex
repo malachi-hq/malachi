@@ -25,6 +25,9 @@ defmodule Malachi.AuditLog do
   - `:topic_policy_bound` - An administrator bound a topic to a storage policy, or detached it
   - `:mutation_dry_run` - A console mutation previewed (`Malachi.Console.Mutation`), written before the plan
     is answered; its `event_id` is the response's `audit_id`
+  - `:range_seal_started` - An administrator's seal of a blocked range passed its checks (`Malachi.BlockedRanges`);
+    written on the node that performs it, before any replica is fenced
+  - `:range_sealed` - What became of that seal: where it closed the range and what it gave up, or why it failed
   - `:mutation_requested` - A console mutation applied, or refused, written before anything is acted on;
     the change's own outcome entry (such as `:policy_defined`) carries its `event_id` as `audit_id`
   - `:topic_purged` - An administrator purged a topic up to a point (`Malachi.Purge`): a logical purge,

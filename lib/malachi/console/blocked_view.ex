@@ -85,17 +85,22 @@ defmodule Malachi.Console.BlockedView do
     node = replica_node(replica)
 
     cond do
-      MapSet.member?(failed, {segment_id, replica}) -> :failed
-      node in fanout.unanswered -> :unanswered
-      node in fanout.unsupported -> :unsupported
-      is_map_key(answers, node) -> answers |> Map.fetch!(node) |> Map.get(segment_id, :unmeasured) |> answered()
-      true -> :down
+      MapSet.member?(failed, {segment_id, replica}) ->
+        :failed
+
+      node in fanout.unanswered ->
+        :unanswered
+
+      node in fanout.unsupported ->
+        :unsupported
+
+      is_map_key(answers, node) ->
+        answers |> Map.fetch!(node) |> Map.get(segment_id, :unmeasured) |> BlockedRange.evidence()
+
+      true ->
+        :down
     end
   end
-
-  defp answered({:error, {:storage, _reason}}), do: :failed
-  defp answered({:error, _reason}), do: :unavailable
-  defp answered(evidence), do: evidence
 
   @doc "A blocked segment as JSON, given the `evidence` of its replicas and the group `positions` of its range."
   @spec render(BlockedRange.blocked(), map(), BlockedRange.positions(), pos_integer()) :: map()
@@ -151,11 +156,14 @@ defmodule Malachi.Console.BlockedView do
     }
   end
 
-  @doc "Consumer groups and where each stands, as JSON: at most #{@max_named_groups} by name, and how many there are."
-  @spec groups(BlockedRange.positions()) :: map()
-  def groups(positions) do
+  @doc """
+  Consumer groups and where each stands, as JSON: how many there are, and the first `max_named` of them by name
+  (#{@max_named_groups} by default, `:infinity` for a list the operator has to answer name by name).
+  """
+  @spec groups(BlockedRange.positions(), non_neg_integer() | :infinity) :: map()
+  def groups(positions, max_named \\ @max_named_groups) do
     named =
-      for {group, offset} <- Enum.take(positions, @max_named_groups),
+      for {group, offset} <- if(max_named == :infinity, do: positions, else: Enum.take(positions, max_named)),
           do: %{"group" => Text.printable(group), "offset" => offset}
 
     %{"count" => length(positions), "groups" => named}

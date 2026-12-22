@@ -102,6 +102,22 @@ defmodule Malachi.Cluster.BlockedRange do
     end)
   end
 
+  @doc """
+  What an answer of `Malachi.Cluster.ReplicationServer.seal_evidence/4` about one copy, or the call's own failure, says
+  of that replica.
+
+      iex> Malachi.Cluster.BlockedRange.evidence({:error, {:storage, :eio}})
+      :failed
+      iex> Malachi.Cluster.BlockedRange.evidence({:error, :unknown_call})
+      :unsupported
+  """
+  @spec evidence({:ok, copy()} | {:error, term()} | atom()) :: evidence()
+  def evidence({:error, {:storage, _reason}}), do: :failed
+  def evidence({:error, :unreachable}), do: :unanswered
+  def evidence({:error, :unknown_call}), do: :unsupported
+  def evidence({:error, _reason}), do: :unavailable
+  def evidence(answer), do: answer
+
   @doc "Whether `segment` is active and too few of its copies are left to seal it without an operator."
   @spec blocked?(Metadata.segment_meta(), MapSet.t(), Failover.failed()) :: boolean()
   def blocked?(%{state: :active, replica_set: [_ | _] = replica_set} = segment, live, failed),

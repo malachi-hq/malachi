@@ -880,7 +880,7 @@ permanently and meaninglessly here.
 
 | Signal | Severity | Derived from |
 |---|---|---|
-| Range blocked, no replica set majority | Error | #91. No read exists |
+| Range blocked, no replica set majority | Error | `malachi_blocked_ranges`, `GET /api/v1/ranges/blocked` |
 | Segment under replicated | Error | `Placement.under_replicated/3` |
 | Orphaned fence, seal did not land | Error | `malachi_cluster_orphaned_fences_total` versus `fences_reconciled` |
 | Copy damaged, rot or torn tail on a sealed segment | Error | `malachi_storage_integrity_failures_total{reason}` |
@@ -1307,7 +1307,7 @@ Two more members recur, and the client renders both (#230):
 | 1 | Split the rate limit buckets | Everything | Not an endpoint, a precondition |
 | 2 | `GET /api/v1/me` | The whole shell | Role, permissions, locale, cluster identity. **Delivered (#228)** |
 | 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. **Delivered**, with the single record routes; live tail is a gap |
-| 4 | `GET /api/v1/ranges/blocked`, `POST .../seal` | 6.4, #91 | #91 already carries the plan, including sealing at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
+| 4 | `GET /api/v1/ranges/blocked`, `POST /api/v1/topics/:t/ranges/:r/seal` | 6.4, #91 | **Delivered**, both at `admin`: the listing, and the seal as a mutation of 10.4 at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
 | 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes` |
 | 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**, with the records and bytes behind, the time lag and the headroom; the bytes left before the headroom changes are a gap |
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
@@ -1331,7 +1331,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/stream`) | |
 | Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, signal summary, flush maximum |
 | Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace | Domain violations, the activity sparkline, retention in force, its source and last sweep (#194) |
-| Ranges | Key slice, state, lineage | Blocked ranges (#91), split and merge history, the keyspace map (#29) |
+| Ranges | Key slice, state, lineage; blocked ranges with where each copy ends, for an admin (`GET /api/v1/ranges/blocked`) | Split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
 | Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, records and sealed bytes behind, the time lag and the headroom state | The bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
@@ -1355,6 +1355,7 @@ The storage policy mutations are the first: `POST /api/v1/policies/:p/define` (`
 `POST /api/v1/policies/:p/delete` (`{"force": bool}`) and `POST /api/v1/topics/:t/policy/bind`
 (`{"policy": name | null}`), all at `editor`. The dashboard's `PUT` and `DELETE` writes on `/policies/:p`
 and `/topics/:t/policy` are gone; its two reads stay. The CLI and the wire frames are unchanged.
+`POST /api/v1/topics/:t/ranges/:r/seal` (`{"offset": N}`) seals a blocked range, at `admin`: it gives data up for good.
 
 **The plan.** Every dry run answers the same members, whatever the mutation: `mutation`, `target`,
 `expected`, `plan` (`state_machines`, `changes` field by field, `segments_sealed`, `copies_fenced`,
@@ -1384,6 +1385,17 @@ An index would refuse an apply for any change anywhere in the cluster; the objec
 only for a change that matters to it, and a value that moved and came back leaves the plan exact. A
 change that spans two state machines (binding a topic to a policy defined elsewhere) checks the second
 before it submits to the first; the window between them is documented in `Malachi.Policies`.
+
+**The seal of a blocked range** is the one mutation that acts outside the state machine, so three things differ.
+What it depends on is on the replicas' disks as well as in the vnode: `expected` holds the topic's root, the
+segment, the offset, where the next segment starts and what every replica answered, silent ones included, and
+each fence compares its copy with that in the call that closes it. It runs on the node that leads the topic's
+vnode, in a task a disconnected client does not stop. And a fence has no inverse: a seal that fails after its first
+one answers `errors.cluster.control_plane_unavailable` or `state_changed` and leaves the range blocked with fenced
+copies, which a new dry run shows and a new apply finishes. Its plan adds `acknowledged_loss` (`none` or
+`unknown`), `offsets_declared_lost`, `silent_replicas`, `groups_ahead` and `groups_beyond`; an unknown loss and
+each group of `groups_beyond` must be accepted in the body (`accept_unknown_loss`, `accept_groups_beyond`), or the
+apply is `409 errors.ranges.loss_not_accepted` with nothing fenced.
 
 **Audit.** An entry is written durably before anything is acted on, `:mutation_dry_run` or
 `:mutation_requested`, refusals from the plan on included; when it cannot be written, the answer is `503

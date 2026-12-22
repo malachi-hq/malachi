@@ -129,7 +129,9 @@ defmodule Malachi.Console.Access do
   @mutations [
     {["api", "v1", "policies", :param, "define"], :editor, Malachi.Console.Mutations.DefinePolicy},
     {["api", "v1", "policies", :param, "delete"], :editor, Malachi.Console.Mutations.DeletePolicy},
-    {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy}
+    {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy},
+    # Gives up data for good, so it is an administrator's.
+    {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange}
   ]
 
   @mutation_routes for {path, level, _module} <- @mutations,

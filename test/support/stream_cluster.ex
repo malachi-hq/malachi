@@ -15,6 +15,7 @@ defmodule Malachi.Test.StreamCluster do
   alias Malachi.Test.RaPeers
 
   @key {__MODULE__, :live}
+  @broker_key {__MODULE__, :broker}
   @broker :stream_mn_broker
   @repl :stream_mn_repl
 
@@ -27,22 +28,23 @@ defmodule Malachi.Test.StreamCluster do
   def repl, do: @repl
 
   @doc """
-  Starts three peers, each running a replication server and a broker over one replicated control plane
-  (replication factor 2 unless `:replication_factor` says otherwise, every peer counting all three as live),
-  with segments that ask to roll once they hold three records like `Record.new("r00", key: "k")`, and creates the topic `"events"` with a 4-bit
-  keyspace. `:broker` names the brokers as a node of the application does (`Malachi.LogBroker`), for a test of what
+  Starts three peers (`:nodes` says how many), each running a replication server and a broker over one replicated
+  control plane (replication factor 2 unless `:replication_factor` says otherwise, every peer counting all of them as
+  live), with segments that ask to roll once they hold three records like `Record.new("r00", key: "k")`
+  (`:segment_max_bytes` for another size), and creates the topic `"events"` with a 4-bit keyspace. `:broker` names the brokers as a node of the application does (`Malachi.LogBroker`), for a test of what
   reads them by that name; the functions below use `broker/0`. Must run in the test process: the peers are stopped and their directories removed when the
-  test exits. Returns the nodes, the replication servers' references (in the nodes' order), the topic's root
-  range and the name of the control plane's Raft group.
+  test exits. Returns the nodes, their peers for `Malachi.Test.RaPeers.restart/3`, the replication servers'
+  references (both in the nodes' order), the topic's root range and the name of the control plane's Raft group.
   """
   @spec start(keyword()) :: %{
           nodes: [node()],
+          peers: [RaPeers.t()],
           refs: [{atom(), node()}],
           root: Malachi.Metadata.range_id(),
           control_plane: atom()
         }
   def start(opts \\ []) do
-    peers = Enum.map(1..3, fn _ -> RaPeers.start(nil) end)
+    peers = Enum.map(1..Keyword.get(opts, :nodes, 3), fn _ -> RaPeers.start(nil) end)
     ExUnit.Callbacks.on_exit(fn -> Enum.each(peers, &RaPeers.stop/1) end)
     nodes = Enum.map(peers, & &1.node)
     refs = Enum.map(nodes, &{@repl, &1})
@@ -53,15 +55,10 @@ defmodule Malachi.Test.StreamCluster do
       {:ok, _apps} = :erpc.call(node, :application, :ensure_all_started, [:telemetry])
       :ok = :erpc.call(node, Logger, :configure, [[level: :none]])
       :ok = :erpc.call(node, __MODULE__, :put_live, [refs])
+      :ok = :erpc.call(node, :persistent_term, :put, [@broker_key, broker])
       :ok = :erpc.call(node, __MODULE__, :start_task_supervisor, [])
       ExUnit.Callbacks.on_exit(fn -> File.rm_rf!(directory(node)) end)
-
-      {:ok, _repl} =
-        :erpc.call(node, GenServer, :start, [
-          ReplicationServer,
-          [name: @repl, directory: Path.join(directory(node), "repl")],
-          [name: @repl]
-        ])
+      :ok = start_replication(node)
     end
 
     for node <- nodes do
@@ -72,7 +69,7 @@ defmodule Malachi.Test.StreamCluster do
         metadata_nodes: nodes,
         live_brokers: &__MODULE__.live_brokers/0,
         policy_fun: &__MODULE__.no_policy/1,
-        segment_max_bytes: 3 * Record.encoded_size(Record.new("r00", key: "k"))
+        segment_max_bytes: Keyword.get(opts, :segment_max_bytes, 3 * Record.encoded_size(Record.new("r00", key: "k")))
       ]
 
       {:ok, _broker} =
@@ -86,7 +83,26 @@ defmodule Malachi.Test.StreamCluster do
     end
 
     {:ok, root} = BrokerServer.create_topic({broker, hd(nodes)}, "events", 4)
-    %{nodes: nodes, refs: refs, root: root, control_plane: cluster}
+    %{nodes: nodes, peers: peers, refs: refs, root: root, control_plane: cluster}
+  end
+
+  @doc "Starts, unlinked, the replication server of `node` over its directory, which may hold what an earlier one stored."
+  @spec start_replication(node()) :: :ok
+  def start_replication(node) do
+    opts = [name: @repl, directory: replication_directory(node)]
+    {:ok, _pid} = :erpc.call(node, GenServer, :start, [ReplicationServer, opts, [name: @repl]])
+    :ok
+  end
+
+  @doc "Where the replication server of `node` keeps its copies. Every node of the cluster is on this host."
+  @spec replication_directory(node()) :: Path.t()
+  def replication_directory(node), do: Path.join(directory(node), "repl")
+
+  @doc "Starts, unlinked, the audit log on this node, which an administrative act does not go without."
+  @spec start_audit_log() :: :ok
+  def start_audit_log do
+    {:ok, _pid} = GenServer.start(Malachi.AuditLog, [], name: Malachi.AuditLog)
+    :ok
   end
 
   @doc """
@@ -136,7 +152,10 @@ defmodule Malachi.Test.StreamCluster do
 
   @doc "Applies a heal command through the broker on this node, as the application wires it."
   @spec apply_heal(term()) :: :ok
-  def apply_heal(command), do: BrokerServer.apply_heal(@broker, [command])
+  def apply_heal(command), do: BrokerServer.apply_heal(broker_here(), [command])
+
+  # The name the cluster was started with (`:broker`).
+  defp broker_here, do: :persistent_term.get(@broker_key, @broker)
 
   @doc """
   Starts, unlinked, a backlog quota worker on this node, as the application runs one on each, measuring the
@@ -160,7 +179,7 @@ defmodule Malachi.Test.StreamCluster do
 
   @doc "The broker on this node's view of the metadata."
   @spec metadata() :: Malachi.Metadata.t()
-  def metadata, do: BrokerServer.metadata(@broker)
+  def metadata, do: BrokerServer.metadata(broker_here())
 
   @doc "The broker on `node`'s view of the metadata."
   @spec metadata_on(node()) :: Malachi.Metadata.t()
