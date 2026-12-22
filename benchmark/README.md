@@ -540,6 +540,20 @@ what this measures. Only a Linux run counts.
 AB_REPS=5 benchmark/integrity_probe_ab.sh /path/to/main-checkout . /tmp/integrity-probe-ab
 ```
 
+### `heal_pass_ab.sh` / `heal_pass_ab.exs`
+
+A paired A/B of a heal pass that finds nothing to do, the branch tree against a baseline tree, with an A-A
+control and arms interleaved by run, at 1,000 and 10,000 active segments on three replication servers in one
+VM. It reports the wall clock of a pass and the longest a call queued at a replica waited during one, which is
+what a produce queued there waits, with every log open and with none open (a node that has just restarted).
+Up to 250% slower than the baseline is allowed, fixed before any run: asking the followers which segments are
+fenced is three times the work of asking the primaries. Needs `ulimit -n` above three times the largest size.
+Only a Linux run counts; in CI it is the `heal_pass` choice of the benchmark workflow's `record_scan_ab` input.
+
+```bash
+AB_REPS=7 benchmark/heal_pass_ab.sh /path/to/baseline-checkout . /tmp/heal-pass-ab
+```
+
 ### `restart_recovery_ab.sh` / `restart_recovery_ab.exs`
 
 A paired A/B of what learning where the active ranges end costs a node (issue #283), the branch tree

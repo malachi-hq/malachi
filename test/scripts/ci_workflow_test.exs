@@ -348,7 +348,7 @@ defmodule Malachi.CiWorkflowTest do
       refute text =~ ~r/^\s+ref: main$/m
       # one per A/B that checks the baseline out: the storage error path, the publish quota, verbatim
       # replication and the record search
-      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 4
+      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 5
 
       assert text =~
                ~r/^      baseline_ref:\n        description: [^\n]+\n        type: string\n        default: 'main'$/m
