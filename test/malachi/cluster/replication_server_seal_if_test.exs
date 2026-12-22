@@ -15,7 +15,8 @@ defmodule Malachi.Cluster.ReplicationServerSealIfTest do
     directory = opts[:directory] || TmpDir.path("malachi_seal_if")
     on_exit(fn -> File.rm_rf!(directory) end)
     id = {:server, System.unique_integer([:positive])}
-    ref = start_supervised!({ReplicationServer, [directory: directory, follow_timeout: 100] ++ opts}, id: id)
+    opts = Keyword.merge([follow_timeout: 10_000], Keyword.put(opts, :directory, directory))
+    ref = start_supervised!({ReplicationServer, opts}, id: id)
     %{ref: ref, directory: directory, id: id}
   end
 
@@ -30,6 +31,8 @@ defmodule Malachi.Cluster.ReplicationServerSealIfTest do
     set = [primary, follower, :gone]
     {:ok, 11} = ReplicationServer.replicate(primary, @segment, set, @base, records(["a", "b"]))
     stop_supervised!(follower_id)
+    # Only what comes now is meant to run out of time: a wait this short would fail the write above on a busy machine.
+    :sys.replace_state(primary, &%{&1 | follow_timeout: 20})
 
     for value <- retries do
       {:error, :no_quorum} = ReplicationServer.replicate(primary, @segment, set, @base, records([value]))
