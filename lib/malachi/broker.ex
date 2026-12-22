@@ -56,6 +56,9 @@ defmodule Malachi.Broker do
   # checked at produce-batch boundaries, see `tally_bytes/3`).
   @default_segment_max_bytes 64 * 1024 * 1024
 
+  # How many registrations one produce may try for a range whose opening other frontends keep winning.
+  @open_attempts 3
+
   @typedoc "The broker's view of the open (unsealed) segment of a range."
   @type active_segment :: %{
           id: Metadata.segment_id(),
@@ -1825,6 +1828,7 @@ defmodule Malachi.Broker do
           Metadata.command()
           | {:created, Metadata.command(), Metadata.range_id()}
           | {:retired, Metadata.topic_name(), root_seq :: non_neg_integer()}
+          | {:learned, Metadata.topic_name(), [Metadata.segment_meta()]}
 
   @doc """
   Turns the command journal on, so `take_journal/1` can report what this broker applied locally.
@@ -1883,6 +1887,7 @@ defmodule Malachi.Broker do
 
   defp entry_topic({:created, command, _root_id}), do: Metadata.command_target_topic(command)
   defp entry_topic({:retired, topic, _root_seq}), do: topic
+  defp entry_topic({:learned, topic, _segments}), do: topic
   defp entry_topic(command), do: Metadata.command_target_topic(command)
 
   # `commit_offset` merges per range in the machine, last write winning, which is correct for the Raft log,
@@ -1913,6 +1918,7 @@ defmodule Malachi.Broker do
     do: {Metadata.follow_create(metadata, command, root_id, System.system_time(:millisecond)), :ok}
 
   defp replay_apply(metadata, {:retired, topic, root_seq}), do: {Metadata.follow_retire(metadata, topic, root_seq), :ok}
+  defp replay_apply(metadata, {:learned, _topic, segments}), do: {Metadata.learn_segments(metadata, segments), :ok}
 
   # A replayed registration stamps this node's clock as its `opened_at`, as the cache did when it first
   # applied it (`Malachi.Cluster.ReplicatedMetadata`); the next re-seed installs the replicated value.
@@ -2610,7 +2616,9 @@ defmodule Malachi.Broker do
   # Registers a new segment for `range_id` starting at `start_offset`, choosing its replica set
   # via the placement policy. The id `{range_id, seq}` is globally unique (range ids are) and the
   # per-range `seq` counter persists across seals, so a sealed segment's id is never reused.
-  defp open_segment(broker, range_id, start_offset) do
+  #
+  # `attempts` bounds how many times a lost race is tried again (`after_lost_race/5`), each one a control-plane command.
+  defp open_segment(broker, range_id, start_offset, attempts \\ @open_attempts) do
     seq = Map.get(broker.segment_seq, range_id, 0)
     segment_id = {range_id, seq}
 
@@ -2621,9 +2629,36 @@ defmodule Malachi.Broker do
     with {:ok, replica_set} <-
            Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)),
          :ok <- check_replica_floor(broker, replica_set) do
-      register_segment(broker, range_id, segment_id, replica_set, start_offset, seq)
+      case register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
+        {:behind, broker, reason, segments} -> after_lost_race(broker, range_id, segments, reason, attempts - 1)
+        answer -> answer
+      end
     end
   end
+
+  # Another frontend registered first: by id (`:segment_exists`), by offset (`:segment_overlap`, this frontend derived a
+  # start below where the range already ends, typically because a failover sealed the previous segment elsewhere), or
+  # because the range already has a write head (`:active_segment_exists`, the rival's segment is the one to write to).
+  # All three say this view was stale, and the refusal brought what it lacked. A segment the range has open is adopted.
+  # With every one of them sealed, the range waits for its next segment, which this frontend opens where they end.
+  defp after_lost_race(broker, range_id, segments, reason, attempts) do
+    case adopt_active_segment(broker, range_id) do
+      {:ok, broker, _segment} ->
+        {:ok, broker}
+
+      :none when attempts > 0 ->
+        broker = Enum.reduce(segments, broker, &count_past(&2, range_id, &1))
+        open_segment(broker, range_id, next_offset(broker, range_id), attempts)
+
+      :none ->
+        {:error, reason}
+    end
+  end
+
+  defp count_past(broker, range_id, %{state: :sealed, id: {_range, seq}, start_offset: start_offset, length: length}),
+    do: seed(broker, range_id, start_offset + length, seq + 1)
+
+  defp count_past(broker, _range_id, _open), do: broker
 
   defp check_replica_floor(broker, replica_set) do
     if below_replica_floor?(broker, replica_set) do
@@ -2659,22 +2694,11 @@ defmodule Malachi.Broker do
 
         {:ok, broker}
 
-      {applied, {:error, {:range_open, reason, _segment}}} ->
-        # Lost the registration race to another frontend: by id (`:segment_exists`), by offset
-        # (`:segment_overlap`, this frontend derived a start below where the range already ends,
-        # typically because a failover sealed the previous segment elsewhere), or because the range
-        # already has a write head (`:active_segment_exists`, the rival registered first and its
-        # segment is the one to write to). All three say the same thing, this view is stale, and all
-        # three have the same remedy. The refusal brought the winner's segment into the returned metadata:
-        # adopt it and carry on. A view that lacks an earlier segment too could not take it (a range's
-        # segments tile its offsets), so surface the error and let the next produce adopt after the
-        # periodic metadata refresh. A control plane not finalized on version 18 names no winner, and its
-        # bare reason below is that same error.
-        case adopt_active_segment(applied, range_id) do
-          {:ok, broker, _segment} -> {:ok, broker}
-          :none -> {:error, reason}
-        end
+      {applied, {:error, {:range_ahead, reason, segments}}} ->
+        {:behind, applied, reason, segments}
 
+      # A control plane not finalized on version 18 refuses a lost race with the bare reason: the produce fails, and
+      # one after the periodic metadata refresh adopts the winner's segment.
       {_applied, {:error, reason}} ->
         {:error, reason}
 
@@ -2685,7 +2709,7 @@ defmodule Malachi.Broker do
 
   # Naming the primary's process takes a wider command, which a control plane not finalized on its version refuses with
   # the state unchanged. The segment is then registered without it: a rolling upgrade must not stop a range from
-  # opening one, and it loses a proof (`Malachi.Cluster.ReplicaIdentity`) and the name of the winner in a race.
+  # opening one, and it loses a proof (`Malachi.Cluster.ReplicaIdentity`) and what the winner of a race did.
   defp apply_registration(broker, named, plain) do
     {applied, reply} = apply_metadata(broker, named)
     if MachineVersion.refusal?(reply), do: apply_metadata(applied, plain), else: {applied, reply}
@@ -2865,9 +2889,9 @@ defmodule Malachi.Broker do
     [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
   end
 
-  # What a refused registration put in the cache is the segment the log has open, not the one asked for.
-  defp journal_put(journal, _command, {:error, {:range_open, _reason, segment}}, _applied, _previous),
-    do: [Metadata.registration(segment) | journal]
+  # What a refused registration put in the cache is what the log has, not the segment asked for.
+  defp journal_put(journal, command, {:error, {:range_ahead, _reason, segments}}, _applied, _previous),
+    do: [{:learned, Metadata.command_target_topic(command), segments} | journal]
 
   defp journal_put(journal, command, _reply, _applied, _previous), do: [command | journal]
 

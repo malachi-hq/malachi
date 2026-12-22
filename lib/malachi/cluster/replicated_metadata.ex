@@ -66,12 +66,12 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp cas_refused?(_command, _reply), do: false
 
   # A registration the log refused. A cache that lags would take it, and hold a segment the control plane never placed
-  # there: this frontend would write to a primary of its own, beside the real one. When the refusal says which segment
-  # the range has open, the cache takes that one.
-  defp refused_registration({:error, {:range_open, _reason, segment}}, metadata, now_ms),
-    do: elem(Metadata.apply(metadata, Metadata.registration(segment), now_ms), 0)
+  # there: this frontend would write to a primary of its own, beside the real one. The cache takes the segments the
+  # refusal says it missed instead, when it says so.
+  defp refused_registration({:error, {:range_ahead, _reason, segments}}, metadata),
+    do: Metadata.learn_segments(metadata, segments)
 
-  defp refused_registration({:error, _reason}, metadata, _now_ms), do: metadata
+  defp refused_registration({:error, _reason}, metadata), do: metadata
 
   @doc """
   Stateless form: submit `command` to the Raft cluster at `server_id` (a server id, or a location listing
@@ -92,7 +92,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
         # has not seen it would delete, purge or drop what the log kept. And so was a command on a topic a vnode
         # split is moving or has moved: the fence, or the arc the vnode ceded, may not be in this cache, which
         # would hold a topic or a position the log does not. A refused registration is followed as the log holds the
-        # range (`refused_registration/3`). Other refusals from the metadata are deterministic and still applied, so
+        # range (`refused_registration/2`). Other refusals from the metadata are deterministic and still applied, so
         # a stale cache converges on them.
         if MachineVersion.refusal?(reply) or cas_refused?(command, reply) or refused_commit?(command, reply) or
              reply in [{:error, :legal_hold}, {:error, :migrating}],
@@ -124,8 +124,8 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
     elem(Metadata.apply(metadata, command, now_ms), 0)
   end
 
-  defp follow(metadata, command, {:error, _reason} = refused, now_ms) when elem(command, 0) == :register_segment,
-    do: refused_registration(refused, metadata, now_ms)
+  defp follow(metadata, command, {:error, _reason} = refused, _now_ms) when elem(command, 0) == :register_segment,
+    do: refused_registration(refused, metadata)
 
   defp follow(metadata, command, _reply, now_ms), do: elem(Metadata.apply(metadata, command, now_ms), 0)
 

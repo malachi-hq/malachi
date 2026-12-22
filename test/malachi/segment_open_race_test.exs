@@ -83,6 +83,69 @@ defmodule Malachi.SegmentOpenRaceTest do
     assert cached(replayed).replica_set == segment.replica_set
   end
 
+  describe "a range that moved on by more than one opening" do
+    # What another frontend did to the range, straight in the log: segments of five records, all sealed but the last
+    # when `open?`. `seed` is a cache that knows the first `known` of them.
+    defp moved_on(ctx, count, open?, known) do
+      for seq <- 0..(count - 1) do
+        register = Metadata.register_command(@root, {@root, seq}, ctx.late, seq * 5, :record)
+        {:ok, :ok} = MetadataServer.command(ctx.server_id, register)
+
+        if not open? or seq < count - 1,
+          do: {:ok, :ok} = MetadataServer.command(ctx.server_id, {:seal_segment, {@root, seq}, 5, 50, 1})
+      end
+
+      {:ok, segments} = MetadataServer.query(ctx.server_id, &Metadata.segments_of_range(&1, @root))
+      segments = segments |> Enum.sort_by(& &1.start_offset) |> Enum.take(known)
+      {seed, _} = DSRSM.update_vnode(ctx.seed, @topic, &{Metadata.learn_segments(&1, segments), :ok})
+      ctx.server_id |> frontend(ctx.late) |> Broker.put_cache(seed) |> Broker.seed_range_state(@root, known * 5, known)
+    end
+
+    test "with its last segment sealed and none after it, the late frontend opens the next one", ctx do
+      loser = moved_on(ctx, 1, false, 0)
+      assert {loser, {:ok, %{@root => {5, 5}}}} = produce(loser, "late")
+      assert %{state: :sealed, length: 5} = cached(loser)
+      assert %{state: :active, start_offset: 5} = Metadata.get_segment(Broker.metadata(loser), {@root, 1})
+    end
+
+    test "with several segments missed, the late frontend learns them all and writes to the open one", ctx do
+      loser = moved_on(ctx, 4, true, 1)
+      assert {loser, {:ok, %{@root => {15, 15}}}} = produce(loser, "late")
+      starts = loser |> Broker.metadata() |> Metadata.segments_of_range(@root) |> Enum.map(& &1.start_offset)
+      assert Enum.sort(starts) == [0, 5, 10, 15]
+    end
+
+    test "a race lost every time ends in the refusal, after a bounded number of tries", ctx do
+      test = self()
+
+      always_late = fn
+        dsrsm, _topic, command when elem(command, 0) == :register_segment ->
+          send(test, {:tried, elem(command, 2)})
+          {_range, seq} = elem(command, 2)
+
+          sealed = %{
+            id: {@root, seq},
+            range_id: @root,
+            state: :sealed,
+            start_offset: seq * 5,
+            length: 5,
+            replica_set: []
+          }
+
+          {dsrsm, {:error, {:range_ahead, :segment_exists, [sealed]}}}
+
+        dsrsm, topic, command ->
+          DSRSM.command(dsrsm, topic, command)
+      end
+
+      {:ok, broker} = Broker.open(brokers: ctx.late, replication_factor: 3, command_fun: always_late)
+      {broker, {:ok, @root}} = Broker.create_topic(broker, @topic, 1)
+      assert {_broker, {:error, :segment_exists}} = produce(broker, "late")
+      for seq <- 0..2, do: assert_received({:tried, {@root, ^seq}})
+      refute_received {:tried, _id}
+    end
+  end
+
   test "before the version is finalized the loser writes nowhere, until its view catches up", ctx do
     {winner, {:ok, _ranges}} = produce(ctx.winner, "first")
 

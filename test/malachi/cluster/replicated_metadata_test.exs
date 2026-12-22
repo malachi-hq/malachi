@@ -251,7 +251,7 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     assert %{state: :sealed} = Map.fetch!(cache.segments, segment)
   end
 
-  test "a registration the log refuses leaves in a lagging cache the segment the range has open, or nothing" do
+  test "a registration the log refuses leaves in a lagging cache what the log has, or nothing" do
     {{:ok, root}, replicated} = ReplicatedMetadata.command(start(), {:create_topic, "events", 4})
     lagging = ReplicatedMetadata.metadata(replicated)
     id = {root, 0}
@@ -259,14 +259,14 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     {:ok, replicated} = ReplicatedMetadata.command(replicated, winner)
     server_id = replicated.server_id
 
-    # the shape that says which segment is open
+    # the shape that says what the range did
     loser = Metadata.register_command(root, id, [:c, :d], 0, :batch, nil)
 
-    assert {cache, {:error, {:range_open, :segment_exists, open}}} =
+    assert {cache, {:error, {:range_ahead, :segment_exists, [open]}}} =
              ReplicatedMetadata.apply_command(server_id, lagging, loser)
 
     assert %{replica_set: [:a, :b], format: :batch, opened_by: <<1::128>>} = open
-    assert Map.delete(Metadata.get_segment(cache, id), :opened_at) == Map.delete(open, :opened_at)
+    assert Metadata.get_segment(cache, id) == open
 
     # the shapes that do not
     older = Metadata.register_command(root, id, [:c, :d], 0, :batch)

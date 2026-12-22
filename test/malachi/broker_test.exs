@@ -2827,11 +2827,12 @@ defmodule Malachi.BrokerTest do
       assert {:ok, [%{value: "v2"}]} = Broker.read(broker, root_id, 1, 1, read_fun(store))
     end
 
-    test "a frontend whose offset lags a seal is refused rather than allowed to overlap", %{store: store} do
+    test "a frontend whose offset lags a seal opens where the range ends, never over a sealed segment", %{store: store} do
       # The state a failover seal leaves on a frontend that has not caught up: the range's segments are
       # all sealed, and this frontend still thinks the range ends earlier than it does. Opening a
       # segment at that stale offset would hand out offsets the sealed one already owns, which is how
-      # one acknowledged record quietly replaces another, so the control plane refuses it.
+      # one acknowledged record quietly replaces another, so the control plane refuses it, and the refusal says
+      # where the range ends.
       one_record = Record.encoded_size(record("value", "key"))
       {broker, root_id} = broker_with_topic("events", 4, segment_max_bytes: one_record)
 
@@ -2847,10 +2848,11 @@ defmodule Malachi.BrokerTest do
       # plane does with the stale offset, not how the frontend came to hold one.
       stale = %{broker | offsets: %{root_id => 1}, segments: %{}}
 
-      assert {stale, {:error, :segment_overlap}} = produce(stale, store, "events", [record("v", "k")])
+      assert {caught_up, {:ok, %{^root_id => {3, 3}}}} = produce(stale, store, "events", [record("value", "k")])
 
-      # Refused, and nothing half-registered: the range still holds exactly the segments it did.
-      assert Enum.map(segments(stale, root_id), & &1.id) == Enum.map(before, & &1.id)
+      # The segments it lagged behind are untouched, and the one after them starts where they end.
+      assert [%{start_offset: 3}] = segments(caught_up, root_id) -- before
+      assert before -- segments(caught_up, root_id) == []
     end
 
     test "a consumer below the earliest available offset skips retention-expired data", %{store: store} do

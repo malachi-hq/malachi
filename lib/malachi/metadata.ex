@@ -508,8 +508,9 @@ defmodule Malachi.Metadata do
   The register command that names the process `opened_by` of the primary's replication server
   (`Malachi.Cluster.ReplicaIdentity`), or `nil` when it is not known.
 
-  Refused because the range already has an open segment, it answers `{:error, {:range_open, reason, segment}}`, where
-  the older shapes answer `{:error, reason}`: whoever lost the race to open it learns which one to write to.
+  Refused because the range moved on without the caller (`:segment_exists`, `:segment_overlap` or
+  `:active_segment_exists`), it answers `{:error, {:range_ahead, reason, segments}}`, where the older shapes answer
+  `{:error, reason}`: the segments the caller did not count on, in offset order, for `learn_segments/2`.
   """
   @spec register_command(
           range_id(),
@@ -522,11 +523,24 @@ defmodule Malachi.Metadata do
   def register_command(range_id, segment_id, replica_set, start_offset, format, opened_by),
     do: {:register_segment, range_id, segment_id, replica_set, start_offset, format, opened_by}
 
-  @doc "The command that registers `segment` as the control plane holds it, for a cache that missed its registration."
-  @spec registration(segment_meta()) :: command()
-  def registration(segment) do
-    %{id: id, range_id: range_id, replica_set: replica_set, start_offset: start_offset} = segment
-    register_command(range_id, id, replica_set, start_offset, segment_format(segment), segment[:opened_by])
+  @doc """
+  `cache` holding `segments` as the control plane has them, as a refused registration brought them
+  (`register_command/6`).
+
+  A segment the cache has already is left alone, unless the cache still has it open and it is sealed: the cache may
+  have been read again since, and what it read is then the newer of the two. So is one of a range the cache does not
+  hold.
+  """
+  @spec learn_segments(t(), [segment_meta()]) :: t()
+  def learn_segments(%__MODULE__{} = cache, segments), do: Enum.reduce(segments, cache, &learn_segment/2)
+
+  defp learn_segment(%{id: id, range_id: range_id} = segment, cache) do
+    known = Map.get(cache.segments, id)
+    news? = known == nil or (known.state == :active and segment.state == :sealed)
+
+    if news? and Map.has_key?(cache.ranges, range_id),
+      do: index_add_segment(%{cache | segments: Map.put(cache.segments, id, segment)}, range_id, id),
+      else: cache
   end
 
   @doc """
@@ -756,9 +770,14 @@ defmodule Malachi.Metadata do
   defp apply_unfenced(state, {:register_segment, range_id, segment_id, set, start_offset, format, opened_by}, at_ms)
        when is_binary(opened_by) or is_nil(opened_by) do
     case apply_unfenced(state, {:register_segment, range_id, segment_id, set, start_offset, format}, at_ms) do
-      {state, :ok} when is_nil(opened_by) -> {state, :ok}
-      {state, :ok} -> {put_in(state.segments[segment_id][:opened_by], opened_by), :ok}
-      {state, {:error, reason}} -> {state, {:error, with_open_segment(state, range_id, reason)}}
+      {state, :ok} when is_nil(opened_by) ->
+        {state, :ok}
+
+      {state, :ok} ->
+        {put_in(state.segments[segment_id][:opened_by], opened_by), :ok}
+
+      {state, {:error, reason}} ->
+        {state, {:error, with_segments_ahead(state, range_id, segment_id, start_offset, reason)}}
     end
   end
 
@@ -2210,18 +2229,25 @@ defmodule Malachi.Metadata do
     |> Enum.max(fn -> nil end)
   end
 
+  # Why a registration was refused, with what the caller did not count on when that is the reason. It asked to start
+  # where the range ends as far as it knows, so that is every segment that is open or ends there or later: what the
+  # range did since the caller's view was read, about a second at most in a healthy cluster.
+  defp with_segments_ahead(state, range_id, segment_id, start_offset, reason)
+       when reason in [:segment_exists, :segment_overlap, :active_segment_exists] do
+    ahead? = &(&1.id == segment_id or &1.state == :active or &1.start_offset + (&1.length || 0) >= start_offset)
+
+    case Enum.filter(segments_of_range(state, range_id), ahead?) do
+      [] -> reason
+      segments -> {:range_ahead, reason, Enum.sort_by(segments, &{&1.start_offset, &1.id})}
+    end
+  end
+
+  defp with_segments_ahead(_state, _range_id, _segment_id, _start_offset, reason), do: reason
+
   # The insert itself. Every precondition (the range accepts writes, the id is free, the range has no
   # write head, the offset is above what is sealed) is settled by the caller.
   # A record segment carries no `:format` and no `:stored_bytes`: it is what every segment was before formats
   # existed, its stored size is its logical size, and `segment_format/1` and `stored_bytes/1` answer for it.
-  # Why a registration was refused, with the segment the range has open when it has one.
-  defp with_open_segment(state, range_id, reason) do
-    case Enum.find(segments_of_range(state, range_id), &(&1.state == :active)) do
-      nil -> reason
-      segment -> {:range_open, reason, segment}
-    end
-  end
-
   defp register_new_segment(state, range_id, {segment_id, format}, replica_set, start_offset, opened_at) do
     segment = %{
       id: segment_id,

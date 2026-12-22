@@ -142,7 +142,7 @@ defmodule Malachi.Cluster.MachineVersion do
   # 18 introduces the seal an operator orders for a blocked segment in `Malachi.Metadata`: `{:seal_blocked_segment,
   # id, expected_set, head, accept_offset, next_offset, sizes, at}`, and the topic export format that carries its mark.
   # And `{:register_segment, range, id, set, start_offset, format, opened_by}`, which names the process of the primary
-  # the segment was opened with, and whose refusal names the segment the range already has open.
+  # the segment was opened with, and whose refusal brings the segments the caller missed.
   @code_version 18
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
