@@ -570,6 +570,36 @@ defmodule ReleaseScriptsTest do
     end
   end
 
+  describe "release_lib.sh, has_label" do
+    @lib Path.expand("../../scripts/release_lib.sh", __DIR__)
+
+    # The labels are built inside the shell: a list this long does not fit in one argument on Linux.
+    defp has_label(labels, name) do
+      script = """
+      set -euo pipefail
+      . "$0"
+      labels=$(#{labels})
+      if has_label "$labels" "$1"; then echo yes; else echo no; fi
+      """
+
+      {out, 0} = System.cmd("bash", ["-c", script, @lib, name], stderr_to_stdout: true)
+      String.trim(out)
+    end
+
+    test "finds a label at the head of a list longer than a pipe holds" do
+      assert has_label("echo bug; seq 1 40000", "bug") == "yes"
+      assert has_label("echo bug; seq 1 40000", "major") == "no"
+    end
+
+    test "takes a whole line, as text, and finds nothing in an empty list" do
+      assert has_label("printf 'security\\nbug\\nP0\\n'", "bug") == "yes"
+      assert has_label("echo bugs", "bug") == "no"
+      assert has_label("echo bug", "b.g") == "no"
+      assert has_label("echo --bug", "--bug") == "yes"
+      assert has_label(":", "bug") == "no"
+    end
+  end
+
   describe "release-bump.sh usage" do
     test "an unknown ref, a missing directory or a bad flag is a usage error", ctx do
       File.mkdir_p!(ctx.prs)
