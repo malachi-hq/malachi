@@ -236,6 +236,17 @@ defmodule Malachi.Cluster.TopicBindingTest do
       assert App.topic_vnode("anything") == {:error, :no_topology}
     end
 
+    test "a server that is gone, and one that hangs, leave time to ask the next" do
+      {_state, topology, vnode, _b} = start_vnodes()
+      {:ok, {^vnode, _location}} = ReplicatedDSRSM.topic_vnode(topology, topic_on(topology.ring, vnode, "asked"))
+      led = {vnode, node()}
+      silent = :"silent_#{System.unique_integer([:positive])}"
+      start_supervised!(%{id: silent, start: {SilentRaMember, :start_link, [silent]}})
+
+      assert RaCluster.leader([{vnode, :"gone@127.0.0.1"}, led], 1_000) == {:ok, led}
+      assert RaCluster.leader([{silent, node()}, led], 1_000) == {:ok, led}
+    end
+
     test "a cluster nobody hosts has no leader, whatever is left of the time" do
       assert RaCluster.leader({:no_such_cluster, node()}, 200) == {:error, :no_leader}
       assert RaCluster.leader([{:no_such_cluster, node()}, {:nor_this, node()}], 0) == {:error, :no_leader}
