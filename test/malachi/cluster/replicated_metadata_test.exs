@@ -128,6 +128,29 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
              )
   end
 
+  test "an operator's seal follows the log, never what a lagging cache would decide" do
+    replicated = start()
+    {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    id = {root, 0}
+    {:ok, replicated} = command_ok(replicated, {:register_segment, root, id, [:a, :b, :c], 0})
+    lagging = replicated.cache
+    {:ok, replicated} = command_ok(replicated, {:set_segment_replicas, id, [:c, :a, :b]})
+
+    # refused by the log for the set it holds, though the cache holds the set the seal names
+    seal = &{:seal_blocked_segment, id, &1, :b, 5, 90, 50, 77}
+    apply = &ReplicatedMetadata.apply_command(replicated.server_id, lagging, seal.(&1))
+    assert {^lagging, {:error, :replica_set_changed}} = apply.([:a, :b, :c])
+
+    # taken by the log for the set it holds, though the cache holds another
+    assert {followed, :ok} = apply.([:c, :a, :b])
+    assert %{state: :sealed, length: 90, replica_set: [:b, :c, :a]} = Metadata.get_segment(followed, id)
+
+    # and the cache agrees with the log on everything but the clock each of them opened the segment by
+    {:ok, %{cache: logged}} = ReplicatedMetadata.refresh(replicated)
+    [from_cache, from_log] = for state <- [followed, logged], do: Metadata.get_segment(state, id)
+    assert Map.delete(from_cache, :opened_at) == Map.delete(from_log, :opened_at)
+  end
+
   test "a compare-and-set binding the log refuses leaves a lagging cache as it was" do
     replicated = start()
     {{:ok, _root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})

@@ -105,7 +105,11 @@ defmodule Malachi.Metadata do
           optional(:stored_bytes) => non_neg_integer() | nil,
           # The stretches of offsets the seal declared lost (`Malachi.Log.Holes`), present only on a segment
           # sealed with any. `length` spans them, so the segment holds `Holes.held(length, lost)` records.
-          optional(:lost) => Malachi.Log.Holes.t()
+          optional(:lost) => Malachi.Log.Holes.t(),
+          # `true` on a segment an operator sealed without the quorum a failover needs (`:seal_blocked_segment`),
+          # absent on any other. What its copies hold past the seal was never read by anyone who could vouch for
+          # it, so a copy that returns is cut to `readable_end/1`.
+          optional(:sealed_blocked) => true
         }
 
   @typedoc "A consumer group's name."
@@ -220,6 +224,8 @@ defmodule Malachi.Metadata do
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
              Malachi.Log.Holes.t()}
+          | {:seal_blocked_segment, segment_id(), expected :: [broker()], head :: broker(),
+             accept_offset :: non_neg_integer(), next_offset :: non_neg_integer(), sizes(), non_neg_integer()}
           | {:delete_segment, segment_id()}
           | {:set_segment_replicas, segment_id(), [broker()]}
           | {:set_segment_replicas, segment_id(), [broker()], [broker()]}
@@ -278,7 +284,10 @@ defmodule Malachi.Metadata do
   # 15 adds the stretches a seal declared lost (`:lost` on a segment). A member below 15 would read the segment's
   # length as its record count and its lost offsets as records to serve, so an export carrying one is refused
   # there. An export with no segment sealed with losses keeps the lower format.
-  @export_format 15
+  #
+  # 18 adds the mark of a segment an operator sealed below the quorum (`:sealed_blocked` on a segment). A member
+  # below 18 would leave a returning copy its records past the seal, so an export carrying one is refused there.
+  @export_format 18
 
   @behaviour Malachi.Cluster.MachineVersion
 
@@ -396,6 +405,11 @@ defmodule Malachi.Metadata do
       # A seal that declares the stretches of offsets a single copy lost to a rotted tail. A member below 15
       # would seal the segment as if every offset were readable, so it refuses the wider tuple.
       {:seal_segment, 7} => 15,
+      # The seal an operator orders for a segment too few replicas are left to seal otherwise. Its own command, not a
+      # shape of `:seal_segment`, whose rules are frozen in every log written so far: this one also refuses a held
+      # topic and a replica set that is not the one the operator saw, declares a loss on a segment of any number of
+      # copies, and marks the segment.
+      {:seal_blocked_segment, 8} => 18,
       {:delete_segment, 2} => 0,
       {:set_segment_replicas, 3} => 0,
       # The compare-and-swap form (`expected` is the set the write was decided against). A wider tuple is a new
@@ -467,6 +481,7 @@ defmodule Malachi.Metadata do
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _at}), do: segment_id
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at}), do: segment_id
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at, _lost}), do: segment_id
+  def sealed_segment_id({:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}), do: segment_id
   def sealed_segment_id(_command), do: nil
 
   @doc "The register command for a segment of `format`: the shape that carries one only for a batch segment."
@@ -583,6 +598,9 @@ defmodule Malachi.Metadata do
     do: topics([segment_routing_topic(segment_id)])
 
   def routed_range_topics({:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost}),
+    do: topics([segment_routing_topic(segment_id)])
+
+  def routed_range_topics({:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}),
     do: topics([segment_routing_topic(segment_id)])
 
   def routed_range_topics({:delete_segment, segment_id}), do: topics([segment_routing_topic(segment_id)])
@@ -746,6 +764,9 @@ defmodule Malachi.Metadata do
   defp command_topic(state, {:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost}),
     do: segment_topic(state, segment_id)
 
+  defp command_topic(state, {:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}),
+    do: segment_topic(state, segment_id)
+
   defp command_topic(state, {:delete_segment, segment_id}), do: segment_topic(state, segment_id)
   defp command_topic(state, {:set_segment_replicas, segment_id, _replicas}), do: segment_topic(state, segment_id)
 
@@ -847,6 +868,27 @@ defmodule Malachi.Metadata do
 
       _sealed_or_absent ->
         seal_segment(state, segment_id, length, sizes, sealed_at)
+    end
+  end
+
+  defp do_apply(%__MODULE__{} = state, {:seal_blocked_segment, segment_id, set, head, accept, next, sizes, at}) do
+    case Map.fetch(state.segments, segment_id) do
+      :error ->
+        {state, {:error, :no_such_segment}}
+
+      {:ok, %{state: :active, replica_set: ^set} = segment} ->
+        if head in set and tail?(segment.start_offset, accept, next) and sizes?(sizes),
+          do: {put_segment(state, sealed_blocked(segment, {accept, next}, head, sizes, at)), :ok},
+          else: {state, {:error, :invalid_seal}}
+
+      {:ok, %{state: :active}} ->
+        {state, {:error, :replica_set_changed}}
+
+      # A retry whose first answer was lost. The replica set is not compared: a heal pass may have moved it since.
+      {:ok, segment} ->
+        if segment.start_offset + segment.length == next and lost(segment) == lost_tail(accept, next),
+          do: {state, :ok},
+          else: {state, {:error, {:already_sealed, segment.length}}}
     end
   end
 
@@ -1040,6 +1082,49 @@ defmodule Malachi.Metadata do
     do: Holes.valid?(lost, segment.start_offset, length)
 
   defp declarable?(_segment, _length, _lost), do: false
+
+  defp put_segment(state, segment), do: %{state | segments: Map.put(state.segments, segment.id, segment)}
+
+  defp tail?(start, accept, next),
+    do: is_integer(accept) and is_integer(next) and start <= accept and accept <= next
+
+  # Everything the segment could still have issued past the accepted offset is one lost stretch, a ceiling: nobody
+  # that answered can say how much of it existed.
+  defp lost_tail(accept, accept), do: []
+  defp lost_tail(accept, next), do: [{accept, next - accept, :upper_bound}]
+
+  defp sealed_blocked(segment, {accept, next}, head, sizes, at) do
+    segment
+    |> Map.merge(size_fields(sizes))
+    |> Map.merge(%{
+      state: :sealed,
+      length: next - segment.start_offset,
+      lost: lost_tail(accept, next),
+      sealed_at: at,
+      replica_set: [head | List.delete(segment.replica_set, head)],
+      sealed_blocked: true
+    })
+  end
+
+  defp size_fields(%{logical: logical, stored: stored}), do: %{byte_size: logical, stored_bytes: stored}
+  defp size_fields(bytes), do: %{byte_size: bytes}
+
+  @doc "Whether an operator sealed `segment` below the quorum a failover needs (`:seal_blocked_segment`)."
+  @spec sealed_blocked?(map()) :: boolean()
+  def sealed_blocked?(segment), do: Map.get(segment, :sealed_blocked, false)
+
+  @doc """
+  Where the records of a sealed `segment` end on a copy that holds all of them: its end, or the start of the lost
+  stretch an operator's seal declared after it.
+
+      iex> Malachi.Metadata.readable_end(%{start_offset: 10, length: 5})
+      15
+      iex> Malachi.Metadata.readable_end(%{start_offset: 10, length: 50, lost: [{15, 45, :upper_bound}], sealed_blocked: true})
+      15
+  """
+  @spec readable_end(map()) :: non_neg_integer()
+  def readable_end(%{sealed_blocked: true, lost: [{from, _count, _bound}]}), do: from
+  def readable_end(%{start_offset: start_offset, length: length}), do: start_offset + length
 
   @doc "The stretches of offsets `segment`'s seal declared lost: `[]` for a segment sealed with none, or active."
   @spec lost(map()) :: Holes.t()
@@ -1487,7 +1572,8 @@ defmodule Malachi.Metadata do
   # `:delete_segment` is here although retention never expires a held topic, because a sweep computes
   # its plan from a read that can predate the hold: refusing the delete is what makes a hold the cluster
   # acknowledged keep the data from that moment on, whatever a sweep in flight decided earlier.
-  @refused_while_held [:delete_topic, :retire_topic, :set_range_starts, :delete_segment]
+  # `:seal_blocked_segment` is here because it gives up whatever the replicas that did not answer hold.
+  @refused_while_held [:delete_topic, :retire_topic, :set_range_starts, :delete_segment, :seal_blocked_segment]
 
   # The longest text a hold stores in its reason or actor, in bytes. Both end up in the audit trail and
   # in log lines; a bound keeps either from carrying a document into every replica's state.
@@ -1609,6 +1695,7 @@ defmodule Malachi.Metadata do
   # store state it cannot act on (see `@export_format`).
   defp topic_export_format(topic, ranges, segments, fences) do
     cond do
+      Enum.any?(segments, fn {_id, segment} -> sealed_blocked?(segment) end) -> 18
       Enum.any?(segments, fn {_id, segment} -> lost(segment) != [] end) -> 15
       Map.has_key?(topic, :legal_hold) -> 11
       Enum.any?(segments, fn {_id, segment} -> segment_format(segment) == :batch end) -> 10

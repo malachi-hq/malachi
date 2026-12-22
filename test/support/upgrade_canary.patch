@@ -54,7 +54,7 @@ index 612a2d50..a0242d7a 100644
  
 +  @doc """
 +  UPGRADE CANARY (test/support/upgrade_canary.patch): writes `note` into `topic`'s metadata through the
-+  control plane, a command introduced at machine version 17.
++  control plane, a command introduced at machine version 19.
 +  """
 +  @spec canary_note(t(), Metadata.topic_name(), term()) :: {t(), term()}
 +  def canary_note(%__MODULE__{} = broker, topic, note), do: apply_metadata(broker, {:canary_note, topic, note})
@@ -99,14 +99,14 @@ index 24da0c29..58254607 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -136,7 +136,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # `{:define_policy, name, policy, expected}` and `{:delete_policy, name, expected}` in
-   # `Malachi.Cluster.PolicyRegistry`, and `{:bind_topic_policy, topic, name, expected}` in `Malachi.Metadata`.
    # A wider tuple is a new command, so each takes the next version, and an older member refuses it.
--  @code_version 17
+   # 18 introduces the seal an operator orders for a blocked segment in `Malachi.Metadata`: `{:seal_blocked_segment,
+   # id, expected_set, head, accept_offset, next_offset, sizes, at}`, and the topic export format that carries its mark.
+-  @code_version 18
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 18 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 19 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 18
++  @code_version 19
  
    @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
    @type command_key :: {atom(), non_neg_integer()}
@@ -163,7 +163,7 @@ index 4943b031..78390531 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 18
++      {:canary_note, 3} => 19
      }
    end
  
