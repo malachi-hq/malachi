@@ -1,8 +1,8 @@
 # What does one heal pass cost over the active segments of a healthy cluster, and how long does it keep a produce
 # waiting? Every pass asks the replicas which of their active segments are already fenced
-# (`ReplicationServer.fenced_segments/3`), in one call per replica that the replication server answers from the loop
-# that also takes produces. Asking the followers as well as the primaries makes each of those calls carry
-# replication-factor times as many segments, and this measures what that is worth, the branch tree against a
+# (`ReplicationServer.fenced_segments/3`), which the replication server answers from the loop that also takes produces.
+# Asking the followers as well as the primaries asks each replica about replication-factor times as many segments, in
+# as many calls as the tree under measure splits them into, and this measures what that is worth, the branch tree against a
 # baseline tree, at a fixed number of active segments over three replicas in one VM:
 #
 #   * pass: the wall clock of one `HealCoordinator.heal_now/2` that finds nothing to do;
@@ -68,6 +68,8 @@ defmodule HealPassAB do
     {:ok, healer} =
       HealCoordinator.start_link(
         interval: 3_600_000,
+        # a question cut short reads as nothing fenced, and the pass would look faster than it is
+        probe_timeout: @timeout,
         replication_factor: length(@replicas),
         live_brokers: fn -> @replicas end,
         metadata_source: fn -> metadata end,
