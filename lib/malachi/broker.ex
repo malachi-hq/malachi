@@ -38,8 +38,10 @@ defmodule Malachi.Broker do
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.Placement
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Keyspace
@@ -2635,9 +2637,9 @@ defmodule Malachi.Broker do
   defp register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
     # The register command can fail when the metadata is Raft-backed (e.g. an ra timeout); surface
     # it so the produce aborts cleanly instead of crashing. The cache/seq are advanced only on :ok.
-    command = Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format)
+    register = &Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format, &1)
 
-    case apply_metadata(broker, command) do
+    case apply_registration(broker, register, opened_by(broker, replica_set)) do
       {applied, :ok} ->
         active = %{
           id: segment_id,
@@ -2676,6 +2678,19 @@ defmodule Malachi.Broker do
         {:error, {:unexpected_register_reply, other}}
     end
   end
+
+  # Naming the primary's process takes a wider command, which a control plane not finalized on its version refuses with
+  # the state unchanged. The segment is then registered without it: a rolling upgrade must not stop a range from
+  # opening one, and all it loses is a proof (`Malachi.Cluster.ReplicaIdentity`).
+  defp apply_registration(broker, register, nil), do: apply_metadata(broker, register.(nil))
+
+  defp apply_registration(broker, register, opened_by) do
+    {applied, reply} = apply_metadata(broker, register.(opened_by))
+    if MachineVersion.refusal?(reply), do: apply_metadata(applied, register.(nil)), else: {applied, reply}
+  end
+
+  defp opened_by(broker, [primary | _followers]),
+    do: broker.broker_attributes |> Map.get(primary, %{}) |> ReplicaIdentity.of()
 
   # Reserves `count` offsets for a batch. Optimistic on the plan path (`produce_plan/3` needs a first
   # offset for the next group before the primary has answered); on the executing path the primary's

@@ -11,11 +11,14 @@ defmodule Malachi.Cluster.BlockedRangeTest do
 
   @opened 1_800_000_000_000
   @ceiling BlockedRange.offset_ceiling()
+  @identity <<1::128>>
+  @restarted <<2::128>>
 
   defp metadata(replica_set, opts \\ []) do
     {metadata, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "events", 4})
     id = {root, 0}
-    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, id, replica_set, 100}, @opened)
+    register = Metadata.register_command(root, id, replica_set, 100, :record, @identity)
+    {metadata, :ok} = Metadata.apply(metadata, register, @opened)
 
     metadata =
       if opts[:sealed], do: elem(Metadata.apply(metadata, {:seal_segment, id, 5, 50, @opened}), 0), else: metadata
@@ -32,7 +35,7 @@ defmodule Malachi.Cluster.BlockedRangeTest do
        end_offset: end_offset,
        fenced: false,
        floor: opts[:floor] || end_offset,
-       started_at: opts[:started_at] || @opened - 3_600_000
+       identity: opts[:identity] || @identity
      }}
   end
 
@@ -169,8 +172,7 @@ defmodule Malachi.Cluster.BlockedRangeTest do
 
     test "the primary proves nothing when anything contradicts it", ctx do
       cases = [
-        restarted: %{a: copy(150, started_at: @opened + 1)},
-        within_the_clock_margin: %{a: copy(150, started_at: @opened - 59_999)},
+        restarted: %{a: copy(150, identity: @restarted)},
         holds_less_than_it_acknowledged: %{a: copy(150, floor: 160)},
         a_follower_holds_more: %{a: copy(150), b: copy(151)}
       ]
@@ -183,8 +185,9 @@ defmodule Malachi.Cluster.BlockedRangeTest do
       assert {:ok, %{acknowledged_loss: :unknown}} =
                BlockedRange.assess(ctx.segment, %{a: copy(150)}, [{"g", 151}])
 
-      unregistered = %{ctx.segment | opened_at: nil}
-      assert {:ok, %{acknowledged_loss: :unknown}} = BlockedRange.assess(unregistered, %{a: copy(150)}, [])
+      # registered by a release that did not say with which process
+      unnamed = Map.delete(ctx.segment, :opened_by)
+      assert {:ok, %{acknowledged_loss: :unknown}} = BlockedRange.assess(unnamed, %{a: copy(150)}, [])
 
       # an offset below what the primary acknowledged is no longer covered by its proof
       assert {:ok, %{acknowledged_loss: :unknown}} =
@@ -192,7 +195,7 @@ defmodule Malachi.Cluster.BlockedRangeTest do
     end
 
     test "with an unknown loss, what a primary grew by may go but never what a follower holds", ctx do
-      restarted = &copy(&1, floor: &2, started_at: @opened + 1)
+      restarted = &copy(&1, floor: &2, identity: @restarted)
 
       assert {:ok, %{accept: 170, lowest: 140}} =
                BlockedRange.assess(ctx.segment, %{a: restarted.(170, 140)}, [])
@@ -255,7 +258,7 @@ defmodule Malachi.Cluster.BlockedRangeTest do
       assert BlockedRange.lossless?(segment, whole, %{}, [])
       assert BlockedRange.lossless?(segment, whole, %{b: 140}, [{"g", 150}])
 
-      {:ok, restarted} = copy(150, started_at: @opened + 1)
+      {:ok, restarted} = copy(150, identity: @restarted)
       refute BlockedRange.lossless?(segment, restarted, %{}, [])
       {:ok, short} = copy(150, floor: 160)
       refute BlockedRange.lossless?(segment, short, %{}, [])

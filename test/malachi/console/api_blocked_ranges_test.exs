@@ -20,6 +20,7 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
   @b :"b@blocked.test"
   @c :"c@blocked.test"
   @opened 1_800_000_000_000
+  @identity <<1::128>>
 
   defp ref(node), do: {Malachi.LogReplication, node}
 
@@ -27,15 +28,14 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
   defp metadata(topics) do
     Enum.reduce(topics, Metadata.new(), fn topic, acc ->
       {acc, {:ok, root}} = Metadata.apply(acc, {:create_topic, topic, 4})
-      command = {:register_segment, root, {root, 0}, Enum.map([@a, @b, @c], &ref/1), 100}
+      command = Metadata.register_command(root, {root, 0}, Enum.map([@a, @b, @c], &ref/1), 100, :record, @identity)
       {acc, :ok} = Metadata.apply(acc, command, @opened)
       acc
     end)
   end
 
   defp copy(end_offset, opts \\ []) do
-    started_at = opts[:started_at] || @opened - 3_600_000
-    {:ok, %{end_offset: end_offset, fenced: opts[:fenced] || false, floor: end_offset, started_at: started_at}}
+    {:ok, %{end_offset: end_offset, fenced: opts[:fenced] || false, floor: end_offset, identity: @identity}}
   end
 
   # Only `answers` are alive; each answers its failed copies and where its copies end, or raises what it is given.

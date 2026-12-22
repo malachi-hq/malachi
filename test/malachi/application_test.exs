@@ -2,10 +2,16 @@ defmodule Malachi.ApplicationTest do
   use ExUnit.Case, async: true
 
   alias Malachi.Application, as: App
+  alias Malachi.BrokerServer
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.MemberIncarnation
   alias Malachi.Cluster.Rebalance
+  alias Malachi.Cluster.ReplicaIdentity
+  alias Malachi.Log.Record
+  alias Malachi.Metadata
+  alias Malachi.Test.PollingHelper
+  alias Malachi.Test.TmpDir
 
   describe "metadata_cluster_opts/2" do
     test "no cluster configured yields no metadata options (single-node in-memory default)" do
@@ -1109,7 +1115,26 @@ defmodule Malachi.ApplicationTest do
       assert App.membership_attributes() ==
                App.parse_attributes(Application.get_env(:malachi, :log_attributes))
                |> Capabilities.attributes()
+               |> Map.merge(ReplicaIdentity.announced(Malachi.LogReplication))
                |> Advertised.put(address)
+    end
+
+    test "a broker of a cluster registers its segments with the replication server that runs on their primary" do
+      # The options a clustered node gives its broker, over the replication and membership servers of this one.
+      opts = App.data_plane_opts(:log_meta, [node()]) ++ [brokers_refresh_interval: 10]
+      directory = TmpDir.path("opened_by")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      broker = start_supervised!(%{id: :clustered, start: {BrokerServer, :start_link, [directory, opts]}})
+      identity = :sys.get_state(Malachi.LogReplication).identity
+
+      # a segment opened before the broker first asked the membership names nobody
+      PollingHelper.wait_until!(fn ->
+        topic = "opened_by_#{System.unique_integer([:positive])}"
+        {:ok, root} = BrokerServer.create_topic(broker, topic, 1)
+        {:ok, _placements} = BrokerServer.produce(broker, topic, [Record.new("v", key: "k")])
+        [segment] = broker |> BrokerServer.metadata() |> Metadata.segments_of_range(root)
+        segment[:opened_by] == identity
+      end)
     end
 
     test "the operator's attributes survive the merge" do

@@ -46,6 +46,7 @@ defmodule Malachi.Cluster.MembershipServer do
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.Membership
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.RingTopology
   alias Malachi.I18n
   alias Malachi.UnexpectedMessage
@@ -65,7 +66,8 @@ defmodule Malachi.Cluster.MembershipServer do
       own identity. Across nodes this must be a node-qualified `{name, node()}` (not a bare local
       name, which would resolve to a different server on each node). Defaults to `:name`, then the pid.
     * `:peers` - seed peer references, learned as `:alive`.
-    * `:attributes` - this member's own attributes (opaque k/v, e.g. `%{rack: "a"}`); gossiped to peers.
+    * `:attributes` - this member's own attributes (opaque k/v, e.g. `%{rack: "a"}`); gossiped to peers. A
+      function is called at every start of the server, for what may have changed since the last one.
     * `:protocol_period` / `:ack_timeout` / `:suspicion_timeout` - detector timings in ms.
     * `:indirect_timeout` - ms to wait for an indirect (relayed) ack (default `ack_timeout`).
     * `:indirect_fanout` - number of peers asked to relay a ping (default 3).
@@ -133,6 +135,14 @@ defmodule Malachi.Cluster.MembershipServer do
   @spec set_attributes(GenServer.server(), Membership.attributes()) :: :ok
   def set_attributes(server, attributes), do: GenServer.call(server, {:set_attributes, attributes})
 
+  @doc """
+  Adds `attributes` to this node's own, replacing only the keys it names, and raises its incarnation as
+  `set_attributes/2` does. A cast, so a process that starts beside this one can announce itself without waiting for it,
+  or for it to exist.
+  """
+  @spec merge_attributes(GenServer.server(), Membership.attributes()) :: :ok
+  def merge_attributes(server, attributes), do: GenServer.cast(server, {:merge_attributes, attributes})
+
   @doc "The attributes known for `member` (`%{}` if unknown or none set)."
   @spec attributes(GenServer.server(), Membership.member()) :: Membership.attributes()
   def attributes(server, member), do: GenServer.call(server, {:attributes, member})
@@ -173,7 +183,7 @@ defmodule Malachi.Cluster.MembershipServer do
     reserved = reserve(Keyword.get(opts, :reserve))
 
     membership_opts =
-      [peers: Keyword.get(opts, :peers, []), attributes: Keyword.get(opts, :attributes, %{})] ++
+      [peers: Keyword.get(opts, :peers, []), attributes: own_attributes(Keyword.get(opts, :attributes, %{}))] ++
         Keyword.take(reserved ++ opts, [:incarnation])
 
     state = %{
@@ -238,6 +248,9 @@ defmodule Malachi.Cluster.MembershipServer do
     {:ok, state}
   end
 
+  defp own_attributes(attributes) when is_function(attributes, 0), do: attributes.()
+  defp own_attributes(attributes), do: attributes
+
   # A reservation is a function so it runs on every process start. No function means a caller that hands
   # in `:incarnation` and `:ceiling` itself, or neither, which is every test and every in-memory use.
   # A reservation that fails raises: coming up below what peers remember is worse than not coming up.
@@ -270,9 +283,10 @@ defmodule Malachi.Cluster.MembershipServer do
     # back here rather than asking every caller to remember it is what makes that impossible instead of
     # documented. A caller that states a list keeps it, which is the seam the multinode tests use to
     # stand a node up as though it ran another build (`Malachi.Cluster.Capabilities.ensure/1`). The client
-    # address is kept the same way (`Malachi.Cluster.Advertised.ensure/2`).
+    # address and the replication server's identity are kept the same way (`Malachi.Cluster.Advertised.ensure/2`,
+    # `Malachi.Cluster.ReplicaIdentity.ensure/2`).
     current = Membership.attributes(state.view, state.view.self)
-    attributes = attributes |> Capabilities.ensure() |> Advertised.ensure(current)
+    attributes = attributes |> Capabilities.ensure() |> Advertised.ensure(current) |> ReplicaIdentity.ensure(current)
     {view, _effect} = Membership.set_attributes(state.view, attributes)
     {:reply, :ok, put_view(state, view)}
   end
@@ -289,6 +303,12 @@ defmodule Malachi.Cluster.MembershipServer do
   end
 
   @impl true
+  def handle_cast({:merge_attributes, attributes}, state) do
+    own = state.view |> Membership.attributes(state.view.self) |> Map.merge(attributes)
+    {view, _effect} = Membership.set_attributes(state.view, own)
+    {:noreply, put_view(state, view)}
+  end
+
   def handle_cast({:ping, from, updates}, state) do
     state = merge_updates(state, updates, from)
     cast(state, from, {:ack, state.self, gossip_payload(state)})

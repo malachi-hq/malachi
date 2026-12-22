@@ -8,6 +8,7 @@ defmodule Malachi.BrokerTest do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Placement
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.SegmentRoll
   alias Malachi.Keyspace
   alias Malachi.Log.Record
@@ -3836,6 +3837,40 @@ defmodule Malachi.BrokerTest do
       assert_received {:format, :batch}
       assert [%{format: :batch, stored_bytes: nil}] = segments(broker, root)
       assert elem(segment_id, 0) == root
+    end
+
+    test "a segment is registered with the process of its primary, when the membership told it", %{store: store} do
+      attributes = %{a: %{ReplicaIdentity.key() => <<1::128>>}, b: %{ReplicaIdentity.key() => <<2::128>>}}
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2)
+
+      {named, {:ok, _}} =
+        broker |> Broker.set_broker_attributes(attributes) |> produce_only(store, "events", [record("a", "k")])
+
+      assert [%{replica_set: [primary | _], opened_by: identity}] = segments(named, root)
+      assert identity == attributes[primary][ReplicaIdentity.key()]
+    end
+
+    test "a control plane not finalized on the wider registration still opens the segment, unnamed", %{store: store} do
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a])
+      apply_command = broker.command_fun
+      test = self()
+
+      older = fn
+        dsrsm, _topic, {:register_segment, _, _, _, _, _, _} ->
+          send(test, :refused)
+          {dsrsm, {:error, {:unsupported_command, {:register_segment, 7}, 18, 17}}}
+
+        dsrsm, topic, command ->
+          apply_command.(dsrsm, topic, command)
+      end
+
+      broker =
+        Broker.set_broker_attributes(%{broker | command_fun: older}, %{a: %{ReplicaIdentity.key() => <<1::128>>}})
+
+      assert {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
+      assert_received :refused
+      assert [segment] = segments(broker, root)
+      refute Map.has_key?(segment, :opened_by)
     end
 
     test "a produce roll seals a batch segment with its stored size beside its logical one", %{store: store} do

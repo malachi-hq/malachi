@@ -7,7 +7,9 @@ defmodule Malachi.Cluster.MembershipServerTest do
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Test.PollingHelper
   alias Malachi.Test.RingFixtures
   alias Malachi.Test.UnknownMessages
 
@@ -560,6 +562,37 @@ defmodule Malachi.Cluster.MembershipServerTest do
       # a caller that states an address replaces it
       :ok = MembershipServer.set_attributes(a, Advertised.put(%{}, %{host: "b.svc", port: 1}))
       assert Advertised.of(MembershipServer.attributes(a, a)) == %{host: "b.svc", port: 1}
+    end
+
+    test "merge_attributes adds to a node's own, tells its peers, and a later change keeps the replica's identity" do
+      [a, b] = for name <- [:a, :b], do: :"msattr_merge_#{name}_#{System.unique_integer([:positive])}"
+      identity = ReplicaIdentity.new()
+      start_supervised!({MembershipServer, [name: a, peers: [b], attributes: %{"rack" => "a"}] ++ @timings}, id: a)
+      start_supervised!({MembershipServer, [name: b, peers: [a]] ++ @timings}, id: b)
+
+      :ok = MembershipServer.merge_attributes(a, %{ReplicaIdentity.key() => identity})
+      assert %{"rack" => "a"} = own = MembershipServer.attributes(a, a)
+      assert ReplicaIdentity.of(own) == identity
+      PollingHelper.wait_until!(fn -> ReplicaIdentity.of(MembershipServer.attributes(b, a)) == identity end)
+
+      :ok = MembershipServer.set_attributes(a, %{"rack" => "b"})
+      assert ReplicaIdentity.of(MembershipServer.attributes(a, a)) == identity
+    end
+
+    test "attributes given as a function are read again when the server restarts" do
+      a = :"msattr_fun_#{System.unique_integer([:positive])}"
+      calls = :counters.new(1, [])
+
+      attributes = fn ->
+        :counters.add(calls, 1, 1)
+        %{"start" => :counters.get(calls, 1)}
+      end
+
+      start_supervised!({MembershipServer, [name: a, peers: [], attributes: attributes] ++ @timings}, id: a)
+      assert %{"start" => 1} = MembershipServer.attributes(a, a)
+      :ok = stop_supervised(a)
+      start_supervised!({MembershipServer, [name: a, peers: [], attributes: attributes] ++ @timings}, id: a)
+      assert %{"start" => 2} = MembershipServer.attributes(a, a)
     end
 
     test "a caller that states a capability list keeps it, which is how a test plays another build" do

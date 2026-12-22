@@ -127,6 +127,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   require OpenTelemetry.Tracer, as: Tracer
 
   alias Malachi.Cluster.Catchup
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Log
@@ -181,7 +182,7 @@ defmodule Malachi.Cluster.ReplicationServer do
            inflight: %{term() => [batch()]},
            pending: %{term() => :queue.queue()},
            committed: %{term() => non_neg_integer()},
-           started_at: integer(),
+           identity: Malachi.Cluster.ReplicaIdentity.t(),
            opened_ends: %{term() => non_neg_integer()},
            group_commit: boolean(),
            gc_interval: pos_integer(),
@@ -543,7 +544,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   empty log at the segment's base would make a replaced disk look like a copy that ends where the segment starts.
   And each copy says which of its records this process may have acknowledged, or found on disk when it opened the
   log and so cannot speak for: nothing at or past its `floor` was acknowledged, provided this server is the
-  segment's primary. The floor of a follower says nothing.
+  segment's primary. The floor of a follower says nothing. And it carries the server's `identity`
+  (`Malachi.Cluster.ReplicaIdentity`), which says whether it is still the process the segment was opened with.
 
   Batched, with the budget and the unmeasured rest of `stored_bytes_of/4` and for the same reason: opening a copy
   this process has not touched yet scans its file.
@@ -879,7 +881,8 @@ defmodule Malachi.Cluster.ReplicationServer do
           :group_commit_interval_ms,
           :verbatim,
           :min_heap_size,
-          :format_marker_dir
+          :format_marker_dir,
+          :announce
         ]),
       # The data directory whose format marker must be raised before a batch segment's first byte is
       # written (`Malachi.Storage.FormatMarker`), or `nil` when nothing guards this directory (a test).
@@ -897,8 +900,8 @@ defmodule Malachi.Cluster.ReplicationServer do
       pending: %{},
       committed: %{},
       # What tells the records this process may have acknowledged from the ones it cannot have (`seal_evidence/4`):
-      # when it started, and where each log it holds open ended when it opened it.
-      started_at: System.system_time(:millisecond),
+      # which process it is, and where each log it holds open ended when it opened it.
+      identity: ReplicaIdentity.new(),
       opened_ends: %{},
       # Group commit under replication (NorthGuard: fsync on every replica, coalesced by time/count/size,
       # before the produce ack). With it on, appends buffer, the primary defers its own tracker ack and
@@ -924,6 +927,7 @@ defmodule Malachi.Cluster.ReplicationServer do
       unexpected_shapes: MapSet.new()
     }
 
+    :ok = Keyword.get(opts, :announce, fn _identity -> :ok end).(state.identity)
     {:ok, state}
   end
 
@@ -2380,7 +2384,7 @@ defmodule Malachi.Cluster.ReplicationServer do
         end_offset: log.next_offset,
         fenced: Log.sealed?(log),
         floor: floor_of(state, segment_id),
-        started_at: state.started_at
+        identity: state.identity
       }
 
       {{:ok, copy}, state}

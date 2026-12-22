@@ -159,14 +159,11 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
   end
 
   describe "judge/4 (what a fenced copy calls for)" do
-    defp judge(replica_set, fenced, measured, lossless? \\ false) do
-      test_pid = self()
+    defp judge(replica_set, fenced, measured, lossless? \\ false),
+      do: OrphanedFence.judge(%{replica_set: replica_set}, fenced, measured, lossless?)
 
-      OrphanedFence.judge(%{replica_set: replica_set}, fenced, measured, fn ->
-        send(test_pid, :asked_for_proof)
-        lossless?
-      end)
-    end
+    defp needs_proof?(replica_set, fenced, measured),
+      do: OrphanedFence.needs_proof?(%{replica_set: replica_set}, fenced, measured)
 
     test "a fenced primary is an orphan once the seal quorum answered and no copy ends past it" do
       assert judge([:a, :b, :c], %{a: {5, 50}}, %{b: 5}) == {:orphan, {5, 50}}
@@ -174,7 +171,6 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
       # one replica, and two (whose acknowledgements needed both), are covered by the primary alone
       assert judge([:a], %{a: {5, 50}}, %{}) == {:orphan, {5, 50}}
       assert judge([:a, :b], %{a: {5, 50}}, %{}) == {:orphan, {5, 50}}
-      refute_received :asked_for_proof
     end
 
     test "below the seal quorum it is one only when the primary proves that nothing acknowledged is lost" do
@@ -188,7 +184,17 @@ defmodule Malachi.Cluster.OrphanedFenceTest do
     test "a copy that ends past the fenced primary sends the segment to failover, or keeps it waiting for a quorum" do
       assert judge([:a, :b, :c], %{a: {5, 50}}, %{b: 7}) == {:failover, :copy_past_fence}
       assert judge([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 7}, true) == :wait
-      refute_received :asked_for_proof
+    end
+
+    test "the primary is asked for its proof only when the answer turns on it" do
+      assert needs_proof?([:a, :b, :c], %{a: {5, 50}}, %{})
+      assert needs_proof?([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 5})
+
+      # the quorum answered, a copy ends past the fence, a follower is fenced, or the primary is not
+      refute needs_proof?([:a, :b, :c], %{a: {5, 50}}, %{b: 5})
+      refute needs_proof?([:a, :b, :c, :d, :e], %{a: {5, 50}}, %{b: 7})
+      refute needs_proof?([:a, :b, :c], %{a: {5, 50}, b: {5, 50}}, %{})
+      refute needs_proof?([:a, :b, :c], %{z: {5, 50}}, %{})
     end
 
     test "a fenced follower sends it to failover, and its followers need no measuring" do

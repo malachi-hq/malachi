@@ -4,9 +4,10 @@ defmodule Malachi.Cluster.BlockedRange do
   which they are, where an operator may seal one, and what that seal gives up.
 
   `Malachi.Cluster.Failover` seals a segment on its own once `n - q + 1` of its replicas answer, because that
-  many share one with every acknowledgement quorum. Below that, and without a primary that served the whole
-  segment, nobody can prove where the acknowledged records end, so the range stays blocked. This module names those ranges, a segment with no replica left at all
-  included (which `Malachi.Cluster.Failover.candidates/4` leaves out, having nobody to probe).
+  many share one with every acknowledgement quorum. Below that the range stays blocked until a replica returns or an
+  operator seals it, with one exception: a primary that is already fenced and proves that nothing acknowledged is lost
+  (`Malachi.Cluster.OrphanedFence`). This module names those ranges, a segment with no replica left at all included
+  (which `Malachi.Cluster.Failover.candidates/4` leaves out, having nobody to probe).
 
   ## Where a blocked segment may be sealed
 
@@ -18,9 +19,10 @@ defmodule Malachi.Cluster.BlockedRange do
 
   ## What it gives up
 
-  `acknowledged_loss` is `:none` only with proof: the primary answers, its process has served the segment since
-  before the segment was registered, and no consumer group is past the seal. An acknowledgement always waits for
-  the primary's own durable copy, so that log holds every acknowledged record.
+  `acknowledged_loss` is `:none` only with proof: the primary answers, it is the very process the segment was
+  registered with (`Malachi.Cluster.ReplicaIdentity`), and no consumer group is past the seal. An acknowledgement
+  always waits for the primary's own durable copy, so that log holds every acknowledged record. No clock takes part:
+  a primary that came back with an empty disk and a clock running late would look as if it had never left.
 
   In every other case it is `:unknown`. A record acknowledged by the replicas that are gone leaves no trace on
   the ones that are left, so the seal declares 2^40 offsets lost, up to `lost_end`, and the next
@@ -45,19 +47,15 @@ defmodule Malachi.Cluster.BlockedRange do
   # up to 2^53, which is some 8000 such seals of one range.
   @offset_ceiling 1_099_511_627_776
 
-  # How much earlier than the segment a primary's process must have started to count as having served all of it.
-  # The two times come from different clocks: the node's, and the one of the Raft leader that registered it.
-  @clock_margin_ms 60_000
-
   @typedoc """
   What a copy that answered holds: where it ends, whether it is fenced, the lowest end it may be cut to without
-  dropping a record its process acknowledged or found on disk (`floor`), and when that process started.
+  dropping a record its process acknowledged or found on disk (`floor`), and which process that is.
   """
   @type copy :: %{
           end_offset: non_neg_integer(),
           fenced: boolean(),
           floor: non_neg_integer(),
-          started_at: integer()
+          identity: Malachi.Cluster.ReplicaIdentity.t()
         }
 
   @typedoc "What was learned of one replica: its copy, or why there is none to speak of."
@@ -92,7 +90,8 @@ defmodule Malachi.Cluster.BlockedRange do
   @doc """
   The blocked segments of `metadata`, sorted by id: active, with fewer copies on a `live` broker and not `failed`
   than `Malachi.Cluster.Failover.seal_quorum/1` asks for. `reported` adds the ids of the segments a heal pass left
-  without enough answers, whatever the view says of their brokers: a server that hangs on a live node is one.
+  without enough answers, whatever the view says of their brokers. A pass tries only a segment with a dead primary, or a
+  failed or fenced copy, or too few live replicas, so a server that hangs with nothing else wrong is not among them.
   """
   @spec blocked(Metadata.t(), MapSet.t(), Failover.failed(), MapSet.t(Metadata.segment_id())) :: [blocked()]
   def blocked(%Metadata{} = metadata, live, failed, reported \\ MapSet.new()) do
@@ -222,12 +221,10 @@ defmodule Malachi.Cluster.BlockedRange do
 
   defp primary_copy(_segment, _copies), do: nil
 
-  # The primary's log holds every acknowledged record when its process has served the whole life of the segment. A
+  # The primary's log holds every acknowledged record when it is the process the segment was opened with. A
   # copy that ends past it was written by some other primary process, which contradicts that.
-  defp complete?(%{opened_at: opened_at}, primary, furthest) when is_integer(opened_at) do
-    primary.started_at + @clock_margin_ms <= opened_at and primary.end_offset == furthest and
-      primary.end_offset >= primary.floor
-  end
+  defp complete?(%{opened_by: identity}, %{identity: identity} = primary, furthest),
+    do: primary.end_offset == furthest and primary.end_offset >= primary.floor
 
   defp complete?(_segment, _primary, _furthest), do: false
 

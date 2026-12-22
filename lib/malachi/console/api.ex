@@ -175,8 +175,9 @@ defmodule Malachi.Console.Api do
       }
 
   `reason` is `primary_dead`, `copy_failed`, `below_quorum`, or `no_answer`: the nodes count as alive, and still too few
-  replicas answered the heal pass, as when a server hangs. A seal is refused as `errors.ranges.not_blocked` until the
-  silent node is stopped.
+  replicas answered the heal pass, which asks only about a segment with a dead primary, a failed or fenced copy or too
+  few live replicas. A server that hangs with nothing else wrong shows only as `complete: false`. A seal of a `no_answer`
+  range is refused as `errors.ranges.not_blocked` until the silent node is stopped.
 
   `state` is `fenced` when a copy already refuses writes (a seal that did not finish), and `recovering` when enough
   copies answered after all, so the next heal pass seals the segment without an operator. A replica is `ok`, `empty`

@@ -169,6 +169,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     export = Metadata.export_topic(state, "events")
     assert export.export_format == 9
 
+    # the process a segment was opened with is read by nothing older, so it asks for no format of its own
+    named = Metadata.register_command(root, {root, 0}, [:a], 1, :record, <<1::128>>)
+    {named_state, :ok} = Metadata.apply(state, named, 1)
+    assert Metadata.export_topic(named_state, "events").export_format == 9
+
     # a batch segment is what format 10 adds
     {batch_state, :ok} = Metadata.apply(state, Metadata.register_command(root, {root, 0}, [:a], 1, :batch), 1)
     assert Metadata.export_topic(batch_state, "events").export_format == 10

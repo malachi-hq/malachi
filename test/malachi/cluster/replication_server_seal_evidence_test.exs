@@ -40,13 +40,24 @@ defmodule Malachi.Cluster.ReplicationServerSealEvidenceTest do
     assert evidence(ref) == :missing
   end
 
-  test "a copy says where it ends, whether it is fenced, and since when its process runs" do
-    before = System.system_time(:millisecond)
+  test "a server announces the identity its copies answer with, and one that restarts has another" do
+    test = self()
+    %{ref: ref, directory: directory, id: id} = start_server(announce: &(send(test, {:announced, &1}) && :ok))
+    assert_received {:announced, first}
+    {:ok, 10} = ReplicationServer.replicate(ref, @segment, [ref], @base, records(["a"]))
+    assert {:ok, %{identity: ^first}} = evidence(ref)
+
+    :ok = stop_supervised(id)
+    again = start_supervised!({ReplicationServer, directory: directory}, id: id)
+    assert {:ok, %{end_offset: 11, identity: second}} = evidence(again)
+    assert byte_size(second) == 16 and second != first
+  end
+
+  test "a copy says where it ends and whether it is fenced" do
     %{ref: ref} = start_server()
     {:ok, 11} = ReplicationServer.replicate(ref, @segment, [ref], @base, records(["a", "b"]))
 
-    assert {:ok, %{end_offset: 12, fenced: false, started_at: started_at}} = evidence(ref)
-    assert started_at in before..System.system_time(:millisecond)
+    assert {:ok, %{end_offset: 12, fenced: false}} = evidence(ref)
 
     # asking did not fence it
     assert {:ok, 12} = ReplicationServer.replicate(ref, @segment, [ref], @base, records(["c"]))

@@ -50,6 +50,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.RebalanceCoordinator
+  alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.ReshardCoordinator
@@ -1458,7 +1459,8 @@ defmodule Malachi.Application do
         name: Malachi.LogMembership,
         self_ref: {Malachi.LogMembership, node()},
         peers: membership_seeds(nodes),
-        attributes: membership_attributes(),
+        # read at every start of the server: the replication server may have restarted since
+        attributes: &membership_attributes/0,
         # adopt a gossiped ring change locally: point consumer-group routing at the new topology
         on_topology: &adopt_ring_topology/1
       ] ++ initial_topology_opt(topology) ++ incarnation_opts(dir)
@@ -1558,7 +1560,7 @@ defmodule Malachi.Application do
 
   @doc """
   This node's gossiped membership attributes: the operator's `MALACHI_LOG_ATTRIBUTES` with the capability
-  set this build advertises merged in.
+  set this build advertises and the identity of its replication server (`Malachi.Cluster.ReplicaIdentity`) merged in.
 
   The seed the membership server starts with. `Malachi.Cluster.Membership.set_attributes/2` replaces the
   whole map, so attributes set without the capabilities would erase them and every cluster flag would
@@ -1567,7 +1569,12 @@ defmodule Malachi.Application do
   """
   @spec membership_attributes() :: map()
   def membership_attributes do
-    attributes = Capabilities.attributes(parse_attributes(Application.get_env(:malachi, :log_attributes)))
+    attributes =
+      :malachi
+      |> Application.get_env(:log_attributes)
+      |> parse_attributes()
+      |> Capabilities.attributes()
+      |> Map.merge(ReplicaIdentity.announced(Malachi.LogReplication))
 
     case advertised_address() do
       {:ok, address} -> Advertised.put(attributes, address)
@@ -2001,6 +2008,7 @@ defmodule Malachi.Application do
            [
              name: Malachi.LogReplication,
              directory: log_data_dir(),
+             announce: &ReplicaIdentity.announce(Malachi.LogReplication, &1, Malachi.LogMembership),
              # Group commit under replication (NorthGuard: fsync on every replica coalesced by
              # time/count/size before the produce ack). Its own knob, default off: it pays under many
              # producers per range on fsync-bound disks and costs reply latency otherwise, so it is an

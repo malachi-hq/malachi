@@ -102,6 +102,10 @@ defmodule Malachi.Metadata do
           # (`Malachi.Cluster.SegmentRoll`).
           required(:opened_at) => non_neg_integer() | nil,
           optional(:format) => Malachi.Log.Frames.format(),
+          # Which process of the primary's replication server the segment was registered with
+          # (`Malachi.Cluster.ReplicaIdentity`), absent when the registration did not say. A field an older member
+          # never reads, so a topic export carrying it keeps its format.
+          optional(:opened_by) => Malachi.Cluster.ReplicaIdentity.t(),
           optional(:stored_bytes) => non_neg_integer() | nil,
           # The stretches of offsets the seal declared lost (`Malachi.Log.Holes`), present only on a segment
           # sealed with any. `length` spans them, so the segment holds `Holes.held(length, lost)` records.
@@ -220,6 +224,8 @@ defmodule Malachi.Metadata do
           | {:merge_ranges, range_id(), range_id()}
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer()}
           | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format()}
+          | {:register_segment, range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format(),
+             Malachi.Cluster.ReplicaIdentity.t()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
@@ -401,6 +407,8 @@ defmodule Malachi.Metadata do
       # version: an older member refuses them with the state unchanged. Only a batch segment needs either,
       # and none exists before every member applies them, so record segments keep the shapes above.
       {:register_segment, 6} => 10,
+      # A registration that names the process of the primary it was made with (`Malachi.Cluster.ReplicaIdentity`).
+      {:register_segment, 7} => 18,
       {:seal_segment, 6} => 10,
       # A seal that declares the stretches of offsets a single copy lost to a rotted tail. A member below 15
       # would seal the segment as if every offset were readable, so it refuses the wider tuple.
@@ -484,14 +492,29 @@ defmodule Malachi.Metadata do
   def sealed_segment_id({:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}), do: segment_id
   def sealed_segment_id(_command), do: nil
 
-  @doc "The register command for a segment of `format`: the shape that carries one only for a batch segment."
-  @spec register_command(range_id(), segment_id(), [broker()], non_neg_integer(), Malachi.Log.Frames.format()) ::
-          command()
-  def register_command(range_id, segment_id, replica_set, start_offset, :record),
+  @doc """
+  The register command for a segment of `format`, opened by the process `opened_by` of its primary's replication server
+  (`Malachi.Cluster.ReplicaIdentity`). Without one, the shapes every release knows: the one that carries a format only
+  for a batch segment.
+  """
+  @spec register_command(
+          range_id(),
+          segment_id(),
+          [broker()],
+          non_neg_integer(),
+          Malachi.Log.Frames.format(),
+          Malachi.Cluster.ReplicaIdentity.t() | nil
+        ) :: command()
+  def register_command(range_id, segment_id, replica_set, start_offset, format, opened_by \\ nil)
+
+  def register_command(range_id, segment_id, replica_set, start_offset, :record, nil),
     do: {:register_segment, range_id, segment_id, replica_set, start_offset}
 
-  def register_command(range_id, segment_id, replica_set, start_offset, :batch),
+  def register_command(range_id, segment_id, replica_set, start_offset, :batch, nil),
     do: {:register_segment, range_id, segment_id, replica_set, start_offset, :batch}
+
+  def register_command(range_id, segment_id, replica_set, start_offset, format, opened_by),
+    do: {:register_segment, range_id, segment_id, replica_set, start_offset, format, opened_by}
 
   @doc """
   The seal command for `segment` ending at `end_offset` with `sizes` (`t:sizes/0`), at `at`.
@@ -589,6 +612,9 @@ defmodule Malachi.Metadata do
     do: topics([range_id_topic(range_id), segment_routing_topic(segment_id)])
 
   def routed_range_topics({:register_segment, range_id, segment_id, _replicas, _off, _format}),
+    do: topics([range_id_topic(range_id), segment_routing_topic(segment_id)])
+
+  def routed_range_topics({:register_segment, range_id, segment_id, _replicas, _off, _format, _opened_by}),
     do: topics([range_id_topic(range_id), segment_routing_topic(segment_id)])
 
   def routed_range_topics({:seal_segment, segment_id, _len, _bytes, _at}),
@@ -713,6 +739,18 @@ defmodule Malachi.Metadata do
   defp apply_unfenced(state, {:register_segment, range_id, segment_id, replica_set, start_offset}, at_ms),
     do: apply_unfenced(state, {:register_segment, range_id, segment_id, replica_set, start_offset, :record}, at_ms)
 
+  # Registered as the shape below registers it, and only then marked, so the two cannot come to disagree on a rule.
+  defp apply_unfenced(state, {:register_segment, range_id, segment_id, set, start_offset, format, opened_by}, at_ms)
+       when is_binary(opened_by) do
+    case apply_unfenced(state, {:register_segment, range_id, segment_id, set, start_offset, format}, at_ms) do
+      {state, :ok} -> {put_in(state.segments[segment_id][:opened_by], opened_by), :ok}
+      refused -> refused
+    end
+  end
+
+  defp apply_unfenced(state, {:register_segment, _range_id, _segment_id, _set, _start, _format, _not_one}, _at_ms),
+    do: {state, {:error, :invalid_opened_by}}
+
   # A format this build does not know is refused, never stored: every replica opens the segment with it, and
   # one that cannot would latch its copy as failed on the first write.
   defp apply_unfenced(state, {:register_segment, _range_id, _segment_id, _replica_set, _start_offset, format}, _at_ms)
@@ -754,6 +792,9 @@ defmodule Malachi.Metadata do
   defp command_topic(state, {:register_segment, range_id, _seg, _replicas, _off}), do: range_topic(state, range_id)
 
   defp command_topic(state, {:register_segment, range_id, _seg, _replicas, _off, _format}),
+    do: range_topic(state, range_id)
+
+  defp command_topic(state, {:register_segment, range_id, _seg, _replicas, _off, _format, _opened_by}),
     do: range_topic(state, range_id)
 
   defp command_topic(state, {:seal_segment, segment_id, _len, _bytes, _at}), do: segment_topic(state, segment_id)
@@ -909,7 +950,15 @@ defmodule Malachi.Metadata do
   end
 
   defp do_apply(%__MODULE__{} = state, {:set_segment_replicas, segment_id, replica_set}) do
-    update_segment(state, segment_id, fn segment -> %{segment | replica_set: replica_set} end)
+    update_segment(state, segment_id, fn segment ->
+      # A segment led by another replica was not served by one process from its start, whoever leads it later.
+      segment =
+        if List.first(segment.replica_set) == List.first(replica_set),
+          do: segment,
+          else: Map.delete(segment, :opened_by)
+
+      %{segment | replica_set: replica_set}
+    end)
   end
 
   # Compare-and-swap: the set is replaced only if it is still the one the write was decided against. A set that

@@ -45,6 +45,12 @@ defmodule Malachi.Cluster.SealBlockedUpgradeMultinodeTest do
     assert command(group, seal) ==
              {:ok, {:error, {:unsupported_command, {:seal_blocked_segment, 8}, @introduced, @older}}}
 
+    # so is a registration that names the primary's process, which the frontend then sends without it
+    named = Metadata.register_command(root, {root, 2}, @set, 900, :record, <<1::128>>)
+
+    assert command(group, named) ==
+             {:ok, {:error, {:unsupported_command, {:register_segment, 7}, @introduced, @older}}}
+
     barrier(group)
     for state <- states(group), do: assert(Metadata.get_segment(state, blocked).state == :active)
     assert_identical(group)
@@ -54,12 +60,14 @@ defmodule Malachi.Cluster.SealBlockedUpgradeMultinodeTest do
     await_effective(group, MachineVersion.code_version())
 
     assert {:ok, :ok} = command(group, seal)
+    assert {:ok, :ok} = command(group, named)
     barrier(group)
 
     for state <- states(group) do
       assert %{state: :sealed, replica_set: [:b, :a, :c]} = segment = Metadata.get_segment(state, blocked)
       assert Metadata.readable_end(segment) == 15
       refute Metadata.sealed_blocked?(Metadata.get_segment(state, first))
+      assert Metadata.get_segment(state, {root, 2}).opened_by == <<1::128>>
     end
 
     assert_identical(group)

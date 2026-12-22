@@ -476,9 +476,9 @@ I/O error, which the log line names):
 
 A range takes writes while a majority of its active segment's replicas answer. When fewer are left, a heal pass
 seals the segment and a new one opens on other nodes, as long as enough of its replicas answer that at least one of
-them holds every acknowledged record (two of three at replication factor 3). Below that, without a primary that served
-the whole segment, nobody can prove where the acknowledged records end, so the range stays blocked and
-`malachi_blocked_ranges` counts it.
+them holds every acknowledged record (two of three at replication factor 3). Below that the range stays blocked, and
+`malachi_blocked_ranges` counts it, until a replica returns or an operator seals it. The one case a heal pass finishes
+by itself is a segment whose primary is already fenced and proves that nothing acknowledged is lost.
 
 `GET /api/v1/ranges/blocked` lists those ranges:
 
@@ -488,14 +488,18 @@ the whole segment, nobody can prove where the acknowledged records end, so the r
 - `state` is `recovering` when enough copies answer again. Nothing is left to do: the next heal pass seals the
   segment.
 - `reason` is `no_answer` when the nodes count as alive and still too few replicas answered the last heal pass, as when
-  a server hangs. A seal is then refused as `errors.ranges.not_blocked`, because the cluster still counts on them.
-  Restart the nodes whose replicas read `unanswered`: that usually unblocks the range. If one does not come back, stop
-  it, and once the membership counts it out the seal is taken.
+  a server hangs. A heal pass asks only about a segment that something else already put in doubt: a dead primary, a
+  failed or fenced copy, or too few live replicas. A server that hangs with nothing else wrong is not listed: the
+  answer only reads `"complete": false`, and the producers of the ranges it leads fail. A seal of a `no_answer` range is
+  refused as `errors.ranges.not_blocked`, because the cluster still counts on those replicas. Restart the nodes whose
+  replicas read `unanswered`: that usually unblocks the range. If one does not come back, stop it, and once the
+  membership counts it out the seal is taken.
 - `accept_offset` is the furthest end a surviving copy holds.
-- `acknowledged_loss` is `none` when the segment's primary is alive and has served the segment without a restart
-  since it opened: an acknowledgement always waits for the primary's own disk, so its copy holds every acknowledged
-  record. In every other case it is `unknown`, and `records` is only a floor, taken from the consumer groups that
-  read past the surviving copies.
+- `acknowledged_loss` is `none` when the segment's primary is alive and is still the process the segment was opened
+  with, which its registration names: an acknowledgement always waits for the primary's own disk, so its copy holds
+  every acknowledged record. A primary that restarted does not have that proof, and neither has a segment opened before
+  the cluster was finalized on machine version 18. In every other case it is `unknown`, and `records` is only a floor,
+  taken from the consumer groups that read past the surviving copies.
 
 **Bring a replica back if you can.** One more copy is usually all the cluster needs, and nothing is lost.
 

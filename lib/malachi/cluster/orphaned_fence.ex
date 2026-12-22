@@ -35,8 +35,8 @@ defmodule Malachi.Cluster.OrphanedFence do
   the answers): the other replicas are MEASURED, never fenced, and if one of them ends past the primary the segment is
   sealed the way a failover seals it, at the furthest end.
 
-  Below that quorum the seal needs the other proof there is: the primary's process has served the segment since before
-  it was registered, so its own copy holds every acknowledged record (`Malachi.Cluster.BlockedRange.lossless?/4`).
+  Below that quorum the seal needs the other proof there is: the primary is still the process the segment was
+  registered with, so its own copy holds every acknowledged record (`Malachi.Cluster.BlockedRange.lossless?/4`).
   With it the segment is sealed at the primary's end, as nothing acknowledged is past it. Without it nothing is
   sealed. The segment is then one an operator may have fenced on the way to sealing it by hand, and sealing it here
   would record it as if nothing had been lost.
@@ -123,9 +123,8 @@ defmodule Malachi.Cluster.OrphanedFence do
 
   @doc """
   What an active `segment` calls for, given the copies of it that answered `fenced`, where the followers that answered
-  end (`measured`, `%{replica => end_offset}`, without fencing them) when `primary_alone?/2`, and `lossless?`, which says
-  whether the primary proves that nothing acknowledged is past its end. That one asks the primary, so it is called only
-  when the answer turns on it:
+  end (`measured`, `%{replica => end_offset}`, without fencing them) when `primary_alone?/2`, and whether the primary
+  proves that nothing acknowledged is past its end (`lossless?`), which has to be asked only when `needs_proof?/3`:
 
     * `{:failover, :fenced_follower}` when a follower is fenced, whatever the primary is;
     * `{:orphan, answer}` when the primary is, no copy ends past it, and the seal quorum answered or the primary has
@@ -137,7 +136,7 @@ defmodule Malachi.Cluster.OrphanedFence do
           Metadata.segment_meta(),
           %{Metadata.broker() => answer()},
           %{Metadata.broker() => non_neg_integer()},
-          (-> boolean())
+          boolean()
         ) :: verdict()
   def judge(%{replica_set: [primary | followers] = replica_set}, fenced, measured, lossless?) do
     cond do
@@ -147,14 +146,28 @@ defmodule Malachi.Cluster.OrphanedFence do
     end
   end
 
-  defp judge_primary(replica_set, {end_offset, _sizes} = answer, measured, lossless?) do
-    quorum? = Failover.seal_quorum?(1 + map_size(measured), replica_set)
-    past_fence? = Enum.any?(measured, fn {_replica, held} -> held > end_offset end)
+  @doc "Whether `judge/4` turns on the primary's own proof: it alone is fenced, below the quorum, and no copy ends past it."
+  @spec needs_proof?(Metadata.segment_meta(), %{Metadata.broker() => answer()}, %{
+          Metadata.broker() => non_neg_integer()
+        }) :: boolean()
+  def needs_proof?(%{replica_set: [primary | _followers] = replica_set} = segment, fenced, measured) do
+    primary_alone?(segment, fenced) and not quorum?(replica_set, measured) and
+      not past_fence?(Map.fetch!(fenced, primary), measured)
+  end
+
+  defp quorum?(replica_set, measured), do: Failover.seal_quorum?(1 + map_size(measured), replica_set)
+
+  defp past_fence?({end_offset, _sizes}, measured),
+    do: Enum.any?(measured, fn {_replica, held} -> held > end_offset end)
+
+  defp judge_primary(replica_set, answer, measured, lossless?) do
+    quorum? = quorum?(replica_set, measured)
+    past_fence? = past_fence?(answer, measured)
 
     cond do
       quorum? and past_fence? -> {:failover, :copy_past_fence}
       quorum? -> {:orphan, answer}
-      not past_fence? and lossless?.() -> {:orphan, answer}
+      not past_fence? and lossless? -> {:orphan, answer}
       true -> :wait
     end
   end
