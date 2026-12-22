@@ -20,8 +20,10 @@ defmodule Malachi.BlockedRanges do
     5. The control plane records the seal (`:seal_blocked_segment`), tried a few times.
     6. The outcome is audited, a failure included.
 
-  A fence cannot be undone, so a seal that fails after step 4 leaves the range blocked with fenced copies. Repeating
-  the inspection and the seal finishes it, and so does the heal pass once enough replicas are back.
+  A fence cannot be undone, so a seal that fails after step 4 leaves the range blocked with fenced copies, and says so:
+  `{:seal_interrupted, cause}`, or `{:control_plane_unavailable, :outcome_unknown}` when the vnode never answered the
+  command, which may have been recorded all the same. Repeating the inspection and the seal finishes it, and so does
+  the heal pass once enough replicas are back, or by itself when the primary proves that nothing acknowledged is lost.
 
   The work runs in a task of `Malachi.TaskSupervisor`, so a client that gives up does not leave it half done.
 
@@ -65,13 +67,15 @@ defmodule Malachi.BlockedRanges do
   @typedoc """
   What a seal would do. `:offset` is where it closes the range, `:evidence` what each replica answered, and
   `:fingerprint` the state it depends on, for `seal/4` to compare. A primary that only grew by records nobody was
-  promised keeps the same fingerprint, since a producer that retries would change it all the time.
+  promised keeps the same fingerprint, since a producer that retries would change it all the time. `:live` is the
+  brokers the membership counted alive at that moment.
   """
   @type view :: %{
           topic: Metadata.topic_name(),
           range: non_neg_integer(),
           root: non_neg_integer(),
           segment: Metadata.segment_meta(),
+          live: MapSet.t(Metadata.broker()),
           evidence: %{Metadata.broker() => BlockedRange.evidence()},
           assessment: BlockedRange.assessment(),
           offset: non_neg_integer(),
@@ -90,10 +94,12 @@ defmodule Malachi.BlockedRanges do
           | :legal_hold
           | {:offset_not_accepted, non_neg_integer()}
           | {:insufficient_replicas, non_neg_integer(), pos_integer()}
+          | {:insufficient_domains, non_neg_integer(), pos_integer()}
           | {:loss_not_accepted, %{unknown: boolean(), groups_beyond: non_neg_integer()}}
           | {:unsupported_command, term(), non_neg_integer(), non_neg_integer() | nil}
           | {:mutations, :audit_unavailable}
           | :seal_state_changed
+          | {:seal_interrupted, :copy_changed | :segment_changed | :legal_hold}
           | {:control_plane_unavailable, atom()}
 
   # What the service needs of the node, replaceable by a test through the `:blocked_ranges` env or the options. They
@@ -102,6 +108,7 @@ defmodule Malachi.BlockedRanges do
     locate: &Malachi.Application.topic_vnode/1,
     live_brokers: &Malachi.Application.live_brokers/0,
     replica_floor: &Malachi.Application.replica_floor/0,
+    check_placement: &Malachi.Application.check_placement/2,
     apply_command: &__MODULE__.submit_command/1
   ]
 
@@ -145,13 +152,25 @@ defmodule Malachi.BlockedRanges do
   @spec group_label(Metadata.group()) :: String.t()
   def group_label(group), do: if(AdminCall.safe_text?(group), do: group, else: inspect(group))
 
+  @doc """
+  A short code for what `view` shows, the same as long as `seal/4` would still take it, for a caller that shows the plan
+  and is asked to seal by a later command (`mix malachi.range`).
+  """
+  @spec plan_code(view()) :: String.t()
+  def plan_code(%{fingerprint: fingerprint}) do
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary(fingerprint, [:deterministic]))
+    digest |> binary_part(0, 6) |> Base.encode16(case: :lower)
+  end
+
   @doc "A refusal as text that starts with its name, for the CLI and the audit log."
   @spec reason_string(reason()) :: String.t()
   def reason_string({:topic_not_found, topic}), do: "topic_not_found: #{topic}"
   def reason_string({:range_not_found, topic, range}), do: "range_not_found: #{topic} has no range #{range}"
 
   def reason_string(:not_blocked),
-    do: "not_blocked: enough replicas are left for the cluster to seal the range itself, or it is sealed already"
+    do:
+      "not_blocked: enough replicas of the range count as alive for the cluster to seal it, or it is sealed already; " <>
+        "if one of them does not answer, stop its node and look again"
 
   def reason_string(:no_survivor), do: "no_survivor: no replica answered with an intact copy"
 
@@ -161,6 +180,9 @@ defmodule Malachi.BlockedRanges do
   def reason_string({:insufficient_replicas, live, needed}),
     do: "insufficient_replicas: #{live} live brokers, and the next segment needs #{needed}"
 
+  def reason_string({:insufficient_domains, covered, needed}),
+    do: "insufficient_domains: the live brokers cover #{covered} failure domains, and the next segment needs #{needed}"
+
   def reason_string({:loss_not_accepted, %{unknown: unknown, groups_beyond: groups}}),
     do: "loss_not_accepted: unknown loss to accept: #{unknown}, consumer groups past the ceiling to accept: #{groups}"
 
@@ -169,6 +191,16 @@ defmodule Malachi.BlockedRanges do
 
   def reason_string(:seal_state_changed),
     do: "seal_state_changed: the range is no longer as it was shown; look at it again before sealing"
+
+  def reason_string({:seal_interrupted, cause}),
+    do:
+      "seal_interrupted: some copies were fenced before the seal stopped (#{cause}); look at the range again, and " <>
+        "seal it again if it is still blocked"
+
+  def reason_string({:control_plane_unavailable, :outcome_unknown}),
+    do:
+      "control_plane_unavailable: outcome_unknown; the seal may have happened, or have left fenced copies: look at " <>
+        "the range again, and seal it again if it is still blocked"
 
   def reason_string({:control_plane_unavailable, reason}),
     do: "control_plane_unavailable: #{reason}; look at the range again before retrying"
@@ -228,7 +260,7 @@ defmodule Malachi.BlockedRanges do
          live = MapSet.new(seams[:live_brokers].()),
          evidence = ask(segment, live),
          :ok <- check_blocked(segment, live, evidence),
-         :ok <- check_successor(live, seams[:replica_floor].() || 1),
+         :ok <- check_successor(metadata, topic, live, seams),
          :ok <- check_supported(evidence),
          {:ok, assessment} <- assess(metadata, segment, evidence, request.offset) do
       offset = request.offset || assessment.accept
@@ -238,6 +270,7 @@ defmodule Malachi.BlockedRanges do
         range: range,
         root: Metadata.binding(metadata, topic).root,
         segment: segment,
+        live: live,
         evidence: evidence,
         assessment: assessment,
         offset: offset
@@ -320,9 +353,14 @@ defmodule Malachi.BlockedRanges do
       else: {:error, :not_blocked}
   end
 
-  # Sealing a range that cannot open its next segment gives data up and restores nothing.
-  defp check_successor(live, needed) do
-    if MapSet.size(live) >= needed, do: :ok, else: {:error, {:insufficient_replicas, MapSet.size(live), needed}}
+  # Sealing a range that cannot open its next segment gives data up and restores nothing. The broker refuses to open
+  # one below the replica floor, and under a hard placement policy below its failure domains.
+  defp check_successor(metadata, topic, live, seams) do
+    needed = seams[:replica_floor].() || 1
+
+    if MapSet.size(live) >= needed,
+      do: seams[:check_placement].(MapSet.to_list(live), Metadata.topic_policy_name(metadata, topic)),
+      else: {:error, {:insufficient_replicas, MapSet.size(live), needed}}
   end
 
   # A replica too old to say what it holds is one that could not be fenced on a condition either.
@@ -335,7 +373,7 @@ defmodule Malachi.BlockedRanges do
   defp assess(metadata, %{range_id: range_id} = segment, evidence, offset) do
     positions = metadata |> BlockedRange.positions([Metadata.get_range(metadata, range_id)]) |> Map.get(range_id, [])
 
-    case BlockedRange.assess(segment, evidence, positions, BlockedRange.segment_max_bytes(), offset) do
+    case BlockedRange.assess(segment, evidence, positions, offset) do
       :no_survivor -> {:error, :no_survivor}
       {:ok, %{accept: accept, lowest: lowest}} when offset != nil and offset not in lowest..accept//1 -> refuse(accept)
       {:ok, assessment} -> {:ok, assessment}
@@ -376,7 +414,7 @@ defmodule Malachi.BlockedRanges do
          :ok <- audit_intent(view, order),
          :ok <- check_deadline(deadline),
          {:ok, answers} <- fence(view),
-         :ok <- record(view, answers, seams),
+         :ok <- record(view, answers, seams[:apply_command]),
          do: {:ok, view}
   end
 
@@ -406,16 +444,21 @@ defmodule Malachi.BlockedRanges do
 
     primary_answers =
       case evidence[primary] do
-        {:ok, _copy} -> [{primary, ReplicationServer.seal_if(primary, segment.id, segment.start_offset, down_to(view))}]
-        _silent -> []
+        {:ok, copy} ->
+          condition = primary_condition(copy, view)
+          [{primary, ReplicationServer.seal_if(primary, segment.id, segment.start_offset, condition)}]
+
+        _silent ->
+          []
       end
 
-    with {:ok, first} <- fenced(primary_answers),
-         {:ok, rest} <- held |> fence_followers(view) |> fenced(),
-         do: {:ok, Map.merge(first, rest)}
+    with {:ok, first} <- fenced(primary_answers, %{}),
+         do: held |> fence_followers(view) |> fenced(first)
   end
 
-  defp down_to(view), do: {:down_to, view.offset}
+  # A primary that ends short of the seal, because a follower holds more, is closed where it ends, as a follower is.
+  defp primary_condition(%{end_offset: held}, %{offset: offset}) when held < offset, do: {:exactly, held}
+  defp primary_condition(_copy, %{offset: offset}), do: {:down_to, offset}
 
   defp fence_followers(held, view) do
     BoundedFanout.map(
@@ -434,26 +477,37 @@ defmodule Malachi.BlockedRanges do
   defp fence_follower(replica, copy, %{segment: segment}),
     do: ReplicationServer.seal_if(replica, segment.id, segment.start_offset, {:exactly, copy.end_offset}, @step_ms)
 
-  # A copy that would not be fenced is not what it was a moment ago: it moved, it failed or it went away.
-  defp fenced(answers) do
-    Enum.reduce_while(answers, {:ok, %{}}, fn
-      {replica, {:ok, end_offset, sizes, _dropped}}, {:ok, acc} ->
-        {:cont, {:ok, Map.put(acc, replica, {end_offset, sizes})}}
+  # The copies fenced so far, or a refusal: a copy that would not be fenced is not what it was a moment ago, it moved,
+  # it failed or it went away. Whether anything was fenced decides which refusal, since only one with nothing fenced may
+  # say that nothing was done.
+  defp fenced(answers, already) do
+    {closed, refused} = Enum.split_with(answers, &match?({_replica, {:ok, _end_offset, _sizes, _dropped}}, &1))
 
-      {_replica, {:error, _reason}}, _acc ->
-        {:halt, {:error, :seal_state_changed}}
-    end)
+    done =
+      for {replica, {:ok, end_offset, sizes, _dropped}} <- closed, into: already, do: {replica, {end_offset, sizes}}
+
+    cond do
+      refused == [] -> {:ok, done}
+      done == %{} and Enum.all?(refused, &left_open?/1) -> {:error, :seal_state_changed}
+      true -> {:error, {:seal_interrupted, :copy_changed}}
+    end
   end
 
-  defp record(%{segment: segment} = view, answers, seams) do
-    live = MapSet.new(seams[:live_brokers].())
-    {head, {_end_offset, sizes}} = Failover.head_holder(answers, live)
+  # The answers that say the copy was left as it was. A server that did not answer may still close it when it gets to
+  # the request, and one whose storage failed may have closed it on disk.
+  defp left_open?({_replica, {:error, {:moved, _end_offset}}}), do: true
+  defp left_open?({_replica, {:error, reason}}), do: reason in [:missing, :unknown_call]
+
+  # By now copies are fenced, so nothing is asked that a silent membership could refuse: who is alive only breaks a tie
+  # for the head, and the view the seal was decided on answers that.
+  defp record(%{segment: segment} = view, answers, apply_command) do
+    {head, {_end_offset, sizes}} = Failover.head_holder(answers, view.live)
 
     command =
       {:seal_blocked_segment, segment.id, segment.replica_set, head, view.offset, view.assessment.lost_end, sizes,
        System.system_time(:millisecond)}
 
-    submit(command, seams[:apply_command], @submit_attempts)
+    submit(command, apply_command, @submit_attempts)
   end
 
   defp submit(command, apply_command, attempts) do
@@ -462,20 +516,21 @@ defmodule Malachi.BlockedRanges do
         :ok
 
       {:error, refusal} when refusal in [:no_such_segment, :replica_set_changed] ->
-        {:error, :seal_state_changed}
+        {:error, {:seal_interrupted, :segment_changed}}
 
       {:error, {:already_sealed, _length}} ->
-        {:error, :seal_state_changed}
+        {:error, {:seal_interrupted, :segment_changed}}
 
       {:error, :legal_hold} ->
-        {:error, :legal_hold}
+        {:error, {:seal_interrupted, :legal_hold}}
 
       {:error, _no_answer} when attempts > 1 ->
         Process.sleep(@submit_pause_ms)
         submit(command, apply_command, attempts - 1)
 
+      # An attempt that timed out may have been recorded, or be recorded later.
       {:error, _no_answer} ->
-        {:error, {:control_plane_unavailable, :not_recorded}}
+        {:error, {:control_plane_unavailable, :outcome_unknown}}
     end
   end
 

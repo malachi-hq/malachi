@@ -39,9 +39,16 @@ defmodule Malachi.Console.BlockedView do
     %{failed: failed, unknown: for({node, %{failed: :unknown}} <- answers, do: node)}
   end
 
-  @doc "The blocked segments of `metadata` when only `nodes` are alive."
-  @spec blocked(Metadata.t(), [node()], Failover.failed()) :: [BlockedRange.blocked()]
-  def blocked(%Metadata{} = metadata, nodes, failed) do
+  @doc "The segments the healers of the cluster could not seal, from the same fan-out as `failures/2`."
+  @spec reported(Fanout.result()) :: MapSet.t(Metadata.segment_id())
+  def reported(%{answers: answers}),
+    do: for({_node, %{blocked: ids}} <- answers, id <- ids, into: MapSet.new(), do: id)
+
+  @doc """
+  The blocked segments of `metadata` when only `nodes` are alive, and those a healer `reported` although their nodes are.
+  """
+  @spec blocked(Metadata.t(), [node()], Failover.failed(), MapSet.t(Metadata.segment_id())) :: [BlockedRange.blocked()]
+  def blocked(%Metadata{} = metadata, nodes, failed, reported \\ MapSet.new()) do
     live =
       for {_id, %{state: :active, replica_set: replicas}} <- metadata.segments,
           replica <- replicas,
@@ -49,7 +56,7 @@ defmodule Malachi.Console.BlockedView do
           into: MapSet.new(),
           do: replica
 
-    BlockedRange.blocked(metadata, live, failed)
+    BlockedRange.blocked(metadata, live, failed, reported)
   end
 
   @doc """
@@ -103,8 +110,8 @@ defmodule Malachi.Console.BlockedView do
   end
 
   @doc "A blocked segment as JSON, given the `evidence` of its replicas and the group `positions` of its range."
-  @spec render(BlockedRange.blocked(), map(), BlockedRange.positions(), pos_integer()) :: map()
-  def render(%{segment: segment} = item, evidence, positions, segment_max_bytes) do
+  @spec render(BlockedRange.blocked(), map(), BlockedRange.positions()) :: map()
+  def render(%{segment: segment} = item, evidence, positions) do
     {topic, range} = segment.range_id
     needed = Failover.seal_quorum(segment.replica_set)
     answered = Enum.count(evidence, &match?({_replica, {:ok, _copy}}, &1))
@@ -121,7 +128,7 @@ defmodule Malachi.Console.BlockedView do
         "answered" => answered,
         "needed" => needed
       },
-      seal(BlockedRange.assess(segment, evidence, positions, segment_max_bytes))
+      seal(BlockedRange.assess(segment, evidence, positions))
     )
   end
 

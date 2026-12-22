@@ -155,7 +155,7 @@ defmodule Malachi.Console.Api do
   The ranges that refuse writes because too few replicas of their active segment are left for the cluster to seal it
   on its own (section 6.4, row 4 of table 10.3), at the `admin` role, sorted by topic, range and segment. Which
   they are comes from this node's sampled metadata, its membership view and the failure latches of the alive nodes,
-  as for the segments of a topic; only the copies of the page's segments are then asked where they end, so a
+  as for the segments of a topic, and from what the last heal pass could not seal; only the copies of the page's segments are then asked where they end, so a
   cluster with thousands of blocked ranges costs one bounded question per node and page. Nothing is fenced.
 
       {
@@ -167,12 +167,16 @@ defmodule Malachi.Console.Api do
             {"node": "malachi@10.0.0.2", "state": "ok", "end_offset": 1450, "fenced": false},
             {"node": "malachi@10.0.0.3", "state": "down", "end_offset": null, "fenced": null}
           ],
-          "accept_offset": 1450, "next_offset": 3442930, "acknowledged_loss": "unknown",
+          "accept_offset": 1450, "next_offset": 1099511629226, "acknowledged_loss": "unknown",
           "records": {"count": 12, "relation": "gte"},
           "groups_ahead": {"count": 1, "groups": [{"group": "billing", "offset": 1462}]}
         }],
         "total": {"count": 1, "relation": "eq"}, "next_page_token": "", "complete": true
       }
+
+  `reason` is `primary_dead`, `copy_failed`, `below_quorum`, or `no_answer`: the nodes count as alive, and still too few
+  replicas answered the heal pass, as when a server hangs. A seal is refused as `errors.ranges.not_blocked` until the
+  silent node is stopped.
 
   `state` is `fenced` when a copy already refuses writes (a seal that did not finish), and `recovering` when enough
   copies answered after all, so the next heal pass seals the segment without an operator. A replica is `ok`, `empty`

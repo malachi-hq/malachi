@@ -44,7 +44,11 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
 
     rpc = fn
       node, _module, :copy_health, [], _timeout ->
-        %{failed: Map.get(failed, node, []), damaged: []}
+        case Map.get(failed, node, []) do
+          # what a healer on that node could not seal; a node from before the listing says nothing about it
+          {:healer, ids} -> %{failed: [], damaged: [], blocked: ids}
+          ids -> %{failed: ids, damaged: []}
+        end
 
       node, module, :replica_ends, [copies], _timeout ->
         send(test, {:asked, node, copies})
@@ -115,6 +119,16 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
   test "a range that has its majority is not listed", %{token: token} do
     cluster!(metadata(["orders"]), %{@a => %{}, @b => %{}})
     assert %{status: 200, json: %{"ranges" => [], "complete" => true}} = get(@path, token)
+  end
+
+  test "a range the healer could not seal is listed although every node counts as alive", %{token: token} do
+    hangs = %{id("orders") => copy(150)}
+    answers = %{@a => :silent, @b => hangs, @c => :silent}
+    cluster!(metadata(["orders", "quiet"]), answers, %{@c => {:healer, [id("orders"), {{"gone", 0}, 0}]}})
+
+    assert %{status: 200, json: %{"ranges" => [range], "total" => %{"count" => 1}}} = get(@path, token)
+    assert %{"topic" => "orders", "state" => "blocked", "reason" => "no_answer", "answered" => 1} = range
+    assert Enum.map(range["replicas"], & &1["state"]) == ["unanswered", "ok", "unanswered"]
   end
 
   test "a failed copy blocks a range whose nodes are alive, and says so", %{token: token} do
@@ -230,6 +244,6 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
     evidence = %{ref(@a) => :down, ref(@b) => copy(150), ref(@c) => copy(151)}
 
     assert %{"state" => "recovering", "answered" => 2, "accept_offset" => 151} =
-             BlockedView.render(item, evidence, [], 1)
+             BlockedView.render(item, evidence, [])
   end
 end

@@ -44,7 +44,7 @@ defmodule Malachi.BlockedRangesTest do
     directory = opts[:directory] || TmpDir.path("malachi_blocked_ranges")
     on_exit(fn -> File.rm_rf!(directory) end)
     name = opts[:name] || :"blocked_repl_#{System.unique_integer([:positive])}"
-    child = {ReplicationServer, [name: name, directory: directory, follow_timeout: 100]}
+    child = {ReplicationServer, [name: name, directory: directory] ++ Keyword.take(opts, [:follow_timeout])}
     start_supervised!(child, id: name)
     %{ref: {name, node()}, name: name, directory: directory}
   end
@@ -74,6 +74,8 @@ defmodule Malachi.BlockedRangesTest do
     register!(ctx, set)
     {:ok, 1} = ReplicationServer.replicate(primary.ref, @id, set, 0, records(["a", "b"]))
     stop_supervised!(follower.name)
+    # Only the retries are meant to run out of time: a wait this short would fail the write above on a busy machine.
+    :sys.replace_state(primary.name, &%{&1 | follow_timeout: 20})
     ctx = Map.merge(ctx, %{primary: primary, follower: follower, set: set, live: [primary.ref]})
     Enum.each(retries, &retry(ctx, &1))
     ctx
@@ -90,6 +92,7 @@ defmodule Malachi.BlockedRangesTest do
         locate: fn _topic -> {:ok, {ctx.vnode, ctx.server_id}} end,
         live_brokers: fn -> ctx.live end,
         replica_floor: fn -> nil end,
+        check_placement: fn _live, _policy -> :ok end,
         apply_command: fn command -> submit(ctx, command) end
       ],
       overrides
@@ -233,6 +236,16 @@ defmodule Malachi.BlockedRangesTest do
       untouched(ctx, ctx.follower)
     end
 
+    test "a view that nothing changed keeps its plan code, and one that moved does not", ctx do
+      ctx = primary_lost(ctx)
+      code = BlockedRanges.plan_code(view!(ctx))
+      assert code =~ ~r/^[0-9a-f]{12}$/
+      assert BlockedRanges.plan_code(view!(ctx)) == code
+
+      {:ok, 2, _sizes} = ReplicationServer.seal(ctx.follower.ref, @id, 0)
+      refute BlockedRanges.plan_code(view!(ctx)) == code
+    end
+
     test "a copy somebody else fenced since is not the one that was shown", ctx do
       ctx = primary_lost(ctx)
       view = view!(ctx)
@@ -258,7 +271,8 @@ defmodule Malachi.BlockedRangesTest do
 
     test "with proof that nothing acknowledged is lost, no loss is declared or asked about", ctx do
       # opened long after the server started: the proof needs a margin between the two clocks
-      primary = server!()
+      # its only write is one that no quorum answers
+      primary = server!(follow_timeout: 20)
       set = [primary.ref, gone(:one), gone(:two)]
       :sys.replace_state(primary.name, &%{&1 | started_at: &1.started_at - 3_600_000})
       register!(ctx, set)
@@ -285,7 +299,8 @@ defmodule Malachi.BlockedRangesTest do
   describe "with several copies left of five" do
     # The primary and one follower answer; a seal without an operator needs three.
     defp five(ctx, started_ago) do
-      primary = server!()
+      # its only write is one that no quorum answers
+      primary = server!(follow_timeout: 20)
       follower = server!()
       :sys.replace_state(primary.name, &%{&1 | started_at: &1.started_at - started_ago})
       set = [primary.ref, follower.ref, gone(:a), gone(:b), gone(:c)]
@@ -302,12 +317,79 @@ defmodule Malachi.BlockedRangesTest do
       end)
     end
 
-    test "with proof, the followers are closed at the primary's end", ctx do
+    defp ends_at(%{ref: ref}) do
+      {:ok, %{@id => {:ok, copy}}, []} = ReplicationServer.seal_evidence(ref, [{@id, 0}])
+      copy.end_offset
+    end
+
+    test "with proof, the followers are cut to the seal, though they hold more", ctx do
       ctx = five(ctx, 3_600_000)
-      view = view!(ctx)
+      view = view!(ctx, 1)
       assert view.assessment.acknowledged_loss == :none
       assert {:ok, _view} = seal(ctx, view, @refuse)
       assert fenced?(ctx.primary) and fenced?(ctx.follower)
+      assert {ends_at(ctx.primary), ends_at(ctx.follower)} == {1, 1}
+      assert %{length: 1, lost: []} = segment(ctx)
+    end
+
+    test "a follower that holds more than the primary is where the range is sealed, also after a seal that stopped",
+         ctx do
+      ctx = five(ctx, 0)
+      {:ok, 2} = ReplicationServer.follow(ctx.follower.ref, @id, 2, records(["c"]))
+      view = view!(ctx)
+      assert view.offset == 3
+
+      stopped = [apply_command: fn _command -> {:error, :timeout} end]
+      assert {:error, {:control_plane_unavailable, :outcome_unknown}} = seal(ctx, view, @accept, stopped)
+      assert fenced?(ctx.primary) and fenced?(ctx.follower)
+      assert {ends_at(ctx.primary), ends_at(ctx.follower)} == {2, 3}
+
+      assert {:ok, _view} = seal(ctx, view!(ctx))
+      assert Metadata.readable_end(segment(ctx)) == 3
+      assert hd(segment(ctx).replica_set) == ctx.follower.ref
+    end
+
+    test "a primary that refuses its fence leaves the followers writable, and nothing done", ctx do
+      ctx = five(ctx, 0)
+      view = view!(ctx)
+
+      # runs once the copies have answered, before the first fence: an earlier process's record reaches the primary
+      moved = fn ->
+        {:ok, 2} = ReplicationServer.follow(ctx.primary.ref, @id, 2, records(["c"]))
+        :sys.replace_state(ctx.primary.name, &put_in(&1.opened_ends[@id], 3))
+        nil
+      end
+
+      assert seal(ctx, view, @accept, replica_floor: moved) == {:error, :seal_state_changed}
+      untouched(ctx, ctx.primary)
+      untouched(ctx, ctx.follower)
+    end
+
+    test "a follower that moves once the primary is fenced is not a refusal that did nothing", ctx do
+      ctx = five(ctx, 0)
+      view = view!(ctx)
+
+      moved = fn ->
+        {:ok, 2} = ReplicationServer.follow(ctx.follower.ref, @id, 2, records(["c"]))
+        nil
+      end
+
+      assert seal(ctx, view, @accept, replica_floor: moved) == {:error, {:seal_interrupted, :copy_changed}}
+      assert fenced?(ctx.primary)
+      untouched(ctx, ctx.follower)
+    end
+
+    test "a primary that goes silent at its fence may close later, so it is not said that nothing was done", ctx do
+      ctx = five(ctx, 0)
+      view = view!(ctx)
+
+      gone = fn ->
+        Process.unregister(ctx.primary.name)
+        nil
+      end
+
+      assert seal(ctx, view, @accept, replica_floor: gone) == {:error, {:seal_interrupted, :copy_changed}}
+      untouched(ctx, ctx.follower)
     end
 
     test "without it, each is closed exactly where it was seen", ctx do
@@ -332,6 +414,13 @@ defmodule Malachi.BlockedRangesTest do
       ctx = primary_lost(ctx)
       # the view counts one more alive, though it does not answer
       assert inspect_range(%{ctx | live: [ctx.follower.ref, gone(:other)]}) == {:error, :not_blocked}
+    end
+
+    test "enough copies answering, though the membership lost sight of them", ctx do
+      [one, two] = [server!(), server!()]
+      register!(ctx, [gone(:primary), one.ref, two.ref])
+      for copy <- [one, two], do: {:ok, 0} = ReplicationServer.follow(copy.ref, @id, 0, records(["a"]))
+      assert inspect_range(Map.put(ctx, :live, [one.ref])) == {:error, :not_blocked}
     end
 
     test "a node came back before the fence", ctx do
@@ -366,6 +455,24 @@ defmodule Malachi.BlockedRangesTest do
     test "too few live brokers to open the next segment", ctx do
       ctx = primary_lost(ctx)
       assert inspect_range(ctx, nil, replica_floor: fn -> 2 end) == {:error, {:insufficient_replicas, 1, 2}}
+    end
+
+    test "live brokers in too few failure domains to place the next segment, judged by the topic's policy", ctx do
+      ctx = primary_lost(ctx)
+      {:ok, :ok} = MetadataServer.command(ctx.server_id, {:bind_topic_policy, @topic, "racks"})
+      test = self()
+
+      few = fn live, policy ->
+        send(test, {:placement, live, policy})
+        {:error, {:insufficient_domains, 1, 2}}
+      end
+
+      view = view!(ctx)
+      assert inspect_range(ctx, nil, check_placement: few) == {:error, {:insufficient_domains, 1, 2}}
+      assert_received {:placement, live, "racks"}
+      assert live == ctx.live
+      assert seal(ctx, view, @accept, check_placement: few) == {:error, {:insufficient_domains, 1, 2}}
+      untouched(ctx, ctx.follower)
     end
 
     test "a topic, a range or an open segment that is not there", ctx do
@@ -492,11 +599,25 @@ defmodule Malachi.BlockedRangesTest do
       assert {:ok, _view} = seal(ctx, view!(ctx), @accept, apply_command: lost)
     end
 
+    test "a membership that stops answering after the fence does not stop the seal", ctx do
+      ctx = primary_lost(ctx)
+      view = view!(ctx)
+      asked = :counters.new(1, [])
+
+      once = fn ->
+        :counters.add(asked, 1, 1)
+        if :counters.get(asked, 1) == 1, do: ctx.live, else: exit(:noproc)
+      end
+
+      assert {:ok, _view} = seal(ctx, view, @accept, live_brokers: once)
+      assert segment(ctx).state == :sealed
+    end
+
     test "when it never lands the copy stays fenced, and repeating both steps finishes the seal", ctx do
       ctx = primary_lost(ctx)
       down = [apply_command: fn _command -> {:error, :timeout} end]
 
-      assert seal(ctx, view!(ctx), @accept, down) == {:error, {:control_plane_unavailable, :not_recorded}}
+      assert seal(ctx, view!(ctx), @accept, down) == {:error, {:control_plane_unavailable, :outcome_unknown}}
       assert fenced?(ctx.follower)
       assert segment(ctx).state == :active
 
@@ -514,7 +635,7 @@ defmodule Malachi.BlockedRangesTest do
         submit(ctx, command)
       end
 
-      assert seal(ctx, view!(ctx), @accept, apply_command: held) == {:error, :legal_hold}
+      assert seal(ctx, view!(ctx), @accept, apply_command: held) == {:error, {:seal_interrupted, :legal_hold}}
       assert segment(ctx).state == :active
     end
 
@@ -526,7 +647,9 @@ defmodule Malachi.BlockedRangesTest do
         submit(ctx, command)
       end
 
-      assert seal(ctx, view!(ctx), @accept, apply_command: sealed_first) == {:error, :seal_state_changed}
+      assert seal(ctx, view!(ctx), @accept, apply_command: sealed_first) ==
+               {:error, {:seal_interrupted, :segment_changed}}
+
       assert %{length: 2, lost: []} = Map.put_new(segment(ctx), :lost, [])
     end
 
@@ -538,7 +661,7 @@ defmodule Malachi.BlockedRangesTest do
         submit(ctx, command)
       end
 
-      assert seal(ctx, view!(ctx), @accept, apply_command: moved) == {:error, :seal_state_changed}
+      assert seal(ctx, view!(ctx), @accept, apply_command: moved) == {:error, {:seal_interrupted, :segment_changed}}
       assert segment(ctx).state == :active
     end
 
@@ -552,7 +675,18 @@ defmodule Malachi.BlockedRangesTest do
         receive do: (:go -> submit(ctx, command))
       end
 
-      {caller, monitor} = spawn_monitor(fn -> seal(ctx, view, @accept, apply_command: slow) end)
+      # the process that serves the call on the leader, which goes with a caller that is a node away
+      order = %{
+        fingerprint: view.fingerprint,
+        acceptance: @accept,
+        actor: "ops",
+        audit_id: nil,
+        decide_ms: 10_000
+      }
+
+      request = Map.take(view, [:topic, :range, :offset])
+      seams = seams(ctx, apply_command: slow)
+      {caller, monitor} = spawn_monitor(fn -> BlockedRanges.seal_here(ctx.vnode, request, order, seams) end)
       assert_receive {:fenced, worker}, 5_000
       Process.exit(caller, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^caller, :killed}
@@ -571,7 +705,10 @@ defmodule Malachi.BlockedRangesTest do
           {{:insufficient_replicas, 1, 2}, "insufficient_replicas"},
           {{:loss_not_accepted, %{unknown: true, groups_beyond: 0}}, "loss_not_accepted"},
           {{:mutations, :audit_unavailable}, "audit_unavailable"},
+          {{:insufficient_domains, 1, 2}, "insufficient_domains"},
           {:seal_state_changed, "seal_state_changed"},
+          {{:seal_interrupted, :copy_changed}, "seal_interrupted"},
+          {{:control_plane_unavailable, :outcome_unknown}, "control_plane_unavailable: outcome_unknown"},
           {{:control_plane_unavailable, :no_leader}, "control_plane_unavailable"},
           {:legal_hold, "legal_hold"}
         ],

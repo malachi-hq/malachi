@@ -106,10 +106,6 @@ defmodule Malachi.Log.BatchFrame do
   @spec min_frame_size() :: pos_integer()
   def min_frame_size, do: @header_size + @fixed_body_size
 
-  @doc "The logical bytes of the smallest entry a batch can hold: an empty value, no key and no headers."
-  @spec min_entry_size() :: pos_integer()
-  def min_entry_size, do: @min_entry_size
-
   @doc """
   The most records one stored batch frame can hold: its entries inflate to at most `max_stored_inflated/0`
   bytes, and none is smaller than 18. With `min_frame_size/0`, it bounds how many offsets a stretch of

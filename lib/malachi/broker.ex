@@ -39,7 +39,6 @@ defmodule Malachi.Broker do
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.Placement
-  alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
@@ -253,10 +252,6 @@ defmodule Malachi.Broker do
      }
      |> publish_starts()}
   end
-
-  @doc "The size at which an active segment rolls when `:segment_max_bytes` is not set."
-  @spec default_segment_max_bytes() :: pos_integer()
-  def default_segment_max_bytes, do: @default_segment_max_bytes
 
   defp validate_policy!(brokers, replication_factor, segment_max_bytes) do
     cond do
@@ -2860,20 +2855,9 @@ defmodule Malachi.Broker do
   defp topic_of_segment(segment_id), do: topic_of_range(elem(segment_id, 0))
 
   # Placement options for a new segment of `range_id`: spread it over the effective attribute
-  # (`Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
+  # (`Malachi.Cluster.Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
   # (plain rendezvous ranking), plus the failure-domain guarantee when one is configured.
-  defp place_opts(broker, range_id) do
-    spread_opts =
-      broker
-      |> topic_policy(range_id)
-      |> Policy.spread_key(broker.spread_by)
-      |> Placement.spread_opts(broker.broker_attributes)
-
-    case broker.min_domains do
-      nil -> spread_opts
-      min -> spread_opts ++ [min_domains: min, policy: broker.placement_policy]
-    end
-  end
+  defp place_opts(broker, range_id), do: broker |> topic_policy(range_id) |> Placement.segment_opts(broker)
 
   # The storage policy `range_id`'s topic is bound to, or `nil`. Its `spread_by`, when the policy sets that
   # key (an explicit nil opts the topic out of spreading), overrides the broker's global `spread_by`.

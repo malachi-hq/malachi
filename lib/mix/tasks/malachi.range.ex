@@ -8,14 +8,15 @@ defmodule Mix.Tasks.Malachi.Range do
 
       mix malachi.range blocked
       mix malachi.range seal <topic> <range> --offset <N>
-      mix malachi.range seal <topic> <range> --offset <N> --discard <M> [--accept-unknown-loss]
-                                             [--accept-group-beyond <group>]...
+      mix malachi.range seal <topic> <range> --offset <N> --discard <M> --plan <code>
+                                             [--accept-unknown-loss] [--accept-group-beyond <group>]...
 
   `blocked` lists them, with where each surviving copy ends and the offset each may be sealed at.
 
-  `seal` without `--discard` only shows what the seal would do. **With it, the range is sealed and what only the
+  `seal` without `--discard` and `--plan` only shows what the seal would do. **With them, the range is sealed and what only the
   missing replicas held is given up for good.** `--discard` takes the number of records the plan reports as known to
-  be lost, so a plan that changed since it was read is refused:
+  be lost, and `--plan` the code the plan ends with, which stands for everything the seal depends on: where every copy
+  ends, which replicas are silent, the offset. A plan that changed since it was read is refused, and shown again:
 
     * `--accept-unknown-loss`: needed when the plan says the acknowledged loss is unknown, in which case the number is
       a floor and nobody left can say the real one;
@@ -46,6 +47,7 @@ defmodule Mix.Tasks.Malachi.Range do
     cookie: :string,
     offset: :integer,
     discard: :integer,
+    plan: :string,
     accept_unknown_loss: :boolean,
     accept_group_beyond: :keep
   ]
@@ -96,9 +98,10 @@ defmodule Mix.Tasks.Malachi.Range do
     with {:ok, range} <- parse_range(range),
          {:ok, offset} <- fetch_offset(opts),
          {:ok, view} <- ask(call, :inspect_range, [topic, range, offset]) do
-      case opts[:discard] do
-        nil -> {:ok, format_plan(view) <> "\n\nnothing was done; to seal:\n  " <> seal_command(view)}
-        discard -> seal(view, discard, opts, call)
+      case {opts[:discard], opts[:plan]} do
+        {nil, nil} -> {:ok, format_plan(view) <> "\n\nnothing was done; to seal:\n  " <> seal_command(view)}
+        {discard, plan} when discard == nil or plan == nil -> {:error, half_confirmed(view)}
+        {discard, plan} -> seal(view, discard, plan, opts, call)
       end
     end
   end
@@ -127,19 +130,27 @@ defmodule Mix.Tasks.Malachi.Range do
     end
   end
 
-  defp seal(%{assessment: %{records: {discard, _relation}}} = view, discard, opts, call) do
-    acceptance = %{
-      unknown_loss: Keyword.get(opts, :accept_unknown_loss, false),
-      groups_beyond: Keyword.get_values(opts, :accept_group_beyond)
-    }
+  defp half_confirmed(view),
+    do: "--discard and --plan go together, as the plan shows them; nothing was done\n\n" <> format_plan(view)
 
-    with {:ok, sealed} <- ask(call, :seal, [view, acceptance, "cli@#{node()}"]),
-         do: {:ok, "sealed\n" <> format_plan(sealed)}
-  end
+  defp seal(%{assessment: %{records: {count, _relation}}} = view, discard, plan, opts, call) do
+    cond do
+      count != discard ->
+        {:error,
+         "the plan reports #{records(view)} records lost, not #{discard}; nothing was done\n\n" <> format_plan(view)}
 
-  defp seal(view, discard, _opts, _call) do
-    {:error,
-     "the plan reports #{records(view)} records lost, not #{discard}; nothing was done\n\n" <> format_plan(view)}
+      BlockedRanges.plan_code(view) != plan ->
+        {:error, "the range is no longer as plan #{plan} showed it; nothing was done\n\n" <> format_plan(view)}
+
+      true ->
+        acceptance = %{
+          unknown_loss: Keyword.get(opts, :accept_unknown_loss, false),
+          groups_beyond: Keyword.get_values(opts, :accept_group_beyond)
+        }
+
+        with {:ok, sealed} <- ask(call, :seal, [view, acceptance, "cli@#{node()}"]),
+             do: {:ok, "sealed\n" <> format_plan(sealed)}
+    end
   end
 
   defp records(%{assessment: %{records: {count, :eq}}}), do: "#{count}"
@@ -162,7 +173,7 @@ defmodule Mix.Tasks.Malachi.Range do
         {"acknowledged loss", assessment.acknowledged_loss},
         {"records lost", records(view)},
         {"offsets declared lost", assessment.lost_end - view.offset}
-      ] ++ replicas ++ beyond
+      ] ++ replicas ++ beyond ++ [{"plan", BlockedRanges.plan_code(view)}]
 
     Enum.map_join(rows, "\n", fn {name, value} -> "#{name}\t#{value}" end)
   end
@@ -179,7 +190,8 @@ defmodule Mix.Tasks.Malachi.Range do
         " --accept-group-beyond #{quoted(BlockedRanges.group_label(group))}"
       end)
 
-    "mix malachi.range seal #{view.topic} #{view.range} --offset #{view.offset} --discard #{count}#{unknown}#{groups}"
+    "mix malachi.range seal #{view.topic} #{view.range} --offset #{view.offset} --discard #{count} " <>
+      "--plan #{BlockedRanges.plan_code(view)}#{unknown}#{groups}"
   end
 
   # A consumer chooses its group's name, and this line is made to be pasted into a shell.
@@ -206,10 +218,10 @@ defmodule Mix.Tasks.Malachi.Range do
     """
     usage:
       mix malachi.range blocked
-      mix malachi.range seal <topic> <range> --offset <N> [--discard <M>] [--accept-unknown-loss]
-                                             [--accept-group-beyond <group>]...
+      mix malachi.range seal <topic> <range> --offset <N> [--discard <M> --plan <code>]
+                                             [--accept-unknown-loss] [--accept-group-beyond <group>]...
 
-    seal without --discard shows what would be given up and changes nothing
+    seal without --discard and --plan shows what would be given up and changes nothing
     #{Rpc.connection_usage()}
     """
   end

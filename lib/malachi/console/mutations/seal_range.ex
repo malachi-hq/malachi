@@ -3,8 +3,10 @@ defmodule Malachi.Console.Mutations.SealRange do
   `POST /api/v1/topics/:topic/ranges/:range/seal`, and its `dry_run`: seals a blocked range at an offset the operator
   states (`Malachi.BlockedRanges`), under the contract of `Malachi.Console.Mutation`.
 
-  The body is `{"offset": N}`, plus `expected` on the apply. The only offset taken is the furthest end among the
-  copies that answered, `accept_offset` in `GET /api/v1/ranges/blocked`; any other is refused with that one.
+  The body is `{"offset": N}`, plus `expected` on the apply. The offset is the furthest end among the copies that
+  answered, `accept_offset` in `GET /api/v1/ranges/blocked`. With the primary among them a lower one is taken as well,
+  down to where nothing was acknowledged and no follower holds a record that may have been, so that an apply is not
+  refused because producers retried since the dry run. Any other is refused with `accept_offset`.
 
   Two more members say what the operator takes responsibility for. The dry run answers without them, and the apply is
   refused as `errors.ranges.loss_not_accepted`, before anything is fenced:
@@ -22,6 +24,10 @@ defmodule Malachi.Console.Mutations.SealRange do
   acknowledging writes the seal would discard, so sending `expected` back is also saying which ones are given up. A
   primary that keeps growing by records it could not get acknowledged does not change `expected`; its real end is in
   `replicas`.
+
+  An apply refused as `errors.mutations.state_changed` did nothing. One that failed after it fenced a copy, which has no
+  way back, is `errors.ranges.seal_interrupted` instead, or `errors.cluster.control_plane_unavailable` with the reason
+  `outcome_unknown`: the range has to be looked at again, and sealed again if it is still blocked.
   """
 
   @behaviour Malachi.Console.Mutation

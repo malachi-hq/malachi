@@ -46,6 +46,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.Placement
   alias Malachi.Cluster.PolicyMachine
   alias Malachi.Cluster.PolicyServer
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.RebalanceCoordinator
@@ -2696,11 +2697,34 @@ defmodule Malachi.Application do
       brokers: broker_refs(nodes),
       replication_factor: replication_factor(),
       live_brokers: &live_brokers/0,
+      broker_attributes: &broker_attributes/0
+    ] ++ placement_settings()
+  end
+
+  defp placement_settings do
+    [
       spread_by: Application.get_env(:malachi, :log_spread_by),
-      broker_attributes: &broker_attributes/0,
       min_domains: Application.get_env(:malachi, :log_min_domains),
       placement_policy: Application.get_env(:malachi, :log_placement_policy, :soft)
     ]
+  end
+
+  @doc """
+  Whether a segment of a topic bound to the storage policy `policy_name` can be placed on the `live` brokers, judged as
+  the broker does when it opens one: `{:error, {:insufficient_domains, covered, required}}` under a hard placement
+  policy they do not satisfy. Asks the membership for the brokers' attributes only when there is something to enforce.
+  """
+  @spec check_placement([{module(), node()}], Metadata.policy_name() | nil) :: :ok | {:error, term()}
+  def check_placement(live, policy_name) do
+    settings = Map.new(placement_settings())
+
+    if settings.min_domains == nil or settings.placement_policy == :soft do
+      :ok
+    else
+      settings = Map.put(settings, :broker_attributes, broker_attributes())
+      opts = policy_name |> PolicyStore.get() |> Placement.segment_opts(settings)
+      with {:ok, _replica_set} <- Placement.place(:next_segment, live, replication_factor(), opts), do: :ok
+    end
   end
 
   @doc "The ReplicationServer references (one per node) that segment replicas are placed across."

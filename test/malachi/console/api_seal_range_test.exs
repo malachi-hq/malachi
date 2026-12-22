@@ -42,6 +42,7 @@ defmodule Malachi.Console.ApiSealRangeTest do
       locate: fn _topic -> {:ok, {vnode, server_id}} end,
       live_brokers: fn -> [follower] end,
       replica_floor: fn -> nil end,
+      check_placement: fn _live, _policy -> :ok end,
       apply_command: fn command -> with {:ok, reply} <- MetadataServer.command(server_id, command), do: reply end
     )
 
@@ -157,17 +158,47 @@ defmodule Malachi.Console.ApiSealRangeTest do
              post(@path, ctx.admin, %{"offset" => 2, "expected" => sent, "accept_unknown_loss" => true})
   end
 
-  test "a state that moves between the check and the seal is the same 409", ctx do
+  test "a seal that stops after a fence says that copies are fenced, not that nothing was applied", ctx do
     %{json: %{"expected" => expected}} = dry_run(ctx.admin, %{"offset" => 2})
     seams = Application.get_env(:malachi, :blocked_ranges)
     refuse = fn _command -> {:error, :replica_set_changed} end
     Application.put_env(:malachi, :blocked_ranges, Keyword.put(seams, :apply_command, refuse))
 
-    assert %{status: 409, json: %{"type" => "errors.mutations.state_changed", "changes" => changes}} =
+    apply = %{"offset" => 2, "expected" => expected, "accept_unknown_loss" => true}
+
+    assert %{status: 409, json: %{"type" => "errors.ranges.seal_interrupted", "cause" => "segment_changed"}} =
+             post(@path, ctx.admin, apply)
+
+    # the copy it fenced is no longer the one that was shown, and a new dry run and apply finish the seal
+    Application.put_env(:malachi, :blocked_ranges, seams)
+
+    assert %{status: 409, json: %{"type" => "errors.mutations.state_changed", "changes" => [%{"path" => ["replicas"]}]}} =
+             post(@path, ctx.admin, apply)
+
+    %{json: %{"expected" => fenced}} = dry_run(ctx.admin, %{"offset" => 2})
+    assert %{status: 200} = post(@path, ctx.admin, %{apply | "expected" => fenced})
+  end
+
+  test "a copy that moves between the check and the seal, with nothing fenced, is answered as a new look finds it",
+       ctx do
+    %{json: %{"expected" => expected}} = dry_run(ctx.admin, %{"offset" => 2})
+    seams = Application.get_env(:malachi, :blocked_ranges)
+    asked = :counters.new(1, [])
+
+    # the contract looks first; the second look is the seal's own, and this runs between it and the fence
+    moves = fn ->
+      :counters.add(asked, 1, 1)
+      if :counters.get(asked, 1) == 2, do: {:ok, 2} = ReplicationServer.follow(ctx.follower, @id, 2, [Record.new("c")])
+      nil
+    end
+
+    Application.put_env(:malachi, :blocked_ranges, Keyword.put(seams, :replica_floor, moves))
+
+    assert %{status: 409, json: %{"type" => "errors.ranges.offset_not_accepted", "accept_offset" => 3}} =
              post(@path, ctx.admin, %{"offset" => 2, "expected" => expected, "accept_unknown_loss" => true})
 
-    # the copy was fenced by the seal that then failed
-    assert [%{"path" => ["replicas"]}] = changes
+    assert ReplicationServer.fenced_segments(ctx.follower, [{@id, 0}]) == {:ok, %{}}
+    assert segment(ctx).state == :active
   end
 
   test "an offset other than the furthest surviving end is refused with that one", ctx do
@@ -186,6 +217,12 @@ defmodule Malachi.Console.ApiSealRangeTest do
     Application.put_env(:malachi, :blocked_ranges, Keyword.put(seams, :replica_floor, fn -> 2 end))
 
     assert %{status: 409, json: %{"type" => "errors.ranges.insufficient_replicas", "live" => 1, "needed" => 2}} =
+             dry_run(ctx.admin, body)
+
+    few = fn _live, _policy -> {:error, {:insufficient_domains, 1, 2}} end
+    Application.put_env(:malachi, :blocked_ranges, Keyword.put(seams, :check_placement, few))
+
+    assert %{status: 409, json: %{"type" => "errors.ranges.insufficient_domains", "covered" => 1, "needed" => 2}} =
              dry_run(ctx.admin, body)
 
     unreachable = Keyword.put(seams, :locate, fn _topic -> {:error, :split_in_progress} end)

@@ -41,7 +41,7 @@ defmodule Malachi.Console.BlockedListing do
         {:ok,
          %{
            metadata: metadata,
-           blocked: BlockedView.blocked(metadata, nodes, failures.failed),
+           blocked: BlockedView.blocked(metadata, nodes, failures.failed, BlockedView.reported(health)),
            failed: failures.failed,
            nodes: nodes,
            health: health,
@@ -71,11 +71,10 @@ defmodule Malachi.Console.BlockedListing do
     fanout = Fanout.call(:replica_ends, fn node -> [Map.fetch!(copies, node)] end, opts)
     ranges = for %{segment: segment} <- items, range = metadata.ranges[segment.range_id], do: range
     positions = BlockedRange.positions(metadata, ranges)
-    segment_max_bytes = BlockedRange.segment_max_bytes()
 
     fn %{segment: segment} = item ->
       evidence = BlockedView.evidence(segment, fanout, failed)
-      BlockedView.render(item, evidence, Map.get(positions, segment.range_id, []), segment_max_bytes)
+      BlockedView.render(item, evidence, Map.get(positions, segment.range_id, []))
     end
   end
 

@@ -4,8 +4,8 @@ defmodule Malachi.Cluster.BlockedRange do
   which they are, where an operator may seal one, and what that seal gives up.
 
   `Malachi.Cluster.Failover` seals a segment on its own once `n - q + 1` of its replicas answer, because that
-  many share one with every acknowledgement quorum. Below that nobody can prove where the acknowledged records
-  end, so it leaves the range blocked. This module names those ranges, a segment with no replica left at all
+  many share one with every acknowledgement quorum. Below that, and without a primary that served the whole
+  segment, nobody can prove where the acknowledged records end, so the range stays blocked. This module names those ranges, a segment with no replica left at all
   included (which `Malachi.Cluster.Failover.candidates/4` leaves out, having nobody to probe).
 
   ## Where a blocked segment may be sealed
@@ -23,9 +23,10 @@ defmodule Malachi.Cluster.BlockedRange do
   the primary's own durable copy, so that log holds every acknowledged record.
 
   In every other case it is `:unknown`. A record acknowledged by the replicas that are gone leaves no trace on
-  the ones that are left, so the seal declares every offset the segment could have issued as lost, up to
-  `lost_end`, and the next segment starts there: an offset acknowledged once is never issued again for another
-  record.
+  the ones that are left, so the seal declares 2^40 offsets lost, up to `lost_end`, and the next
+  segment starts there: an offset acknowledged once is never issued again for another record. The stretch is the
+  same whatever the configuration. How many offsets the segment did issue depends on the roll size the node that
+  led it ran with, which is one of the nodes that may be gone, and offsets cost nothing to skip.
 
   Consumer group positions are evidence and nothing more: they say records existed, but a consumer can commit
   any offset of its range, so no position moves `lost_end`. A group beyond it is named in `:groups_beyond` for
@@ -35,12 +36,14 @@ defmodule Malachi.Cluster.BlockedRange do
   majority, so sealing by hand and declaring a stretch lost are this project's own rules.
   """
 
-  alias Malachi.Broker
   alias Malachi.Cluster.Failover
-  alias Malachi.Log.BatchFrame
-  alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.RangeHistory
+
+  # How many offsets a seal of unknown loss gives up: 2^40. A segment that rolled at 1 TiB in the smallest records
+  # issues some 60 billion, so no roll size in use reaches it. Offsets are 64 bits, and the API's numbers stay exact
+  # up to 2^53, which is some 8000 such seals of one range.
+  @offset_ceiling 1_099_511_627_776
 
   # How much earlier than the segment a primary's process must have started to count as having served all of it.
   # The two times come from different clocks: the node's, and the one of the Raft leader that registered it.
@@ -61,10 +64,13 @@ defmodule Malachi.Cluster.BlockedRange do
   @type evidence ::
           {:ok, copy()} | :missing | :failed | :down | :unanswered | :unsupported | :unmeasured | :unavailable
 
-  @typedoc "A blocked segment: why, and how many of its copies are still available."
+  @typedoc """
+  A blocked segment: why, and how many of its copies are still available. `:no_answer` is a segment whose copies count
+  as available but that a heal pass could not seal, because too few of them answered it.
+  """
   @type blocked :: %{
           segment: Metadata.segment_meta(),
-          reason: :primary_dead | :copy_failed | :below_quorum,
+          reason: :primary_dead | :copy_failed | :below_quorum | :no_answer,
           available: non_neg_integer()
         }
 
@@ -85,22 +91,21 @@ defmodule Malachi.Cluster.BlockedRange do
 
   @doc """
   The blocked segments of `metadata`, sorted by id: active, with fewer copies on a `live` broker and not `failed`
-  than `Malachi.Cluster.Failover.seal_quorum/1` asks for.
+  than `Malachi.Cluster.Failover.seal_quorum/1` asks for. `reported` adds the ids of the segments a heal pass left
+  without enough answers, whatever the view says of their brokers: a server that hangs on a live node is one.
   """
-  @spec blocked(Metadata.t(), MapSet.t(), Failover.failed()) :: [blocked()]
-  def blocked(%Metadata{} = metadata, live, failed) do
-    metadata.segments
-    |> Map.values()
-    |> Enum.filter(&blocked?(&1, live, failed))
-    |> Enum.sort_by(& &1.id)
-    |> Enum.map(fn segment ->
-      %{
-        segment: segment,
-        reason: Failover.candidate_reason(segment, live, failed),
-        available: available(segment, live, failed)
-      }
-    end)
+  @spec blocked(Metadata.t(), MapSet.t(), Failover.failed(), MapSet.t(Metadata.segment_id())) :: [blocked()]
+  def blocked(%Metadata{} = metadata, live, failed, reported \\ MapSet.new()) do
+    items =
+      for {id, %{state: :active} = segment} <- metadata.segments,
+          reason = blocked_reason(segment, live, failed) || (id in reported && :no_answer),
+          do: %{segment: segment, reason: reason, available: available(segment, live, failed)}
+
+    Enum.sort_by(items, & &1.segment.id)
   end
+
+  defp blocked_reason(segment, live, failed),
+    do: if(blocked?(segment, live, failed), do: Failover.candidate_reason(segment, live, failed))
 
   @doc """
   What an answer of `Malachi.Cluster.ReplicationServer.seal_evidence/4` about one copy, or the call's own failure, says
@@ -150,20 +155,34 @@ defmodule Malachi.Cluster.BlockedRange do
   @doc """
   What sealing `segment` would mean given the `evidence` of each replica and the group `positions` of its range,
   or `:no_survivor` when no copy answered with an end. `offset` is where the operator seals; without one, the
-  furthest end is assumed. `segment_max_bytes` is the size at which a segment rolls, which bounds how many
-  offsets it can have issued.
+  furthest end is assumed.
   """
-  @spec assess(Metadata.segment_meta(), %{term() => evidence()}, positions(), pos_integer(), non_neg_integer() | nil) ::
+  @spec assess(Metadata.segment_meta(), %{term() => evidence()}, positions(), non_neg_integer() | nil) ::
           {:ok, assessment()} | :no_survivor
-  def assess(segment, evidence, positions, segment_max_bytes, offset \\ nil) do
+  def assess(segment, evidence, positions, offset \\ nil) do
     copies = for replica <- segment.replica_set, {:ok, copy} <- [Map.get(evidence, replica)], do: {replica, copy}
 
     if copies == [],
       do: :no_survivor,
-      else: {:ok, assess_copies(segment, copies, positions, segment_max_bytes, offset)}
+      else: {:ok, assess_copies(segment, copies, positions, offset)}
   end
 
-  defp assess_copies(segment, copies, positions, segment_max_bytes, offset) do
+  @doc """
+  Whether `segment` can be sealed where `primary`, its primary's copy, ends without losing an acknowledged record: the
+  `:none` of `assess/4`, for a caller that knows of the followers only where they end (`%{replica => end_offset}`).
+  """
+  @spec lossless?(Metadata.segment_meta(), copy(), %{Metadata.broker() => non_neg_integer()}, positions()) :: boolean()
+  def lossless?(%{replica_set: [primary | _followers]} = segment, copy, follower_ends, positions) do
+    evidence =
+      Map.new(follower_ends, fn {replica, held} -> {replica, {:ok, %{copy | end_offset: held, floor: held}}} end)
+
+    match?(
+      {:ok, %{acknowledged_loss: :none}},
+      assess(segment, Map.put(evidence, primary, {:ok, copy}), positions, copy.end_offset)
+    )
+  end
+
+  defp assess_copies(segment, copies, positions, offset) do
     furthest = copies |> Enum.map(fn {_replica, copy} -> copy.end_offset end) |> Enum.max()
     primary = primary_copy(segment, copies)
     seal_at = offset || furthest
@@ -181,7 +200,7 @@ defmodule Malachi.Cluster.BlockedRange do
         groups_beyond: []
       }
     else
-      lost_end = seal_at + offset_ceiling(segment, segment_max_bytes)
+      lost_end = seal_at + @offset_ceiling
       reached = ahead |> Enum.map(fn {_group, position} -> min(position, lost_end) end) |> Enum.max(fn -> seal_at end)
 
       %{
@@ -222,28 +241,7 @@ defmodule Malachi.Cluster.BlockedRange do
     |> min(furthest)
   end
 
-  @doc """
-  The most offsets one segment can issue past any end: twice the size at which it rolls (the batch that crosses it
-  is written whole, and it is counted again from zero by a broker that takes the segment over), in the smallest
-  records its format stores.
-
-      iex> Malachi.Cluster.BlockedRange.offset_ceiling(%{format: :record}, 39_000)
-      2000
-      iex> Malachi.Cluster.BlockedRange.offset_ceiling(%{format: :batch}, 18_000)
-      2000
-  """
-  @spec offset_ceiling(map(), pos_integer()) :: pos_integer()
-  def offset_ceiling(segment, segment_max_bytes), do: max(div(2 * segment_max_bytes, smallest_record(segment)), 1)
-
-  @doc "The size at which this node rolls an active segment, for `assess/5`."
-  @spec segment_max_bytes() :: pos_integer()
-  def segment_max_bytes,
-    do: Application.get_env(:malachi, :segment_max_bytes) || Broker.default_segment_max_bytes()
-
-  defp smallest_record(segment) do
-    case Metadata.segment_format(segment) do
-      :batch -> BatchFrame.min_entry_size()
-      :record -> Record.min_frame_size()
-    end
-  end
+  @doc "How many offsets a seal of unknown loss declares lost past its own offset."
+  @spec offset_ceiling() :: pos_integer()
+  def offset_ceiling, do: @offset_ceiling
 end

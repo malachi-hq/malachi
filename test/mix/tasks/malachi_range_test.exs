@@ -38,6 +38,7 @@ defmodule Mix.Tasks.Malachi.RangeTest do
       locate: fn _topic -> {:ok, {vnode, server_id}} end,
       live_brokers: fn -> [copy] end,
       replica_floor: fn -> nil end,
+      check_placement: fn _live, _policy -> :ok end,
       apply_command: fn command -> with {:ok, reply} <- MetadataServer.command(server_id, command), do: reply end
     )
 
@@ -50,13 +51,15 @@ defmodule Mix.Tasks.Malachi.RangeTest do
       File.rm_rf!(directory)
     end)
 
-    %{server_id: server_id}
+    %{server_id: server_id, copy: copy}
   end
 
   defp commit!(ctx, group, offset) do
     command = {:commit_offset, group, @topic, %{{@topic, 0} => {0, offset}}}
     {:ok, :ok} = MetadataServer.command(ctx.server_id, command)
   end
+
+  defp code(shown), do: ~r/^plan\t(\w+)$/m |> Regex.run(shown) |> List.last()
 
   defp state(ctx) do
     {:ok, segment} = MetadataServer.query(ctx.server_id, &Metadata.get_segment(&1, @id))
@@ -74,25 +77,49 @@ defmodule Mix.Tasks.Malachi.RangeTest do
       assert shown =~ "records lost\tat least 3"
       assert shown =~ "gone@range.test silent (down)"
       assert shown =~ "ends at 2"
-      assert shown =~ "mix malachi.range seal #{@topic} 0 --offset 2 --discard 3 --accept-unknown-loss"
+
+      assert shown =~
+               "mix malachi.range seal #{@topic} 0 --offset 2 --discard 3 --plan #{code(shown)} --accept-unknown-loss"
+
       assert state(ctx) == :active
     end
 
-    test "seals only with the number the plan reported and the loss accepted", ctx do
+    test "seals only with the number and the code the plan reported and the loss accepted", ctx do
       commit!(ctx, "billing", 5)
       args = ["seal", @topic, "0"]
+      {:ok, shown} = Task.execute(args, [offset: 2], local_call())
+      opts = [offset: 2, discard: 3, plan: code(shown)]
 
       assert {:error, "the plan reports at least 3 records lost, not 0; nothing was done" <> _} =
-               Task.execute(args, [offset: 2, discard: 0, accept_unknown_loss: true], local_call())
+               Task.execute(args, [accept_unknown_loss: true] ++ Keyword.put(opts, :discard, 0), local_call())
 
-      assert {:error, "loss_not_accepted" <> _} = Task.execute(args, [offset: 2, discard: 3], local_call())
+      for half <- [:discard, :plan] do
+        assert {:error, "--discard and --plan go together" <> _} =
+                 Task.execute(args, [accept_unknown_loss: true] ++ Keyword.delete(opts, half), local_call())
+      end
+
+      assert {:error, "loss_not_accepted" <> _} = Task.execute(args, opts, local_call())
       assert state(ctx) == :active
 
       assert {:ok, "sealed\n" <> _plan} =
-               Task.execute(args, [offset: 2, discard: 3, accept_unknown_loss: true], local_call())
+               Task.execute(args, opts ++ [accept_unknown_loss: true], local_call())
 
       assert state(ctx) == :sealed
       assert {:error, "not_blocked" <> _} = Task.execute(args, [offset: 2], local_call())
+    end
+
+    test "a plan whose number still fits but that no longer shows the same copies is refused", ctx do
+      args = ["seal", @topic, "0"]
+      {:ok, shown} = Task.execute(args, [offset: 2], local_call())
+      {:ok, 2, _sizes} = ReplicationServer.seal(ctx.copy, @id, 0)
+
+      opts = [offset: 2, discard: 0, plan: code(shown), accept_unknown_loss: true]
+      assert {:error, refused} = Task.execute(args, opts, local_call())
+      assert refused =~ "the range is no longer as plan #{code(shown)} showed it; nothing was done"
+      assert refused =~ "(fenced)"
+      assert state(ctx) == :active
+
+      assert {:ok, "sealed" <> _} = Task.execute(args, Keyword.put(opts, :plan, code(refused)), local_call())
     end
 
     test "a group past the ceiling is named in the command, quoted for a shell, and accepted by name", ctx do
@@ -105,7 +132,7 @@ defmodule Mix.Tasks.Malachi.RangeTest do
       assert shown =~ ~S(--accept-group-beyond 'it'\''s; far')
       [_, discard] = Regex.run(~r/--discard (\d+)/, shown)
 
-      opts = [offset: 2, discard: String.to_integer(discard), accept_unknown_loss: true]
+      opts = [offset: 2, discard: String.to_integer(discard), plan: code(shown), accept_unknown_loss: true]
       assert {:error, "loss_not_accepted" <> _} = Task.execute(args, opts, local_call())
 
       assert {:ok, "sealed" <> _} =
@@ -123,7 +150,8 @@ defmodule Mix.Tasks.Malachi.RangeTest do
       assert {:ok, shown} = Task.execute(args, [offset: 2], local_call())
       refute shown =~ "\e"
       [_, discard, label] = Regex.run(~r/--discard (\d+).*--accept-group-beyond '(.*)'$/, shown)
-      opts = [offset: 2, discard: String.to_integer(discard), accept_unknown_loss: true, accept_group_beyond: label]
+      opts = [offset: 2, discard: String.to_integer(discard), plan: code(shown), accept_unknown_loss: true]
+      opts = opts ++ [accept_group_beyond: label]
       assert {:ok, "sealed" <> _} = Task.execute(args, opts, local_call())
     end
 
@@ -139,7 +167,7 @@ defmodule Mix.Tasks.Malachi.RangeTest do
       assert {:ok, shown} = Task.execute(["seal", @topic, "0"], [offset: 2], call)
       assert shown =~ "ends at 2 (fenced)"
       assert shown =~ "records lost\t0"
-      assert String.ends_with?(shown, "--offset 2 --discard 0")
+      assert String.ends_with?(shown, "--offset 2 --discard 0 --plan #{code(shown)}")
     end
   end
 

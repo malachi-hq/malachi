@@ -476,8 +476,9 @@ I/O error, which the log line names):
 
 A range takes writes while a majority of its active segment's replicas answer. When fewer are left, a heal pass
 seals the segment and a new one opens on other nodes, as long as enough of its replicas answer that at least one of
-them holds every acknowledged record (two of three at replication factor 3). Below that nobody can prove where the
-acknowledged records end, so the range stays blocked and `malachi_blocked_ranges` counts it.
+them holds every acknowledged record (two of three at replication factor 3). Below that, without a primary that served
+the whole segment, nobody can prove where the acknowledged records end, so the range stays blocked and
+`malachi_blocked_ranges` counts it.
 
 `GET /api/v1/ranges/blocked` lists those ranges:
 
@@ -486,6 +487,10 @@ acknowledged records end, so the range stays blocked and `malachi_blocked_ranges
   writes.
 - `state` is `recovering` when enough copies answer again. Nothing is left to do: the next heal pass seals the
   segment.
+- `reason` is `no_answer` when the nodes count as alive and still too few replicas answered the last heal pass, as when
+  a server hangs. A seal is then refused as `errors.ranges.not_blocked`, because the cluster still counts on them.
+  Restart the nodes whose replicas read `unanswered`: that usually unblocks the range. If one does not come back, stop
+  it, and once the membership counts it out the seal is taken.
 - `accept_offset` is the furthest end a surviving copy holds.
 - `acknowledged_loss` is `none` when the segment's primary is alive and has served the segment without a restart
   since it opened: an acknowledgement always waits for the primary's own disk, so its copy holds every acknowledged
@@ -502,15 +507,17 @@ a new segment on live nodes, and whatever only the missing replicas held is give
    alive behind a partition, stop it before you go on, or it may acknowledge more writes that the seal discards.
 2. `POST /api/v1/topics/<topic>/ranges/<range>/seal` with the same offset and the `expected` member of the answer,
    unchanged. When the plan says `"acknowledged_loss": "unknown"`, add `"accept_unknown_loss": true`. If anything
-   moved since the dry run, the answer is a `409` and nothing is done: start again from step 1.
+   moved since the dry run, the answer is a `409` and nothing is done: start again from step 1. The one `409` that does
+   not mean that is `errors.ranges.seal_interrupted`, below.
 
 From a node's own shell the same two steps are `mix malachi.range` (see the task's help). It shows the plan, and
-seals only when given back the number of records the plan reported:
+seals only when given back the number of records and the code the plan reported. The code changes whenever a copy, a
+silent replica or the offset does, so a plan that no longer holds is refused:
 
 ```bash
 mix malachi.range blocked
 mix malachi.range seal orders 0 --offset 5
-mix malachi.range seal orders 0 --offset 5 --discard 3 --accept-unknown-loss
+mix malachi.range seal orders 0 --offset 5 --discard 3 --plan 9f2c41d07ab3 --accept-unknown-loss
 ```
 
 What the plan says is given up:
@@ -519,7 +526,7 @@ What the plan says is given up:
   floor, since only the missing replicas know the real number.
 - `offsets_declared_lost` is the ceiling. The next segment starts past every offset the sealed one could have
   issued, so an offset that was acknowledged once never names another record. Consumers cross the stretch and are
-  told of it as lost. The number is large (it follows from `MALACHI_SEGMENT_MAX_BYTES`) and is not a count of
+  told of it as lost. The number is always 1099511627776 (2^40), whatever the configuration, and is not a count of
   records.
 - `groups_beyond` names consumer groups whose committed position is past even that. A group can commit any offset,
   so this is usually a client's mistake. Each has to be accepted by name in `accept_groups_beyond`.
@@ -532,12 +539,19 @@ The seal is refused, with nothing fenced, when:
 - the vnode's own Raft group has no majority (`errors.cluster.control_plane_unavailable`). **On three nodes with
   replication factor 3, losing two always ends here**: bring one node back;
 - no replica answered with an intact copy (`errors.ranges.no_survivor`). A copy whose files are gone is not one;
-- too few nodes are alive to open the next segment (`errors.ranges.insufficient_replicas`);
+- too few nodes are alive to open the next segment (`errors.ranges.insufficient_replicas`), or, with
+  `MALACHI_LOG_PLACEMENT_POLICY=hard`, they cover fewer failure domains than `MALACHI_LOG_MIN_DOMAINS`
+  (`errors.ranges.insufficient_domains`);
 - the topic is under a legal hold (`errors.topics.legal_hold`);
 - the cluster is not finalized on machine version 18 (`errors.cluster.upgrade_pending`).
 
-A seal that fails after it fenced a copy leaves the range blocked and listed as `fenced`. Repeat both steps, or bring
-a replica back: either finishes it. With replication factor 4 or more, a primary without proof (`unknown`) and a
+A seal that fails after it fenced a copy leaves the range blocked and listed as `fenced`, and a fenced copy takes no more
+writes. The answer is then `errors.ranges.seal_interrupted`, whose `cause` says what stopped it (`copy_changed`,
+`segment_changed` or `legal_hold`, which has to be released first), or `errors.cluster.control_plane_unavailable` with
+the reason `outcome_unknown` or `no_answer`, when the seal may also have been recorded after all. In every case list the
+blocked ranges again. If the range is still there, repeat both steps, or bring a replica back: either finishes it. The
+heal pass also finishes it by itself when the fenced copy is a primary that proves nothing acknowledged is lost
+(`"acknowledged_loss": "none"`). With replication factor 5 or more, a primary without proof (`unknown`) and a
 follower that both survive, a producer that keeps retrying can move the follower between the two steps every time.
 Stop that producer first.
 

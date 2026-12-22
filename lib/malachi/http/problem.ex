@@ -99,6 +99,8 @@ defmodule Malachi.HTTP.Problem do
     "errors.ranges.offset_not_accepted" => 409,
     "errors.ranges.loss_not_accepted" => 409,
     "errors.ranges.insufficient_replicas" => 409,
+    "errors.ranges.insufficient_domains" => 409,
+    "errors.ranges.seal_interrupted" => 409,
     "errors.topics.legal_hold" => 409,
     "errors.cluster.control_plane_unavailable" => 503
   }
@@ -228,6 +230,13 @@ defmodule Malachi.HTTP.Problem do
 
   defp classify({:insufficient_replicas, live, needed}),
     do: {"errors.ranges.insufficient_replicas", %{"live" => live, "needed" => needed}}
+
+  defp classify({:insufficient_domains, covered, needed}),
+    do: {"errors.ranges.insufficient_domains", %{"covered" => covered, "needed" => needed}}
+
+  # Unlike `state_changed`, which says that nothing was applied: here copies are fenced.
+  defp classify({:seal_interrupted, cause}),
+    do: {"errors.ranges.seal_interrupted", %{"cause" => Atom.to_string(cause)}}
 
   defp classify(:legal_hold), do: {"errors.topics.legal_hold", %{}}
 

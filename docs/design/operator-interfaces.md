@@ -1391,8 +1391,9 @@ What it depends on is on the replicas' disks as well as in the vnode: `expected`
 segment, the offset, where the next segment starts and what every replica answered, silent ones included, and
 each fence compares its copy with that in the call that closes it. It runs on the node that leads the topic's
 vnode, in a task a disconnected client does not stop. And a fence has no inverse: a seal that fails after its first
-one answers `errors.cluster.control_plane_unavailable` or `state_changed` and leaves the range blocked with fenced
-copies, which a new dry run shows and a new apply finishes. Its plan adds `acknowledged_loss` (`none` or
+one answers `409 errors.ranges.seal_interrupted` with its `cause`, or `errors.cluster.control_plane_unavailable` when
+the vnode did not answer, never `state_changed`, which says that nothing was applied. It leaves the range blocked with
+fenced copies, which a new dry run shows and a new apply finishes. Its plan adds `acknowledged_loss` (`none` or
 `unknown`), `offsets_declared_lost`, `silent_replicas`, `groups_ahead` and `groups_beyond`; an unknown loss and
 each group of `groups_beyond` must be accepted in the body (`accept_unknown_loss`, `accept_groups_beyond`), or the
 apply is `409 errors.ranges.loss_not_accepted` with nothing fenced.
