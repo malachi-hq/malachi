@@ -5,6 +5,8 @@ defmodule Malachi.Metrics.PrometheusTest do
   alias Malachi.Metrics.Prometheus
   alias Malachi.Test.MetricsFixtures
 
+  @formats %{record: %{active: 1, sealed: 2}, batch: %{active: 0, sealed: 4}}
+
   # 1000 flushes below 4ms, 900 of them below 1ms, and 2 past the last edge, which only `+Inf` counts.
   defp flush do
     buckets =
@@ -164,10 +166,19 @@ defmodule Malachi.Metrics.PrometheusTest do
         range_count: 3,
         active_range_count: 2,
         segment_count: 5,
+        segment_formats: @formats,
         total_bytes: 4096,
         groups: ["g1", "g2"]
       },
-      %{name: "orders", range_count: 1, active_range_count: 1, segment_count: 0, total_bytes: 0, groups: []}
+      %{
+        name: "orders",
+        range_count: 1,
+        active_range_count: 1,
+        segment_count: 0,
+        segment_formats: @formats,
+        total_bytes: 0,
+        groups: []
+      }
     ]
 
     out = render(topics)
@@ -182,6 +193,19 @@ defmodule Malachi.Metrics.PrometheusTest do
     assert out =~ ~s(malachi_topic_consumer_groups{topic="orders"} 0)
   end
 
+  test "segments are counted by format and state over every topic, with no topic label" do
+    topic = %{name: "a", range_count: 1, active_range_count: 1, segment_count: 7, total_bytes: 0, groups: []}
+    topics = for name <- ~w(a b), do: Map.merge(topic, %{name: name, segment_formats: @formats})
+    out = render(topics)
+
+    assert out =~ "# TYPE malachi_segments gauge\n"
+    assert out =~ ~s(malachi_segments{format="record",state="active"} 2\n)
+    assert out =~ ~s(malachi_segments{format="record",state="sealed"} 4\n)
+    assert out =~ ~s(malachi_segments{format="batch",state="active"} 0\n)
+    assert out =~ ~s(malachi_segments{format="batch",state="sealed"} 8\n)
+    assert length(Regex.scan(~r/^malachi_segments\{/m, out)) == 4
+  end
+
   test "domain_violations gauge is emitted per topic, defaulting to 0 when absent" do
     topics = [
       %{
@@ -189,11 +213,20 @@ defmodule Malachi.Metrics.PrometheusTest do
         range_count: 1,
         active_range_count: 1,
         segment_count: 2,
+        segment_formats: @formats,
         total_bytes: 0,
         groups: [],
         domain_violations: 3
       },
-      %{name: "orders", range_count: 1, active_range_count: 1, segment_count: 0, total_bytes: 0, groups: []}
+      %{
+        name: "orders",
+        range_count: 1,
+        active_range_count: 1,
+        segment_count: 0,
+        segment_formats: @formats,
+        total_bytes: 0,
+        groups: []
+      }
     ]
 
     out = render(topics)
@@ -209,7 +242,17 @@ defmodule Malachi.Metrics.PrometheusTest do
 
   test "label values are escaped (defensive, topic names are normally restricted)" do
     out =
-      render([%{name: ~s(a"b\\c), range_count: 1, active_range_count: 1, segment_count: 0, total_bytes: 0, groups: []}])
+      render([
+        %{
+          name: ~s(a"b\\c),
+          range_count: 1,
+          active_range_count: 1,
+          segment_count: 0,
+          segment_formats: @formats,
+          total_bytes: 0,
+          groups: []
+        }
+      ])
 
     assert out =~ ~S(malachi_topic_ranges{topic="a\"b\\c"} 1)
   end

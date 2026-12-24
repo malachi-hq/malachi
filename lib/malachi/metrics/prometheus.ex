@@ -7,6 +7,7 @@ defmodule Malachi.Metrics.Prometheus do
   """
 
   alias Malachi.Histogram
+  alias Malachi.Metadata
 
   @content_type "text/plain; version=0.0.4; charset=utf-8"
 
@@ -540,6 +541,17 @@ defmodule Malachi.Metrics.Prometheus do
 
   defp topic_metrics(topics) do
     [
+      metric(
+        "malachi_segments",
+        :gauge,
+        "Segments of the whole cluster by storage format and state, as this node's view of the control plane has " <>
+          "them. Every node reports the same segments: take one node, never the sum",
+        for(
+          {format, by_state} <- topics |> Metadata.sum_segment_formats() |> Enum.sort(),
+          {state, count} <- Enum.sort(by_state),
+          do: {[format: format, state: state], count}
+        )
+      ),
       metric("malachi_topic_ranges", :gauge, "Ranges per topic", samples(topics, & &1.range_count)),
       metric(
         "malachi_topic_ranges_active",

@@ -72,10 +72,17 @@ function renderTopicCard(t, i, open, detail) {
     <div class="topic-card">
       <div class="topic-header" data-topic-index="${i}">
         <span class="topic-name">${open ? '▾' : '▸'} ${escapeHtml(t.name)} <span class="badge badge-${escapeHtml(t.state)}">${escapeHtml(t.state)}</span></span>
-        <span class="topic-summary">${t.active_range_count}/${t.range_count} ranges · ${t.active_segment_count}/${t.segment_count} segs · ${formatBytes(t.total_bytes)} · ${(t.groups || []).length} grp${warn}</span>
+        <span class="topic-summary">${t.active_range_count}/${t.range_count} ranges · ${t.active_segment_count}/${t.segment_count} segs${formatCounts(t.segment_formats)} · ${formatBytes(t.total_bytes)} · ${(t.groups || []).length} grp${warn}</span>
       </div>
       ${detailHtml}
     </div>`;
+}
+
+// How many of a topic's segments are in the batch format, or nothing while all of them are record segments.
+function formatCounts(formats) {
+  const batch = (formats || {}).batch;
+  const total = batch ? batch.active + batch.sealed : 0;
+  return total > 0 ? ' (' + total + ' batch)' : '';
 }
 
 // The topic index a click targets: the nearest element carrying data-topic-index, or null when the click landed
@@ -167,5 +174,5 @@ if (typeof document !== 'undefined') {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { escapeHtml, formatBytes, renderSegments, renderRanges, renderTopicCard, topicIndexFrom };
+  module.exports = { escapeHtml, formatBytes, renderSegments, renderRanges, renderTopicCard, formatCounts, topicIndexFrom };
 }

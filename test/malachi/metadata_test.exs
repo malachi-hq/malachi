@@ -1111,6 +1111,32 @@ defmodule Malachi.MetadataTest do
       refute Map.has_key?(topic, :ranges)
     end
 
+    test "counts the segments of each storage format by state, in the topic and over every topic" do
+      {state, root} = create_topic(Metadata.new(), "events", 4)
+      {state, :ok} = apply!(state, Metadata.register_command(root, {root, 0}, [:a], 0, :record))
+
+      {state, :ok} =
+        apply!(state, Metadata.seal_command(Metadata.get_segment(state, {root, 0}), 5, %{logical: 50, stored: 50}, 1))
+
+      {state, :ok} = apply!(state, Metadata.register_command(root, {root, 1}, [:a], 5, :batch))
+      {state, _} = create_topic(state, "quiet", 4)
+
+      assert [events, quiet] = topics = Metadata.overview(state)
+      assert events.segment_formats == %{record: %{active: 0, sealed: 1}, batch: %{active: 1, sealed: 0}}
+      assert {events.segment_count, events.active_segment_count, events.total_bytes} == {2, 1, 50}
+      assert quiet.segment_formats == %{record: %{active: 0, sealed: 0}, batch: %{active: 0, sealed: 0}}
+
+      assert Metadata.sum_segment_formats(topics ++ topics) == %{
+               record: %{active: 0, sealed: 2},
+               batch: %{active: 2, sealed: 0}
+             }
+
+      assert Metadata.sum_segment_formats([]) == quiet.segment_formats
+
+      assert %{ranges: [%{segments: segments}]} = Metadata.topic_detail(state, "events")
+      assert Enum.map(segments, & &1.format) == [:record, :batch]
+    end
+
     test "a group whose name is not text renders as text, so the summary encodes" do
       {state, _root} = create_topic(Metadata.new(), "events", 4)
       {state, :ok} = apply!(state, {:commit_offset, <<"g", 0xFF>>, "events", %{}})
