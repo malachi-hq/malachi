@@ -29,13 +29,9 @@ defmodule Malachi.Console.Mutations.ClearLockout do
   alias Malachi.Auth.LockoutManager
   alias Malachi.Console.AccessView
   alias Malachi.Console.Mutations.PolicyEffects
-  alias Malachi.IPAddress
   alias Malachi.Text
 
   @listed 100
-
-  # What `Malachi.IPAddress.format/1` answers for a client whose address could not be read, a key like any other.
-  @sentinels ["unknown", "invalid"]
 
   @impl true
   def name, do: "lockouts.clear"
@@ -51,12 +47,7 @@ defmodule Malachi.Console.Mutations.ClearLockout do
   end
 
   defp address(body) when map_size(body) == 0, do: {:ok, :all}
-  defp address(%{"ip" => ip} = body) when map_size(body) == 1 and ip in @sentinels, do: {:ok, ip}
-
-  defp address(%{"ip" => ip} = body) when map_size(body) == 1 and is_binary(ip) do
-    with {:ok, parsed} <- IPAddress.parse(ip), do: {:ok, IPAddress.format(parsed)}
-  end
-
+  defp address(%{"ip" => ip} = body) when map_size(body) == 1, do: LockoutManager.parse_address(ip)
   defp address(_body), do: :error
 
   @impl true

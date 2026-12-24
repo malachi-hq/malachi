@@ -16,6 +16,8 @@ defmodule Malachi.Console.ApiClearLockoutTest do
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.TCPHelper
 
+  doctest Malachi.Auth.LockoutManager
+
   @moduletag :capture_log
   @server {Malachi.LogLockouts, node()}
   @config %{max_attempts: 5, base_duration_ms: 300_000, progressive: true}

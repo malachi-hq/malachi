@@ -112,6 +112,26 @@ defmodule Malachi.Auth.LockoutManager do
   def unlock_account(username, ip, opts), do: unlock_one(username, ip, opts)
 
   @doc """
+  The address of a lockout as the store keys it, from what an operator wrote: an address in any of its forms, or
+  what `Malachi.IPAddress.format/1` answers for a client whose address could not be read, a key like any other.
+
+      iex> Malachi.Auth.LockoutManager.parse_address("0:0:0:0:0:0:0:1")
+      {:ok, "::1"}
+      iex> Malachi.Auth.LockoutManager.parse_address("unknown")
+      {:ok, "unknown"}
+      iex> Malachi.Auth.LockoutManager.parse_address("somewhere")
+      :error
+  """
+  @spec parse_address(term()) :: {:ok, String.t()} | :error
+  def parse_address(ip) when ip in ["unknown", "invalid"], do: {:ok, ip}
+
+  def parse_address(ip) when is_binary(ip) do
+    with {:ok, parsed} <- IPAddress.parse(ip), do: {:ok, IPAddress.format(parsed)}
+  end
+
+  def parse_address(_ip), do: :error
+
+  @doc """
   What `unlock_account/3` would clear: `locked`, the account's lockouts in force from `ip` or from every address, in
   address order, by a linearizable read; and `attempts_reset`, how many addresses that are not locked out would
   have their failed attempts forgotten. That count, and each `locked_at`, are this node's replica's, `0` and
