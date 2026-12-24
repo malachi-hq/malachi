@@ -212,9 +212,9 @@ index 0afff30..8bcde93 100644
    # The oldest release that understands each format. The bridge release is the first that reads the
    # marker at all, so it is the floor for format 1 as far as the marker can express one; format 2 is read
    # from the release that ships the batch frame.
--  @first_release %{1 => "0.12.0", 2 => "0.25.0"}
+-  @first_release %{1 => "0.12.0", 2 => "0.26.0"}
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): format 3 needs its own first release, or raise_to refuses it.
-+  @first_release %{1 => "0.12.0", 2 => "0.25.0", 3 => "upgrade-canary"}
++  @first_release %{1 => "0.12.0", 2 => "0.26.0", 3 => "upgrade-canary"}
  
    @required_keys ["format", "written_by", "requires"]
  
