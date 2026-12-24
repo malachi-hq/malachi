@@ -102,7 +102,8 @@ Enforcement happens at the boundary through `Authorization.allow?`: admin, then 
 the default non-strict mode), then the ACL, which is consulted through a lazy thunk so the hot path only
 pays for the read when it needs it. The non-strict default keeps the global permission as a wildcard, so
 enabling ACLs breaks nothing; `MALACHI_ACL_STRICT=true` denies by default, requiring admin or an explicit
-grant. Reads fail closed: an unavailable store denies. Deleting a user revokes their grants.
+grant. Reads fail closed: an unavailable store denies. Deleting a user revokes their grants, and
+ends their sessions and wire connections on every node (`Malachi.Auth.RemovedUsers`).
 
 Multi-tenancy (a tenant/namespace hierarchy for real isolation) is a deliberate future addition.
 

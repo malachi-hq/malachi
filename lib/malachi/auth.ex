@@ -11,6 +11,7 @@ defmodule Malachi.Auth do
   alias Malachi.Auth.ApiToken
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.RemovedUsers
   alias Malachi.Auth.SessionManager
   alias Malachi.Auth.UserStore
   alias Malachi.Cluster.MachineVersion
@@ -262,7 +263,9 @@ defmodule Malachi.Auth do
   end
 
   @doc """
-  Removes a user, with their sessions, ACL grants and API tokens.
+  Removes a user, with their ACL grants, API tokens, sessions and wire connections, on every node: those of this
+  node before it returns, and the others' as `Malachi.Auth.RemovedUsers` says. A user who removes themselves over
+  the wire so loses the connection that would have carried the answer.
   """
   def remove_user(username) do
     GenServer.call(__MODULE__, {:remove_user, username})
@@ -455,8 +458,7 @@ defmodule Malachi.Auth do
   def handle_call({:remove_user, username}, _from, state) do
     case UserStore.delete_user(username) do
       :ok ->
-        # Revoke all sessions for this user via SessionManager
-        SessionManager.revoke_all_sessions(username)
+        RemovedUsers.removed(username)
         # Drop the user's per-topic ACL grants too, so a deleted username leaves no dangling authorization
         # (best-effort: a store hiccup leaves grants that only matter if the username is later recreated).
         _ = AclStore.revoke_user(username)

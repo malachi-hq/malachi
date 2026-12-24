@@ -70,6 +70,10 @@ defmodule Malachi.ConnectionRegistry do
     end
   end
 
+  @doc "The users with an authenticated connection, each once for every connection."
+  @spec usernames() :: [String.t()]
+  def usernames, do: :ets.select(@links, [{{:_, :"$1", :_, :_}, [], [:"$1"]}])
+
   @doc """
   Ends the authenticated connections of `owner`, returning how many. The connection process is stopped, which
   closes its socket: the client reads a closed connection, with no notice before it. A request the connection had

@@ -1408,6 +1408,11 @@ defmodule Malachi.I18n do
       "en_US" => "Failed to reopen audit log file after rotation: %{reason}"
     },
     # Lockout manager translations
+    removed_user_sessions_ended: %{
+      "pt_BR" =>
+        "🔒 Usuário removido '%{username}': sessões encerradas: %{sessions}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Removed user '%{username}': sessions ended: %{sessions}; connections closed: %{connections}"
+    },
     session_revoked_by_operator: %{
       "pt_BR" => "🔒 Sessão %{session} de '%{username}' revogada por %{actor}; conexões encerradas: %{connections}",
       "en_US" => "🔒 Session %{session} of '%{username}' revoked by %{actor}; connections closed: %{connections}"

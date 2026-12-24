@@ -254,8 +254,10 @@ token.
 What to know about its reach:
 
 - A wire connection goes on working after its session expires or logs out, and is no longer listed then.
-  `revoke-user` still closes it, and so does `revoke` with the digest, if you have it. Deleting a user does not
-  close their connections either: `revoke-user` does, before or after the deletion.
+  `revoke-user` still closes it, and so does `revoke` with the digest, if you have it.
+- Deleting a user ends their sessions and closes their connections on every node: at once on the node that deletes
+  and on those it reaches, and within 10 seconds of hearing of the deletion on any other. A node cut off from the
+  cluster has not heard, and still knows the user until it is back.
 - A node that does not answer is named, never skipped in silence. One session that no other node has is then refused
   with a 503, because the silent node may hold it; for a user, the nodes that answer are done and the result says it
   is incomplete. A node taken out of service that the cluster still remembers as dead is named the same way.

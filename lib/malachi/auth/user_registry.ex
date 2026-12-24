@@ -218,6 +218,11 @@ defmodule Malachi.Auth.UserRegistry do
     end
   end
 
+  @doc "When each of `usernames` was created, by name. One that is not a user is left out."
+  @spec created_at(t(), [username()]) :: %{username() => integer()}
+  def created_at(%__MODULE__{users: users}, usernames),
+    do: users |> Map.take(usernames) |> Map.new(fn {username, user} -> {username, user.created_at} end)
+
   @doc "Every user as `%{username, permissions, role}` (no hashes)."
   @spec list_users(t()) :: [principal()]
   def list_users(%__MODULE__{users: users}) do

@@ -101,6 +101,13 @@ defmodule Malachi.Auth.UserStore do
   @spec get_principal(String.t()) :: {:ok, map()} | {:error, term()}
   def get_principal(username), do: UserServer.get_principal(server_id(), username)
 
+  @doc """
+  When each of `usernames` was created, by name, from the local replica: one that is left out is not a user there.
+  An unreachable replica is `{:error, reason}`, which says nothing about any of them.
+  """
+  @spec created_at([String.t()]) :: {:ok, %{String.t() => integer()}} | {:error, term()}
+  def created_at(usernames), do: UserServer.created_at(server_id(), usernames)
+
   @doc "Lists all users (no hashes) as `%{username, permissions, role}` maps."
   @spec list_users() :: [map()]
   def list_users do

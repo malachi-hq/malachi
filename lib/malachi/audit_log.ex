@@ -14,8 +14,10 @@ defmodule Malachi.AuditLog do
   - `:session_revoked` - Session ended by its own logout, or by an administrator (`Malachi.Sessions`): then the
     username is the administrator's, and the metadata holds the account as `target`, the session's digest, never
     its token, and the node, or how many of the account's sessions ended. Written on the node that holds them,
-    or, when that node did not answer, as a failure on the node that asked. Removing a user ends their sessions
-    too, recorded as `revoke_all_sessions` under the **removed** account, without who removed it
+    or, when that node was asked to revoke and did not answer, as a failure on the node that asked; one already
+    silent when the sessions were looked up gets no entry, and is named in the answer. Removing a user ends their
+    sessions and connections too, recorded as `revoke_all_sessions` under the **removed** account on each node that
+    held any (`Malachi.Auth.RemovedUsers`), without who removed it
   - `:session_expired` - Session expired by timeout
   - `:session_hijack_attempt` - Hijacking attempt detected
   - `:account_unlocked` - An account's lockouts cleared (`Malachi.Auth.LockoutManager.unlock_account/3`); by an

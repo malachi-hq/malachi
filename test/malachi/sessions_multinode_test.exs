@@ -8,6 +8,8 @@ defmodule Malachi.SessionsMultinodeTest do
 
   alias Malachi.AuditLog
   alias Malachi.Auth
+  alias Malachi.Auth.RemovedUsers
+  alias Malachi.Auth.UserStore
   alias Malachi.Cluster.Membership
   alias Malachi.Console.Access
   alias Malachi.Test.AccessHelper
@@ -83,6 +85,49 @@ defmodule Malachi.SessionsMultinodeTest do
     assert %{"complete" => true, "connections_closed" => closed} = result
     assert closed >= 2
     for socket <- [here, there], do: assert_closed(socket)
+  end
+
+  describe "a user removed" do
+    @password "Removed-everywhere-1"
+
+    setup ctx do
+      name = "removed_mn_#{System.unique_integer([:positive])}"
+      for node <- [node(), ctx.peer.node], do: :ok = :erpc.call(node, Auth, :add_user, [name, @password, [:admin]])
+      on_exit(fn -> Auth.remove_user(name) end)
+      {:ok, socket} = TCPHelper.connect(port: ctx.peer.wire_port)
+      {:ok, token} = TCPHelper.authenticate_wire(socket, name, @password)
+      on_exit(fn -> :gen_tcp.close(socket) end)
+      %{name: name, socket: socket, token: token}
+    end
+
+    defp ended_there(ctx) do
+      :erpc.call(ctx.peer.node, :sys, :get_state, [AuditLog])
+
+      :erpc.call(ctx.peer.node, AuditLog, :get_events_by_user, [ctx.name])
+      |> Enum.filter(&(&1.event_type == :session_revoked))
+    end
+
+    test "here loses their session and connection there, without waiting for its sweep", ctx do
+      assert valid_there?(ctx.peer, ctx.token)
+      :ok = Auth.remove_user(ctx.name)
+
+      assert_closed(ctx.socket)
+      refute valid_there?(ctx.peer, ctx.token)
+      there = Atom.to_string(ctx.peer.node)
+      assert [%{metadata: %{node: ^there, session_count: 1, connections_closed: 1}}] = ended_there(ctx)
+    end
+
+    test "while a node could not be told loses them there once its replica knows", ctx do
+      # The peer never hears of the removal: only its user store does.
+      :ok = :erpc.call(ctx.peer.node, UserStore, :delete_user, [ctx.name])
+      assert {:error, :timeout} = :gen_tcp.recv(ctx.socket, 0, 100)
+      assert valid_there?(ctx.peer, ctx.token)
+
+      :ok = :erpc.call(ctx.peer.node, RemovedUsers, :sweep, [])
+      assert_closed(ctx.socket)
+      refute valid_there?(ctx.peer, ctx.token)
+      assert [_ended] = ended_there(ctx)
+    end
   end
 
   test "a suspected member that holds the session is named, and the session is not said to be gone", ctx do

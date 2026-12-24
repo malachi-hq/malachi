@@ -246,42 +246,11 @@ defmodule Malachi.Auth.SessionManager do
     end
   end
 
-  @doc """
-  Revokes all sessions for a user.
-
-  ## Parameters
-
-  - `username` - Username
-
-  ## Returns
-
-  - `{:ok, count}` - Number of sessions revoked
-  """
-  def revoke_all_sessions(username) do
-    # Collect every session token belonging to this user
-    sessions =
-      :ets.select(@table_sessions, [
-        {{:"$1", %{username: :"$2"}}, [{:==, :"$2", username}], [:"$1"]}
-      ])
-
-    count = length(sessions)
-
-    # Remove todas
-    Enum.each(sessions, fn token ->
-      :ets.delete(@table_sessions, token)
-    end)
-
-    if count > 0 do
-      Malachi.AuditLog.log_event(
-        :session_revoked,
-        %{username: username},
-        "revoke_all_sessions",
-        :success,
-        %{session_count: count}
-      )
-    end
-
-    {:ok, count}
+  @doc "Everyone with something open on this node: a live session, or a wire connection one opened."
+  @spec usernames() :: [String.t()]
+  def usernames do
+    live = [{{:_, %{username: :"$1", expires_at: :"$2"}}, [{:>, :"$2", System.system_time(:second)}], [:"$1"]}]
+    Enum.uniq(:ets.select(@table_sessions, live) ++ ConnectionRegistry.usernames())
   end
 
   @doc """

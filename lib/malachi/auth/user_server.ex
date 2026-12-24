@@ -131,6 +131,11 @@ defmodule Malachi.Auth.UserServer do
     end
   end
 
+  @doc "When each of `usernames` was created, from the local replica. One that is not a user is left out."
+  @spec created_at(server_id(), [UserRegistry.username()]) ::
+          {:ok, %{UserRegistry.username() => integer()}} | {:error, term()}
+  def created_at(server_id, usernames), do: local_query(server_id, &UserRegistry.created_at(&1, usernames))
+
   @doc "Reads the API token stored under `hash`, with its owner's principal, from the local replica."
   @spec get_api_token(server_id(), ApiToken.hash()) ::
           {:ok, {UserRegistry.api_token(), UserRegistry.principal()}} | {:error, term()}
