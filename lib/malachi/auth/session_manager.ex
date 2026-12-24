@@ -160,14 +160,21 @@ defmodule Malachi.Auth.SessionManager do
         {:error, :session_hijack_attempt}
 
       {:valid, session_data} ->
-        # Updates last activity
-        updated_session = %{session_data | last_activity: System.system_time(:second)}
-        :ets.insert(@table_sessions, {token, updated_session})
-        {:ok, session_data}
+        # Revoked since it was classified above: the caller gets the answer the next request would get.
+        if touch(token, session_data), do: {:ok, session_data}, else: {:error, :invalid_session}
 
       :unknown ->
         {:error, :invalid_session}
     end
+  end
+
+  @doc false
+  # Records activity on a session that is still there, and answers whether it was. It updates the row and
+  # never inserts one: an insert would bring back a session revoked since the caller read `session_data`.
+  @spec touch(String.t(), map()) :: boolean()
+  def touch(token, session_data) do
+    touched = %{session_data | last_activity: System.system_time(:second)}
+    :ets.update_element(@table_sessions, token, {2, touched})
   end
 
   @doc """
