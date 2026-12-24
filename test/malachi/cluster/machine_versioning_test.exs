@@ -73,8 +73,8 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, 17 where the policy store and
         # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands, 18 where
         # `Malachi.Metadata` introduced the seal of a blocked segment, and 19 where `Malachi.Cluster.ClusterFlags`
-        # introduced the pause and the compare-and-set form of its enable command; each time the others moved with it, paying
-        # nothing but a no-op `{:machine_version, n - 1, n}`.
+        # introduced the pause and the compare-and-set form of its enable command; each time the others
+        # moved with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
         assert unquote(machine).version() == 19
 
         for version <- 0..unquote(machine).version(),

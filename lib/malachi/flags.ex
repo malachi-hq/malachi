@@ -27,7 +27,7 @@ defmodule Malachi.Flags do
     1. The change is planned again and refused when the flag is no longer in the state the plan showed.
     2. The intent is written to the audit log. A change that cannot be audited does not happen.
     3. The flag store records it, only from that state (`{:error, :flag_changed}`).
-    4. This node adopts it at once (`Malachi.Application.adopt_cluster_flags_now/0`). The others do on their own next
+    4. This node adopts it at once (`Malachi.Application.adopt_cluster_flags_now/2`). The others do on their own next
        pass, at most about 30 seconds later. Whether this one did is in the answer, and never fails the change, which
        is already recorded.
     5. The outcome is audited, a failure included.

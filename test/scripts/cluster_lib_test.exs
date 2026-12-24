@@ -4,6 +4,8 @@ defmodule ClusterLibTest do
   # and answers from STUB_* variables. No cluster is involved.
   use ExUnit.Case, async: true
 
+  alias Malachi.Storage.FormatMarker
+
   @moduletag :tmp_dir
 
   @script Path.expand("../../scripts/cluster_lib.sh", __DIR__)
@@ -70,7 +72,7 @@ defmodule ClusterLibTest do
       assert {output, 0} = run(ctx, "cluster_enable_flag box batch_format; echo \"status=$?\"")
       assert output =~ "status=0"
       assert [call] = docker_calls(ctx)
-      floor = Malachi.Storage.FormatMarker.first_release(3)
+      floor = FormatMarker.first_release(3)
       assert call =~ "malachi.flag enable batch_format --accept-floor #{floor} --node malachi@malachi1"
     end
 

@@ -347,8 +347,8 @@ defmodule Malachi.CiWorkflowTest do
       text = File.read!(WorkflowText.path("benchmark.yml"))
       refute text =~ ~r/^\s+ref: main$/m
       # one per A/B that checks the baseline out: the storage error path, the publish quota, verbatim
-      # replication and the record search
-      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 5
+      # replication, the record search with what a heal pass costs, and the batch format flag
+      assert length(Regex.scan(~r/^          ref: \$\{\{ inputs\.baseline_ref \}\}$/m, text)) == 6
 
       assert text =~
                ~r/^      baseline_ref:\n        description: [^\n]+\n        type: string\n        default: 'main'$/m
