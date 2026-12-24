@@ -45,7 +45,7 @@ index 27adb61..683faa0 100644
    Switches the cluster feature flag named `name` on, from this running node. The entry point
    `mix malachi.flag` reaches over RPC.
 diff --git a/lib/malachi/broker.ex b/lib/malachi/broker.ex
-index f60f50b..3fd10c5 100644
+index f60f50b..0454e0c 100644
 --- a/lib/malachi/broker.ex
 +++ b/lib/malachi/broker.ex
 @@ -483,6 +483,13 @@ defmodule Malachi.Broker do
@@ -54,7 +54,7 @@ index f60f50b..3fd10c5 100644
  
 +  @doc """
 +  UPGRADE CANARY (test/support/upgrade_canary.patch): writes `note` into `topic`'s metadata through the
-+  control plane, a command introduced at machine version 19.
++  control plane, a command introduced at machine version 20.
 +  """
 +  @spec canary_note(t(), Metadata.topic_name(), term()) :: {t(), term()}
 +  def canary_note(%__MODULE__{} = broker, topic, note), do: apply_metadata(broker, {:canary_note, topic, note})
@@ -95,18 +95,18 @@ index 95b7ab5..8a5a32a 100644
    @typedoc "A capability, which is also the name of the flag that requires it."
    @type capability :: atom()
 diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machine_version.ex
-index 2d686b7..1f465d6 100644
+index c6a98c5..7ff054f 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
-@@ -143,7 +143,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # id, expected_set, head, accept_offset, next_offset, sizes, at}`, and the topic export format that carries its mark.
-   # And `{:register_segment, range, id, set, start_offset, format, opened_by}`, which names the process of the primary
+@@ -146,7 +146,10 @@ defmodule Malachi.Cluster.MachineVersion do
    # the segment was opened with, and whose refusal brings the segments the caller missed.
--  @code_version 18
+   # 19 introduces the pause of a cluster flag in `Malachi.Cluster.ClusterFlags`: `{:pause_flag, flag, expected}`,
+   # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
+-  @code_version 19
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 19 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 20 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 19
++  @code_version 20
  
    @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
    @type command_key :: {atom(), non_neg_integer()}
@@ -153,7 +153,7 @@ index dbeb287..6b7c4d6 100644
    # no_quorum the synchronous path returned. A batch already resolved by acks is simply gone.
    def handle_info({:replicate_timeout, segment_id, batch_ref}, state) do
 diff --git a/lib/malachi/metadata.ex b/lib/malachi/metadata.ex
-index 7ca7550..8ab2907 100644
+index 7ca7550..75deddc 100644
 --- a/lib/malachi/metadata.ex
 +++ b/lib/malachi/metadata.ex
 @@ -448,7 +448,10 @@ defmodule Malachi.Metadata do
@@ -164,7 +164,7 @@ index 7ca7550..8ab2907 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 19
++      {:canary_note, 3} => 20
      }
    end
  

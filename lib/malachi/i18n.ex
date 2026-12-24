@@ -561,6 +561,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "flag de cluster %{flag} ligado por um operador",
       "en_US" => "cluster flag %{flag} enabled by an operator"
     },
+    cluster_flag_paused: %{
+      "pt_BR" => "flag de cluster %{flag} pausado por um operador",
+      "en_US" => "cluster flag %{flag} paused by an operator"
+    },
     cluster_flag_enable_refused: %{
       "pt_BR" => "recusando ligar o flag de cluster %{flag}: %{nodes} não anunciam essa capability",
       "en_US" => "refusing to enable the cluster flag %{flag}: %{nodes} do not advertise that capability"

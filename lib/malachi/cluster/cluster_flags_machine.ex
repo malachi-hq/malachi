@@ -6,7 +6,7 @@ defmodule Malachi.Cluster.ClusterFlagsMachine do
   `apply/3` delegates to the pure, deterministic `ClusterFlags.apply/2`, so the flags become
   Raft-replicated with no logic in the machine itself, exactly the shape of
   `Malachi.Cluster.RingMachine` and `Malachi.Cluster.LeaseMachine`. Like the ring it needs no clock:
-  switching a flag on is a set insert.
+  switching a flag on is a set insert, and pausing one changes what the set holds for it.
 
   Versioned through `Malachi.Cluster.MachineVersion`, which is also what keeps a member running a build
   from before this store existed from ever being told to enable a flag: `{:enable_flag, 2}` was

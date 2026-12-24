@@ -27,9 +27,8 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   It reads the SWIM membership view, which is node-local and changes with time. Reading it inside the
   state machine would make `apply/3` non-deterministic and diverge the replicas, which is the whole
   failure this store exists to prevent. So the check is an admission check in the caller, and the
-  command itself is unconditional. That is safe because the flag is idempotent and one-way: two
-  operators racing converge, and a check that was passed a moment ago cannot become false, since a node
-  only ever gains capabilities by being upgraded.
+  command does not repeat it. That is safe because a flag never leaves the set: a check that was passed
+  a moment ago cannot become false, since a node only ever gains capabilities by being upgraded.
   """
 
   require Logger
@@ -81,8 +80,37 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   def enable(server_id, name, nodes, reads, known \\ Capabilities.known()) do
     with {:ok, flag} <- Capabilities.resolve(name, known),
          :ok <- admit(flag, nodes, reads) do
-      submit(server_id, flag)
+      submit(server_id, {:enable_flag, flag}, :cluster_flag_enabled)
     end
+  end
+
+  @doc """
+  Switches the flag named `name` on, or resumes it, as `enable/5` does, but only from the state the caller saw:
+  `{:error, :flag_changed}` when it moved since. Needs the store at machine version 19.
+  """
+  @spec enable_from(
+          server_id(),
+          String.t(),
+          ClusterFlags.state(),
+          [node()],
+          Capabilities.reads(),
+          [Capabilities.capability()]
+        ) :: :ok | {:error, term()}
+  def enable_from(server_id, name, expected, nodes, reads, known \\ Capabilities.known()) do
+    with {:ok, flag} <- Capabilities.resolve(name, known),
+         :ok <- admit(flag, nodes, reads) do
+      submit(server_id, {:enable_flag, flag, expected}, :cluster_flag_enabled)
+    end
+  end
+
+  @doc """
+  Pauses the flag named `name`, only from the state the caller saw. It asks nothing of the nodes: a paused
+  feature is one every node already handles. Needs the store at machine version 19.
+  """
+  @spec pause(server_id(), String.t(), ClusterFlags.state(), [Capabilities.capability()]) :: :ok | {:error, term()}
+  def pause(server_id, name, expected, known \\ Capabilities.known()) do
+    with {:ok, flag} <- Capabilities.resolve(name, known),
+         do: submit(server_id, {:pause_flag, flag, expected}, :cluster_flag_paused)
   end
 
   @doc """
@@ -123,10 +151,10 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
     end
   end
 
-  defp submit(server_id, flag) do
-    case RaCluster.command(server_id, {:enable_flag, flag}) do
+  defp submit(server_id, command, done) do
+    case RaCluster.command(server_id, command) do
       {:ok, :ok} ->
-        Logger.info(I18n.t(:cluster_flag_enabled, flag: flag))
+        Logger.info(I18n.t(done, flag: elem(command, 1)))
         :ok
 
       {:ok, {:error, reason}} ->
