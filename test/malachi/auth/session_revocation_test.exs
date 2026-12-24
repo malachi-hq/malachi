@@ -7,7 +7,7 @@ defmodule Malachi.Auth.SessionRevocationTest do
   # async: false: the sessions and connections are the node's, and the timeout is application env.
   use ExUnit.Case, async: false
 
-  import Malachi.Test.PollingHelper, only: [wait_until: 1]
+  import Malachi.Test.PollingHelper, only: [wait_until!: 1]
 
   alias Malachi.Auth
   alias Malachi.Auth.SessionManager
@@ -53,6 +53,14 @@ defmodule Malachi.Auth.SessionRevocationTest do
     {:ok, token} = TCPHelper.authenticate_wire(socket, username, @password)
     on_exit(fn -> :gen_tcp.close(socket) end)
     {socket, token}
+  end
+
+  defp traced_calls do
+    receive do
+      {:trace, pid, :call, call} -> [{pid, call} | traced_calls()]
+    after
+      200 -> []
+    end
   end
 
   defp assert_closed(socket), do: assert({:error, :closed} = :gen_tcp.recv(socket, 0, 2_000))
@@ -107,7 +115,7 @@ defmodule Malachi.Auth.SessionRevocationTest do
       assert_closed(socket)
       assert_serving(other)
       assert ConnectionRegistry.sessions_of({:session, digest(token)}) == []
-      assert wait_until(fn -> ConnectionLimiter.get_connection_count(@ip) < before end)
+      wait_until!(fn -> ConnectionLimiter.get_connection_count(@ip) < before end)
     end
 
     test "ends while it is streaming", ctx do
@@ -142,9 +150,7 @@ defmodule Malachi.Auth.SessionRevocationTest do
 
       :gen_tcp.close(socket)
 
-      assert wait_until(fn ->
-               ConnectionRegistry.sessions_of({:user, ctx.username}) == []
-             end)
+      wait_until!(fn -> ConnectionRegistry.sessions_of({:user, ctx.username}) == [] end)
     end
   end
 
@@ -186,8 +192,30 @@ defmodule Malachi.Auth.SessionRevocationTest do
     end
   end
 
-  test "a session revoked between its creation and the login's validation fails the login", ctx do
-    # The order the acceptor uses: link, then validate. Whichever side the revocation falls on, it wins.
+  test "a wire login links its connection before it validates the session", ctx do
+    # Seen from outside, on the connection's own process: the two calls of a real login, in the order it made them.
+    calls = [{ConnectionRegistry, :authenticated, 4}, {Auth, :validate_token, 2}]
+
+    on_exit(fn ->
+      for call <- calls, do: :erlang.trace_pattern(call, false, [])
+    end)
+
+    for call <- calls, do: 1 = :erlang.trace_pattern(call, true, [])
+    :erlang.trace(:new_processes, true, [:call])
+    {_socket, token} = wire!(ctx.username)
+    :erlang.trace(:new_processes, false, [:call])
+
+    # Taken in the order they arrived: two `assert_receive` would match them in any.
+    username = ctx.username
+    digest = digest(token)
+
+    assert [
+             {pid, {ConnectionRegistry, :authenticated, [pid, ^username, ^digest, _created_at]}},
+             {pid, {Auth, :validate_token, [^token, _ip]}}
+           ] = traced_calls()
+  end
+
+  test "a revocation that follows the link ends the login, and its validation fails", ctx do
     token = session!(ctx.username)
     {:valid, session} = SessionManager.classify_session(token, @ip)
     test = self()

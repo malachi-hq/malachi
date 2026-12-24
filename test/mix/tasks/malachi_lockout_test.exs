@@ -71,6 +71,9 @@ defmodule Mix.Tasks.Malachi.LockoutTest do
     assert {:ok, message} = Task.execute(["list"], [], call)
     assert message =~ "since: unknown\tuntil: 2023-11-14T22:18:20Z"
     refute message =~ "\e"
+
+    older = answering(locked_accounts: {:ok, {:ok, [Map.delete(@lockout, :locked_at)]}})
+    assert {:ok, "alice\t10.0.0.1\tattempts: 5\tsince: unknown\t" <> _} = Task.execute(["list"], [], older)
   end
 
   test "a clear nobody confirmed is not said to have failed, nor to have worked" do

@@ -6,6 +6,7 @@ defmodule Malachi.Console.ApiStreamTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Auth
+  alias Malachi.Auth.SessionManager
   alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Stream, as: ConsoleStream
@@ -422,11 +423,7 @@ defmodule Malachi.Console.ApiStreamTest do
 
       [by_token, by_session] =
         for credential <- [ctx.secret, ctx.token] do
-          {:ok, socket} = DashboardHelper.connect()
-          auth = [{"Authorization", "Bearer #{credential}"}]
-          :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
-          assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
-          socket
+          dashboard_stream(credential)
         end
 
       # Past several checks it is still open.
@@ -438,6 +435,45 @@ defmodule Malachi.Console.ApiStreamTest do
 
       :ok = Auth.logout(ctx.token)
       assert {:closed, _rest} = read_to_end(by_session, "")
+    end
+
+    test "the dashboard's /stream is checked when it is due, however long it waits between events", ctx do
+      Application.put_env(:malachi, :dashboard_update_interval_ms, 60_000)
+      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
+
+      socket = dashboard_stream(ctx.token)
+      :ok = Auth.logout(ctx.token)
+      assert {:closed, _rest} = read_to_end(socket, "")
+    end
+
+    test "a session bound to its User-Agent keeps the dashboard's /stream it opened with it", _ctx do
+      binding = Application.fetch_env(:malachi, :session_ua_binding)
+      Application.put_env(:malachi, :session_ua_binding, true)
+      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
+
+      on_exit(fn ->
+        Application.delete_env(:malachi, :dashboard_update_interval_ms)
+
+        case binding do
+          {:ok, value} -> Application.put_env(:malachi, :session_ua_binding, value)
+          :error -> Application.delete_env(:malachi, :session_ua_binding)
+        end
+      end)
+
+      {:ok, token} = SessionManager.create_session("stream_viewer", [], "127.0.0.1", "browser/1")
+      socket = dashboard_stream(token, [{"User-Agent", "browser/1"}])
+      assert_open_for(socket, 500)
+      :ok = Auth.logout(token)
+      assert {:closed, _rest} = read_to_end(socket, "")
+    end
+
+    defp dashboard_stream(token, headers \\ []) do
+      {:ok, socket} = DashboardHelper.connect()
+      on_exit(fn -> :gen_tcp.close(socket) end)
+      auth = [{"Authorization", "Bearer #{token}"} | headers]
+      :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
+      assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
+      socket
     end
   end
 end

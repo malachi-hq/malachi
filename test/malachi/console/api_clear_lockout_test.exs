@@ -6,7 +6,7 @@ defmodule Malachi.Console.ApiClearLockoutTest do
   # async: false. The lockout store, the audit log and the application env are the node's.
   use ExUnit.Case, async: false
 
-  import Malachi.Test.PollingHelper, only: [wait_until: 1]
+  import Malachi.Test.PollingHelper, only: [wait_until!: 1]
 
   alias Malachi.AuditLog
   alias Malachi.Auth
@@ -54,7 +54,7 @@ defmodule Malachi.Console.ApiClearLockoutTest do
     end
 
     for _ <- 1..Application.get_env(:malachi, :max_auth_attempts, 5), do: {:error, _refused} = login.("wrong")
-    assert wait_until(fn -> locked?(ctx.username, "127.0.0.1") end)
+    wait_until!(fn -> locked?(ctx.username, "127.0.0.1") end)
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :auth)
     assert {:error, _locked} = login.("right-password")
 
@@ -219,9 +219,11 @@ defmodule Malachi.Console.ApiClearLockoutTest do
     refute ClearLockout.stale?({:control_plane_unavailable, :outcome_unknown})
     # an unlock nobody signed for, as the tests' own clean up, records only what it did
     assert {:error, _noproc} = LockoutManager.unlock_account(ctx.username)
+    _ = :sys.get_state(AuditLog)
+    assert AuditLog.get_events_by_user(ctx.username) == []
 
     :ok = :ra.restart_server(:default, @server)
-    assert wait_until(fn -> match?({:ok, _}, LockoutManager.account_lockouts(ctx.username, :all)) end)
+    wait_until!(fn -> match?({:ok, _}, LockoutManager.account_lockouts(ctx.username, :all)) end)
     assert locked?(ctx.username, "10.0.0.1")
   end
 end

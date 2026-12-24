@@ -121,10 +121,10 @@ defmodule Mix.Tasks.Malachi.Lockout do
     locked
     |> Enum.sort_by(&{&1.username, &1.ip})
     |> Enum.map_join("\n", fn lockout ->
-      # the name is whatever a failed login sent
+      # the name is whatever a failed login sent, and a node of an older release does not say when a lockout began
       name = AdminCall.describe_text(lockout.username, AdminCall.max_name_bytes())
 
-      "#{name}\t#{lockout.ip}\tattempts: #{lockout.attempt_count}\tsince: #{time(lockout.locked_at)}\t" <>
+      "#{name}\t#{lockout.ip}\tattempts: #{lockout.attempt_count}\tsince: #{time(lockout[:locked_at])}\t" <>
         "until: #{time(lockout.locked_until)}"
     end)
   end

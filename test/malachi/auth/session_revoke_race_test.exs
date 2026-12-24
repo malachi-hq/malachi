@@ -21,7 +21,7 @@ defmodule Malachi.Auth.SessionRevokeRaceTest do
     {:valid, read_before} = SessionManager.classify_session(token, @ip)
     :ok = SessionManager.revoke_session(token)
 
-    refute SessionManager.touch(token, read_before)
+    assert SessionManager.touch(token, read_before) == {:error, :invalid_session}
     assert :ets.lookup(@sessions, token) == []
     assert {:error, :invalid_session} = SessionManager.validate_session(token, @ip)
   end

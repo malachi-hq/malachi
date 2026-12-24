@@ -974,7 +974,7 @@ defmodule Malachi.Dashboard do
 
     case :gen_tcp.send(socket, event) do
       :ok ->
-        Process.sleep(update_interval)
+        Process.sleep(StreamAccess.wait_ms(access, update_interval))
         stream_metrics(socket, access)
 
       {:error, _} ->

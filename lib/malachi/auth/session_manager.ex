@@ -161,8 +161,7 @@ defmodule Malachi.Auth.SessionManager do
         {:error, :session_hijack_attempt}
 
       {:valid, session_data} ->
-        # Revoked since it was classified above: the caller gets the answer the next request would get.
-        if touch(token, session_data), do: {:ok, session_data}, else: {:error, :invalid_session}
+        touch(token, session_data)
 
       :unknown ->
         {:error, :invalid_session}
@@ -170,12 +169,16 @@ defmodule Malachi.Auth.SessionManager do
   end
 
   @doc false
-  # Records activity on a session that is still there, and answers whether it was. It updates the row and
-  # never inserts one: an insert would bring back a session revoked since the caller read `session_data`.
-  @spec touch(String.t(), map()) :: boolean()
+  # Records activity on a session read as valid, and answers what its validation does. It updates the row and
+  # never inserts one: an insert would bring back a session revoked since the caller read `session_data`. That
+  # one is answered as the next request would be.
+  @spec touch(String.t(), map()) :: {:ok, map()} | {:error, :invalid_session}
   def touch(token, session_data) do
     touched = %{session_data | last_activity: System.system_time(:second)}
-    :ets.update_element(@table_sessions, token, {2, touched})
+
+    if :ets.update_element(@table_sessions, token, {2, touched}),
+      do: {:ok, session_data},
+      else: {:error, :invalid_session}
   end
 
   @doc """
