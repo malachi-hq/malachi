@@ -218,7 +218,8 @@ defmodule Malachi.Auth do
   names, `:user_role_changed`, whatever the outcome). Takes effect on the user's next HTTP request on
   each node once that node's replica has applied it, since the console access rules read the role from the
   local replica on each request rather than from the session (`Malachi.Console.Access`); a node cut off
-  from the leader keeps the old role until it rejoins. Returns `:ok`, `{:error, :user_not_found}`,
+  from the leader keeps the old role until it rejoins, or until its cutoff when one is set
+  (`Malachi.Auth.Isolation`, off by default). Returns `:ok`, `{:error, :user_not_found}`,
   `{:error, :invalid_role}`, a version refusal on a cluster below machine version 5, or
   `{:error, :persist_failed}`.
   """

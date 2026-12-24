@@ -177,7 +177,8 @@ A role change takes effect on the user's **next request** on each node, as soon 
 the user store has applied it: the session only proves who the user is, and the role is read on each
 request from the replica on the node that received it. That read is eventually consistent. A follower
 behind the leader answers with the old role for the replication lag, and a node cut off from the leader by
-a partition keeps the old role, and still accepts logins under it, until it rejoins. An open stream
+a partition keeps the old role, and still accepts logins under it, until it rejoins, unless a
+[cutoff](#a-node-cut-off-from-the-cluster) is set (off by default). An open stream
 (`/stream`, `/api/v1/stream`) is checked again every 10 seconds, whether a session or an
 [API token](#api-tokens) opened it, so a role taken away, or a session that expired or was
 [revoked](#revoking-sessions), ends it. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
@@ -342,7 +343,8 @@ the client to it, revoke the first.
 
 A revocation is effective on each node as soon as its replica has applied it, normally at once, and an open
 stream ends within 10 seconds. **A node cut off from the rest of the cluster keeps admitting a revoked token
-until it rejoins**, because it reads its own copy. Only an expiry bounds that: each node checks it against its
+until it rejoins**, because it reads its own copy. Only an expiry, or a
+[cutoff](#a-node-cut-off-from-the-cluster) if you set one, bounds that: each node checks it against its
 own clock.
 
 An expired token is refused but not removed: it stays in `token list`, marked expired, and keeps its name until

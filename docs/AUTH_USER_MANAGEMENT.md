@@ -134,7 +134,9 @@ when created or revoked, so it has none of the churn that keeps sessions out of 
   more than `viewer`, so the table refuses them; `Malachi.Console.Access.read_only?/1` tells a handler the same
   thing whatever its route requires.
 - **Each request reads the local replica**, as the role already did, so admitting a token needs no leader and no
-  quorum. The price is that a node cut off from the leader admits a revoked token until it rejoins.
+  quorum. The price is that a node cut off from the leader admits a revoked token until it rejoins,
+  unless `MALACHI_ISOLATED_NODE_CUTOFF_MS` is set (off by default; see the
+  [authentication guide](guides/authentication.md#a-node-cut-off-from-the-cluster)).
 - **Expiry is optional and fixed at creation**, from the leader's clock; there is no renewal. Rotation is a
   second token and a revocation. An expired token is refused, not removed: its record stays until it is revoked or
   its owner is deleted, and nothing limits how many a user holds.
@@ -169,7 +171,7 @@ Both HTTP endpoints decide through `Malachi.Console.Access`, whose single route 
 requires. The session proves identity only: the role is read from the local replica on every request, so a
 change made on any node reaches every node's sessions on their next request once that node's replica has
 applied it, which revoking sessions could not do, since sessions are node-local. The read is eventually
-consistent (a partitioned node keeps the old role until it rejoins), the price of not sending every HTTP
+consistent (a partitioned node keeps the old role until it rejoins, or until its cutoff when one is set), the price of not sending every HTTP
 request to the leader.
 
 This widens what the cluster-wide user registry is used for: before, it was read at login only; now every

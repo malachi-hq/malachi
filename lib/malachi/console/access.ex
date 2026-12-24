@@ -37,12 +37,13 @@ defmodule Malachi.Console.Access do
   request), so a role change or a removed account takes effect on the next request each node serves once
   its replica has applied the change, not on the next login. That read is eventually consistent: a
   follower lagging the leader answers with the old role for the replication lag, and a node cut off from
-  the leader keeps answering with it until it rejoins. A Server-Sent Events stream is
+  the leader keeps answering with it until it rejoins, or until its cutoff when one is set
+  (`Malachi.Auth.Isolation`, off by default). A Server-Sent Events stream is
   checked again while it runs, so a role taken away, or a session or API token that ends, ends the stream
   within 10 seconds (`Malachi.Console.StreamAccess`).
 
   The read needs only the local replica, not a leader or a quorum. When that replica is not running (a
-  member restarting, or not yet joined at boot), the request is answered 503 (`:principal_unavailable`)
+  member restarting, or not yet joined at boot), or the node is past that cutoff, the request is answered 503 (`:principal_unavailable`)
   rather than served from the session, which is the price of the registry being the authority.
 
   ## API tokens are read-only
@@ -58,7 +59,7 @@ defmodule Malachi.Console.Access do
   A token is not bound to an address, unlike a session: the machine holding it may move. It ends when it
   expires (by this node's clock), when it is revoked, or with its owner, each as soon as the local replica
   has applied it; a node cut off from the leader goes on admitting a revoked token until it rejoins, and
-  only an expiry bounds that.
+  only an expiry, or that cutoff when one is set, bounds that.
 
   ## Rate limits
 
