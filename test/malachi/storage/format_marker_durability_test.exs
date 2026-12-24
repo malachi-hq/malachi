@@ -49,6 +49,16 @@ defmodule Malachi.Storage.FormatMarkerDurabilityTest do
     assert calls == [{Directory, :sync, [dir]}]
   end
 
+  test "asking for a level below the one on disk fsyncs the directory too", %{tmp_dir: dir} do
+    # The higher marker can be the visible rename of a raise whose fsync failed, and this :ok is what lets
+    # the first batch byte be written.
+    :ok = FormatMarker.write(dir, 3, "0.30.0")
+
+    calls = CallTrace.calls(@traced, fn -> assert FormatMarker.raise_to(dir, 2) == :ok end)
+
+    assert calls == [{Directory, :sync, [dir]}]
+  end
+
   test "accepting an existing marker at boot fsyncs its directory", %{tmp_dir: dir} do
     :ok = FormatMarker.write(dir, 1, "0.12.0")
 

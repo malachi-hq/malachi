@@ -1,5 +1,5 @@
 diff --git a/lib/malachi/application.ex b/lib/malachi/application.ex
-index 27adb61..435e361 100644
+index 27adb61..683faa0 100644
 --- a/lib/malachi/application.ex
 +++ b/lib/malachi/application.ex
 @@ -378,7 +378,28 @@ defmodule Malachi.Application do
@@ -37,8 +37,8 @@ index 27adb61..435e361 100644
    end
  
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): switching the canary flag on raises the data
-+  # directory to format 3, so that an older build refuses to start on it (issue #189).
-+  defp adopt_upgrade_canary(:upgrade_canary), do: :ok = FormatMarker.raise_to(log_data_dir(), 3)
++  # directory to format 4, so that an older build refuses to start on it (issue #189).
++  defp adopt_upgrade_canary(:upgrade_canary), do: :ok = FormatMarker.raise_to(log_data_dir(), 4)
 +  defp adopt_upgrade_canary(_flag), do: :ok
 +
    @doc """
@@ -196,25 +196,25 @@ index 7ca7550..8ab2907 100644
  
    # Retiring a range requires its write head to be closed FIRST, and this is the only place that
 diff --git a/lib/malachi/storage/format_marker.ex b/lib/malachi/storage/format_marker.ex
-index 0afff30..8bcde93 100644
+index e4866a9..7ed8b12 100644
 --- a/lib/malachi/storage/format_marker.ex
 +++ b/lib/malachi/storage/format_marker.ex
-@@ -68,12 +68,16 @@ defmodule Malachi.Storage.FormatMarker do
-   # first byte of one is written, so a binary that would read it as damage refuses the directory instead.
-   @batch_format 2
+@@ -87,12 +87,16 @@ defmodule Malachi.Storage.FormatMarker do
+   # floor: see "The levels" in the moduledoc.
+   @batch_activated_format 3
    # The highest level this release can read.
--  @supported_format @batch_format
+-  @supported_format @batch_activated_format
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Format 3 is what the
++  # scripts/docker-upgrade-chaos.sh, never into a release. Format 4 is what the
 +  # canary flag raises the marker to, so that an older build refuses the directory.
-+  @supported_format 3
++  @supported_format 4
  
    # The oldest release that understands each format. The bridge release is the first that reads the
    # marker at all, so it is the floor for format 1 as far as the marker can express one; format 2 is read
-   # from the release that ships the batch frame.
--  @first_release %{1 => "0.12.0", 2 => "0.26.0"}
-+  # UPGRADE CANARY (test/support/upgrade_canary.patch): format 3 needs its own first release, or raise_to refuses it.
-+  @first_release %{1 => "0.12.0", 2 => "0.26.0", 3 => "upgrade-canary"}
+   # from the release that ships the batch frame, and format 3 from the one that ships its flag.
+-  @first_release %{1 => "0.12.0", 2 => "0.26.0", 3 => "0.30.0"}
++  # UPGRADE CANARY (test/support/upgrade_canary.patch): format 4 needs its own first release, or raise_to refuses it.
++  @first_release %{1 => "0.12.0", 2 => "0.26.0", 3 => "0.30.0", 4 => "upgrade-canary"}
  
    @required_keys ["format", "written_by", "requires"]
  

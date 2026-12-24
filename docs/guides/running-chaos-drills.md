@@ -224,7 +224,7 @@ node keeping its volume across every swap:
   vnode the split created. This must succeed.
 - **roll forward, finalize, flip, refused rollback**: forward again under the pin, then the pin is
   removed node by node, which moves the control plane to the new machine version, where the canary
-  command applies. The flag is switched on, which raises every data directory to format 3, and then
+  command applies. The flag is switched on, which raises every data directory to format 4, and then
   `verbatim_replication`, under the traffic of the phase. Node 3 is then started on OLD: it must exit 78 with the format marker's refusal, its data directory (the segment
   files and the control plane's state beside them) must be byte for byte what it was, and the other two
   must keep serving. It then goes back to NEW.

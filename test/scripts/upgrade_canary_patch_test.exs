@@ -98,9 +98,9 @@ defmodule UpgradeCanaryPatchTest do
     assert patch =~ "+  @capabilities [:producer_streams, :upgrade_canary, :verbatim_replication]"
     assert patch =~ "+  @code_version 19"
     assert patch =~ "+      {:canary_note, 3} => 19"
-    assert patch =~ "+  @supported_format 3"
-    assert patch =~ "+  @first_release %{1 => \"0.12.0\", 2 => \"0.26.0\", 3 => \"upgrade-canary\"}"
-    assert patch =~ "FormatMarker.raise_to(log_data_dir(), 3)"
+    assert patch =~ "+  @supported_format 4"
+    assert patch =~ "+  @first_release %{1 => \"0.12.0\", 2 => \"0.26.0\", 3 => \"0.30.0\", 4 => \"upgrade-canary\"}"
+    assert patch =~ "FormatMarker.raise_to(log_data_dir(), 4)"
     added = patch |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "+"))
 
     # The canary cast, and the timer that sends it: armed once in init/1 and again on every tick. Either one

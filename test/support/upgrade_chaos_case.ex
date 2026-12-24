@@ -384,14 +384,14 @@ defmodule Malachi.Test.UpgradeChaosCase do
             count=0
             [ "$3" = malachi-cluster-1 ] && count=${STUB_UNKNOWN_CASTS:-7}
             echo "malachi_unexpected_messages_total{server=\"replication\",kind=\"cast\"} $count" ;;
-          *malachi.format*) printf 'format=%s\nwritten_by=x\nrequires=x\n' "${STUB_FORMAT:-3}" ;;
+          *malachi.format*) printf 'format=%s\nwritten_by=x\nrequires=x\n' "${STUB_FORMAT:-4}" ;;
         esac ;;
       logs)
         echo "log line of $2"
         if [ "$2" = malachi-cluster-3 ]; then
           case "${STUB_REFUSAL:-}" in
             flag) echo "REFUSING TO START (exit 78): the cluster flag upgrade_canary is on" ;;
-            *) echo "REFUSING TO START (exit 78): the format marker /data/malachi_log/malachi.format records format 3, written by release x" ;;
+            *) echo "REFUSING TO START (exit 78): the format marker /data/malachi_log/malachi.format records format 4, written by release x" ;;
           esac
         fi
         if [ "${STUB_CRASH:-}" = 1 ] && [ "$2" = malachi-cluster-2 ] && [ ! -f "$STUB_LOG.crashed" ]; then

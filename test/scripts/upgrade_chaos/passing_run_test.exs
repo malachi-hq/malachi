@@ -17,7 +17,7 @@ defmodule UpgradeChaos.PassingRunTest do
       assert output =~ "the ring has 5 vnodes"
       assert output =~ "the control plane moved to machine version 4"
       assert output =~ "the canary command applies at machine version 4"
-      assert output =~ "node 3 on OLD refused the format 3 directory with exit 78"
+      assert output =~ "node 3 on OLD refused the format 4 directory with exit 78"
       assert output =~ "node 3's data directory is byte for byte what it was (2 files)"
       assert output =~ "UPGRADE AND ROLLBACK CERTIFICATION PASSED"
 

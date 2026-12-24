@@ -11,7 +11,7 @@
 # test/support/upgrade_canary.patch applied, so it has what no release has yet: a capability and a cluster
 # flag (upgrade_canary), a metadata command at the next machine version ({:canary_note, topic, note} at NEW's
 # @code_version, read from the patched tree), a
-# replication cast older builds do not know, and a data format (2) its flag raises the marker to. Every node
+# replication cast older builds do not know, and a data format (4) its flag raises the marker to. Every node
 # keeps its volume across every swap.
 #
 # Phase 0, only while OLD is the working tree: the data of the newest release, carried over. The cluster starts
@@ -31,7 +31,7 @@
 # Phase 2, roll back before the flip: every node goes back to OLD, still under load. This must succeed.
 # Phase 3, roll forward, finalize, flip, and a rollback that must be refused: every node goes to NEW under
 #   the pin, then the pin is removed node by node, which moves the control plane to NEW's version, where the
-#   canary command applies. The flag is switched on, which raises every data directory to format 3, and then
+#   canary command applies. The flag is switched on, which raises every data directory to format 4, and then
 #   verbatim_replication, off until here because an OLD node may not know the frames it sends. Node 3 is
 #   then started on OLD: it must exit 78 with the format marker's refusal (#189), its data directory (segment
 #   files and control-plane state) must be byte for byte what it was, and the other two must keep serving.
@@ -53,7 +53,7 @@
 set -uo pipefail
 # The data format the canary flag raises a directory to (test/support/upgrade_canary.patch): one past the
 # newest format a release reads, so the OLD build refuses the directory whatever release it is.
-CANARY_FORMAT=3
+CANARY_FORMAT=4
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 export SRV_CPUSET="${SRV_CPUSET:-2,3,4,5,6,7}" LT_CPUSET="${LT_CPUSET:-0,1}"
 export RF=3
