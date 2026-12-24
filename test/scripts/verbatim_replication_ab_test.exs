@@ -27,7 +27,7 @@ defmodule VerbatimReplicationAbTest do
       calls = Path.join(dir, "calls")
 
       write!(Path.join(root, "benchmark/docker-cluster.sh"), """
-      echo "case $ARM $NODE_IMAGE $VERBATIM_REPLICATION $MALACHI_SEGMENT_FORMAT rf=$RFS disk=$REAL_DISK $PAYLOAD" >> #{calls}
+      echo "case $ARM $NODE_IMAGE $VERBATIM_REPLICATION $SEGMENT_FORMAT by=$SEGMENT_FORMAT_BY rf=$RFS disk=$REAL_DISK $PAYLOAD" >> #{calls}
       [ "$ARM" = "${STUB_FAILING_ARM:-}" ] && exit 1
       exit 0
       """)
@@ -50,10 +50,10 @@ defmodule VerbatimReplicationAbTest do
       assert Enum.all?(cases, &String.ends_with?(&1, "rf=3 disk=0 json"))
 
       settings = %{
-        "base" => "malachi-verbatim-ab:base 0",
-        "base-again" => "malachi-verbatim-ab:base 0",
-        "off" => "malachi-verbatim-ab:branch 0",
-        "on" => "malachi-verbatim-ab:branch 1"
+        "base" => {"malachi-verbatim-ab:base 0", "env"},
+        "base-again" => {"malachi-verbatim-ab:base 0", "env"},
+        "off" => {"malachi-verbatim-ab:branch 0", "flag"},
+        "on" => {"malachi-verbatim-ab:branch 1", "flag"}
       }
 
       order = ~w(base off on base-again) ++ ~w(off on base-again base)
@@ -61,9 +61,17 @@ defmodule VerbatimReplicationAbTest do
       assert cases ==
                for(
                  arm <- order,
+                 {build, by} = settings[arm],
                  format <- ~w(record batch),
-                 do: "case #{arm} #{settings[arm]} #{format} rf=3 disk=0 json"
+                 do: "case #{arm} #{build} #{format} by=#{by} rf=3 disk=0 json"
                )
+    end
+
+    test "a baseline that has the batch_format flag is asked for batches through it, like the branch", ctx do
+      write!(Path.join(ctx.baseline, "lib/malachi/cluster/capabilities.ex"), "@capabilities [:batch_format]\n")
+      assert {_output, 0} = drive(ctx, [{"REPS", "1"}])
+      cases = Enum.filter(calls(ctx), &String.starts_with?(&1, "case "))
+      assert length(cases) == 8 and Enum.all?(cases, &(&1 =~ " by=flag "))
     end
 
     test "a failed case fails the run, and the others still happen", ctx do
