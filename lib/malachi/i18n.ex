@@ -1408,6 +1408,29 @@ defmodule Malachi.I18n do
       "en_US" => "Failed to reopen audit log file after rotation: %{reason}"
     },
     # Lockout manager translations
+    node_isolated: %{
+      "pt_BR" =>
+        "🔒 Nó sem contato com a maioria há mais de %{cutoff_ms}ms: logins recusados até ela voltar; conexões encerradas: %{connections}",
+      "en_US" =>
+        "🔒 Node without the majority for over %{cutoff_ms}ms: logins refused until it is back; connections closed: %{connections}"
+    },
+    node_isolation_ended: %{
+      "pt_BR" => "🔓 Maioria alcançada de novo: logins aceitos",
+      "en_US" => "🔓 Majority reached again: logins accepted"
+    },
+    removed_user_sessions_ended: %{
+      "pt_BR" =>
+        "🔒 Usuário removido '%{username}': sessões encerradas: %{sessions}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Removed user '%{username}': sessions ended: %{sessions}; connections closed: %{connections}"
+    },
+    session_revoked_by_operator: %{
+      "pt_BR" => "🔒 Sessão %{session} de '%{username}' revogada por %{actor}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Session %{session} of '%{username}' revoked by %{actor}; connections closed: %{connections}"
+    },
+    user_sessions_revoked_by_operator: %{
+      "pt_BR" => "🔒 Sessões de '%{username}' revogadas por %{actor}: %{sessions}; conexões encerradas: %{connections}",
+      "en_US" => "🔒 Sessions of '%{username}' revoked by %{actor}: %{sessions}; connections closed: %{connections}"
+    },
     account_unlocked_all_ips: %{
       "pt_BR" => "🔓 Conta desbloqueada para todos os IPs: '%{username}'",
       "en_US" => "🔓 Account unlocked for all IPs: '%{username}'"
@@ -1924,9 +1947,17 @@ defmodule Malachi.I18n do
       "pt_BR" => "O tópico está sob retenção legal, que preserva os dados dele.",
       "en_US" => "The topic is under a legal hold, which keeps its data."
     },
+    "errors.sessions.node_unavailable" => %{
+      "pt_BR" =>
+        "O nó que guarda esta sessão não disse se a revogou. Leia as sessões de novo, e se ela ainda estiver lá, " <>
+          "repita.",
+      "en_US" =>
+        "The node that holds this session did not say whether it revoked it. Read the sessions again, and repeat if " <>
+          "it is still there."
+    },
     "errors.cluster.control_plane_unavailable" => %{
-      "pt_BR" => "O plano de controle não respondeu. Leia os ranges bloqueados de novo antes de repetir.",
-      "en_US" => "The control plane did not answer. Read the blocked ranges again before retrying."
+      "pt_BR" => "O plano de controle não respondeu. Leia o estado atual de novo antes de repetir.",
+      "en_US" => "The control plane did not answer. Read the current state again before retrying."
     }
   }
 

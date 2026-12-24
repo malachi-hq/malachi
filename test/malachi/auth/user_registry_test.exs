@@ -117,6 +117,17 @@ defmodule Malachi.Auth.UserRegistryTest do
       assert Reg.get_principal(state, "ops") == {:ok, %{username: "ops", permissions: [], role: :viewer}}
       assert Reg.get_principal(state, "ghost") == {:error, :user_not_found}
     end
+
+    test "created_at tells users from strangers, and one created again from the one before" do
+      {state, :ok} = Reg.apply(Reg.new(), {:put_user, "ops", "h", []}, 1)
+      {state, :ok} = Reg.apply(state, {:update_password, "ops", "h2"}, 2)
+      assert Reg.created_at(state, ["ops", "ghost"]) == %{"ops" => 1}
+
+      {state, :ok} = Reg.apply(state, {:delete_user, "ops"}, 3)
+      assert Reg.created_at(state, ["ops"]) == %{}
+      {state, :ok} = Reg.apply(state, {:put_user, "ops", "h", []}, 4)
+      assert Reg.created_at(state, ["ops"]) == %{"ops" => 4}
+    end
   end
 
   describe "console roles (machine version 5)" do

@@ -11,9 +11,11 @@ defmodule Malachi.Auth do
   alias Malachi.Auth.ApiToken
   alias Malachi.Auth.Authorization
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.RemovedUsers
   alias Malachi.Auth.SessionManager
   alias Malachi.Auth.UserStore
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.Telemetry
@@ -42,9 +44,13 @@ defmodule Malachi.Auth do
   end
 
   defp do_authenticate(username, password, client_ip, user_agent) do
+    # Before the password is checked, which takes a while: a user replaced meanwhile by another of the same name must
+    # not lend their session that one's identity.
+    user_created_at = user_created_at(username)
+
     case verify_credentials(username, password) do
       {:ok, permissions} ->
-        {:ok, token} = SessionManager.create_session(username, permissions, client_ip, user_agent)
+        {:ok, token} = SessionManager.create_session(username, permissions, client_ip, user_agent, user_created_at)
 
         Logger.info(I18n.t(:auth_success, username: username))
         Malachi.AuditLog.log_event(:auth_success, %{username: username, ip: client_ip}, "authenticate", :success, %{})
@@ -56,6 +62,35 @@ defmodule Malachi.Auth do
         # revealing which); the specific reason is preserved only in the audit trail.
         log_auth_failure(username, client_ip, reason)
         {:error, :invalid_credentials}
+    end
+  end
+
+  @doc """
+  Opens a session for a user whose identity was proven by something other than a password, a client certificate or an
+  OIDC token: either names the user, so the session is the one of whoever has the name now, with their permissions.
+  """
+  @spec open_session(String.t(), String.t() | :inet.ip_address()) :: {:ok, String.t()} | {:error, atom()}
+  def open_session(username, client_ip) do
+    # In this order, so permissions read from a user are never kept under the identity of the one after them.
+    user_created_at = user_created_at(username)
+
+    case UserStore.get_user(username) do
+      {:ok, {^username, _hash, permissions}} ->
+        SessionManager.create_session(username, permissions, client_ip, "", user_created_at)
+
+      # removed since the credential was resolved, which says it this way too
+      {:error, :user_not_found} ->
+        {:error, :unknown_identity}
+
+      {:error, _unreadable} = error ->
+        error
+    end
+  end
+
+  defp user_created_at(username) do
+    case UserStore.created_at([username]) do
+      {:ok, created} -> created[username]
+      {:error, _unreadable} -> nil
     end
   end
 
@@ -183,7 +218,8 @@ defmodule Malachi.Auth do
   names, `:user_role_changed`, whatever the outcome). Takes effect on the user's next HTTP request on
   each node once that node's replica has applied it, since the console access rules read the role from the
   local replica on each request rather than from the session (`Malachi.Console.Access`); a node cut off
-  from the leader keeps the old role until it rejoins. Returns `:ok`, `{:error, :user_not_found}`,
+  from the leader keeps the old role until it rejoins, or until its cutoff when one is set
+  (`Malachi.Auth.Isolation`, off by default). Returns `:ok`, `{:error, :user_not_found}`,
   `{:error, :invalid_role}`, a version refusal on a cluster below machine version 5, or
   `{:error, :persist_failed}`.
   """
@@ -262,10 +298,13 @@ defmodule Malachi.Auth do
   end
 
   @doc """
-  Removes a user, with their sessions, ACL grants and API tokens.
+  Removes a user, with their ACL grants, API tokens, sessions and wire connections, on every node: those of this
+  node before it returns, and the others' as `Malachi.Auth.RemovedUsers` says. Audited as `user_removed` under
+  `actor`, whatever the outcome.
   """
-  def remove_user(username) do
-    GenServer.call(__MODULE__, {:remove_user, username})
+  @spec remove_user(String.t(), String.t()) :: :ok | {:error, :persist_failed}
+  def remove_user(username, actor \\ "local call") do
+    GenServer.call(__MODULE__, {:remove_user, username, actor})
   end
 
   @doc """
@@ -452,14 +491,25 @@ defmodule Malachi.Auth do
   end
 
   @impl true
-  def handle_call({:remove_user, username}, _from, state) do
-    case UserStore.delete_user(username) do
+  def handle_call({:remove_user, username, actor}, {caller, _tag}, state) do
+    result = UserStore.delete_user(username)
+
+    # In the loop, as `set_role` is, and before the sessions end, so the entries read in the order of what happened.
+    Malachi.AuditLog.log_event(
+      :user_removed,
+      %{username: actor},
+      "remove_user",
+      if(result == :ok, do: :success, else: :failure),
+      %{target: username, result: inspect(result)}
+    )
+
+    case result do
       :ok ->
-        # Revoke all sessions for this user via SessionManager
-        SessionManager.revoke_all_sessions(username)
+        RemovedUsers.removed(username, actor, caller)
         # Drop the user's per-topic ACL grants too, so a deleted username leaves no dangling authorization
         # (best-effort: a store hiccup leaves grants that only matter if the username is later recreated).
         _ = AclStore.revoke_user(username)
+        ConnectionRegistry.close_answered({:user, username}, caller)
         Logger.info(I18n.t(:user_removed, username: username))
         {:reply, :ok, state}
 

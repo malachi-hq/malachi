@@ -102,6 +102,8 @@ defmodule Malachi.HTTP.Problem do
     "errors.ranges.insufficient_domains" => 409,
     "errors.ranges.seal_interrupted" => 409,
     "errors.topics.legal_hold" => 409,
+    # The revocation of a session (`Malachi.Sessions`).
+    "errors.sessions.node_unavailable" => 503,
     "errors.cluster.control_plane_unavailable" => 503
   }
 
@@ -242,6 +244,10 @@ defmodule Malachi.HTTP.Problem do
 
   defp classify({:control_plane_unavailable, reason}),
     do: {"errors.cluster.control_plane_unavailable", %{"reason" => Atom.to_string(reason)}}
+
+  # The node that holds the session went away while it revoked it: it may have, or not.
+  defp classify({:session_node_unavailable, node}),
+    do: {"errors.sessions.node_unavailable", %{"node" => Atom.to_string(node), "reason" => "outcome_unknown"}}
 
   # The mutation contract's own refusals.
   defp classify(:read_only_token), do: {"errors.auth.read_only_token", %{}}

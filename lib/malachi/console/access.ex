@@ -37,13 +37,13 @@ defmodule Malachi.Console.Access do
   request), so a role change or a removed account takes effect on the next request each node serves once
   its replica has applied the change, not on the next login. That read is eventually consistent: a
   follower lagging the leader answers with the old role for the replication lag, and a node cut off from
-  the leader keeps answering with it until it rejoins. A Server-Sent Events stream opened with a session
-  is authorized once, when it opens: a role taken away, or a session that ends, while it is open takes
-  effect when it reconnects. One opened with an API token is checked again while it runs
-  (`Malachi.Console.StreamAccess`).
+  the leader keeps answering with it until it rejoins, or until its cutoff when one is set
+  (`Malachi.Auth.Isolation`, off by default). A Server-Sent Events stream is
+  checked again while it runs, so a role taken away, or a session or API token that ends, ends the stream
+  within 10 seconds (`Malachi.Console.StreamAccess`).
 
   The read needs only the local replica, not a leader or a quorum. When that replica is not running (a
-  member restarting, or not yet joined at boot), the request is answered 503 (`:principal_unavailable`)
+  member restarting, or not yet joined at boot), or the node is past that cutoff, the request is answered 503 (`:principal_unavailable`)
   rather than served from the session, which is the price of the registry being the authority.
 
   ## API tokens are read-only
@@ -59,7 +59,7 @@ defmodule Malachi.Console.Access do
   A token is not bound to an address, unlike a session: the machine holding it may move. It ends when it
   expires (by this node's clock), when it is revoked, or with its owner, each as soon as the local replica
   has applied it; a node cut off from the leader goes on admitting a revoked token until it rejoins, and
-  only an expiry bounds that.
+  only an expiry, or that cutoff when one is set, bounds that.
 
   ## Rate limits
 
@@ -107,6 +107,9 @@ defmodule Malachi.Console.Access do
           api_token: %{name: String.t(), hash: ApiToken.hash()} | nil
         }
 
+  @typedoc "The credential a request came with and where from, for a check repeated after it was admitted."
+  @type origin :: %{token: String.t() | nil, ip: term(), user_agent: String.t()}
+
   @typedoc "The request an `admit/3` decision is about, for its audit event."
   @type request :: %{ip: String.t(), user_agent: String.t(), method: String.t() | atom(), path: String.t()}
 
@@ -131,7 +134,11 @@ defmodule Malachi.Console.Access do
     {["api", "v1", "policies", :param, "delete"], :editor, Malachi.Console.Mutations.DeletePolicy},
     {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy},
     # Gives up data for good, so it is an administrator's.
-    {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange}
+    {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange},
+    # Acts on credentials, as the users' own routes do.
+    {["api", "v1", "sessions", :param, "revoke"], :admin, Malachi.Console.Mutations.RevokeSession},
+    {["api", "v1", "users", :param, "sessions", "revoke"], :admin, Malachi.Console.Mutations.RevokeUserSessions},
+    {["api", "v1", "lockouts", :param, "clear"], :admin, Malachi.Console.Mutations.ClearLockout}
   ]
 
   @mutation_routes for {path, level, _module} <- @mutations,
@@ -363,16 +370,27 @@ defmodule Malachi.Console.Access do
   def actor(_anonymous), do: "dashboard"
 
   @doc """
-  Whether a subject admitted at `level` still would be, for work that outlives its request
-  (`Malachi.Console.StreamAccess`). An API token is resolved again, expiry and the owner's role included,
-  spending no rate limit budget; a session is not checked. An unreadable replica is an error too, so
-  access that cannot be confirmed ends.
+  The subject as it is now, if one admitted at `level` still would be, for work that outlives its request
+  (`Malachi.Console.StreamAccess`, `Malachi.Console.Records`). The credential is resolved again, a session with the
+  `origin` it was presented from, and the role read again from the registry, spending no rate limit budget
+  and auditing nothing. An unreadable replica is an error too, so access that cannot be confirmed ends. The
+  subject of a node with authentication disabled has nothing to check.
   """
-  @spec recheck(subject(), level()) :: :ok | {:error, term()}
-  def recheck(%{api_token: nil}, _level), do: :ok
+  @spec recheck(subject(), level(), origin()) :: {:ok, subject()} | {:error, term()}
+  def recheck(%{authenticated: false} = subject, _level, _origin), do: {:ok, subject}
 
-  def recheck(%{api_token: %{hash: hash}}, level) do
-    with {:ok, subject} <- api_token_subject(hash), do: authorize(subject, level)
+  def recheck(subject, level, origin) do
+    with {:ok, current} <- current(subject, origin),
+         :ok <- authorize(current, level),
+         do: {:ok, current}
+  end
+
+  defp current(%{api_token: %{hash: hash}}, _origin), do: api_token_subject(hash)
+
+  defp current(%{username: username, session: digest}, origin) do
+    if Auth.session_valid?(origin.token, origin.ip, origin.user_agent),
+      do: principal(username, digest),
+      else: {:error, :invalid_session}
   end
 
   @doc "Whether authentication is enabled (`MALACHI_DASHBOARD_AUTH_ENABLED`, on unless set to false)."

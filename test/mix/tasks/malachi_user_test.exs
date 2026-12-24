@@ -54,7 +54,7 @@ defmodule Mix.Tasks.Malachi.UserTest do
 
       assert {:ok, msg} = User.execute(["delete", "alice"], [], call)
       assert msg =~ "deleted user alice"
-      assert_received {:called, Malachi.Auth, :remove_user, ["alice"]}
+      assert_received {:called, Malachi.Auth, :remove_user, ["alice", "mix malachi.user"]}
     end
 
     test "list formats the returned users" do

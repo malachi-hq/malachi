@@ -82,7 +82,10 @@ defmodule Malachi.Console.ApiAccessTest do
     assert [lockout] = Enum.filter(body["lockouts"], &(&1["username"] == username))
     assert %{"ip" => "10.1.2.3", "attempts" => attempts, "remaining_ms" => remaining} = lockout
     assert attempts >= 1 and remaining > 0
-    assert {:ok, _until, 0} = DateTime.from_iso8601(lockout["locked_until"])
+    assert {:ok, until, 0} = DateTime.from_iso8601(lockout["locked_until"])
+    assert {:ok, since, 0} = DateTime.from_iso8601(lockout["locked_at"])
+    assert DateTime.compare(since, until) == :lt
+    assert_in_delta DateTime.to_unix(since), System.system_time(:second), 10
 
     # a second lockout pages after the first by token
     other = username <> "_b"
@@ -188,11 +191,13 @@ defmodule Malachi.Console.ApiAccessTest do
       username: "u",
       ip: {10, 0, 0, 1},
       attempt_count: 5,
+      locked_at: nil,
       locked_until: 1_791_720_000_000,
       time_remaining_ms: 10
     }
 
-    assert %{"ip" => "10.0.0.1", "locked_until" => "2026-10-11T12:00:00.000Z"} = AccessView.render_lockout(lockout)
+    assert %{"ip" => "10.0.0.1", "locked_at" => nil, "locked_until" => "2026-10-11T12:00:00.000Z"} =
+             AccessView.render_lockout(lockout)
   end
 
   test "an admin's API token is read-only, and neither listing is open to it", _ctx do

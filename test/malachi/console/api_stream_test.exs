@@ -6,6 +6,7 @@ defmodule Malachi.Console.ApiStreamTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Auth
+  alias Malachi.Auth.SessionManager
   alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Stream, as: ConsoleStream
@@ -271,10 +272,10 @@ defmodule Malachi.Console.ApiStreamTest do
     wait_until(fn -> :sys.get_state(ctx.hub).subscribers == %{} end)
   end
 
-  describe "opened with an API token" do
+  describe "access checked while it runs" do
     setup do
-      Application.put_env(:malachi, :api_token_recheck_ms, 100)
-      on_exit(fn -> Application.delete_env(:malachi, :api_token_recheck_ms) end)
+      Application.put_env(:malachi, :stream_recheck_ms, 100)
+      on_exit(fn -> Application.delete_env(:malachi, :stream_recheck_ms) end)
       %{secret: AccessHelper.api_token!("stream_viewer", "stream")}
     end
 
@@ -340,7 +341,7 @@ defmodule Malachi.Console.ApiStreamTest do
     # connection process would throw it away unread.
     test "it takes the events still queued for it along when it ends", ctx do
       # The task below has until the first check to catch the stream, which a loaded machine can take a while to do.
-      Application.put_env(:malachi, :api_token_recheck_ms, 1_000)
+      Application.put_env(:malachi, :stream_recheck_ms, 1_000)
       {:ok, subject} = Access.resolve(ctx.secret, {127, 0, 0, 1}, "")
       :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
       streaming = self()
@@ -357,37 +358,72 @@ defmodule Malachi.Console.ApiStreamTest do
           queued
         end)
 
+      access = StreamAccess.watch(subject, :viewer, %{token: ctx.secret, ip: "127.0.0.1", user_agent: ""})
+
       conn =
-        ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), StreamAccess.watch(subject, :viewer),
-          hub: ctx.hub,
-          heartbeat_ms: 5_000
-        )
+        ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), access, hub: ctx.hub, heartbeat_ms: 5_000)
 
       assert conn.halted
       assert Task.await(queueing) >= 5
       refute_received {:console_stream_event, _event}
     end
 
-    test "a login session's stream is left open", ctx do
+    test "a login session's stream goes on across checks, and ends with the session", ctx do
       stream = open(ctx.token)
       {_retry, stream} = next_block(stream)
       {_snapshot, stream} = next_block(stream)
-      :ok = Auth.set_role("stream_viewer", nil, "test")
-      for _beat <- 1..2, reduce: stream, do: (stream -> stream |> next_block() |> elem(1))
+      stream = Enum.reduce(1..4, stream, fn _check, stream -> stream |> next_block() |> elem(1) end)
+
+      :ok = Auth.logout(ctx.token)
+      assert ended?(stream)
       :gen_tcp.close(stream.socket)
     end
 
-    test "the dashboard's /stream ends the same way, and not for a session", ctx do
+    test "a login session's stream ends when its user loses the role", ctx do
+      stream = open(ctx.token)
+      :ok = Auth.set_role("stream_viewer", nil, "test")
+      assert ended?(stream)
+      :gen_tcp.close(stream.socket)
+    end
+
+    test "with authentication disabled a stream on either endpoint has nothing that can end it", ctx do
+      prior = Application.fetch_env(:malachi, :dashboard_auth_enabled)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, value} -> Application.put_env(:malachi, :dashboard_auth_enabled, value)
+          :error -> Application.delete_env(:malachi, :dashboard_auth_enabled)
+        end
+
+        Application.delete_env(:malachi, :dashboard_update_interval_ms)
+      end)
+
+      Application.put_env(:malachi, :dashboard_auth_enabled, false)
+      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
+
+      {:ok, dashboard} = DashboardHelper.connect()
+      :ok = :gen_tcp.send(dashboard, HttpClient.encode("GET", "/stream", []))
+      assert_open_for(dashboard, 500)
+      :gen_tcp.close(dashboard)
+
+      console = open(nil)
+      assert console.status == 200
+      {_retry, console} = next_block(console)
+      {_snapshot, console} = next_block(console)
+      # An event past several checks' time still arrives.
+      Process.sleep(300)
+      next!(ctx, 1)
+      {_event, console} = next_block(console)
+      :gen_tcp.close(console.socket)
+    end
+
+    test "the dashboard's /stream ends the same way, for a token and for a session", ctx do
       Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
       on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
 
       [by_token, by_session] =
         for credential <- [ctx.secret, ctx.token] do
-          {:ok, socket} = DashboardHelper.connect()
-          auth = [{"Authorization", "Bearer #{credential}"}]
-          :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
-          assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
-          socket
+          dashboard_stream(credential)
         end
 
       # Past several checks it is still open.
@@ -396,7 +432,48 @@ defmodule Malachi.Console.ApiStreamTest do
       :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
       assert {:closed, _rest} = read_to_end(by_token, "")
       assert_open_for(by_session, 300)
-      :gen_tcp.close(by_session)
+
+      :ok = Auth.logout(ctx.token)
+      assert {:closed, _rest} = read_to_end(by_session, "")
+    end
+
+    test "the dashboard's /stream is checked when it is due, however long it waits between events", ctx do
+      Application.put_env(:malachi, :dashboard_update_interval_ms, 60_000)
+      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
+
+      socket = dashboard_stream(ctx.token)
+      :ok = Auth.logout(ctx.token)
+      assert {:closed, _rest} = read_to_end(socket, "")
+    end
+
+    test "a session bound to its User-Agent keeps the dashboard's /stream it opened with it", _ctx do
+      binding = Application.fetch_env(:malachi, :session_ua_binding)
+      Application.put_env(:malachi, :session_ua_binding, true)
+      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
+
+      on_exit(fn ->
+        Application.delete_env(:malachi, :dashboard_update_interval_ms)
+
+        case binding do
+          {:ok, value} -> Application.put_env(:malachi, :session_ua_binding, value)
+          :error -> Application.delete_env(:malachi, :session_ua_binding)
+        end
+      end)
+
+      {:ok, token} = SessionManager.create_session("stream_viewer", [], "127.0.0.1", "browser/1")
+      socket = dashboard_stream(token, [{"User-Agent", "browser/1"}])
+      assert_open_for(socket, 500)
+      :ok = Auth.logout(token)
+      assert {:closed, _rest} = read_to_end(socket, "")
+    end
+
+    defp dashboard_stream(token, headers \\ []) do
+      {:ok, socket} = DashboardHelper.connect()
+      on_exit(fn -> :gen_tcp.close(socket) end)
+      auth = [{"Authorization", "Bearer #{token}"} | headers]
+      :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
+      assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
+      socket
     end
   end
 end

@@ -391,6 +391,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CONSUMER_PASS` | consumer123 | Consumer password |
 | `MALACHI_APP_PASS` | app123 | App password |
 | `MALACHI_SESSION_TIMEOUT_SEC` | 3600 | Session timeout (1h) |
+| `MALACHI_ISOLATED_NODE_CUTOFF_MS` | 0 (off) | After this long without the cluster's majority, a node refuses logins and closes its clients' connections until the majority is back; see [Authentication](docs/guides/authentication.md#a-node-cut-off-from-the-cluster) |
 | `MALACHI_ENABLE_TLS` | false | Enable TLS encryption |
 | `MALACHI_TLS_CERTFILE` | - | TLS certificate file path |
 | `MALACHI_TLS_KEYFILE` | - | TLS private key file path |
@@ -783,7 +784,7 @@ All events are logged in JSON format with full context:
 - **Sessions**: `session_created`, `session_revoked`, `session_expired`, `session_hijack_attempt`
 - **API tokens**: `api_token_created`, `api_token_revoked`
 - **Dashboard**: `dashboard_access`, `dashboard_login_success`, `dashboard_auth_failure`, `dashboard_api_rate_limited`
-- **Administrative**: `account_unlocked`, `config_validation_failed`
+- **Administrative**: `account_unlocked`, `user_removed`, `config_validation_failed` (an unlock or a session revocation made by an operator is recorded under the operator, with the account in `metadata.target`)
 
 ### Example Audit Log Entry
 

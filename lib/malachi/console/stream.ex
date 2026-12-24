@@ -17,8 +17,8 @@ defmodule Malachi.Console.Stream do
   `Malachi.Console.Api`), because the client reads the stream through `fetch` and can re-authenticate on
   it. Once the 200 is sent, an error is an `error` event on the stream.
 
-  The stream is authorized when it opens, as `Malachi.Console.Access` describes; one opened with an API
-  token is checked again while it runs, and ends once the token no longer admits it
+  The stream is authorized when it opens, as `Malachi.Console.Access` describes, and checked again while it
+  runs: it ends once the session or API token that opened it no longer admits it
   (`Malachi.Console.StreamAccess`). A subscriber that
   falls behind (its mailbox holds more than 100 events) drops what is queued and resubscribes from the
   last event it wrote, which replays from the ring, so a slow client costs itself and nobody else; an

@@ -131,6 +131,19 @@ defmodule Malachi.Auth.UserServer do
     end
   end
 
+  @doc "When each of `usernames` was created, from the local replica. One that is not a user is left out."
+  @spec created_at(server_id(), [UserRegistry.username()]) ::
+          {:ok, %{UserRegistry.username() => integer()}} | {:error, term()}
+  def created_at(server_id, usernames), do: local_query(server_id, &UserRegistry.created_at(&1, usernames))
+
+  @doc """
+  Whether the majority of the members answers within `timeout` ms: a linearizable read, which a leader left with a
+  minority cannot serve, of a function every node has and that copies nothing.
+  """
+  @spec majority_reached?(server_id(), pos_integer()) :: boolean()
+  def majority_reached?(server_id, timeout),
+    do: match?({:ok, true}, RaCluster.project(server_id, {:erlang, :is_map, []}, timeout))
+
   @doc "Reads the API token stored under `hash`, with its owner's principal, from the local replica."
   @spec get_api_token(server_id(), ApiToken.hash()) ::
           {:ok, {UserRegistry.api_token(), UserRegistry.principal()}} | {:error, term()}

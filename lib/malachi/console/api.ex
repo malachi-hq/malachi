@@ -15,7 +15,8 @@ defmodule Malachi.Console.Api do
   declared once in `Malachi.Console.Access.mutations/0` and served by `Malachi.Console.Mutation`, which
   holds their contract: the dry run, the compare and set on `expected`, the audit entry and the guards. The
   storage policies are the first (`Malachi.Console.Mutations.DefinePolicy`, `DeletePolicy`,
-  `BindTopicPolicy`).
+  `BindTopicPolicy`); at `:admin`, `RevokeSession`, `RevokeUserSessions` and `ClearLockout` act on what
+  `GET /api/v1/sessions` and `GET /api/v1/lockouts` list.
 
   ## `GET /api/v1/me`
 
@@ -147,7 +148,7 @@ defmodule Malachi.Console.Api do
   ## `GET /api/v1/lockouts`
 
   The accounts locked out across the cluster, at the `admin` role: user, address, failed attempts, when the
-  lock ends and how long remains, from this node's replica of the lockout store, sampled. A store that
+  lock began (`locked_at`, `null` once that is no longer known) and ends, and how long remains, from this node's replica of the lockout store, sampled. A store that
   could not be read is a 503, never an empty list.
 
   ## `GET /api/v1/ranges/blocked`
@@ -536,7 +537,13 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["stream"], subject) do
-    access = StreamAccess.watch(subject, Access.required_role(conn.method, conn.request_path))
+    access =
+      StreamAccess.watch(
+        subject,
+        Access.required_role(conn.method, conn.request_path),
+        conn.private.malachi_console_origin
+      )
+
     Malachi.Console.Stream.serve(conn, access, stream_opts())
   end
 
