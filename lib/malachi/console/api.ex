@@ -536,7 +536,13 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["stream"], subject) do
-    access = StreamAccess.watch(subject, Access.required_role(conn.method, conn.request_path))
+    access =
+      StreamAccess.watch(
+        subject,
+        Access.required_role(conn.method, conn.request_path),
+        conn.private.malachi_console_origin
+      )
+
     Malachi.Console.Stream.serve(conn, access, stream_opts())
   end
 

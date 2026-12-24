@@ -34,6 +34,7 @@ defmodule Malachi.Auth.SessionManager do
   Sessions created from IPs in these ranges will have IP binding disabled.
   """
   require Logger
+  alias Malachi.ConnectionRegistry
   alias Malachi.I18n
   alias Malachi.IPAddress
 
@@ -328,6 +329,104 @@ defmodule Malachi.Auth.SessionManager do
     for {token, session_data} <- active_sessions(:all, now) do
       session_data |> describe(now) |> Map.put(:session, identify.(token))
     end
+  end
+
+  @typedoc "What identifies a session to an operator: whose it is and when it was created."
+  @type identity :: %{username: String.t(), created_at: integer()}
+
+  @doc """
+  The session of this node that `identify` names `name`, or `nil`: a live one, or one that is gone (logged out or
+  expired) while a wire connection it opened still works.
+  """
+  @spec find_identified((String.t() -> String.t()), String.t()) :: identity() | nil
+  def find_identified(identify, name) when is_function(identify, 1), do: identify |> find_live(name) |> identity(name)
+
+  defp identity({_token, session}, _name), do: Map.take(session, [:username, :created_at])
+
+  defp identity(nil, name) do
+    case ConnectionRegistry.sessions_of({:session, name}) do
+      [link | _same_session] -> Map.take(link, [:username, :created_at])
+      [] -> nil
+    end
+  end
+
+  @doc """
+  The sessions `username` has on this node, oldest first, each `%{session: name, created_at: seconds}` with
+  `name` from `identify`: the live ones, and those gone while a wire connection they opened still works.
+  """
+  @spec user_sessions((String.t() -> String.t()), String.t()) :: [%{session: String.t(), created_at: integer()}]
+  def user_sessions(identify, username) when is_function(identify, 1) do
+    live =
+      for {token, session} <- active_sessions(username, System.system_time(:second)),
+          do: %{session: identify.(token), created_at: session.created_at}
+
+    connected =
+      for link <- ConnectionRegistry.sessions_of({:user, username}), do: Map.take(link, [:session, :created_at])
+
+    (live ++ connected) |> Enum.uniq_by(& &1.session) |> Enum.sort_by(&{&1.created_at, &1.session})
+  end
+
+  @doc """
+  Revokes the session of this node that `identify` names `name`, if it is still the one `expected` describes, and
+  ends the wire connections it opened. Returns how many connections that was, or `{:error, :session_changed}`
+  when there is no such session any more. Audits nothing: the caller knows who asked.
+  """
+  @spec revoke_identified((String.t() -> String.t()), String.t(), identity()) ::
+          {:ok, %{connections_closed: non_neg_integer()}} | {:error, :session_changed}
+  def revoke_identified(identify, name, expected) when is_function(identify, 1) do
+    live = find_live(identify, name)
+
+    if identity(live, name) == expected do
+      taken = if live, do: :ets.take(@table_sessions, elem(live, 0)), else: []
+      # After the row is gone, so no login can validate against it once its connections were looked up.
+      closed = ConnectionRegistry.close({:session, name})
+      if taken == [] and closed == 0, do: {:error, :session_changed}, else: {:ok, %{connections_closed: closed}}
+    else
+      {:error, :session_changed}
+    end
+  end
+
+  @doc """
+  Revokes every session `username` has on this node and ends every wire connection they opened, those whose
+  session was already gone included. `sessions_revoked` counts the sessions that were live. Audits nothing:
+  the caller knows who asked.
+  """
+  @spec revoke_user_sessions(String.t()) :: %{
+          sessions_revoked: non_neg_integer(),
+          connections_closed: non_neg_integer()
+        }
+  def revoke_user_sessions(username) do
+    now = System.system_time(:second)
+    tokens = :ets.select(@table_sessions, [{{:"$1", %{username: :"$2"}}, [{:==, :"$2", username}], [:"$1"]}])
+    revoked = for token <- tokens, {_token, session} <- :ets.take(@table_sessions, token), do: session
+
+    %{
+      sessions_revoked: Enum.count(revoked, &(&1.expires_at > now)),
+      connections_closed: ConnectionRegistry.close({:user, username})
+    }
+  end
+
+  @scan_batch 500
+
+  # The table is keyed by the token, which nobody but its holder has, so finding a session by its name means
+  # naming each. Expired ones are left out inside ETS, and the rest are copied a batch at a time. The table is
+  # fixed for the scan: unfixed, a login that grows it between two batches could make the scan skip a session.
+  defp find_live(identify, name) do
+    live = [{{:"$1", %{expires_at: :"$2"}}, [{:>, :"$2", System.system_time(:second)}], [:"$_"]}]
+    :ets.safe_fixtable(@table_sessions, true)
+
+    try do
+      scan(:ets.select(@table_sessions, live, @scan_batch), identify, name)
+    after
+      :ets.safe_fixtable(@table_sessions, false)
+    end
+  end
+
+  defp scan(:"$end_of_table", _identify, _name), do: nil
+
+  defp scan({rows, continuation}, identify, name) do
+    Enum.find(rows, fn {token, _session} -> identify.(token) == name end) ||
+      scan(:ets.select(continuation), identify, name)
   end
 
   defp active_sessions(username, now) do

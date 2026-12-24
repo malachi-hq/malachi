@@ -17,7 +17,9 @@ defmodule Malachi.TCPAcceptor do
   alias Malachi.Auth.MtlsProvider
   alias Malachi.Auth.OidcConfig
   alias Malachi.Auth.SessionManager
+  alias Malachi.ConnectionRegistry
   alias Malachi.ConnectionStreams
+  alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.IPAddress
   alias Malachi.TCPProtocol
@@ -193,7 +195,7 @@ defmodule Malachi.TCPAcceptor do
     case Malachi.ConnectionLimiter.register_connection(self(), client_ip) do
       :ok ->
         # Register connection for graceful shutdown tracking
-        Malachi.ConnectionRegistry.register(self(), socket, transport, client_ip)
+        ConnectionRegistry.register(self(), socket, transport, client_ip)
 
         try do
           # Create initial state
@@ -216,7 +218,7 @@ defmodule Malachi.TCPAcceptor do
           end
         after
           # Unregister on exit (normal or error)
-          Malachi.ConnectionRegistry.unregister(self())
+          ConnectionRegistry.unregister(self())
           Malachi.ConnectionLimiter.unregister_connection(self())
         end
 
@@ -368,6 +370,8 @@ defmodule Malachi.TCPAcceptor do
   end
 
   defp validate_token_and_respond(token, correlation_id, %{socket: socket, transport: transport} = state, client_ip) do
+    link_session(token, client_ip)
+
     case Malachi.Auth.validate_token(token, client_ip) do
       {:ok, session} ->
         transport.send(socket, Wire.encode_ok(correlation_id, Wire.encode_auth_resp(token)))
@@ -375,6 +379,14 @@ defmodule Malachi.TCPAcceptor do
 
       {:error, _} ->
         {:error, :invalid_token}
+    end
+  end
+
+  # Links this connection to its session, so revoking the session ends the connection. Before the validation
+  # above, never after: a revocation that lands in between then fails the login or finds the link.
+  defp link_session(token, client_ip) do
+    with {:valid, session} <- SessionManager.classify_session(token, client_ip) do
+      ConnectionRegistry.authenticated(self(), session.username, Access.session_digest(token), session.created_at)
     end
   end
 

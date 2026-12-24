@@ -766,8 +766,12 @@ defmodule Malachi.Dashboard do
   defp handle_route(socket, %{method: :GET, path: "/topic"} = request, _headers, _client_ip, _session),
     do: serve_topic_detail(socket, request.query)
 
-  defp handle_route(socket, %{method: :GET, path: "/stream"}, headers, _client_ip, subject),
-    do: serve_sse(socket, extract_origin(headers), StreamAccess.watch(subject, Access.required_role(:GET, "/stream")))
+  defp handle_route(socket, %{method: :GET, path: "/stream"}, headers, client_ip, subject) do
+    token = Access.token(Map.get(headers, "authorization"), Map.get(headers, "cookie"))
+    origin = %{token: token, ip: client_ip, user_agent: extract_user_agent(headers)}
+    access = StreamAccess.watch(subject, Access.required_role(:GET, "/stream"), origin)
+    serve_sse(socket, extract_origin(headers), access)
+  end
 
   defp handle_route(socket, %{method: :GET, path: "/rate_limits"}, _headers, _client_ip, _session),
     do: serve_rate_limits(socket)

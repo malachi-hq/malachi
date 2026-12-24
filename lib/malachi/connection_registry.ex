@@ -1,13 +1,25 @@
 defmodule Malachi.ConnectionRegistry do
   @moduledoc """
-  Tracks active client connections for graceful shutdown.
+  Tracks active client connections, for graceful shutdown and for ending the ones a revoked session opened.
   Uses ETS for fast concurrent access.
+
+  A connection that authenticated is linked here to its session: the username, the session's digest (never
+  its token) and when the session was created. The link is kept apart from the session itself because it has
+  to outlive it: a logout or an expiry removes the session while the connection, which validated once, works
+  on. `sessions_of/1` and `close/1` find such a connection all the same. The links live as long as this
+  process: after a restart of the registry, connections opened before it are no longer known.
   """
   use GenServer
   require Logger
   alias Malachi.I18n
 
   @table :malachi_connections
+  @links :malachi_connection_sessions
+
+  @typedoc "Which connections: those of one session, by its digest, or all of one user's."
+  @type owner :: {:session, String.t()} | {:user, String.t()}
+
+  @type link :: %{pid: pid(), username: String.t(), session: String.t(), created_at: integer()}
 
   @doc "Starts the registry: a named, ETS-backed `GenServer` (started once for the node)."
   def start_link(_opts) do
@@ -36,8 +48,47 @@ defmodule Malachi.ConnectionRegistry do
   """
   def unregister(pid) do
     :ets.delete(@table, pid)
+    :ets.delete(@links, pid)
     :ok
   end
+
+  @doc """
+  Links the calling connection to the session it is authenticating with. Called **before** the session is
+  validated: a revocation that runs in between either makes the validation fail or finds the link.
+  """
+  @spec authenticated(pid(), String.t(), String.t(), integer()) :: :ok
+  def authenticated(pid, username, session, created_at) do
+    :ets.insert(@links, {pid, username, session, created_at})
+    :ok
+  end
+
+  @doc "The authenticated connections of `owner`."
+  @spec sessions_of(owner()) :: [link()]
+  def sessions_of(owner) do
+    for {pid, username, session, created_at} <- :ets.match_object(@links, link_pattern(owner)) do
+      %{pid: pid, username: username, session: session, created_at: created_at}
+    end
+  end
+
+  @doc """
+  Ends the authenticated connections of `owner`, returning how many. The connection process is stopped, which
+  closes its socket; the client reads a closed connection, as it does when the node shuts down.
+  """
+  @spec close(owner()) :: non_neg_integer()
+  def close(owner) do
+    links = sessions_of(owner)
+
+    for %{pid: pid} <- links do
+      Process.exit(pid, :shutdown)
+      # not left to the :DOWN, so a read that follows this call does not still see it
+      :ets.delete(@links, pid)
+    end
+
+    length(links)
+  end
+
+  defp link_pattern({:session, session}), do: {:_, :_, session, :_}
+  defp link_pattern({:user, username}), do: {:_, username, :_, :_}
 
   @doc """
   Get count of active connections.
@@ -85,6 +136,7 @@ defmodule Malachi.ConnectionRegistry do
     end
 
     :ets.delete_all_objects(@table)
+    :ets.delete_all_objects(@links)
     :ok
   end
 
@@ -92,13 +144,15 @@ defmodule Malachi.ConnectionRegistry do
 
   @impl true
   def init(_opts) do
-    :ets.new(@table, [
-      :named_table,
-      :public,
-      :set,
-      read_concurrency: true,
-      write_concurrency: true
-    ])
+    for table <- [@table, @links] do
+      :ets.new(table, [
+        :named_table,
+        :public,
+        :set,
+        read_concurrency: true,
+        write_concurrency: true
+      ])
+    end
 
     {:ok, %{}}
   end
