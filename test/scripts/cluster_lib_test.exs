@@ -66,6 +66,14 @@ defmodule ClusterLibTest do
              ]
     end
 
+    test "cluster_enable_flag accepts the rollback floor batch_format ends at, the one Malachi.Flags states", ctx do
+      assert {output, 0} = run(ctx, "cluster_enable_flag box batch_format; echo \"status=$?\"")
+      assert output =~ "status=0"
+      assert [call] = docker_calls(ctx)
+      floor = Malachi.Storage.FormatMarker.first_release(3)
+      assert call =~ "malachi.flag enable batch_format --accept-floor #{floor} --node malachi@malachi1"
+    end
+
     test "cluster_enable_flag prints why the flag was refused", ctx do
       script = "out=$(cluster_enable_flag box a_flag); echo \"status=$? out=[$out]\""
       assert {output, 0} = run(ctx, script, [{"STUB_FLAG", "refused"}])
@@ -238,7 +246,8 @@ defmodule ClusterLibTest do
         case "$*" in
           *"malachi.flag enable"*)
             [ "${STUB_FLAG:-}" = refused ] && { echo "flag refused: the store did not answer"; exit 1; }
-            echo "cluster flag enabled: a_flag" ;;
+            flag="$*"; flag="${flag#*malachi.flag enable }"
+            echo "cluster flag enabled: ${flag%% *}" ;;
           *"enabled?, [:a_flag]"*)
             [ "$2" = "${STUB_UNSEEN_BY:-}" ] && { echo false; exit 0; }
             if [ -f "$STUB_LOG.$2" ]; then echo true; else touch "$STUB_LOG.$2"; echo false; fi ;;

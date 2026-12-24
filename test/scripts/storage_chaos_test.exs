@@ -83,8 +83,8 @@ defmodule StorageChaosTest do
     end
   end
 
-  describe "verbatim replication" do
-    test "is on in each phase before its checker starts, and the result says so", ctx do
+  describe "storage flags" do
+    test "are on in each phase before its checker starts, and the result says so", ctx do
       assert {_output, 0} = run_drill(ctx, [])
       calls = docker_calls(ctx)
       at = fn pattern -> for {call, i} <- Enum.with_index(calls), call =~ pattern, do: i end
@@ -93,14 +93,17 @@ defmodule StorageChaosTest do
       checkers = at.("chaos_checker.exs produce")
 
       assert length(ups) == 3 and length(flags) == 3 and length(checkers) == 3
+      batch = at.("malachi.flag enable batch_format --accept-floor 0.30.0 ")
+      assert length(batch) == 3
       for {up, flag, checker} <- Enum.zip([ups, flags, checkers]), do: assert(up < flag and flag < checker)
-      assert %{"details" => %{"verbatim_replication" => true}} = result(ctx)
+      for {up, flag, checker} <- Enum.zip([ups, batch, checkers]), do: assert(up < flag and flag < checker)
+      assert %{"details" => %{"verbatim_replication" => true, "batch_format" => true}} = result(ctx)
     end
 
-    test "stays off with VERBATIM_REPLICATION=0, and the result says so", ctx do
-      assert {_output, 0} = run_drill(ctx, [{"VERBATIM_REPLICATION", "0"}])
+    test "stay off with both knobs at 0, and the result says so", ctx do
+      assert {_output, 0} = run_drill(ctx, [{"VERBATIM_REPLICATION", "0"}, {"BATCH_FORMAT", "0"}])
       refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
-      assert %{"details" => %{"verbatim_replication" => false}} = result(ctx)
+      assert %{"details" => %{"verbatim_replication" => false, "batch_format" => false}} = result(ctx)
     end
 
     test "a refused flag ends the run before any traffic", ctx do
@@ -109,10 +112,11 @@ defmodule StorageChaosTest do
       refute Enum.any?(docker_calls(ctx), &(&1 =~ "chaos_checker.exs produce"))
     end
 
-    # The flag cannot be switched off, so both shapes stay in use: the scheduled run keeps the older one certified.
-    test "the workflow leaves it off on its schedule only" do
+    # Neither flag is switched off again, so both shapes stay in use: the scheduled run keeps the older one certified.
+    test "the workflow leaves them off on its schedule only" do
       workflow = File.read!(Path.expand("../../.github/workflows/storage-chaos.yml", __DIR__))
       assert workflow =~ "VERBATIM_REPLICATION: ${{ github.event_name == 'schedule' && '0' || '1' }}"
+      assert workflow =~ "BATCH_FORMAT: ${{ github.event_name == 'schedule' && '0' || '1' }}"
     end
   end
 
@@ -459,6 +463,8 @@ defmodule StorageChaosTest do
       # Nothing from the environment running the tests may leak into the drill.
       {"STORAGE_CHAOS_NEGATIVE_CONTROL", nil},
       {"CHAOS_KEEP_EVIDENCE", nil},
+      {"VERBATIM_REPLICATION", nil},
+      {"BATCH_FORMAT", nil},
       {"CHECKER_WINDOW_S", nil},
       {"FULL_WINDOW_S", nil},
       {"MALACHI_SEGMENT_PREALLOC_BYTES", nil}
@@ -533,10 +539,15 @@ defmodule StorageChaosTest do
           *"malachi.flag enable verbatim_replication"*)
             if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
             echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
-          *"ClusterFlagsCache, :enabled?, [:verbatim_replication]"*)
+          *"malachi.flag enable batch_format"*)
+            # Without the acceptance the task prints what it ends and changes nothing.
+            [[ "$*" == *"--accept-floor 0.30.0 "* ]] || { echo "batch_format is off; nothing was done."; exit 0; }
+            echo "cluster flag enabled: batch_format"; exit 0 ;;
+          *"ClusterFlagsCache, :enabled?, ["*)
             [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
-            # Each node learns of it on its own refresh: the first answer is still no.
-            if [ -f "$STUB_LOG.seen.$2" ]; then echo true; else touch "$STUB_LOG.seen.$2"; echo false; fi ;;
+            # Each node learns of a flag on its own refresh: the first answer is still no.
+            seen="$*"; seen="${seen##*:enabled?, [:}"; seen="$STUB_LOG.seen.$2.${seen%%]*}"
+            if [ -f "$seen" ]; then echo true; else touch "$seen"; echo false; fi ;;
           *"ls /data/malachi_log/"*".log"*)
             looks=$(( $(cat "$STUB_LOG.copy" 2>/dev/null || echo 0) + 1 ))
             echo "$looks" > "$STUB_LOG.copy"

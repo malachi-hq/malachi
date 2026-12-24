@@ -63,7 +63,8 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
     fail() { echo "FAIL: $1"; FAILED=1; }
     FAILED=0
     eval "$(sed -n '/^ORPHANED_FENCE=/p; /^SEAL_RECORD_FAILED=/p; /^SEGMENT_ID=/p' "$LIB")"
-    eval "$(sed -n '/^built_from_tree() {/,/^}/p; /^check_no_orphaned_fence() {/,/^}/p' "$DRILL")"
+    eval "$(sed -n '/^built_from_tree() {/,/^}/p' "$DRILL")"
+    eval "$(sed -n '/^check_no_orphaned_fence() {/,/^}/p' "$UPGRADE_LIB")"
     OLD_IMAGE=repo-upgrade:old
     DATA_IMAGE="${DATA_IMAGE:-}"
     OLD_FROM_TREE="${OLD_FROM_TREE:-}"
@@ -74,6 +75,7 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
     base = [
       {"LIB", Path.join(scripts_dir(), "chaos_lib.sh")},
       {"DRILL", Path.join(scripts_dir(), "docker-upgrade-chaos.sh")},
+      {"UPGRADE_LIB", Path.join(scripts_dir(), "upgrade_lib.sh")},
       {"WORK", work},
       {"OLD_FROM_TREE", nil},
       {"DATA_IMAGE", nil}

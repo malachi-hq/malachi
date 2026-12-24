@@ -60,8 +60,9 @@
 #      pinned where it is decided, in test/malachi/storage/elixir_store_test.exs. Run with
 #      STORAGE_CHAOS_NEGATIVE_CONTROL=1 to prove this invariant still fails on a diverged copy.
 #
-# Both phases run with verbatim replication on, so the repairs above copy frames; VERBATIM_REPLICATION=0 leaves
-# it off, and they copy records. Invariant 4 compares records either way: it does not show that bytes match.
+# Every phase runs with batch segments and verbatim replication, so the repairs above copy frames;
+# VERBATIM_REPLICATION=0 with BATCH_FORMAT=0 leaves both flags off, and they copy records. Invariant 4 compares
+# records either way: it does not show that bytes match.
 #
 # Usage: scripts/docker-storage-chaos.sh
 set -uo pipefail
@@ -92,6 +93,7 @@ export MALACHI_SCRUB_INTERVAL_MS="${MALACHI_SCRUB_INTERVAL_MS:-2000}"
 export MALACHI_SCRUB_SEGMENTS_PER_TICK="${MALACHI_SCRUB_SEGMENTS_PER_TICK:-200}"
 CHECKER_WINDOW_S="${CHECKER_WINDOW_S:-150}"
 CHAOS_TOPIC=chaos_acked
+export BATCH_FORMAT="${BATCH_FORMAT:-1}"
 source "$(dirname "$0")/chaos_lib.sh"
 # Phase 2 adds its own compose file; phase 3 goes back to the cluster without it.
 BASE_COMPOSE="$COMPOSE"
@@ -289,7 +291,7 @@ keep_copies_evidence() {
 
 build_images
 start_cluster
-enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
+enable_storage_flags || abort_run "$FLAG_PROBLEM"
 start_checker "$CHECKER_WINDOW_S" phase1
 sleep 25
 
@@ -439,7 +441,7 @@ COMPOSE="$COMPOSE -f docker-compose.storage-full.yml"
 say "phase 2: a fresh cluster whose $FULL_NODE has a small log volume"
 rm -f "$WORK/acked.log"
 start_cluster
-enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
+enable_storage_flags || abort_run "$FLAG_PROBLEM"
 start_checker "$FULL_WINDOW_S" phase2
 sleep 25
 
@@ -539,7 +541,7 @@ export MALACHI_LOG_ROLL_MAX_BYTES="${ROT_ROLL_MAX_BYTES:-1048576}"
 ROT_WINDOW_S="${ROT_WINDOW_S:-150}"
 rm -f "$WORK/acked.log" "$WORK/rot-before.txt" "$WORK/rot-lost.txt"
 start_cluster
-enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
+enable_storage_flags || abort_run "$FLAG_PROBLEM"
 start_checker "$ROT_WINDOW_S" phase3
 sleep 25
 

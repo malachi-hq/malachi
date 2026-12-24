@@ -137,7 +137,7 @@ defmodule UpgradeChaos.PassingRunTest do
     # traffic runs, before node 3 stops for the refused rollback and has writes to catch up on.
     test "switches verbatim replication on once, after the last roll and before the refused rollback", ctx do
       assert {output, 0} = run_drill(ctx)
-      assert output =~ "verbatim replication is on, and every node sees it"
+      assert output =~ "verbatim_replication is on, and every node sees it"
       calls = docker_calls(ctx)
       at = fn pattern -> for {call, i} <- Enum.with_index(calls), call =~ pattern, do: i end
 

@@ -27,7 +27,7 @@ defmodule UpgradeChaos.CrashFilterTest do
       """
 
       System.cmd("bash", ["-c", script],
-        env: [{"DRILL", Path.join(scripts_dir(), "docker-upgrade-chaos.sh")}, {"LOG", log}],
+        env: [{"DRILL", Path.join(scripts_dir(), "upgrade_lib.sh")}, {"LOG", log}],
         stderr_to_stdout: true
       )
     end
@@ -108,7 +108,7 @@ defmodule UpgradeChaos.CrashFilterTest do
 
     # The list is the drill's own, so these edit the copy of the drill this test runs.
     defp known_crashes!(ctx, entry) do
-      drill = Path.join([ctx.root, "scripts", "docker-upgrade-chaos.sh"])
+      drill = Path.join([ctx.root, "scripts", "upgrade_lib.sh"])
       text = File.read!(drill)
       [known] = Regex.run(~r/^  'GenServer.*:metadata'$/m, text)
       File.write!(drill, String.replace(text, known, "  " <> entry))

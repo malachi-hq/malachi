@@ -24,7 +24,15 @@ on:
   pull_request:
   push:
     branches: [main]
+  # By hand it measures and publishes nothing. `batch_format` runs the node-fault certification alone, over batch
+  # segments: what is published, and what a pull request reports, is the record format a cluster starts with.
   workflow_dispatch:
+    inputs:
+      batch_format:
+        description: Run only the node-fault certification, with the batch_format cluster flag on
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -32,8 +40,8 @@ permissions:
 jobs:
   loadtest:
     name: Load test (${{ matrix.generator }})
-    # Not the release App's own pushes: see the header.
-    if: github.event_name != 'push' || github.actor != 'malachi-release[bot]'
+    # Not the release App's own pushes: see the header. Nor a run that certifies batch segments alone.
+    if: (github.event_name != 'push' || github.actor != 'malachi-release[bot]') && !inputs.batch_format
     runs-on: ubuntu-latest
     # The sweep takes about 16 minutes per generator (five batch sizes, 25 points, one A-A repeat;
     # measured at 14m54s and 15m11s). A run twice that long is stuck rather than slow, and should fail
@@ -175,6 +183,7 @@ jobs:
           LT_CPUSET: '0'
           CHECKER_WINDOW_S: '90'
           CHAOS_COMMAND: scripts/docker-chaos-test.sh
+          BATCH_FORMAT: ${{ inputs.batch_format && '1' || '0' }}
         run: |
           set -uo pipefail
           mkdir -p "$RUNNER_TEMP/results"
