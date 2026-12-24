@@ -1381,8 +1381,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   # format, so the follower creates the segment with the frames the control plane registered. A batch segment
   # needs its vnode at machine version 10 (`Malachi.Metadata`), which every member OF THAT VNODE must support.
   # That is not every broker: a segment's replicas are placed over all of them, so a broker on an older release
-  # outside the vnode can be one, and it would drop this push. Nothing here prevents that, so
-  # `MALACHI_SEGMENT_FORMAT=batch` must be set only on a cluster whose every node runs a release that has it.
+  # outside the vnode can be one, and it would drop this push. What prevents it is the gate of the `batch_format`
+  # flag, which every configured node has to pass before a batch segment is ever registered.
   def handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source}, state),
     do: handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source, :record}, state)
 

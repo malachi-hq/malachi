@@ -1,6 +1,6 @@
 # Running the chaos drills
 
-Five harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
+Six harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
 runs, and certify that a set of invariants held. They are the repo's version of NorthGuard's
 certification pipeline: not tests of code paths, but proof that the system as deployed survives the
 things that actually happen to it.
@@ -59,10 +59,18 @@ chaos ends: errors *during* an event are expected, errors after it are not.
 `CHECKER_WINDOW_S` (default 150) sets how long the durability checker runs, and so roughly how long
 the drill takes.
 
-This drill and the storage drill run with the `verbatim_replication` cluster flag on: they switch it on once the
-cluster is up and start no traffic until all three nodes see it. `VERBATIM_REPLICATION=0` leaves it off, and the
-result says which one ran (`details.verbatim_replication`). Both shapes stay in use, so CI runs both: the storage
-drill leaves the flag off on its weekly schedule and switches it on everywhere else.
+This drill, the storage drill and the config drill can run with either storage flag on or off. They switch the flags on
+once the cluster is up, start no traffic until all three nodes see them, and the result says which ran
+(`details.verbatim_replication`, `details.batch_format`).
+
+| Drill | `VERBATIM_REPLICATION` | `BATCH_FORMAT` |
+|---|---|---|
+| node faults | 1 | 0, what a cluster writes until an operator switches the format on |
+| storage corruption | 1, and 0 on the weekly run | 1, and 0 on the weekly run |
+| config deployment | 1 | 1 |
+
+Both shapes stay in use, so CI runs both. The Publish results workflow has a `batch_format` input that runs the node
+drill with batches; that run skips the load tests.
 
 ## Storage corruption
 
@@ -172,6 +180,28 @@ Two events, with the durability checker producing through both:
 This is the drill an in-process test cannot stand in for: it takes away the operating-system
 processes and every copy of the ring held in memory. Before the ring was durable, the second event
 came back believing the environment and orphaned the metadata the reshard had moved.
+
+## Batch format activation
+
+```bash
+scripts/docker-format-chaos.sh
+```
+
+What the [operations guide](operations.md#the-batch-storage-format) tells an operator to do, done under load, and the
+rollbacks it says are refused. Four builds take part, each from its own tree: the last release before the flag
+(`READER_REF`, v0.29.3), a release that cannot read a batch segment at all (`BLIND_REF`, v0.25.0), your working tree,
+and your working tree with the upgrade drill's canary applied, which stands for the release after it.
+
+- **activation**: the cluster goes from the reader release to your tree under the release's machine version pin, where
+  the flag must be refused. The pin is removed node by node. Enabling the flag without accepting the floor must change
+  nothing, and with it every data directory must rise to format 3 and new segments must be batches.
+- **the next build, deployed and rolled back**: every node goes to the canary build and back, over batch segments.
+- **refused rollbacks**: node 3 is started on each of the two releases. Each start must exit 78 with the format
+  marker's refusal and leave the data directory byte for byte what it was. The older release is then started on an
+  **empty** volume, which has no marker to refuse it: the cluster flag must.
+
+Every write acknowledged in any phase must be readable at the end, and the swaps are certified as in the upgrade drill
+below. The last refusal covers a node whose disk was replaced, not one that joins under a new name.
 
 ## Rolling upgrade and rollback
 
@@ -287,7 +317,9 @@ CI keeps that file current: the Publish results workflow runs the node-fault dri
 main and commits its record, failures included. The Rolling upgrade certification workflow runs the
 upgrade drill every night and on demand, and publishes the nightly record the same way to
 `benchmark/published/chaos-upgrade.json`, rendered as the
-[Rolling upgrade certification results](../generated/chaos-upgrade-results.md) page. No other drill is
+[Rolling upgrade certification results](../generated/chaos-upgrade-results.md) page. A second job of it runs the batch
+format activation drill and publishes `benchmark/published/chaos-format.json`, rendered as the
+[Batch format activation certification results](../generated/chaos-format-results.md) page. No other drill is
 published. The storage-corruption
 drill also runs in CI (the Storage chaos certification workflow: on demand, weekly, and on pull requests
 that touch storage, replication, repair or the drill). It is not a required check, and it publishes
