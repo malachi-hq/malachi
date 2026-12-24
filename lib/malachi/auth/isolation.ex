@@ -10,7 +10,8 @@ defmodule Malachi.Auth.Isolation do
   With a cutoff of N ms, a node that has not reached the majority of the user store for N ms refuses every login,
   over the wire and over HTTP, answers sessions and API tokens as it does when its replica cannot be read, and closes
   its authenticated wire connections, everyone's, since it cannot tell whose are still good. It admits again as soon
-  as it reaches the majority. The price is that a cluster without a majority serves nobody.
+  as it reaches the majority, which is a moment before its own replica has caught up: until then a login is still
+  checked against what the replica knew. The price is that a cluster without a majority serves nobody.
 
   The question asked is a read only the majority can answer: a leader cut off with a minority still takes itself for
   one, and would answer anything less.

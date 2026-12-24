@@ -3,8 +3,8 @@ defmodule Malachi.ConnectionRegistry do
   Tracks active client connections, for graceful shutdown and for ending the ones a revoked session opened.
   Uses ETS for fast concurrent access.
 
-  A connection that authenticated is linked here to its session: the username, the session's digest (never
-  its token) and when the session was created. The link is kept apart from the session itself because it has
+  A connection that authenticated is linked here to its session: the username and when that user was created,
+  the session's digest (never its token) and when the session was created. The link is kept apart from the session itself because it has
   to outlive it: a logout or an expiry removes the session while the connection, which validated once, works
   on. `sessions_of/1` and `close/2` find such a connection all the same.
 
@@ -21,8 +21,11 @@ defmodule Malachi.ConnectionRegistry do
   # How long a connection that asked for its own end has to send the answer.
   @answer_ms 500
 
-  @typedoc "Which connections: those of one session, by its digest, all of one user's, or all."
-  @type owner :: {:session, String.t()} | {:user, String.t()} | :all
+  @typedoc """
+  Which connections: those of one session, by its digest, all under one username, those one user
+  opened (the username, and when that user was created), or all.
+  """
+  @type owner :: {:session, String.t()} | {:user, String.t()} | {:opener, String.t(), integer() | nil} | :all
 
   @type link :: %{pid: pid(), username: String.t(), session: String.t(), created_at: integer()}
 
@@ -62,23 +65,23 @@ defmodule Malachi.ConnectionRegistry do
   Links the calling connection to the session it is authenticating with. Called **before** the session is
   validated: a revocation that runs in between either makes the validation fail or finds the link.
   """
-  @spec authenticated(pid(), String.t(), String.t(), integer()) :: :ok
-  def authenticated(pid, username, session, created_at) do
-    :ets.insert(@links, {pid, username, session, created_at})
+  @spec authenticated(pid(), {String.t(), integer() | nil}, String.t(), integer()) :: :ok
+  def authenticated(pid, {username, user_created_at}, session, created_at) do
+    :ets.insert(@links, {pid, username, session, created_at, user_created_at})
     :ok
   end
 
   @doc "The authenticated connections of `owner`."
   @spec sessions_of(owner()) :: [link()]
   def sessions_of(owner) do
-    for {pid, username, session, created_at} <- :ets.match_object(@links, link_pattern(owner)) do
+    for {pid, username, session, created_at, _user_created_at} <- :ets.match_object(@links, link_pattern(owner)) do
       %{pid: pid, username: username, session: session, created_at: created_at}
     end
   end
 
-  @doc "The users with an authenticated connection, each once for every connection."
-  @spec usernames() :: [String.t()]
-  def usernames, do: :ets.select(@links, [{{:_, :"$1", :_, :_}, [], [:"$1"]}])
+  @doc "Who opened the authenticated connections (username, and when that user was created), once for each."
+  @spec openers() :: [{String.t(), integer() | nil}]
+  def openers, do: :ets.select(@links, [{{:_, :"$1", :_, :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
 
   @doc """
   Ends the authenticated connections of `owner`, returning how many. The connection process is stopped, which
@@ -86,29 +89,38 @@ defmodule Malachi.ConnectionRegistry do
   queued behind one still running, such as a `commit_offsets` or a `leave_group`, was never answered and is not
   run, since the session it came with is over: its records are delivered again, as after a crash.
 
-  `answering` is a connection that asked for this itself. It is counted, and ends half a second later, so the client
-  reads the answer to what it asked.
+  `answering` is a connection that may have asked for this itself. It is counted if it is one of them, but left
+  open to send the answer: whoever answers it ends it with `close_answered/2`.
   """
   @spec close(owner(), pid() | nil) :: non_neg_integer()
   def close(owner, answering \\ nil) do
     links = sessions_of(owner)
 
-    for %{pid: pid} <- links do
-      if pid == answering do
-        Process.send_after(__MODULE__, {:close, pid}, @answer_ms)
-      else
-        Process.exit(pid, :shutdown)
-        # not left to the :DOWN, so a read that follows this call does not still see it
-        :ets.delete(@links, pid)
-      end
+    for %{pid: pid} <- links, pid != answering do
+      Process.exit(pid, :shutdown)
+      # not left to the :DOWN, so a read that follows this call does not still see it
+      :ets.delete(@links, pid)
     end
 
     length(links)
   end
 
-  defp link_pattern(:all), do: {:_, :_, :_, :_}
-  defp link_pattern({:session, session}), do: {:_, :_, session, :_}
-  defp link_pattern({:user, username}), do: {:_, username, :_, :_}
+  @doc """
+  Ends the connection `close/2` left open to answer, half a second from now: called when the answer is ready, so
+  however long it took, the client has that time to read it. Does nothing to a process that is not one of `owner`'s.
+  """
+  @spec close_answered(owner(), pid()) :: :ok
+  def close_answered(owner, answering) do
+    if Enum.any?(sessions_of(owner), &(&1.pid == answering)),
+      do: Process.send_after(__MODULE__, {:close, answering}, @answer_ms)
+
+    :ok
+  end
+
+  defp link_pattern(:all), do: {:_, :_, :_, :_, :_}
+  defp link_pattern({:session, session}), do: {:_, :_, session, :_, :_}
+  defp link_pattern({:user, username}), do: {:_, username, :_, :_, :_}
+  defp link_pattern({:opener, username, user_created_at}), do: {:_, username, :_, :_, user_created_at}
 
   @doc """
   Get count of active connections.

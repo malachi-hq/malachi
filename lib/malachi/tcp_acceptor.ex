@@ -392,22 +392,23 @@ defmodule Malachi.TCPAcceptor do
   # above, never after: a revocation that lands in between then fails the login or finds the link.
   defp link_session(token, client_ip) do
     with {:valid, session} <- SessionManager.classify_session(token, client_ip) do
-      ConnectionRegistry.authenticated(self(), session.username, Access.session_digest(token), session.created_at)
+      opener = {session.username, session.user_created_at}
+      ConnectionRegistry.authenticated(self(), opener, Access.session_digest(token), session.created_at)
     end
   end
 
   # mTLS-identity auth: authenticate the client from the certificate it presented at the TLS handshake
   # instead of a password. Gated so an unverified certificate can never authenticate (see `ensure_mtls_allowed/0`).
-  # On success the session is minted exactly like the password path (SessionManager.create_session). Failed
+  # On success the session is minted exactly like the password path (`Malachi.Auth.open_session/2`). Failed
   # attempts are not fed to the lockout manager (there is no password to brute-force); the rate limit still
   # applies for DoS protection.
   defp authenticate_mtls(correlation_id, %{socket: socket, transport: transport, client_ip: client_ip} = state) do
     with :ok <- ensure_mtls_allowed(),
          :ok <- check_auth_rate_limit(client_ip),
          {:ok, der} <- peer_certificate(transport, socket),
-         {:ok, %{username: username, permissions: permissions}} <-
-           MtlsProvider.authenticate(der, %{policy: mtls_identity_policy()}) do
-      {:ok, token} = SessionManager.create_session(username, permissions, client_ip, "")
+         {:ok, %{username: username}} <-
+           MtlsProvider.authenticate(der, %{policy: mtls_identity_policy()}),
+         {:ok, token} <- Malachi.Auth.open_session(username, client_ip) do
       Logger.info(I18n.t(:auth_success, username: username))
 
       Malachi.AuditLog.log_event(
@@ -487,8 +488,8 @@ defmodule Malachi.TCPAcceptor do
     with :ok <- ensure_oidc_allowed(),
          :ok <- check_auth_rate_limit(client_ip),
          {:ok, config} <- OidcConfig.load(),
-         {:ok, %{username: username, permissions: permissions}} <- JwtProvider.authenticate(jwt, config) do
-      {:ok, token} = SessionManager.create_session(username, permissions, client_ip, "")
+         {:ok, %{username: username}} <- JwtProvider.authenticate(jwt, config),
+         {:ok, token} <- Malachi.Auth.open_session(username, client_ip) do
       Logger.info(I18n.t(:auth_success, username: username))
 
       Malachi.AuditLog.log_event(

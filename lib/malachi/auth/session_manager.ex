@@ -52,6 +52,9 @@ defmodule Malachi.Auth.SessionManager do
   - `client_ip` - Client IP address (tuple)
   - `user_agent` - User-Agent string stored on the session (compared on validation when session_ua_binding is on)
 
+  - `user_created_at` - When the user who logged in was created, read before their credentials were checked. It tells
+    them from another user given the same name later (`Malachi.Auth.RemovedUsers`), which ends a session without it
+
   ## Returns
 
   - `{:ok, token}` - Token of the created session
@@ -61,7 +64,7 @@ defmodule Malachi.Auth.SessionManager do
       iex> SessionManager.create_session("admin", [:admin], {192, 168, 1, 1}, "")
       {:ok, "abc123..."}
   """
-  def create_session(username, permissions, client_ip, user_agent \\ "") do
+  def create_session(username, permissions, client_ip, user_agent \\ "", user_created_at \\ nil) do
     token = generate_token()
     now = System.system_time(:second)
     timeout = Application.get_env(:malachi, :session_timeout_seconds, 3600)
@@ -72,6 +75,7 @@ defmodule Malachi.Auth.SessionManager do
 
     session_data = %{
       username: username,
+      user_created_at: user_created_at,
       permissions: permissions,
       ip: client_ip,
       user_agent: user_agent,
@@ -246,11 +250,15 @@ defmodule Malachi.Auth.SessionManager do
     end
   end
 
+  @typedoc "Who opened a session: the username, and when the user who had it then was created."
+  @type opener :: {String.t(), integer() | nil}
+
   @doc "Everyone with something open on this node: a live session, or a wire connection one opened."
-  @spec usernames() :: [String.t()]
-  def usernames do
-    live = [{{:_, %{username: :"$1", expires_at: :"$2"}}, [{:>, :"$2", System.system_time(:second)}], [:"$1"]}]
-    Enum.uniq(:ets.select(@table_sessions, live) ++ ConnectionRegistry.usernames())
+  @spec openers() :: [opener()]
+  def openers do
+    row = {:_, %{username: :"$1", user_created_at: :"$2", expires_at: :"$3"}}
+    live = [{row, [{:>, :"$3", System.system_time(:second)}], [{{:"$1", :"$2"}}]}]
+    Enum.uniq(:ets.select(@table_sessions, live) ++ ConnectionRegistry.openers())
   end
 
   @doc """
@@ -367,14 +375,30 @@ defmodule Malachi.Auth.SessionManager do
           sessions_revoked: non_neg_integer(),
           connections_closed: non_neg_integer()
         }
-  def revoke_user_sessions(username, answering \\ nil) do
+  def revoke_user_sessions(username, answering \\ nil),
+    do: revoke_matching(%{username: username}, {:user, username}, answering)
+
+  @doc "As `revoke_user_sessions/2`, only for what `opener` opened: another user of the same name keeps theirs."
+  @spec revoke_opened_by(opener()) :: %{
+          sessions_revoked: non_neg_integer(),
+          connections_closed: non_neg_integer()
+        }
+  def revoke_opened_by({username, user_created_at}) do
+    revoke_matching(
+      %{username: username, user_created_at: user_created_at},
+      {:opener, username, user_created_at},
+      nil
+    )
+  end
+
+  defp revoke_matching(session, owner, answering) do
     now = System.system_time(:second)
-    tokens = :ets.select(@table_sessions, [{{:"$1", %{username: :"$2"}}, [{:==, :"$2", username}], [:"$1"]}])
+    tokens = :ets.select(@table_sessions, [{{:"$1", session}, [], [:"$1"]}])
     revoked = for token <- tokens, {_token, session} <- :ets.take(@table_sessions, token), do: session
 
     %{
       sessions_revoked: Enum.count(revoked, &(&1.expires_at > now)),
-      connections_closed: ConnectionRegistry.close({:user, username}, answering)
+      connections_closed: ConnectionRegistry.close(owner, answering)
     }
   end
 

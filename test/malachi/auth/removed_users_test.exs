@@ -7,7 +7,9 @@ defmodule Malachi.Auth.RemovedUsersTest do
 
   alias Malachi.AuditLog
   alias Malachi.Auth
+  alias Malachi.Auth.AclStore
   alias Malachi.Auth.RemovedUsers
+  alias Malachi.Auth.SessionManager
   alias Malachi.Auth.UserStore
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.TCPHelper
@@ -34,6 +36,14 @@ defmodule Malachi.Auth.RemovedUsersTest do
 
   defp assert_closed(socket), do: assert({:error, :closed} = :gen_tcp.recv(socket, 0, 2_000))
   defp assert_open(socket), do: assert({:error, :timeout} = :gen_tcp.recv(socket, 0, 100))
+
+  defp traced_calls do
+    receive do
+      {:trace, _pid, :call, call} -> [call | traced_calls()]
+    after
+      200 -> []
+    end
+  end
 
   defp ended(username) do
     _ = :sys.get_state(AuditLog)
@@ -116,19 +126,77 @@ defmodule Malachi.Auth.RemovedUsersTest do
     assert_closed(socket)
   end
 
-  test "a user created again under the name does not inherit what the one before opened", ctx do
+  test "a user created again under the name does not inherit what the one before opened, and keeps their own", ctx do
+    # Neither login was seen by a sweep before, and nobody told this node of the removal.
     {socket, token} = wire!(ctx.username)
-    :ok = RemovedUsers.sweep(ctx.server)
     :ok = UserStore.delete_user(ctx.username)
     :ok = Auth.add_user(ctx.username, @password, [:consume])
+    {again, again_token} = wire!(ctx.username)
 
     :ok = RemovedUsers.sweep(ctx.server)
     assert_closed(socket)
     assert Auth.validate_token(token, @ip) == {:error, :invalid_session}
+    assert_open(again)
+    assert {:ok, _session} = Auth.validate_token(again_token, @ip)
+    assert [%{metadata: %{session_count: 1, connections_closed: 1}}] = ended(ctx.username)
+  end
 
+  test "a login right after the user was removed and created again is kept", ctx do
+    _before = wire!(ctx.username)
+    :ok = RemovedUsers.sweep(ctx.server)
+    :ok = Auth.remove_user(ctx.username)
+    :ok = Auth.add_user(ctx.username, @password, [:consume])
     {again, _token} = wire!(ctx.username)
+
     :ok = RemovedUsers.sweep(ctx.server)
     assert_open(again)
+  end
+
+  test "a login reads who the user is before it checks the credentials, however they were proven", ctx do
+    # The other way round, a user replaced in between would leave a session with the old one's permissions and the
+    # new one's identity, which no sweep would ever end.
+    username = ctx.username
+    reads = [{UserStore, :created_at, 1}, {UserStore, :get_user, 1}]
+    for read <- reads, do: :erlang.trace_pattern(read, true, [])
+    test = self()
+
+    # in a process of its own: none can trace itself
+    login =
+      Task.async(fn ->
+        1 = :erlang.trace(self(), true, [:call, {:tracer, test}])
+        {:ok, _token} = Auth.authenticate(username, @password, @ip)
+        {:ok, _token} = Auth.open_session(username, @ip)
+      end)
+
+    {:ok, _token} = Task.await(login)
+    for read <- reads, do: :erlang.trace_pattern(read, false, [])
+
+    in_order = [{UserStore, :created_at, [[username]]}, {UserStore, :get_user, [username]}]
+    assert traced_calls() == in_order ++ in_order
+  end
+
+  test "an identity proven by a certificate or a token opens the session of who has the name now", ctx do
+    {:ok, token} = Auth.open_session(ctx.username, @ip)
+    assert {:valid, %{permissions: [:admin]}} = SessionManager.classify_session(token, @ip)
+    :ok = RemovedUsers.sweep(ctx.server)
+    assert {:ok, _session} = Auth.validate_token(token, @ip)
+
+    :ok = UserStore.delete_user(ctx.username)
+    assert Auth.open_session(ctx.username, @ip) == {:error, :unknown_identity}
+  end
+
+  test "an administrator who removes themselves reads the answer however long the grants take", ctx do
+    {socket, _token} = wire!(ctx.username)
+    grants = {AclStore.cluster_name(), node()}
+    :ok = :sys.suspend(grants)
+    on_exit(fn -> :sys.resume(grants) end)
+    spawn(fn -> Process.sleep(900) && :sys.resume(grants) end)
+
+    assert {code, <<>>} =
+             TCPHelper.request(socket, Wire.delete_user_key(), 1, Wire.encode_delete_user_req(ctx.username))
+
+    assert code == Wire.ok_code()
+    assert_closed(socket)
   end
 
   test "a store that cannot be read ends nothing", ctx do

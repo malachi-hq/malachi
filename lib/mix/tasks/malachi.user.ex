@@ -32,6 +32,9 @@ defmodule Mix.Tasks.Malachi.User do
     * `--expires`: how long a token created by `token create` lives, in minutes, hours or days (`30m`, `12h`,
       `90d`; at most 3650 days). Without it the token never expires.
 
+  During a rolling upgrade, point `delete` at a node already on this release: one still on the release before
+  refuses it, with an rpc error, and deletes nothing.
+
   A console role is what the dashboard and the console allow; a wire permission is what the binary
   protocol allows, and only the wire `admin` implies a console role. Setting a role on a cluster still
   rolling to the release that introduced roles is refused with what to finish first.

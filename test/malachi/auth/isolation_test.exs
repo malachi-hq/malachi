@@ -7,10 +7,13 @@ defmodule Malachi.Auth.IsolationTest do
 
   import Malachi.Test.PollingHelper, only: [wait_until!: 1]
 
+  alias Malachi.AuditLog
+  alias Malachi.Auth
   alias Malachi.Auth.Isolation
   alias Malachi.Auth.LockoutManager
   alias Malachi.Auth.UserStore
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.BackgroundWrites
   alias Malachi.Test.TCPHelper
 
   setup do
@@ -43,7 +46,8 @@ defmodule Malachi.Auth.IsolationTest do
     assert {:error, :closed} = :gen_tcp.recv(socket, 0, 5_000)
     assert Isolation.isolated?()
     assert {_socket, {:error, "node_isolated"}} = login()
-    assert LockoutManager.locked?("app", "127.0.0.1") == :not_locked
+    BackgroundWrites.await()
+    assert LockoutManager.get_failed_attempts("app", "127.0.0.1") == 0
     for token <- [viewer, api_token], do: assert(topics.(token) == 503)
     assert UserStore.get_user("app") == {:error, :node_isolated}
 
@@ -63,6 +67,44 @@ defmodule Malachi.Auth.IsolationTest do
 
     refute Isolation.isolated?()
     assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 100)
+  end
+
+  test "the cutoff counts from the last time the majority was reached, not from the start", ctx do
+    watcher = watch!(ctx, 1_000)
+    Process.sleep(1_100)
+
+    # reached now, and missed right after: the node has been up for longer than the cutoff, but not cut off for it
+    send(watcher, :look)
+    _ = :sys.get_state(watcher)
+    majority(ctx, false)
+    send(watcher, :look)
+    _ = :sys.get_state(watcher)
+    refute Isolation.isolated?()
+  end
+
+  test "an http login says the node is unavailable, and counts as no failure" do
+    :persistent_term.put({Isolation, :isolated}, true)
+
+    login = fn password ->
+      AccessHelper.call(:dashboard, "POST", "/token", nil, body: %{username: "app", password: password})
+    end
+
+    failures = fn ->
+      _ = :sys.get_state(AuditLog)
+      Enum.count(AuditLog.get_events_by_user("app"), &(&1.event_type in [:auth_failure, :dashboard_auth_failure]))
+    end
+
+    before = failures.()
+
+    for password <- ["app123", "wrong"],
+        do: assert(%{status: 503, json: %{"type" => "errors.auth.unavailable"}} = login.(password))
+
+    assert failures.() == before
+  end
+
+  test "no session opens for an identity proven by a certificate or a token either" do
+    :persistent_term.put({Isolation, :isolated}, true)
+    assert Auth.open_session("app", "127.0.0.1") == {:error, :node_isolated}
   end
 
   test "an isolation outlives a restart of the watch, until the majority is reached", ctx do
@@ -85,6 +127,19 @@ defmodule Malachi.Auth.IsolationTest do
   test "without a cutoff, the default, nothing is watched", _ctx do
     assert Isolation.start_link() == :ignore
     assert Process.whereis(Isolation) == nil
+  end
+
+  test "the application starts the watch, which the setting turns on" do
+    assert List.keymember?(Supervisor.which_children(Malachi.Supervisor), Isolation, 0)
+
+    Application.put_env(:malachi, :isolated_node_cutoff_ms, 60_000)
+    on_exit(fn -> Application.delete_env(:malachi, :isolated_node_cutoff_ms) end)
+    watcher = start_supervised!(Isolation)
+    :persistent_term.put({Isolation, :isolated}, true)
+    send(watcher, :look)
+    _ = :sys.get_state(watcher)
+    # it asked the real store, which has its majority
+    refute Isolation.isolated?()
   end
 
   test "this node's own store answers for its majority" do

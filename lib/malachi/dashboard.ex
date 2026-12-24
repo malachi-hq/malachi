@@ -13,6 +13,7 @@ defmodule Malachi.Dashboard do
   alias Malachi.AuditLog
   alias Malachi.Auth
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.Isolation
   alias Malachi.BrokerServer
   alias Malachi.Cluster.Policy
   alias Malachi.Console.Access
@@ -476,6 +477,13 @@ defmodule Malachi.Dashboard do
   defp login_path(:token), do: "/token"
 
   defp authenticate_login(socket, headers, client_ip, kind, username, password) do
+    # Said as what it is, as on the wire: the password was not looked at, so nothing counts against it or the address.
+    if Isolation.isolated?(),
+      do: send_problem(socket, :principal_unavailable, login_path(kind)),
+      else: check_login(socket, headers, client_ip, kind, username, password)
+  end
+
+  defp check_login(socket, headers, client_ip, kind, username, password) do
     case Access.check_login_bucket(client_ip) do
       :ok ->
         case Auth.authenticate(username, password, client_ip, extract_user_agent(headers)) do

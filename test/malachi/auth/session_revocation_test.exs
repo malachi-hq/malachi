@@ -229,7 +229,7 @@ defmodule Malachi.Auth.SessionRevocationTest do
     digest = digest(token)
 
     assert [
-             {pid, {ConnectionRegistry, :authenticated, [pid, ^username, ^digest, _created_at]}},
+             {pid, {ConnectionRegistry, :authenticated, [pid, {^username, _user_created_at}, ^digest, _created_at]}},
              {pid, {Auth, :validate_token, [^token, _ip]}}
            ] = traced_calls()
   end
@@ -241,7 +241,14 @@ defmodule Malachi.Auth.SessionRevocationTest do
 
     login =
       spawn_monitor(fn ->
-        :ok = ConnectionRegistry.authenticated(self(), session.username, digest(token), session.created_at)
+        :ok =
+          ConnectionRegistry.authenticated(
+            self(),
+            {session.username, session.user_created_at},
+            digest(token),
+            session.created_at
+          )
+
         send(test, :linked)
         Process.sleep(:infinity)
       end)

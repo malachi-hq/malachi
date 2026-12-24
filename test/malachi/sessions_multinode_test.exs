@@ -101,6 +101,8 @@ defmodule Malachi.SessionsMultinodeTest do
     end
 
     defp ended_there(ctx) do
+      # it closes the connection first and records it after
+      :erpc.call(ctx.peer.node, :sys, :get_state, [RemovedUsers])
       :erpc.call(ctx.peer.node, :sys, :get_state, [AuditLog])
 
       :erpc.call(ctx.peer.node, AuditLog, :get_events_by_user, [ctx.name])

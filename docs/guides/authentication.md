@@ -274,11 +274,15 @@ outage of the majority does not disconnect every client.
 MALACHI_ISOLATED_NODE_CUTOFF_MS=30000   stop admitting anyone after 30 s without the majority (default 0, off)
 ```
 
-Set, a node past that time refuses logins (`node_isolated` over the wire), answers HTTP sessions and API tokens with a
-503, ends its event streams and closes every authenticated wire connection, since it cannot tell whose are still
-good. It admits again once it reaches the majority. The price is that a cluster that has lost its majority serves
-nobody, so set it when a removed user keeping access for the length of an outage is worse than the outage. A value
-of a few seconds would also cut clients off during an ordinary leader election: 30000 leaves room for one.
+Set, a node past that time refuses logins (`node_isolated` over the wire), answers HTTP logins, sessions and API tokens
+with a 503, ends its event streams and closes every authenticated wire connection, since it cannot tell whose are still
+good. The price is that a cluster that has lost its majority serves nobody, so set it when a removed user keeping
+access for the length of an outage is worse than the outage. A value of a few seconds would also cut clients off
+during an ordinary leader election: 30000 leaves room for one.
+
+It admits again once it reaches the majority. Until its replica has caught up, a moment later, a login is still
+checked against what the node knew. A password changed during the outage may pass then, and the session it opens
+lasts: [revoke that user's sessions](#sessions) once the node is back if it matters.
 
 ### With authentication disabled
 

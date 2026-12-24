@@ -15,6 +15,7 @@ defmodule Malachi.Auth do
   alias Malachi.Auth.SessionManager
   alias Malachi.Auth.UserStore
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.Telemetry
@@ -43,9 +44,13 @@ defmodule Malachi.Auth do
   end
 
   defp do_authenticate(username, password, client_ip, user_agent) do
+    # Before the password is checked, which takes a while: a user replaced meanwhile by another of the same name must
+    # not lend their session that one's identity.
+    user_created_at = user_created_at(username)
+
     case verify_credentials(username, password) do
       {:ok, permissions} ->
-        {:ok, token} = SessionManager.create_session(username, permissions, client_ip, user_agent)
+        {:ok, token} = SessionManager.create_session(username, permissions, client_ip, user_agent, user_created_at)
 
         Logger.info(I18n.t(:auth_success, username: username))
         Malachi.AuditLog.log_event(:auth_success, %{username: username, ip: client_ip}, "authenticate", :success, %{})
@@ -57,6 +62,35 @@ defmodule Malachi.Auth do
         # revealing which); the specific reason is preserved only in the audit trail.
         log_auth_failure(username, client_ip, reason)
         {:error, :invalid_credentials}
+    end
+  end
+
+  @doc """
+  Opens a session for a user whose identity was proven by something other than a password, a client certificate or an
+  OIDC token: either names the user, so the session is the one of whoever has the name now, with their permissions.
+  """
+  @spec open_session(String.t(), String.t() | :inet.ip_address()) :: {:ok, String.t()} | {:error, atom()}
+  def open_session(username, client_ip) do
+    # In this order, so permissions read from a user are never kept under the identity of the one after them.
+    user_created_at = user_created_at(username)
+
+    case UserStore.get_user(username) do
+      {:ok, {^username, _hash, permissions}} ->
+        SessionManager.create_session(username, permissions, client_ip, "", user_created_at)
+
+      # removed since the credential was resolved, which says it this way too
+      {:error, :user_not_found} ->
+        {:error, :unknown_identity}
+
+      {:error, _unreadable} = error ->
+        error
+    end
+  end
+
+  defp user_created_at(username) do
+    case UserStore.created_at([username]) do
+      {:ok, created} -> created[username]
+      {:error, _unreadable} -> nil
     end
   end
 
@@ -474,6 +508,7 @@ defmodule Malachi.Auth do
         # Drop the user's per-topic ACL grants too, so a deleted username leaves no dangling authorization
         # (best-effort: a store hiccup leaves grants that only matter if the username is later recreated).
         _ = AclStore.revoke_user(username)
+        ConnectionRegistry.close_answered({:user, username}, caller)
         Logger.info(I18n.t(:user_removed, username: username))
         {:reply, :ok, state}
 

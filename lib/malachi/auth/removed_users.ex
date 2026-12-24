@@ -11,8 +11,8 @@ defmodule Malachi.Auth.RemovedUsers do
   does one that let a login in against a replica that was behind. Until a replica hears of the removal its node
   still knows the user, and lets them log in as well.
 
-  A user created again under the same name is another user. The sweep remembers when each user it watches was
-  created, and ends what was opened before the name changed hands.
+  A user created again under the same name is another user. Every session carries when the user who opened it was
+  created, and the sweep ends those whose user is not the one that has the name now, and no other.
 
   A replica that cannot be read says nothing about anyone, and nothing is ended on its word.
   """
@@ -37,12 +37,12 @@ defmodule Malachi.Auth.RemovedUsers do
   @doc """
   Ends the sessions and connections of `username`, just removed from the user store: here before it returns, and on
   the connected nodes as soon as they hear. `actor` removed them, and `answering` is the process that asked: if it is
-  a connection of this very user, it has time to send the answer (`Malachi.ConnectionRegistry.close/2`).
+  a connection of this very user, it is left to send the answer (`Malachi.ConnectionRegistry.close_answered/2`).
   """
   @spec removed(String.t(), String.t(), pid()) :: :ok
   def removed(username, actor, answering) do
     :abcast = GenServer.abcast(Node.list(), __MODULE__, {:removed, username, actor})
-    end_all(username, actor, answering)
+    username |> SessionManager.revoke_user_sessions(answering) |> record(username, actor)
   end
 
   @doc "Looks for sessions and connections of removed users now, and ends them."
@@ -53,49 +53,51 @@ defmodule Malachi.Auth.RemovedUsers do
   def init(opts) do
     interval = Keyword.get(opts, :sweep_ms, Application.get_env(:malachi, :removed_users_sweep_ms, @default_sweep_ms))
     schedule(interval)
-    {:ok, %{interval: interval, known: %{}}}
+    {:ok, interval}
   end
 
   @impl true
-  def handle_call(:sweep, _from, state), do: {:reply, :ok, look(state)}
-
-  @impl true
-  def handle_cast({:removed, username, actor}, state) do
-    end_all(username, actor)
-    {:noreply, state}
+  def handle_call(:sweep, _from, interval) do
+    look()
+    {:reply, :ok, interval}
   end
 
   @impl true
-  def handle_info(:sweep, state) do
-    state = look(state)
-    schedule(state.interval)
-    {:noreply, state}
+  def handle_cast({:removed, username, actor}, interval) do
+    username |> SessionManager.revoke_user_sessions() |> record(username, actor)
+    {:noreply, interval}
   end
 
-  def handle_info(_other, state), do: {:noreply, state}
+  @impl true
+  def handle_info(:sweep, interval) do
+    look()
+    schedule(interval)
+    {:noreply, interval}
+  end
+
+  def handle_info(_other, interval), do: {:noreply, interval}
 
   defp schedule(:infinity), do: :ok
   defp schedule(interval), do: Process.send_after(self(), :sweep, interval)
 
-  # `known` is when each user with something open here was created, as the last look found it.
-  defp look(state) do
-    with [_ | _] = usernames <- SessionManager.usernames(),
+  defp look do
+    openers = SessionManager.openers()
+
+    with [_ | _] = usernames <- openers |> Enum.map(&elem(&1, 0)) |> Enum.uniq(),
          {:ok, created} <- UserStore.created_at(usernames) do
-      for username <- usernames, gone?(created[username], state.known[username]), do: end_all(username, nil)
-      %{state | known: created}
-    else
-      [] -> %{state | known: %{}}
-      {:error, _unreadable} -> state
+      for {username, user_created_at} = opener <- openers, gone?(created[username], user_created_at) do
+        opener |> SessionManager.revoke_opened_by() |> record(username, nil)
+      end
     end
+
+    :ok
   end
 
-  defp gone?(nil, _known), do: true
-  defp gone?(created_at, known), do: known not in [nil, created_at]
+  defp gone?(nil, _user_created_at), do: true
+  defp gone?(created_at, user_created_at), do: created_at != user_created_at
 
   # `actor` is nil when the sweep found them: the node was not told who removed the user.
-  defp end_all(username, actor, answering \\ nil) do
-    ended = SessionManager.revoke_user_sessions(username, answering)
-
+  defp record(ended, username, actor) do
     if ended != %{sessions_revoked: 0, connections_closed: 0} do
       metadata = %{
         session_count: ended.sessions_revoked,
