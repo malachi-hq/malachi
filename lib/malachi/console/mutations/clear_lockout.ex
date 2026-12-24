@@ -20,8 +20,9 @@ defmodule Malachi.Console.Mutations.ClearLockout do
 
   The lockouts are read linearizably right before they are cleared, and cleared by one command. One that is
   applied between the two is cleared with the others. `lockouts_cleared` in the result counts the ones the plan
-  showed; the audit entry's `cleared_ips` is the command's own count, which also takes in that one and those
-  that had ended and were not compacted yet. The limit on login attempts per address
+  showed. Without `ip`, the audit entry of a clear that worked also has `cleared_ips`, the command's own count,
+  which takes in that one and those that had ended and were not compacted yet; with `ip` it has the `address` and
+  no count. The limit on login attempts per address
   (`Malachi.RateLimiter`) is another control, and stays.
   """
 
