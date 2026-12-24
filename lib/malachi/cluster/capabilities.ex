@@ -65,7 +65,7 @@ defmodule Malachi.Cluster.Capabilities do
   # because advertising is a promise the rest of the cluster acts on. `verbatim_replication`: this build applies
   # pushes and copies made of frames, and sends them once the flag is on (`Malachi.Cluster.ReplicationServer`,
   # `Malachi.Cluster.Catchup`). `batch_format`: this build reads batch segments, copies them as frames, and
-  # opens new ones once the flag is on (`Malachi.Flags`). `producer_streams` is retired: it gated the stream
+  # opens new ones once the flag is on (`Malachi.BrokerServer`). `producer_streams` is retired: it gated the stream
   # keys (`Malachi.Wire` 25 to 34) in the releases before they were always served, and gates nothing now. It
   # stays advertised because a flag cannot be disabled, and `Malachi.Cluster.ClusterFlagsCache` refuses to boot
   # a node that lacks a capability an enabled flag needs.

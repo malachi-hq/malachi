@@ -14,7 +14,7 @@ index 70fb2b3..ebd21f1 100644
  
    @doc """
 diff --git a/lib/malachi/broker.ex b/lib/malachi/broker.ex
-index f60f50b..0454e0c 100644
+index 6077a7f..974e68f 100644
 --- a/lib/malachi/broker.ex
 +++ b/lib/malachi/broker.ex
 @@ -483,6 +483,13 @@ defmodule Malachi.Broker do
@@ -32,10 +32,10 @@ index f60f50b..0454e0c 100644
    Routes each record to the active range that owns its key and replicates the batch to that
    range's active segment via `replicate_fun`. Returns `{broker, {:ok, placements}}`, or
 diff --git a/lib/malachi/broker_server.ex b/lib/malachi/broker_server.ex
-index 6621863..41a8410 100644
+index e7cf49c..9912419 100644
 --- a/lib/malachi/broker_server.ex
 +++ b/lib/malachi/broker_server.ex
-@@ -820,6 +820,12 @@ defmodule Malachi.BrokerServer do
+@@ -821,6 +821,12 @@ defmodule Malachi.BrokerServer do
      {:reply, Broker.topics_bound_to(state.broker, name), state}
    end
  
@@ -49,7 +49,7 @@ index 6621863..41a8410 100644
    # led: a node that does not lead it answers where it is, so the client talks to the primary directly.
    def handle_call({:open_stream, range_id, pid}, _from, state), do: do_open_stream(range_id, pid, state)
 diff --git a/lib/malachi/cluster/capabilities.ex b/lib/malachi/cluster/capabilities.ex
-index e09c371..155bf0f 100644
+index 23f56ea..ba40ee2 100644
 --- a/lib/malachi/cluster/capabilities.ex
 +++ b/lib/malachi/cluster/capabilities.ex
 @@ -69,7 +69,9 @@ defmodule Malachi.Cluster.Capabilities do
@@ -80,10 +80,10 @@ index c6a98c5..7ff054f 100644
    @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
    @type command_key :: {atom(), non_neg_integer()}
 diff --git a/lib/malachi/cluster/replication_server.ex b/lib/malachi/cluster/replication_server.ex
-index dbeb287..6b7c4d6 100644
+index 7d6d231..e44e0a7 100644
 --- a/lib/malachi/cluster/replication_server.ex
 +++ b/lib/malachi/cluster/replication_server.ex
-@@ -928,6 +928,9 @@ defmodule Malachi.Cluster.ReplicationServer do
+@@ -930,6 +930,9 @@ defmodule Malachi.Cluster.ReplicationServer do
      }
  
      :ok = Keyword.get(opts, :announce, fn _identity -> :ok end).(state.identity)
@@ -93,7 +93,7 @@ index dbeb287..6b7c4d6 100644
      {:ok, state}
    end
  
-@@ -1437,6 +1440,10 @@ defmodule Malachi.Cluster.ReplicationServer do
+@@ -1439,6 +1442,10 @@ defmodule Malachi.Cluster.ReplicationServer do
      {:noreply, state}
    end
  
@@ -104,7 +104,7 @@ index dbeb287..6b7c4d6 100644
    # A push or an ack in a shape this build does not know, which is what a newer primary sends an older
    # follower during a rolling upgrade. Dropping it costs that one batch its ack (the primary waits out its
    # replication timeout for it); crashing would cost every log on this node (see "Storage failures").
-@@ -1548,6 +1555,16 @@ defmodule Malachi.Cluster.ReplicationServer do
+@@ -1550,6 +1557,16 @@ defmodule Malachi.Cluster.ReplicationServer do
      {:noreply, state}
    end
  

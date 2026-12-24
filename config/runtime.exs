@@ -81,6 +81,13 @@ log_nodes =
   |> String.split(",", trim: true)
   |> Enum.map(&String.to_atom(String.trim(&1)))
 
+# The storage format of new segments is a cluster flag, not a setting of one node. A deployment that still asks for
+# batch segments here stops at boot rather than quietly going back to record ones.
+if System.get_env("MALACHI_SEGMENT_FORMAT") == "batch" do
+  raise "MALACHI_SEGMENT_FORMAT is no longer read. Unset it, start the cluster, and switch the batch format on " <>
+          "for every node with: mix malachi.flag enable batch_format"
+end
+
 # Data-plane shards, read once because it also decides whether there is a control plane cluster at all
 # (Malachi.Config.log_cluster/2): more than one shard is the in-memory measurement mode.
 data_shards = parse_int.("MALACHI_DATA_SHARDS", 1)
@@ -298,20 +305,6 @@ config :malachi,
     (case System.get_env("MALACHI_LOG_PLACEMENT_POLICY") do
        "hard" -> :hard
        _soft_or_absent -> :soft
-     end),
-  # How new segments frame their records on disk (#202): "record" (default, one frame per record) or
-  # "batch" (one frame per batch, one CRC per batch). Read only where a segment is registered, so every
-  # replica writes what the control plane recorded. For development and the chaos drills until a cluster
-  # flag replaces it (#207); not supported in production. Set it only when every node runs this release
-  # and the control plane is at machine version 10 (no MALACHI_RA_MACHINE_VERSION pin below 10): a frontend
-  # set to batch cannot register any segment under such a pin, and a broker on an older release cannot
-  # take a batch segment's replication. Anything else than record or batch stops the node at boot.
-  segment_format:
-    (case System.get_env("MALACHI_SEGMENT_FORMAT") do
-       nil -> :record
-       "record" -> :record
-       "batch" -> :batch
-       other -> raise "invalid MALACHI_SEGMENT_FORMAT #{inspect(other)} (expected record or batch)"
      end),
   # Log retention. The coordinator always runs, so a topic's own storage policy can expire with neither
   # of these set; with both unset and no policy bound anywhere, the sweep finds nothing and segments are
