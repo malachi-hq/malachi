@@ -378,7 +378,7 @@ defmodule Malachi.Application do
 
     reconcile = fn ->
       if length(nodes) > 1, do: ClusterFlagsServer.reconcile(@log_flags, nodes)
-      ClusterFlagsCache.refresh(read: &ClusterFlagsServer.read(server_id, &1))
+      ClusterFlagsCache.refresh(read: &ClusterFlagsServer.read(server_id, &1), adopt: &adopt_cluster_flag/1)
     end
 
     opts = [
@@ -389,6 +389,20 @@ defmodule Malachi.Application do
 
     %{id: Malachi.LogClusterFlagsReconciler, start: {LeaseReconciler, :start_link, [opts]}}
   end
+
+  @doc """
+  What this node does locally the first time it sees `flag` switched on, before anything here acts on it.
+
+  The batch format raises the data directory's format marker to its activated level
+  (`Malachi.Storage.FormatMarker`), which is where the rollback floor is recorded. Every start adopts every
+  enabled flag again, since the cache begins empty: the raise is idempotent, and it is what a node that joined
+  after the flip, or was down during it, gets its marker from.
+  """
+  @spec adopt_cluster_flag(ClusterFlags.flag()) :: :ok | {:error, term()}
+  def adopt_cluster_flag(:batch_format),
+    do: FormatMarker.raise_to(log_data_dir(), FormatMarker.batch_activated_format())
+
+  def adopt_cluster_flag(_flag), do: :ok
 
   @doc """
   Switches the cluster feature flag named `name` on, from this running node. The entry point

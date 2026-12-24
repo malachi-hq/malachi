@@ -95,7 +95,7 @@ defmodule UpgradeCanaryPatchTest do
   test "declares what the drill depends on" do
     patch = File.read!(@patch)
 
-    assert patch =~ "+  @capabilities [:producer_streams, :upgrade_canary, :verbatim_replication]"
+    assert patch =~ "+  @capabilities [:batch_format, :producer_streams, :upgrade_canary, :verbatim_replication]"
     assert patch =~ "+  @code_version 20"
     assert patch =~ "+      {:canary_note, 3} => 20"
     assert patch =~ "+  @supported_format 4"

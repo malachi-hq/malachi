@@ -573,6 +573,11 @@ defmodule Malachi.I18n do
       "pt_BR" => "flag de cluster %{flag} adotado neste nó",
       "en_US" => "cluster flag %{flag} adopted on this node"
     },
+    cluster_flag_adoption_failed: %{
+      "pt_BR" =>
+        "não foi possível adotar o flag de cluster %{flag} neste nó: %{reason}. Nova tentativa no próximo ciclo",
+      "en_US" => "could not adopt the cluster flag %{flag} on this node: %{reason}. The next pass tries again"
+    },
     member_incarnation_unusable: %{
       "pt_BR" =>
         "não foi possível reservar a incarnation deste nó em %{path} (%{reason}). O nó não inicia: " <>

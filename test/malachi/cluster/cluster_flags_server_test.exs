@@ -75,8 +75,8 @@ defmodule Malachi.Cluster.ClusterFlagsServerTest do
     assert ClusterFlags.enabled(flags) == []
   end
 
-  test "the registry this release ships knows nothing, so every name is refused", %{server_id: server_id} do
-    assert ClusterFlagsServer.enable(server_id, "batch_format", [node()], all_good()) ==
+  test "a name outside the registry this release ships is refused", %{server_id: server_id} do
+    assert ClusterFlagsServer.enable(server_id, "compaction", [node()], all_good()) ==
              {:error, :unknown_flag}
   end
 

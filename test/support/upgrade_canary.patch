@@ -1,49 +1,18 @@
 diff --git a/lib/malachi/application.ex b/lib/malachi/application.ex
-index 27adb61..683faa0 100644
+index 70fb2b3..ebd21f1 100644
 --- a/lib/malachi/application.ex
 +++ b/lib/malachi/application.ex
-@@ -378,7 +378,28 @@ defmodule Malachi.Application do
- 
-     reconcile = fn ->
-       if length(nodes) > 1, do: ClusterFlagsServer.reconcile(@log_flags, nodes)
--      ClusterFlagsCache.refresh(read: &ClusterFlagsServer.read(server_id, &1))
-+      # UPGRADE CANARY (test/support/upgrade_canary.patch): adopt_upgrade_canary/1 runs on the first refresh that
-+      # publishes the canary flag. If FormatMarker.raise_to fails, the match raises and kills this reconciler before
-+      # the flag is published, so the retry is an immediate supervisor restart, not a later refresh. A node that has
-+      # published the flag store before reads it locally, so while the flag store has a leader each cycle takes
-+      # milliseconds and four restarts inside the supervisor's 5 s window (3 allowed) stop the node, provided the
-+      # local replica has already applied the flag. A call that is not answered at once waits up to its 5 s timeout,
-+      # either in the reconciler's ra membership check (before the refresh) or in the refresh's own flag read. While
-+      # each cycle takes more than about 2 s, the canary restarts are spaced far enough apart that four never fall
-+      # inside the supervisor's 5 s window, so the node is not stopped while the stall lasts. A cycle of about 1.67 s
-+      # or less stops the node whatever the phase, and one from about 1.67 s to just under 2 s can stop it, depending
-+      # on where the restarts fall against the whole-second clock. With fast reads and a raise_to that keeps failing,
-+      # restarts follow each other at once and can exhaust that window. A flag read that times out returns an error
-+      # that refresh treats as no answer: it raises nothing, the child is not restarted, and the canary waits for the
-+      # next 30 s tick. A replica that has not yet applied the flag reads nothing and retries on the next 30 s tick. A
-+      # node that has never published reads through Raft on every cycle, so there the node stops only when that read
-+      # returns the canary flag and raise_to keeps failing, and the cycle (the membership check before it on a multi-
-+      # node deployment only, then the read) takes about 1.67 s or less, or from about 1.67 s to just under 2 s,
-+      # depending on where the restarts fall against the whole-second clock. A read that returns no flag, or fails,
-+      # calls no adopt and restarts nothing; a slower read crash-loops without stopping the node. A transient failure
-+      # of this child alone does not stop the node, since one restart is under the limit by itself, but it still
-+      # counts toward the supervisor's shared budget, so it adds to any sibling restarts in the same 5 s window.
-+      ClusterFlagsCache.refresh(read: &ClusterFlagsServer.read(server_id, &1), adopt: &adopt_upgrade_canary/1)
-     end
- 
-     opts = [
-@@ -390,6 +411,11 @@ defmodule Malachi.Application do
-     %{id: Malachi.LogClusterFlagsReconciler, start: {LeaseReconciler, :start_link, [opts]}}
-   end
+@@ -402,6 +402,10 @@ defmodule Malachi.Application do
+   def adopt_cluster_flag(:batch_format),
+     do: FormatMarker.raise_to(log_data_dir(), FormatMarker.batch_activated_format())
  
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): switching the canary flag on raises the data
-+  # directory to format 4, so that an older build refuses to start on it (issue #189).
-+  defp adopt_upgrade_canary(:upgrade_canary), do: :ok = FormatMarker.raise_to(log_data_dir(), 4)
-+  defp adopt_upgrade_canary(_flag), do: :ok
++  # directory to format 4, so that an older build refuses to start on it.
++  def adopt_cluster_flag(:upgrade_canary), do: FormatMarker.raise_to(log_data_dir(), 4)
 +
+   def adopt_cluster_flag(_flag), do: :ok
+ 
    @doc """
-   Switches the cluster feature flag named `name` on, from this running node. The entry point
-   `mix malachi.flag` reaches over RPC.
 diff --git a/lib/malachi/broker.ex b/lib/malachi/broker.ex
 index f60f50b..0454e0c 100644
 --- a/lib/malachi/broker.ex
@@ -80,17 +49,17 @@ index 6621863..41a8410 100644
    # led: a node that does not lead it answers where it is, so the client talks to the primary directly.
    def handle_call({:open_stream, range_id, pid}, _from, state), do: do_open_stream(range_id, pid, state)
 diff --git a/lib/malachi/cluster/capabilities.ex b/lib/malachi/cluster/capabilities.ex
-index 95b7ab5..8a5a32a 100644
+index e09c371..155bf0f 100644
 --- a/lib/malachi/cluster/capabilities.ex
 +++ b/lib/malachi/cluster/capabilities.ex
-@@ -68,7 +68,9 @@ defmodule Malachi.Cluster.Capabilities do
-   # it gated the stream keys (`Malachi.Wire` 25 to 34) in the releases before they were always served, and
-   # gates nothing now. It stays advertised because a flag cannot be disabled, and
-   # `Malachi.Cluster.ClusterFlagsCache` refuses to boot a node that lacks a capability an enabled flag needs.
--  @capabilities [:producer_streams, :verbatim_replication]
+@@ -69,7 +69,9 @@ defmodule Malachi.Cluster.Capabilities do
+   # keys (`Malachi.Wire` 25 to 34) in the releases before they were always served, and gates nothing now. It
+   # stays advertised because a flag cannot be disabled, and `Malachi.Cluster.ClusterFlagsCache` refuses to boot
+   # a node that lacks a capability an enabled flag needs.
+-  @capabilities [:batch_format, :producer_streams, :verbatim_replication]
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +  # scripts/docker-upgrade-chaos.sh, never into a release.
-+  @capabilities [:producer_streams, :upgrade_canary, :verbatim_replication]
++  @capabilities [:batch_format, :producer_streams, :upgrade_canary, :verbatim_replication]
  
    @typedoc "A capability, which is also the name of the flag that requires it."
    @type capability :: atom()
