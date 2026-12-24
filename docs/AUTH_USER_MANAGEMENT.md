@@ -114,6 +114,11 @@ connection drops on restart anyway, making re-login cheap; and the only cross-no
 low-traffic dashboard. Sessions are otherwise hardened: 32 random bytes per token, IP binding on by
 default, expiry, and hijack detection (`Malachi.Auth.SessionManager`).
 
+The price is paid when an operator revokes one: every node is asked for it, by its digest, and the node that holds
+it does the revoking (`Malachi.Sessions`). A node that does not answer is named, since it may hold the session. A
+wire connection is only authenticated once, when it logs in, so revoking a session also closes the connection
+it opened, which `Malachi.ConnectionRegistry` keeps track of.
+
 ### API tokens are replicated, hashed, and read-only
 
 A machine that reads over HTTP had only sessions, so the Prometheus stacks kept the admin password in a sidecar
@@ -142,7 +147,7 @@ vnode, and nothing on the produce, consume or replication paths reads them.
 User and ACL lifecycle is manageable at runtime, not only at boot, through four surfaces that share the
 same `Auth.*` functions (which already go through `ra`): admin-gated **wire operations** (dedicated
 api_keys), a **REST API** on the dashboard, a **Node CLI** (`scripts/user.js`, `scripts/acl.js`), and
-**mix tasks** (`mix malachi.user`, `mix malachi.acl`) that reach a named running node over Erlang
+**mix tasks** (`mix malachi.user`, `mix malachi.acl`, `mix malachi.session`, `mix malachi.lockout`) that reach a named running node over Erlang
 distribution. The RPC boilerplate is shared through `Malachi.CLI.Rpc`. Passwords cross the wire in the
 clear as the handshake does, so run these over TLS in production.
 

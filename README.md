@@ -783,7 +783,7 @@ All events are logged in JSON format with full context:
 - **Sessions**: `session_created`, `session_revoked`, `session_expired`, `session_hijack_attempt`
 - **API tokens**: `api_token_created`, `api_token_revoked`
 - **Dashboard**: `dashboard_access`, `dashboard_login_success`, `dashboard_auth_failure`, `dashboard_api_rate_limited`
-- **Administrative**: `account_unlocked`, `config_validation_failed`
+- **Administrative**: `account_unlocked`, `config_validation_failed` (an unlock or a session revocation made by an operator is recorded under the operator, with the account in `metadata.target`)
 
 ### Example Audit Log Entry
 

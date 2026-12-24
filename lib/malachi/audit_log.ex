@@ -11,10 +11,13 @@ defmodule Malachi.AuditLog do
   - `:auth_failure` - Failed authentication
   - `:auth_lockout` - Account locked due to excessive attempts
   - `:session_created` - New session created
-  - `:session_revoked` - Session manually revoked
+  - `:session_revoked` - Session ended by its own logout, or by an administrator (`Malachi.Sessions`): then the
+    username is the administrator's, and the metadata holds the account as `target`, the session's digest, never
+    its token, and the node, or how many of the account's sessions ended. Written on the node that holds them
   - `:session_expired` - Session expired by timeout
   - `:session_hijack_attempt` - Hijacking attempt detected
-  - `:account_unlocked` - Account unlocked by admin
+  - `:account_unlocked` - An account's lockouts cleared (`Malachi.Auth.LockoutManager.unlock_account/3`); by an
+    administrator, the username is theirs and the metadata holds the account as `target` and the `address`
   - `:config_validation_failed` - Configuration validation failed
   - `:dashboard_access` - Dashboard HTTP endpoint accessed
   - `:dashboard_login_success` - Successful dashboard login

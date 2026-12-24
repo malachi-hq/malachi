@@ -55,6 +55,20 @@ Lockouts are keyed on **user *and* client IP**, not user alone, so one attacker 
 of their own account by failing logins from elsewhere. The state is replicated over `ra`, so an attacker
 gains nothing by reconnecting to a different node.
 
+An operator can lift a lockout before it ends:
+
+```bash
+mix malachi.lockout list                          # account, address, attempts, since when, until when
+mix malachi.lockout clear alice                   # from every address
+mix malachi.lockout clear alice --ip 10.0.0.7     # from one
+```
+
+`POST /api/v1/lockouts/alice/clear` does the same for a console `admin`, after its `/dry_run`. Clearing also forgets
+the failed attempts, so the next lockout starts again from the base duration. A lockout applied while you clear is
+cleared with the rest. Two things it does not touch: the per-IP limit on login attempts below, which refills by
+itself, and the dashboard's login, which lockouts never applied to. The start of a lockout is shown while its failed
+attempts are remembered, one hour after the last of them; after that it is `unknown` (`null` in the API).
+
 ```
 MALACHI_MAX_AUTH_ATTEMPTS      attempts before the first lock
 MALACHI_LOCKOUT_DURATION_MS    base lock duration
@@ -164,9 +178,9 @@ the user store has applied it: the session only proves who the user is, and the 
 request from the replica on the node that received it. That read is eventually consistent. A follower
 behind the leader answers with the old role for the replication lag, and a node cut off from the leader by
 a partition keeps the old role, and still accepts logins under it, until it rejoins. An open stream
-(`/stream`, `/api/v1/stream`) that a session opened was authorized then and is not checked again, so a role
-taken away, or a session that expired, reaches it when it reconnects. One opened with an
-[API token](#api-tokens) is checked again every 10 seconds. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
+(`/stream`, `/api/v1/stream`) is checked again every 10 seconds, whether a session or an
+[API token](#api-tokens) opened it, so a role taken away, or a session that expired or was
+[revoked](#revoking-sessions), ends it. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
 rather than falling back to the session.
 
 Which route needs which role is one table, `Malachi.Console.Access.routes/0`, read by both HTTP endpoints. A
@@ -214,6 +228,39 @@ a hijack attempt. If your clients sit behind NAT or a proxy whose address rotate
 an empty list, meaning **nothing** is trusted and binding applies to every session.
 
 Expired sessions are reaped lazily, on the next use of the token, not by a background sweeper.
+
+### Revoking sessions
+
+```bash
+mix malachi.session list                   # each session by its digest, which is not a credential
+mix malachi.session revoke <digest>        # one, on whichever node holds it
+mix malachi.session revoke-user alice      # every one of a user, on every node
+```
+
+Over HTTP these are `POST /api/v1/sessions/:digest/revoke` and `POST /api/v1/users/:username/sessions/revoke`, for a
+console `admin`, each after its `/dry_run`. The token stops working at once, the wire connection it opened is closed,
+and its event streams end within 10 seconds. Each is audited as `session_revoked`, with who asked and never the
+token.
+
+**Revoking does not stop anyone from logging in again.** When a credential has leaked:
+
+1. Close the way in first. For a password, change it. A client that authenticates by mTLS or OIDC reconnects by
+   itself, so revoke its certificate or token at the issuer, or delete the user.
+2. Revoke all of the user's sessions.
+3. Repeat until it finds none (`has_sessions` is false in the dry run). A login already under way with the old
+   password can finish just after the first pass.
+4. Revoke the user's [API tokens](#rotating-and-revoking) if they may have leaked too. They are separate credentials.
+
+What to know about its reach:
+
+- A wire connection goes on working after its session expires or logs out, and is no longer listed then.
+  `revoke-user` still closes it, and so does `revoke` with the digest, if you have it. Deleting a user does not
+  close their connections either: `revoke-user` does, before or after the deletion.
+- A node that does not answer is named, never skipped in silence. One session that no other node has is then refused
+  with a 503, because the silent node may hold it; for a user, the nodes that answer are done and the result says it
+  is incomplete. A node taken out of service that the cluster still remembers as dead is named the same way.
+- If a node's connection registry crashes and restarts, the connections open at that moment lose their link to a
+  session. Their tokens are still revoked, but the connections stay open until they end or the node restarts.
 
 A session is for a person: one hour, one node, one address. A machine that reads over HTTP wants an API token.
 

@@ -15,7 +15,8 @@ defmodule Malachi.Console.Api do
   declared once in `Malachi.Console.Access.mutations/0` and served by `Malachi.Console.Mutation`, which
   holds their contract: the dry run, the compare and set on `expected`, the audit entry and the guards. The
   storage policies are the first (`Malachi.Console.Mutations.DefinePolicy`, `DeletePolicy`,
-  `BindTopicPolicy`).
+  `BindTopicPolicy`); at `:admin`, `RevokeSession`, `RevokeUserSessions` and `ClearLockout` act on what
+  `GET /api/v1/sessions` and `GET /api/v1/lockouts` list.
 
   ## `GET /api/v1/me`
 
