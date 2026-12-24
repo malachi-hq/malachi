@@ -264,11 +264,12 @@ defmodule Malachi.Auth do
 
   @doc """
   Removes a user, with their ACL grants, API tokens, sessions and wire connections, on every node: those of this
-  node before it returns, and the others' as `Malachi.Auth.RemovedUsers` says. A user who removes themselves over
-  the wire so loses the connection that would have carried the answer.
+  node before it returns, and the others' as `Malachi.Auth.RemovedUsers` says. Audited as `user_removed` under
+  `actor`, whatever the outcome.
   """
-  def remove_user(username) do
-    GenServer.call(__MODULE__, {:remove_user, username})
+  @spec remove_user(String.t(), String.t()) :: :ok | {:error, :persist_failed}
+  def remove_user(username, actor \\ "local call") do
+    GenServer.call(__MODULE__, {:remove_user, username, actor})
   end
 
   @doc """
@@ -455,10 +456,21 @@ defmodule Malachi.Auth do
   end
 
   @impl true
-  def handle_call({:remove_user, username}, _from, state) do
-    case UserStore.delete_user(username) do
+  def handle_call({:remove_user, username, actor}, {caller, _tag}, state) do
+    result = UserStore.delete_user(username)
+
+    # In the loop, as `set_role` is, and before the sessions end, so the entries read in the order of what happened.
+    Malachi.AuditLog.log_event(
+      :user_removed,
+      %{username: actor},
+      "remove_user",
+      if(result == :ok, do: :success, else: :failure),
+      %{target: username, result: inspect(result)}
+    )
+
+    case result do
       :ok ->
-        RemovedUsers.removed(username)
+        RemovedUsers.removed(username, actor, caller)
         # Drop the user's per-topic ACL grants too, so a deleted username leaves no dangling authorization
         # (best-effort: a store hiccup leaves grants that only matter if the username is later recreated).
         _ = AclStore.revoke_user(username)

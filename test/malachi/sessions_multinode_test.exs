@@ -109,12 +109,14 @@ defmodule Malachi.SessionsMultinodeTest do
 
     test "here loses their session and connection there, without waiting for its sweep", ctx do
       assert valid_there?(ctx.peer, ctx.token)
-      :ok = Auth.remove_user(ctx.name)
+      :ok = Auth.remove_user(ctx.name, "ops")
 
       assert_closed(ctx.socket)
       refute valid_there?(ctx.peer, ctx.token)
       there = Atom.to_string(ctx.peer.node)
-      assert [%{metadata: %{node: ^there, session_count: 1, connections_closed: 1}}] = ended_there(ctx)
+
+      assert [%{metadata: %{node: ^there, session_count: 1, connections_closed: 1, removed_by: "ops"}}] =
+               ended_there(ctx)
     end
 
     test "while a node could not be told loses them there once its replica knows", ctx do
@@ -126,7 +128,7 @@ defmodule Malachi.SessionsMultinodeTest do
       :ok = :erpc.call(ctx.peer.node, RemovedUsers, :sweep, [])
       assert_closed(ctx.socket)
       refute valid_there?(ctx.peer, ctx.token)
-      assert [_ended] = ended_there(ctx)
+      assert [%{metadata: %{removed_by: nil}}] = ended_there(ctx)
     end
   end
 

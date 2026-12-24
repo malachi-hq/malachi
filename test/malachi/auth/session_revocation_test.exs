@@ -192,6 +192,25 @@ defmodule Malachi.Auth.SessionRevocationTest do
     end
   end
 
+  test "a connection is still found, and still forgotten when it ends, after the registry crashes", ctx do
+    {socket, token} = wire!(ctx.username)
+    {leaving, left} = wire!(ctx.username)
+    before = Process.whereis(ConnectionRegistry)
+    monitor = Process.monitor(before)
+    Process.exit(before, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^before, :killed}
+    wait_until!(fn -> Process.whereis(ConnectionRegistry) not in [nil, before] end)
+
+    [%{pid: leaving_pid}] = ConnectionRegistry.sessions_of({:session, digest(left)})
+    # killed, so it does not take itself out of the tables: the new registry has to be watching it
+    Process.exit(leaving_pid, :kill)
+    assert_closed(leaving)
+    wait_until!(fn -> ConnectionRegistry.sessions_of({:session, digest(left)}) == [] end)
+
+    assert revoke(token, find(token)) == {:ok, %{connections_closed: 1}}
+    assert_closed(socket)
+  end
+
   test "a wire login links its connection before it validates the session", ctx do
     # Seen from outside, on the connection's own process: the two calls of a real login, in the order it made them.
     calls = [{ConnectionRegistry, :authenticated, 4}, {Auth, :validate_token, 2}]

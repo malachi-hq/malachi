@@ -361,20 +361,20 @@ defmodule Malachi.Auth.SessionManager do
   @doc """
   Revokes every session `username` has on this node and ends every wire connection they opened, those whose
   session was already gone included. `sessions_revoked` counts the sessions that were live. Audits nothing:
-  the caller knows who asked.
+  the caller knows who asked. `answering` as in `Malachi.ConnectionRegistry.close/2`.
   """
-  @spec revoke_user_sessions(String.t()) :: %{
+  @spec revoke_user_sessions(String.t(), pid() | nil) :: %{
           sessions_revoked: non_neg_integer(),
           connections_closed: non_neg_integer()
         }
-  def revoke_user_sessions(username) do
+  def revoke_user_sessions(username, answering \\ nil) do
     now = System.system_time(:second)
     tokens = :ets.select(@table_sessions, [{{:"$1", %{username: :"$2"}}, [{:==, :"$2", username}], [:"$1"]}])
     revoked = for token <- tokens, {_token, session} <- :ets.take(@table_sessions, token), do: session
 
     %{
       sessions_revoked: Enum.count(revoked, &(&1.expires_at > now)),
-      connections_closed: ConnectionRegistry.close({:user, username})
+      connections_closed: ConnectionRegistry.close({:user, username}, answering)
     }
   end
 

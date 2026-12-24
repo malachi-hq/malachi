@@ -590,7 +590,8 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  defp handle_delete_user(socket, username), do: respond_user_result(socket, Auth.remove_user(username), "200 OK")
+  defp handle_delete_user(socket, username, actor),
+    do: respond_user_result(socket, Auth.remove_user(username, actor), "200 OK")
 
   # --- per-topic ACL management: /users/:username/acls, gated to the console :admin role. ---
 
@@ -807,10 +808,10 @@ defmodule Malachi.Dashboard do
   defp handle_route(socket, %{method: :POST, path: "/users/" <> rest}, headers, _client_ip, _session),
     do: route_acl(socket, rest, &handle_grant_acl(socket, &1, headers), fn -> serve_404(socket) end)
 
-  defp handle_route(socket, %{method: :DELETE, path: "/users/" <> rest}, headers, _client_ip, _session),
+  defp handle_route(socket, %{method: :DELETE, path: "/users/" <> rest}, headers, _client_ip, session),
     do:
       route_acl(socket, rest, &handle_revoke_acl(socket, &1, headers), fn ->
-        with_path_name(socket, rest, &handle_delete_user(socket, &1))
+        with_path_name(socket, rest, &handle_delete_user(socket, &1, Access.actor(session)))
       end)
 
   # Storage policies, read by a console :viewer: /policies lists them and /topics/:name/policy reads a

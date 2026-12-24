@@ -134,7 +134,7 @@ defmodule Mix.Tasks.Malachi.User do
   end
 
   def execute(["delete", username], _opts, call) do
-    finish(call.(Malachi.Auth, :remove_user, [username]), "deleted user #{username}")
+    finish(call.(Malachi.Auth, :remove_user, [username, @actor]), "deleted user #{username}")
   end
 
   def execute(["token", "create", username, name], opts, call) do

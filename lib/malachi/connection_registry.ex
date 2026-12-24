@@ -6,8 +6,10 @@ defmodule Malachi.ConnectionRegistry do
   A connection that authenticated is linked here to its session: the username, the session's digest (never
   its token) and when the session was created. The link is kept apart from the session itself because it has
   to outlive it: a logout or an expiry removes the session while the connection, which validated once, works
-  on. `sessions_of/1` and `close/1` find such a connection all the same. The links live as long as this
-  process: after a restart of the registry, connections opened before it are no longer known.
+  on. `sessions_of/1` and `close/2` find such a connection all the same.
+
+  The tables belong to the supervisor, which creates them when it starts this process, so a crash of the registry
+  forgets no connection: the next one takes them as they are and watches the connections in them.
   """
   use GenServer
   require Logger
@@ -16,13 +18,17 @@ defmodule Malachi.ConnectionRegistry do
   @table :malachi_connections
   @links :malachi_connection_sessions
 
-  @typedoc "Which connections: those of one session, by its digest, or all of one user's."
-  @type owner :: {:session, String.t()} | {:user, String.t()}
+  # How long a connection that asked for its own end has to send the answer.
+  @answer_ms 500
+
+  @typedoc "Which connections: those of one session, by its digest, all of one user's, or all."
+  @type owner :: {:session, String.t()} | {:user, String.t()} | :all
 
   @type link :: %{pid: pid(), username: String.t(), session: String.t(), created_at: integer()}
 
   @doc "Starts the registry: a named, ETS-backed `GenServer` (started once for the node)."
   def start_link(_opts) do
+    create_tables()
     GenServer.start_link(__MODULE__, [], name: __MODULE__)
   end
 
@@ -79,20 +85,28 @@ defmodule Malachi.ConnectionRegistry do
   closes its socket: the client reads a closed connection, with no notice before it. A request the connection had
   queued behind one still running, such as a `commit_offsets` or a `leave_group`, was never answered and is not
   run, since the session it came with is over: its records are delivered again, as after a crash.
+
+  `answering` is a connection that asked for this itself. It is counted, and ends half a second later, so the client
+  reads the answer to what it asked.
   """
-  @spec close(owner()) :: non_neg_integer()
-  def close(owner) do
+  @spec close(owner(), pid() | nil) :: non_neg_integer()
+  def close(owner, answering \\ nil) do
     links = sessions_of(owner)
 
     for %{pid: pid} <- links do
-      Process.exit(pid, :shutdown)
-      # not left to the :DOWN, so a read that follows this call does not still see it
-      :ets.delete(@links, pid)
+      if pid == answering do
+        Process.send_after(__MODULE__, {:close, pid}, @answer_ms)
+      else
+        Process.exit(pid, :shutdown)
+        # not left to the :DOWN, so a read that follows this call does not still see it
+        :ets.delete(@links, pid)
+      end
     end
 
     length(links)
   end
 
+  defp link_pattern(:all), do: {:_, :_, :_, :_}
   defp link_pattern({:session, session}), do: {:_, :_, session, :_}
   defp link_pattern({:user, username}), do: {:_, username, :_, :_}
 
@@ -146,20 +160,17 @@ defmodule Malachi.ConnectionRegistry do
     :ok
   end
 
+  defp create_tables do
+    for table <- [@table, @links], :ets.whereis(table) == :undefined do
+      :ets.new(table, [:named_table, :public, :set, read_concurrency: true, write_concurrency: true])
+    end
+  end
+
   # GenServer callbacks
 
   @impl true
   def init(_opts) do
-    for table <- [@table, @links] do
-      :ets.new(table, [
-        :named_table,
-        :public,
-        :set,
-        read_concurrency: true,
-        write_concurrency: true
-      ])
-    end
-
+    for pid <- :ets.select(@table, [{{:"$1", :_, :_, :_, :_}, [], [:"$1"]}]), do: Process.monitor(pid)
     {:ok, %{}}
   end
 
@@ -173,6 +184,12 @@ defmodule Malachi.ConnectionRegistry do
   @impl true
   def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
     unregister(pid)
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:close, pid}, state) do
+    Process.exit(pid, :shutdown)
     {:noreply, state}
   end
 

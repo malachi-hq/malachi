@@ -5,7 +5,7 @@ defmodule Malachi.Auth.RemovedUsers do
   account, an administrator's included, would go on working on them.
 
   It takes two paths. The node that removes the user ends theirs before the removal answers, and tells the other
-  nodes, which do the same as soon as they hear (`removed/1`). And every node looks for itself, every 10 seconds, for
+  nodes, which do the same as soon as they hear (`removed/3`). And every node looks for itself, every 10 seconds, for
   sessions and connections of users its replica of the user store no longer has (`sweep/1`). The second one is
   what makes it certain: a node cut off when the others were told finds out once its replica catches up, and so
   does one that let a login in against a replica that was behind. Until a replica hears of the removal its node
@@ -36,13 +36,13 @@ defmodule Malachi.Auth.RemovedUsers do
 
   @doc """
   Ends the sessions and connections of `username`, just removed from the user store: here before it returns, and on
-  the connected nodes as soon as they hear.
+  the connected nodes as soon as they hear. `actor` removed them, and `answering` is the process that asked: if it is
+  a connection of this very user, it has time to send the answer (`Malachi.ConnectionRegistry.close/2`).
   """
-  @spec removed(String.t()) :: :ok
-  def removed(username) do
-    # The others first: the caller may be a connection of this very user, which the next line ends.
-    :abcast = GenServer.abcast(Node.list(), __MODULE__, {:removed, username})
-    end_all(username)
+  @spec removed(String.t(), String.t(), pid()) :: :ok
+  def removed(username, actor, answering) do
+    :abcast = GenServer.abcast(Node.list(), __MODULE__, {:removed, username, actor})
+    end_all(username, actor, answering)
   end
 
   @doc "Looks for sessions and connections of removed users now, and ends them."
@@ -60,8 +60,8 @@ defmodule Malachi.Auth.RemovedUsers do
   def handle_call(:sweep, _from, state), do: {:reply, :ok, look(state)}
 
   @impl true
-  def handle_cast({:removed, username}, state) do
-    end_all(username)
+  def handle_cast({:removed, username, actor}, state) do
+    end_all(username, actor)
     {:noreply, state}
   end
 
@@ -81,7 +81,7 @@ defmodule Malachi.Auth.RemovedUsers do
   defp look(state) do
     with [_ | _] = usernames <- SessionManager.usernames(),
          {:ok, created} <- UserStore.created_at(usernames) do
-      for username <- usernames, gone?(created[username], state.known[username]), do: end_all(username)
+      for username <- usernames, gone?(created[username], state.known[username]), do: end_all(username, nil)
       %{state | known: created}
     else
       [] -> %{state | known: %{}}
@@ -92,13 +92,15 @@ defmodule Malachi.Auth.RemovedUsers do
   defp gone?(nil, _known), do: true
   defp gone?(created_at, known), do: known not in [nil, created_at]
 
-  defp end_all(username) do
-    ended = SessionManager.revoke_user_sessions(username)
+  # `actor` is nil when the sweep found them: the node was not told who removed the user.
+  defp end_all(username, actor, answering \\ nil) do
+    ended = SessionManager.revoke_user_sessions(username, answering)
 
     if ended != %{sessions_revoked: 0, connections_closed: 0} do
       metadata = %{
         session_count: ended.sessions_revoked,
         connections_closed: ended.connections_closed,
+        removed_by: actor,
         node: Atom.to_string(node())
       }
 

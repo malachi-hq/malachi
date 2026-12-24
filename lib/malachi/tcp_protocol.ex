@@ -717,7 +717,7 @@ defmodule Malachi.TCPProtocol do
   defp delete_user(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       username = Wire.decode_delete_user_req(payload)
-      ok_or_error(correlation_id, Malachi.Auth.remove_user(username), <<>>)
+      ok_or_error(correlation_id, Malachi.Auth.remove_user(username, session.username), <<>>)
     end)
   end
 

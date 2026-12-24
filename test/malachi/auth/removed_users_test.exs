@@ -9,6 +9,7 @@ defmodule Malachi.Auth.RemovedUsersTest do
   alias Malachi.Auth
   alias Malachi.Auth.RemovedUsers
   alias Malachi.Auth.UserStore
+  alias Malachi.Test.AccessHelper
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
 
@@ -44,13 +45,31 @@ defmodule Malachi.Auth.RemovedUsersTest do
     {logged_out, second} = wire!(ctx.username)
     :ok = Auth.logout(second)
 
-    assert :ok = Auth.remove_user(ctx.username)
+    actor = "remover_#{ctx.username}"
+    assert :ok = Auth.remove_user(ctx.username, actor)
     for socket <- [socket, logged_out], do: assert_closed(socket)
     assert Auth.validate_token(token, @ip) == {:error, :invalid_session}
 
     here = Atom.to_string(node())
     assert %{metadata: metadata} = Enum.find(ended(ctx.username), &(&1.action == "revoke_all_sessions"))
-    assert %{session_count: 1, connections_closed: 2, node: ^here} = metadata
+    assert %{session_count: 1, connections_closed: 2, node: ^here, removed_by: ^actor} = metadata
+
+    assert [%{event_type: :user_removed, status: :success, metadata: %{target: target}}] =
+             AuditLog.get_events_by_user(actor)
+
+    assert target == ctx.username
+  end
+
+  test "a removal through the dashboard is recorded under who asked", ctx do
+    admin = "dashboard_#{ctx.username}"
+    token = AccessHelper.account!(admin, [], :admin)
+    assert %{status: 200} = AccessHelper.call(:dashboard, "DELETE", "/users/#{ctx.username}", token)
+    _ = :sys.get_state(AuditLog)
+
+    assert [%{metadata: %{target: target}}] =
+             for(e <- AuditLog.get_events_by_user(admin), e.event_type == :user_removed, do: e)
+
+    assert target == ctx.username
   end
 
   test "a user with nothing open is removed without an entry", ctx do
@@ -58,12 +77,18 @@ defmodule Malachi.Auth.RemovedUsersTest do
     assert ended(ctx.username) == []
   end
 
-  test "an administrator who removes themselves over the wire loses the connection", ctx do
+  test "an administrator who removes themselves over the wire reads the answer, and then loses the connection", ctx do
     {socket, _token} = wire!(ctx.username)
-    request = Wire.encode_request(Wire.delete_user_key(), 1, Wire.encode_delete_user_req(ctx.username))
-    :ok = :gen_tcp.send(socket, request)
-    assert_closed(socket)
+    {other, _token} = wire!(ctx.username)
+
+    assert {code, <<>>} =
+             TCPHelper.request(socket, Wire.delete_user_key(), 1, Wire.encode_delete_user_req(ctx.username))
+
+    assert code == Wire.ok_code()
+    for socket <- [other, socket], do: assert_closed(socket)
     assert UserStore.get_principal(ctx.username) == {:error, :user_not_found}
+    assert [%{metadata: %{connections_closed: 2, removed_by: name}}] = ended(ctx.username)
+    assert name == ctx.username
   end
 
   test "the sweep ends what a removal this node was not told of left, and nothing else", ctx do
@@ -113,6 +138,12 @@ defmodule Malachi.Auth.RemovedUsersTest do
     on_exit(fn -> :ra.restart_server(:default, server) end)
 
     :ok = RemovedUsers.sweep(ctx.server)
+    assert_open(socket)
+
+    actor = "remover_#{ctx.username}"
+    assert {:error, :persist_failed} = Auth.remove_user(ctx.username, actor)
+    _ = :sys.get_state(AuditLog)
+    assert [%{event_type: :user_removed, status: :failure}] = AuditLog.get_events_by_user(actor)
     assert_open(socket)
     :ok = :ra.restart_server(:default, server)
   end
