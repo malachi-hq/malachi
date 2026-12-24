@@ -10,6 +10,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
 
   alias Malachi.BatchCodec
   alias Malachi.Cluster.Catchup
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
   alias Malachi.Cluster.SelfHealing
@@ -39,7 +40,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
     name = :"verbatim_copy_#{System.unique_integer([:positive])}"
     on_exit(fn -> File.rm_rf!(directory) end)
 
-    start_supervised!({ReplicationServer, [name: name, directory: directory, verbatim: fn -> true end] ++ opts},
+    start_supervised!({ReplicationServer, [name: name, directory: directory, verbatim: fn _format -> true end] ++ opts},
       id: name
     )
 
@@ -216,7 +217,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
         {peer, peer_dir} = holding(content, batches())
         metadata = seal_all([damaged, peer], content)
         rot(damaged_dir, content, 700)
-        scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+        scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn _format -> true end)
 
         capture_log(fn ->
           encoding_nothing([damaged], fn -> assert %{repaired: [@segment]} = Scrubber.scrub_now(scrubber) end)
@@ -303,13 +304,63 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
     )
   end
 
-  describe "the copy itself" do
-    test "with the flag off it moves records, which the target encodes" do
-      {source, _} = holding(:batch, batches(1, 10))
-      {target, _} = start(verbatim: fn -> false end)
+  describe "with the cluster flag verbatim_replication off" do
+    # The four paths, each as production starts it: a batch segment moves as frames in every one of them.
+    setup do
+      refute ClusterFlagsCache.enabled?(:verbatim_replication)
+      :ok
+    end
+
+    test "a batch segment is copied, healed, caught up and rebuilt as frames" do
+      {source, source_dir} = holding(:batch, batches())
+      {other, other_dir} = holding(:batch, batches())
+      {spare, _} = start(verbatim: &Catchup.verbatim?/1)
+      {behind, _} = start(verbatim: &Catchup.verbatim?/1)
+      {copied, _} = start(verbatim: &Catchup.verbatim?/1)
+
+      next = FrameRun.new(:batch, FrameRun.build(:batch, records(@total..@total), @total))
+
+      encoding_nothing([spare, behind, copied, other], fn ->
+        assert {:ok, @total} = Catchup.run(copied, source, @segment, 0, @total, format: :batch)
+
+        GenServer.cast(behind, {:replica_append_frames, @segment, 0, next, -1, source})
+        assert eventually(fn -> ReplicationServer.end_offset(behind, @segment) == @total end)
+
+        metadata = seal_all([source, other], :batch)
+        gone = {:gone, :"gone@127.0.0.1"}
+        {healing, :ok} = Metadata.apply(metadata, {:set_segment_replicas, @segment, [source, other, gone]})
+        assert %{applied: [_command], failed: []} = SelfHealing.heal_sealed(healing, [source, other, spare], 3)
+
+        rot(other_dir, :batch, 700)
+        scrubber = scrubber(metadata, other, other_dir, source, source_dir, [])
+        capture_log(fn -> assert %{repaired: [@segment]} = Scrubber.scrub_now(scrubber) end)
+      end)
+
+      assert [same] = [source, other, spare, behind, copied] |> Enum.map(&digest/1) |> Enum.uniq()
+      assert is_binary(same)
+    end
+
+    test "a record segment is still copied as records" do
+      {source, _} = holding(:record, batches(1, 10))
+      {target, _} = start(verbatim: &Catchup.verbatim?/1)
       {name, _node} = target
 
-      for opts <- [[], [verbatim: false]] do
+      calls =
+        CallTrace.calls(@encoders, [pids: [Process.whereis(name)]], fn ->
+          assert {:ok, 10} = Catchup.run(target, source, @segment, 0, 10, format: :record)
+        end)
+
+      assert length(calls) == 10
+    end
+  end
+
+  describe "the copy itself" do
+    test "told to move records it does, and the target encodes them" do
+      {source, _} = holding(:batch, batches(1, 10))
+      {target, _} = start(verbatim: fn _format -> false end)
+      {name, _node} = target
+
+      for opts <- [[verbatim: false]] do
         calls =
           CallTrace.calls(
             [{ReplicationServer, :read, 5}, {ReplicationServer, :read_frames, 5} | @encoders],
@@ -517,7 +568,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
         {:error, {:damaged, 0, :bad_crc}}
       )
 
-      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn _format -> true end)
 
       capture_log(fn ->
         assert %{repaired: [], unrepairable: [{@segment, {:source_read, {:error, {:damaged, 0, :bad_crc}}}}]} =
@@ -535,7 +586,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
       metadata = seal_all([damaged, peer], :batch)
       rot(damaged_dir, :batch, 700)
       kept = File.read!(log_file(damaged_dir))
-      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn _format -> true end)
 
       capture_log(fn ->
         assert %{repaired: [], unrepairable: [{@segment, {:source_read, {:error, {:wrong_format, :record}}}}]} =
@@ -554,7 +605,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
       metadata = seal_all([damaged, peer], :batch)
       rot(damaged_dir, :batch, 700)
       kept = File.read!(log_file(damaged_dir))
-      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn _format -> true end)
 
       capture_log(fn ->
         assert %{repaired: [], unrepairable: [{@segment, {:source_read, {:error, {:undecodable, 300}}}}]} =
@@ -580,7 +631,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
 
       scrubber =
         scrubber(metadata, damaged, damaged_dir, peer, peer_dir,
-          verbatim: fn -> true end,
+          verbatim: fn _format -> true end,
           confirm_clock: clock,
           confirm_deadline_ms: 10_000
         )
@@ -600,7 +651,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
       {ref, directory} = holding(:record, batches())
       {peer, peer_dir} = holding(:record, batches())
       scrubber = scrubber(seal_all([ref, peer], :record), ref, directory, peer, peer_dir, [])
-      assert :sys.get_state(scrubber).verbatim == (&Catchup.verbatim?/0)
+      assert :sys.get_state(scrubber).verbatim == (&Catchup.verbatim?/1)
     end
 
     test "starts over, by frames, when the flag comes on between two ticks" do
@@ -620,7 +671,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
 
       scrubber =
         scrubber(metadata, damaged, damaged_dir, peer, peer_dir,
-          verbatim: fn -> :atomics.get(flag, 1) == 1 end,
+          verbatim: fn _format -> :atomics.get(flag, 1) == 1 end,
           confirm_clock: clock,
           confirm_deadline_ms: 10_000
         )
@@ -651,7 +702,7 @@ defmodule Malachi.Cluster.VerbatimCopiesTest do
       {peer, peer_dir} = holding(:batch, batches())
       metadata = seal_all([damaged, peer], :batch)
       rot(damaged_dir, :batch, 700)
-      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn -> true end)
+      scrubber = scrubber(metadata, damaged, damaged_dir, peer, peer_dir, verbatim: fn _format -> true end)
       :sys.replace_state(scrubber, &%{&1 | confirm_progress: %{{@segment, {peer, true}} => 256}})
 
       capture_log(fn ->

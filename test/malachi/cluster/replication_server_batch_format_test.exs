@@ -249,7 +249,7 @@ defmodule Malachi.Cluster.ReplicationServerBatchFormatTest do
       {name, node()}
     end
 
-    test "a record push keeps the seven-element shape, a batch push names its format" do
+    test "a record push keeps the seven-element shape, a batch push carries the frames" do
       {p, _pd} = start_at()
       follower = stand_in()
 
@@ -258,7 +258,7 @@ defmodule Malachi.Cluster.ReplicationServerBatchFormatTest do
 
       other = {{"events", 1}, 0}
       :ok = ReplicationServer.replicate_async(p, other, [{p, node()}, follower], 0, records(~w(a)), self(), :b, :batch)
-      assert_receive {:"$gen_cast", {:replica_append, ^other, 0, 0, [_], _committed, _source, :batch}}, 2_000
+      assert_receive {:"$gen_cast", {:replica_append_frames, ^other, 0, %{format: :batch}, _committed, _source}}, 2_000
     end
 
     test "requests to a primary keep their shape for a record segment and name the format for a batch one" do
