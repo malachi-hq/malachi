@@ -151,7 +151,14 @@ defmodule Malachi.Console.Mutation do
   """
   @callback audit_refusal(reason :: term()) :: map()
 
-  @optional_callbacks audit_refusal: 1
+  @doc """
+  The request `parse/2` answered, told who is asking, for a mutation whose effect on the caller itself is worth
+  saying (such as revoking the session the request came with). It decides nothing about access, which
+  was settled before. Optional: the request stays as it is by default.
+  """
+  @callback with_caller(request :: term(), Access.subject()) :: term()
+
+  @optional_callbacks audit_refusal: 1, with_caller: 2
 
   @doc "The largest request body a mutation takes, in bytes."
   @spec max_body_bytes() :: pos_integer()
@@ -170,7 +177,7 @@ defmodule Malachi.Console.Mutation do
          {:ok, body, conn} <- read_json(conn),
          {:ok, expected, body} <- take_expected(body, mode),
          {:ok, request} <- module.parse(params, body) do
-      planned(conn, context, request, expected)
+      planned(conn, context, with_caller(module, request, subject), expected)
     else
       {:error, reason, %Plug.Conn{} = conn} -> refuse_early(conn, context, reason)
       {:error, reason} -> refuse_early(conn, context, reason)
@@ -474,9 +481,15 @@ defmodule Malachi.Console.Mutation do
   # never the reason's own terms, which can carry what a client sent (a field name, a value).
   defp problem_type(reason), do: elem(Problem.from_error(reason), 1)
 
-  defp refusal_audit(module, reason) do
+  defp refusal_audit(module, reason),
+    do: if(implements?(module, :audit_refusal, 1), do: module.audit_refusal(reason), else: %{})
+
+  defp with_caller(module, request, subject),
+    do: if(implements?(module, :with_caller, 2), do: module.with_caller(request, subject), else: request)
+
+  defp implements?(module, callback, arity) do
     Code.ensure_loaded(module)
-    if function_exported?(module, :audit_refusal, 1), do: module.audit_refusal(reason), else: %{}
+    function_exported?(module, callback, arity)
   end
 
   defp event(:dry_run), do: :mutation_dry_run

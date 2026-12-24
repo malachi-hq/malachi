@@ -43,6 +43,8 @@ defmodule Malachi.Console.AccessView do
     }
   end
 
-  defp iso8601(nil, _unit), do: nil
-  defp iso8601(time, unit), do: time |> DateTime.from_unix!(unit) |> DateTime.to_iso8601()
+  @doc "A stored Unix `time` in `unit` as ISO 8601, `nil` for none."
+  @spec iso8601(integer() | nil, :second | :millisecond) :: String.t() | nil
+  def iso8601(nil, _unit), do: nil
+  def iso8601(time, unit), do: time |> DateTime.from_unix!(unit) |> DateTime.to_iso8601()
 end

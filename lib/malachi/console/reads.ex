@@ -12,6 +12,7 @@ defmodule Malachi.Console.Reads do
 
   alias Malachi.Auth.SessionManager
   alias Malachi.Cluster.MachineVersion
+  alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
   alias Malachi.Console.Samples
   alias Malachi.Consumer.FirstUnread
@@ -266,6 +267,30 @@ defmodule Malachi.Console.Reads do
 
     for session <- SessionManager.list_sessions_identified(&Access.session_digest/1),
         do: Map.put(session, :node, node)
+  end
+
+  @doc """
+  The session of this node named `digest`, for `Malachi.Sessions`: whose it is, when it was created and how many
+  wire connections it holds, or `nil`. A scan of an ETS table that digests each active session: rare, an operator's
+  own action asks for it.
+  """
+  @spec session(String.t()) ::
+          %{username: String.t(), created_at: integer(), connections: non_neg_integer()} | nil
+  def session(digest) do
+    with %{} = identity <- SessionManager.find_identified(&Access.session_digest/1, digest),
+         do: Map.put(identity, :connections, length(ConnectionRegistry.sessions_of({:session, digest})))
+  end
+
+  @doc "The sessions `username` has on this node, by digest, and how many wire connections they hold."
+  @spec user_sessions(String.t()) :: %{
+          sessions: [%{session: String.t(), created_at: integer()}],
+          connections: non_neg_integer()
+        }
+  def user_sessions(username) do
+    %{
+      sessions: SessionManager.user_sessions(&Access.session_digest/1, username),
+      connections: length(ConnectionRegistry.sessions_of({:user, username}))
+    }
   end
 
   # The series `metrics_history/2` serves, by the name a client asks for, each a path into a sample of
