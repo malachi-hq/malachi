@@ -12,6 +12,7 @@ defmodule Malachi.TCPAcceptor do
   """
   use GenServer
   require Logger
+  alias Malachi.Auth.Isolation
   alias Malachi.Auth.JwtProvider
   alias Malachi.Auth.LockoutManager
   alias Malachi.Auth.MtlsProvider
@@ -313,6 +314,11 @@ defmodule Malachi.TCPAcceptor do
     {api_key, correlation_id, payload} = Wire.decode_request(frame_body)
 
     cond do
+      # said as what it is, so no login is counted as a failed attempt for it
+      Isolation.isolated?() ->
+        transport.send(socket, Wire.encode_error(correlation_id, :node_isolated))
+        {:error, :node_isolated}
+
       api_key == Wire.auth_key() ->
         {username, password} = Wire.decode_auth_req(payload)
         validate_and_authenticate(username, password, correlation_id, state)

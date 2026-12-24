@@ -19,6 +19,7 @@ defmodule Malachi.Auth.UserStore do
 
   alias Malachi.Auth.ApiToken
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.Isolation
   alias Malachi.Auth.UserRegistry
   alias Malachi.Auth.UserServer
 
@@ -81,7 +82,7 @@ defmodule Malachi.Auth.UserStore do
   """
   @spec get_api_token(ApiToken.hash()) ::
           {:ok, {UserRegistry.api_token(), UserRegistry.principal()}} | {:error, term()}
-  def get_api_token(hash), do: UserServer.get_api_token(server_id(), hash)
+  def get_api_token(hash), do: admitting(fn -> UserServer.get_api_token(server_id(), hash) end)
 
   @doc """
   Lists every API token, without hashes. Unlike `list_users/0` it reports an unreachable replica: an
@@ -92,14 +93,14 @@ defmodule Malachi.Auth.UserStore do
 
   @doc "Reads a user as `{username, hash, permissions}` from the local replica, or `{:error, :user_not_found}`."
   @spec get_user(String.t()) :: {:ok, {String.t(), String.t(), [atom()]}} | {:error, atom()}
-  def get_user(username), do: UserServer.get_user(server_id(), username)
+  def get_user(username), do: admitting(fn -> UserServer.get_user(server_id(), username) end)
 
   @doc """
   Reads a user's permissions and console role (no hash) from the local replica as
   `%{username, permissions, role}`, or `{:error, :user_not_found}`.
   """
   @spec get_principal(String.t()) :: {:ok, map()} | {:error, term()}
-  def get_principal(username), do: UserServer.get_principal(server_id(), username)
+  def get_principal(username), do: admitting(fn -> UserServer.get_principal(server_id(), username) end)
 
   @doc """
   When each of `usernames` was created, by name, from the local replica: one that is left out is not a user there.
@@ -170,7 +171,15 @@ defmodule Malachi.Auth.UserStore do
     {command, length(bad_roles)}
   end
 
+  @doc "Whether the majority of the store's members answers within `timeout` ms."
+  @spec majority_reached?(pos_integer()) :: boolean()
+  def majority_reached?(timeout), do: UserServer.majority_reached?(server_id(), timeout)
+
   # -- Private --
+
+  # The three reads that admit someone. On a node cut off for longer than it may be (`Malachi.Auth.Isolation`) the
+  # replica is as good as unreadable for them.
+  defp admitting(read), do: if(Isolation.isolated?(), do: {:error, :node_isolated}, else: read.())
 
   defp server_id, do: {@cluster, node()}
 

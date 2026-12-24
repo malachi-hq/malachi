@@ -256,15 +256,29 @@ What to know about its reach:
 - A wire connection goes on working after its session expires or logs out, and is no longer listed then.
   `revoke-user` still closes it, and so does `revoke` with the digest, if you have it.
 - Deleting a user ends their sessions and closes their connections on every node: at once on the node that deletes
-  and on those it reaches, and within 10 seconds of hearing of the deletion on any other. A node cut off from the
-  cluster has not heard, and still knows the user until it is back.
+  and on those it reaches, and within 10 seconds of hearing of the deletion on any other. A
+  [node cut off](#a-node-cut-off-from-the-cluster) has not heard.
 - A node that does not answer is named, never skipped in silence. One session that no other node has is then refused
   with a 503, because the silent node may hold it; for a user, the nodes that answer are done and the result says it
   is incomplete. A node taken out of service that the cluster still remembers as dead is named the same way.
-- If a node's connection registry crashes and restarts, the connections open at that moment lose their link to a
-  session. Their tokens are still revoked, but the connections stay open until they end or the node restarts.
 
 A session is for a person: one hour, one node, one address. A machine that reads over HTTP wants an API token.
+
+### A node cut off from the cluster
+
+A node admits users by its own replica of the user store. Cut off from the majority, it hears of no removal and no
+new password, and goes on admitting whoever it knew until it is back. By default that is what it does, so an
+outage of the majority does not disconnect every client.
+
+```
+MALACHI_ISOLATED_NODE_CUTOFF_MS=30000   stop admitting anyone after 30 s without the majority (default 0, off)
+```
+
+Set, a node past that time refuses logins (`node_isolated` over the wire), answers HTTP sessions and API tokens with a
+503, ends its event streams and closes every authenticated wire connection, since it cannot tell whose are still
+good. It admits again once it reaches the majority. The price is that a cluster that has lost its majority serves
+nobody, so set it when a removed user keeping access for the length of an outage is worse than the outage. A value
+of a few seconds would also cut clients off during an ordinary leader election: 30000 leaves room for one.
 
 ### With authentication disabled
 

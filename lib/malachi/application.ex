@@ -163,7 +163,8 @@ defmodule Malachi.Application do
           Malachi.Auth,
           Malachi.ConnectionRegistry,
           # after what it reads and ends: the user store, the sessions and the connections
-          Malachi.Auth.RemovedUsers
+          Malachi.Auth.RemovedUsers,
+          Malachi.Auth.Isolation
           # NorthGuard log stack (reachable by clients via the log protocol actions). Single-node/
           # in-memory by default; with :log_cluster configured the control plane is replicated over `ra`
           # (HA metadata) and the data plane is replicated across nodes (see `log_children/0`).

@@ -1408,6 +1408,16 @@ defmodule Malachi.I18n do
       "en_US" => "Failed to reopen audit log file after rotation: %{reason}"
     },
     # Lockout manager translations
+    node_isolated: %{
+      "pt_BR" =>
+        "🔒 Nó sem contato com a maioria há mais de %{cutoff_ms}ms: logins recusados até ela voltar; conexões encerradas: %{connections}",
+      "en_US" =>
+        "🔒 Node without the majority for over %{cutoff_ms}ms: logins refused until it is back; connections closed: %{connections}"
+    },
+    node_isolation_ended: %{
+      "pt_BR" => "🔓 Maioria alcançada de novo: logins aceitos",
+      "en_US" => "🔓 Majority reached again: logins accepted"
+    },
     removed_user_sessions_ended: %{
       "pt_BR" =>
         "🔒 Usuário removido '%{username}': sessões encerradas: %{sessions}; conexões encerradas: %{connections}",
