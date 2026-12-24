@@ -1,25 +1,34 @@
 defmodule Mix.Tasks.Malachi.Flag do
-  @shortdoc "List the cluster's feature flags, or switch one on, on a running node"
+  @shortdoc "List the cluster's feature flags, or switch one on or pause it, on a running node"
 
   @moduledoc """
-  Reads and switches on the cluster's **feature flags** on a **running** Malachi node, over Erlang
-  distribution (RPC).
+  Reads and changes the cluster's **feature flags** on a **running** Malachi node, over Erlang distribution (RPC). See
+  "Cluster flags" in the operations guide.
 
       mix malachi.flag --list
-      mix malachi.flag enable batch_format
+      mix malachi.flag enable <flag>
+      mix malachi.flag enable <flag> --accept-floor <release>
+      mix malachi.flag pause <flag>
 
-  A flag is the moment an operator commits to a feature that changes a format or a protocol. It is
-  separate from finishing a rolling upgrade on purpose: while every node runs the new build and no flag
-  is on, rolling the build back is still free.
+  A flag is the moment an operator commits to a feature that changes a format or a protocol. It is separate from
+  finishing a rolling upgrade on purpose: finishing one changes nothing about how the cluster works by itself.
 
-  Switching one on is **refused** unless every node in `MALACHI_LOG_NODES` is alive and advertises the
-  capability the flag names, and the refusal says which nodes do not. Upgrade them, or take them out of
-  the configured set, and run the command again. There is no command to switch a flag off: once a
-  feature is on, peers and stored data may already be in the new shape, and going back is a migration.
+  `--list` prints each flag this build knows as `off`, `on` or `paused`, the oldest release the cluster can roll back
+  to, and how many segments each storage format has.
+
+  `enable` is **refused** unless every node in `MALACHI_LOG_NODES` is alive and advertises the capability the flag
+  names, and the refusal says which nodes do not. Upgrade them, or take them out of the configured set, and run the
+  command again. A flag that is on is never switched back off: peers and stored data may already be in the new shape.
+
+  A flag that changes what is written to disk also ends rollback below a release. For one of those, `enable` without
+  `--accept-floor` prints what that means and **changes nothing**; run it again with the release it names.
+
+  `pause` stops new work from using a flag that is on. It does not move the rollback floor, and `enable` resumes it.
 
   Options:
 
-    * `--list`: print the flags this build knows and which are on (no positional argument)
+    * `--list`: print the flags (no positional argument)
+    * `--accept-floor`: the release to accept as the cluster's rollback floor, for `enable`
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
     * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
   """
@@ -27,9 +36,12 @@ defmodule Mix.Tasks.Malachi.Flag do
 
   alias Malachi.CLI.Options
   alias Malachi.CLI.Rpc
-  alias Malachi.Cluster.MachineVersion
+  alias Malachi.Flags
 
-  @switches [node: :string, cookie: :string, list: :boolean]
+  @switches [node: :string, cookie: :string, list: :boolean, accept_floor: :string]
+
+  # Above what a change takes at most: the read, the survey of every node, the command and the adoption.
+  @rpc_timeout_ms 60_000
 
   @impl Mix.Task
   def run(argv) do
@@ -45,7 +57,7 @@ defmodule Mix.Tasks.Malachi.Flag do
     node = Rpc.target_node(opts)
 
     case Rpc.connect(node, opts[:cookie]) do
-      :ok -> report(execute(args, opts, Rpc.rpc(node)))
+      :ok -> report(execute(args, opts, Rpc.rpc(node, @rpc_timeout_ms)))
       {:error, message} -> Mix.raise(message)
     end
   end
@@ -58,74 +70,92 @@ defmodule Mix.Tasks.Malachi.Flag do
   end
 
   @doc """
-  The testable core: lists or enables through `call` (a `(module, fun, args -> {:ok, value} |
+  The testable core: lists or changes through `call` (a `(module, fun, args -> {:ok, value} |
   {:error, reason})` seam that in production is an RPC to the target node). Returns `{:ok, message}` /
   `{:error, message}` for the caller to print.
   """
   @spec execute([String.t()], keyword(), (module(), atom(), list() -> {:ok, term()} | {:error, term()})) ::
           {:ok, String.t()} | {:error, String.t()}
   def execute([], opts, call) do
-    if opts[:list], do: list(call), else: {:error, usage()}
+    if opts[:list] && !opts[:accept_floor], do: list(call), else: {:error, usage()}
   end
 
-  def execute(["enable", name], opts, call) do
-    # `--list` and `enable` are two different commands, and the invocation asks for both. Resolving it
-    # in favour of `enable` would switch a flag on because of a switch the operator meant as a read,
-    # and a flag is never switched back off, so it is refused before the RPC instead.
-    if opts[:list] do
-      {:error, usage()}
-    else
-      finish(call.(Malachi.Application, :enable_cluster_flag, [name]), "cluster flag enabled: #{name}")
-    end
+  def execute([command, name], opts, call) when command in ["enable", "pause"] do
+    # `--list` with a change is two different commands, and `pause` accepts no floor. Resolving either in favour of the
+    # change would make one the operator may not have meant, so it is refused before the RPC instead.
+    if opts[:list] || (command == "pause" && opts[:accept_floor]),
+      do: {:error, usage()},
+      else: change(command, name, opts[:accept_floor], call)
   end
 
   def execute(_args, _opts, _call), do: {:error, usage()}
 
-  defp list(call) do
-    case call.(Malachi.Application, :cluster_flags, []) do
-      {:ok, {:ok, flags}} -> {:ok, render(flags)}
-      {:ok, {:error, reason}} -> {:error, flag_error(reason)}
+  defp change(command, name, accept_floor, call) do
+    action = if command == "enable", do: :enable, else: :pause
+
+    with {:ok, plan} <- ask(call, :plan, [action, name]) do
+      if plan.floor && accept_floor == nil do
+        {:ok, unaccepted(plan)}
+      else
+        with {:ok, changed} <- ask(call, :change, [plan, accept_floor, "cli@#{node()}"]),
+             do: {:ok, changed_message(action, name, changed)}
+      end
+    end
+  end
+
+  defp unaccepted(plan) do
+    "#{plan.warning}\n\n#{plan.flag} is #{plan.from}; nothing was done. To switch it on:\n" <>
+      "  mix malachi.flag enable #{plan.flag} --accept-floor #{plan.floor}"
+  end
+
+  # The first line is what the drills wait for.
+  defp changed_message(action, name, %{adoption: adoption}) do
+    verb = if action == :enable, do: "enabled", else: "paused"
+    line = "cluster flag #{verb}: #{name}"
+
+    if adoption == :pending,
+      do: line <> "\nadoption pending: the node has not acted on it yet, and tries again within about 30 seconds",
+      else: line
+  end
+
+  defp ask(call, function, args) do
+    case call.(Flags, function, args) do
+      {:ok, {:ok, value}} -> {:ok, value}
+      {:ok, {:error, reason}} -> {:error, Flags.reason_string(reason)}
       {:error, reason} -> {:error, Rpc.rpc_error(reason)}
     end
   end
 
-  # A build with no flag in its registry: saying so beats printing an empty list.
-  defp render(%{known: []}), do: "this build knows no cluster flags yet"
+  defp list(call) do
+    with {:ok, overview} <- ask(call, :overview, [[fresh: true]]), do: {:ok, render(overview)}
+  end
 
-  defp render(%{known: known, enabled: enabled}) do
-    Enum.map_join(known, "\n", fn flag ->
-      state = if flag in enabled, do: "on", else: "off"
-      "#{flag}\t#{state}"
+  # A build with no flag in its registry: saying so beats printing an empty list.
+  defp render(%{flags: []}), do: "this build knows no cluster flags yet"
+
+  defp render(%{flags: flags, rollback_floor: floor, segments: segments}) do
+    Enum.map_join(flags, "\n", &"#{&1.name}\t#{&1.state}") <>
+      "\n\nrollback floor\t#{floor || "unknown"}\n" <> render_segments(segments)
+  end
+
+  defp render_segments(nil), do: "segments\tunknown"
+
+  defp render_segments(segments) do
+    Enum.map_join([:record, :batch], "\n", fn format ->
+      %{active: active, sealed: sealed} = Map.fetch!(segments, format)
+      "#{format} segments\t#{active} active, #{sealed} sealed"
     end)
   end
-
-  # `call` returns `{:ok, node_reply}` (`:ok` or `{:error, reason}`) or `{:error, rpc_reason}`.
-  defp finish({:ok, :ok}, message), do: {:ok, message}
-  defp finish({:ok, {:error, reason}}, _message), do: {:error, flag_error(reason)}
-  defp finish({:error, reason}, _message), do: {:error, Rpc.rpc_error(reason)}
-
-  defp flag_error(:unknown_flag),
-    do: "this build knows no flag by that name (run `mix malachi.flag --list`)"
-
-  defp flag_error({:unsupported, nodes}) do
-    "these nodes are not alive or do not support that flag: #{Enum.map_join(nodes, ", ", &to_string/1)}. " <>
-      "Upgrade them, or take them out of MALACHI_LOG_NODES, then run this again"
-  end
-
-  defp flag_error({:unsupported_command, _key, introduced, effective}),
-    do: MachineVersion.upgrade_pending_message(introduced, effective)
-
-  defp flag_error(:timeout), do: "the flag store did not answer in time (is a quorum of nodes up?)"
-  defp flag_error(reason), do: inspect(reason)
 
   defp usage do
     """
     usage:
       mix malachi.flag --list
-      mix malachi.flag enable <flag>
+      mix malachi.flag enable <flag> [--accept-floor <release>]
+      mix malachi.flag pause <flag>
 
-    lists the cluster's feature flags, or switches one on once every configured node advertises the
-    capability it names. a flag is never switched back off.
+    lists the cluster's feature flags, switches one on once every configured node advertises the
+    capability it names, or pauses one that is on. a flag is never switched back off.
 
     #{Rpc.connection_usage()}
     """

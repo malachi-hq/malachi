@@ -131,7 +131,10 @@ defmodule Malachi.Console.Access do
     {["api", "v1", "policies", :param, "delete"], :editor, Malachi.Console.Mutations.DeletePolicy},
     {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy},
     # Gives up data for good, so it is an administrator's.
-    {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange}
+    {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange},
+    # Ends rollback for the whole cluster, so both are an administrator's.
+    {["api", "v1", "flags", :param, "enable"], :admin, Malachi.Console.Mutations.EnableFlag},
+    {["api", "v1", "flags", :param, "pause"], :admin, Malachi.Console.Mutations.PauseFlag}
   ]
 
   @mutation_routes for {path, level, _module} <- @mutations,
@@ -157,6 +160,7 @@ defmodule Malachi.Console.Access do
             {"GET", ["api", "v1", "me"], :authenticated},
             {"GET", ["api", "v1", "producers"], :viewer},
             {"GET", ["api", "v1", "cluster"], :viewer},
+            {"GET", ["api", "v1", "flags"], :viewer},
             {"GET", ["api", "v1", "ring", "vnodes"], :viewer},
             {"GET", ["api", "v1", "topics"], :viewer},
             {"GET", ["api", "v1", "topics", :param, "ranges"], :viewer},

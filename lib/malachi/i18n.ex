@@ -565,6 +565,32 @@ defmodule Malachi.I18n do
       "pt_BR" => "flag de cluster %{flag} pausado por um operador",
       "en_US" => "cluster flag %{flag} paused by an operator"
     },
+    cluster_flag_batch_format_warning: %{
+      "pt_BR" =>
+        "Ligar batch_format faz da release %{floor} o piso de rollback deste cluster, para sempre.\n" <>
+          "Finalizar a versão de máquina desta release já encerrou o rollback abaixo dela. Ligar a flag\n" <>
+          "também grava o piso no disco, em cada nó quando ele adota a flag (em até cerca de 30 segundos\n" <>
+          "num nó em execução). A partir daí, as releases da 0.12.0 em diante que são anteriores à %{floor}\n" <>
+          "recusam esse diretório de dados no boot. Releases anteriores à 0.12.0 não o conferem e não podem\n" <>
+          "ser iniciadas sobre ele.\n" <>
+          "Pausar a flag só interrompe novos segmentos em lote. Não baixa o piso, e a retenção apagar os\n" <>
+          "segmentos em lote já escritos também não.\n" <>
+          "Segmentos existentes mantêm o formato; cada range muda quando o próximo segmento dele abre.\n" <>
+          "Os lotes são gravados sem compressão. Um lote com um único registro ocupa cerca de 45 bytes a\n" <>
+          "mais em disco que um frame de registro (cerca de 15% para um valor de 256 bytes).",
+      "en_US" =>
+        "Switching batch_format on makes release %{floor} this cluster's rollback floor, for good.\n" <>
+          "Finalizing the machine version of this release already ended rollback below it. Switching the\n" <>
+          "flag on also records the floor on disk, on each node as it adopts the flag (within about 30\n" <>
+          "seconds on a running node). From then on, releases 0.12.0 and later that are older than %{floor}\n" <>
+          "refuse that data directory at boot. Releases before 0.12.0 do not check it and must not be\n" <>
+          "started on it.\n" <>
+          "Pausing the flag only stops new batch segments. It does not lower the floor, and neither does\n" <>
+          "retention removing the batch segments already written.\n" <>
+          "Existing segments keep their format; each range changes when its next segment opens.\n" <>
+          "Batches are stored uncompressed. A batch holding a single record takes about 45 more bytes on\n" <>
+          "disk than a record frame (about 15% for a 256 byte value)."
+    },
     cluster_flag_enable_refused: %{
       "pt_BR" => "recusando ligar o flag de cluster %{flag}: %{nodes} não anunciam essa capability",
       "en_US" => "refusing to enable the cluster flag %{flag}: %{nodes} do not advertise that capability"
@@ -1928,6 +1954,26 @@ defmodule Malachi.I18n do
       "en_US" =>
         "The seal stopped halfway: some copies no longer take writes. Read the blocked ranges, and if this one is " <>
           "still there, preview and seal it again."
+    },
+    "errors.flags.not_found" => %{
+      "pt_BR" => "Este nó não conhece nenhuma flag de cluster com esse nome.",
+      "en_US" => "This node knows no cluster flag by that name."
+    },
+    "errors.flags.unsupported_nodes" => %{
+      "pt_BR" => "Há nós configurados que não estão vivos ou não suportam essa flag, então ela não pode ser ligada.",
+      "en_US" => "Some configured nodes are not alive or do not support that flag, so it cannot be switched on."
+    },
+    "errors.flags.floor_not_accepted" => %{
+      "pt_BR" => "Ligar essa flag encerra o rollback abaixo de uma release, e essa release não foi aceita.",
+      "en_US" => "Switching that flag on ends rollback below a release, and that release was not accepted."
+    },
+    "errors.flags.not_pausable" => %{
+      "pt_BR" => "Essa flag não pode ser pausada: não há comportamento anterior para onde voltar.",
+      "en_US" => "That flag cannot be paused: there is no older behaviour to go back to."
+    },
+    "errors.flags.not_enabled" => %{
+      "pt_BR" => "A flag está desligada, então não há o que pausar.",
+      "en_US" => "The flag is off, so there is nothing to pause."
     },
     "errors.topics.legal_hold" => %{
       "pt_BR" => "O tópico está sob retenção legal, que preserva os dados dele.",

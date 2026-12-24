@@ -101,6 +101,11 @@ defmodule Malachi.HTTP.Problem do
     "errors.ranges.insufficient_replicas" => 409,
     "errors.ranges.insufficient_domains" => 409,
     "errors.ranges.seal_interrupted" => 409,
+    "errors.flags.not_found" => 404,
+    "errors.flags.unsupported_nodes" => 409,
+    "errors.flags.floor_not_accepted" => 409,
+    "errors.flags.not_pausable" => 409,
+    "errors.flags.not_enabled" => 409,
     "errors.topics.legal_hold" => 409,
     "errors.cluster.control_plane_unavailable" => 503
   }
@@ -237,6 +242,16 @@ defmodule Malachi.HTTP.Problem do
   # Unlike `state_changed`, which says that nothing was applied: here copies are fenced.
   defp classify({:seal_interrupted, cause}),
     do: {"errors.ranges.seal_interrupted", %{"cause" => Atom.to_string(cause)}}
+
+  # A change of a cluster flag. `floor_not_accepted` carries the release to accept.
+  defp classify(:unknown_flag), do: {"errors.flags.not_found", %{}}
+
+  defp classify({:unsupported, nodes}),
+    do: {"errors.flags.unsupported_nodes", %{"nodes" => Enum.map(nodes, &Atom.to_string/1)}}
+
+  defp classify({:floor_not_accepted, floor}), do: {"errors.flags.floor_not_accepted", %{"accept_floor" => floor}}
+  defp classify(:flag_not_pausable), do: {"errors.flags.not_pausable", %{}}
+  defp classify(:flag_not_enabled), do: {"errors.flags.not_enabled", %{}}
 
   defp classify(:legal_hold), do: {"errors.topics.legal_hold", %{}}
 

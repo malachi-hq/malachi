@@ -1,8 +1,8 @@
 diff --git a/lib/malachi/application.ex b/lib/malachi/application.ex
-index 70fb2b3..ebd21f1 100644
+index 73e5956..2eafc96 100644
 --- a/lib/malachi/application.ex
 +++ b/lib/malachi/application.ex
-@@ -402,6 +402,10 @@ defmodule Malachi.Application do
+@@ -404,6 +404,10 @@ defmodule Malachi.Application do
    def adopt_cluster_flag(:batch_format),
      do: FormatMarker.raise_to(log_data_dir(), FormatMarker.batch_activated_format())
  
@@ -64,7 +64,7 @@ index 23f56ea..ba40ee2 100644
    @typedoc "A capability, which is also the name of the flag that requires it."
    @type capability :: atom()
 diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machine_version.ex
-index c6a98c5..7ff054f 100644
+index c285fab..6538545 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -146,7 +146,10 @@ defmodule Malachi.Cluster.MachineVersion do
@@ -77,8 +77,8 @@ index c6a98c5..7ff054f 100644
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
 +  @code_version 20
  
-   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
-   @type command_key :: {atom(), non_neg_integer()}
+   # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
+   # A new version is added with the release it is planned for.
 diff --git a/lib/malachi/cluster/replication_server.ex b/lib/malachi/cluster/replication_server.ex
 index 7d6d231..e44e0a7 100644
 --- a/lib/malachi/cluster/replication_server.ex

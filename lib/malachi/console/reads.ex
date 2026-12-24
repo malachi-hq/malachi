@@ -11,6 +11,7 @@ defmodule Malachi.Console.Reads do
   """
 
   alias Malachi.Auth.SessionManager
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Console.Access
   alias Malachi.Console.Samples
@@ -62,6 +63,22 @@ defmodule Malachi.Console.Reads do
     %{
       uptime_seconds: Metrics.uptime_seconds(),
       version: release_version(),
+      format: format_marker(),
+      machine_versions: machine_versions()
+    }
+  end
+
+  @doc """
+  What this node knows of the cluster's flags, for `Malachi.Flags`: the ones it has seen enabled and paused, or
+  `read: false` when it has not read the store yet, with the format marker and the machine versions `node_info/0`
+  gives, which say what it can be rolled back to.
+  """
+  @spec flag_adoption() :: map()
+  def flag_adoption do
+    %{
+      read: ClusterFlagsCache.read?(),
+      enabled: Enum.map(ClusterFlagsCache.enabled(), &Atom.to_string/1),
+      paused: Enum.map(ClusterFlagsCache.paused(), &Atom.to_string/1),
       format: format_marker(),
       machine_versions: machine_versions()
     }

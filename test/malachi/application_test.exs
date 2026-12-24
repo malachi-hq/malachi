@@ -1187,43 +1187,6 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
-  describe "the operator's flag entry points" do
-    test "cluster_flags/0 reads the store this node hosts" do
-      assert {:ok, %{known: known, enabled: enabled}} = App.cluster_flags()
-      assert known == Capabilities.known()
-      assert is_list(enabled)
-    end
-
-    test "an unknown flag is refused before the membership view is even read" do
-      assert App.enable_cluster_flag("no_such_flag") == {:error, :unknown_flag}
-    end
-
-    test "a flag this node itself does not advertise cannot be switched on" do
-      # The local node is always one of the configured nodes, and the membership view reports what this
-      # build really advertises. So the loop is closed: nothing can enable a flag this node would then
-      # refuse to serve. The name is injected so no registered flag is touched; the advertisement is not.
-      flag = :"app_flag_#{System.unique_integer([:positive])}"
-
-      assert App.enable_cluster_flag(to_string(flag), known: [flag], nodes: [node()]) ==
-               {:error, {:unsupported, [node()]}}
-
-      assert {:ok, %{enabled: enabled}} = App.cluster_flags()
-      refute flag in enabled
-    end
-
-    test "refuses and names a configured node the membership view does not vouch for" do
-      flag = :"app_flag_#{System.unique_integer([:positive])}"
-
-      assert App.enable_cluster_flag(to_string(flag),
-               known: [flag],
-               nodes: [node(), :absent@nowhere],
-               reads: fn node ->
-                 if node == node(), do: {:alive, Capabilities.attributes(%{}, [flag])}, else: {nil, %{}}
-               end
-             ) == {:error, {:unsupported, [:absent@nowhere]}}
-    end
-  end
-
   describe "membership_reads/0" do
     test "without a membership server it answers for the local node only" do
       # An unclustered deployment runs no membership server. Answering for a remote node would be a

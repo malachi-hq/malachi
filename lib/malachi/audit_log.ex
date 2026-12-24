@@ -28,6 +28,10 @@ defmodule Malachi.AuditLog do
   - `:range_seal_started` - An administrator's seal of a blocked range passed its checks (`Malachi.BlockedRanges`);
     written on the node that performs it, before any replica is fenced
   - `:range_sealed` - What became of that seal: where it closed the range and what it gave up, or why it failed
+  - `:cluster_flag_change_requested` - An administrator's change of a cluster flag through `mix malachi.flag` passed its
+    checks (`Malachi.Flags`), written before the flag store is asked. Over the API it is `:mutation_requested`
+  - `:cluster_flag_changed` - What became of that change: the flag, its state before and after, and the rollback floor
+    that was accepted, or why it was refused
   - `:mutation_requested` - A console mutation applied, or refused, written before anything is acted on;
     the change's own outcome entry (such as `:policy_defined`) carries its `event_id` as `audit_id`
   - `:topic_purged` - An administrator purged a topic up to a point (`Malachi.Purge`): a logical purge,

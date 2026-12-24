@@ -83,6 +83,34 @@ defmodule Malachi.Console.Api do
   `control_plane: "unsharded"`, elsewhere (a ring store with no topology counts as unsharded), and
   `control_plane: "unknown"` when the ring could not be read. `Malachi.Console.ClusterView` builds it.
 
+  ## `GET /api/v1/flags`
+
+  The cluster's feature flags (section 6.8, row 5 of table 10.3), at the `viewer` role: what each one is, who acts on
+  it already, the oldest release the cluster can roll back to and how many segments each storage format has. The flags
+  and the segments are this node's samples; every configured node is asked for the rest. `Malachi.Flags` reads it and
+  `Malachi.Console.FlagsView` builds it.
+
+      {
+        "node": "malachi@10.0.0.1",
+        "flags": [{
+          "name": "batch_format", "state": "on", "pausable": true, "accept_floor": "0.30.0",
+          "unsupported_nodes": [], "adopted_nodes": ["malachi@10.0.0.1"]
+        }],
+        "rollback_floor": "0.30.0",
+        "segments": {"record": {"active": 0, "sealed": 12}, "batch": {"active": 4, "sealed": 1}},
+        "nodes": [{
+          "name": "malachi@10.0.0.1", "flags_read": true, "enabled": ["batch_format"], "paused": [],
+          "format": {"state": "present", "format": 3, "written_by": "0.30.0", "requires": "0.30.0"}
+        }],
+        "unanswered_nodes": [], "unsupported_nodes": []
+      }
+
+  `state` is `off`, `on` or `paused`. `accept_floor` is what `POST /api/v1/flags/:flag/enable` has to accept, `null` for
+  a flag that ends no rollback. `unsupported_nodes` of a flag are the configured nodes that keep it from being switched
+  on, `null` when the membership could not be read. `rollback_floor` covers the nodes that answered: one that did not
+  can only raise it. `segments` is `null` when the metadata could not be read, and a flag store that could not be read
+  is a 503.
+
   ## `GET /api/v1/ring/vnodes`
 
   The vnodes of the ring in token order, each with its seed (`seed_nodes`: the nodes it was first formed on,
@@ -93,8 +121,8 @@ defmodule Malachi.Console.Api do
   ## `GET /api/v1/topics`
 
   The topics by name with their state, keyspace, policy, ranges and segments (active of total), bytes and
-  the consumer groups that committed a position (section 6.3), at the `viewer`
-  role, read from this node's sampled metadata (`Malachi.Console.Samples.metadata/0`): `sampled_at` says
+  the consumer groups that committed a position (section 6.3), and how many segments each storage format has
+  (`segment_formats`), at the `viewer` role, read from this node's sampled metadata (`Malachi.Console.Samples.metadata/0`): `sampled_at` says
   when it was taken and `stale` whether a newer read failed. Metadata that could not be read at all is a
   503, never an empty list.
 
@@ -105,7 +133,7 @@ defmodule Malachi.Console.Api do
 
   ## `GET /api/v1/topics/:topic/segments`
 
-  The segments of a topic in range then segment order, with replicas named by node and each copy's health
+  The segments of a topic in range then segment order, with the storage `format` of each, replicas named by node and each copy's health
   as each node reports it (`Malachi.Console.TopicsView` describes the conditions and how they resolve).
   Paged as above; a page of 100 segments takes about a millisecond to build and is about 50 KB, and the
   largest of 1000 about 9 ms and 500 KB, measured on Linux over 5000 segments of three replicas. An
@@ -223,6 +251,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.BlockedListing
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
+  alias Malachi.Console.FlagsView
   alias Malachi.Console.GroupsView
   alias Malachi.Console.Mutation
   alias Malachi.Console.Page
@@ -233,6 +262,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.Lag
+  alias Malachi.Flags
   alias Malachi.IPAddress
   alias Malachi.Metadata
 
@@ -376,6 +406,13 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["cluster"], _subject) do
     json(conn, 200, fanout_opts() |> ClusterView.gather() |> ClusterView.render())
+  end
+
+  defp serve(conn, ["flags"], _subject) do
+    case Flags.overview() do
+      {:ok, overview} -> json(conn, 200, FlagsView.render(overview))
+      {:error, reason} -> problem(conn, reason)
+    end
   end
 
   defp serve(conn, ["ring", "vnodes"], _subject) do

@@ -148,6 +148,30 @@ defmodule Malachi.Cluster.MachineVersion do
   # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
   @code_version 19
 
+  # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
+  # A new version is added with the release it is planned for.
+  @first_release %{
+    1 => "0.12.0",
+    2 => "0.14.0",
+    3 => "0.14.2",
+    4 => "0.17.0",
+    5 => "0.21.0",
+    6 => "0.22.0",
+    7 => "0.22.1",
+    8 => "0.23.0",
+    9 => "0.25.0",
+    10 => "0.26.0",
+    11 => "0.27.0",
+    12 => "0.29.0",
+    13 => "0.29.2",
+    14 => "0.30.0",
+    15 => "0.30.0",
+    16 => "0.30.0",
+    17 => "0.30.0",
+    18 => "0.30.0",
+    19 => "0.30.0"
+  }
+
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."
   @type command_key :: {atom(), non_neg_integer()}
 
@@ -284,9 +308,22 @@ defmodule Malachi.Cluster.MachineVersion do
   def refusal?(_reply), do: false
 
   @doc """
+  The first release that supports machine version `version`, or `nil` for one this build does not know.
+
+      iex> Malachi.Cluster.MachineVersion.first_release(10)
+      "0.26.0"
+
+      iex> Malachi.Cluster.MachineVersion.first_release(0)
+      nil
+
+  """
+  @spec first_release(non_neg_integer()) :: String.t() | nil
+  def first_release(version), do: Map.get(@first_release, version)
+
+  @doc """
   What an operator is told when the control plane refused a command, or a policy field, because the
   group's effective version is below the one that introduced it. One text for every surface that can
-  meet the refusal (`mix malachi.flag`, `Malachi.Policies`).
+  meet the refusal (`Malachi.Flags`, `Malachi.Policies`).
 
   ## Examples
 
