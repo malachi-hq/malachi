@@ -147,9 +147,13 @@ vnode, and nothing on the produce, consume or replication paths reads them.
 User and ACL lifecycle is manageable at runtime, not only at boot, through four surfaces that share the
 same `Auth.*` functions (which already go through `ra`): admin-gated **wire operations** (dedicated
 api_keys), a **REST API** on the dashboard, a **Node CLI** (`scripts/user.js`, `scripts/acl.js`), and
-**mix tasks** (`mix malachi.user`, `mix malachi.acl`, `mix malachi.session`, `mix malachi.lockout`) that reach a named running node over Erlang
+**mix tasks** (`mix malachi.user`, `mix malachi.acl`) that reach a named running node over Erlang
 distribution. The RPC boilerplate is shared through `Malachi.CLI.Rpc`. Passwords cross the wire in the
 clear as the handshake does, so run these over TLS in production.
+
+Sessions and lockouts have two surfaces, the console's mutations under `/api/v1` and the mix tasks
+(`mix malachi.session`, `mix malachi.lockout`). Clearing a lockout goes through `ra`. Revoking a session does not:
+it runs on the node that holds the session.
 
 ### Console roles are not wire permissions (#228)
 

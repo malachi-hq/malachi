@@ -148,7 +148,7 @@ defmodule Malachi.Console.Api do
   ## `GET /api/v1/lockouts`
 
   The accounts locked out across the cluster, at the `admin` role: user, address, failed attempts, when the
-  lock ends and how long remains, from this node's replica of the lockout store, sampled. A store that
+  lock began (`locked_at`, `null` once that is no longer known) and ends, and how long remains, from this node's replica of the lockout store, sampled. A store that
   could not be read is a 503, never an empty list.
 
   ## `GET /api/v1/ranges/blocked`

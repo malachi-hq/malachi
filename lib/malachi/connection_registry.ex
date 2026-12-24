@@ -72,7 +72,9 @@ defmodule Malachi.ConnectionRegistry do
 
   @doc """
   Ends the authenticated connections of `owner`, returning how many. The connection process is stopped, which
-  closes its socket; the client reads a closed connection, as it does when the node shuts down.
+  closes its socket: the client reads a closed connection, with no notice before it. A request the connection had
+  queued behind one still running, such as a `commit_offsets` or a `leave_group`, was never answered and is not
+  run, since the session it came with is over: its records are delivered again, as after a crash.
   """
   @spec close(owner()) :: non_neg_integer()
   def close(owner) do
