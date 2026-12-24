@@ -344,8 +344,8 @@ the client to it, revoke the first.
 A revocation is effective on each node as soon as its replica has applied it, normally at once, and an open
 stream ends within 10 seconds. **A node cut off from the rest of the cluster keeps admitting a revoked token
 until it rejoins**, because it reads its own copy. Only an expiry, or a
-[cutoff](#a-node-cut-off-from-the-cluster) if you set one, bounds that: each node checks it against its
-own clock.
+[cutoff](#a-node-cut-off-from-the-cluster) if you set one, bounds that. Each node checks
+an expiry against its own clock.
 
 An expired token is refused but not removed: it stays in `token list`, marked expired, and keeps its name until
 you revoke it. Something that creates a token per run, such as a CI job, should revoke it at the end of the run
