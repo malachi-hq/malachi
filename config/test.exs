@@ -65,6 +65,8 @@ config :malachi,
   connection_limit_enabled: true,
   # Longer snapshot interval to avoid crashes during test setup
   metrics_snapshot_interval_ms: 60_000,
+  # Tests open sessions for names that are no user's, so a test that wants the sweep asks for it
+  removed_users_sweep_ms: :infinity,
   # Very permissive rate limits for testing (integration tests make many connections)
   auth_rate_limit: 10_000,
   auth_rate_window_ms: 1_000,

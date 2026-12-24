@@ -1,8 +1,8 @@
 diff --git a/lib/malachi/application.ex b/lib/malachi/application.ex
-index 73e5956..2eafc96 100644
+index bdf88cf..c6a12dc 100644
 --- a/lib/malachi/application.ex
 +++ b/lib/malachi/application.ex
-@@ -404,6 +404,10 @@ defmodule Malachi.Application do
+@@ -407,6 +407,10 @@ defmodule Malachi.Application do
    def adopt_cluster_flag(:batch_format),
      do: FormatMarker.raise_to(log_data_dir(), FormatMarker.batch_activated_format())
  
@@ -80,7 +80,7 @@ index c285fab..6538545 100644
    # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
    # A new version is added with the release it is planned for.
 diff --git a/lib/malachi/cluster/replication_server.ex b/lib/malachi/cluster/replication_server.ex
-index 7d6d231..e44e0a7 100644
+index 6faef49..1eef0e8 100644
 --- a/lib/malachi/cluster/replication_server.ex
 +++ b/lib/malachi/cluster/replication_server.ex
 @@ -930,6 +930,9 @@ defmodule Malachi.Cluster.ReplicationServer do

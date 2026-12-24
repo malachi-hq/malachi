@@ -13,6 +13,7 @@ defmodule Malachi.Dashboard do
   alias Malachi.AuditLog
   alias Malachi.Auth
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.Isolation
   alias Malachi.BrokerServer
   alias Malachi.Cluster.Policy
   alias Malachi.Console.Access
@@ -476,6 +477,13 @@ defmodule Malachi.Dashboard do
   defp login_path(:token), do: "/token"
 
   defp authenticate_login(socket, headers, client_ip, kind, username, password) do
+    # Said as what it is, as on the wire: the password was not looked at, so nothing counts against it or the address.
+    if Isolation.isolated?(),
+      do: send_problem(socket, :principal_unavailable, login_path(kind)),
+      else: check_login(socket, headers, client_ip, kind, username, password)
+  end
+
+  defp check_login(socket, headers, client_ip, kind, username, password) do
     case Access.check_login_bucket(client_ip) do
       :ok ->
         case Auth.authenticate(username, password, client_ip, extract_user_agent(headers)) do
@@ -590,7 +598,8 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  defp handle_delete_user(socket, username), do: respond_user_result(socket, Auth.remove_user(username), "200 OK")
+  defp handle_delete_user(socket, username, actor),
+    do: respond_user_result(socket, Auth.remove_user(username, actor), "200 OK")
 
   # --- per-topic ACL management: /users/:username/acls, gated to the console :admin role. ---
 
@@ -766,8 +775,12 @@ defmodule Malachi.Dashboard do
   defp handle_route(socket, %{method: :GET, path: "/topic"} = request, _headers, _client_ip, _session),
     do: serve_topic_detail(socket, request.query)
 
-  defp handle_route(socket, %{method: :GET, path: "/stream"}, headers, _client_ip, subject),
-    do: serve_sse(socket, extract_origin(headers), StreamAccess.watch(subject, Access.required_role(:GET, "/stream")))
+  defp handle_route(socket, %{method: :GET, path: "/stream"}, headers, client_ip, subject) do
+    token = Access.token(Map.get(headers, "authorization"), Map.get(headers, "cookie"))
+    origin = %{token: token, ip: client_ip, user_agent: extract_user_agent(headers)}
+    access = StreamAccess.watch(subject, Access.required_role(:GET, "/stream"), origin)
+    serve_sse(socket, extract_origin(headers), access)
+  end
 
   defp handle_route(socket, %{method: :GET, path: "/rate_limits"}, _headers, _client_ip, _session),
     do: serve_rate_limits(socket)
@@ -803,10 +816,10 @@ defmodule Malachi.Dashboard do
   defp handle_route(socket, %{method: :POST, path: "/users/" <> rest}, headers, _client_ip, _session),
     do: route_acl(socket, rest, &handle_grant_acl(socket, &1, headers), fn -> serve_404(socket) end)
 
-  defp handle_route(socket, %{method: :DELETE, path: "/users/" <> rest}, headers, _client_ip, _session),
+  defp handle_route(socket, %{method: :DELETE, path: "/users/" <> rest}, headers, _client_ip, session),
     do:
       route_acl(socket, rest, &handle_revoke_acl(socket, &1, headers), fn ->
-        with_path_name(socket, rest, &handle_delete_user(socket, &1))
+        with_path_name(socket, rest, &handle_delete_user(socket, &1, Access.actor(session)))
       end)
 
   # Storage policies, read by a console :viewer: /policies lists them and /topics/:name/policy reads a
@@ -970,7 +983,7 @@ defmodule Malachi.Dashboard do
 
     case :gen_tcp.send(socket, event) do
       :ok ->
-        Process.sleep(update_interval)
+        Process.sleep(StreamAccess.wait_ms(access, update_interval))
         stream_metrics(socket, access)
 
       {:error, _} ->

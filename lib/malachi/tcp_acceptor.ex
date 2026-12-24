@@ -12,12 +12,15 @@ defmodule Malachi.TCPAcceptor do
   """
   use GenServer
   require Logger
+  alias Malachi.Auth.Isolation
   alias Malachi.Auth.JwtProvider
   alias Malachi.Auth.LockoutManager
   alias Malachi.Auth.MtlsProvider
   alias Malachi.Auth.OidcConfig
   alias Malachi.Auth.SessionManager
+  alias Malachi.ConnectionRegistry
   alias Malachi.ConnectionStreams
+  alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.IPAddress
   alias Malachi.TCPProtocol
@@ -193,7 +196,7 @@ defmodule Malachi.TCPAcceptor do
     case Malachi.ConnectionLimiter.register_connection(self(), client_ip) do
       :ok ->
         # Register connection for graceful shutdown tracking
-        Malachi.ConnectionRegistry.register(self(), socket, transport, client_ip)
+        ConnectionRegistry.register(self(), socket, transport, client_ip)
 
         try do
           # Create initial state
@@ -216,7 +219,7 @@ defmodule Malachi.TCPAcceptor do
           end
         after
           # Unregister on exit (normal or error)
-          Malachi.ConnectionRegistry.unregister(self())
+          ConnectionRegistry.unregister(self())
           Malachi.ConnectionLimiter.unregister_connection(self())
         end
 
@@ -311,6 +314,11 @@ defmodule Malachi.TCPAcceptor do
     {api_key, correlation_id, payload} = Wire.decode_request(frame_body)
 
     cond do
+      # said as what it is, so no login is counted as a failed attempt for it
+      Isolation.isolated?() ->
+        transport.send(socket, Wire.encode_error(correlation_id, :node_isolated))
+        {:error, :node_isolated}
+
       api_key == Wire.auth_key() ->
         {username, password} = Wire.decode_auth_req(payload)
         validate_and_authenticate(username, password, correlation_id, state)
@@ -368,6 +376,8 @@ defmodule Malachi.TCPAcceptor do
   end
 
   defp validate_token_and_respond(token, correlation_id, %{socket: socket, transport: transport} = state, client_ip) do
+    link_session(token, client_ip)
+
     case Malachi.Auth.validate_token(token, client_ip) do
       {:ok, session} ->
         transport.send(socket, Wire.encode_ok(correlation_id, Wire.encode_auth_resp(token)))
@@ -378,18 +388,27 @@ defmodule Malachi.TCPAcceptor do
     end
   end
 
+  # Links this connection to its session, so revoking the session ends the connection. Before the validation
+  # above, never after: a revocation that lands in between then fails the login or finds the link.
+  defp link_session(token, client_ip) do
+    with {:valid, session} <- SessionManager.classify_session(token, client_ip) do
+      opener = {session.username, session.user_created_at}
+      ConnectionRegistry.authenticated(self(), opener, Access.session_digest(token), session.created_at)
+    end
+  end
+
   # mTLS-identity auth: authenticate the client from the certificate it presented at the TLS handshake
   # instead of a password. Gated so an unverified certificate can never authenticate (see `ensure_mtls_allowed/0`).
-  # On success the session is minted exactly like the password path (SessionManager.create_session). Failed
+  # On success the session is minted exactly like the password path (`Malachi.Auth.open_session/2`). Failed
   # attempts are not fed to the lockout manager (there is no password to brute-force); the rate limit still
   # applies for DoS protection.
   defp authenticate_mtls(correlation_id, %{socket: socket, transport: transport, client_ip: client_ip} = state) do
     with :ok <- ensure_mtls_allowed(),
          :ok <- check_auth_rate_limit(client_ip),
          {:ok, der} <- peer_certificate(transport, socket),
-         {:ok, %{username: username, permissions: permissions}} <-
-           MtlsProvider.authenticate(der, %{policy: mtls_identity_policy()}) do
-      {:ok, token} = SessionManager.create_session(username, permissions, client_ip, "")
+         {:ok, %{username: username}} <-
+           MtlsProvider.authenticate(der, %{policy: mtls_identity_policy()}),
+         {:ok, token} <- Malachi.Auth.open_session(username, client_ip) do
       Logger.info(I18n.t(:auth_success, username: username))
 
       Malachi.AuditLog.log_event(
@@ -469,8 +488,8 @@ defmodule Malachi.TCPAcceptor do
     with :ok <- ensure_oidc_allowed(),
          :ok <- check_auth_rate_limit(client_ip),
          {:ok, config} <- OidcConfig.load(),
-         {:ok, %{username: username, permissions: permissions}} <- JwtProvider.authenticate(jwt, config) do
-      {:ok, token} = SessionManager.create_session(username, permissions, client_ip, "")
+         {:ok, %{username: username}} <- JwtProvider.authenticate(jwt, config),
+         {:ok, token} <- Malachi.Auth.open_session(username, client_ip) do
       Logger.info(I18n.t(:auth_success, username: username))
 
       Malachi.AuditLog.log_event(

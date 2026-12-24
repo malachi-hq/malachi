@@ -11,10 +11,18 @@ defmodule Malachi.AuditLog do
   - `:auth_failure` - Failed authentication
   - `:auth_lockout` - Account locked due to excessive attempts
   - `:session_created` - New session created
-  - `:session_revoked` - Session manually revoked
+  - `:session_revoked` - Session ended by its own logout, or by an administrator (`Malachi.Sessions`): then the
+    username is the administrator's, and the metadata holds the account as `target`, the session's digest, never
+    its token, and the node, or how many of the account's sessions ended. Written on the node that holds them,
+    or, when that node was asked to revoke and did not answer, as a failure on the node that asked; one already
+    silent when the sessions were looked up gets no entry, and is named in the answer. Removing a user ends their
+    sessions and connections too, recorded as `revoke_all_sessions` under the **removed** account on each node that
+    held any (`Malachi.Auth.RemovedUsers`), with who removed it as `removed_by`: empty when the node found the user
+    gone by itself, and `user_removed` then says who
   - `:session_expired` - Session expired by timeout
   - `:session_hijack_attempt` - Hijacking attempt detected
-  - `:account_unlocked` - Account unlocked by admin
+  - `:account_unlocked` - An account's lockouts cleared (`Malachi.Auth.LockoutManager.unlock_account/3`); by an
+    administrator, the username is theirs and the metadata holds the account as `target` and the `address`
   - `:config_validation_failed` - Configuration validation failed
   - `:dashboard_access` - Dashboard HTTP endpoint accessed
   - `:dashboard_login_success` - Successful dashboard login
@@ -47,6 +55,7 @@ defmodule Malachi.AuditLog do
   - `:topic_hold_released` - An administrator released a topic's legal hold
   - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/2`); a topic under a legal
     hold is refused, and the refusal is recorded like any other
+  - `:user_removed` - An administrator removed a user (`Malachi.Auth.remove_user/2`), the account as `target`
   - `:user_role_changed` - An administrator set or removed a user's console role (`Malachi.Auth.set_role/3`)
   - `:api_token_created` - An administrator created a read-only API token (`Malachi.Auth.create_api_token/4`),
     recorded with its owner, name, digest and lifetime, never the token

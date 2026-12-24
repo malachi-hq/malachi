@@ -586,6 +586,8 @@ config :malachi,
   # sit alongside this one and was the only variant the README documented, but nothing ever read it, so
   # setting it silently left the TTL at the default. It is gone; this is the knob.
   session_timeout_seconds: parse_int.("MALACHI_SESSION_TIMEOUT_SEC", 3600),
+  # How long this node may be without the majority of the user store before it stops admitting anyone. 0: never.
+  isolated_node_cutoff_ms: parse_int.("MALACHI_ISOLATED_NODE_CUTOFF_MS", 0),
   session_ip_binding: System.get_env("MALACHI_SESSION_IP_BINDING") != "false",
   session_ua_binding: System.get_env("MALACHI_SESSION_UA_BINDING") == "true",
 

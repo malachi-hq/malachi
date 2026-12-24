@@ -23,10 +23,7 @@ defmodule Malachi.Console.Records do
 
   alias Malachi.AdminCall
   alias Malachi.AuditLog
-  alias Malachi.Auth
   alias Malachi.Auth.Authorization
-  alias Malachi.Auth.ConsoleRole
-  alias Malachi.Auth.UserStore
   alias Malachi.BrokerServer
   alias Malachi.Console.Access
   alias Malachi.Console.Samples
@@ -38,7 +35,7 @@ defmodule Malachi.Console.Records do
   alias Malachi.RecordScan.Search
 
   @typedoc "The request's credentials and origin, for the checks a search repeats while it runs."
-  @type origin :: %{token: String.t() | nil, ip: String.t(), user_agent: String.t()}
+  @type origin :: Access.origin()
 
   @doc """
   Answers a search for `subject`, whose session `origin` describes. Returns the connection with the
@@ -204,14 +201,10 @@ defmodule Malachi.Console.Records do
   def check(:page, subject, topic, _origin), do: consume(subject, topic)
 
   def check(:session, subject, topic, origin) do
-    with true <- Auth.session_valid?(origin.token, origin.ip, origin.user_agent) || :revoked,
-         {:ok, %{permissions: permissions, role: role}} <- UserStore.get_principal(subject.username),
-         true <- ConsoleRole.includes?(Access.effective_role(permissions, role), :editor) || :revoked do
-      consume(%{subject | permissions: permissions}, topic)
-    else
-      :revoked -> :revoked
-      {:error, :user_not_found} -> :revoked
-      {:error, _unreachable} -> {:error, :unavailable}
+    case Access.recheck(subject, :editor, origin) do
+      {:ok, current} -> consume(current, topic)
+      {:error, :principal_unavailable} -> {:error, :unavailable}
+      {:error, _no_longer_admitted} -> :revoked
     end
   end
 

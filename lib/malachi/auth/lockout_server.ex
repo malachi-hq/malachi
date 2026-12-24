@@ -13,8 +13,9 @@ defmodule Malachi.Auth.LockoutServer do
   **Reads** (`locked?`/`failed_attempts`/`list_locked`) use `:ra.local_query` against the **local** replica:
   fast (no consensus round-trip) and adequate for the auth hot path, which checks the lock once per attempt.
   Expiry is evaluated against a caller-supplied `now` (the local node's clock), seconds of clock skew are
-  irrelevant to minutes-long lockouts, and reads are eventually consistent (a just-written lockout propagates
+  irrelevant to minutes-long lockouts, and these reads are eventually consistent (a just-written lockout propagates
   within replication lag), which is acceptable for brute-force defense.
+  `lockouts/1` is the exception, for an operator's change: it asks the leader.
   """
 
   alias Malachi.Auth.LockoutMachine
@@ -79,6 +80,22 @@ defmodule Malachi.Auth.LockoutServer do
   @doc "Every account currently locked at `now`, as info maps."
   @spec list_locked(server_id(), integer()) :: {:ok, [map()]} | {:error, term()}
   def list_locked(server_id, now), do: local_query(server_id, &LockoutRegistry.list_locked(&1, now))
+
+  @doc """
+  The lockouts in the store, expired ones not yet compacted included, by a **linearizable** read: what an operator's
+  change is planned against. Only the lockouts are copied from the leader, not the attempt counters beside
+  them, which an attack multiplies.
+  """
+  @spec lockouts(server_id()) :: {:ok, %{LockoutRegistry.key() => LockoutRegistry.lockout()}} | {:error, term()}
+  def lockouts(server_id) do
+    with {:ok, %{lockouts: lockouts}} <- RaCluster.project(server_id, {:maps, :with, [[:lockouts]]}),
+         do: {:ok, lockouts}
+  end
+
+  @doc "The failed attempts recorded for `username` from `ip` (or `:all`), by address, from the local replica."
+  @spec attempts_for(server_id(), String.t(), String.t() | :all) ::
+          {:ok, %{String.t() => LockoutRegistry.attempt()}} | {:error, term()}
+  def attempts_for(server_id, username, ip), do: local_query(server_id, &LockoutRegistry.attempts_for(&1, username, ip))
 
   @doc "Stops and deletes the lockout store's Raft cluster (removing its on-disk state)."
   @spec delete(cluster_name()) :: :ok

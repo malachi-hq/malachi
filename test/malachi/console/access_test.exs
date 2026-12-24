@@ -186,7 +186,8 @@ defmodule Malachi.Console.AccessTest do
       username = "access_token_#{System.unique_integer([:positive])}"
       _session = AccessHelper.account!(username, [:admin, :consume], :admin)
       secret = AccessHelper.api_token!(username, "robot")
-      %{username: username, secret: secret, request: %{@request | ip: @ip}}
+      origin = %{token: secret, ip: @ip, user_agent: ""}
+      %{username: username, secret: secret, origin: origin, request: %{@request | ip: @ip}}
     end
 
     defp put_env(key, value) do
@@ -324,7 +325,7 @@ defmodule Malachi.Console.AccessTest do
       assert Access.resolve(ctx.secret, @ip, "") == {:error, :principal_unavailable}
       assert {:error, :api_rate_limit_exceeded, _ms, ^digest, nil} = Access.admit(ctx.secret, :viewer, ctx.request)
 
-      assert Access.recheck(subject, :viewer) == {:error, :principal_unavailable}
+      assert Access.recheck(subject, :viewer, ctx.origin) == {:error, :principal_unavailable}
 
       :ok = :ra.restart_server(:default, member)
       put_env(:api_token_rate_limit, 300)
@@ -332,20 +333,39 @@ defmodule Malachi.Console.AccessTest do
       assert RaPeers.eventually(fn -> match?({:ok, _subject}, Access.resolve(ctx.secret, @ip, "")) end)
     end
 
-    test "recheck sees a revocation and a lost role, spends nothing, and leaves a session alone", ctx do
+    test "recheck sees a revocation and a lost role, and spends nothing", ctx do
       put_env(:api_token_rate_limit, 1)
       {:ok, subject} = Access.resolve(ctx.secret, @ip, "")
-      for _check <- 1..5, do: assert(Access.recheck(subject, :viewer) == :ok)
-      assert Access.recheck(Access.anonymous(), :viewer) == :ok
+      for _check <- 1..5, do: assert(Access.recheck(subject, :viewer, ctx.origin) == {:ok, subject})
+      assert Access.recheck(Access.anonymous(), :viewer, ctx.origin) == {:ok, Access.anonymous()}
 
       :ok = Auth.revoke_api_token(ctx.username, "robot", "test")
-      assert Access.recheck(subject, :viewer) == {:error, :invalid_api_token}
+      assert Access.recheck(subject, :viewer, ctx.origin) == {:error, :invalid_api_token}
 
       _session = AccessHelper.account!("access_demoted", [], :viewer)
       put_env(:api_token_rate_limit, 300)
       {:ok, subject} = "access_demoted" |> AccessHelper.api_token!() |> Access.resolve(@ip, "")
       :ok = Auth.set_role("access_demoted", nil, "test")
-      assert Access.recheck(subject, :viewer) == {:error, {:missing_role, :viewer, nil}}
+      assert Access.recheck(subject, :viewer, ctx.origin) == {:error, {:missing_role, :viewer, nil}}
+    end
+
+    test "recheck of a session sees its new role, a lost one, its end, and spends and audits nothing" do
+      token = AccessHelper.account!("access_rechecked", [], :admin)
+      origin = %{token: token, ip: "127.0.0.1", user_agent: ""}
+      {:ok, subject} = Access.resolve(token, "127.0.0.1", "")
+
+      put_env(:dashboard_api_rate_limit, 1)
+      for _check <- 1..5, do: assert(Access.recheck(subject, :viewer, origin) == {:ok, subject})
+
+      :ok = Auth.set_role("access_rechecked", :viewer, "test")
+      assert {:ok, %{role: :viewer}} = Access.recheck(subject, :viewer, origin)
+      assert Access.recheck(subject, :admin, origin) == {:error, {:missing_role, :admin, :viewer}}
+
+      # From elsewhere the binding does not hold, as it would not for a request.
+      assert Access.recheck(subject, :viewer, %{origin | ip: "10.9.9.9"}) == {:error, :invalid_session}
+
+      :ok = Auth.logout(token)
+      assert Access.recheck(subject, :viewer, origin) == {:error, :invalid_session}
     end
   end
 end

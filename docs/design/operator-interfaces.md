@@ -951,8 +951,10 @@ reports the role and its capabilities.
 SOURCE: `GET /users` (with each user's console role), `PUT /users/:u/role`, `GET /users/:u/acls`, the
 counters, and, at the `admin` role (#230), `GET /api/v1/sessions` (every node's active sessions, each
 named by its digest and never by any part of its token) and `GET /api/v1/lockouts` (the cluster's locked
-accounts). GAP: `AclStore.list_all/0` has no surface, revoking a session and clearing a lockout are
-mutations not served yet (they will follow the contract of 10.4), a lockout serves when it ends but not when it began, a user's MFA state and last seen
+accounts, each with when it ends and when it began, `locked_at`, which is `null` once the failed attempts behind it
+have been idle for an hour and are forgotten). Three mutations act on them at the same role, under the contract of
+10.4: revoking a session, revoking every session of a user, and clearing an account's lockouts. GAP:
+`AclStore.list_all/0` has no surface, a user's MFA state and last seen
 time are not recorded, and a user's `created_at` and `updated_at` are never returned by any of the three
 existing surfaces.
 
@@ -1258,6 +1260,7 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 | `GET /api/v1/metrics/history` | Viewer | Per node per second series, as columns (6.2) |
 | `GET /api/v1/stream` | Viewer | SSE: overview deltas with resumable ids (10.5) |
 | `GET /api/v1/sessions`, `/api/v1/lockouts` | Admin | Active sessions by digest, locked accounts (6.10) |
+| `POST /api/v1/sessions/:digest/revoke`, `/users/:u/sessions/revoke`, `/lockouts/:u/clear`, each also `.../dry_run` | Admin | End one session or all of a user's, lift an account's lockouts (6.10, 10.4) |
 | `POST /api/v1/policies/:p/define`, `/policies/:p/delete`, `/topics/:t/policy/bind`, each also `.../dry_run` | Editor | The storage policy mutations, under the contract of 10.4; an API token is refused them all |
 | `GET /health`, `/ready` | Public | |
 
@@ -1317,7 +1320,7 @@ Two more members recur, and the client renders both (#230):
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
 | 8 | `POST /api/v1/ranges/:id/split` | #30 | Plus the range map with sizes |
 | 9 | `GET /api/v1/topics/:t/segments` | 6.6 | Damaged and failed copies, under replication. **Delivered (#230)** under the topic; `ReplicaTracker` state is a gap |
-| 10 | `GET /api/v1/sessions`, `/lockouts` | 6.10 | **Listing delivered (#230)**; revoking is a mutation not served yet |
+| 10 | `GET /api/v1/sessions`, `/lockouts` | 6.10 | **Delivered**: the listing (#230), and revoking and clearing as mutations (10.4) |
 | 11 | `GET /api/v1/metrics/history` | Sparklines without waiting | **Delivered (#230)**: columns per node, a closed list of series |
 | 12 | `GET /api/v1/i18n?locale=` | 12.2 | |
 | 13 | Per range load signal | 6.4's heatmap | #29. The hardest one: the measurement does not exist |
@@ -1341,7 +1344,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
 | Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version; flag states, rollback floor and segments per storage format (`/flags`) | Failure tolerance, leader, term and commit per state machine, segments and disk per node, stability of each flag, upgrade status |
 | Signals | | The whole screen: no signal route yet |
-| Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), expiry | When a lockout began; MFA and last seen; strict ACL impact |
+| Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), when it began, expiry | MFA and last seen; strict ACL impact |
 
 ### 10.4 Mutations
 
@@ -1401,6 +1404,31 @@ fenced copies, which a new dry run shows and a new apply finishes. Its plan adds
 `unknown`), `offsets_declared_lost`, `silent_replicas`, `groups_ahead` and `groups_beyond`; an unknown loss and
 each group of `groups_beyond` must be accepted in the body (`accept_unknown_loss`, `accept_groups_beyond`), or the
 apply is `409 errors.ranges.loss_not_accepted` with nothing fenced.
+
+**Sessions and lockouts**, all at `admin`:
+
+| Route | Body | `expected` |
+|---|---|---|
+| `POST /api/v1/sessions/:digest/revoke` | `{}` | `{"session": {username, node, created_at}}`, or `null` when there is none |
+| `POST /api/v1/users/:u/sessions/revoke` | `{}` | `{"has_sessions": bool, "unreached_nodes": [...]}` |
+| `POST /api/v1/lockouts/:u/clear` | `{}`, or `{"ip": "10.0.0.7"}` for one address | `{"count", "digest", "addresses": {ip: {attempts, locked_until}}}`, the first 100 addresses |
+
+A target that is not there is a state, not an error: the dry run is `200` with an empty plan, and an apply that expected
+it is `409`. The digest in the path is only compared with the digests of the sessions each node holds; it is not a
+credential anywhere.
+
+A session lives on one node, so these two ask every node, and "no such session" needs every answer. A member of the
+cluster that did not give one, suspect and dead members included, makes it `503 errors.http.unavailable` with
+`unanswered_nodes` and `unsupported_nodes`; a session that was found is revoked whoever else is missing. Revoking all
+of a user's sessions acts on the nodes that answer and names the rest, in the plan (which `expected` then accepts)
+and in the result (`complete: false`). Its `expected` leaves the sessions themselves out: an account that logs in
+all the time could otherwise never be revoked. A node lost while it revokes is `503 errors.sessions.node_unavailable`
+with `reason: "outcome_unknown"`. Revoking closes the session's wire connection (`connections_closed`) and ends its
+event streams within ten seconds, and `own_session` says the caller is about to sign themselves out.
+
+Lockouts are replicated: the plan is a linearizable read and the change one command that already existed, with no
+expectation of its own, so a lockout applied between the two is cleared with the others. `attempts_reset` counts the
+addresses not locked out yet whose failed attempts are forgotten too.
 
 **Audit.** An entry is written durably before anything is acted on, `:mutation_dry_run` or
 `:mutation_requested`, refusals from the plan on included; when it cannot be written, the answer is `503

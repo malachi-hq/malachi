@@ -55,6 +55,20 @@ Lockouts are keyed on **user *and* client IP**, not user alone, so one attacker 
 of their own account by failing logins from elsewhere. The state is replicated over `ra`, so an attacker
 gains nothing by reconnecting to a different node.
 
+An operator can lift a lockout before it ends:
+
+```bash
+mix malachi.lockout list                          # account, address, attempts, since when, until when
+mix malachi.lockout clear alice                   # from every address
+mix malachi.lockout clear alice --ip 10.0.0.7     # from one
+```
+
+`POST /api/v1/lockouts/alice/clear` does the same for a console `admin`, after its `/dry_run`. Clearing also forgets
+the failed attempts, so the next lockout starts again from the base duration. A lockout applied while you clear is
+cleared with the rest. Two things it does not touch: the per-IP limit on login attempts below, which refills by
+itself, and the dashboard's login, which lockouts never applied to. The start of a lockout is shown while its failed
+attempts are remembered, one hour after the last of them; after that it is `unknown` (`null` in the API).
+
 ```
 MALACHI_MAX_AUTH_ATTEMPTS      attempts before the first lock
 MALACHI_LOCKOUT_DURATION_MS    base lock duration
@@ -163,10 +177,11 @@ A role change takes effect on the user's **next request** on each node, as soon 
 the user store has applied it: the session only proves who the user is, and the role is read on each
 request from the replica on the node that received it. That read is eventually consistent. A follower
 behind the leader answers with the old role for the replication lag, and a node cut off from the leader by
-a partition keeps the old role, and still accepts logins under it, until it rejoins. An open stream
-(`/stream`, `/api/v1/stream`) that a session opened was authorized then and is not checked again, so a role
-taken away, or a session that expired, reaches it when it reconnects. One opened with an
-[API token](#api-tokens) is checked again every 10 seconds. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
+a partition keeps the old role, and still accepts logins under it, until it rejoins, unless a
+[cutoff](#a-node-cut-off-from-the-cluster) is set (off by default). An open stream
+(`/stream`, `/api/v1/stream`) is checked again every 10 seconds, whether a session or an
+[API token](#api-tokens) opened it, so a role taken away, or a session that expired or was
+[revoked](#revoking-sessions), ends it. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
 rather than falling back to the session.
 
 Which route needs which role is one table, `Malachi.Console.Access.routes/0`, read by both HTTP endpoints. A
@@ -215,7 +230,60 @@ an empty list, meaning **nothing** is trusted and binding applies to every sessi
 
 Expired sessions are reaped lazily, on the next use of the token, not by a background sweeper.
 
+### Revoking sessions
+
+```bash
+mix malachi.session list                   # each session by its digest, which is not a credential
+mix malachi.session revoke <digest>        # one, on whichever node holds it
+mix malachi.session revoke-user alice      # every one of a user, on every node
+```
+
+Over HTTP these are `POST /api/v1/sessions/:digest/revoke` and `POST /api/v1/users/:username/sessions/revoke`, for a
+console `admin`, each after its `/dry_run`. The token stops working at once, the wire connection it opened is closed,
+and its event streams end within 10 seconds. Each is audited as `session_revoked`, with who asked and never the
+token.
+
+**Revoking does not stop anyone from logging in again.** When a credential has leaked:
+
+1. Close the way in first. For a password, change it. A client that authenticates by mTLS or OIDC reconnects by
+   itself, so revoke its certificate or token at the issuer, or delete the user.
+2. Revoke all of the user's sessions.
+3. Repeat until it finds none (`has_sessions` is false in the dry run). A login already under way with the old
+   password can finish just after the first pass.
+4. Revoke the user's [API tokens](#rotating-and-revoking) if they may have leaked too. They are separate credentials.
+
+What to know about its reach:
+
+- A wire connection goes on working after its session expires or logs out, and is no longer listed then.
+  `revoke-user` still closes it, and so does `revoke` with the digest, if you have it.
+- Deleting a user ends their sessions and closes their connections on every node: at once on the node that deletes
+  and on those it reaches, and within 10 seconds of hearing of the deletion on any other. A
+  [node cut off](#a-node-cut-off-from-the-cluster) has not heard.
+- A node that does not answer is named, never skipped in silence. One session that no other node has is then refused
+  with a 503, because the silent node may hold it; for a user, the nodes that answer are done and the result says it
+  is incomplete. A node taken out of service that the cluster still remembers as dead is named the same way.
+
 A session is for a person: one hour, one node, one address. A machine that reads over HTTP wants an API token.
+
+### A node cut off from the cluster
+
+A node admits users by its own replica of the user store. Cut off from the majority, it hears of no removal and no
+new password, and goes on admitting whoever it knew until it is back. By default that is what it does, so an
+outage of the majority does not disconnect every client.
+
+```
+MALACHI_ISOLATED_NODE_CUTOFF_MS=30000   stop admitting anyone after 30 s without the majority (default 0, off)
+```
+
+Set, a node past that time refuses logins (`node_isolated` over the wire), answers HTTP logins, sessions and API tokens
+with a 503, ends its event streams and closes every authenticated wire connection, since it cannot tell whose are still
+good. The price is that a cluster that has lost its majority serves nobody, so set it when a removed user keeping
+access for the length of an outage is worse than the outage. A value of a few seconds would also cut clients off
+during an ordinary leader election: 30000 leaves room for one.
+
+It admits again once it reaches the majority. Until its replica has caught up, a moment later, a login is still
+checked against what the node knew. A password changed during the outage may pass then, and the session it opens
+lasts: [revoke that user's sessions](#sessions) once the node is back if it matters.
 
 ### With authentication disabled
 
@@ -275,8 +343,9 @@ the client to it, revoke the first.
 
 A revocation is effective on each node as soon as its replica has applied it, normally at once, and an open
 stream ends within 10 seconds. **A node cut off from the rest of the cluster keeps admitting a revoked token
-until it rejoins**, because it reads its own copy. Only an expiry bounds that: each node checks it against its
-own clock.
+until it rejoins**, because it reads its own copy. Only an expiry, or a
+[cutoff](#a-node-cut-off-from-the-cluster) if you set one, bounds that. Each node checks
+an expiry against its own clock.
 
 An expired token is refused but not removed: it stays in `token list`, marked expired, and keeps its name until
 you revoke it. Something that creates a token per run, such as a CI job, should revoke it at the end of the run

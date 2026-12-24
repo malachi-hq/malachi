@@ -157,7 +157,10 @@ defmodule Malachi.Console.AccessMatrixTest do
     "/api/v1/policies/matrix_absent/define",
     "/api/v1/policies/matrix_absent/delete",
     "/api/v1/topics/matrix_absent/policy/bind",
-    "/api/v1/topics/matrix_absent/ranges/matrix_absent/seal"
+    "/api/v1/topics/matrix_absent/ranges/matrix_absent/seal",
+    "/api/v1/sessions/matrix_absent/revoke",
+    "/api/v1/users/matrix_absent/sessions/revoke",
+    "/api/v1/lockouts/matrix_absent/clear"
   ]
 
   test "every /api/v1 row that is not a GET is a mutation declared with its dry run, and only those listed here" do

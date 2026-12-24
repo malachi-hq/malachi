@@ -14,6 +14,7 @@ defmodule Malachi.WireAuthHardeningTest do
   alias Malachi.Auth.LockoutManager
   alias Malachi.RateLimiter
   alias Malachi.TCPAcceptorPool
+  alias Malachi.Test.BackgroundWrites
   alias Malachi.Test.CertFixtures
   alias Malachi.Test.JwtFixtures
   alias Malachi.Test.RouterTopology
@@ -77,11 +78,6 @@ defmodule Malachi.WireAuthHardeningTest do
   # Waits for every task running now on `Malachi.TaskSupervisor`, where `LockoutManager` writes: a handshake
   # starts its lockout write before it answers, so once these are gone every write the handshakes before this
   # call started has committed.
-  defp await_background_writes do
-    refs = for pid <- Task.Supervisor.children(Malachi.TaskSupervisor), do: Process.monitor(pid)
-    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _pid, _reason}, 10_000)
-  end
-
   # One token handshake on a fresh connection: `{ok?, session token or refusal}`.
   defp token_login(jwt) do
     {:ok, socket} = TCPHelper.connect()
@@ -174,7 +170,7 @@ defmodule Malachi.WireAuthHardeningTest do
       # A refused handshake is not a failed password: it does not count toward the lockout. The lockout writes
       # in the background, so every write those two handshakes could have started is awaited before the count
       # is read; reading it at once would pass whatever they wrote.
-      await_background_writes()
+      BackgroundWrites.await()
       assert LockoutManager.get_failed_attempts(username, @loopback) == 1
     end
 

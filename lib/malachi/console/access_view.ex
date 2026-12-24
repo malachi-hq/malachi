@@ -31,18 +31,24 @@ defmodule Malachi.Console.AccessView do
     }
   end
 
-  @doc "A lockout as JSON. Its times are Unix milliseconds in the store."
+  @doc """
+  A lockout as JSON. Its times are Unix milliseconds in the store. `locked_at` is `null` when it is no longer known
+  (`Malachi.Auth.LockoutRegistry.locked_at/2`), as in a lockout more than an hour old.
+  """
   @spec render_lockout(map()) :: map()
   def render_lockout(lockout) do
     %{
       "username" => Text.printable(lockout.username),
       "ip" => IPAddress.format(lockout.ip),
       "attempts" => lockout.attempt_count,
+      "locked_at" => iso8601(lockout.locked_at, :millisecond),
       "locked_until" => iso8601(lockout.locked_until, :millisecond),
       "remaining_ms" => lockout.time_remaining_ms
     }
   end
 
-  defp iso8601(nil, _unit), do: nil
-  defp iso8601(time, unit), do: time |> DateTime.from_unix!(unit) |> DateTime.to_iso8601()
+  @doc "A stored Unix `time` in `unit` as ISO 8601, `nil` for none."
+  @spec iso8601(integer() | nil, :second | :millisecond) :: String.t() | nil
+  def iso8601(nil, _unit), do: nil
+  def iso8601(time, unit), do: time |> DateTime.from_unix!(unit) |> DateTime.to_iso8601()
 end

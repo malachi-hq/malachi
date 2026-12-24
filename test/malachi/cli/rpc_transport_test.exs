@@ -41,7 +41,7 @@ defmodule Malachi.CLI.RpcTransportTest do
       tasks = Path.wildcard(Path.expand("../../../lib/mix/tasks/*.ex", __DIR__))
       connecting = Enum.filter(tasks, &(File.read!(&1) =~ "Rpc.connect("))
 
-      assert length(connecting) == 9
+      assert length(connecting) == 11
 
       for task <- connecting do
         text = File.read!(task)
