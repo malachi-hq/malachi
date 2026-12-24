@@ -1941,8 +1941,8 @@ defmodule Malachi.I18n do
           "it is still there."
     },
     "errors.cluster.control_plane_unavailable" => %{
-      "pt_BR" => "O plano de controle não respondeu. Leia os ranges bloqueados de novo antes de repetir.",
-      "en_US" => "The control plane did not answer. Read the blocked ranges again before retrying."
+      "pt_BR" => "O plano de controle não respondeu. Leia o estado atual de novo antes de repetir.",
+      "en_US" => "The control plane did not answer. Read the current state again before retrying."
     }
   }
 

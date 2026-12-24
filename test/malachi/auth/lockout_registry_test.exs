@@ -189,6 +189,46 @@ defmodule Malachi.Auth.LockoutRegistryTest do
     end
   end
 
+  describe "when a lockout started" do
+    @long %{@config | base_duration_ms: 6 * 3_600_000}
+
+    test "is the last failed attempt, the one that earned it" do
+      {state, _} = fail_n(Reg.new(), {"a", "1.1.1.1"}, 5, 700, @long)
+      # five attempts a millisecond apart, from 701 on
+      assert [%{locked_at: 705}] = Reg.list_locked(state, 1000)
+    end
+
+    test "is unknown once the counter is compacted, and stays so when a new counter starts" do
+      {state, _} = fail_n(Reg.new(), {"a", "1.1.1.1"}, 5, 0, @long)
+      {state, :ok} = Reg.apply(state, {:cleanup, 3_600_000}, 3_600_006)
+      assert [%{locked_at: nil}] = Reg.list_locked(state, 3_600_006)
+
+      # an attempt that got past the lock starts counting from one again, long after the lock was applied
+      {state, _} = fail_n(state, {"a", "1.1.1.1"}, 1, 4_000_000, @long)
+      assert [%{locked_at: nil, attempt_count: 5}] = Reg.list_locked(state, 4_000_001)
+    end
+  end
+
+  describe "locked_for and attempts_for" do
+    test "answer one user's, from every address in order or from one, leaving out what expired" do
+      {state, _} = fail_n(Reg.new(), {"a", "2.2.2.2"}, 5, 100, @config)
+      {state, _} = fail_n(state, {"a", "1.1.1.1"}, 5, 100, @config)
+      {state, _} = fail_n(state, {"a", "3.3.3.3"}, 5, 0, %{@config | base_duration_ms: 50})
+      {state, _} = fail_n(state, {"a", "4.4.4.4"}, 2, 100, @config)
+      {state, _} = fail_n(state, {"b", "1.1.1.1"}, 5, 100, @config)
+
+      locked = Reg.locked_for(state.lockouts, "a", :all, 200)
+      assert Enum.map(locked, & &1.ip) == ["1.1.1.1", "2.2.2.2"]
+      assert Enum.all?(locked, &(&1.username == "a" and &1.locked_at == nil and &1.attempt_count == 5))
+      assert [%{ip: "2.2.2.2"}] = Reg.locked_for(state.lockouts, "a", "2.2.2.2", 200)
+      assert Reg.locked_for(state.lockouts, "a", "9.9.9.9", 200) == []
+
+      attempts = Reg.attempts_for(state, "a", :all)
+      assert Enum.sort(Map.keys(attempts)) == ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"]
+      assert %{"4.4.4.4" => %{count: 2}} = Reg.attempts_for(state, "a", "4.4.4.4")
+    end
+  end
+
   describe "replication safety" do
     test "the same command log at the same `now` yields the same state (deterministic)" do
       log = [

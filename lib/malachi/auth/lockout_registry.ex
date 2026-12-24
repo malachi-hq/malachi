@@ -110,13 +110,63 @@ defmodule Malachi.Auth.LockoutRegistry do
     end
   end
 
+  @typedoc "A lockout as a reader is told of it. `locked_at` is `nil` when it is no longer known."
+  @type info :: %{
+          username: String.t(),
+          ip: ip(),
+          locked_at: integer() | nil,
+          locked_until: integer(),
+          time_remaining_ms: pos_integer(),
+          attempt_count: pos_integer()
+        }
+
   @doc "Every account currently locked at `now`, as info maps."
-  @spec list_locked(t(), integer()) :: [map()]
-  def list_locked(%__MODULE__{lockouts: lockouts}, now) do
-    for {{username, ip}, %{locked_until: until, count: count}} <- lockouts, until > now do
-      %{username: username, ip: ip, locked_until: until, time_remaining_ms: until - now, attempt_count: count}
-    end
+  @spec list_locked(t(), integer()) :: [info()]
+  def list_locked(%__MODULE__{lockouts: lockouts, attempts: attempts}, now) do
+    for {key, lockout} <- lockouts, lockout.locked_until > now, do: info(key, lockout, Map.get(attempts, key), now)
   end
+
+  @doc """
+  The lockouts of `username` in force at `now`, from every address or from `ip` alone, in address order, out of a
+  `lockouts` map read without the attempts: `locked_at` is `nil` in all of them.
+  """
+  @spec locked_for(%{key() => lockout()}, String.t(), ip() | :all, integer()) :: [info()]
+  def locked_for(lockouts, username, ip, now) do
+    lockouts
+    |> of_user(username, ip)
+    |> Enum.filter(fn {_key, lockout} -> lockout.locked_until > now end)
+    |> Enum.sort()
+    |> Enum.map(fn {key, lockout} -> info(key, lockout, nil, now) end)
+  end
+
+  @doc "The failed attempts recorded for `username`, from every address or from `ip` alone, by address."
+  @spec attempts_for(t(), String.t(), ip() | :all) :: %{ip() => attempt()}
+  def attempts_for(%__MODULE__{attempts: attempts}, username, ip),
+    do: attempts |> of_user(username, ip) |> Map.new(fn {{_username, ip}, attempt} -> {ip, attempt} end)
+
+  defp of_user(map, username, :all), do: Enum.filter(map, fn {{u, _ip}, _value} -> u == username end)
+  defp of_user(map, username, ip), do: map |> Map.take([{username, ip}]) |> Enum.to_list()
+
+  defp info({username, ip}, %{locked_until: until, count: count} = lockout, attempt, now) do
+    %{
+      username: username,
+      ip: ip,
+      locked_at: locked_at(lockout, attempt),
+      locked_until: until,
+      time_remaining_ms: until - now,
+      attempt_count: count
+    }
+  end
+
+  @doc """
+  When `lockout` was applied: the time of the attempt that earned it, the last one of `attempt`. `nil` when the
+  counter is gone, as it is once it has been idle for an hour, or is not the one the lockout was counted
+  by, which a counter started again after that is not.
+  """
+  @spec locked_at(lockout() | info(), attempt() | nil) :: integer() | nil
+  def locked_at(%{count: count}, %{count: count, last_at: last_at}), do: last_at
+  def locked_at(%{attempt_count: count}, %{count: count, last_at: last_at}), do: last_at
+  def locked_at(_lockout, _attempt), do: nil
 
   # --- internals ---
 

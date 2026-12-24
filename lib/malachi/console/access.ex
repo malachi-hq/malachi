@@ -136,7 +136,8 @@ defmodule Malachi.Console.Access do
     {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange},
     # Acts on credentials, as the users' own routes do.
     {["api", "v1", "sessions", :param, "revoke"], :admin, Malachi.Console.Mutations.RevokeSession},
-    {["api", "v1", "users", :param, "sessions", "revoke"], :admin, Malachi.Console.Mutations.RevokeUserSessions}
+    {["api", "v1", "users", :param, "sessions", "revoke"], :admin, Malachi.Console.Mutations.RevokeUserSessions},
+    {["api", "v1", "lockouts", :param, "clear"], :admin, Malachi.Console.Mutations.ClearLockout}
   ]
 
   @mutation_routes for {path, level, _module} <- @mutations,
