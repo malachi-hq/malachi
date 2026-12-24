@@ -15,6 +15,7 @@ defmodule Malachi.Auth.SessionRevocationTest do
   alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
   alias Malachi.RateLimiter
+  alias Malachi.Test.RouterTopology
   alias Malachi.Test.StreamTCP
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
@@ -110,6 +111,8 @@ defmodule Malachi.Auth.SessionRevocationTest do
     end
 
     test "ends while it is streaming", ctx do
+      # a stream opens by the topic's routes, which a topology another suite published would send elsewhere
+      :ok = RouterTopology.clear()
       {socket, token} = wire!(ctx.username)
       topic = "revocation_#{System.unique_integer([:positive])}"
       {code, _} = TCPHelper.request(socket, Wire.create_topic_key(), 2, Wire.encode_create_topic_req(topic, 4))
