@@ -23,6 +23,12 @@ defmodule Malachi.Cluster.MachineVersionTest do
     on_exit(fn -> Application.delete_env(:malachi, :ra_machine_version_pin) end)
   end
 
+  test "every version this build implements names the release it came in, and none goes back in time" do
+    releases = Enum.map(1..MachineVersion.code_version(), &MachineVersion.first_release/1)
+    assert Enum.all?(releases, &match?({:ok, _}, Version.parse(&1)))
+    assert releases == Enum.sort(releases, Version)
+  end
+
   describe "apply/5" do
     test "applies a command introduced at or below the effective version" do
       assert {[{{:old, 1}, 1}], :applied} = MachineVersion.apply(meta(1), {:old, 1}, [], @table, &recording_apply/3)

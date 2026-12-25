@@ -76,10 +76,16 @@ cluster_node_eval() {
 # Node $1 as the Elixir expression that names it, for `cluster_node_eval`.
 cluster_node_atom() { echo "String.to_atom(~s(malachi@malachi$1))"; }
 
-# Switches cluster flag $2 on through node 1 of cluster $1. Status 1 when it is refused, the reason printed.
+# The release that switching cluster flag $1 on makes the rollback floor, as `mix malachi.flag enable` has to be told
+# it (Malachi.Flags), or nothing for a flag that ends no rollback.
+cluster_flag_floor() { case "$1" in batch_format) echo 0.30.0 ;; esac; }
+
+# Switches cluster flag $2 on through node 1 of cluster $1, accepting the rollback floor it ends at, if it has one.
+# Status 1 when it is refused, the reason printed.
 cluster_enable_flag() {
-  local out
-  out=$(cluster_node_task "$1" 1 "malachi.flag enable $2")
+  local out floor
+  floor=$(cluster_flag_floor "$2")
+  out=$(cluster_node_task "$1" 1 "malachi.flag enable $2${floor:+ --accept-floor $floor}")
   echo "$out" | grep -q "cluster flag enabled: $2" && return 0
   echo "the $2 flag could not be enabled: $(echo "$out" | tail -2 | tr '\n' ' ')"
   return 1

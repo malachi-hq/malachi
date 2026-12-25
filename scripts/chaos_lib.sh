@@ -70,6 +70,10 @@ FAILURES=()
 # as `{{topic, range}, segment}` (`SEGMENT_ID`), which tells one segment logged twice from two.
 ORPHANED_FENCE='reconciled [0-9]+ segment\(s\) whose store was fenced while the control plane still called them active|could not record the seal for [0-9]+ fenced segment\(s\)'
 SEAL_RECORD_FAILED='Segment .* was fenced but recording its seal failed'
+# A roll fences a segment and then records its seal, milliseconds apart. A heal pass on another node that asks in
+# between, or judges by a view of the control plane from before the seal, logs the segment as reconciled although the
+# roll had closed it. `SEAL_RECORDED_BY_ROLL` is the roll's own line for it, which tells the two apart.
+SEAL_RECORDED_BY_ROLL='roll of segment .*: seal recorded through'
 SEGMENT_ID='\{\{"[^"]*", [0-9]+\}, [0-9]+\}'
 
 say() { printf '\n== %s ==\n' "$1"; }
@@ -302,30 +306,36 @@ enable_stream_keys() {
   echo "the stream keys are on"
 }
 
-# Switches verbatim_replication on through node 1 and waits until every node sees it. Each node learns of a
-# flag on its own next refresh, up to half a minute later, and until then it pushes and copies records: traffic
-# that started earlier would certify a mix nobody can name. With VERBATIM_REPLICATION=0 it leaves the flag off
-# and the drill certifies the shape every release knows. Either way the result records which one it was, in
-# `details`; a drill that writes `details` of its own takes it from VERBATIM_MODE (null until this ran). Returns 1
-# with the reason in FLAG_PROBLEM.
+# Switches on the cluster flags that change how records are stored and replicated, through node 1, and then waits
+# until every node sees them: verbatim_replication unless VERBATIM_REPLICATION=0, and batch_format when
+# BATCH_FORMAT=1. Each node learns of a flag on its own next refresh, up to half a minute later, and until then it
+# works as before: traffic that started earlier would certify a mix nobody can name. The result records which ones
+# were on, in `details`; a drill that writes `details` of its own takes them from VERBATIM_MODE and BATCH_MODE (null
+# until this ran). Returns 1 with the reason in FLAG_PROBLEM.
 VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-1}"
+BATCH_FORMAT="${BATCH_FORMAT:-0}"
 VERBATIM_MODE=null
-enable_verbatim_replication() {
-  case "$VERBATIM_REPLICATION" in
-    0)
-      VERBATIM_MODE=false
-      CHAOS_DETAILS='{"verbatim_replication":false}'
-      echo "verbatim replication stays off (VERBATIM_REPLICATION=0)"
-      return 0 ;;
-    1) ;;
-    *) FLAG_PROBLEM="VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'"; return 1 ;;
-  esac
-  switch_flag_on verbatim_replication || return 1
-  FLAG_PROBLEM=$(cluster_await_flag malachi-cluster verbatim_replication) || return 1
-  VERBATIM_MODE=true
-  CHAOS_DETAILS='{"verbatim_replication":true}'
-  echo "verbatim replication is on, and every node sees it"
+BATCH_MODE=null
+enable_storage_flags() {
+  VERBATIM_MODE=$(flag_mode "$VERBATIM_REPLICATION") ||
+    { FLAG_PROBLEM="VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'"; return 1; }
+  BATCH_MODE=$(flag_mode "$BATCH_FORMAT") ||
+    { FLAG_PROBLEM="BATCH_FORMAT must be 0 or 1, got '$BATCH_FORMAT'"; return 1; }
+  storage_flags=""
+  [ "$VERBATIM_MODE" = true ] && storage_flags="verbatim_replication"
+  [ "$BATCH_MODE" = true ] && storage_flags="$storage_flags batch_format"
+  # All of them first, then one wait: a node reads them in the same refresh.
+  for flag in $storage_flags; do switch_flag_on "$flag" || return 1; done
+  for flag in $storage_flags; do
+    FLAG_PROBLEM=$(cluster_await_flag malachi-cluster "$flag") || return 1
+    echo "$flag is on, and every node sees it"
+  done
+  CHAOS_DETAILS="{\"verbatim_replication\":$VERBATIM_MODE,\"batch_format\":$BATCH_MODE}"
+  echo "storage flags: verbatim_replication=$VERBATIM_MODE batch_format=$BATCH_MODE"
 }
+
+# The JSON boolean of a 0 or 1 knob, or status 1 for anything else.
+flag_mode() { case "$1" in 0) echo false ;; 1) echo true ;; *) return 1 ;; esac; }
 
 # Re-sharding is lease-gated and the lease is elected, so an operator has to issue it on the node that
 # currently holds it; refusing elsewhere with "try another node" is the task's documented behaviour.

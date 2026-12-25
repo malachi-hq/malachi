@@ -19,6 +19,10 @@ name: Rolling upgrade certification
 # or not: a failure is read against the passing runs before it, and a pass keeps nothing otherwise. Kept 30 days,
 # about 2 MB a run.
 #
+# A second job runs scripts/docker-format-chaos.sh on its own runner: the batch format switched on under load, the
+# next build and back over batch segments, and the rollbacks below the floor that must be refused. It takes no input,
+# and is published with the first.
+#
 # Not a required check yet, like the storage drill: promote it once it has been green on its own.
 on:
   schedule:
@@ -98,10 +102,56 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  format-chaos:
+    name: Batch format activation certification
+    runs-on: ubuntu-latest
+    # The three checker windows are 33 minutes (900 + 480 + 600 s, and each phase waits out its window), before four
+    # image builds, the cluster start and two reads of each phase's writes: 43 minutes, as measured
+    # on the first run.
+    timeout-minutes: 80
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      # The full history and its tags: READER and BLIND are release tags, resolved and exported by git.
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Same cpuset split as the other drills: a runner has four cores, and the harness defaults assume eight.
+      - name: 🧱 Run the batch format activation certification
+        env:
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          CHAOS_COMMAND: scripts/docker-format-chaos.sh
+          CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
+          CHAOS_KEEP_EVIDENCE: always
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          CHAOS_RESULT_FILE="$RUNNER_TEMP/results/chaos-format.json" scripts/docker-format-chaos.sh
+
+      # if: always() because a failed certification is the run whose record matters most: the drill writes its
+      # JSON and keeps the logs of every container it replaced before exiting non-zero.
+      - name: 📤 Upload result and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-format
+          path: |
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/chaos/evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
   publish:
     name: Publish
     runs-on: ubuntu-latest
-    needs: upgrade-chaos
+    needs: [upgrade-chaos, format-chaos]
     # A failed certification is published too, the same way the node-fault drill's is: the page says it failed.
     # Only from main, and never from a run taken to another release by hand, which certifies a different pair, or
     # given a window of its own, which is not the nightly's.
@@ -146,7 +196,7 @@ jobs:
       - name: 📥 Download result
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: chaos-upgrade
+          pattern: chaos-*
           path: ${{ runner.temp }}/artifacts
           merge-multiple: true
 

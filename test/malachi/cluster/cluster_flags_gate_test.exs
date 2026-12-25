@@ -48,6 +48,18 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
     modes
   end
 
+  # A side effect that worked: it answers `:ok`, as raising the marker does.
+  defp note(parent, message) do
+    send(parent, message)
+    :ok
+  end
+
+  # A store with @cap on, and then paused.
+  defp paused_store(flags \\ [@cap]) do
+    {state, :ok} = ClusterFlags.apply(store(flags), {:pause_flag, @cap, :on})
+    state
+  end
+
   defp seen(modes), do: modes |> Agent.get(& &1) |> Enum.reverse()
 
   describe "read?/0" do
@@ -199,10 +211,10 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
       parent = self()
 
       adopt = fn flag ->
-        # #207 raises the data-directory format marker here, and the marker has to be up before anything
-        # believes the feature is on. Reading the cache from inside the side effect is how that order is
+        # The batch format raises the data-directory format marker here, and the marker has to be up before
+        # anything believes the feature is on. Reading the cache from inside the side effect is how that order is
         # pinned.
-        send(parent, {:adopting, flag, ClusterFlagsCache.enabled()})
+        note(parent, {:adopting, flag, ClusterFlagsCache.enabled()})
       end
 
       capture_log(fn ->
@@ -216,7 +228,7 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
     test "a flag is adopted once, not on every tick" do
       parent = self()
       read = fn _mode -> {:ok, store([@cap])} end
-      adopt = fn flag -> send(parent, {:adopted, flag}) end
+      adopt = fn flag -> note(parent, {:adopted, flag}) end
 
       capture_log(fn ->
         Enum.each(1..3, fn _ -> ClusterFlagsCache.refresh(read: read, advertised: [@cap], adopt: adopt) end)
@@ -242,11 +254,61 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
       parent = self()
 
       capture_log(fn ->
-        ClusterFlagsCache.refresh(read: read, advertised: [@cap], adopt: fn flag -> send(parent, {:retried, flag}) end)
+        ClusterFlagsCache.refresh(read: read, advertised: [@cap], adopt: fn flag -> note(parent, {:retried, flag}) end)
       end)
 
       assert_received {:retried, @cap}
       assert ClusterFlagsCache.enabled() == [@cap]
+    end
+
+    test "a side effect that fails is logged and retried on the next tick, with the process alive" do
+      read = fn _mode -> {:ok, store([@cap])} end
+
+      log =
+        capture_log(fn ->
+          assert ClusterFlagsCache.refresh(
+                   read: read,
+                   advertised: [@cap],
+                   adopt: fn _flag -> {:error, {:io, :enospc}} end
+                 ) == :ok
+        end)
+
+      assert log =~ Malachi.I18n.t(:cluster_flag_adoption_failed, flag: @cap, reason: inspect({:io, :enospc}))
+      refute ClusterFlagsCache.enabled?(@cap)
+      refute ClusterFlagsCache.active?(@cap)
+      # The store was read: only the flag whose side effect failed is withheld.
+      assert ClusterFlagsCache.read?()
+
+      capture_log(fn -> ClusterFlagsCache.refresh(read: read, advertised: [@cap], adopt: fn _flag -> :ok end) end)
+      assert ClusterFlagsCache.enabled?(@cap)
+    end
+
+    test "a flag whose side effect fails does not hold back another" do
+      adopt = fn flag -> if flag == @cap, do: {:error, :no_marker}, else: :ok end
+
+      capture_log(fn ->
+        ClusterFlagsCache.refresh(
+          read: fn _mode -> {:ok, store([@cap, :compaction])} end,
+          advertised: [@cap, :compaction],
+          adopt: adopt
+        )
+      end)
+
+      assert ClusterFlagsCache.enabled() == [:compaction]
+    end
+
+    test "a paused flag is adopted too: the floor holds whether or not new work uses the feature" do
+      parent = self()
+
+      capture_log(fn ->
+        ClusterFlagsCache.refresh(
+          read: fn _mode -> {:ok, paused_store()} end,
+          advertised: [@cap],
+          adopt: fn flag -> note(parent, {:adopted, flag}) end
+        )
+      end)
+
+      assert_received {:adopted, @cap}
     end
 
     test "logs the adoption through I18n" do
@@ -259,7 +321,64 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
     end
   end
 
+  describe "active?/1" do
+    test "a flag is active once on, not while paused, and again when resumed" do
+      refresh = fn state ->
+        capture_log(fn -> ClusterFlagsCache.refresh(read: fn _mode -> {:ok, state} end, advertised: [@cap]) end)
+      end
+
+      refute ClusterFlagsCache.active?(@cap)
+
+      refresh.(store([@cap]))
+      assert ClusterFlagsCache.active?(@cap)
+
+      refresh.(paused_store())
+      refute ClusterFlagsCache.active?(@cap)
+      assert ClusterFlagsCache.enabled?(@cap)
+      assert ClusterFlagsCache.paused() == [@cap]
+
+      refresh.(store([@cap]))
+      assert ClusterFlagsCache.active?(@cap)
+      assert ClusterFlagsCache.paused() == []
+    end
+
+    test "a lagging read that has not reached the flag yet does not resume a paused one" do
+      ClusterFlagsCache.adopt(paused_store(), advertised: [@cap])
+      ClusterFlagsCache.adopt(store([]), advertised: [@cap])
+
+      assert ClusterFlagsCache.enabled?(@cap)
+      refute ClusterFlagsCache.active?(@cap)
+    end
+
+    test "a node that has not read the store has nothing active" do
+      refute ClusterFlagsCache.active?(@cap)
+      assert ClusterFlagsCache.paused() == []
+    end
+
+    test "a pause alone is written, and a tick that repeats it is not" do
+      assert ClusterFlagsCache.put([@cap]) == :published
+      assert ClusterFlagsCache.put([@cap], [@cap]) == :published
+      assert ClusterFlagsCache.put([@cap], [@cap]) == :unchanged
+    end
+  end
+
   describe "the gate" do
+    test "refuses a paused flag this build lacks as it does an active one" do
+      parent = self()
+
+      capture_io(:stderr, fn ->
+        capture_log(fn ->
+          ClusterFlagsCache.refresh(
+            read: fn _mode -> {:ok, paused_store()} end,
+            advertised: [],
+            halt_fun: &send(parent, {:halted, &1})
+          )
+        end)
+      end)
+
+      assert_received {:halted, 78}
+    end
+
     test "refuses to serve when an enabled flag names a capability this build lacks" do
       parent = self()
 
@@ -309,7 +428,7 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
           ClusterFlagsCache.refresh(
             read: fn _mode -> {:ok, store([@cap, :compaction])} end,
             advertised: [:compaction],
-            adopt: fn flag -> send(parent, {:adopted, flag}) end,
+            adopt: fn flag -> note(parent, {:adopted, flag}) end,
             halt_fun: &send(parent, {:halted, &1})
           )
         end)

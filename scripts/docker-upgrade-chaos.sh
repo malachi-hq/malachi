@@ -11,7 +11,7 @@
 # test/support/upgrade_canary.patch applied, so it has what no release has yet: a capability and a cluster
 # flag (upgrade_canary), a metadata command at the next machine version ({:canary_note, topic, note} at NEW's
 # @code_version, read from the patched tree), a
-# replication cast older builds do not know, and a data format (2) its flag raises the marker to. Every node
+# replication cast older builds do not know, and a data format (4) its flag raises the marker to. Every node
 # keeps its volume across every swap.
 #
 # Phase 0, only while OLD is the working tree: the data of the newest release, carried over. The cluster starts
@@ -31,7 +31,7 @@
 # Phase 2, roll back before the flip: every node goes back to OLD, still under load. This must succeed.
 # Phase 3, roll forward, finalize, flip, and a rollback that must be refused: every node goes to NEW under
 #   the pin, then the pin is removed node by node, which moves the control plane to NEW's version, where the
-#   canary command applies. The flag is switched on, which raises every data directory to format 3, and then
+#   canary command applies. The flag is switched on, which raises every data directory to format 4, and then
 #   verbatim_replication, off until here because an OLD node may not know the frames it sends. Node 3 is
 #   then started on OLD: it must exit 78 with the format marker's refusal (#189), its data directory (segment
 #   files and control-plane state) must be byte for byte what it was, and the other two must keep serving.
@@ -53,7 +53,7 @@
 set -uo pipefail
 # The data format the canary flag raises a directory to (test/support/upgrade_canary.patch): one past the
 # newest format a release reads, so the OLD build refuses the directory whatever release it is.
-CANARY_FORMAT=3
+CANARY_FORMAT=4
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 export SRV_CPUSET="${SRV_CPUSET:-2,3,4,5,6,7}" LT_CPUSET="${LT_CPUSET:-0,1}"
 export RF=3
@@ -86,6 +86,7 @@ CHAOS_TOPIC=chaos_upgrade_p1
 # `finish`: the result is written and the images this run built are removed.
 CHAOS_CERTIFICATION="UPGRADE AND ROLLBACK CERTIFICATION"
 source "$(dirname "$0")/chaos_lib.sh"
+source "$(dirname "$0")/upgrade_lib.sh"
 COMPOSE="$COMPOSE -f docker-compose.upgrade.yml"
 
 # A run that cannot start is still recorded, as failed, so the nightly job publishes that it did not certify
@@ -104,16 +105,6 @@ version_at_least() {
     for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 }
     exit 0
   }'
-}
-
-absolute() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
-
-# Applies patch $2 to the tree in $1. GIT_CEILING_DIRECTORIES stops git from finding the repository the scratch
-# dir sits in, which would make it apply the patch to the checkout instead of to the tree.
-apply_to() {
-  patch_file=$(absolute "$2")
-  (cd "$1" && GIT_CEILING_DIRECTORIES="$(dirname "$1")" git apply "$patch_file") ||
-    abort_run "the $3 patch ($2) does not apply to the $4 tree"
 }
 
 # --- the two images ---
@@ -179,20 +170,6 @@ resolve_old_ref() {
   fi
 }
 
-# The working tree as it is, uncommitted changes included, minus what git ignores and what was deleted, into
-# directory $1. Through a file for the same reason as OLD's export: an extracting tar that stops at the end
-# marker would leave the creating one to die of SIGPIPE writing its padding.
-copy_working_tree() {
-  git ls-files -z --cached --others --exclude-standard |
-    while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done |
-    tar --null -T - -cf "$WORK/tree-$(basename "$1").tar" && tar -xf "$WORK/tree-$(basename "$1").tar" -C "$1" ||
-    abort_run "could not copy the working tree"
-}
-
-# The release of $1's tree, X.Y.Z, and its machine version.
-tree_version() { grep '@version' "$1/mix.exs" | head -1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/'; }
-tree_pin() { sed -n 's/^  @code_version \([0-9][0-9]*\)$/\1/p' "$1/lib/malachi/cluster/machine_version.ex"; }
-
 prepare_contexts() {
   OLD_CTX="$WORK/ctx-old"
   NEW_CTX="$WORK/ctx-new"
@@ -256,21 +233,10 @@ build_upgrade_images() {
   # override requires an image for every node and compose reads the whole file whatever service a command names.
   for n in 1 2 3; do place "$n" "${DATA_IMAGE:-$OLD_IMAGE}"; done
   OWN_IMAGES=()
-  if [ -n "$OLD_FROM_TREE" ]; then
-    docker build -q -t "$DATA_IMAGE" -f "$DATA_CTX/benchmark/Dockerfile.loadtest" "$DATA_CTX" >"$WORK/build-data.log" 2>&1 ||
-      { tail -20 "$WORK/build-data.log"; abort_run "the DATA image did not build"; }
-    OWN_IMAGES=("$DATA_IMAGE")
-  fi
-  # Each from its own tree and its own Dockerfile, so OLD is built the way its release was.
-  docker build -q -t "$OLD_IMAGE" -f "$OLD_CTX/benchmark/Dockerfile.loadtest" "$OLD_CTX" >"$WORK/build-old.log" 2>&1 ||
-    { tail -20 "$WORK/build-old.log"; abort_run "the OLD image did not build"; }
-  OWN_IMAGES+=("$OLD_IMAGE")
-  docker build -q -t "$NEW_IMAGE" -f "$NEW_CTX/benchmark/Dockerfile.loadtest" "$NEW_CTX" >"$WORK/build-new.log" 2>&1 ||
-    { tail -20 "$WORK/build-new.log"; abort_run "the NEW image did not build"; }
-  OWN_IMAGES+=("$NEW_IMAGE")
-  # The checker and the load generator stay on the working tree without the canary: they are clients.
-  $COMPOSE build loadtest >"$WORK/build-loadtest.log" 2>&1 ||
-    { tail -20 "$WORK/build-loadtest.log"; abort_run "the load generator image did not build"; }
+  [ -n "$OLD_FROM_TREE" ] && build_tree_image "$DATA_IMAGE" "$DATA_CTX" DATA
+  build_tree_image "$OLD_IMAGE" "$OLD_CTX" OLD
+  build_tree_image "$NEW_IMAGE" "$NEW_CTX" NEW
+  build_client_image
 }
 
 # A node that comes back must restart its own members of the metadata vnodes: ra does not, and releases
@@ -290,18 +256,6 @@ choose_control_plane() {
     VNODE_RULE="unsharded, no split: $OLD_REF does not resume its vnode members after a restart (#136)"
   fi
   echo "control plane: $MALACHI_LOG_VNODES vnodes ($VNODE_RULE)"
-}
-
-# Node $1 runs image $2 from its next recreate on.
-place() {
-  export "UPGRADE_IMAGE_$1=$2"
-  NODE_IMAGES[$(($1 - 1))]="$2"
-}
-
-# Swaps node $1 to image $2 and certifies the swap (`roll_node`).
-swap() {
-  place "$1" "$2"
-  roll_node "malachi$1" "$3"
 }
 
 # Swaps node $1 to image $2 with no traffic to measure, as phase 0 does: the cluster must reconverge, and
@@ -357,8 +311,6 @@ carry_data_over() {
 
 # --- phases ---
 
-ACKED_BY_PHASE="{}"
-ACKED_TOTAL=0
 # What is known about OLD so far; `record_details` writes whatever is set, so each starts empty.
 OLD_SHA=""
 OLD_VERSION=""
@@ -372,33 +324,6 @@ DATA_RULE=""
 DATA_VERSION=""
 DATA_PIN=""
 DATA_IMAGE=""
-
-begin_phase() {
-  PHASE=$1
-  PHASE_WINDOW_S=$2
-  PHASE_STARTED=$(date +%s)
-  CHAOS_TOPIC="chaos_upgrade_p$1"
-  rm -f "$WORK/acked.log"
-  start_checker "$2" "p$1"
-  start_traffic "$2"
-  sleep 10
-}
-
-# Closes the phase's window and checks its invariants. A phase whose steps outlasted its window measured
-# availability against a checker that had stopped, so that is a failure of its own, named, rather than a
-# stuck count blamed on the cluster. How long the phase took is printed either way: the slack left in a
-# window is what says whether it can take a few more outage waits.
-end_phase() {
-  elapsed=$(($(date +%s) - PHASE_STARTED))
-  echo "phase $PHASE took ${elapsed}s of its ${PHASE_WINDOW_S}s window"
-  [ "$elapsed" -lt "$PHASE_WINDOW_S" ] ||
-    fail "phase $PHASE took ${elapsed}s, past its ${PHASE_WINDOW_S}s checker window; raise PHASE${PHASE}_WINDOW_S"
-  close_window
-  ACKED_TOTAL=$((ACKED_TOTAL + ${ACKED_WRITES:-0}))
-  ACKED_BY_PHASE=$(echo "$ACKED_BY_PHASE" | jq -c --arg p "phase$PHASE" --argjson n "${ACKED_WRITES:-0}" '.[$p] = $n')
-  verify_acked
-  check_convergence
-}
 
 # What node $1 says, from inside it, about the outage a wait is stuck on (see `outage_snapshot`): what its
 # membership server is doing (status, mailbox length and stack, read first and without a call, since a server held
@@ -460,12 +385,6 @@ canary_and_cache() {
   node_eval "$1" "n = $(node_atom "$1"); r = :rpc.call(n, GenServer, :call, [Malachi.LogBroker, {:canary_note, ~s($CHAOS_TOPIC), $2}]); b = :rpc.call(n, :sys, :get_state, [Malachi.LogBroker]).broker; t = :rpc.call(n, Malachi.Cluster.DSRSM, :get_topic, [b.dsrsm, ~s($CHAOS_TOPIC)]); IO.inspect(r, label: :reply); IO.inspect(Map.get(t || %{}, :canary_note), label: :canary_note)"
 }
 
-# The effective machine version of node $1's cluster flag store, which every control-plane machine shares.
-effective_version() {
-  node_eval "$1" "IO.inspect(:rpc.call($(node_atom "$1"), :ra_counters, :counters, [{Malachi.LogClusterFlags, $(node_atom "$1")}, [:effective_machine_version]]))" |
-    sed -n 's/.*effective_machine_version: \([0-9][0-9]*\).*/\1/p' | tail -1
-}
-
 # How many replication casts node $1 dropped as unknown, read from its /metrics like an operator would.
 # The script runs in the node's shell from stdin, and neither the password nor the session token is ever a
 # process argument there (#180): ash's printf is a builtin, wget takes the login body from stdin, and the
@@ -485,12 +404,6 @@ token=$(login token)
 printf 'GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nAccept: text/plain\r\n\r\n' "$token" |
   nc -w 5 127.0.0.1 4041
 EOF
-}
-
-# The format recorded in node $1's data-directory marker.
-marker_format() {
-  docker exec "malachi-cluster-$1" sh -c 'cat /data/malachi_log/malachi.format' 2>/dev/null |
-    sed -n 's/^format=\([0-9][0-9]*\)$/\1/p'
 }
 
 mixed_cluster_checks() {
@@ -528,16 +441,6 @@ mixed_cluster_checks() {
   fi
 }
 
-# Polls "$@" until it prints a number above zero, up to 30 tries.
-await_value_positive() {
-  for _ in $(seq 1 30); do
-    got=$("$@")
-    [ "${got:-0}" -gt 0 ] 2>/dev/null && return 0
-    sleep 2
-  done
-  return 1
-}
-
 split_ring() {
   event "p1: splitting the metadata ring from $MALACHI_LOG_VNODES to $SPLIT_TO vnodes on NEW"
   before=$(acked_count)
@@ -554,103 +457,14 @@ check_ring() {
 
 refused_rollback() {
   event "p3: node 3 started on OLD after the flip must refuse its data directory"
-  capture_logs malachi-cluster-3 "p3 NEW node 3 before the refused rollback"
-  $COMPOSE stop malachi3 >/dev/null 2>&1
-  # Counted once node 3 has stopped, as `roll_node` does: counted before, the acks node 3 took while it still
-  # ran would pass the quorum-on-2/3 check below without nodes 1 and 2 ever acknowledging a write alone.
-  before=$(acked_count)
-  volume=$(data_volume_of malachi-cluster-3)
-  volume_md5 "$volume" "$NEW_IMAGE" >"$WORK/md5-before.txt" || fail "could not read node 3's data before the rollback"
-
-  place 3 "$OLD_IMAGE"
-  export UPGRADE_RESTART_3=on-failure:3
-  $COMPOSE up -d malachi3 >/dev/null 2>&1 || fail "compose could not start node 3 on OLD"
-
-  refused=""
-  for _ in $(seq 1 60); do
-    state=$(docker inspect malachi-cluster-3 --format '{{.State.Status}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{end}}')
-    case "$state" in
-      *" healthy") break ;;
-      *" 78"*) refused=yes; break ;;
-    esac
-    sleep 2
-  done
-  $COMPOSE stop malachi3 >/dev/null 2>&1
-  logs=$(docker logs malachi-cluster-3 2>&1)
-  capture_logs malachi-cluster-3 "p3 OLD node 3, refused"
-
-  if [ -z "$refused" ]; then
-    fail "node 3 on OLD did not exit 78 on a format $CANARY_FORMAT directory (last state: $state)"
-  elif ! echo "$logs" | grep -q "REFUSING TO START (exit 78): the format marker .* records format $CANARY_FORMAT"; then
-    fail "node 3 on OLD exited 78 without the format marker's refusal: $(echo "$logs" | grep "REFUSING" | tail -1)"
-  else
-    echo "node 3 on OLD refused the format $CANARY_FORMAT directory with exit 78"
-  fi
-
-  volume_md5 "$volume" "$NEW_IMAGE" >"$WORK/md5-after.txt" || fail "could not read node 3's data after the rollback"
-  if [ -s "$WORK/md5-before.txt" ] && diff -q "$WORK/md5-before.txt" "$WORK/md5-after.txt" >/dev/null; then
-    echo "node 3's data directory is byte for byte what it was ($(wc -l <"$WORK/md5-before.txt" | tr -d ' ') files)"
-  else
-    diff "$WORK/md5-before.txt" "$WORK/md5-after.txt" | head -20
-    fail "node 3's data directory changed across the refused start"
-  fi
-
-  print_survivors malachi3
-  require_progress "$before" "the refused rollback of node 3 (quorum on 2/3)"
-  if serves_through malachi1,malachi2; then
-    echo "nodes 1 and 2 serve a clean produce while node 3 is down"
-  else
-    fail "nodes 1 and 2 did not serve a clean produce while node 3 was down"
-  fi
+  take_node3_down "p3 NEW node 3 before the refused rollback" "the rollback" "$NEW_IMAGE"
+  refused_start "$OLD_IMAGE" OLD "format $CANARY_FORMAT directory" "format marker's refusal" \
+    "the format marker .* records format $CANARY_FORMAT"
+  node3_data_unchanged "the rollback" "$NEW_IMAGE"
+  others_serve_without_node3 "the refused rollback of node 3"
 
   export UPGRADE_RESTART_3=on-failure
   swap 3 "$NEW_IMAGE" "p3: node 3 back on NEW"
-}
-
-# Invariant: no process crashed on a message it did not know, in any container of the run, the replaced ones
-# included (their logs were saved before each recreate).
-# Any crash report fails the run, in a NEW build's log and in an OLD one's, with one exception: a crash an OLD
-# build is known to have, listed below with the change that fixed it. A released build cannot be fixed by
-# certifying the next one, but only a crash someone has read and named is excused: a crash in an OLD log over a
-# message it did not know, whatever form it takes (an unknown tag, or a known tag in a shape it cannot read),
-# is what the upgrade itself causes, and fails. An excused crash is printed all the same, so it is seen.
-CRASH_ANY="FunctionClauseError|GenServer .* terminating|\*\* \(EXIT\)"
-# One extended regex per known crash, matched against the line after its "GenServer ... terminating" line.
-OLD_KNOWN_CRASHES=(
-  # A heal or retention coordinator dying on the broker's :metadata call timing out while other nodes restart.
-  # Fixed by fix(cluster): heal and retention skip a pass the broker cannot answer (#196).
-  'GenServer\.call\(Malachi\.LogBroker, :metadata'
-  # The same coordinator dying on the call that hands the broker its heal commands, met with v0.18.0. The same fix.
-  'GenServer\.call\(Malachi\.LogBroker, \{:apply_heal'
-  # A heal coordinator dying on the membership server's :alive_members call timing out while a peer leaves or
-  # rejoins, met with v0.28.4. The entry matches any OLD process that dies on that call, not only the healer;
-  # only OLD logs are filtered, so a build of this tree is still failed on it.
-  # Fixed by fix(cluster): heal tick skips a pass the membership server cannot answer.
-  'GenServer\.call\(Malachi\.LogMembership, :alive_members'
-)
-
-# $1 with every crash report of an OLD_KNOWN_CRASHES kind removed: the "GenServer ... terminating" line and
-# everything up to the next timestamped line.
-# Closed when in doubt: with no entry it removes nothing, an entry that matches an empty line makes it fail (an
-# empty regex, .* or () matches every line and would excuse every crash), and so does an entry awk cannot read,
-# rather than print what it read before the error. An entry that matches only almost every line (a single space)
-# is not caught: the list is reviewed like the rest of the script.
-without_known_crashes() {
-  if [ "${#OLD_KNOWN_CRASHES[@]}" -eq 0 ]; then
-    cat "$1"
-    return
-  fi
-  for entry in "${OLD_KNOWN_CRASHES[@]}"; do
-    KNOWN_CRASH="$entry" awk 'BEGIN { exit ("" ~ ENVIRON["KNOWN_CRASH"]) }' || return 2
-  done
-  # Through the environment, not -v: awk reads escape sequences in a -v value, which would turn the regexes'
-  # backslashes into nothing and leave them unbalanced.
-  KNOWN_CRASHES=$(IFS='|'; echo "${OLD_KNOWN_CRASHES[*]}") awk '
-    skipping && /^[0-9][0-9]:[0-9][0-9]:/ { skipping = 0 }
-    skipping { next }
-    /GenServer .* terminating/ { held = $0; if ((getline line) > 0) { if (line ~ ENVIRON["KNOWN_CRASHES"]) { skipping = 1; next } print held; print line; next } print held; next }
-    { print }
-  ' "$1"
 }
 
 # Whether image $1 (a line of `images.txt`) is a build of this tree: NEW always, OLD too when OLD is the working
@@ -658,82 +472,6 @@ without_known_crashes() {
 # known faults are only reported.
 built_from_tree() {
   [ "$1" != "${DATA_IMAGE:-}" ] && { [ -n "$OLD_FROM_TREE" ] || [ "$1" != "$OLD_IMAGE" ]; }
-}
-
-check_no_crash() {
-  say "invariant: no process crashed on a message it did not know"
-  for n in 1 2 3; do capture_logs "malachi-cluster-$n" "end of the drill"; done
-  crashed=0
-  for f in "$WORK/logs/"*.log; do
-    [ -f "$f" ] || continue
-    seq=$(basename "$f" | cut -d- -f1)
-    image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
-    # The known crashes are a release's: OLD's when OLD is one, and DATA's. A build of this tree excuses none.
-    if built_from_tree "$image"; then
-      checked=$(cat "$f")
-    elif ! checked=$(without_known_crashes "$f"); then
-      fail "OLD_KNOWN_CRASHES holds an entry that matches an empty line or one awk cannot read as a regular expression"
-      checked=$(cat "$f")
-    fi
-    if echo "$checked" | grep -qE "$CRASH_ANY"; then
-      echo "--- $(basename "$f") (${image:-unknown image})"
-      echo "$checked" | grep -E -A 5 "$CRASH_ANY" | head -20
-      crashed=1
-    elif grep -qE "$CRASH_ANY" "$f"; then
-      build=OLD
-      [ "$image" = "${DATA_IMAGE:-}" ] && build=DATA
-      echo "--- $(basename "$f") ($build, a crash it is known to have, listed in OLD_KNOWN_CRASHES; not failed)"
-      grep -E -A 3 "$CRASH_ANY" "$f" | head -8
-    fi
-  done
-  if [ "$crashed" = 0 ]; then
-    echo "no crash report the certification counts in any of the $(grep -c . "$WORK/logs/index.txt") saved container logs"
-  else
-    fail "a process crashed during the upgrade (see the logs above)"
-  fi
-}
-
-# Invariant: no build of this tree left a segment fenced in its store while the control plane still called it
-# active (`ORPHANED_FENCE` in chaos_lib.sh). Its range refuses every write until a heal pass reconciles it, so
-# a drill that only measures acks can pass through one when the outage happens to fall between two checks.
-# Read from the logs check_no_crash captured at the end, so it runs after it. One failure for the run, counting
-# distinct segments: the same container's log can be captured twice. What only a release logged, and a roll's
-# seal that failed to record (the fence is sent again), are reported without failing.
-check_no_orphaned_fence() {
-  say "invariant: no fenced segment was left unsealed"
-  orphaned_files=0
-  orphaned_segments=""
-  reported=0
-  for f in "$WORK/logs/"*.log; do
-    [ -f "$f" ] || continue
-    seq=$(basename "$f" | cut -d- -f1)
-    image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
-    step=$(awk -v s="$seq" '$1 == s {$1 = ""; $2 = ""; sub(/^ +/, ""); print}' "$WORK/logs/index.txt" 2>/dev/null)
-    lines=$(grep -E "$ORPHANED_FENCE" "$f")
-    if [ -n "$lines" ] && built_from_tree "$image"; then
-      orphaned_files=$((orphaned_files + 1))
-      echo "--- $(basename "$f") (${image:-unknown image}${step:+, $step})"
-      echo "$lines" | head -5
-      orphaned_segments="$orphaned_segments$(echo "$lines" | grep -oE "$SEGMENT_ID")
-"
-    elif [ -n "$lines" ]; then
-      echo "--- $(basename "$f") (${image}, a release: reported, not failed)"
-      echo "$lines" | head -3
-      reported=$((reported + $(echo "$lines" | grep -c .)))
-    fi
-    seal_failures=$(grep -cE "$SEAL_RECORD_FAILED" "$f")
-    if [ "${seal_failures:-0}" -gt 0 ]; then
-      echo "--- $(basename "$f") (${image:-unknown image}): $seal_failures roll seal(s) failed to record; the fence is sent again, so reported, not failed"
-      reported=$((reported + seal_failures))
-    fi
-  done
-  [ "$reported" -gt 0 ] && echo "$reported fence line(s) reported without failing"
-  if [ "$orphaned_files" -gt 0 ]; then
-    segments=$(printf '%s' "$orphaned_segments" | grep -v '^$' | sort -u | grep -c .)
-    fail "a build of this tree left $segments distinct segment(s) fenced but unsealed, in $orphaned_files saved log(s) (see above)"
-  else
-    echo "no build of this tree left a fenced segment unsealed"
-  fi
 }
 
 record_details() {
@@ -840,7 +578,7 @@ done
 # Under the phase's traffic, with every node on NEW: the pushes change shape mid-stream, and node 3, stopped by
 # the refused rollback below, catches up on what it missed by copying frames.
 [ "$VERBATIM_REPLICATION" = 0 ] || event "p3: switching verbatim replication on under traffic"
-enable_verbatim_replication || fail "$FLAG_PROBLEM"
+enable_storage_flags || fail "$FLAG_PROBLEM"
 
 refused_rollback
 end_phase

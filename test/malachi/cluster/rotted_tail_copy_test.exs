@@ -264,7 +264,7 @@ defmodule Malachi.Cluster.RottedTailCopyTest do
            directory: target_directory,
            apply_command: fn _command -> :ok end,
            on_result: fn _result -> :ok end,
-           verbatim: fn -> unquote(verbatim) end,
+           verbatim: fn _format -> unquote(verbatim) end,
            peer_scrubber_for: fn ^source_ref -> peer end,
            interval: 60_000},
           id: :target_scrubber

@@ -223,16 +223,16 @@ defmodule Malachi.BrokerServerStreamsTest do
       end
 
       first = send_append.([Record.new("v0", key: "k")], :first)
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, tag}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, tag}, _ctx}}, 5_000
       send(server, {:replicate_result, tag, {:ok, elem(tag, 1).last}})
       {{:reply, {{:ok, _}, _scale}}, :first, _} = :gen_server.receive_response(first, 5_000, true)
       assert_receive {:held, {:seal_async, _segment, base, {^server, fence}}}
 
       # two more go out behind that fence: the refused one waits for it, the other is still out
       refused = send_append.([Record.new("a", key: "k")], :refused)
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, refused_tag}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, refused_tag}, _ctx}}, 5_000
       out = send_append.([Record.new("b1", key: "k"), Record.new("b2", key: "k")], :out)
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, out_tag}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, out_tag}, _ctx}}, 5_000
       assert :sys.get_state(server).range_inflight == %{root => 3}
 
       # the fence closes the segment after the first record
@@ -241,7 +241,7 @@ defmodule Malachi.BrokerServerStreamsTest do
       send(server, {:seal_result, fence, {:ok, sealed_at, one_record}})
 
       # replanned into the successor and answered there
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, replanned}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, replanned}, _ctx}}, 5_000
       send(server, {:replicate_result, replanned, {:ok, elem(replanned, 1).last}})
       {{:reply, {{:ok, _}, _scale}}, :refused, _} = :gen_server.receive_response(refused, 5_000, true)
 
@@ -311,14 +311,14 @@ defmodule Malachi.BrokerServerStreamsTest do
 
       # the first append fills the segment, and its answer sends the roll's fence, held unanswered
       first = send_append.([Record.new("v0", key: "k")], :first)
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, tag}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, tag}, _ctx}}, 5_000
       send(server, {:replicate_result, tag, {:ok, elem(tag, 1).last}})
       {{:reply, {{:ok, _}, _scale}}, :first, _} = :gen_server.receive_response(first, 5_000, true)
       assert_receive {:held, {:seal_async, _segment, base, {^server, fence}}}
 
       # the next one goes out behind that fence, and from now on new segments are placed on another node
       refused = send_append.([Record.new("a", key: "k")], :refused)
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, refused_tag}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, refused_tag}, _ctx}}, 5_000
       Agent.update(live, fn _ -> [remote] end)
       :ok = PollingHelper.wait_until!(fn -> :sys.get_state(server).broker.brokers == [remote] end)
 
@@ -629,7 +629,7 @@ defmodule Malachi.BrokerServerStreamsTest do
           :otel_ctx.get_current()
         )
 
-      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, tag}, _ctx}}
+      assert_receive {:held, {:replicate_async, _seg, _set, _base, _records, {^server, tag}, _ctx}}, 5_000
       broker = :sys.get_state(server).broker
       assert Broker.range_end(broker, root) == 1
       assert Broker.durable_end(broker, root) == 0

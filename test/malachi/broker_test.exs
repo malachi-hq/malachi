@@ -3822,7 +3822,9 @@ defmodule Malachi.BrokerTest do
 
   describe "the segment format" do
     test "a broker set to batch registers batch segments and hands the format to every write", %{store: store} do
-      {broker, root} = broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2, segment_format: :batch)
+      {broker, root} =
+        broker_with_topic("events", 4, brokers: [:a, :b], replication_factor: 2, segment_format: fn -> :batch end)
+
       records = [record("a", "k1"), record("b", "k2")]
 
       assert {_broker, {:ok, _ranges, [%{segment_id: segment_id, format: :batch}]}} =
@@ -3876,7 +3878,7 @@ defmodule Malachi.BrokerTest do
     end
 
     test "a produce roll seals a batch segment with its stored size beside its logical one", %{store: store} do
-      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: :batch)
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: fn -> :batch end)
       {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
       roll = Broker.active_roll(broker, root)
 
@@ -3886,14 +3888,78 @@ defmodule Malachi.BrokerTest do
     end
 
     test "a frontend that adopts another's batch segment writes to it as batch", %{store: store} do
-      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: :batch)
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: fn -> :batch end)
       {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
 
       # Another frontend, set to record, knows the segment only from the control plane.
-      adopter = %{broker | segments: %{}, segment_format: :record}
+      adopter = %{broker | segments: %{}, segment_format: fn -> :record end}
 
       assert {_broker, {:ok, _ranges, [%{segment_id: {^root, 0}, format: :batch}]}} =
                Broker.produce_plan(adopter, "events", [record("b", "k")])
+    end
+
+    test "the format is asked for once per segment, when it is registered", %{store: store} do
+      test = self()
+      # A flag paused between two readings of it: the file would not hold what the control plane recorded.
+      answers = :counters.new(1, [])
+
+      format = fn ->
+        :counters.add(answers, 1, 1)
+        send(test, :asked)
+        if :counters.get(answers, 1) == 1, do: :batch, else: :record
+      end
+
+      {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: format)
+      {broker, {:ok, _}} = produce_only(broker, store, "events", [record("a", "k")])
+
+      assert_received :asked
+      refute_received :asked
+      assert [%{format: :batch}] = segments(broker, root)
+
+      assert {broker, {:ok, _ranges, [%{format: :batch}]}} =
+               Broker.produce_plan(broker, "events", [record("b", "k")])
+
+      # The open segment keeps its format, and the next one takes what the flag says by then.
+      refute_received :asked
+      {broker, :ok} = Broker.record_seal(broker, Broker.active_roll(broker, root), 1, %{logical: 9, stored: 7}, 1_000)
+      {broker, {:ok, _}} = produce_only(broker, store, "events", [record("c", "k")])
+      assert_received :asked
+
+      assert [%{format: :batch, state: :sealed}, sealed_next] = broker |> segments(root) |> Enum.sort_by(& &1.id)
+      assert Metadata.segment_format(sealed_next) == :record
+    end
+
+    for {named?, attributes} <- [{true, %{a: %{ReplicaIdentity.key() => <<1::128>>}}}, {false, %{}}] do
+      test "a vnode too old for batch segments opens a record one, and producing goes on (primary named: #{named?})", %{
+        store: store
+      } do
+        {broker, root} = broker_with_topic("events", 4, brokers: [:a], segment_format: fn -> :batch end)
+        apply_command = broker.command_fun
+
+        older = fn
+          dsrsm, _topic, command when elem(command, 0) == :register_segment and tuple_size(command) > 5 ->
+            {dsrsm, {:error, {:unsupported_command, {:register_segment, tuple_size(command)}, 10, 9}}}
+
+          dsrsm, topic, command ->
+            apply_command.(dsrsm, topic, command)
+        end
+
+        broker =
+          Broker.set_broker_attributes(%{broker | command_fun: older}, unquote(Macro.escape(attributes)))
+
+        parent = self()
+
+        replicate = fn ref, seg, rs, base, recs, format ->
+          send(parent, {:format, format})
+          FakeSegmentStore.replicate(store, ref, seg, rs, base, recs)
+        end
+
+        assert {broker, {:ok, _}} = Broker.produce(broker, "events", [record("a", "k")], replicate)
+        assert [segment] = segments(broker, root)
+        assert Metadata.segment_format(segment) == :record
+        # What was registered, not what the flag said.
+        assert_received {:format, :record}
+      end
     end
 
     test "the default registers record segments, with the shape every release applies", %{store: store} do

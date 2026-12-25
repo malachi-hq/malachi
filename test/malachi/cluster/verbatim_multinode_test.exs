@@ -94,7 +94,7 @@ defmodule Malachi.Cluster.VerbatimMultinodeTest do
   # What each node's periodic refresh does with what its own replica of the store holds.
   defp refresh(%{nodes: nodes, cluster: cluster}) do
     for node <- nodes, do: :ok = :erpc.call(node, ClusterFlagsCache, :adopt, [RaPeers.local_state(node, cluster)])
-    for node <- nodes, do: :erpc.call(node, Catchup, :verbatim?, [])
+    for node <- nodes, do: :erpc.call(node, Catchup, :verbatim?, [:record])
   end
 
   defp count(node, mfas) do
@@ -186,7 +186,7 @@ defmodule Malachi.Cluster.VerbatimMultinodeTest do
     assert refresh(context) == [false, false, false]
 
     segment = {{"mixed", 0}, 0}
-    total = produce(refs, segment, :batch)
+    total = produce(refs, segment, :record)
     for ref <- refs, do: assert(holds?(ref, segment, total))
 
     copied = {{"mixed_copy", 0}, 0}

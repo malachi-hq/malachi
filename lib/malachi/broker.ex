@@ -117,7 +117,7 @@ defmodule Malachi.Broker do
           cluster_size: pos_integer(),
           replication_factor: pos_integer(),
           segment_max_bytes: pos_integer(),
-          segment_format: Malachi.Log.Frames.format(),
+          segment_format: (-> Malachi.Log.Frames.format()),
           segments: %{Metadata.range_id() => active_segment()},
           segment_seq: %{Metadata.range_id() => non_neg_integer()},
           offsets: %{Metadata.range_id() => non_neg_integer()},
@@ -154,10 +154,10 @@ defmodule Malachi.Broker do
             cluster_size: 1,
             replication_factor: 1,
             segment_max_bytes: @default_segment_max_bytes,
-            # The format this frontend registers new segments with (`Malachi.Metadata.register_command/5`). The
-            # control plane records it, and every replica writes the frames it names, so it is decided once per
-            # segment, here, and never by a replica's own configuration.
-            segment_format: :record,
+            # Answers the format this frontend registers new segments with (`Malachi.Metadata.register_command/5`).
+            # The control plane records it, and every replica writes the frames it names, so it is asked once per
+            # segment, here, and never by a replica. Set by `open/1`: a struct's default cannot hold a function.
+            segment_format: nil,
             # Rack/DC-aware placement: `spread_by` is the global attribute key to spread replicas over
             # (nil = off; a topic's storage policy can override it), `broker_attributes` maps each
             # broker to its attributes (refreshed from membership).
@@ -224,8 +224,8 @@ defmodule Malachi.Broker do
     * `:replication_factor` - replicas per segment, clamped to the broker count (default `1`).
     * `:segment_max_bytes` - the active segment seals once it reaches this many encoded bytes
       (default 64 MiB).
-    * `:segment_format` - how new segments frame their records on disk (`:record`, the default, or
-      `:batch`). Recorded in the control plane when a segment is registered.
+    * `:segment_format` - `(-> :record | :batch)`, how the next segment frames its records on disk (default
+      `:record`). Asked once per segment, when it is registered, and recorded in the control plane.
     * `:command_fun` - how metadata mutations are routed and applied (default `&DSRSM.command/3`, an
       in-memory single vnode); pass a Raft-backed function to make the metadata authoritative.
     * `:dsrsm` - the initial sharded metadata view (default a single-vnode `DSRSM.single/1`), e.g.
@@ -247,7 +247,7 @@ defmodule Malachi.Broker do
        cluster_size: brokers |> Enum.uniq() |> length(),
        replication_factor: replication_factor,
        segment_max_bytes: segment_max_bytes,
-       segment_format: Keyword.get(opts, :segment_format, :record),
+       segment_format: Keyword.get(opts, :segment_format, fn -> :record end),
        spread_by: Keyword.get(opts, :spread_by),
        policy_fun: Keyword.get(opts, :policy_fun, &PolicyStore.get/1),
        broker_attributes: Keyword.get(opts, :broker_attributes, %{}),
@@ -2672,18 +2672,18 @@ defmodule Malachi.Broker do
   defp register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
     # The register command can fail when the metadata is Raft-backed (e.g. an ra timeout); surface
     # it so the produce aborts cleanly instead of crashing. The cache/seq are advanced only on :ok.
-    format = broker.segment_format
-    named = register_command(broker, range_id, segment_id, replica_set, start_offset)
-    plain = Metadata.register_command(range_id, segment_id, replica_set, start_offset, format)
+    # The format is asked for once and travels with the segment from here: a flag that moves between two readings
+    # would have the replicas write another format than the control plane recorded.
+    commands = register_commands(broker, range_id, segment_id, replica_set, start_offset, broker.segment_format.())
 
-    case apply_registration(broker, named, plain) do
-      {applied, :ok} ->
+    case apply_registration(broker, commands) do
+      {applied, :ok, format} ->
         active = %{
           id: segment_id,
           start_offset: start_offset,
           bytes: 0,
           replica_set: replica_set,
-          format: broker.segment_format
+          format: format
         }
 
         broker = %{
@@ -2694,15 +2694,15 @@ defmodule Malachi.Broker do
 
         {:ok, broker}
 
-      {applied, {:error, {:range_ahead, reason, segments}}} ->
+      {applied, {:error, {:range_ahead, reason, segments}}, _format} ->
         {:behind, applied, reason, segments}
 
       # A control plane not finalized on version 18 refuses a lost race with the bare reason: the produce fails, and
       # one after the periodic metadata refresh adopts the winner's segment.
-      {_applied, {:error, reason}} ->
+      {_applied, {:error, reason}, _format} ->
         {:error, reason}
 
-      {_applied, other} ->
+      {_applied, other, _format} ->
         {:error, {:unexpected_register_reply, other}}
     end
   end
@@ -2710,14 +2710,35 @@ defmodule Malachi.Broker do
   # Naming the primary's process takes a wider command, which a control plane not finalized on its version refuses with
   # the state unchanged. The segment is then registered without it: a rolling upgrade must not stop a range from
   # opening one, and it loses a proof (`Malachi.Cluster.ReplicaIdentity`) and what the winner of a race did.
-  defp apply_registration(broker, named, plain) do
-    {applied, reply} = apply_metadata(broker, named)
-    if MachineVersion.refusal?(reply), do: apply_metadata(applied, plain), else: {applied, reply}
+  #
+  # So is a batch segment by a vnode's group that cannot take one. The flag is only switched on once every group can
+  # (`Malachi.Flags`), but a group formed after that, by a split, starts below that version and reaches it a moment
+  # later. The range gets a record segment meanwhile, and its next one is a batch segment.
+  defp apply_registration(broker, [{format, command} | fallbacks]) do
+    {applied, reply} = apply_metadata(broker, command)
+
+    if fallbacks != [] and MachineVersion.refusal?(reply),
+      do: apply_registration(applied, fallbacks),
+      else: {applied, reply, format}
   end
 
-  defp register_command(broker, range_id, segment_id, replica_set, start_offset) do
-    opened_by = opened_by(broker, replica_set)
-    Metadata.register_command(range_id, segment_id, replica_set, start_offset, broker.segment_format, opened_by)
+  # The registrations to try, each with the format it opens the segment in.
+  defp register_commands(broker, range_id, segment_id, replica_set, start_offset, format) do
+    named =
+      Metadata.register_command(
+        range_id,
+        segment_id,
+        replica_set,
+        start_offset,
+        format,
+        opened_by(broker, replica_set)
+      )
+
+    plain =
+      for format <- Enum.uniq([format, :record]),
+          do: {format, Metadata.register_command(range_id, segment_id, replica_set, start_offset, format)}
+
+    [{format, named} | plain]
   end
 
   defp opened_by(broker, [primary | _followers]),

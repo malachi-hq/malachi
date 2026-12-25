@@ -25,9 +25,13 @@ defmodule Malachi.Cluster.Catchup do
   ## Frames or records
 
   A copy moves the source's frames byte for byte (`ReplicationServer.read_frames/5` and
-  `ReplicationServer.follow_frames/4`) when the cluster flag `:verbatim_replication` is on: nothing is
-  decoded or encoded, and the target ends up with the source's own frames. With the flag off it moves records, which the target
-  encodes again. The flag is read once, so one copy never changes its mind.
+  `ReplicationServer.follow_frames/4`) when the segment is in the batch format, or when the cluster flag
+  `:verbatim_replication` is on: nothing is decoded or encoded, and the target ends up with the source's own
+  frames. A record segment with the flag off is moved as records, which the target encodes again. The question
+  is asked once, so one copy never changes its mind.
+
+  A batch segment needs no flag of its own for this: one is only opened once every node advertises
+  `:batch_format` (`Malachi.Cluster.Capabilities`), which says the node applies frames too.
 
   A copy made from records can end inside one of the source's batches. Frames cannot start there, so the rest
   of that one batch is copied as records, and the copy goes on with frames.
@@ -59,7 +63,7 @@ defmodule Malachi.Cluster.Catchup do
     * `:format` - the segment's format (`t:Malachi.Log.Frames.format/0`, `:record` by default), which the
       target creates its copy with when it holds none yet. Frames of another format are refused as a source
       error, before the target sees them.
-    * `:verbatim` - whether to copy frames rather than records (default `verbatim?/0`).
+    * `:verbatim` - whether to copy frames rather than records (default `verbatim?/1` of `:format`).
     * `:lost` - the stretches the segment's seal declared lost (default none). See "Holes".
   """
   @spec run(term(), term(), term(), non_neg_integer(), non_neg_integer(), keyword()) ::
@@ -67,7 +71,7 @@ defmodule Malachi.Cluster.Catchup do
   def run(target, source, segment_id, from_offset, to_offset, opts \\ []) do
     batch_size = Keyword.get(opts, :batch_size, @default_batch_size)
     format = Keyword.get(opts, :format, :record)
-    verbatim? = Keyword.get_lazy(opts, :verbatim, &verbatim?/0)
+    verbatim? = Keyword.get_lazy(opts, :verbatim, fn -> verbatim?(format) end)
     settings = {batch_size, format, Keyword.get(opts, :lost, [])}
 
     if verbatim?,
@@ -75,9 +79,13 @@ defmodule Malachi.Cluster.Catchup do
       else: copy(target, source, segment_id, from_offset, to_offset, settings)
   end
 
-  @doc "Whether replicas exchange frames rather than records, as far as this node has seen the cluster flag."
-  @spec verbatim?() :: boolean()
-  def verbatim?, do: ClusterFlagsCache.enabled?(:verbatim_replication)
+  @doc """
+  Whether replicas exchange a segment of this format as frames rather than as records: always for a batch
+  segment, and for a record one as far as this node has seen the cluster flag.
+  """
+  @spec verbatim?(Malachi.Log.Frames.format()) :: boolean()
+  def verbatim?(:batch), do: true
+  def verbatim?(:record), do: ClusterFlagsCache.enabled?(:verbatim_replication)
 
   defp copy_frames(_target, _source, _segment_id, offset, to_offset, _settings) when offset >= to_offset,
     do: {:ok, offset}

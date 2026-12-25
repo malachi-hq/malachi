@@ -21,6 +21,16 @@ defmodule Malachi.Cluster.LeaseReconcilerTest do
     assert_receive :reconciled
   end
 
+  test "runs a caller's work in its own process, and exits when that outlasts the wait" do
+    {:ok, reconciler} = LeaseReconciler.start_link(reconcile: fn -> :ok end, interval: 60_000)
+    test_pid = self()
+    assert LeaseReconciler.run(reconciler, fn -> send(test_pid, {:ran_in, self()}) end) == :ok
+    assert_received {:ran_in, ^reconciler}
+
+    assert {:timeout, _call} = catch_exit(LeaseReconciler.run(reconciler, fn -> Process.sleep(200) end, 10))
+    assert LeaseReconciler.reconcile_now(reconciler) == :ok
+  end
+
   test "keeps reconciling on its own every interval" do
     test_pid = self()
     {:ok, _reconciler} = LeaseReconciler.start_link(reconcile: fn -> send(test_pid, :reconciled) end, interval: 10)

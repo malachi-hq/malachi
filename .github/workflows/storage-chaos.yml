@@ -63,9 +63,10 @@ jobs:
         env:
           SRV_CPUSET: '1,2,3'
           LT_CPUSET: '0'
-          # A pull request and a dispatch certify verbatim replication, the weekly run the shape every release
-          # knows: both stay in use for as long as a cluster can run without the flag.
+          # A pull request and a dispatch certify batch segments and verbatim replication, the weekly run the shape
+          # every release knows: both stay in use for as long as a cluster can run without the flags.
           VERBATIM_REPLICATION: ${{ github.event_name == 'schedule' && '0' || '1' }}
+          BATCH_FORMAT: ${{ github.event_name == 'schedule' && '0' || '1' }}
           CHAOS_COMMAND: scripts/docker-storage-chaos.sh
           CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
         run: |

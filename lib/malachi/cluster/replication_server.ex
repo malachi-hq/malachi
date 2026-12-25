@@ -103,8 +103,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   cast or info message is counted and dropped, and an unknown call is answered `{:error, :unknown_call}`
   (see `Malachi.UnexpectedMessage`). Dropping a push does not ack it, so the batch it carried waits for
   the replication timeout on the primary; keeping a new shape from being sent before every replica
-  understands it is not this server's job: the push that carries frames is sent only once the cluster flag
-  `:verbatim_replication` is on, which takes every node listed in `MALACHI_LOG_NODES` advertising it.
+  understands it is not this server's job: the push that carries frames is sent for a batch segment, which exists
+  only once the cluster flag `:batch_format` was on, and for a record one only once `:verbatim_replication` is on.
+  Either takes every node listed in `MALACHI_LOG_NODES` advertising it.
 
   A caller that asks a newer question of an older server can fall back on that answer instead. The sealed-copy
   integrity probe does: an older replica answers `stored_bytes_of/4` with `{:error, :unknown_call}`, and
@@ -113,8 +114,8 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   ## The two pushes
 
-  With the cluster flag `:verbatim_replication` off, a push carries the records and each follower encodes them
-  again. With it on, a push carries the frames the primary wrote (`t:Malachi.Log.FrameRun.run/0`), and a follower
+  With the cluster flag `:verbatim_replication` off, the push of a record segment carries the records and each
+  follower encodes them again. With it on, and for a batch segment always, a push carries the frames the primary wrote (`t:Malachi.Log.FrameRun.run/0`), and a follower
   verifies them and writes the same bytes. A run that does not verify is refused with `{:error, :bad_frames}`,
   nothing of it is written, the copy stays in service, and the follower catches up from the primary.
   """
@@ -187,7 +188,7 @@ defmodule Malachi.Cluster.ReplicationServer do
            group_commit: boolean(),
            gc_interval: pos_integer(),
            gc_timer: reference() | nil,
-           verbatim: (-> boolean()),
+           verbatim: (Malachi.Log.Frames.format() -> boolean()),
            pending_acks: %{{term(), term()} => non_neg_integer()},
            failed: %{term() => term()},
            damaged_logs: %{term() => Log.t()},
@@ -208,8 +209,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     * `:group_commit` - coalesce fsyncs under replication (NorthGuard: fsync on every replica by
       time/count/size triggers, before the produce ack). Default false (fsync per batch).
     * `:group_commit_interval_ms` - the time trigger for that coalescing (default 10).
-    * `:verbatim` - a function that says whether pushes, and the catch-up a push triggers, carry the frames the
-      primary wrote, byte for byte, rather than the records. Asked once per push and once per catch-up. Defaults to the cluster flag `:verbatim_replication`.
+    * `:verbatim` - `(format -> boolean)`, whether pushes to a segment of that format, and the catch-up a push
+      triggers, carry the frames the primary wrote, byte for byte, rather than the records. Asked once per push
+      and once per catch-up (default `Malachi.Cluster.Catchup.verbatim?/1`).
     * `:min_heap_size` - the server process's minimum heap, in words. Defaults to the `:malachi`
       application's `:replication_min_heap_size`, and to 0 (the VM's own default) when that is unset.
     * any remaining options are forwarded to each segment's `Malachi.Log`.
@@ -912,7 +914,7 @@ defmodule Malachi.Cluster.ReplicationServer do
       gc_timer: nil,
       # A server sends the new push only when this says so, and applies both shapes always, so the flag can be
       # seen by one node before another.
-      verbatim: Keyword.get(opts, :verbatim, &Catchup.verbatim?/0),
+      verbatim: Keyword.get(opts, :verbatim, &Catchup.verbatim?/1),
       pending_acks: %{},
       # The failure latch (see "Storage failures"): segment => the reason its copy failed here.
       failed: %{},
@@ -1379,8 +1381,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   # format, so the follower creates the segment with the frames the control plane registered. A batch segment
   # needs its vnode at machine version 10 (`Malachi.Metadata`), which every member OF THAT VNODE must support.
   # That is not every broker: a segment's replicas are placed over all of them, so a broker on an older release
-  # outside the vnode can be one, and it would drop this push. Nothing here prevents that, so
-  # `MALACHI_SEGMENT_FORMAT=batch` must be set only on a cluster whose every node runs a release that has it.
+  # outside the vnode can be one, and it would drop this push. What prevents it is the gate of the `batch_format`
+  # flag, which every configured node has to pass before a batch segment is ever registered.
   def handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source}, state),
     do: handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source, :record}, state)
 
@@ -1711,7 +1713,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   defp push_message(state, segment_id, base_offset, first, {records, format, framed}) do
     committed = committed_of(state, segment_id)
 
-    if state.verbatim.(),
+    if state.verbatim.(format),
       do: {:replica_append_frames, segment_id, base_offset, FrameRun.new(format, framed), committed, state.ref},
       else: replica_append(segment_id, base_offset, first, records, committed, state.ref, format)
   end
@@ -1851,7 +1853,7 @@ defmodule Malachi.Cluster.ReplicationServer do
     else
       target = state.ref
       format = state.logs |> Map.fetch!(segment_id) |> Log.format() || :record
-      opts = [format: format, verbatim: state.verbatim.()]
+      opts = [format: format, verbatim: state.verbatim.(format)]
       {_pid, monitor_ref} = spawn_monitor(fn -> run_catchup(target, source, segment_id, base, opts) end)
 
       %{

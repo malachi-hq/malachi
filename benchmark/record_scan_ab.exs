@@ -42,6 +42,7 @@ defmodule RecordScanAB do
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Console.Sampler
   alias Malachi.Console.Samples
+  alias Malachi.Flags
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.RecordScan.Query
@@ -117,6 +118,7 @@ defmodule RecordScanAB do
 
   def sample(kase, arm) when kase in ~w(scan_record scan_batch) do
     start_node()
+    if kase == "scan_batch", do: write_batches()
     preload_scan()
     produce_sample(arm == "branch")
   end
@@ -322,6 +324,12 @@ defmodule RecordScanAB do
     Application.put_env(:malachi, :scrub_enabled, false)
     {:ok, _apps} = Application.ensure_all_started(:malachi)
     Logger.configure(level: :error)
+  end
+
+  # Segments opened from here on are in batches: the change reaches this node before `Flags.change/4` returns.
+  defp write_batches do
+    {:ok, plan} = Flags.plan(:enable, "batch_format")
+    {:ok, %{state: :on, adoption: :adopted}} = Flags.change(plan, plan.floor, "bench")
   end
 
   defp control_plane, do: {Application.fetch_env!(:malachi, :log_cluster), node()}

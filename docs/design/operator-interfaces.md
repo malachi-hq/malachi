@@ -844,11 +844,13 @@ format marker and the effective and supported machine version of every member it
 plane, each with the time it was sampled. `GET /api/v1/ring/vnodes` pages the vnodes with the seed of
 each (`seed_nodes`: the nodes it was first formed on, which `ra` membership changes leave behind) and
 whether the ring marks it as formed (`formed`). A node that does not answer, or runs a release without
-the read, is named rather than left out. GAP: segments held and disk per node (vnodes per node the client
+the read, is named rather than left out. `GET /api/v1/flags` gives each cluster
+flag its state (off, on, paused), the nodes that lack its capability and the nodes that act on it already, each node's
+format marker, the segments of each storage format, and the rollback floor: the newest release that a finalized machine
+version or a format marker requires. GAP: segments held and disk per node (vnodes per node the client
 counts from the `machine_versions` of `/api/v1/cluster` whose `member` is a vnode `/ring/vnodes` lists), the
 leader, term, commit index and unreachable members of each state machine (the API serves only its
-versions), the compatibility page's feature flag states, the upgrade status and failure tolerance, and
-the rollback floor sentence, which needs the oldest binary the format markers still allow.
+versions), the compatibility page's stability column, and the upgrade status and failure tolerance.
 
 ### 6.8.1 Producers
 
@@ -890,7 +892,7 @@ permanently and meaninglessly here.
 | Consumer lost data to retention | Warning | `malachi_retention_skips_total{origin="cursor",cause="expired"}` |
 | Retention sweep not running | Warning | `malachi_retention_sweep_duration_seconds_count` flat on every node |
 | Control plane version stuck | Warning | `malachi_ra_machine_version_stuck{machine}` (#230) |
-| Rollback floor above this binary | Warning | `malachi.format` |
+| Rollback floor above this binary | Warning | `rollback_floor` of `GET /api/v1/flags` |
 | Vnode without coordinators | Warning | #217 |
 | Unexpected messages rising | Info | `malachi_unexpected_messages_total{server,kind}` |
 | Split not keeping up | Info | GAP, needs the per range load signal |
@@ -1251,6 +1253,8 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 | `GET /api/v1/me` | Any session | Role, capabilities, permissions, locale, cluster identity |
 | `GET /api/v1/producers` | Viewer | The cluster's open producer streams, paged (6.8.1) |
 | `GET /api/v1/cluster`, `/api/v1/ring/vnodes` | Viewer | Nodes, ring, lease, machine versions, format markers; the vnodes, paged (6.8) |
+| `GET /api/v1/flags` | Viewer | Cluster flags, the rollback floor, segments per storage format (6.8) |
+| `POST /api/v1/flags/:f/enable`, `/flags/:f/pause`, each also `.../dry_run` | Admin | The flag mutations, under the contract of 10.4; an API token is refused them all |
 | `GET /api/v1/topics`, `/topics/:t/ranges`, `/topics/:t/segments` | Viewer | Topics, ranges and segments with per copy health, paged (6.3, 6.6) |
 | `GET /api/v1/groups`, `/groups/:g?topic=` | Viewer | Consumer groups, members, assignment, committed positions (6.5) |
 | `GET /api/v1/metrics/history` | Viewer | Per node per second series, as columns (6.2) |
@@ -1311,7 +1315,7 @@ Two more members recur, and the client renders both (#230):
 | 2 | `GET /api/v1/me` | The whole shell | Role, permissions, locale, cluster identity. **Delivered (#228)** |
 | 3 | `GET /api/v1/records` | 6.7, the largest gap | Seek by the five modes, filter, key lookup. **Delivered**, with the single record routes; live tail is a gap |
 | 4 | `GET /api/v1/ranges/blocked`, `POST /api/v1/topics/:t/ranges/:r/seal` | 6.4, #91 | **Delivered**, both at `admin`: the listing, and the seal as a mutation of 10.4 at an offset the **caller states explicitly**, so a stale view fails instead of discarding more than the operator saw |
-| 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes` |
+| 5 | `GET /api/v1/cluster` | 6.8 entirely | Nodes, ring, vnodes, lease, eight machine versions, format marker. **Delivered (#230)**, with `GET /api/v1/ring/vnodes`; the flags and the rollback floor by `GET /api/v1/flags` |
 | 6 | `GET /api/v1/groups` | 6.5 | Members, assignment, generation, committed positions. **Delivered (#230)**, with the records and bytes behind, the time lag and the headroom; the bytes left before the headroom changes are a gap |
 | 7 | `GET/PUT /api/v1/topics/:t/retention` | #194 | Zero is a real budget; unset, inherited and zero stay distinct |
 | 8 | `POST /api/v1/ranges/:id/split` | #30 | Plus the range map with sizes |
@@ -1338,7 +1342,7 @@ routes. A field the client derives from what a route returns counts as served.
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
 | Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, records and sealed bytes behind, the time lag and the headroom state | The bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
-| Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version | Failure tolerance, leader, term and commit per state machine, segments and disk per node, compatibility, upgrade status |
+| Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version; flag states, rollback floor and segments per storage format (`/flags`) | Failure tolerance, leader, term and commit per state machine, segments and disk per node, stability of each flag, upgrade status |
 | Signals | | The whole screen: no signal route yet |
 | Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), when it began, expiry | MFA and last seen; strict ACL impact |
 

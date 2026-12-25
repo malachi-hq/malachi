@@ -61,14 +61,15 @@ defmodule Malachi.Cluster.Capabilities do
 
   alias Malachi.Cluster.Membership
 
-  # The capabilities this binary supports. A name is added here only by the release that can do the
-  # thing, because advertising is a promise the rest of the cluster acts on. `verbatim_replication`: this
-  # build applies pushes and copies made of frames, and sends them once the flag is on
-  # (`Malachi.Cluster.ReplicationServer`, `Malachi.Cluster.Catchup`). `producer_streams` is retired:
-  # it gated the stream keys (`Malachi.Wire` 25 to 34) in the releases before they were always served, and
-  # gates nothing now. It stays advertised because a flag cannot be disabled, and
-  # `Malachi.Cluster.ClusterFlagsCache` refuses to boot a node that lacks a capability an enabled flag needs.
-  @capabilities [:producer_streams, :verbatim_replication]
+  # The capabilities this binary supports. A name is added here only by the release that can do the thing,
+  # because advertising is a promise the rest of the cluster acts on. `verbatim_replication`: this build applies
+  # pushes and copies made of frames, and sends them once the flag is on (`Malachi.Cluster.ReplicationServer`,
+  # `Malachi.Cluster.Catchup`). `batch_format`: this build reads batch segments, copies them as frames, and
+  # opens new ones once the flag is on (`Malachi.BrokerServer`). `producer_streams` is retired: it gated the stream
+  # keys (`Malachi.Wire` 25 to 34) in the releases before they were always served, and gates nothing now. It
+  # stays advertised because a flag cannot be disabled, and `Malachi.Cluster.ClusterFlagsCache` refuses to boot
+  # a node that lacks a capability an enabled flag needs.
+  @capabilities [:batch_format, :producer_streams, :verbatim_replication]
 
   @typedoc "A capability, which is also the name of the flag that requires it."
   @type capability :: atom()

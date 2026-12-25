@@ -107,6 +107,9 @@ Worth alerting on:
   view takes to catch up; a count that keeps growing means a node's view is stuck below the floor, which
   the `membership view ... holds fewer brokers than a new segment's floor` warning names. With an
   effective factor of 1 or 2 there is no floor and a smaller set stays allowed.
+- **`malachi_segments{format,state}`**: how many segments the cluster has in each storage format (`record`, `batch`)
+  and state (`active`, `sealed`). Not an alert: it is how you follow a [change of storage format](#the-batch-storage-format)
+  through the cluster. Every node reports the same segments, so read one node and never the sum.
 - **`malachi_storage_integrity_failures_total{reason}`**: a stored segment failed checksum verification.
   Non-zero means data at rest is damaged on that node, and the condition is otherwise invisible: a
   damaged copy serves short reads with no error, so a consumer either stalls at the damaged offset or
@@ -994,15 +997,23 @@ What that means for a rollback:
 - A directory without the file (a fresh node, or one last written by a release older than 0.12.0) gets
   one at baseline format 1 on the first start. Starting a newer release does **not** raise it, whatever
   format that release can read.
-- The format rises only when a format-changing feature is switched on for the cluster. Until then, a
-  rollback to any release from 0.12.0 on is free.
+- The format rises only when a format-changing feature is switched on for the cluster. Until then this file
+  refuses no release from 0.12.0 on. The [control-plane machine version](#the-control-plane-machine-version) has a
+  floor of its own, which may be higher.
 - After a format-changing feature is switched on, the floor is the release named in `requires`. Rolling
   back below it is refused.
+- **Nothing lowers it again**, neither pausing the feature nor retention deleting every segment it wrote.
 - **Never roll back below 0.12.0 once any format above 1 exists.** Releases before 0.12.0 do not read the
   file at all, so nothing stops them from opening newer data, and that is exactly the overwrite this file
   exists to prevent.
 - **Do not delete or edit the file to get a node to start.** It is the only thing between an older
   release and data it cannot read.
+
+| `format` | `requires` | raised by |
+|---|---|---|
+| 1 | 0.12.0 | the first start |
+| 2 | 0.26.0 | the first batch segment a node writes, when nothing raised the format before it |
+| 3 | 0.30.0 | the `batch_format` cluster flag, on each node as it adopts it. The layout is that of 2: what it adds is the floor, because the releases from 0.26.0 to 0.29.3 read the segments but not the control plane's log once the flag is in it |
 
 A refused start exits with status **78** and logs one line that begins with `REFUSING TO START (exit 78):`
 and names the directory, both format levels and the release to start instead. The same line is printed
@@ -1066,7 +1077,9 @@ yet may be acknowledged and lost, so finalize the upgrade before resharding. Ver
 [API tokens](authentication.md#api-tokens) to the user store (`put_api_token`, `revoke_api_token`): until the
 cluster reaches 16, creating one is refused the same way, so a compose stack being upgraded runs
 `deploy/prometheus/create-token.sh` after the last node, and finalizing it gives up rolling back below the release
-that introduced them. Each time, the machines
+that introduced them. Version **19** adds what the `batch_format` flag needs (switching a flag on or pausing it only
+from the state the operator saw): until every control-plane group reaches 19, switching that flag on is refused with
+the same "finish the rolling upgrade" message. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 
@@ -1087,9 +1100,16 @@ rollback stays free.
 ```
 mix malachi.flag --list
 mix malachi.flag enable <flag>
+mix malachi.flag enable <flag> --accept-floor <release>
+mix malachi.flag pause <flag>
 ```
 
-Both run against a **running** node over Erlang distribution, the same way `mix malachi.ring` and
+`--list` prints the state of each flag (`off`, `on` or `paused`), the oldest release the cluster can roll back to, and
+how many segments each storage format has. The console API serves the same: `GET /api/v1/flags` for a `viewer`, and
+`POST /api/v1/flags/<flag>/enable` and `/pause`, each with a `/dry_run`, for an `admin`. Every change is written to the
+audit log before it is made, whichever way it comes, and one that cannot be audited is refused.
+
+The commands run against a **running** node over Erlang distribution, the same way `mix malachi.ring` and
 `mix malachi.reshard` do (`--node`, `--cookie`).
 
 Each node advertises the set of flags its build can honour, through the same SWIM gossip that carries
@@ -1108,8 +1128,9 @@ The flags this build knows:
 
 | flag | switches on |
 |---|---|
+| `batch_format` | new segments are written in batches, one frame and one CRC per batch instead of per record, and every copy of them is replicated as frames. It can be paused, and it ends rollback below 0.30.0: see [The batch storage format](#the-batch-storage-format). Off until you switch it on |
 | `producer_streams` | nothing: retired. It switched on the routing, stream and group keys (`Malachi.Wire` 25 to 34) in the releases before they were always served. This build serves them whether it is on or not, and still advertises it, so a cluster that switched it on keeps booting this build. The group keys answer `unsupported` until the control plane reaches machine version 8, which removing `MALACHI_RA_MACHINE_VERSION` finalizes |
-| `verbatim_replication` | replicas take the primary's own frames: a push, a catch-up, a healing copy and a scrub repair carry the bytes the source has on disk instead of records each replica encodes again (see [Records or frames](../ARCHITECTURE.md#records-or-frames)). Off until you switch it on |
+| `verbatim_replication` | replicas take the primary's own frames: a push, a catch-up, a healing copy and a scrub repair carry the bytes the source has on disk instead of records each replica encodes again (see [Records or frames](../ARCHITECTURE.md#records-or-frames)). It decides for record segments: batch segments always replicate as frames. Off until you switch it on |
 
 Before switching `verbatim_replication` on:
 
@@ -1133,9 +1154,71 @@ Two things follow from a flag being permanent:
 
 - **There is no command to switch one off.** Once a feature is on, peers and stored data may already be
   in the new shape, and going back is a migration, not a toggle. Decide before you enable, not after.
+  `batch_format` can be **paused**, which stops new segments from using it. It is still on, for everything else said
+  here.
 - **A node that cannot honour an enabled flag refuses to start**, with exit status 78 and a line naming
   the flag and what the build advertises. In practice that means a node brought back on a build from
   before the feature: upgrade it rather than trying to start it again.
+
+### The batch storage format
+
+A segment holds its records in one of two formats, fixed when it is opened: `record`, one frame per record, or `batch`,
+one frame per batch (see [the architecture guide](../ARCHITECTURE.md#records-or-frames)). A cluster writes `record`
+until you switch `batch_format` on. Both are read at all times, so nothing is converted and nothing has to be drained.
+
+1. **Finish the rolling upgrade.** Every node in `MALACHI_LOG_NODES` runs 0.30.0 or later, and
+   `MALACHI_RA_MACHINE_VERSION` is gone from all of them. Finalizing is already what ends a rollback below this release;
+   while the pin is there, or a node is behind, the flag is refused.
+2. **Read what it costs.** `mix malachi.flag enable batch_format` prints it and changes nothing:
+
+   ```
+   Switching batch_format on makes release 0.30.0 this cluster's rollback floor, for good.
+   Finalizing the machine version of this release already ended rollback below it. Switching the
+   flag on also records the floor on disk, on each node as it adopts the flag (within about 30
+   seconds on a running node). From then on, releases 0.12.0 and later that are older than 0.30.0
+   refuse that data directory at boot. Releases before 0.12.0 do not check it and must not be
+   started on it.
+   Pausing the flag only stops new batch segments. It does not lower the floor, and neither does
+   retention removing the batch segments already written.
+   Existing segments keep their format; each range changes when its next segment opens.
+   Batches are stored uncompressed. A batch holding a single record takes about 45 more bytes on
+   disk than a record frame (about 15% for a 256 byte value).
+   ```
+
+   Throughput and latency are not a reason to wait or to hurry at small batches: with 1 and with 10 records per
+   request, on one node, no difference between the formats was measured beyond the spread of the runs
+   (`batch_format_ab.sh` in `benchmark/README.md`).
+
+3. **Accept the floor:** `mix malachi.flag enable batch_format --accept-floor 0.30.0`. Over the API the body carries
+   `"accept_floor": "0.30.0"` and the state you saw, `"expected": {"state": "off"}`.
+4. **Watch it arrive.** The node that took the command acts on it at once, and the answer says so (`adopted`, or `pending`
+   when it could not yet). The others follow within about 30 seconds. The batch count of `mix malachi.flag --list` and
+   `malachi_segments{format="batch"}` grow as segments roll. An idle range keeps its record segment until that one
+   seals, by size or by age.
+
+What can answer instead of a change:
+
+| Answer | HTTP | Why, and what to do |
+|---|---|---|
+| nodes are not alive or do not support the flag | 409 `errors.flags.unsupported_nodes` | the nodes it names. Upgrade them, or take them out of `MALACHI_LOG_NODES` |
+| finish the rolling upgrade | 409 `errors.cluster.upgrade_pending` | a control-plane group is below machine version 19, or did not answer. Remove the pin and restart node by node |
+| the floor was not accepted | 409 `errors.flags.floor_not_accepted` | the accepted release is missing or is not the floor. The answer names it |
+| the flag is no longer in the state you saw | 409 `errors.mutations.state_changed` | someone else changed it. Look again before repeating the command |
+| the change cannot be audited | 503 `errors.mutations.audit_unavailable` | the audit file cannot be written. Fix it (`MALACHI_AUDIT_LOG_FILE`) |
+
+A node that cannot raise its own `malachi.format` (a full or read-only volume) logs it, goes on writing record
+segments, and tries again on its next pass. A metadata group that is behind, such as one a split has just created, gets
+record segments until it catches up. Neither stops a produce.
+
+**To stop writing batches**, `mix malachi.flag pause batch_format`. New segments are record segments again within about
+30 seconds; the batch segments stay, and are read as before. The floor stays too. `enable`, with the same acceptance,
+resumes it.
+
+**If you ran with `MALACHI_SEGMENT_FORMAT=batch`**, which was there for development and the drills and never supported
+in production: the variable is gone, and a node of 0.30.0 or later that finds it set to `batch` refuses to start and
+names the flag. Before upgrading, set it back to `record` on every node and let every active batch segment roll, since
+from 0.30.0 on a batch segment replicates as frames, which a node still on the older release may not accept. Then
+upgrade, and switch the flag on. Left at `record`, the variable is ignored.
 
 ### Why a node remembers its own incarnation
 
@@ -1193,8 +1276,8 @@ Nothing is given up by that. A node that cannot honour an enabled flag still exi
 one, and a node whose **data directory** was written in a format this binary cannot read is stopped
 earlier and synchronously by the format marker above, which needs no quorum and no peers.
 
-A flag flip is also what raises the on-disk format above the baseline, so the rollback floor described
-under [The on-disk format](#the-on-disk-format) moves at that moment and not at any other.
+Switching `batch_format` on is also what raises the on-disk format to 3, so the rollback floor described under
+[The on-disk format](#the-on-disk-format) moves on each node when it adopts that flag. The other flags do not move it.
 
 ## Before you go to production
 

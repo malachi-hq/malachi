@@ -129,6 +129,18 @@ defmodule Malachi.Cluster.ReplicationServerBatchFormatTest do
     assert {:ok, {:ok, %{format: 2}}} = FormatMarker.read(marker_dir)
   end
 
+  test "a batch segment opens on a directory whose format was already activated" do
+    marker_dir = TmpDir.path("malachi_marker_activated")
+    File.mkdir_p!(marker_dir)
+    on_exit(fn -> File.rm_rf!(marker_dir) end)
+    :ok = FormatMarker.enforce(marker_dir)
+    :ok = FormatMarker.raise_to(marker_dir, FormatMarker.batch_activated_format())
+
+    {p, _pd} = start_at(format_marker_dir: marker_dir)
+    assert {:ok, 0} = ReplicationServer.replicate(p, @segment, [p], 0, records(~w(a)), :batch)
+    assert {:ok, {:ok, %{format: 3}}} = FormatMarker.read(marker_dir)
+  end
+
   test "a marker that cannot rise refuses the batch segment instead of writing it" do
     # No marker at all: the startup gate never ran on this directory, so nothing may be raised there.
     marker_dir = TmpDir.path("malachi_marker_absent")
@@ -237,7 +249,7 @@ defmodule Malachi.Cluster.ReplicationServerBatchFormatTest do
       {name, node()}
     end
 
-    test "a record push keeps the seven-element shape, a batch push names its format" do
+    test "a record push keeps the seven-element shape, a batch push carries the frames" do
       {p, _pd} = start_at()
       follower = stand_in()
 
@@ -246,7 +258,7 @@ defmodule Malachi.Cluster.ReplicationServerBatchFormatTest do
 
       other = {{"events", 1}, 0}
       :ok = ReplicationServer.replicate_async(p, other, [{p, node()}, follower], 0, records(~w(a)), self(), :b, :batch)
-      assert_receive {:"$gen_cast", {:replica_append, ^other, 0, 0, [_], _committed, _source, :batch}}, 2_000
+      assert_receive {:"$gen_cast", {:replica_append_frames, ^other, 0, %{format: :batch}, _committed, _source}}, 2_000
     end
 
     test "requests to a primary keep their shape for a record segment and name the format for a batch one" do

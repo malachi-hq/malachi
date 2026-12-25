@@ -6,95 +6,122 @@ defmodule Mix.Tasks.Malachi.FlagTest do
 
   alias Mix.Tasks.Malachi.Flag
 
-  # A `call` seam that records the (module, fun, args) to the test process and returns a canned result.
-  defp recording_call(result) do
+  @floor "0.30.0"
+  @plan %{action: :enable, flag: :batch_format, from: :off, to: :on, floor: @floor, warning: "What it means."}
+  @plain %{action: :enable, flag: :producer_streams, from: :off, to: :on, floor: nil, warning: nil}
+  @pause %{action: :pause, flag: :batch_format, from: :on, to: :paused, floor: nil, warning: nil}
+
+  # A `call` seam that reports each call to the test process and answers what `answers` holds for the function.
+  defp call(answers) do
     parent = self()
 
-    fn module, fun, args ->
-      send(parent, {:called, module, fun, args})
-      result
+    fn Malachi.Flags, fun, args ->
+      send(parent, {:called, fun, args})
+      Keyword.fetch!(answers, fun)
     end
   end
 
+  defp changed(adoption \\ :adopted), do: {:ok, {:ok, %{flag: :batch_format, state: :on, adoption: adoption}}}
+
   describe "enable" do
-    test "asks the remote node to switch the flag on and reports success" do
-      call = recording_call({:ok, :ok})
+    test "without the acceptance it prints the warning and the command, and changes nothing" do
+      assert {:ok, msg} = Flag.execute(["enable", "batch_format"], [], call(plan: {:ok, {:ok, @plan}}))
+      assert msg =~ "What it means."
+      assert msg =~ "batch_format is off; nothing was done"
+      assert msg =~ "mix malachi.flag enable batch_format --accept-floor #{@floor}"
+      refute msg =~ "cluster flag enabled"
 
-      assert {:ok, msg} = Flag.execute(["enable", "batch_format"], [], call)
-      assert msg =~ "batch_format"
-
-      assert_received {:called, Malachi.Application, :enable_cluster_flag, ["batch_format"]}
+      assert_received {:called, :plan, [:enable, "batch_format"]}
+      refute_received {:called, :change, _args}
     end
 
-    test "a refusal names the nodes to upgrade, which is the whole point of refusing" do
-      call = recording_call({:ok, {:error, {:unsupported, [:old@a, :old@b]}}})
+    test "with it the plan is applied for this operator, and the line the drills wait for is printed" do
+      call = call(plan: {:ok, {:ok, @plan}}, change: changed())
+      actor = "cli@#{node()}"
 
-      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [], call)
-      assert msg =~ "old@a"
-      assert msg =~ "old@b"
+      assert Flag.execute(["enable", "batch_format"], [accept_floor: @floor], call) ==
+               {:ok, "cluster flag enabled: batch_format"}
+
+      assert_received {:called, :change, [@plan, @floor, ^actor]}
+    end
+
+    test "a flag with no floor is switched on without one" do
+      call = call(plan: {:ok, {:ok, @plain}}, change: changed())
+
+      assert Flag.execute(["enable", "producer_streams"], [], call) ==
+               {:ok, "cluster flag enabled: producer_streams"}
+
+      assert_received {:called, :change, [@plain, nil, _actor]}
+    end
+
+    test "a node that has not acted on it yet is said, and is not a failure" do
+      call = call(plan: {:ok, {:ok, @plain}}, change: changed(:pending))
+
+      assert {:ok, "cluster flag enabled: producer_streams\n" <> rest} =
+               Flag.execute(["enable", "producer_streams"], [], call)
+
+      assert rest =~ "adoption pending"
+    end
+
+    test "a refusal of the plan or of the change is explained" do
+      refused = {:ok, {:error, {:unsupported, [:old@a, :old@b]}}}
+      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [], call(plan: refused))
+      assert msg =~ "old@a, old@b"
       assert msg =~ "MALACHI_LOG_NODES"
-    end
 
-    test "an unknown flag points at the list instead of guessing" do
-      assert {:error, msg} = Flag.execute(["enable", "nope"], [], recording_call({:ok, {:error, :unknown_flag}}))
-      assert msg =~ "no flag by that name"
-      assert msg =~ "--list"
-    end
-
-    test "a control plane still below the command's version says so, and what to do" do
-      refusal = {:ok, {:error, {:unsupported_command, {:enable_flag, 2}, 2, 1}}}
-
-      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [], recording_call(refusal))
-      assert msg =~ "machine version 1"
-      assert msg =~ "rolling upgrade"
-    end
-
-    test "a store that cannot answer is explained rather than inspected" do
-      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [], recording_call({:ok, {:error, :timeout}}))
-      assert msg =~ "quorum"
-    end
-
-    test "an unmapped error is still surfaced" do
-      assert {:error, msg} =
-               Flag.execute(["enable", "batch_format"], [], recording_call({:ok, {:error, {:odd, :thing}}}))
-
-      assert msg =~ "odd"
+      call = call(plan: {:ok, {:ok, @plan}}, change: {:ok, {:error, {:floor_not_accepted, @floor}}})
+      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [accept_floor: "0.1.0"], call)
+      assert msg =~ @floor
     end
 
     test "an RPC transport failure is reported, not crashed" do
-      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [], recording_call({:error, :nodedown}))
+      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [], call(plan: {:error, :nodedown}))
       assert msg =~ "rpc failed"
       assert msg =~ "nodedown"
     end
   end
 
+  test "pause applies the plan and says so" do
+    call = call(plan: {:ok, {:ok, @pause}}, change: changed())
+    assert Flag.execute(["pause", "batch_format"], [], call) == {:ok, "cluster flag paused: batch_format"}
+    assert_received {:called, :plan, [:pause, "batch_format"]}
+    assert_received {:called, :change, [@pause, nil, _actor]}
+  end
+
   describe "--list" do
-    test "prints each known flag and whether it is on" do
-      call = recording_call({:ok, {:ok, %{known: [:batch_format, :compaction], enabled: [:compaction]}}})
+    @segments %{record: %{active: 1, sealed: 2}, batch: %{active: 3, sealed: 4}}
 
-      assert {:ok, msg} = Flag.execute([], [list: true], call)
-      assert msg =~ "batch_format\toff"
-      assert msg =~ "compaction\ton"
+    defp overview(flags, floor, segments),
+      do: {:ok, {:ok, %{flags: flags, rollback_floor: floor, segments: segments, fanout: %{}}}}
 
-      assert_received {:called, Malachi.Application, :cluster_flags, []}
+    test "prints each flag's state, the floor and the segments, read through consensus" do
+      flags = [%{name: :batch_format, state: :paused}, %{name: :producer_streams, state: :on}]
+
+      assert Flag.execute([], [list: true], call(overview: overview(flags, @floor, @segments))) ==
+               {:ok,
+                "batch_format\tpaused\nproducer_streams\ton\n\nrollback floor\t0.30.0\n" <>
+                  "record segments\t1 active, 2 sealed\nbatch segments\t3 active, 4 sealed"}
+
+      assert_received {:called, :overview, [[fresh: true]]}
     end
 
-    test "says so plainly when this build knows no flags, which is what the bridge release ships" do
-      call = recording_call({:ok, {:ok, %{known: [], enabled: []}}})
-
-      assert {:ok, msg} = Flag.execute([], [list: true], call)
-      assert msg =~ "knows no cluster flags yet"
+    test "what the node could not read is unknown, never zero" do
+      flags = [%{name: :batch_format, state: :off}]
+      assert {:ok, msg} = Flag.execute([], [list: true], call(overview: overview(flags, nil, nil)))
+      assert msg =~ "rollback floor\tunknown"
+      assert msg =~ "segments\tunknown"
     end
 
-    test "a store that cannot answer is an error, not an empty list" do
-      call = recording_call({:ok, {:error, :timeout}})
+    test "says so plainly when the build knows no flags" do
+      assert Flag.execute([], [list: true], call(overview: overview([], nil, nil))) ==
+               {:ok, "this build knows no cluster flags yet"}
+    end
 
-      assert {:error, msg} = Flag.execute([], [list: true], call)
+    test "a store that cannot answer, or an RPC failure, is an error and not an empty list" do
+      unavailable = {:ok, {:error, {:control_plane_unavailable, :no_answer}}}
+      assert {:error, msg} = Flag.execute([], [list: true], call(overview: unavailable))
       assert msg =~ "quorum"
-    end
-
-    test "an RPC transport failure is reported" do
-      assert {:error, msg} = Flag.execute([], [list: true], recording_call({:error, :nodedown}))
+      assert {:error, msg} = Flag.execute([], [list: true], call(overview: {:error, :nodedown}))
       assert msg =~ "rpc failed"
     end
   end
@@ -125,35 +152,25 @@ defmodule Mix.Tasks.Malachi.FlagTest do
   end
 
   describe "argument handling" do
-    test "no arguments and no --list returns usage without calling the seam" do
-      assert {:error, msg} = Flag.execute([], [], recording_call({:ok, :ok}))
-      assert msg =~ "usage:"
-      refute_received {:called, _module, _fun, _args}
-    end
+    test "anything but one whole command returns usage without calling the seam" do
+      for {args, opts} <- [
+            {[], []},
+            {["disable", "batch_format"], []},
+            {["enable"], []},
+            {["pause"], []},
+            # A read and a change in one invocation, or a floor where none is accepted: neither is resolved in favour
+            # of the change.
+            {["enable", "batch_format"], [list: true]},
+            {["pause", "batch_format"], [list: true]},
+            {["pause", "batch_format"], [accept_floor: @floor]},
+            {[], [list: true, accept_floor: @floor]}
+          ] do
+        assert {:error, msg} = Flag.execute(args, opts, call([]))
+        assert msg =~ "usage:"
+        assert msg =~ "never switched back off"
+      end
 
-    test "an unknown subcommand returns usage" do
-      assert {:error, msg} = Flag.execute(["disable", "batch_format"], [], recording_call({:ok, :ok}))
-      assert msg =~ "usage:"
-      refute_received {:called, _module, _fun, _args}
-    end
-
-    test "--list together with enable is refused rather than resolved in favour of the enable" do
-      # A read switch and an irreversible write in one invocation. Falling through to the write would
-      # switch a flag on because of a switch the operator meant as a read.
-      assert {:error, msg} = Flag.execute(["enable", "batch_format"], [list: true], recording_call({:ok, :ok}))
-      assert msg =~ "usage:"
-      refute_received {:called, _module, _fun, _args}
-    end
-
-    test "enable without a name returns usage" do
-      assert {:error, msg} = Flag.execute(["enable"], [], recording_call({:ok, :ok}))
-      assert msg =~ "usage:"
-      refute_received {:called, _module, _fun, _args}
-    end
-
-    test "the usage says a flag is never switched back off" do
-      assert {:error, msg} = Flag.execute([], [], recording_call({:ok, :ok}))
-      assert msg =~ "never switched back off"
+      refute_received {:called, _fun, _args}
     end
 
     test "an unknown option aborts with usage and never resolves or connects to a node" do

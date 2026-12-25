@@ -18,6 +18,9 @@
 # Plus the fatia 1 closing invariants: every acked write survives, final 3/3 convergence, and a
 # clean produce+fetch after the chaos.
 #
+# The cluster runs with batch segments and verbatim replication; BATCH_FORMAT=0 and VERBATIM_REPLICATION=0 leave
+# either flag off.
+#
 # Usage: scripts/docker-config-chaos.sh
 set -uo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
@@ -35,10 +38,12 @@ export MALACHI_SEGMENT_PREALLOC_BYTES="${MALACHI_SEGMENT_PREALLOC_BYTES:-6710886
 # Long enough to cover three sequential node recreations plus the crash-loop and rollback.
 CHECKER_WINDOW_S="${CHECKER_WINDOW_S:-210}"
 CHAOS_TOPIC=chaos_acked
+export BATCH_FORMAT="${BATCH_FORMAT:-1}"
 source "$(dirname "$0")/chaos_lib.sh"
 
 build_images
 start_cluster
+enable_storage_flags || abort_run "$FLAG_PROBLEM"
 start_checker "$CHECKER_WINDOW_S"
 sleep 10
 

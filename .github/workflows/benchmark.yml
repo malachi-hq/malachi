@@ -108,13 +108,15 @@ on:
         type: string
         default: '7'
       record_scan_ab:
-        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref (one choice for the three: a dispatch takes 25 inputs).'
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15 (one choice for them all: a dispatch takes 25 inputs).'
         type: choice
         options:
           - 'no'
           - all
           - group_lag
           - heal_pass
+          - batch_format
+          - batch_format_15_reps
         default: 'no'
       verbatim_replication_ab:
         description: 'Verbatim replication against baseline_ref: RF 3 produce in four arms, and a timed backfill. Two to three hours.'
@@ -688,6 +690,65 @@ jobs:
         with:
           name: heal-pass-ab
           path: ${{ runner.temp }}/heal-pass-ab
+          if-no-files-found: warn
+
+  # The batch_format cluster flag against a baseline from before it: nothing changes while it is off, and what the format
+  # itself changes once it is on. Its own job, so the samples share the runner with nothing.
+  batch-format-ab:
+    name: Batch format flag, branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.record_scan_ab, 'batch_format') }}
+    runs-on: ubuntu-latest
+    # Measured at 38 minutes with 7 repetitions, so about 80 with 15.
+    timeout-minutes: 180
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: batch-format-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      # The same cpuset split as the published sweep: three cores for the server and one for the generator.
+      - name: Run the batch format A/B
+        env:
+          REPS: ${{ inputs.record_scan_ab == 'batch_format_15_reps' && '15' || '7' }}
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+        run: |
+          mv batch-format-baseline "$RUNNER_TEMP/baseline"
+          benchmark/batch_format_ab.sh "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/batch-format-ab"
+
+      - name: Summarize
+        if: always()
+        run: |
+          summary="$RUNNER_TEMP/batch-format-ab/summary.md"
+          if [ -s "$summary" ]; then cat "$summary"; else echo "No summary was written."; fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the batch format A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: batch-format-ab
+          path: ${{ runner.temp }}/batch-format-ab
           if-no-files-found: warn
 
   # The cost side of issue #151: the publish quota check before and after its window moved to the

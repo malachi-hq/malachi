@@ -10,6 +10,7 @@ defmodule Malachi.ApplicationTest do
   alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Log.Record
   alias Malachi.Metadata
+  alias Malachi.Storage.FormatMarker
   alias Malachi.Test.PollingHelper
   alias Malachi.Test.TmpDir
 
@@ -1062,6 +1063,46 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
+  describe "adopt_cluster_flag/1" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: dir} do
+      previous = Application.fetch_env(:malachi, :log_data_dir)
+      Application.put_env(:malachi, :log_data_dir, dir)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:malachi, :log_data_dir, value)
+          :error -> Application.delete_env(:malachi, :log_data_dir)
+        end
+      end)
+    end
+
+    test "the batch format records its rollback floor in the data directory, once or many times", %{tmp_dir: dir} do
+      activated = FormatMarker.batch_activated_format()
+      # What every boot does before anything else touches the directory.
+      assert FormatMarker.enforce(dir) == :ok
+
+      assert App.adopt_cluster_flag(:batch_format) == :ok
+      assert {:ok, {:ok, %{format: ^activated}}} = FormatMarker.read(dir)
+      assert App.adopt_cluster_flag(:batch_format) == :ok
+      assert {:ok, {:ok, %{format: ^activated}}} = FormatMarker.read(dir)
+    end
+
+    test "a directory it cannot write to is an error, for the next pass to retry", %{tmp_dir: dir} do
+      a_file = Path.join(dir, "file")
+      File.write!(a_file, "")
+      Application.put_env(:malachi, :log_data_dir, a_file)
+
+      assert {:error, _reason} = App.adopt_cluster_flag(:batch_format)
+    end
+
+    test "a flag that changes nothing on disk leaves the directory alone", %{tmp_dir: dir} do
+      assert App.adopt_cluster_flag(:verbatim_replication) == :ok
+      assert File.ls!(dir) == []
+    end
+  end
+
   describe "incarnation_opts/1" do
     @describetag :tmp_dir
 
@@ -1143,43 +1184,6 @@ defmodule Malachi.ApplicationTest do
       assert attributes["rack"] == "a"
       assert attributes["dc"] == "eu"
       assert attributes[Capabilities.key()] == Capabilities.advertised()
-    end
-  end
-
-  describe "the operator's flag entry points" do
-    test "cluster_flags/0 reads the store this node hosts" do
-      assert {:ok, %{known: known, enabled: enabled}} = App.cluster_flags()
-      assert known == Capabilities.known()
-      assert is_list(enabled)
-    end
-
-    test "an unknown flag is refused before the membership view is even read" do
-      assert App.enable_cluster_flag("no_such_flag") == {:error, :unknown_flag}
-    end
-
-    test "a flag this node itself does not advertise cannot be switched on" do
-      # The local node is always one of the configured nodes, and the membership view reports what this
-      # build really advertises. So the loop is closed: nothing can enable a flag this node would then
-      # refuse to serve. The name is injected so no registered flag is touched; the advertisement is not.
-      flag = :"app_flag_#{System.unique_integer([:positive])}"
-
-      assert App.enable_cluster_flag(to_string(flag), known: [flag], nodes: [node()]) ==
-               {:error, {:unsupported, [node()]}}
-
-      assert {:ok, %{enabled: enabled}} = App.cluster_flags()
-      refute flag in enabled
-    end
-
-    test "refuses and names a configured node the membership view does not vouch for" do
-      flag = :"app_flag_#{System.unique_integer([:positive])}"
-
-      assert App.enable_cluster_flag(to_string(flag),
-               known: [flag],
-               nodes: [node(), :absent@nowhere],
-               reads: fn node ->
-                 if node == node(), do: {:alive, Capabilities.attributes(%{}, [flag])}, else: {nil, %{}}
-               end
-             ) == {:error, {:unsupported, [:absent@nowhere]}}
     end
   end
 
