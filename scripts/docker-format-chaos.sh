@@ -117,7 +117,7 @@ sealed_batches() { flag_list | sed -n 's/^batch segments[[:space:]].* \([0-9][0-
 
 refused_under_the_pin() {
   out=$(node_task 1 "malachi.flag enable batch_format --accept-floor $(cluster_flag_floor batch_format)")
-  if echo "$out" | grep -q "machine version $READER_PIN"; then
+  if grep -q "machine version $READER_PIN" <<<"$out"; then
     echo "batch_format is refused while the control plane is at machine version $READER_PIN"
   else
     fail "batch_format was not refused at machine version $READER_PIN: $(echo "$out" | tail -2 | tr '\n' ' ')"
@@ -126,7 +126,7 @@ refused_under_the_pin() {
 
 unaccepted_changes_nothing() {
   out=$(node_task 1 "malachi.flag enable batch_format")
-  echo "$out" | grep -q "rollback floor, for good" && echo "without the acceptance the flag prints what it ends" ||
+  grep -q "rollback floor, for good" <<<"$out" && echo "without the acceptance the flag prints what it ends" ||
     fail "enabling batch_format without the acceptance did not print the warning: $(echo "$out" | tail -2 | tr '\n' ' ')"
   state=$(flag_state)
   [ "$state" = off ] && echo "and stays off" || fail "batch_format is '$state' after an enable nobody accepted"
@@ -153,8 +153,12 @@ verify_every_phase() {
   for acked_file in "$WORK"/acked-p*.log; do
     [ -e "$acked_file" ] || continue
     CHAOS_TOPIC="${PHASE_TOPIC_PREFIX}_$(basename "$acked_file" .log | sed 's/^acked-//')"
-    cp "$acked_file" "$WORK/acked.log"
-    verify_acked
+    # Removed first: the checker's container wrote it as root, so it can be replaced here and not written over.
+    if rm -f "$WORK/acked.log" && cp "$acked_file" "$WORK/acked.log"; then
+      verify_acked
+    else
+      fail "the writes of $(basename "$acked_file" .log) could not be read again: their list was not put in place"
+    fi
   done
 }
 

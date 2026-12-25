@@ -70,6 +70,10 @@ FAILURES=()
 # as `{{topic, range}, segment}` (`SEGMENT_ID`), which tells one segment logged twice from two.
 ORPHANED_FENCE='reconciled [0-9]+ segment\(s\) whose store was fenced while the control plane still called them active|could not record the seal for [0-9]+ fenced segment\(s\)'
 SEAL_RECORD_FAILED='Segment .* was fenced but recording its seal failed'
+# A roll fences a segment and then records its seal, milliseconds apart. A heal pass on another node that asks in
+# between, or judges by a view of the control plane from before the seal, logs the segment as reconciled although the
+# roll had closed it. `SEAL_RECORDED_BY_ROLL` is the roll's own line for it, which tells the two apart.
+SEAL_RECORDED_BY_ROLL='roll of segment .*: seal recorded through'
 SEGMENT_ID='\{\{"[^"]*", [0-9]+\}, [0-9]+\}'
 
 say() { printf '\n== %s ==\n' "$1"; }

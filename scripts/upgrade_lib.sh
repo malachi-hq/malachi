@@ -148,7 +148,7 @@ refused_start() {
 
   if [ -z "$refused" ]; then
     fail "node 3 on $2 did not exit 78 on a $3 (last state: $state)"
-  elif ! echo "$logs" | grep -q "REFUSING TO START (exit 78): $5"; then
+  elif ! grep -q "REFUSING TO START (exit 78): $5" <<<"$logs"; then
     fail "node 3 on $2 exited 78 without the $4: $(echo "$logs" | grep "REFUSING" | tail -1)"
   else
     echo "node 3 on $2 refused the $3 with exit 78"
@@ -240,7 +240,9 @@ check_no_crash() {
     fi
     if [ -n "${CRASH_EXEMPT_IMAGE:-}" ] && [ "$image" = "$CRASH_EXEMPT_IMAGE" ]; then
       grep -qE "$CRASH_ANY" "$f" && echo "--- $(basename "$f") ($image, a build this drill starts where it must not run; not failed)"
-    elif echo "$checked" | grep -qE "$CRASH_ANY"; then
+    # Not `echo | grep -q`: grep stops reading at the first match, and under pipefail the echo it cuts off in a long
+    # log turns the match into a miss.
+    elif grep -qE "$CRASH_ANY" <<<"$checked"; then
       echo "--- $(basename "$f") (${image:-unknown image})"
       echo "$checked" | grep -E -A 5 "$CRASH_ANY" | head -20
       crashed=1
@@ -264,17 +266,40 @@ check_no_crash() {
 # Read from the logs check_no_crash captured at the end, so it runs after it. One failure for the run, counting
 # distinct segments: the same container's log can be captured twice. What only a release logged, and a roll's
 # seal that failed to record (the fence is sent again), are reported without failing.
+# The lines of log $1 that report an orphaned fence, without the reconciled ones whose every segment the roll that
+# fenced it had already recorded as sealed: $2 holds those, as `time segment` lines. A seal recorded after the report
+# excuses nothing.
+orphaned_fences() {
+  grep -E "$ORPHANED_FENCE" "$1" | while IFS= read -r line; do
+    case "$line" in
+      *"reconciled "*)
+        open=""
+        while IFS= read -r segment; do
+          sealed_at=$(grep -F -- " $segment" "$2" | cut -c1-12 | sort | head -1)
+          if [ -z "$sealed_at" ] || [[ "$sealed_at" > "${line:0:12}" ]]; then open=yes; fi
+        done < <(grep -oE "$SEGMENT_ID" <<<"$line")
+        [ -n "$open" ] || continue
+        ;;
+    esac
+    printf '%s\n' "$line"
+  done
+}
+
 check_no_orphaned_fence() {
   say "invariant: no fenced segment was left unsealed"
   orphaned_files=0
   orphaned_segments=""
   reported=0
+  raced=0
+  grep -hE "$SEAL_RECORDED_BY_ROLL" "$WORK/logs/"*.log 2>/dev/null |
+    sed -E "s/^(.{12}).*($SEGMENT_ID).*/\\1 \\2/" >"$WORK/sealed-by-roll.txt"
   for f in "$WORK/logs/"*.log; do
     [ -f "$f" ] || continue
     seq=$(basename "$f" | cut -d- -f1)
     image=$(awk -v s="$seq" '$1 == s {print $2}' "$WORK/logs/images.txt" 2>/dev/null)
     step=$(awk -v s="$seq" '$1 == s {$1 = ""; $2 = ""; sub(/^ +/, ""); print}' "$WORK/logs/index.txt" 2>/dev/null)
-    lines=$(grep -E "$ORPHANED_FENCE" "$f")
+    lines=$(orphaned_fences "$f" "$WORK/sealed-by-roll.txt")
+    raced=$((raced + $(grep -cE "$ORPHANED_FENCE" "$f") - $(grep -c . <<<"$lines")))
     if [ -n "$lines" ] && built_from_tree "$image"; then
       orphaned_files=$((orphaned_files + 1))
       echo "--- $(basename "$f") (${image:-unknown image}${step:+, $step})"
@@ -292,6 +317,7 @@ check_no_orphaned_fence() {
       reported=$((reported + seal_failures))
     fi
   done
+  [ "$raced" -gt 0 ] && echo "$raced heal report(s) of a segment its own roll had already sealed: not an orphaned fence"
   [ "$reported" -gt 0 ] && echo "$reported fence line(s) reported without failing"
   if [ "$orphaned_files" -gt 0 ]; then
     segments=$(printf '%s' "$orphaned_segments" | grep -v '^$' | sort -u | grep -c .)

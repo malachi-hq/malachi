@@ -62,8 +62,9 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
     say() { echo "== $1 =="; }
     fail() { echo "FAIL: $1"; FAILED=1; }
     FAILED=0
-    eval "$(sed -n '/^ORPHANED_FENCE=/p; /^SEAL_RECORD_FAILED=/p; /^SEGMENT_ID=/p' "$LIB")"
+    eval "$(sed -n '/^ORPHANED_FENCE=/p; /^SEAL_RECORD_FAILED=/p; /^SEGMENT_ID=/p; /^SEAL_RECORDED_BY_ROLL=/p' "$LIB")"
     eval "$(sed -n '/^built_from_tree() {/,/^}/p' "$DRILL")"
+    eval "$(sed -n '/^orphaned_fences() {/,/^}/p' "$UPGRADE_LIB")"
     eval "$(sed -n '/^check_no_orphaned_fence() {/,/^}/p' "$UPGRADE_LIB")"
     OLD_IMAGE=repo-upgrade:old
     DATA_IMAGE="${DATA_IMAGE:-}"
@@ -146,6 +147,44 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
     # two segments: the reconciled one (three lines over two files) and the unrecorded one
     assert output =~ "left 2 distinct segment(s) fenced but unsealed, in 3 saved log(s)"
     assert output =~ @segment
+  end
+
+  describe "a segment whose own roll recorded its seal" do
+    defp sealed_by_roll(at, segment) do
+      line = I18n.t(:roll_seal_recorded, segment_id: segment, vnode: ":vnode_0", cached: "{:sealed, 28110}")
+      "#{at} [info] " <> line <> "\n"
+    end
+
+    test "is not an orphan when the heal pass of another node reports it afterwards", ctx do
+      output =
+        check(ctx, [
+          {"malachi-cluster-1", "repo-upgrade:new", "p2", ctx.reconciled <> "\n"},
+          {"malachi-cluster-2", "repo-upgrade:new", "p2", sealed_by_roll("11:59:59.700", @segment)}
+        ])
+
+      assert output =~ "1 heal report(s) of a segment its own roll had already sealed: not an orphaned fence"
+      assert output =~ "no build of this tree left a fenced segment unsealed"
+      assert output =~ "failed=0"
+    end
+
+    test "is one when the roll recorded it only after the report, or recorded another segment", ctx do
+      for seal <- [sealed_by_roll("12:00:00.001", @segment), sealed_by_roll("11:00:00.000", "{{\"t\", 0}, 4}")] do
+        output = check(ctx, [{"malachi-cluster-1", "repo-upgrade:new", "p2", seal <> ctx.reconciled <> "\n"}])
+        assert output =~ "left 1 distinct segment(s) fenced but unsealed", seal
+        assert output =~ "failed=1"
+      end
+    end
+
+    test "does not excuse the other segment of the same line, nor a seal the heal could not record", ctx do
+      both = String.replace(ctx.reconciled, @segment, ~s(#{@segment}, {{"chaos_upgrade_p3", 1}, 2}))
+
+      seal =
+        sealed_by_roll("11:59:59.700", @segment) <> sealed_by_roll("11:59:59.700", ~s({{"chaos_upgrade_p1", 2}, 7}))
+
+      for line <- [both, ctx.unrecorded] do
+        assert check(ctx, [{"malachi-cluster-1", "repo-upgrade:new", "p2", seal <> line <> "\n"}]) =~ "failed=1", line
+      end
+    end
   end
 
   test "without the index naming the step, the failure still names the file", ctx do

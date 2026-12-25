@@ -268,6 +268,7 @@ defmodule Malachi.Test.UpgradeChaosCase do
   #                       without the acceptance), eager (on although nobody accepted), refused, unsealed (no batch
   #                       segment is ever sealed)
   #   STUB_MARKER_REFUSAL the format the marker's refusal names (default 4)
+  #   STUB_LONG_LOG       1: every log goes on for 4000 lines after what the drill looks for in it
   #   STUB_EMPTY_REFUSAL  the flag the refusal over an empty volume names (default batch_format)
   #   STUB_COPY           fail: node 3's data cannot be copied aside
   #
@@ -465,6 +466,10 @@ defmodule Malachi.Test.UpgradeChaosCase do
               echo "    ** (EXIT) time out"
             fi ;;
         esac
+        # What follows a match in a long log, enough to outgrow a pipe.
+        if [ "${STUB_LONG_LOG:-}" = 1 ]; then
+          awk 'BEGIN { for (i = 0; i < 4000; i++) print "12:00:01.000 [info] another line of a node that ran for a while, " i }'
+        fi
         case "${STUB_FENCE:-}" in
           new | old)
             if [ "$2" = malachi-cluster-1 ] && [ "${running##*:}" = "$STUB_FENCE" ]; then
@@ -491,6 +496,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
               prev="$a"
             done ;;
           *"chaos_checker.exs verify"*)
+            # The checker's container wrote the list as root: from here the drill can replace it, not write over it.
+            [ -f "$acked_file" ] && chmod 0444 "$(cat "$acked_file")" 2>/dev/null
             echo "acked=1 read=1 missing=0"
             echo "VERIFY OK: every acknowledged write survived" ;;
           *"chaos_checker.exs control-plane"*)

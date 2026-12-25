@@ -78,6 +78,11 @@ defmodule FormatChaosTest do
       assert at.("volume rm vol-3-kept") < List.last(for {"up " <> _, i} <- Enum.with_index(calls), do: i)
     end
 
+    test "finds what it looks for in a node's log however much follows it", ctx do
+      assert {output, 0} = run(ctx, [{"STUB_LONG_LOG", "1"}])
+      assert output =~ "node 3 on BLIND refused the cluster with batch_format on with exit 78"
+    end
+
     test "reads every phase's writes again at the end, and records what it certified", ctx do
       assert {_output, 0} = run(ctx)
       verified = for call <- docker_calls(ctx), [_, t] <- [Regex.run(~r/verify \S+ (chaos_format_p\d)/, call)], do: t

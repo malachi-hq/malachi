@@ -71,6 +71,11 @@ defmodule UpgradeChaos.CrashFilterTest do
       assert output =~ "FAIL: a process crashed during the upgrade"
     end
 
+    test "fails on a crash report that a long log goes on after", ctx do
+      assert {output, 1} = run_drill(ctx, [{"STUB_CRASH", "1"}, {"STUB_LONG_LOG", "1"}])
+      assert output =~ "FAIL: a process crashed during the upgrade"
+    end
+
     test "an OLD build's crash that is listed as known is shown, not failed: it is that release's own", ctx do
       # What the drill met on Linux: v0.17.0's heal coordinator died on a broker call timing out, the bug
       # this branch fixes. A released build cannot be fixed by certifying the next one.
