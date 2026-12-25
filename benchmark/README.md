@@ -495,6 +495,38 @@ quarter of the bytes and flushes in a quarter of the time at a thousand. Every p
 zstd one at a thousand records stayed inside its noise floor. These are per-flush costs on one segment; the
 end-to-end comparison through the cluster, where the single-process loops are, is #208's to publish.
 
+### `batch_format_ab.sh`
+
+What the `batch_format` cluster flag changes on one node, end to end: this checkout with the flag off and on, against a
+baseline checkout from before it. Every run is one point of `scripts/loadtest-ceiling.sh` (Elixir generator, 128
+connections, 15 s after 3 s of warmup) against a server booted for it alone, and the order of the arms rotates. A
+difference is claimed only when the ranges of two arms do not overlap **and** their medians are further apart than two
+sets of runs of the same code; more than 5% between those two leaves the round inconclusive. In CI it is the
+`batch_format` choice of the `record_scan_ab` input of the benchmark workflow.
+
+```
+benchmark/batch_format_ab.sh <baseline checkout> <output directory>
+```
+
+Measured on 2026-12-24 on a GitHub hosted runner (4 cores: three for the server, one for the generator), replication
+factor 1, 7 runs per arm, medians with the range in parentheses:
+
+| arm | records per request | rec/s | p50 ms | p99 ms |
+| --- | --- | --- | --- | --- |
+| baseline | 10 | 45865 (43374 to 47005) | 25.27 | 52.77 |
+| baseline, again | 10 | 45684 (44777 to 47481) | 25.27 | 52.77 |
+| flag off | 10 | 44703 (41236 to 47558) | 25.27 | 52.77 |
+| baseline, in batches | 10 | 45684 (23231 to 50313) | 25.27 | 55.11 |
+| flag on | 10 | 47543 (43031 to 50590) | 24.20 | 52.77 |
+| flag off | 1 | 5530 (4761 to 5835) | 22.19 | 38.97 |
+| flag off, again | 1 | 5378 (5139 to 5426) | 22.19 | 42.49 |
+| flag on | 1 | 5295 (3688 to 5666) | 23.17 | 37.32 |
+
+No difference is claimed in any comparison: not between the baseline and the flag off, not between the two ways of
+asking for batches, and not between the two formats at 1 or 10 records per request. The medians of the same code moved
+by 0.4% at 10 records and 2.7% at 1, but single runs of one arm spread by about 8% and more, so what this rules out is a
+large effect, not a small one. One run of the baseline in batches fell to half the rate of its others.
+
 ### `dashboard_security_benchmark.exs`
 
 Measures the overhead that authentication, security headers, and audit logging add

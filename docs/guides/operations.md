@@ -1185,6 +1185,10 @@ until you switch `batch_format` on. Both are read at all times, so nothing is co
    disk than a record frame (about 15% for a 256 byte value).
    ```
 
+   Throughput and latency are not a reason to wait or to hurry at small batches: with 1 and with 10 records per
+   request, on one node, no difference between the formats was measured beyond the spread of the runs
+   (`batch_format_ab.sh` in `benchmark/README.md`).
+
 3. **Accept the floor:** `mix malachi.flag enable batch_format --accept-floor 0.30.0`. Over the API the body carries
    `"accept_floor": "0.30.0"` and the state you saw, `"expected": {"state": "off"}`.
 4. **Watch it arrive.** The node that took the command acts on it at once, and the answer says so (`adopted`, or `pending`

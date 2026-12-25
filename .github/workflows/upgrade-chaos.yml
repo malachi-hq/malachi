@@ -106,8 +106,8 @@ jobs:
     name: Batch format activation certification
     runs-on: ubuntu-latest
     # The three checker windows are 33 minutes (900 + 480 + 600 s, and each phase waits out its window), before four
-    # image builds, the cluster start and two reads of each phase's writes: estimated at 45 to 60 minutes, to be
-    # replaced by the first measured run.
+    # image builds, the cluster start and two reads of each phase's writes: 43 minutes, as measured
+    # on the first run.
     timeout-minutes: 80
 
     steps:

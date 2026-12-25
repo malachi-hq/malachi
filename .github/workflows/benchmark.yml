@@ -698,7 +698,7 @@ jobs:
     name: Batch format flag, branch against baseline
     if: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.record_scan_ab, 'batch_format') }}
     runs-on: ubuntu-latest
-    # Eight arms of about 45 seconds a run: 45 minutes at 7 repetitions and an hour and a half at 15.
+    # Measured at 38 minutes with 7 repetitions, so about 80 with 15.
     timeout-minutes: 180
     env:
       MIX_ENV: dev
