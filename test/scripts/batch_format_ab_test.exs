@@ -114,6 +114,16 @@ defmodule BatchFormatAbTest do
       assert "- 1 record per request: INCONCLUSIVE, an arm has no result" in lines
     end
 
+    test "claims nothing from arms whose own code moved by more than that", ctx do
+      runs = arm("base", [100, 101, 102]) ++ arm("base-again", [110, 111, 112]) ++ arm("record", [150, 151, 152])
+      lines = summarize!(ctx, runs ++ arm("batch", [190, 191, 192]))
+
+      for compared <- ["flag off, against the baseline: rec/s", "10 records per request: rec/s"],
+          do: assert(line(lines, compared) =~ "INCONCLUSIVE, rec/s of the same code moved by 9.9%")
+
+      refute Enum.any?(lines, &(&1 =~ "DIFFERENT"))
+    end
+
     test "a run with errors is named and not measured", ctx do
       bad = Map.put(hd(arm("base", [9_999])), "errors", 3)
       lines = summarize!(ctx, [bad | arm("base", [100, 101])])

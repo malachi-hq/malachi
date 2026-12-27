@@ -2,8 +2,8 @@
 # arm, its batch size and what the generator reported.
 #
 # A difference is claimed under the rule of `against` in ranges.jq. An arm that is not run twice is held to the noise of
-# the base arms. The base arms decide whether the round measured
-# anything: two sets of runs of one build whose medians are more than 5% apart leave it inconclusive.
+# the base arms. Two sets of runs of one build whose
+# median rec/s are more than 5% apart measured nothing: every comparison held to their noise is inconclusive.
 include "ranges";
 
 def arm($name): map(select(.arm == $name));
@@ -18,10 +18,13 @@ def as_noisy($arm):
   | {rate: ($all | arm($arm) | spread(rate)), p50: ($all | arm($arm) | spread(p50)), p99: ($all | arm($arm) | spread(p99))}
   | map_values(.median = (if $known and .median != null then .median * $b.median / $a.median else null end));
 
+# Whether two sets of runs of the same code, $moved percent apart, are too far apart to compare anything against.
+def unsettled($moved): $moved != null and ($moved | fabs) > 5;
+
 def noise($name; $an; $again):
   change(arm($an) | spread(rate); arm($again) | spread(rate)) as $moved
   | if $moved == null then "- \($name): INCONCLUSIVE, an arm has no result"
-    elif ($moved | fabs) > 5 then "- \($name): INCONCLUSIVE, two sets of runs of the same code are \($moved)% apart"
+    elif unsettled($moved) then "- \($name): INCONCLUSIVE, two sets of runs of the same code are \($moved)% apart"
     else "- \($name): \($moved)%, so only a difference larger than that is ruled out or claimed"
     end;
 
@@ -29,9 +32,13 @@ def spreads($arm): {rate: (arm($arm) | spread(rate)), p50: (arm($arm) | spread(p
 
 # $again is the `spreads` of $an's own code run twice.
 def compared($title; $an; $again; $bn):
-  spreads($an) as $a | spreads($bn) as $b
+  spreads($an) as $a | spreads($bn) as $b | change($a.rate; $again.rate) as $moved
   | [["rec/s", "rate"], ["p50 ms", "p50"], ["p99 ms", "p99"]]
-  | map(. as [$metric, $key] | "- \($title): " + against($metric; $an; $a[$key]; $again[$key]; $bn; $b[$key]));
+  | map(. as [$metric, $key] | "- \($title): "
+      + if unsettled($moved)
+        then "\($metric): INCONCLUSIVE, rec/s of the same code moved by \($moved)% (\($an) \($a[$key] | show), \($bn) \($b[$key] | show))"
+        else against($metric; $an; $a[$key]; $again[$key]; $bn; $b[$key])
+        end);
 
 map(select(.errors == 0 and .records_per_s != null)) as $runs
 | [

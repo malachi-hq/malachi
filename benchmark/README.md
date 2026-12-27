@@ -501,8 +501,8 @@ What the `batch_format` cluster flag changes on one node, end to end: this check
 baseline checkout from before it. Every run is one point of `scripts/loadtest-ceiling.sh` (Elixir generator, 128
 connections, 15 s after 3 s of warmup) against a server booted for it alone, and the order of the arms rotates. A
 difference is claimed only when the ranges of two arms do not overlap **and** their medians are further apart than two
-sets of runs of the same code; more than 5% between those two leaves the round inconclusive. In CI it is the
-`batch_format` choice of the `record_scan_ab` input of the benchmark workflow.
+sets of runs of the same code; more than 5% between those two leaves every comparison held to them inconclusive.
+In CI it is the `batch_format` choice of the `record_scan_ab` input of the benchmark workflow.
 
 ```
 benchmark/batch_format_ab.sh <baseline checkout> <output directory>
