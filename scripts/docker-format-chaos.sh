@@ -44,7 +44,7 @@ READER_REF="${READER_REF:-v0.29.3}"
 BLIND_REF="${BLIND_REF:-v0.25.0}"
 PHASE1_WINDOW_S="${PHASE1_WINDOW_S:-900}"
 PHASE2_WINDOW_S="${PHASE2_WINDOW_S:-480}"
-PHASE3_WINDOW_S="${PHASE3_WINDOW_S:-600}"
+PHASE3_WINDOW_S="${PHASE3_WINDOW_S:-900}"
 UPGRADE_CANARY_PATCH="${UPGRADE_CANARY_PATCH:-test/support/upgrade_canary.patch}"
 # What the flag raises a data directory to (Malachi.Storage.FormatMarker).
 ACTIVATED_FORMAT=3
@@ -212,7 +212,9 @@ refused_joiner() {
   acks_before=$(acked_count)
   $COMPOSE up -d malachi4 >/dev/null 2>&1 || fail "compose could not start node 4 on $2"
   joiner=""
-  for _ in $(seq 1 90); do
+  # Three minutes to the refusal: ra gives each of the six stores it starts first 20 s to form a cluster it cannot
+  # form, and the ring then has its own 60 s.
+  for _ in $(seq 1 150); do
     joiner=$(docker inspect malachi-cluster-4 --format '{{.State.Status}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{end}}')
     case "$joiner" in *" healthy" | "exited "*) break ;; esac
     sleep 2
