@@ -72,8 +72,9 @@ ORPHANED_FENCE='reconciled [0-9]+ segment\(s\) whose store was fenced while the 
 SEAL_RECORD_FAILED='Segment .* was fenced but recording its seal failed'
 # A roll fences a segment and then records its seal, milliseconds apart. A heal pass on another node that asks in
 # between, or judges by a view of the control plane from before the seal, logs the segment as reconciled although the
-# roll had closed it. `SEAL_RECORDED_BY_ROLL` is the roll's own line for it, which tells the two apart.
-SEAL_RECORDED_BY_ROLL='roll of segment .*: seal recorded through'
+# roll had closed it. `SEAL_RECORDED_BY_ROLL` is the roll's own line for it, which tells the two apart, and only when the
+# cache it read back has the segment sealed: the line of a seal that did not stick says something else there.
+SEAL_RECORDED_BY_ROLL='roll of segment .*: seal recorded through .*; the cache now says \{:sealed, [0-9]+\}'
 SEGMENT_ID='\{\{"[^"]*", [0-9]+\}, [0-9]+\}'
 
 say() { printf '\n== %s ==\n' "$1"; }
@@ -310,26 +311,27 @@ enable_stream_keys() {
 # until every node sees them: verbatim_replication unless VERBATIM_REPLICATION=0, and batch_format when
 # BATCH_FORMAT=1. Each node learns of a flag on its own next refresh, up to half a minute later, and until then it
 # works as before: traffic that started earlier would certify a mix nobody can name. The result records which ones
-# were on, in `details`; a drill that writes `details` of its own takes them from VERBATIM_MODE and BATCH_MODE (null
-# until this ran). Returns 1 with the reason in FLAG_PROBLEM.
+# were on, in `details`; a drill that writes `details` of its own takes them from VERBATIM_MODE and BATCH_MODE, which
+# stay null until every node was seen to have what they say. Returns 1 with the reason in FLAG_PROBLEM.
 VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-1}"
 BATCH_FORMAT="${BATCH_FORMAT:-0}"
 VERBATIM_MODE=null
 BATCH_MODE=null
 enable_storage_flags() {
-  VERBATIM_MODE=$(flag_mode "$VERBATIM_REPLICATION") ||
+  verbatim_wanted=$(flag_mode "$VERBATIM_REPLICATION") ||
     { FLAG_PROBLEM="VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'"; return 1; }
-  BATCH_MODE=$(flag_mode "$BATCH_FORMAT") ||
+  batch_wanted=$(flag_mode "$BATCH_FORMAT") ||
     { FLAG_PROBLEM="BATCH_FORMAT must be 0 or 1, got '$BATCH_FORMAT'"; return 1; }
   storage_flags=""
-  [ "$VERBATIM_MODE" = true ] && storage_flags="verbatim_replication"
-  [ "$BATCH_MODE" = true ] && storage_flags="$storage_flags batch_format"
+  [ "$verbatim_wanted" = true ] && storage_flags="verbatim_replication"
+  [ "$batch_wanted" = true ] && storage_flags="$storage_flags batch_format"
   # All of them first, then one wait: a node reads them in the same refresh.
   for flag in $storage_flags; do switch_flag_on "$flag" || return 1; done
   for flag in $storage_flags; do
     FLAG_PROBLEM=$(cluster_await_flag malachi-cluster "$flag") || return 1
     echo "$flag is on, and every node sees it"
   done
+  VERBATIM_MODE=$verbatim_wanted BATCH_MODE=$batch_wanted
   CHAOS_DETAILS="{\"verbatim_replication\":$VERBATIM_MODE,\"batch_format\":$BATCH_MODE}"
   echo "storage flags: verbatim_replication=$VERBATIM_MODE batch_format=$BATCH_MODE"
 }

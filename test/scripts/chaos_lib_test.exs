@@ -584,6 +584,44 @@ defmodule ChaosLibTest do
       refute Enum.any?(docker_calls(ctx), &(&1 =~ "malachi.flag"))
     end
 
+    # A drill that goes on after a refusal writes its details from these.
+    test "the modes a drill records stay null until every node has the flags", ctx do
+      script = "sleep() { :; }; enable_storage_flags; echo \"modes=$VERBATIM_MODE/$BATCH_MODE\""
+
+      for env <- [
+            [{"STUB_VERBATIM", "refused"}],
+            [{"STUB_FLAG_UNSEEN_BY", "malachi-cluster-2"}],
+            [{"VERBATIM_REPLICATION", "yes"}],
+            [{"BATCH_FORMAT", "yes"}]
+          ] do
+        assert {output, 0} = drive(ctx, script, env)
+        assert output =~ "modes=null/null", inspect(env)
+      end
+
+      assert {output, 0} = drive(ctx, script, [{"BATCH_FORMAT", "1"}])
+      assert output =~ "modes=true/true"
+    end
+
+    test "the config drill asks for both once its cluster is up and before its checker", ctx do
+      drill = "docker-config-chaos.sh"
+      File.cp!(Path.join(@scripts, drill), Path.join([ctx.root, "scripts", drill]))
+      write_stub!(ctx.stubs, "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+      # The nodes of the stub never take the new setting, so the drill fails in the end: what counts is the order.
+      assert {_output, 0} = drive(ctx, "bash scripts/#{drill}; true", [{"PROGRESS_TIMEOUT_S", "1"}])
+      calls = docker_calls(ctx)
+      at = fn pattern -> Enum.find_index(calls, &(&1 =~ pattern)) end
+
+      up = at.(~r/^up /)
+      checker = at.("chaos_checker.exs produce")
+      assert up && checker
+
+      for flag <- ["verbatim_replication", "batch_format --accept-floor 0.30.0"] do
+        switched = at.("malachi.flag enable #{flag}")
+        assert switched && up < switched && switched < checker, flag
+      end
+    end
+
     # The drill itself, up to the line that asks for the flag: a refusal stops it there, so whatever it started by
     # then came before the flag.
     test "the node-fault drill asks for it once its cluster is up and before any traffic", ctx do

@@ -199,9 +199,13 @@ and your working tree with the upgrade drill's canary applied, which stands for 
 - **refused rollbacks**: node 3 is started on each of the two releases. Each start must exit 78 with the format
   marker's refusal and leave the data directory byte for byte what it was. The older release is then started on an
   **empty** volume, which has no marker to refuse it: the cluster flag must.
+- **a new node on an old release**: a fourth node, with a name and an empty volume of its own, is started on each of the
+  two releases, listing itself in `MALACHI_LOG_NODES` with the other three. It must stop at boot, unable to read the
+  durable ring, and the cluster must never have counted it as a member, so no segment can have been placed on it.
 
 Every write acknowledged in any phase must be readable at the end, and the swaps are certified as in the upgrade drill
-below. The last refusal covers a node whose disk was replaced, not one that joins under a new name.
+below. What no drill covers is a node of an older release whose `MALACHI_LOG_NODES` names the cluster but not the node
+itself: that one can get in, which is why the operations guide has every broker listed.
 
 ## Rolling upgrade and rollback
 

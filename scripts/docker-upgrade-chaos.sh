@@ -494,6 +494,7 @@ record_details() {
     --arg data_version "$DATA_VERSION" \
     --argjson data_pin "${DATA_PIN:-null}" \
     --argjson verbatim_replication "$VERBATIM_MODE" \
+    --argjson batch_format "$BATCH_MODE" \
     '{old_ref: $old_ref, old_rule: $old_rule, old_sha: $old_sha, old_version: $old_version, old_machine_version: $old_pin,
       data_ref: (if $data_ref == "" then null else $data_ref end),
       data_rule: (if $data_rule == "" then null else $data_rule end),
@@ -504,7 +505,7 @@ record_details() {
       new_patch: (if $new_patch == "" then null else $new_patch end),
       negative_control: ($old_patch != "" or $new_patch != ""),
       acked_writes_by_phase: $acked_writes_by_phase, vnodes: $vnodes, vnode_rule: $vnode_rule,
-      vnodes_after_split: $split_to, verbatim_replication: $verbatim_replication}')
+      vnodes_after_split: $split_to, verbatim_replication: $verbatim_replication, batch_format: $batch_format}')
 }
 
 # Before anything is built: the images are tagged per checkout, so a run refused because another one is up

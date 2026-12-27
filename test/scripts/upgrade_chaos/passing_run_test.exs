@@ -146,7 +146,10 @@ defmodule UpgradeChaos.PassingRunTest do
       assert [refused] = at.("images=new,new,old restart=on-failure:3")
       assert last_roll < flag and flag < refused
       assert Enum.any?(at.("chaos_checker.exs produce"), &(&1 < flag))
-      assert %{"details" => %{"verbatim_replication" => true}, "events" => events} = result(ctx)
+
+      assert %{"details" => %{"verbatim_replication" => true, "batch_format" => false}, "events" => events} =
+               result(ctx)
+
       assert Enum.any?(events, &(inspect(&1) =~ "switching verbatim replication on"))
     end
 

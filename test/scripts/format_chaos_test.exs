@@ -6,11 +6,20 @@ defmodule FormatChaosTest do
 
   @drill "docker-format-chaos.sh"
 
-  # READER and TREE are both at machine version 3 in the throwaway repository, NEXT at 4.
+  # READER is at machine version 3, TREE at 4 and NEXT at 5: three numbers, so a step that uses the pin of another
+  # build shows.
+  setup ctx do
+    write!(ctx.root, "lib/malachi/cluster/machine_version.ex", "defmodule M do\n  @code_version 4\nend\n")
+    canary = patch("lib/canary.txt", "released", "canary") <> version_patch(5, 4)
+    write!(ctx.root, "test/support/canary.patch", canary)
+    git!(ctx.root, ["commit", "-q", "-am", "the next machine version"])
+    :ok
+  end
+
   @env [
     {"READER_REF", "v0.16.4"},
     {"BLIND_REF", "v0.13.0"},
-    {"STUB_EFFECTIVE", "3"},
+    {"STUB_EFFECTIVE", "4"},
     {"STUB_FORMAT", "3"},
     {"STUB_MARKER_REFUSAL", "3"}
   ]
@@ -34,18 +43,38 @@ defmodule FormatChaosTest do
                "up -d malachi2 | pin= images=tree,tree,tree restart=on-failure",
                "up -d malachi1 | pin= images=tree,tree,tree restart=on-failure",
                # the next build and back, under this tree's version
-               "up -d malachi3 | pin=3 images=tree,tree,next restart=on-failure",
-               "up -d malachi2 | pin=3 images=tree,next,next restart=on-failure",
-               "up -d malachi1 | pin=3 images=next,next,next restart=on-failure",
-               "up -d malachi3 | pin=3 images=next,next,tree restart=on-failure",
-               "up -d malachi2 | pin=3 images=next,tree,tree restart=on-failure",
-               "up -d malachi1 | pin=3 images=tree,tree,tree restart=on-failure",
+               "up -d malachi3 | pin=4 images=tree,tree,next restart=on-failure",
+               "up -d malachi2 | pin=4 images=tree,next,next restart=on-failure",
+               "up -d malachi1 | pin=4 images=next,next,next restart=on-failure",
+               "up -d malachi3 | pin=4 images=next,next,tree restart=on-failure",
+               "up -d malachi2 | pin=4 images=next,tree,tree restart=on-failure",
+               "up -d malachi1 | pin=4 images=tree,tree,tree restart=on-failure",
                # refused over the data directory, twice, then over an empty volume, then home
-               "up -d malachi3 | pin=3 images=tree,tree,blind restart=on-failure:3",
-               "up -d malachi3 | pin=3 images=tree,tree,reader restart=on-failure:3",
-               "up -d malachi3 | pin=3 images=tree,tree,blind restart=on-failure:3",
-               "up -d malachi3 | pin=3 images=tree,tree,tree restart=on-failure"
+               "up -d malachi3 | pin=4 images=tree,tree,blind restart=on-failure:3",
+               "up -d malachi3 | pin=4 images=tree,tree,reader restart=on-failure:3",
+               "up -d malachi3 | pin=4 images=tree,tree,blind restart=on-failure:3",
+               "up -d malachi3 | pin=4 images=tree,tree,tree restart=on-failure",
+               # a new node on each release, once the cluster is whole again
+               "up -d malachi4 | image=blind",
+               "up -d malachi4 | image=reader"
              ]
+    end
+
+    test "starts the new node on an empty volume each time, named by the certificate, and removes it", ctx do
+      assert {output, 0} = run(ctx)
+
+      for build <- ~w(BLIND READER),
+          do: assert(output =~ "node 4 on #{build} could not join: it stopped at boot, unable to read the durable ring")
+
+      assert length(Regex.scan(~r/and the cluster never counted it as a member/, output)) == 2
+      steps = Enum.filter(docker_calls(ctx), &(&1 =~ ~r/^(up -d malachi4|rm -sf malachi4|volume rm vol-4)/))
+      once = fn image -> ["up -d malachi4 | image=#{image}", "rm -sf malachi4", "volume rm vol-4"] end
+      assert steps == once.("blind") ++ once.("reader")
+
+      hosts = ~s(CLUSTER_DIST_HOSTS="malachi1,malachi2,malachi3,malachi4")
+      script = File.read!(Path.join(scripts_dir(), @drill))
+      assert [before, _after] = String.split(script, ~S{source "$(dirname "$0")/chaos_lib.sh"})
+      assert before =~ hosts
     end
 
     test "builds each image from the tree it stands for", ctx do
@@ -97,8 +126,8 @@ defmodule FormatChaosTest do
                  "reader_ref" => "v0.16.4",
                  "reader_machine_version" => 3,
                  "blind_ref" => "v0.13.0",
-                 "machine_version" => 3,
-                 "next_machine_version" => 4,
+                 "machine_version" => 4,
+                 "next_machine_version" => 5,
                  "batch_format" => true,
                  "verbatim_replication" => false,
                  "batch_segments" => "2 active, 3 sealed",
@@ -127,7 +156,7 @@ defmodule FormatChaosTest do
           {"a data directory stays at its old format", [{"STUB_FORMAT", "1"}],
            "node 1's data directory did not reach format 3 (at '1')"},
           {"the control plane never moves", [{"STUB_STUCK_VERSION", "2"}],
-           "the control plane did not move to machine version 3 (at '2')"},
+           "the control plane did not move to machine version 4 (at '2')"},
           {"an old build starts on the directory", [{"STUB_REFUSAL", "healthy"}],
            "node 3 on BLIND did not exit 78 on a format 3 directory"},
           {"the marker's refusal names another format", [{"STUB_MARKER_REFUSAL", "2"}],
@@ -137,6 +166,16 @@ defmodule FormatChaosTest do
           {"the refusal over an empty volume is over another flag", [{"STUB_EMPTY_REFUSAL", "verbatim_replication"}],
            "node 3 on BLIND exited 78 without the cluster flag's refusal"},
           {"node 3's data cannot be kept aside", [{"STUB_COPY", "fail"}], "could not keep node 3's data aside"},
+          {"a new node on an old release serves", [{"STUB_JOINER", "healthy"}],
+           "node 4 on BLIND was not refused (last state: running 0 healthy)"},
+          {"a new node on an old release stops cleanly", [{"STUB_JOINER", "clean_exit"}],
+           "node 4 on BLIND was not refused (last state: exited 0 unhealthy)"},
+          {"a new node on an old release stops for another reason", [{"STUB_JOINER", "other"}],
+           "node 4 on BLIND stopped for another reason than the durable ring"},
+          {"a new node on an old release neither serves nor stops", [{"STUB_JOINER", "hung"}],
+           "node 4 on BLIND neither served nor stopped (last state: running 0 starting)"},
+          {"the cluster counted the new node as a member", [{"STUB_JOINER", "member"}],
+           "node 1 does not count exactly the three nodes after node 4 on BLIND"},
           {"a build fails", [{"STUB_BUILD_FAILS", "blind"}], "the BLIND image did not build"},
           {"a release is not there", [{"READER_REF", "v9.9.9"}], "could not export v9.9.9; fetch the tags"}
         ] do

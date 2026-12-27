@@ -16,7 +16,9 @@
 # Phase 3, the rollbacks that must be refused: node 3 is started on BLIND and then on READER. Each must exit 78 with
 #   the format marker's refusal, and leave the data directory byte for byte what it was. Then BLIND is started on node
 #   3 with an empty volume, which has no marker to read: it must be refused by the cluster flag. That is a node whose
-#   disk was replaced, not one that joins under a new name.
+#   disk was replaced. A node that joins under a new name, malachi4, is started on each release too, also over an empty
+#   volume: it is no member of the control plane, so it must fail to boot without ever becoming a member of the
+#   cluster, and so without ever being given a segment.
 #
 # verbatim_replication stays off throughout, so the last refusal can only be over batch_format.
 #
@@ -49,9 +51,11 @@ ACTIVATED_FORMAT=3
 PHASE_TOPIC_PREFIX=chaos_format
 CHAOS_TOPIC=chaos_format_p1
 CHAOS_CERTIFICATION="BATCH FORMAT ACTIVATION CERTIFICATION"
+# malachi4 is started too, so the run's certificate names it: a node left out for its certificate would prove nothing.
+CLUSTER_DIST_HOSTS="malachi1,malachi2,malachi3,malachi4"
 source "$(dirname "$0")/chaos_lib.sh"
 source "$(dirname "$0")/upgrade_lib.sh"
-COMPOSE="$COMPOSE -f docker-compose.upgrade.yml"
+COMPOSE="$COMPOSE -f docker-compose.upgrade.yml -f docker-compose.joiner.yml"
 
 READER_VERSION="" READER_PIN="" BLIND_VERSION="" TREE_PIN="" NEXT_VERSION="" SEGMENTS=""
 
@@ -101,6 +105,8 @@ build_images_of_every_tree() {
   READER_IMAGE="$prefix:reader" TREE_IMAGE="$prefix:tree" NEXT_IMAGE="$prefix:next" BLIND_IMAGE="$prefix:blind"
   # What the shared invariants call the release the cluster starts on, and the build that is only started to be refused.
   OLD_IMAGE=$READER_IMAGE CRASH_EXEMPT_IMAGE=$BLIND_IMAGE
+  # Compose reads the joiner's override on every call, and it requires an image.
+  export UPGRADE_IMAGE_4=$READER_IMAGE
   for n in 1 2 3; do place "$n" "$READER_IMAGE"; done
   build_tree_image "$READER_IMAGE" "$WORK/ctx-reader" READER
   build_tree_image "$TREE_IMAGE" "$WORK/ctx-tree" TREE
@@ -193,6 +199,47 @@ refused_rollbacks() {
   swap 3 "$TREE_IMAGE" "p3: node 3 back on TREE"
 }
 
+# The nodes node 1 counts as members of the cluster, in any state, as an Elixir list.
+known_members() {
+  node_eval 1 "for({{_name, member}, _state} <- :rpc.call($(node_atom 1), Malachi.Cluster.MembershipServer, :view, [Malachi.LogMembership]).members, do: member) |> Enum.sort() |> IO.inspect()" | tail -1
+}
+
+# Starts malachi4 on image $1, the build called $2, over an empty volume, and requires it to exit on the durable ring it
+# cannot read without node 1 ever having counted it. The log goes beside the others but not among them (`.txt`): a
+# boot that ends in an exception is what is asked for here, not a crash to report.
+refused_joiner() {
+  export UPGRADE_IMAGE_4=$1
+  acks_before=$(acked_count)
+  $COMPOSE up -d malachi4 >/dev/null 2>&1 || fail "compose could not start node 4 on $2"
+  joiner=""
+  for _ in $(seq 1 90); do
+    joiner=$(docker inspect malachi-cluster-4 --format '{{.State.Status}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{end}}')
+    case "$joiner" in *" healthy" | "exited "*) break ;; esac
+    sleep 2
+  done
+  mkdir -p "$WORK/logs"
+  docker logs malachi-cluster-4 >"$WORK/logs/joiner-$2.txt" 2>&1
+  joiner_volume=$(data_volume_of malachi-cluster-4)
+  $COMPOSE rm -sf malachi4 >/dev/null 2>&1
+  docker volume rm "$joiner_volume" >/dev/null 2>&1
+
+  case "$joiner" in
+    "exited 0 "* | *" healthy") fail "node 4 on $2 was not refused (last state: $joiner)" ;;
+    "exited "*)
+      if grep -q "The durable ring could not be read" "$WORK/logs/joiner-$2.txt"; then
+        echo "node 4 on $2 could not join: it stopped at boot, unable to read the durable ring"
+      else
+        fail "node 4 on $2 stopped for another reason than the durable ring: $(tail -2 "$WORK/logs/joiner-$2.txt" | tr '\n' ' ')"
+      fi ;;
+    *) fail "node 4 on $2 neither served nor stopped (last state: $joiner)" ;;
+  esac
+  members=$(known_members)
+  [ "$members" = "[:malachi@malachi1, :malachi@malachi2, :malachi@malachi3]" ] &&
+    echo "and the cluster never counted it as a member" ||
+    fail "node 1 does not count exactly the three nodes after node 4 on $2: $members"
+  require_progress "$acks_before" "node 4 on $2 trying to join"
+}
+
 preflight_cluster
 prepare_builds
 build_images_of_every_tree
@@ -232,6 +279,9 @@ end_phase
 say "phase 3: the rollbacks that must be refused"
 begin_phase 3 "$PHASE3_WINDOW_S"
 refused_rollbacks
+event "p3: a new node, malachi4, started on $BLIND_REF and then on $READER_REF must not get into the cluster"
+refused_joiner "$BLIND_IMAGE" BLIND
+refused_joiner "$READER_IMAGE" READER
 end_phase
 
 say "every write of every phase, after the refused rollbacks"

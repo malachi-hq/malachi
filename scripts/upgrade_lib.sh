@@ -260,23 +260,37 @@ check_no_crash() {
   fi
 }
 
-# Invariant: no build of this tree left a segment fenced in its store while the control plane still called it
-# active (`ORPHANED_FENCE` in chaos_lib.sh). Its range refuses every write until a heal pass reconciles it, so
-# a drill that only measures acks can pass through one when the outage happens to fall between two checks.
-# Read from the logs check_no_crash captured at the end, so it runs after it. One failure for the run, counting
-# distinct segments: the same container's log can be captured twice. What only a release logged, and a roll's
-# seal that failed to record (the fence is sent again), are reported without failing.
-# The lines of log $1 that report an orphaned fence, without the reconciled ones whose every segment the roll that
-# fenced it had already recorded as sealed: $2 holds those, as `time segment` lines. A seal recorded after the report
-# excuses nothing.
+# How long after a roll sealed a segment another node's heal pass may still report it, in milliseconds: that node
+# judges by its own cache, refreshed every second. The longest seen in a passing run was 954 ms.
+SEAL_RACE_MS=5000
+
+# Milliseconds from clock reading $1 to clock reading $2 (HH:MM:SS.mmm, as the log lines have them, without a date): a $2
+# that reads earlier is taken as the next day's.
+ms_between() {
+  awk -v from="$1" -v to="$2" '
+    function ms(clock, part) { split(clock, part, /[:.]/); return ((part[1] * 60 + part[2]) * 60 + part[3]) * 1000 + part[4] }
+    BEGIN { gap = ms(to) - ms(from); print (gap < 0 ? gap + 86400000 : gap) }'
+}
+
+# Whether the roll that fenced segment $1 had recorded its seal, by the `time segment` lines of file $3, at most
+# SEAL_RACE_MS before the report made at $2. A seal recorded later, or long before, excuses nothing: a heal pass that
+# still finds the segment active by then found one whose seal was lost.
+just_sealed() {
+  while IFS= read -r sealed_at; do
+    [ "$(ms_between "$sealed_at" "$2")" -le "$SEAL_RACE_MS" ] && return 0
+  done < <(grep -F -- " $1" "$3" | cut -c1-12)
+  return 1
+}
+
+# The lines of log $1 that report an orphaned fence, without the reconciled ones whose every segment was `just_sealed`
+# by the seals of file $2.
 orphaned_fences() {
   grep -E "$ORPHANED_FENCE" "$1" | while IFS= read -r line; do
     case "$line" in
       *"reconciled "*)
         open=""
         while IFS= read -r segment; do
-          sealed_at=$(grep -F -- " $segment" "$2" | cut -c1-12 | sort | head -1)
-          if [ -z "$sealed_at" ] || [[ "$sealed_at" > "${line:0:12}" ]]; then open=yes; fi
+          just_sealed "$segment" "${line:0:12}" "$2" || open=yes
         done < <(grep -oE "$SEGMENT_ID" <<<"$line")
         [ -n "$open" ] || continue
         ;;
@@ -285,6 +299,12 @@ orphaned_fences() {
   done
 }
 
+# Invariant: no build of this tree left a segment fenced in its store while the control plane still called it
+# active (`ORPHANED_FENCE` in chaos_lib.sh). Its range refuses every write until a heal pass reconciles it, so
+# a drill that only measures acks can pass through one when the outage happens to fall between two checks.
+# Read from the logs check_no_crash captured at the end, so it runs after it. One failure for the run, counting
+# distinct segments: the same container's log can be captured twice. What only a release logged, and a roll's
+# seal that failed to record (the fence is sent again), are reported without failing.
 check_no_orphaned_fence() {
   say "invariant: no fenced segment was left unsealed"
   orphaned_files=0

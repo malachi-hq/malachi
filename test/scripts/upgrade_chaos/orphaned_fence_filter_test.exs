@@ -64,6 +64,7 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
     FAILED=0
     eval "$(sed -n '/^ORPHANED_FENCE=/p; /^SEAL_RECORD_FAILED=/p; /^SEGMENT_ID=/p; /^SEAL_RECORDED_BY_ROLL=/p' "$LIB")"
     eval "$(sed -n '/^built_from_tree() {/,/^}/p' "$DRILL")"
+    eval "$(sed -n '/^SEAL_RACE_MS=/p; /^ms_between() {/,/^}/p; /^just_sealed() {/,/^}/p' "$UPGRADE_LIB")"
     eval "$(sed -n '/^orphaned_fences() {/,/^}/p' "$UPGRADE_LIB")"
     eval "$(sed -n '/^check_no_orphaned_fence() {/,/^}/p' "$UPGRADE_LIB")"
     OLD_IMAGE=repo-upgrade:old
@@ -150,8 +151,8 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
   end
 
   describe "a segment whose own roll recorded its seal" do
-    defp sealed_by_roll(at, segment) do
-      line = I18n.t(:roll_seal_recorded, segment_id: segment, vnode: ":vnode_0", cached: "{:sealed, 28110}")
+    defp sealed_by_roll(at, segment, cached \\ "{:sealed, 28110}") do
+      line = I18n.t(:roll_seal_recorded, segment_id: segment, vnode: ":vnode_0", cached: cached)
       "#{at} [info] " <> line <> "\n"
     end
 
@@ -173,6 +174,34 @@ defmodule UpgradeChaos.OrphanedFenceFilterTest do
         assert output =~ "left 1 distinct segment(s) fenced but unsealed", seal
         assert output =~ "failed=1"
       end
+    end
+
+    test "is one when the seal is long past, or did not stick in the cache the roll read back", ctx do
+      seals = [
+        sealed_by_roll("11:59:54.999", @segment),
+        sealed_by_roll("11:50:00.000", @segment),
+        sealed_by_roll("11:59:59.700", @segment, "{:active, nil}"),
+        sealed_by_roll("11:59:59.700", @segment, ":not_cached")
+      ]
+
+      for seal <- seals do
+        output = check(ctx, [{"malachi-cluster-1", "repo-upgrade:new", "p2", seal <> ctx.reconciled <> "\n"}])
+        assert output =~ "failed=1", seal
+      end
+
+      # the bound itself, and an older seal of the same segment beside the one that counts
+      recent = sealed_by_roll("11:00:00.000", @segment) <> sealed_by_roll("11:59:55.000", @segment)
+      log = recent <> ctx.reconciled <> "\n"
+      assert check(ctx, [{"malachi-cluster-1", "repo-upgrade:new", "p2", log}]) =~ "failed=0"
+    end
+
+    test "is told apart across midnight, when the clock of the log starts over", ctx do
+      at = fn time -> String.replace_prefix(ctx.reconciled, "12:00:00.000", time) <> "\n" end
+      before_midnight = sealed_by_roll("23:59:59.900", @segment) <> at.("00:00:00.200")
+      assert check(ctx, [{"malachi-cluster-1", "repo-upgrade:new", "p2", before_midnight}]) =~ "failed=0"
+
+      after_the_report = at.("23:59:59.900") <> sealed_by_roll("00:00:00.200", @segment)
+      assert check(ctx, [{"malachi-cluster-1", "repo-upgrade:new", "p2", after_the_report}]) =~ "failed=1"
     end
 
     test "does not excuse the other segment of the same line, nor a seal the heal could not record", ctx do

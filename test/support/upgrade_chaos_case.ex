@@ -176,6 +176,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
       {"UPGRADE_IMAGE_1", nil},
       {"UPGRADE_IMAGE_2", nil},
       {"UPGRADE_IMAGE_3", nil},
+      {"UPGRADE_IMAGE_4", nil},
+      {"CLUSTER_DIST_HOSTS", nil},
       {"UPGRADE_RESTART_3", nil},
       {"CHAOS_CERTIFICATION", nil}
       | @no_git_env
@@ -204,14 +206,14 @@ defmodule Malachi.Test.UpgradeChaosCase do
   end
 
   # Raises NEW's machine version the way the real canary patch does, which is where the drill reads it.
-  def version_patch(version) do
+  def version_patch(version, from \\ 3) do
     """
     diff --git a/lib/malachi/cluster/machine_version.ex b/lib/malachi/cluster/machine_version.ex
     --- a/lib/malachi/cluster/machine_version.ex
     +++ b/lib/malachi/cluster/machine_version.ex
     @@ -1,3 +1,3 @@
      defmodule M do
-    -  @code_version 3
+    -  @code_version #{from}
     +  @code_version #{version}
      end
     """
@@ -271,6 +273,9 @@ defmodule Malachi.Test.UpgradeChaosCase do
   #   STUB_LONG_LOG       1: every log goes on for 4000 lines after what the drill looks for in it
   #   STUB_EMPTY_REFUSAL  the flag the refusal over an empty volume names (default batch_format)
   #   STUB_COPY           fail: node 3's data cannot be copied aside
+  #   STUB_JOINER         malachi4 in the format drill, which by default stops at boot on the ring it cannot read:
+  #                       healthy (it serves), clean_exit (it stops with status 0), other (it stops for another
+  #                       reason), hung (it never does either), member (it stops, but the cluster counted it)
   #
   # Every call after the checker starts appends an ack to its file, the way a producing checker would.
   defp docker_stub do
@@ -295,7 +300,8 @@ defmodule Malachi.Test.UpgradeChaosCase do
         for n in 1 2 3; do
           case " $* " in *" malachi$n "*) v="UPGRADE_IMAGE_$n"; echo "${!v:-}" > "$STUB_LOG.image.$n" ;; esac
         done
-        args="$args | pin=${MALACHI_RA_MACHINE_VERSION:-} images=$(img "$UPGRADE_IMAGE_1"),$(img "$UPGRADE_IMAGE_2"),$(img "$UPGRADE_IMAGE_3") restart=${UPGRADE_RESTART_3:-}" ;;
+        args="$args | pin=${MALACHI_RA_MACHINE_VERSION:-} images=$(img "$UPGRADE_IMAGE_1"),$(img "$UPGRADE_IMAGE_2"),$(img "$UPGRADE_IMAGE_3") restart=${UPGRADE_RESTART_3:-}"
+        case " $* " in *" malachi4 "*) args="up -d malachi4 | image=$(img "$UPGRADE_IMAGE_4")" ;; esac ;;
       build)
         ctx="${@: -1}"
         [ -n "${STUB_BUILD_FAILS:-}" ] && [ "$(basename "$ctx")" = "ctx-${STUB_BUILD_FAILS}" ] && {
@@ -333,6 +339,13 @@ defmodule Malachi.Test.UpgradeChaosCase do
           *Mounts*) echo "vol-${2##*-}" ;;
           *Config.Image*) cat "$STUB_LOG.image.${2##*-}" 2>/dev/null || echo "repo-malachi${2##*-}" ;;
           *NetworkSettings*) echo stub-net ;;
+          *malachi-cluster-4*State.Status*)
+            case "${STUB_JOINER:-}" in
+              healthy) echo "running 0 healthy" ;;
+              hung) echo "running 0 starting" ;;
+              clean_exit) echo "exited 0 unhealthy" ;;
+              *) echo "exited 1 unhealthy" ;;
+            esac ;;
           *State.Status*)
             case "${STUB_REFUSAL:-}" in
               healthy) echo "running 0 healthy" ;;
@@ -341,6 +354,9 @@ defmodule Malachi.Test.UpgradeChaosCase do
         esac ;;
       exec)
         case "$*" in
+          *"MembershipServer, :view"*)
+            joined=""; [ "${STUB_JOINER:-}" = member ] && joined=", :malachi@malachi4"
+            echo "[:malachi@malachi1, :malachi@malachi2, :malachi@malachi3$joined]" ;;
           *"malachi.flag enable verbatim_replication"*)
             if [ "${STUB_VERBATIM:-}" = refused ]; then echo "these nodes are not alive or do not support that flag: x"; exit 1; fi
             echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
@@ -420,6 +436,12 @@ defmodule Malachi.Test.UpgradeChaosCase do
         esac ;;
       logs)
         echo "log line of $2"
+        if [ "$2" = malachi-cluster-4 ]; then
+          # An exception ends that boot, which must not be read as a crash of the run.
+          echo "** (Mix) Could not start application malachi: ** (EXIT) an exception was raised:"
+          [ "${STUB_JOINER:-}" = other ] && echo "    (RuntimeError) no space left" ||
+            echo "    (RuntimeError) The durable ring could not be read within 60000ms (:timeout). Refusing to boot"
+        fi
         if [ "$2" = malachi-cluster-3 ]; then
           case "${STUB_REFUSAL:-}" in
             flag) echo "REFUSING TO START (exit 78): the cluster flag upgrade_canary is on" ;;
