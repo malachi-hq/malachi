@@ -13,8 +13,9 @@ defmodule Mix.Tasks.Malachi.Flag do
   A flag is the moment an operator commits to a feature that changes a format or a protocol. It is separate from
   finishing a rolling upgrade on purpose: finishing one changes nothing about how the cluster works by itself.
 
-  `--list` prints each flag this build knows as `off`, `on` or `paused`, the oldest release the cluster can roll back
-  to, and how many segments each storage format has.
+  `--list` prints each flag this build knows as `off`, `on` or `paused`, the rollback floor, and how many segments each
+  storage format has. The floor is the oldest release the data directories and the finalized machine version allow. It
+  does not count the flags: a release that does not support one that is on refuses to run, even at or above the floor.
 
   `enable` is **refused** unless every node in `MALACHI_LOG_NODES` is alive and advertises the capability the flag
   names, and the refusal says which nodes do not. Upgrade them, or take them out of the configured set, and run the
@@ -39,6 +40,9 @@ defmodule Mix.Tasks.Malachi.Flag do
   alias Malachi.Flags
 
   @switches [node: :string, cookie: :string, list: :boolean, accept_floor: :string]
+
+  @floor_note "(set by the on-disk format and the machine version; a flag that is on also rules out older releases " <>
+                "that do not support it)"
 
   # Above what a change takes at most: the read, the survey of every node, the command and the adoption.
   @rpc_timeout_ms 60_000
@@ -135,7 +139,7 @@ defmodule Mix.Tasks.Malachi.Flag do
 
   defp render(%{flags: flags, rollback_floor: floor, segments: segments}) do
     Enum.map_join(flags, "\n", &"#{&1.name}\t#{&1.state}") <>
-      "\n\nrollback floor\t#{floor || "unknown"}\n" <> render_segments(segments)
+      "\n\nrollback floor\t#{floor || "unknown"}\n#{@floor_note}\n" <> render_segments(segments)
   end
 
   defp render_segments(nil), do: "segments\tunknown"

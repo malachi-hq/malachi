@@ -100,6 +100,8 @@ defmodule Mix.Tasks.Malachi.FlagTest do
       assert Flag.execute([], [list: true], call(overview: overview(flags, @floor, @segments))) ==
                {:ok,
                 "batch_format\tpaused\nproducer_streams\ton\n\nrollback floor\t0.30.0\n" <>
+                  "(set by the on-disk format and the machine version; a flag that is on also rules out older " <>
+                  "releases that do not support it)\n" <>
                   "record segments\t1 active, 2 sealed\nbatch segments\t3 active, 4 sealed"}
 
       assert_received {:called, :overview, [[fresh: true]]}

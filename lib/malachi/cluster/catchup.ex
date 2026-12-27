@@ -30,7 +30,7 @@ defmodule Malachi.Cluster.Catchup do
   frames. A record segment with the flag off is moved as records, which the target encodes again. The question
   is asked once, so one copy never changes its mind.
 
-  A batch segment needs no flag of its own for this: one is only opened once every node advertises
+  A batch segment needs no flag of its own for this: one is only opened once every configured node advertises
   `:batch_format` (`Malachi.Cluster.Capabilities`), which says the node applies frames too.
 
   A copy made from records can end inside one of the source's batches. Frames cannot start there, so the rest

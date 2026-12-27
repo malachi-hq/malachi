@@ -1381,8 +1381,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   # format, so the follower creates the segment with the frames the control plane registered. A batch segment
   # needs its vnode at machine version 10 (`Malachi.Metadata`), which every member OF THAT VNODE must support.
   # That is not every broker: a segment's replicas are placed over all of them, so a broker on an older release
-  # outside the vnode can be one, and it would drop this push. What prevents it is the gate of the `batch_format`
-  # flag, which every configured node has to pass before a batch segment is ever registered.
+  # outside the vnode can be one, and it would drop this push. The gate of the `batch_format` flag keeps the nodes of
+  # `MALACHI_LOG_NODES` from being that broker. It asks no other: one that is alive and not listed there can still be
+  # placed, and never acknowledges, which is why the operations guide has every broker listed.
   def handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source}, state),
     do: handle_cast({:replica_append, segment_id, base, expected_first, records, committed, source, :record}, state)
 

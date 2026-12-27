@@ -1104,10 +1104,14 @@ mix malachi.flag enable <flag> --accept-floor <release>
 mix malachi.flag pause <flag>
 ```
 
-`--list` prints the state of each flag (`off`, `on` or `paused`), the oldest release the cluster can roll back to, and
-how many segments each storage format has. The console API serves the same: `GET /api/v1/flags` for a `viewer`, and
-`POST /api/v1/flags/<flag>/enable` and `/pause`, each with a `/dry_run`, for an `admin`. Every change is written to the
-audit log before it is made, whichever way it comes, and one that cannot be audited is refused.
+`--list` prints the state of each flag (`off`, `on` or `paused`), the rollback floor, and how many segments each storage
+format has. The floor is the oldest release that the on-disk format and the finalized machine version allow. It does not
+count the flags: a release that does not support a flag that is on refuses to run, even when it is at or above the floor.
+With `verbatim_replication` or `batch_format` on, that rules out every release before 0.30.0.
+
+The console API serves the same: `GET /api/v1/flags` for a `viewer`, and `POST /api/v1/flags/<flag>/enable` and
+`/pause`, each with a `/dry_run`, for an `admin`. Every change is written to the audit log before it is made, whichever
+way it comes, and one that cannot be audited is refused.
 
 The commands run against a **running** node over Erlang distribution, the same way `mix malachi.ring` and
 `mix malachi.reshard` do (`--node`, `--cookie`).
@@ -1132,15 +1136,18 @@ The flags this build knows:
 | `producer_streams` | nothing: retired. It switched on the routing, stream and group keys (`Malachi.Wire` 25 to 34) in the releases before they were always served. This build serves them whether it is on or not, and still advertises it, so a cluster that switched it on keeps booting this build. The group keys answer `unsupported` until the control plane reaches machine version 8, which removing `MALACHI_RA_MACHINE_VERSION` finalizes |
 | `verbatim_replication` | replicas take the primary's own frames: a push, a catch-up, a healing copy and a scrub repair carry the bytes the source has on disk instead of records each replica encodes again (see [Records or frames](../ARCHITECTURE.md#records-or-frames)). It decides for record segments: batch segments always replicate as frames. Off until you switch it on |
 
+Before switching `verbatim_replication` or `batch_format` on, **list every broker in `MALACHI_LOG_NODES`.** The check
+above covers the nodes listed there, while segments are placed on every broker that is alive. A broker of an older
+release that is not listed would drop the pushes of frames, so nothing is acknowledged on its behalf: a segment it
+follows has one acknowledging replica fewer until it is upgraded. A segment left without a majority (one such follower at
+replication factor 2, two at 3) answers `no_quorum` to every produce. The same goes for a broker added later: give it
+this cluster's release, and list it.
+
 Before switching `verbatim_replication` on:
 
 - **Finish the upgrade and decide you are keeping it.** A release that predates the flag does not advertise it, so
   once it is on no such release can serve in this cluster: a node put back on one exits with status 78. Until then a
   rollback is unaffected.
-- **List every broker in `MALACHI_LOG_NODES`.** The check above covers the nodes listed there. A broker of an
-  older release that is not listed would drop the new pushes, so nothing is acknowledged on its behalf: a segment
-  it follows has one acknowledging replica fewer until it is upgraded. A segment left without a majority (one such
-  follower at replication factor 2, two at 3) answers `no_quorum` to every produce.
 - **Expect up to half a minute of both shapes.** Each node learns of the flag on its own next refresh. Nothing has
   to be stopped or drained, since every node that advertises the flag takes both.
 
@@ -1166,7 +1173,7 @@ A segment holds its records in one of two formats, fixed when it is opened: `rec
 one frame per batch (see [the architecture guide](../ARCHITECTURE.md#records-or-frames)). A cluster writes `record`
 until you switch `batch_format` on. Both are read at all times, so nothing is converted and nothing has to be drained.
 
-1. **Finish the rolling upgrade.** Every node in `MALACHI_LOG_NODES` runs 0.30.0 or later, and
+1. **Finish the rolling upgrade.** Every broker runs 0.30.0 or later and is listed in `MALACHI_LOG_NODES`, and
    `MALACHI_RA_MACHINE_VERSION` is gone from all of them. Finalizing is already what ends a rollback below this release;
    while the pin is there, or a node is behind, the flag is refused.
 2. **Read what it costs.** `mix malachi.flag enable batch_format` prints it and changes nothing:
@@ -1200,15 +1207,21 @@ What can answer instead of a change:
 
 | Answer | HTTP | Why, and what to do |
 |---|---|---|
-| nodes are not alive or do not support the flag | 409 `errors.flags.unsupported_nodes` | the nodes it names. Upgrade them, or take them out of `MALACHI_LOG_NODES` |
-| finish the rolling upgrade | 409 `errors.cluster.upgrade_pending` | a control-plane group is below machine version 19, or did not answer. Remove the pin and restart node by node |
+| nodes are not alive or do not support the flag | 409 `errors.flags.unsupported_nodes` | the nodes it names, which includes one that did not answer or runs no flag store. Bring them back, upgrade them, or take them out of `MALACHI_LOG_NODES` |
+| finish the rolling upgrade | 409 `errors.cluster.upgrade_pending` | a control-plane group is below machine version 19. Remove the pin and restart node by node |
+| the flag store did not answer, or a metadata group has no running member | 503 `errors.cluster.control_plane_unavailable` | bring a quorum of nodes back. When the answer says the change was not confirmed, it may have been recorded: look at the flag before repeating the command |
 | the floor was not accepted | 409 `errors.flags.floor_not_accepted` | the accepted release is missing or is not the floor. The answer names it |
 | the flag is no longer in the state you saw | 409 `errors.mutations.state_changed` | someone else changed it. Look again before repeating the command |
 | the change cannot be audited | 503 `errors.mutations.audit_unavailable` | the audit file cannot be written. Fix it (`MALACHI_AUDIT_LOG_FILE`) |
 
-A node that cannot raise its own `malachi.format` (a full or read-only volume) logs it, goes on writing record
-segments, and tries again on its next pass. A metadata group that is behind, such as one a split has just created, gets
-record segments until it catches up. Neither stops a produce.
+A metadata group that is behind, such as one a split has just created, gets record segments until it catches up, and no
+produce stops for it.
+
+**A node that cannot write its own `malachi.format`** (a data directory it may not write to, a full volume) logs it, opens
+record segments itself, and tries again on its next pass. That covers only the segments it opens. Another node that has
+adopted the flag can place a batch segment on it, and it refuses to write one until its marker rises. Where it is a
+follower, the segment has one acknowledging replica fewer. Where it is the primary, the produce fails, and so does every
+later one to that segment until the heal pass seals it. Fix the volume when the log line appears.
 
 **To stop writing batches**, `mix malachi.flag pause batch_format`. New segments are record segments again within about
 30 seconds; the batch segments stay, and are read as before. The floor stays too. `enable`, with the same acceptance,

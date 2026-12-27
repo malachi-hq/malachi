@@ -847,7 +847,7 @@ whether the ring marks it as formed (`formed`). A node that does not answer, or 
 the read, is named rather than left out. `GET /api/v1/flags` gives each cluster
 flag its state (off, on, paused), the nodes that lack its capability and the nodes that act on it already, each node's
 format marker, the segments of each storage format, and the rollback floor: the newest release that a finalized machine
-version or a format marker requires. GAP: segments held and disk per node (vnodes per node the client
+version or a format marker requires, enabled flags not counted. GAP: segments held and disk per node (vnodes per node the client
 counts from the `machine_versions` of `/api/v1/cluster` whose `member` is a vnode `/ring/vnodes` lists), the
 leader, term, commit index and unreachable members of each state machine (the API serves only its
 versions), the compatibility page's stability column, and the upgrade status and failure tolerance.

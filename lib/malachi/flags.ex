@@ -105,7 +105,7 @@ defmodule Malachi.Flags do
 
   @doc """
   Every flag this build knows and where it stands, what each configured node says of itself, the oldest release the
-  cluster can roll back to, and how many segments each storage format has.
+  data directories and the control plane still allow (`rollback_floor/1`), and how many segments each storage format has.
 
   With `fresh: true` the flags are read through consensus. Otherwise they and the membership come from this node's
   samples (`Malachi.Console.Samples`), which cost the control plane one read per interval however many ask.
@@ -178,6 +178,9 @@ defmodule Malachi.Flags do
   The oldest release every one of `answers` (`Malachi.Console.Reads.flag_adoption/0`) still allows: what the format
   markers on disk require, and what the machine versions the control plane has reached do. `nil` when nothing says. A
   node missing from `answers` can only raise it.
+
+  It does not count the flags that are on. A release that does not support one of them refuses to run in the cluster,
+  whatever this says, so the release to go back to has to support every enabled flag too.
   """
   @spec rollback_floor([map()]) :: String.t() | nil
   def rollback_floor(answers) do

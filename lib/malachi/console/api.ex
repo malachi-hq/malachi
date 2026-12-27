@@ -87,8 +87,10 @@ defmodule Malachi.Console.Api do
   ## `GET /api/v1/flags`
 
   The cluster's feature flags (section 6.8, row 5 of table 10.3), at the `viewer` role: what each one is, who acts on
-  it already, the oldest release the cluster can roll back to and how many segments each storage format has. The flags
-  and the segments are this node's samples; every configured node is asked for the rest. `Malachi.Flags` reads it and
+  it already, the rollback floor and how many segments each storage format has. The floor is the oldest release the
+  format markers and the finalized machine versions allow; it does not count the flags, and a release that does not
+  support one that is on refuses to run. The flags and the segments are this node's samples; every configured node is
+  asked for the rest. `Malachi.Flags` reads it and
   `Malachi.Console.FlagsView` builds it.
 
       {
