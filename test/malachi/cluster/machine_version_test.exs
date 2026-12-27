@@ -27,6 +27,8 @@ defmodule Malachi.Cluster.MachineVersionTest do
     releases = Enum.map(1..MachineVersion.code_version(), &MachineVersion.first_release/1)
     assert Enum.all?(releases, &match?({:ok, _}, Version.parse(&1)))
     assert releases == Enum.sort(releases, Version)
+    # 0.12.0 and 0.12.1 have no machine versions: their members are at 0, and stop under a group at 1.
+    assert hd(releases) == "0.12.2"
   end
 
   describe "apply/5" do

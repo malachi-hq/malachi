@@ -62,6 +62,53 @@ defmodule Malachi.Cluster.ClusterFlagsGateTest do
 
   defp seen(modes), do: modes |> Agent.get(& &1) |> Enum.reverse()
 
+  # The answer of this node's replica, which may be behind, and of the leader.
+  defp replica_and_leader(replica, leader, modes) do
+    fn mode ->
+      Agent.update(modes, &[mode | &1])
+      if mode == :local, do: replica, else: leader
+    end
+  end
+
+  describe "a replica behind the read that published a pause" do
+    test "does not undo the pause, nor a resume" do
+      for {published, behind} <- [{paused_store(), store([@cap])}, {store([@cap]), paused_store()}] do
+        ClusterFlagsCache.forget()
+        ClusterFlagsCache.refresh(read: fn :consistent -> {:ok, published} end, advertised: [@cap])
+        active = ClusterFlagsCache.active?(@cap)
+
+        modes = modes_agent()
+        read = replica_and_leader({:ok, behind}, {:ok, published}, modes)
+        ClusterFlagsCache.refresh(read: read, advertised: [@cap])
+        assert ClusterFlagsCache.active?(@cap) == active
+        assert seen(modes) == [:local, :consistent]
+      end
+    end
+
+    test "changes nothing while the leader cannot be asked" do
+      ClusterFlagsCache.refresh(read: fn _mode -> {:ok, paused_store()} end, advertised: [@cap])
+      read = replica_and_leader({:ok, store([@cap])}, {:error, :timeout}, modes_agent())
+      assert ClusterFlagsCache.refresh(read: read, advertised: [@cap]) == :ok
+      refute ClusterFlagsCache.active?(@cap)
+      assert ClusterFlagsCache.enabled?(@cap)
+    end
+
+    test "a pause the leader confirms is taken, and costs one read of it" do
+      ClusterFlagsCache.refresh(read: fn _mode -> {:ok, store([@cap])} end, advertised: [@cap])
+      modes = modes_agent()
+      read = replica_and_leader({:ok, paused_store()}, {:ok, paused_store()}, modes)
+      for _ <- 1..3, do: ClusterFlagsCache.refresh(read: read, advertised: [@cap])
+      refute ClusterFlagsCache.active?(@cap)
+      assert seen(modes) == [:local, :consistent, :local, :local]
+    end
+
+    test "`:mode` reads that way whatever was read before" do
+      modes = modes_agent()
+      for _ <- 1..2, do: ClusterFlagsCache.refresh(read: recording_read([], modes), mode: :consistent)
+      assert seen(modes) == [:consistent, :consistent]
+    end
+  end
+
   describe "read?/0" do
     test "a node that has not asked the store yet says so" do
       refute ClusterFlagsCache.read?()

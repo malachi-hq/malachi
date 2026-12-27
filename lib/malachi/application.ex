@@ -99,6 +99,8 @@ defmodule Malachi.Application do
   @log_policies Malachi.LogPolicies
   # The cluster feature flag store's dedicated ra cluster name (see `cluster_flags_children/1`).
   @log_flags Malachi.LogClusterFlags
+  # How long the flag store's reconciler waits for the store's leader, once this node has read the store.
+  @flags_read_timeout_ms 1_000
 
   def start(_type, _args) do
     # Validate authentication configuration before starting
@@ -377,13 +379,15 @@ defmodule Malachi.Application do
   single-node deployment, and the flag pass has to run there too. A one-node deployment still commits to
   a format-changing feature, and still must not come back on a build that cannot read what it wrote.
   """
-  @spec cluster_flags_child([node()]) :: Supervisor.child_spec()
-  def cluster_flags_child(nodes) do
-    server_id = {@log_flags, node()}
+  @spec cluster_flags_child([node()], atom()) :: Supervisor.child_spec()
+  def cluster_flags_child(nodes, store \\ @log_flags) do
+    server_id = {store, node()}
 
     reconcile = fn ->
-      if length(nodes) > 1, do: ClusterFlagsServer.reconcile(@log_flags, nodes)
-      ClusterFlagsCache.refresh(read: &ClusterFlagsServer.read(server_id, &1), adopt: &adopt_cluster_flag/1)
+      if length(nodes) > 1, do: ClusterFlagsServer.reconcile(store, nodes)
+      # The first read decides whether this node may serve, so it waits as long as `ra` does.
+      timeout = if ClusterFlagsCache.read?(), do: @flags_read_timeout_ms, else: RaCluster.default_timeout()
+      refresh_cluster_flags(server_id, timeout)
     end
 
     opts = [
@@ -393,6 +397,13 @@ defmodule Malachi.Application do
     ]
 
     %{id: Malachi.LogClusterFlagsReconciler, start: {LeaseReconciler, :start_link, [opts]}}
+  end
+
+  # One pass over the flag store, in the reconciler's process. `timeout` bounds a read that asks the leader: one that
+  # gets no answer is tried again on the next pass, and holds the reconciler no longer than that.
+  defp refresh_cluster_flags(server_id, timeout, opts \\ []) do
+    read = &ClusterFlagsServer.read(server_id, &1, timeout)
+    ClusterFlagsCache.refresh([read: read, adopt: &adopt_cluster_flag/1] ++ opts)
   end
 
   @doc """
@@ -418,10 +429,8 @@ defmodule Malachi.Application do
   """
   @spec adopt_cluster_flags_now(ClusterFlags.flag(), :on | :paused) :: :adopted | :pending
   def adopt_cluster_flags_now(flag, state) do
-    read = fn _mode -> ClusterFlagsServer.read(cluster_flags_server(), :consistent) end
-
     LeaseReconciler.run(Malachi.LogClusterFlagsReconciler, fn ->
-      ClusterFlagsCache.refresh(read: read, adopt: &adopt_cluster_flag/1)
+      refresh_cluster_flags(cluster_flags_server(), @flags_read_timeout_ms, mode: :consistent)
     end)
 
     adopted? = ClusterFlagsCache.enabled?(flag) and ClusterFlagsCache.active?(flag) == (state == :on)

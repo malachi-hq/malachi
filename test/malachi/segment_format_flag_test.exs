@@ -117,6 +117,31 @@ defmodule Malachi.SegmentFormatFlagTest do
     :ok = BrokerServer.stop(server)
   end
 
+  test "a restarted broker writes the open segment as it was registered, whatever its own view of the flag says",
+       %{opts: opts, directory: dir} do
+    # Large enough that nothing rolls: the segment open at the restart is the one the next produce writes to.
+    opts = Keyword.put(opts, :segment_max_bytes, 1_000_000)
+
+    for {opened, view, format} <- [{:on, :paused, :batch}, {:on, :off, :batch}, {:off, :on, :record}] do
+      topic = "events_#{opened}_#{view}"
+      flag(opened)
+      server = start(opts)
+      {:ok, root} = BrokerServer.create_topic(server, topic, 4)
+      produce(server, topic)
+      :ok = BrokerServer.stop(server)
+
+      flag(view)
+      server = start(opts)
+      produce(server, topic)
+
+      assert [%{state: :active} = segment] = segments(server, root)
+      assert Metadata.segment_format(segment) == format
+      assert formats_on_disk(dir, segment) == [format, format]
+      assert values(server, root) == ["value", "value"]
+      :ok = BrokerServer.stop(server)
+    end
+  end
+
   property "no order of flips, pauses, produces and restarts writes a frame of another format than was registered",
            %{opts: opts, directory: dir} do
     step = member_of([:off, :on, :paused, :produce, :produce, :produce, :restart])

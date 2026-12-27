@@ -9,6 +9,7 @@ defmodule Malachi.FlagsTest do
   alias Malachi.Cluster.ClusterFlagsServer
   alias Malachi.Flags
   alias Malachi.Metadata
+  alias Malachi.Storage.FormatMarker
   alias Malachi.Test.ClusterFlagsPause
   alias Malachi.Test.FlagsSeams
 
@@ -155,6 +156,35 @@ defmodule Malachi.FlagsTest do
       assert resume.from == :paused
       assert {:error, {:floor_not_accepted, @floor}} = Flags.change(resume, nil, actor, seams)
       assert {:ok, %{state: :on}} = Flags.change(resume, @floor, actor, seams)
+      assert state(seams, :batch_format) == :on
+    end
+
+    test "a flag that moves between the last check and the command is left as it is", %{seams: seams, actor: actor} do
+      plan = plan!(:enable, "batch_format", seams)
+
+      # The versions are surveyed after the state was read again, so what happens there is what the command meets.
+      overtaken = fn nodes ->
+        :ok = ClusterFlagsServer.enable_from(seams[:server_id], "batch_format", :off, nodes, seams[:reads].())
+        :ok = ClusterFlagsServer.pause(seams[:server_id], "batch_format", :on)
+        seams[:survey].(nodes)
+      end
+
+      assert Flags.change(plan, @floor, actor, Keyword.put(seams, :survey, overtaken)) == {:error, :flag_changed}
+      assert state(seams, :batch_format) == :paused
+    end
+
+    test "a change that cannot be audited does not happen", %{seams: seams, actor: actor} do
+      plan = plan!(:enable, "batch_format", seams)
+      pid = Process.whereis(AuditLog)
+      Process.unregister(AuditLog)
+
+      try do
+        assert Flags.change(plan, @floor, actor, seams) == {:error, {:mutations, :audit_unavailable}}
+      after
+        Process.register(pid, AuditLog)
+      end
+
+      assert state(seams, :batch_format) == :off
     end
 
     test "a flag without a floor needs none, and ignores one it is given", %{seams: seams, actor: actor} do
@@ -284,6 +314,50 @@ defmodule Malachi.FlagsTest do
     test "a reconciler that is not running is pending too" do
       :ok = ClusterFlagsPause.pause()
       assert Malachi.Application.adopt_cluster_flags_now(:batch_format, :on) == :pending
+    end
+
+    test "a store whose leader is silent holds the reconciler for far less than ra waits" do
+      {name, _node} = Malachi.Application.cluster_flags_server()
+      :ok = :sys.suspend(name)
+      on_exit(fn -> :sys.resume(name) end)
+
+      {took_us, answer} = :timer.tc(fn -> Malachi.Application.adopt_cluster_flags_now(:batch_format, :on) end)
+      assert answer == :pending
+      # The bound is one second and ra's own wait is five: it waited for the store, and not that long.
+      assert took_us in 900_000..4_000_000
+    end
+
+    @tag :tmp_dir
+    test "a pass of the application's reconciler raises the marker, and publishes the flag only then",
+         %{seams: seams, tmp_dir: dir} do
+      :ok = ClusterFlagsPause.pause()
+      ClusterFlagsCache.forget()
+      previous = Application.fetch_env(:malachi, :log_data_dir)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:malachi, :log_data_dir, value)
+          :error -> Application.delete_env(:malachi, :log_data_dir)
+        end
+      end)
+
+      assert FormatMarker.enforce(dir) == :ok
+      {store, _node} = seams[:server_id]
+      %{start: {_module, :start_link, [opts]}} = Malachi.Application.cluster_flags_child([node()], store)
+      pass = fn directory -> Application.put_env(:malachi, :log_data_dir, directory) && opts[:reconcile].() end
+
+      assert pass.(dir) == :ok
+      assert {:ok, {:ok, %{format: 1}}} = FormatMarker.read(dir)
+      :ok = ClusterFlagsServer.enable_from(seams[:server_id], "batch_format", :off, [node()], seams[:reads].())
+
+      # A directory whose marker cannot rise withholds the flag, which a pass that asked nothing of it would not.
+      assert pass.(Path.join(dir, "missing")) == :ok
+      refute ClusterFlagsCache.enabled?(:batch_format)
+
+      assert pass.(dir) == :ok
+      assert ClusterFlagsCache.active?(:batch_format)
+      activated = FormatMarker.batch_activated_format()
+      assert {:ok, {:ok, %{format: ^activated}}} = FormatMarker.read(dir)
     end
   end
 end

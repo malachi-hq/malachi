@@ -151,7 +151,7 @@ defmodule Malachi.Cluster.MachineVersion do
   # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
   # A new version is added with the release it is planned for.
   @first_release %{
-    1 => "0.12.0",
+    1 => "0.12.2",
     2 => "0.14.0",
     3 => "0.14.2",
     4 => "0.17.0",

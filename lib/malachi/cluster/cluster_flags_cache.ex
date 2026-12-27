@@ -25,7 +25,9 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
 
   `enabled?/1` says the cluster committed to a feature: what a peer may send, what a build must support to
   start. `active?/1` says new work should use it: enabled and not paused. A pause can lag here too, in both
-  directions, and only decides what this node starts next, which every node handles either way.
+  directions, and only decides what this node starts next, which every node handles either way. It does not go
+  back once seen: a local read that would change a pause already published is confirmed by a consistent one first,
+  since this node's replica may be behind the read that published it.
 
   ## Why the write is conditional
 
@@ -139,7 +141,8 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
   Options, all seams so the pass is testable without a cluster or a live VM to halt:
 
     * `:read` (required) - `(mode -> {:ok, ClusterFlags.t()} | {:error, reason})`, normally
-      `Malachi.Cluster.ClusterFlagsServer.read/2` bound to this node's member;
+      `Malachi.Cluster.ClusterFlagsServer.read/3` bound to this node's member;
+    * `:mode` - how to read (default: consistent until this node has read the store once, local from then on);
     * `:advertised` - what this build can honour (default `Capabilities.advertised/0`);
     * `:adopt` - `(flag -> :ok | {:error, reason})`, the local side effect of a newly enabled flag (default none);
     * `:halt_fun` - how a refusal stops the node (default `System.halt/1`).
@@ -147,11 +150,12 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
   @spec refresh(keyword()) :: :ok
   def refresh(opts) do
     read = Keyword.fetch!(opts, :read)
+    mode = Keyword.get_lazy(opts, :mode, &mode/0)
 
-    case read.(mode()) do
-      {:ok, %ClusterFlags{} = flags} ->
-        adopt(flags, opts)
-
+    with {:ok, %ClusterFlags{} = flags} <- read.(mode),
+         {:ok, %ClusterFlags{} = flags} <- confirm_pauses(flags, mode, read) do
+      adopt(flags, opts)
+    else
       # Not formed, no quorum, or this node is still joining: no answer is not an answer, so nothing is
       # published and nothing is refused. The tick is the only reader and it simply tries again; what a
       # node has or has not read is observable through `read?/0`.
@@ -177,6 +181,13 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
     enabled = Enum.sort(Enum.uniq(ClusterFlags.enabled(flags) ++ enabled()))
     apply_flags(enabled, paused_among(enabled, flags), opts)
   end
+
+  # The replica of this node can be behind the read that published a pause, or a resume, so what it says of a flag
+  # already published is only taken to change that once the leader says so too.
+  defp confirm_pauses(flags, :consistent, _read), do: {:ok, flags}
+
+  defp confirm_pauses(flags, :local, read),
+    do: if(paused_among(enabled(), flags) == paused(), do: {:ok, flags}, else: read.(:consistent))
 
   # Taken from the read, which is where a resume shows. A flag the read has not reached at all keeps what is
   # published: a replica that far behind says nothing about its pause.

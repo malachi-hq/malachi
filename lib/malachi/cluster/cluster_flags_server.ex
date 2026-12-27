@@ -120,16 +120,21 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   replica that has not caught up would answer that no flag is on. Every read after that is local: the
   local cache is allowed to lag, since a flag only ever goes on and a node that has not noticed one yet
   simply keeps to the old behaviour, which every node still understands.
+
+  `timeout` bounds a consistent read, `ra`'s own five seconds by default. A caller on a server's loop passes a
+  shorter one.
   """
-  @spec read(server_id(), mode()) :: {:ok, ClusterFlags.t()} | {:error, term()}
-  def read(server_id, :consistent) do
-    case RaCluster.query(server_id) do
+  @spec read(server_id(), mode(), timeout()) :: {:ok, ClusterFlags.t()} | {:error, term()}
+  def read(server_id, mode, timeout \\ RaCluster.default_timeout())
+
+  def read(server_id, :consistent, timeout) do
+    case RaCluster.query(server_id, timeout) do
       {:ok, %ClusterFlags{} = flags} -> {:ok, flags}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  def read(server_id, :local), do: RaCluster.local_query(server_id, & &1)
+  def read(server_id, :local, _timeout), do: RaCluster.local_query(server_id, & &1)
 
   @doc "Stops and deletes the flag store's Raft cluster, removing its on-disk state."
   @spec delete(server_id() | cluster_name()) :: :ok | {:error, term()}
