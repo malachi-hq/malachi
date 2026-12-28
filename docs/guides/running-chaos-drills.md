@@ -1,6 +1,6 @@
 # Running the chaos drills
 
-Six harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
+Seven harnesses take a real 3-node RF=3 Docker cluster, inject real failures while synthetic traffic
 runs, and certify that a set of invariants held. They are the repo's version of NorthGuard's
 certification pipeline: not tests of code paths, but proof that the system as deployed survives the
 things that actually happen to it.
@@ -206,6 +206,29 @@ and your working tree with the upgrade drill's canary applied, which stands for 
 Every write acknowledged in any phase must be readable at the end, and the swaps are certified as in the upgrade drill
 below. What no drill covers is a node of an older release whose `MALACHI_LOG_NODES` names the cluster but not the node
 itself: that one can get in, which is why the operations guide has every broker listed.
+
+## Growing a single node
+
+```bash
+scripts/docker-grow-chaos.sh
+```
+
+What the [operations guide](operations.md#growing-a-single-node-into-a-cluster) tells an operator to do, done under
+load. Node 1 starts as a single node; the other two join it in place.
+
+- **single node**: node 1 starts alone, the storage flags are switched on, and the checker produces to it.
+- **growth under load**: with the checker producing through node 1, nodes 2 and 3 start with the three-node list. They
+  must not serve while node 1 is still configured alone. Node 1 is recreated with the list, and node 2 is killed with
+  SIGKILL mid-growth and started again. All three must end healthy with no refusal, and every static control-plane
+  store must count the three as voters.
+- **the replication factor**: every sealed segment, written when node 1 held the only copy, must reach three copies.
+- **a broker lost and back**: node 3 is stopped while the others take writes and started again; every sealed segment
+  must reach three copies again. Both waits are recorded, so the heal pacing cannot slow ordinary recovery unseen.
+- **shrinking**: node 1 recreated alone must exit 78, and come back once its list names the three.
+
+Every write acknowledged in phases 1, 2 and 4 must be readable through each node, and the control plane must have
+converged. Its own workflow runs it on pull requests that change what the growth goes through, and on demand
+(`records_window_s` gives the single node more data to copy).
 
 ## Rolling upgrade and rollback
 
