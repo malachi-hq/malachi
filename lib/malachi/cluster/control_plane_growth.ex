@@ -328,10 +328,14 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   in a task, and answers at once. Answers `:ok` when nothing is missing, `:running` when the store's previous
   admission is still running, and `:started` when a task was started. See the moduledoc for the checks.
 
-  Seams: `:flags_of` (`(-> {:ok, [flag]} | {:error, reason})`), `:capabilities_of`
-  (`(node -> {:ok, [capability]} | {:error, reason})`), `:add_member` (`(name, joiner, members, add_opts) ->
-  :ok | {:error, reason}`), `:connected?` (`(node -> boolean)`), `:spawn` (`((-> any) -> any)`, how the task
-  starts, `Malachi.TaskSupervisor` by default) and `:budget_ms`.
+  Seams:
+
+    * `:flags_of`: `(-> {:ok, [flag]} | {:error, reason})`;
+    * `:capabilities_of`: `(node -> {:ok, [capability]} | {:error, reason})`;
+    * `:add_member`: `(name, joiner, members, add_opts -> :ok | {:error, reason})`;
+    * `:connected?`: `(node -> boolean)`;
+    * `:spawn`: `((-> any) -> any)`, how the task starts, `Malachi.TaskSupervisor` by default;
+    * `:budget_ms`: the whole admission's budget.
   """
   @spec admit(module(), atom(), [node()], [node()], keyword()) :: :ok | :running | :started
   def admit(machine, name, members, configured, opts \\ []) do

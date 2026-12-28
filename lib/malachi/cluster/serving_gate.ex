@@ -35,7 +35,7 @@ defmodule Malachi.Cluster.ServingGate do
   @doc """
   The probe's verdict on each store a node with peers never started, asked once of every configured node at
   the start of the boot, for the stores started before the gate. `%{}` for a node alone, or one that started
-  every store before: nothing to decide. Seams: `:probe` (`Malachi.Cluster.VnodeRegistrations.probe/0`) and
+  every store before: nothing to decide. Seams: `:probe` (the probe `Malachi.Cluster.ControlPlaneGrowth.probe/4` passes on) and
   `:registered?` (`(name -> boolean)`).
   """
   @spec boot_verdicts(atom() | nil, [node()], keyword()) :: %{atom() => ControlPlaneGrowth.verdict()}
@@ -126,24 +126,25 @@ defmodule Malachi.Cluster.ServingGate do
 
   defp log_waiting(state, waiting, verdicts) do
     Enum.reduce(waiting, state, fn {name, _machine, _late?}, state ->
-      {key, message} =
-        case Map.fetch!(verdicts, name) do
-          {:registered, [member | _]} ->
-            {{name, :admission},
-             I18n.t(:control_plane_awaiting_admission, store: inspect(name), member: inspect(member))}
-
-          _silent_or_none ->
-            {{name, :formation}, I18n.t(:control_plane_awaiting_formation, store: inspect(name))}
-        end
+      key = {name, waiting_reason(Map.fetch!(verdicts, name))}
 
       if MapSet.member?(state.logged, key) do
         state
       else
-        Logger.warning(message)
+        warn_waiting(key, Map.fetch!(verdicts, name))
         %{state | logged: MapSet.put(state.logged, key)}
       end
     end)
   end
+
+  defp waiting_reason({:registered, [_member | _]}), do: :admission
+  defp waiting_reason(_silent_or_none), do: :formation
+
+  defp warn_waiting({name, :admission}, {:registered, [member | _]}),
+    do: Logger.warning(I18n.t(:control_plane_awaiting_admission, store: inspect(name), member: inspect(member)))
+
+  defp warn_waiting({name, :formation}, _verdict),
+    do: Logger.warning(I18n.t(:control_plane_awaiting_formation, store: inspect(name)))
 
   defp nudge(state, waiting, verdicts, opts) do
     now = System.monotonic_time(:millisecond)
