@@ -91,6 +91,11 @@ defmodule Malachi.Log.ExpiryTest do
       refute Expiry.expired?(record([{@ttl, "1"}]), @now)
     end
 
+    test "a stored stamp counts wherever it is among the headers, once" do
+      assert Expiry.expires_at([{"a", "1"}, {@stamp, "100"}, {"b", "2"}]) == 100
+      assert Expiry.expires_at([{@stamp, "100"}, {"b", "2"}, {@stamp, "100"}]) == nil
+    end
+
     test "a stored stamp that does not read as one means no TTL" do
       for value <- ["", "x", "1x", "-1", String.duplicate("0", 16), String.duplicate("1", 1_000_000)] do
         refute Expiry.expired?(record([{@stamp, value}]), @now)
