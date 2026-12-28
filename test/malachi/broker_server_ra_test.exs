@@ -1301,7 +1301,7 @@ defmodule Malachi.BrokerServerRaTest do
       assert {:ok, 1, _bytes} = ReplicationServer.seal(replica, segment.id, segment.start_offset)
     end
 
-    assert :ok = BrokerServer.apply_heal(broker, [{:seal_segment, segment.id, 1, bytes, 0}])
+    assert :ok = BrokerServer.apply_heal(broker, [Metadata.seal_command(segment, 1, bytes, 0)])
 
     # The head is alive in the metadata but answers no read: only the one-second bound can end its call.
     :ok = :sys.suspend(head_name)
@@ -2161,7 +2161,7 @@ defmodule Malachi.BrokerServerRaTest do
 
     # Put the data plane in exactly that state: fence the store, leave the metadata alone. Then drop
     # this frontend's cache, which is what a restart (or any other node) would face.
-    assert {:ok, 1, sealed_bytes} = ReplicationServer.seal(primary, segment.id, segment.start_offset)
+    assert {:ok, 1, %{logical: sealed_bytes}} = ReplicationServer.seal(primary, segment.id, segment.start_offset)
     reconcile!(broker)
     assert Metadata.get_segment(BrokerServer.metadata(broker), segment.id).state == :active
 
@@ -2188,7 +2188,9 @@ defmodule Malachi.BrokerServerRaTest do
         id: {:heal121, System.unique_integer([:positive])}
       )
 
-    assert [{:seal_segment, segment_id, 1, ^sealed_bytes, _at}] = HealCoordinator.heal_now(coordinator).applied
+    assert [{:seal_segment, segment_id, 1, ^sealed_bytes, _stored, _at, [], :none}] =
+             HealCoordinator.heal_now(coordinator).applied
+
     assert segment_id == segment.id
 
     # Convergence, which is what the issue asks for in place of the three refusals: the parent is

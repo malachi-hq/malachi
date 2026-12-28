@@ -7,8 +7,10 @@ defmodule Malachi.MessageTtlTest do
   import Malachi.Test.TeardownHelper
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.DSRSM
   alias Malachi.Log.Expiry
   alias Malachi.Log.Record
+  alias Malachi.Metadata
 
   @moduletag :tmp_dir
 
@@ -171,6 +173,55 @@ defmodule Malachi.MessageTtlTest do
 
       define(ctx, %{default_ttl_ms: 5})
       assert {:ok, _} = BrokerServer.produce(server, "events", [record("a")])
+    end
+  end
+
+  describe "the seal" do
+    # Every produce outgrows the segment, so the next one seals it.
+    defp sealed(server, root) do
+      for %{state: :sealed} = segment <- Metadata.segments_of_range(BrokerServer.metadata(server), root),
+          do: {segment.start_offset, Metadata.expiry(segment)}
+    end
+
+    for flag <- [false, true] do
+      test "says when the messages of its segment expire (group_commit: #{flag})", ctx do
+        {server, root} = start(ctx, segment_max_bytes: 1, group_commit: unquote(flag))
+
+        for records <- [
+              [record("a", [{@ttl, "1000"}]), record("b", [{@ttl, "3000"}])],
+              [record("c", [{@ttl, "1000"}]), record("d")],
+              [record("e")],
+              [record("last")]
+            ],
+            do: {:ok, _} = BrokerServer.produce(server, "events", records)
+
+        wait_until!(fn -> length(sealed(server, root)) >= 3 end)
+        assert [{0, {:all, at}}, {2, :some}, {4, :none} | _] = Enum.sort(sealed(server, root))
+        assert at == @start + 3000
+      end
+    end
+
+    test "lands without it on a control plane that cannot take it yet", ctx do
+      {server, root} = start(ctx, segment_max_bytes: 1)
+      test = self()
+
+      older = fn dsrsm, topic, command ->
+        if elem(command, 0) == :seal_segment, do: send(test, {:seal, tuple_size(command)})
+
+        if match?({:seal_segment, _, _, _, _, _, _, _}, command),
+          do: {dsrsm, {:error, {:unsupported_command, {:seal_segment, 8}, 21, 20}}},
+          else: DSRSM.command(dsrsm, topic, command)
+      end
+
+      :sys.replace_state(server, fn state -> put_in(state.broker.command_fun, older) end)
+
+      for value <- ["a", "b"],
+          do: {:ok, _} = BrokerServer.produce(server, "events", [record(value, [{@ttl, "1000"}])])
+
+      wait_until!(fn -> match?([{0, :some} | _], Enum.sort(sealed(server, root))) end)
+      assert_received {:seal, 8}
+      assert_received {:seal, 5}
+      assert {:ok, [%Record{value: "b"}]} = BrokerServer.read(server, root, 1, 100)
     end
   end
 

@@ -30,6 +30,7 @@ defmodule Malachi.Metadata do
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.Policy
   alias Malachi.Keyspace
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Holes
   alias Malachi.Text
 
@@ -113,7 +114,10 @@ defmodule Malachi.Metadata do
           # `true` on a segment an operator sealed without the quorum a failover needs (`:seal_blocked_segment`),
           # absent on any other. What its copies hold past the seal was never read by anyone who could vouch for
           # it, so a copy that returns is cut to `readable_end/1`.
-          optional(:sealed_blocked) => true
+          optional(:sealed_blocked) => true,
+          # What the seal says of its messages' TTL (`t:Malachi.Log.Expiry.segment/0`), absent on a segment sealed
+          # by a command that did not say, which reads as `:some` (`expiry/1`).
+          optional(:expiry) => Expiry.segment()
         }
 
   @typedoc "A consumer group's name."
@@ -231,8 +235,13 @@ defmodule Malachi.Metadata do
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
           | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
              Malachi.Log.Holes.t()}
+          | {:seal_segment, segment_id(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
+             Malachi.Log.Holes.t(), Expiry.segment()}
           | {:seal_blocked_segment, segment_id(), expected :: [broker()], head :: broker(),
              accept_offset :: non_neg_integer(), next_offset :: non_neg_integer(), sizes(), non_neg_integer()}
+          | {:seal_blocked_segment, segment_id(), expected :: [broker()], head :: broker(),
+             accept_offset :: non_neg_integer(), next_offset :: non_neg_integer(), sizes(), non_neg_integer(),
+             Expiry.segment()}
           | {:delete_segment, segment_id()}
           | {:set_segment_replicas, segment_id(), [broker()]}
           | {:set_segment_replicas, segment_id(), [broker()], [broker()]}
@@ -294,7 +303,10 @@ defmodule Malachi.Metadata do
   #
   # 18 adds the mark of a segment an operator sealed below the quorum (`:sealed_blocked` on a segment). A member
   # below 18 would leave a returning copy its records past the seal, so an export carrying one is refused there.
-  @export_format 18
+  #
+  # 21 adds what a seal says of its messages' TTL (`:expiry` on a segment). A member below 21 would store it and never
+  # act on it.
+  @export_format 21
 
   @behaviour Malachi.Cluster.MachineVersion
 
@@ -422,11 +434,14 @@ defmodule Malachi.Metadata do
       # A seal that declares the stretches of offsets a single copy lost to a rotted tail. A member below 15
       # would seal the segment as if every offset were readable, so it refuses the wider tuple.
       {:seal_segment, 7} => 15,
+      # A seal that also says when the segment's messages expire (`t:Malachi.Log.Expiry.segment/0`).
+      {:seal_segment, 8} => 21,
       # The seal an operator orders for a segment too few replicas are left to seal otherwise. Its own command, not a
       # shape of `:seal_segment`, whose rules are frozen in every log written so far: this one also refuses a held
       # topic and a replica set that is not the one the operator saw, declares a loss on a segment of any number of
       # copies, and marks the segment.
       {:seal_blocked_segment, 8} => 18,
+      {:seal_blocked_segment, 9} => 21,
       {:delete_segment, 2} => 0,
       {:set_segment_replicas, 3} => 0,
       # The compare-and-swap form (`expected` is the set the write was decided against). A wider tuple is a new
@@ -468,8 +483,17 @@ defmodule Malachi.Metadata do
   @typedoc """
   A sealed segment's sizes: what its records weigh in the record frame (`logical`) and what its frames take
   on disk (`stored`). A plain integer means both, which is what a record segment always is.
+
+  A copy that is asked also says what its messages' TTL is (`expiry`, `t:Malachi.Log.Expiry.segment/0`), which the
+  seal carries on. An older release answers without it.
   """
-  @type sizes :: non_neg_integer() | %{logical: non_neg_integer(), stored: non_neg_integer()}
+  @type sizes ::
+          non_neg_integer()
+          | %{
+              required(:logical) => non_neg_integer(),
+              required(:stored) => non_neg_integer(),
+              optional(:expiry) => Expiry.segment()
+            }
 
   @doc "The logical bytes of `sizes` (`t:sizes/0`): what every replica comparison measures."
   @spec logical_bytes(sizes()) :: non_neg_integer()
@@ -498,8 +522,37 @@ defmodule Malachi.Metadata do
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _at}), do: segment_id
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at}), do: segment_id
   def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at, _lost}), do: segment_id
-  def sealed_segment_id({:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}), do: segment_id
+
+  def sealed_segment_id({:seal_segment, segment_id, _length, _bytes, _stored, _at, _lost, _expiry}), do: segment_id
+  def sealed_segment_id(command) when elem(command, 0) == :seal_blocked_segment, do: elem(command, 1)
   def sealed_segment_id(_command), do: nil
+
+  @doc """
+  What `segment`'s seal says of its messages' TTL (`t:Malachi.Log.Expiry.segment/0`). `:some` for a segment that is
+  active or whose seal did not say: some of its records may expire, and it cannot be told when all of them have.
+  """
+  @spec expiry(map()) :: Expiry.segment()
+  def expiry(segment), do: Map.get(segment, :expiry, :some)
+
+  @doc """
+  The seal `command` without what it says of expiry, in the shape every release this one upgrades from applies, or
+  `nil` for a command that says nothing of it. A control plane not finalized on the version of the wider shape refuses
+  it, and an upgrade must never keep a segment from being sealed.
+  """
+  @spec without_expiry(command()) :: command() | nil
+  def without_expiry({:seal_segment, id, length, bytes, bytes, at, [], _expiry}),
+    do: {:seal_segment, id, length, bytes, at}
+
+  def without_expiry({:seal_segment, id, length, logical, stored, at, [], _expiry}),
+    do: {:seal_segment, id, length, logical, stored, at}
+
+  def without_expiry({:seal_segment, _id, _length, _logical, _stored, _at, _lost, _expiry} = command),
+    do: Tuple.delete_at(command, 7)
+
+  def without_expiry({:seal_blocked_segment, _id, _set, _head, _accept, _next, _sizes, _at, _expiry} = command),
+    do: Tuple.delete_at(command, 8)
+
+  def without_expiry(_command), do: nil
 
   @doc """
   The register command for a segment of `format` in the shapes every release knows: the one that carries a format only
@@ -556,7 +609,8 @@ defmodule Malachi.Metadata do
   The seal command for `segment` ending at `end_offset` with `sizes` (`t:sizes/0`), at `at`.
 
   A record segment's stored size is its logical size, so its seal carries one number; a batch segment's seal
-  carries both, the logical size every comparison uses and the stored size retention counts.
+  carries both, the logical size every comparison uses and the stored size retention counts. When `sizes` says what the
+  messages' TTL is, the seal is the one shape that carries it, for either format (`without_expiry/1` takes it back).
 
   One constructor rather than two, because both seal paths (the produce roll in `Malachi.Broker` and
   primary failover in `Malachi.Cluster.Failover`) turn an END OFFSET into a LENGTH the same way, and a
@@ -573,7 +627,8 @@ defmodule Malachi.Metadata do
   @doc """
   The seal command for `segment`, as `seal_command/4`, declaring the stretches of offsets in `lost`
   (`Malachi.Log.Holes`). With nothing lost it is the command `seal_command/4` builds; with anything lost it is
-  the one shape that carries the list, both sizes included whatever the format.
+  a shape that carries the list, both sizes included whatever the format. Nobody knows when a lost record expired, so
+  such a seal never says that every one of them does.
   """
   @spec seal_command(
           %{:id => segment_id(), :start_offset => non_neg_integer(), optional(atom()) => any()},
@@ -582,6 +637,12 @@ defmodule Malachi.Metadata do
           non_neg_integer(),
           Malachi.Log.Holes.t()
         ) :: command()
+  def seal_command(segment, end_offset, %{logical: logical, stored: stored, expiry: expiry}, at, lost) do
+    stored = if segment_format(segment) == :batch, do: stored, else: logical
+    length = end_offset - segment.start_offset
+    {:seal_segment, segment.id, length, logical, stored, at, lost, over_lost(expiry, lost)}
+  end
+
   def seal_command(segment, end_offset, sizes, at, [_ | _] = lost) do
     {logical, stored} =
       case sizes do
@@ -602,6 +663,30 @@ defmodule Malachi.Metadata do
       {:record, bytes} when is_integer(bytes) -> {:seal_segment, segment.id, length, bytes, at}
     end
   end
+
+  defp over_lost({:all, _at}, [_ | _]), do: :some
+  defp over_lost(expiry, _lost), do: expiry
+
+  @doc """
+  The seal an operator orders for the blocked `segment`: its records end at `accept`, the range goes on at `next`, and
+  `head` is the copy, with its `sizes`, that reads go to.
+  """
+  @spec seal_blocked_command(
+          %{:id => segment_id(), :replica_set => [broker()], optional(atom()) => any()},
+          broker(),
+          non_neg_integer(),
+          non_neg_integer(),
+          sizes(),
+          non_neg_integer()
+        ) :: command()
+  def seal_blocked_command(segment, head, accept, next, %{expiry: expiry} = sizes, at) do
+    segment
+    |> seal_blocked_command(head, accept, next, Map.delete(sizes, :expiry), at)
+    |> Tuple.insert_at(8, over_lost(expiry, lost_tail(accept, next)))
+  end
+
+  def seal_blocked_command(segment, head, accept, next, sizes, at),
+    do: {:seal_blocked_segment, segment.id, segment.replica_set, head, accept, next, sizes, at}
 
   @doc """
   The topic a command belongs to, for **routing** it to the owning vnode, or `nil` if it names none.
@@ -663,8 +748,11 @@ defmodule Malachi.Metadata do
   def routed_range_topics({:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost}),
     do: topics([segment_routing_topic(segment_id)])
 
-  def routed_range_topics({:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}),
+  def routed_range_topics({:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost, _expiry}),
     do: topics([segment_routing_topic(segment_id)])
+
+  def routed_range_topics(command) when elem(command, 0) == :seal_blocked_segment,
+    do: topics([segment_routing_topic(elem(command, 1))])
 
   def routed_range_topics({:delete_segment, segment_id}), do: topics([segment_routing_topic(segment_id)])
 
@@ -849,8 +937,11 @@ defmodule Malachi.Metadata do
   defp command_topic(state, {:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost}),
     do: segment_topic(state, segment_id)
 
-  defp command_topic(state, {:seal_blocked_segment, segment_id, _set, _head, _accept, _next, _sizes, _at}),
+  defp command_topic(state, {:seal_segment, segment_id, _len, _bytes, _stored, _at, _lost, _expiry}),
     do: segment_topic(state, segment_id)
+
+  defp command_topic(state, command) when elem(command, 0) == :seal_blocked_segment,
+    do: segment_topic(state, elem(command, 1))
 
   defp command_topic(state, {:delete_segment, segment_id}), do: segment_topic(state, segment_id)
   defp command_topic(state, {:set_segment_replicas, segment_id, _replicas}), do: segment_topic(state, segment_id)
@@ -961,6 +1052,40 @@ defmodule Malachi.Metadata do
 
       _sealed_or_absent ->
         seal_segment(state, segment_id, length, sizes, sealed_at)
+    end
+  end
+
+  defp do_apply(%__MODULE__{} = state, {:seal_segment, id, length, byte_size, stored_bytes, at, lost, expiry}) do
+    sizes = %{byte_size: byte_size, stored_bytes: stored_bytes, expiry: expiry}
+    sizes = if lost == [], do: sizes, else: Map.put(sizes, :lost, lost)
+
+    case Map.fetch(state.segments, id) do
+      {:ok, %{state: :active} = segment} ->
+        cond do
+          not expiry_over?(expiry, lost == []) -> {state, {:error, :invalid_expiry}}
+          lost != [] and not declarable?(segment, length, lost) -> {state, {:error, :invalid_lost}}
+          true -> seal_segment(state, id, length, sizes, at)
+        end
+
+      _sealed_or_absent ->
+        seal_segment(state, id, length, sizes, at)
+    end
+  end
+
+  # The mark goes on after the seal the narrower shape makes, so the two cannot come to seal differently.
+  defp do_apply(
+         %__MODULE__{} = state,
+         {:seal_blocked_segment, id, _set, _head, accept, next, _sizes, _at, expiry} = seal
+       ) do
+    if expiry_over?(expiry, accept == next) do
+      was_active? = match?(%{state: :active}, Map.get(state.segments, id))
+
+      case do_apply(state, without_expiry(seal)) do
+        {sealed, :ok} when was_active? -> {put_segment(sealed, Map.put(sealed.segments[id], :expiry, expiry)), :ok}
+        retried_or_refused -> retried_or_refused
+      end
+    else
+      {state, {:error, :invalid_expiry}}
     end
   end
 
@@ -1183,6 +1308,11 @@ defmodule Malachi.Metadata do
     do: Holes.valid?(lost, segment.start_offset, length)
 
   defp declarable?(_segment, _length, _lost), do: false
+
+  # What a seal may say of expiry. Nobody knows when a lost record expired, so a seal that lost any never says that
+  # every record does.
+  defp expiry_over?({:all, _at} = expiry, whole?), do: whole? and Expiry.segment?(expiry)
+  defp expiry_over?(expiry, _whole?), do: Expiry.segment?(expiry)
 
   defp put_segment(state, segment), do: %{state | segments: Map.put(state.segments, segment.id, segment)}
 
@@ -1838,6 +1968,7 @@ defmodule Malachi.Metadata do
   # store state it cannot act on (see `@export_format`).
   defp topic_export_format(topic, ranges, segments, fences) do
     cond do
+      Enum.any?(segments, fn {_id, segment} -> Map.has_key?(segment, :expiry) end) -> 21
       Enum.any?(segments, fn {_id, segment} -> sealed_blocked?(segment) end) -> 18
       Enum.any?(segments, fn {_id, segment} -> lost(segment) != [] end) -> 15
       Map.has_key?(topic, :legal_hold) -> 11

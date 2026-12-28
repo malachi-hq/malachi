@@ -191,12 +191,16 @@ defmodule Malachi.Cluster.MachineVersioningTest do
     # a segment sealed with lost offsets is what format 15 adds
     assert Metadata.export_topic(sealed_with_losses(held_state, root), "events").export_format == 15
 
-    # the mark of a segment an operator sealed while it was blocked is what the current format, 18, adds
+    # the mark of a segment an operator sealed while it was blocked is what format 18 adds
     {blocked, :ok} = Metadata.apply(state, {:register_segment, root, {root, 0}, [:a, :b, :c], 1}, 1)
     seal = {:seal_blocked_segment, {root, 0}, [:a, :b, :c], :b, 5, 9, 1, 1}
     {blocked, :ok} = Metadata.apply(blocked, seal, 1)
-    assert Metadata.export_topic(blocked, "events").export_format == Metadata.export_format()
-    assert Metadata.export_format() == 18
+    assert Metadata.export_topic(blocked, "events").export_format == 18
+
+    # what a seal says of its messages' TTL is what the current format, 21, adds
+    {sealed, :ok} = Metadata.apply(batch_state, {:seal_segment, {root, 0}, 1, 9, 9, 1, [], :none}, 1)
+    assert Metadata.export_topic(sealed, "events").export_format == Metadata.export_format()
+    assert Metadata.export_format() == 21
 
     assert {_without, ^export} = Metadata.extract_topic(state, "events")
 
@@ -305,6 +309,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       ),
       # Introduced at version 4, so the property sees it refused below that and applied at it.
       StreamData.tuple({StreamData.constant(:bind_topic_policy), topic, StreamData.member_of(["p", nil])}),
+      # The shape version 21 introduced, with an expiry that is one and one that is not.
+      StreamData.map(
+        StreamData.tuple({topic, StreamData.integer(0..3), StreamData.member_of([:none, {:all, 5}, :soon])}),
+        fn {topic, length, expiry} -> {:seal_segment, {{topic, 0}, 0}, length, 9, 9, 1, [], expiry} end
+      ),
       # Introduced at version 9 (#198).
       StreamData.tuple(
         {StreamData.constant(:set_range_starts), topic,

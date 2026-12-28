@@ -570,7 +570,7 @@ defmodule Malachi.BrokerServerTest do
 
       failing = fn dsrsm, topic, command ->
         case command do
-          {:seal_segment, _id, _length, _bytes, _at} -> {dsrsm, {:error, :ra_timeout}}
+          command when elem(command, 0) == :seal_segment -> {dsrsm, {:error, :ra_timeout}}
           _other -> DSRSM.command(dsrsm, topic, command)
         end
       end
@@ -818,7 +818,7 @@ defmodule Malachi.BrokerServerTest do
       # code that only tests use.
       failing = fn dsrsm, topic, command ->
         case command do
-          {:seal_segment, _id, _length, _bytes, _at} -> {dsrsm, {:error, :ra_timeout}}
+          command when elem(command, 0) == :seal_segment -> {dsrsm, {:error, :ra_timeout}}
           _other -> DSRSM.command(dsrsm, topic, command)
         end
       end

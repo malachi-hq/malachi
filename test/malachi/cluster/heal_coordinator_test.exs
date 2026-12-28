@@ -139,7 +139,7 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
     log = ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
 
-    assert_received {:applied, 0, {:seal_segment, ^segment_id, _length, _byte_size, _sealed_at}}
+    assert_received {:applied, 0, {:seal_segment, ^segment_id, _length, _byte_size, _stored, _at, [], :none}}
     assert_received {:applied, 1, {:set_segment_replicas, ^segment_id, _set, _seen}}
     refute log =~ "control plane refused"
     refute log =~ "no answer to a heal command"
@@ -1261,11 +1261,12 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       result = HealCoordinator.heal_now(coordinator)
 
       # The seal is recorded at the length the STORE reported, not at anything measured beside it.
-      assert result.applied == [{:seal_segment, segment_id, 3, bytes, result.applied |> hd() |> elem(4)}]
+      assert %{logical: logical, stored: logical, expiry: :none} = bytes
+      assert [{:seal_segment, ^segment_id, 3, ^logical, ^logical, _at, [], :none}] = result.applied
       sealed = Metadata.get_segment(source.(), segment_id)
       assert sealed.state == :sealed
       assert sealed.length == 3
-      assert sealed.byte_size == bytes
+      assert sealed.byte_size == logical
 
       # Level-triggered: a second pass has nothing left to do.
       assert HealCoordinator.heal_now(coordinator).applied == []
@@ -1331,7 +1332,8 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       refute_received %{count: _any}
 
       # Level-triggered: the pass finds it again rather than treating it as done.
-      assert [{:seal_segment, ^segment_id, 1, _bytes, _at}] = HealCoordinator.heal_now(coordinator).applied
+      assert [{:seal_segment, ^segment_id, 1, _bytes, _stored, _at, [], :none}] =
+               HealCoordinator.heal_now(coordinator).applied
     end
 
     test "the pass never calls the fence seam, whatever it finds" do
@@ -1383,7 +1385,8 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
           probe_timeout: 100
         )
 
-      assert [{:seal_segment, ^reachable, 2, _bytes, _at}] = HealCoordinator.heal_now(coordinator).applied
+      assert [{:seal_segment, ^reachable, 2, _bytes, _stored, _at, [], :none}] =
+               HealCoordinator.heal_now(coordinator).applied
 
       # No answer, no seal: the segment nothing could be learned about is left exactly as it was.
       assert Metadata.get_segment(source.(), absent).state == :active
@@ -1847,7 +1850,8 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
 
       log =
         capture_log(fn ->
-          assert [{:seal_segment, ^segment_id, 1, _bytes, _at}] = HealCoordinator.heal_now(coordinator).applied
+          assert [{:seal_segment, ^segment_id, 1, _bytes, _stored, _at, [], :none}] =
+                   HealCoordinator.heal_now(coordinator).applied
         end)
 
       assert Metadata.get_segment(source.(), segment_id).state == :sealed
@@ -1931,10 +1935,10 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       ExUnit.CaptureLog.capture_log(fn ->
         applied = HealCoordinator.heal_now(coordinator).applied
         assert Enum.any?(applied, &match?({:set_segment_replicas, ^healed_id, _set}, &1))
-        assert Enum.any?(applied, &match?({:seal_segment, ^failed_over, _length, _bytes, _at}, &1))
+        assert Enum.any?(applied, &match?({:seal_segment, ^failed_over, _length, _bytes, _stored, _at, [], :none}, &1))
       end)
 
-      assert_received {:handed, {:seal_segment, ^failed_over, _length, _bytes, _at}}
+      assert_received {:handed, {:seal_segment, ^failed_over, _length, _bytes, _stored, _at, [], :none}}
       refute_received {:handed, _next}
     end
 
@@ -1964,10 +1968,10 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
       ExUnit.CaptureLog.capture_log(fn ->
         applied = HealCoordinator.heal_now(coordinator).applied
         assert Enum.any?(applied, &match?({:set_segment_replicas, ^healed_id, _set}, &1))
-        assert Enum.any?(applied, &match?({:seal_segment, ^orphan, _length, _bytes, _at}, &1))
+        assert Enum.any?(applied, &match?({:seal_segment, ^orphan, _length, _bytes, _stored, _at, [], :none}, &1))
       end)
 
-      assert_received {:handed, {:seal_segment, ^orphan, _length, _bytes, _at}}
+      assert_received {:handed, {:seal_segment, ^orphan, _length, _bytes, _stored, _at, [], :none}}
       refute_received {:handed, _next}
     end
   end

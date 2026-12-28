@@ -1142,7 +1142,7 @@ defmodule Malachi.Broker do
   end
 
   defp apply_seal_command(segment_id, command, broker) do
-    {broker, reply} = apply_metadata(broker, command)
+    {broker, reply} = apply_seal(broker, command)
     {range_id, _seq} = segment_id
 
     broker =
@@ -1462,7 +1462,7 @@ defmodule Malachi.Broker do
     segment = recorded_segment(broker, roll)
     start_offset = segment.start_offset
 
-    case apply_metadata(broker, Metadata.seal_command(segment, end_offset, sizes, sealed_at)) do
+    case apply_seal(broker, Metadata.seal_command(segment, end_offset, sizes, sealed_at)) do
       {applied, :ok} ->
         {settle_roll(applied, roll, end_offset), :ok}
 
@@ -1475,6 +1475,18 @@ defmodule Malachi.Broker do
       {_applied, other} ->
         {broker, {:error, {:unexpected_seal_reply, other}}}
     end
+  end
+
+  # Every seal goes through here. One that says when its messages expire is refused, with the state unchanged, by a
+  # control plane not finalized on its version, and then goes in the shape without it: the segment is only never
+  # reclaimed by TTL, while a segment left open would stop its range.
+  defp apply_seal(broker, command) do
+    {applied, reply} = apply_metadata(broker, command)
+    narrower = Metadata.without_expiry(command)
+
+    if narrower != nil and MachineVersion.refusal?(reply),
+      do: apply_metadata(applied, narrower),
+      else: {applied, reply}
   end
 
   # The control plane's own start offset for the segment, which is what the successor's registration

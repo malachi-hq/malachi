@@ -132,6 +132,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Log
+  alias Malachi.Log.Expiry
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Storage.Directory
@@ -1226,7 +1227,7 @@ defmodule Malachi.Cluster.ReplicationServer do
         if not Map.has_key?(acc_state.failed, segment_id) and fenced?(acc_state, segment_id) do
           case fenced_end(acc_state, segment_id, base_offset) do
             {:ok, acc_state, end_offset} ->
-              {acc_state, Map.put(acc, segment_id, {end_offset, segment_sizes(acc_state, segment_id)})}
+              {acc_state, Map.put(acc, segment_id, {end_offset, segment_sizes(acc_state, segment_id, base_offset)})}
 
             {:error, _reason, acc_state} ->
               {acc_state, acc}
@@ -1271,7 +1272,7 @@ defmodule Malachi.Cluster.ReplicationServer do
     # answered unflushed would hand a failover pass a seal point its own replicas could not serve.
     with {:ok, state, log} <- vouching_segment(state, segment_id, base_offset),
          {:ok, state, log} <- flush_log(state, segment_id, log) do
-      {:reply, {:ok, log.next_offset, segment_sizes(state, segment_id)}, state}
+      {:reply, {:ok, log.next_offset, segment_sizes(state, segment_id, base_offset)}, state}
     else
       {:error, reason, state} -> {:reply, {:error, reason}, state}
     end
@@ -1915,14 +1916,16 @@ defmodule Malachi.Cluster.ReplicationServer do
   # records. Every caller that needs the numbers to be exact (`:seal`, `:durable_stats`, `:fenced_segments`)
   # opens the log first.
   #
-  # A record segment answers ONE number, as every release before the batch format did: its stored size is its
-  # logical size, and an older node in a rolling upgrade reads the answer as an integer and records it as the
-  # sealed `byte_size`. Only a batch segment, which no older node ever holds, answers both
-  # (`t:Malachi.Metadata.sizes/0`).
-  defp segment_sizes(state, segment_id) do
+  # `expiry` is what the seal records of the messages' TTL (`t:Malachi.Log.Expiry.segment/0`), over every offset from
+  # `base_offset` to where the log ends: a copy that holds fewer records than that does not vouch for them all.
+  #
+  # Either format answers the same map (`t:Malachi.Metadata.sizes/0`). A node of the 0.29 line, the one a rolling
+  # upgrade starts from, reads it for a record segment too and ignores the key it does not know.
+  defp segment_sizes(state, segment_id, base_offset) do
     case Map.fetch(state.logs, segment_id) do
       {:ok, log} ->
-        sizes(Log.format(log), Log.logical_bytes(log), Log.stored_bytes(log))
+        expiry = Expiry.segment(Log.expiry(log), log.next_offset - base_offset)
+        sizes(Log.format(log), Log.logical_bytes(log), Log.stored_bytes(log), expiry)
 
       :error ->
         directory = segment_directory(state.directory, segment_id)
@@ -1930,13 +1933,14 @@ defmodule Malachi.Cluster.ReplicationServer do
         sizes(
           Log.directory_format(directory),
           zero_on_error(Log.directory_logical_bytes(directory, state.log_opts)),
-          zero_on_error(Log.directory_stored_bytes(directory))
+          zero_on_error(Log.directory_stored_bytes(directory)),
+          :some
         )
     end
   end
 
-  defp sizes(:batch, logical, stored), do: %{logical: logical, stored: stored}
-  defp sizes(_record_or_undecided, logical, _stored), do: logical
+  defp sizes(:batch, logical, stored, expiry), do: %{logical: logical, stored: stored, expiry: expiry}
+  defp sizes(_record_or_undecided, logical, _stored, expiry), do: %{logical: logical, stored: logical, expiry: expiry}
 
   defp zero_on_error({:ok, bytes}), do: bytes
   defp zero_on_error({:error, _reason}), do: 0
@@ -2120,7 +2124,7 @@ defmodule Malachi.Cluster.ReplicationServer do
         )
       end
 
-      {{:ok, log.next_offset, segment_sizes(state, segment_id), max(held - log.next_offset, 0)}, state}
+      {{:ok, log.next_offset, segment_sizes(state, segment_id, base_offset), max(held - log.next_offset, 0)}, state}
     else
       {:error, reason, state} -> {{:error, reason}, state}
     end

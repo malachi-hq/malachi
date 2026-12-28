@@ -194,9 +194,9 @@ defmodule Malachi.Cluster.SelfHealingTest do
     end
 
     # The seal's numbers come from the fence, not from a tally beside it.
-    {:ok, end_offset, byte_size} = ReplicationServer.seal(a, segment_id, 0)
-    {:ok, ^end_offset, ^byte_size} = ReplicationServer.seal(b, segment_id, 0)
-    seal = Metadata.seal_command(%{id: segment_id, start_offset: 0}, end_offset, byte_size, 0)
+    {:ok, end_offset, %{logical: byte_size} = sizes} = ReplicationServer.seal(a, segment_id, 0)
+    {:ok, ^end_offset, ^sizes} = ReplicationServer.seal(b, segment_id, 0)
+    seal = Metadata.seal_command(%{id: segment_id, start_offset: 0}, end_offset, sizes, 0)
     {metadata, :ok} = Metadata.apply(metadata, seal)
 
     assert byte_size > 0

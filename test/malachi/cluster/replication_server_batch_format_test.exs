@@ -214,13 +214,13 @@ defmodule Malachi.Cluster.ReplicationServerBatchFormatTest do
       blank_file!(pd, @segment, 0, 4096)
       start_supervised!({ReplicationServer, [name: p, directory: pd, prealloc_bytes: 4096]}, id: {p, :restarted})
 
-      assert {:ok, 0, 0} = ReplicationServer.seal(p, @segment, 0)
+      assert {:ok, 0, %{logical: 0, stored: 0}} = ReplicationServer.seal(p, @segment, 0)
       assert Process.alive?(Process.whereis(p))
 
       dir = Layout.segment_directory(pd, @segment)
       assert File.stat!(SegmentFiles.log_path(dir, 0)).size == 0
       refute File.exists?(SegmentFiles.path(dir, SegmentFiles.id(0), :manifest))
-      assert {:ok, 0, 0} = ReplicationServer.seal(p, @segment, 0)
+      assert {:ok, 0, %{logical: 0, stored: 0}} = ReplicationServer.seal(p, @segment, 0)
     end
 
     test "after batch files: the log keeps their format, and reads of them still work" do
