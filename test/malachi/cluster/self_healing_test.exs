@@ -1446,6 +1446,17 @@ defmodule Malachi.Cluster.SelfHealingTest do
       assert failed_ids(result) ++ healed_ids(result) == [ctx.none, ctx.one]
     end
 
+    # Fresh brokers, as below. The segment with fewer live copies has the higher id, so taking them by id alone
+    # takes the other one.
+    test "under the cap, fewer live copies go first even against the id order", ctx do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      {metadata, [two_live, one_live]} = paced_segments([{[a, b, ctx.b], [a, b]}, {[a, dead_broker(), ctx.b], [a]}])
+
+      assert two_live < one_live
+      result = SelfHealing.heal_sealed(metadata, [a, b, c], 3, max_segments_per_pass: 1)
+      assert healed_ids(result) == [one_live]
+    end
+
     # Fresh brokers: the setup's already hold the segment ids a new metadata gives its first topics.
     test "a segment with a failed copy comes first and is not counted against the cap", ctx do
       [a, b, c] = [start_broker(), start_broker(), start_broker()]

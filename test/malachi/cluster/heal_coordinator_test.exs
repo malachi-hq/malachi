@@ -102,6 +102,40 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert :sys.get_state(coordinator).heal_deferred == MapSet.new()
   end
 
+  test "the next pass takes a segment that failed after the others, so it does not hold the cap" do
+    [a, d] = [start_broker(), start_broker()]
+    {metadata, {:ok, lost_root}} = Metadata.apply(Metadata.new(), {:create_topic, "lost", 1})
+    {metadata, {:ok, held_root}} = Metadata.apply(metadata, {:create_topic, "held", 1})
+    {lost, held} = {{lost_root, 0}, {held_root, 0}}
+    # No live copy of `lost`, so it is first by risk and its backfill fails; `held` has one, on a.
+    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, lost_root, lost, [:b, :c], 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, lost, 1, 0, 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, held_root, held, [a, :c], 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, held, 1, 0, 0})
+    {:ok, _last} = ReplicationServer.replicate(a, held, [a], 0, records(["x"]))
+    {source, apply} = metadata_store(metadata)
+
+    coordinator =
+      start_coordinator(
+        live_brokers: fn -> [a, d] end,
+        metadata_source: source,
+        apply_command: apply,
+        replication_factor: 2,
+        heal_opts: [max_segments_per_pass: 1]
+      )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      first = HealCoordinator.heal_now(coordinator)
+      assert [{^lost, _reason}] = first.failed
+      assert first.applied == []
+
+      second = HealCoordinator.heal_now(coordinator)
+      assert [{:set_segment_replicas, ^held, _set}] = second.applied
+    end)
+
+    assert read_values(d, held) == ["x"]
+  end
+
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
     a = start_broker()
     d = start_broker()
