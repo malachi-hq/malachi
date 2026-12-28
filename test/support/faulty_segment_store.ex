@@ -195,6 +195,9 @@ defmodule Malachi.Test.FaultySegmentStore do
   def logical_hash(handle), do: ElixirStore.logical_hash(handle)
 
   @impl true
+  def expiry(handle), do: ElixirStore.expiry(handle)
+
+  @impl true
   def stored_bytes(handle), do: ElixirStore.stored_bytes(handle)
 
   @impl true

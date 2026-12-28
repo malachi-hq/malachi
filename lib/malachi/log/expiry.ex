@@ -39,9 +39,9 @@ defmodule Malachi.Log.Expiry do
 
   @typedoc """
   What some records say about expiry: how many carry a readable stamp, and the latest of those stamps (`nil`
-  when none does).
+  when none does). `:unknown` when some of them were not read, which nothing added to it makes known again.
   """
-  @type tally :: {non_neg_integer(), non_neg_integer() | nil}
+  @type tally :: {non_neg_integer(), non_neg_integer() | nil} | :unknown
 
   @typedoc """
   What a whole segment says about expiry. `:none` is a segment known to hold no stamped record; `{:all, at}` one
@@ -145,15 +145,17 @@ defmodule Malachi.Log.Expiry do
 
   @doc "The tally of the records of both."
   @spec merge(tally(), tally()) :: tally()
+  def merge(:unknown, _other), do: :unknown
+  def merge(_tally, :unknown), do: :unknown
   def merge({0, nil}, other), do: other
   def merge(tally, {0, nil}), do: tally
   def merge({stamped_a, at_a}, {stamped_b, at_b}), do: {stamped_a + stamped_b, max(at_a, at_b)}
 
   @doc """
-  What a segment of `records` records says, from the tally of all of them. A `tally` of `:unknown` (a file that
-  could not be measured, or whose measure predates the stamp) is `:some`: neither free of stamps nor all stamped.
+  What a segment of `records` records says, from the tally of all of them. An `:unknown` tally (a file that could
+  not be measured, or whose measure predates the stamp) is `:some`: neither free of stamps nor all stamped.
   """
-  @spec segment(tally() | :unknown, non_neg_integer()) :: segment()
+  @spec segment(tally(), non_neg_integer()) :: segment()
   def segment(:unknown, _records), do: :some
   def segment({0, nil}, _records), do: :none
   def segment({records, at}, records), do: {:all, at}
@@ -165,6 +167,23 @@ defmodule Malachi.Log.Expiry do
   def segment?(:some), do: true
   def segment?({:all, at}), do: is_integer(at) and at >= 0
   def segment?(_other), do: false
+
+  @doc """
+  Whether `bytes`, some records as they are encoded, can hold a stamp: a search for its name, far cheaper than
+  reading the records. `true` says only that they have to be read, since a key or a value may hold the name too.
+  """
+  @spec maybe_stamped?(binary()) :: boolean()
+  def maybe_stamped?(bytes), do: :binary.match(bytes, @stamp_header) != :nomatch
+
+  @doc "Whether `term` is a tally (`t:tally/0`) that `records` records can have."
+  @spec tally?(term(), non_neg_integer()) :: boolean()
+  def tally?(:unknown, _records), do: true
+  def tally?({0, nil}, _records), do: true
+
+  def tally?({stamped, at}, records),
+    do: is_integer(stamped) and stamped > 0 and stamped <= records and is_integer(at) and at >= 0
+
+  def tally?(_other, _records), do: false
 
   defp values(headers, name), do: for({^name, value} <- headers, do: value)
 

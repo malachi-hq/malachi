@@ -8,6 +8,7 @@ defmodule Malachi.Log.FrameRun do
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Frames
   alias Malachi.Log.Record
 
@@ -18,8 +19,12 @@ defmodule Malachi.Log.FrameRun do
   One or more whole frames of one format, back to back in `bytes`, as they travel between replicas: the
   offsets of the first and last record and how many records they hold. `count` is stated rather than derived
   from the offsets, so a run could one day hold fewer records than offsets without changing shape.
+
+  `stamped: 0` says that the sender read these records and none carries an expiry stamp, so the receiver need not
+  look. It is the only value ever sent: a run without the key, which is what an older release sends, says nothing.
   """
   @type run :: %{
+          optional(:stamped) => 0,
           format: Frames.format(),
           first: non_neg_integer(),
           last: non_neg_integer(),
@@ -42,30 +47,48 @@ defmodule Malachi.Log.FrameRun do
     count = Enum.reduce(framed, 0, fn {_offset, _frame, _size, summary}, count -> count + summary.count end)
     bytes = if rest == [], do: frame, else: IO.iodata_to_binary(Enum.map(framed, &elem(&1, 1)))
 
-    %{format: format, first: first, last: first + count - 1, count: count, bytes: bytes}
+    expiry = Enum.reduce(framed, Expiry.empty(), fn framed, tally -> Expiry.merge(tally, elem(framed, 3).expiry) end)
+
+    declare(%{format: format, first: first, last: first + count - 1, count: count, bytes: bytes}, expiry)
   end
+
+  @doc "`run` with what its sender knows of its records' expiry: only that none is stamped is worth saying."
+  @spec declare(run(), Expiry.tally()) :: run()
+  def declare(run, {0, nil}), do: Map.put(run, :stamped, 0)
+  def declare(run, _stamped_or_unknown), do: run
 
   @doc """
   The frames of a run that came from another node, ready to append, once everything it claims holds: each
   frame's checksum, offsets that follow one another from `first`, and exactly `count` records up to `last`
   with no byte left over. The offsets are checked because a batch frame's base offset is outside its CRC.
-  No batch is inflated and no record is built.
+  No record is built, except of a batch that may hold an expiry stamp (`Malachi.Log.BatchFrame.expiry/1`), and
+  none at all when the sender says there is no stamp.
   """
   @spec check(run()) :: {:ok, [framed(), ...]} | {:error, term()}
   def check(%{format: format, first: first, last: last, count: count, bytes: bytes} = run) when is_run(run) do
-    with {:ok, framed, next_offset} <- split(format, bytes, first, []) do
+    with {:ok, framed, next_offset} <- split({format, trusted_expiry(run)}, bytes, first, []) do
       if next_offset == last + 1 and count == next_offset - first,
         do: {:ok, framed},
         else: {:error, {:wrong_count, next_offset - first}}
     end
   end
 
-  defp split(_format, <<>>, next_offset, [_ | _] = framed), do: {:ok, Enum.reverse(framed), next_offset}
+  defp trusted_expiry(%{stamped: 0}), do: Expiry.empty()
+  defp trusted_expiry(_run), do: nil
 
-  defp split(format, bytes, expected, framed) do
-    case Frames.summarize_one(format, bytes) do
+  defp summarize({format, nil}, bytes), do: Frames.summarize_one(format, bytes)
+
+  defp summarize({format, expiry}, bytes) do
+    with {:ok, summary, size, rest} <- Frames.summarize_one(format, bytes, :skip),
+         do: {:ok, %{summary | expiry: expiry}, size, rest}
+  end
+
+  defp split(_scan, <<>>, next_offset, [_ | _] = framed), do: {:ok, Enum.reverse(framed), next_offset}
+
+  defp split(scan, bytes, expected, framed) do
+    case summarize(scan, bytes) do
       {:ok, %{base_offset: ^expected} = summary, size, rest} ->
-        split(format, rest, expected + summary.count, [{expected, binary_part(bytes, 0, size), size, summary} | framed])
+        split(scan, rest, expected + summary.count, [{expected, binary_part(bytes, 0, size), size, summary} | framed])
 
       {:ok, %{base_offset: found}, _size, _rest} ->
         {:error, {:offset_gap, expected, found}}
@@ -116,7 +139,8 @@ defmodule Malachi.Log.FrameRun do
       count: validated.count,
       logical_bytes: validated.logical_bytes,
       crc: validated.entries_crc,
-      crc_size: validated.inflated_size
+      crc_size: validated.inflated_size,
+      expiry: validated.expiry
     }
 
     {offset, frame, byte_size(frame), summary}
@@ -148,7 +172,16 @@ defmodule Malachi.Log.FrameRun do
     <<_magic::16, payload_length::32, crc::32, _payload::binary>> = frame = Record.encode(%{record | offset: offset})
     size = byte_size(frame)
 
-    {offset, frame, size, %{base_offset: offset, count: 1, logical_bytes: size, crc: crc, crc_size: payload_length}}
+    summary = %{
+      base_offset: offset,
+      count: 1,
+      logical_bytes: size,
+      crc: crc,
+      crc_size: payload_length,
+      expiry: Expiry.tally(Expiry.expires_at(record.headers))
+    }
+
+    {offset, frame, size, summary}
   end
 
   # The records cut into batches that each fit `max_inflated`, in order. Halving until each half fits keeps

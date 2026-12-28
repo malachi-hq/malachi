@@ -55,6 +55,7 @@ defmodule Malachi.Log.BatchFrame do
 
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
 
   @magic 0x4D42
@@ -259,6 +260,27 @@ defmodule Malachi.Log.BatchFrame do
   @spec records(header(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error() | :bad_entries}
   def records(header, max_inflated \\ @max_stored_inflated) do
     with {:ok, entries} <- entries(header, max_inflated), do: {:ok, Enum.map(entries, &elem(&1, 0))}
+  end
+
+  @doc """
+  What the records of a checked frame say about expiry. An uncompressed payload that cannot hold a stamp
+  (`Malachi.Log.Expiry.maybe_stamped?/1`) is not read; a compressed one is inflated first. A payload that does
+  not read is `:unknown`: its CRC passed, so this is for the readers of its records to report.
+  """
+  @spec expiry(header()) :: Expiry.tally()
+  def expiry(%{codec: :none} = header) do
+    if Expiry.maybe_stamped?(header.payload), do: read_expiry(header), else: Expiry.empty()
+  end
+
+  def expiry(header), do: read_expiry(header)
+
+  defp read_expiry(header) do
+    code = BatchCodec.codec_code(header.codec)
+
+    case BatchCodec.decode(code, header.count, header.inflated_size, header.payload, @max_stored_inflated) do
+      {:ok, entries} -> BatchCodec.expiry(entries)
+      {:error, _reason} -> :unknown
+    end
   end
 
   @doc "The end offset (exclusive) of a checked frame."

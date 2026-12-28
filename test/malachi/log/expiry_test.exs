@@ -114,6 +114,21 @@ defmodule Malachi.Log.ExpiryTest do
       assert Expiry.segment(:unknown, 0) == :some
     end
 
+    test "nothing added to an unknown tally makes it known" do
+      assert Expiry.merge(:unknown, {0, nil}) == :unknown
+      assert Expiry.merge({1, 5}, :unknown) == :unknown
+    end
+
+    test "tells a tally some records can have from anything else" do
+      assert Enum.all?([:unknown, {0, nil}, {1, 0}, {3, 9}], &Expiry.tally?(&1, 3))
+      refute Enum.any?([{0, 1}, {4, 9}, {1, nil}, {-1, 9}, {1, -1}, nil, 0], &Expiry.tally?(&1, 3))
+    end
+
+    test "bytes are searched for the stamp's name alone" do
+      assert Expiry.maybe_stamped?("x" <> @stamp <> "y")
+      refute Expiry.maybe_stamped?("x" <> @ttl <> "y")
+    end
+
     test "tells a segment's expiry from anything else" do
       assert Enum.all?([:none, :some, {:all, 0}], &Expiry.segment?/1)
       refute Enum.any?([nil, :all, {:all, nil}, {:all, -1}, {:some, 1}], &Expiry.segment?/1)

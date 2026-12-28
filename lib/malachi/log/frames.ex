@@ -10,14 +10,16 @@ defmodule Malachi.Log.Frames do
   walks a directory, the scrub or the chaos checker, reads each file correctly without being told.
 
   Every scan works on a frame's summary: where it starts in the offsets, how many records it holds, what
-  they weigh in the record frame (the logical size every replica comparison uses), and the CRC of its
-  logical content with the length it covers. The CRCs chain with `:erlang.crc32_combine/3` into the segment's
+  they weigh in the record frame (the logical size every replica comparison uses), the CRC of its
+  logical content with the length it covers, and what its records say about expiry
+  (`t:Malachi.Log.Expiry.tally/0`), for which a frame is read only when it can hold a stamp. The CRCs chain with `:erlang.crc32_combine/3` into the segment's
   logical hash, without inflating a batch or decoding a record: for a record segment the logical content is
   the record payloads, for a batch segment the inflated entries.
   """
 
   alias Malachi.BatchCodec
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
 
   @record_magic 0x4D51
@@ -36,7 +38,8 @@ defmodule Malachi.Log.Frames do
           count: pos_integer(),
           logical_bytes: non_neg_integer(),
           crc: non_neg_integer(),
-          crc_size: non_neg_integer()
+          crc_size: non_neg_integer(),
+          expiry: Expiry.tally()
         }
 
   @doc "The formats, the default first."
@@ -52,17 +55,22 @@ defmodule Malachi.Log.Frames do
   @doc """
   The summary of the frame at the front of `binary`, checked against its CRC, or where the scan stops:
   `:incomplete`, `:blank` or `{:error, reason}` (see `Malachi.Log.Record` and `Malachi.Log.BatchFrame`).
+
+  `expiry` says whether to read what the records say about expiry. It is the one part that can cost inflating a
+  batch, so a caller that does not keep it passes `:skip`, and the summary then carries `:unknown`.
   """
-  @spec summarize_one(format() | nil, binary()) ::
+  @spec summarize_one(format() | nil, binary(), :read | :skip) ::
           {:ok, summary(), pos_integer(), binary()} | :incomplete | :blank | {:error, term()}
+  def summarize_one(format, binary, expiry \\ :read)
+
   # A file with no format holds no frame (`Malachi.Storage.ElixirStore` leaves it undecided): either format reads
   # its zeros as blank and any written byte without a magic as damage, so it is read as the record format reads it.
-  def summarize_one(nil, binary), do: summarize_one(:record, binary)
-  def summarize_one(:record, binary), do: Record.summarize_one(binary)
+  def summarize_one(nil, binary, expiry), do: summarize_one(:record, binary, expiry)
+  def summarize_one(:record, binary, expiry), do: Record.summarize_one(binary, expiry)
 
-  def summarize_one(:batch, binary) do
+  def summarize_one(:batch, binary, expiry) do
     case BatchFrame.split(binary) do
-      {:ok, header, size, rest} -> {:ok, batch_summary(header), size, rest}
+      {:ok, header, size, rest} -> {:ok, batch_summary(header, expiry), size, rest}
       other -> other
     end
   end
@@ -141,13 +149,14 @@ defmodule Malachi.Log.Frames do
   @spec empty_hash() :: non_neg_integer()
   def empty_hash, do: :erlang.crc32(<<>>)
 
-  defp batch_summary(header) do
+  defp batch_summary(header, expiry) do
     %{
       base_offset: header.base_offset,
       count: header.count,
       logical_bytes: header.logical_bytes,
       crc: header.entries_crc,
-      crc_size: header.inflated_size
+      crc_size: header.inflated_size,
+      expiry: if(expiry == :read, do: BatchFrame.expiry(header), else: :unknown)
     }
   end
 

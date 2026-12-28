@@ -1248,8 +1248,11 @@ defmodule Malachi.BrokerServer do
   # with the task gone. The last two are the same to the produces that waited for it.
   def handle_info({ref, answer}, %{ttl_defaults: %{reading: reading}} = state) when is_map_key(reading, ref) do
     Process.demonitor(ref, [:flush])
-    answer = with {:ttl_default, ttl} <- answer, do: {:ok, ttl}, else: (_error -> :error)
-    {:noreply, finish_ttl_read(state, ref, answer)}
+
+    case answer do
+      {:ttl_default, ttl} -> {:noreply, finish_ttl_read(state, ref, {:ok, ttl})}
+      _error -> {:noreply, finish_ttl_read(state, ref, :error)}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{ttl_defaults: %{reading: reading}} = state)

@@ -69,6 +69,7 @@ defmodule Malachi.Storage.ElixirStore do
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Expiry
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
@@ -130,6 +131,7 @@ defmodule Malachi.Storage.ElixirStore do
           format: Frames.format() | nil,
           logical_bytes: non_neg_integer(),
           logical_hash: non_neg_integer(),
+          expiry: Expiry.tally(),
           file_descriptor: :file.fd(),
           write_position: non_neg_integer(),
           next_offset: non_neg_integer(),
@@ -171,6 +173,8 @@ defmodule Malachi.Storage.ElixirStore do
     # numbers every replica comparison uses, whatever the format (`Malachi.Log.Frames`).
     logical_bytes: 0,
     logical_hash: 0,
+    # What the committed records say about expiry. Unknown until a scan or an empty file says otherwise.
+    expiry: :unknown,
     write_position: 0,
     next_offset: 0,
     pending: [],
@@ -225,6 +229,7 @@ defmodule Malachi.Storage.ElixirStore do
          file_descriptor: file_descriptor,
          format: format,
          logical_hash: Frames.empty_hash(),
+         expiry: Expiry.empty(),
          next_offset: segment.base_offset,
          index: empty_index(),
          index_interval: index_interval,
@@ -374,6 +379,7 @@ defmodule Malachi.Storage.ElixirStore do
          format: format,
          logical_bytes: scanned.logical_bytes,
          logical_hash: scanned.logical_hash,
+         expiry: across(scanned.expiry, holes),
          write_position: valid_bytes,
          next_offset: segment.base_offset + record_count,
          index: index,
@@ -926,7 +932,11 @@ defmodule Malachi.Storage.ElixirStore do
 
     case Manifest.read(manifest_path) do
       {:ok, manifest} ->
-        if manifest == manifest_of(segment, counts),
+        # A manifest from before the expiry was recorded says nothing about it, which is not a disagreement.
+        found = manifest_of(segment, counts)
+        found = if manifest.expiry == :unknown, do: %{found | expiry: :unknown}, else: found
+
+        if manifest == found,
           do: {:ok, counts},
           else: {:error, manifest_damage(manifest_path, counts, :mismatch)}
 
@@ -938,7 +948,11 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
-  # The manifest a scan's `counts` describe: version 1 for a file that declares no hole, and version 2, naming the
+  # What the readable records of a file say about expiry, once the ones it lost are counted in: nobody knows.
+  defp across(expiry, []), do: expiry
+  defp across(_expiry, _holes), do: :unknown
+
+  # The manifest a scan's `counts` describe: version 3 for a file that declares no hole, and version 2, naming the
   # file and recording its whole size, for one that does (`Malachi.Log.Manifest`).
   defp manifest_of(segment, %{holes: [_ | _] = holes} = counts) do
     %Manifest{} = without_holes = manifest_of(segment, %{counts | holes: []})
@@ -947,6 +961,7 @@ defmodule Malachi.Storage.ElixirStore do
       without_holes
       | stored_bytes: counts.file_size,
         holes: holes,
+        expiry: across(counts.expiry, holes),
         segment: Path.basename(segment.directory),
         base_offset: segment.base_offset
     }
@@ -958,7 +973,8 @@ defmodule Malachi.Storage.ElixirStore do
       record_count: counts.records,
       logical_bytes: counts.logical_bytes,
       logical_hash: counts.logical_hash,
-      stored_bytes: counts.bytes
+      stored_bytes: counts.bytes,
+      expiry: counts.expiry
     }
   end
 
@@ -979,7 +995,8 @@ defmodule Malachi.Storage.ElixirStore do
       record_count: store.segment.record_count,
       logical_bytes: store.logical_bytes,
       logical_hash: store.logical_hash,
-      stored_bytes: store.write_position
+      stored_bytes: store.write_position,
+      expiry: store.expiry
     })
   end
 
@@ -1003,12 +1020,17 @@ defmodule Malachi.Storage.ElixirStore do
       true
     else
       case read_frame_at(file_descriptor, position, valid_bytes) do
-        {:ok, chunk} -> not match?({:ok, %{base_offset: ^offset}, _size, _rest}, Frames.summarize_one(format, chunk))
-        :eof -> true
+        {:ok, chunk} ->
+          not match?({:ok, %{base_offset: ^offset}, _size, _rest}, Frames.summarize_one(format, chunk, :skip))
+
+        :eof ->
+          true
+
         # An entry whose frame cannot be read is not an entry a read can trust, whatever the reason.
         # Reporting it as a bad entry is also the safe verdict: the repair for a bad index is a local
         # rebuild, which re-reads the segment and fails loudly if the device is the real problem.
-        {:error, _reason} -> true
+        {:error, _reason} ->
+          true
       end
     end
   end
@@ -1036,7 +1058,8 @@ defmodule Malachi.Storage.ElixirStore do
        records: scanned.records,
        bytes: valid_bytes,
        logical_bytes: scanned.logical_bytes,
-       logical_hash: scanned.logical_hash
+       logical_hash: scanned.logical_hash,
+       expiry: scanned.expiry
      }}
   end
 
@@ -1067,13 +1090,14 @@ defmodule Malachi.Storage.ElixirStore do
   defp as_damage({:read_error, reason}), do: {:error, reason}
   defp as_damage(halt), do: halt
 
-  defp empty_totals, do: %{records: 0, logical_bytes: 0, logical_hash: Frames.empty_hash()}
+  defp empty_totals, do: %{records: 0, logical_bytes: 0, logical_hash: Frames.empty_hash(), expiry: Expiry.empty()}
 
   defp total(totals, summary) do
     %{
       records: totals.records + summary.count,
       logical_bytes: totals.logical_bytes + summary.logical_bytes,
-      logical_hash: Frames.chain(totals.logical_hash, summary)
+      logical_hash: Frames.chain(totals.logical_hash, summary),
+      expiry: Expiry.merge(totals.expiry, summary.expiry)
     }
   end
 
@@ -1523,7 +1547,7 @@ defmodule Malachi.Storage.ElixirStore do
       Enum.reduce(
         frames_in_order,
         {[], [], store.write_position, store.last_indexed_position,
-         %{records: 0, logical_bytes: store.logical_bytes, logical_hash: store.logical_hash}},
+         %{records: 0, logical_bytes: store.logical_bytes, logical_hash: store.logical_hash, expiry: store.expiry}},
         fn {offset, frame, frame_size, summary}, {iodata, index_entries, position, last_indexed_position, totals} ->
           {index_entries, last_indexed_position} =
             if position - last_indexed_position >= store.index_interval do
@@ -1573,6 +1597,7 @@ defmodule Malachi.Storage.ElixirStore do
          | segment: segment,
            logical_bytes: totals.logical_bytes,
            logical_hash: totals.logical_hash,
+           expiry: totals.expiry,
            write_position: end_position,
            pending: [],
            pending_bytes: 0,
@@ -1760,6 +1785,7 @@ defmodule Malachi.Storage.ElixirStore do
         file_descriptor: file_descriptor,
         logical_bytes: totals.logical_bytes,
         logical_hash: totals.logical_hash,
+        expiry: totals.expiry,
         write_position: cut_position,
         next_offset: segment.base_offset + keep,
         index: index,
@@ -1828,6 +1854,9 @@ defmodule Malachi.Storage.ElixirStore do
 
   @impl true
   def logical_hash(%__MODULE__{logical_hash: logical_hash}), do: logical_hash
+
+  @impl true
+  def expiry(%__MODULE__{expiry: expiry}), do: expiry
 
   @impl true
   def stored_bytes(%__MODULE__{segment: segment}), do: segment.byte_size
@@ -2033,11 +2062,11 @@ defmodule Malachi.Storage.ElixirStore do
     with {:ok, chunk} <- read_frames_at(store, position, max_bytes, offset) do
       case next_frame(store.format, chunk, offset) do
         {:ok, %{count: count}, _size, _rest} when offset + count > to_offset ->
-          cut_frame(chunk, offset, to_offset)
+          cut_frame(store, chunk, offset, to_offset)
 
         {:ok, %{count: count}, size, rest} ->
           {next_offset, size} = whole_frames(store.format, rest, offset + count, to_offset, size)
-          {:ok, run(store.format, offset, next_offset, binary_part(chunk, 0, size))}
+          {:ok, run(store, offset, next_offset, binary_part(chunk, 0, size))}
 
         other ->
           stopped(other, offset)
@@ -2057,19 +2086,26 @@ defmodule Malachi.Storage.ElixirStore do
 
   # `to_offset` falls inside the batch, which is how a segment sealed below what this copy holds is copied: the
   # batch is cut as `truncate_to/2` would cut it here.
-  defp cut_frame(chunk, offset, to_offset) do
+  defp cut_frame(store, chunk, offset, to_offset) do
     case FrameRun.cut(chunk, to_offset - offset) do
-      {:ok, {_offset, frame, _size, _summary}} -> {:ok, run(:batch, offset, to_offset, frame)}
+      {:ok, {_offset, frame, _size, _summary}} -> {:ok, run(store, offset, to_offset, frame)}
       {:error, reason} -> {:error, {:damaged, offset, reason}}
     end
   end
 
-  defp run(format, offset, next_offset, bytes),
-    do: %{format: format, first: offset, last: next_offset - 1, count: next_offset - offset, bytes: bytes}
+  # The copy counted its own records as it stored them, so it can tell the one it feeds that none is stamped.
+  defp run(store, offset, next_offset, bytes) do
+    count = next_offset - offset
+
+    FrameRun.declare(
+      %{format: store.format, first: offset, last: next_offset - 1, count: count, bytes: bytes},
+      store.expiry
+    )
+  end
 
   # The frame at the front of `binary`, which must start at `expected`.
   defp next_frame(format, binary, expected) do
-    case Frames.summarize_one(format, binary) do
+    case Frames.summarize_one(format, binary, :skip) do
       {:ok, %{base_offset: base}, _size, _rest} when base != expected -> {:error, {:offset_gap, expected, base}}
       frame_or_stop -> frame_or_stop
     end
