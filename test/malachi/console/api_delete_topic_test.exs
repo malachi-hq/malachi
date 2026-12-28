@@ -159,7 +159,7 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
       for id <- [dry_run_id, audit_id] do
         event = AuditLog.get_event(id)
         assert %{target: "orders", root: 0, segments: 2, groups: %{count: 2}} = event.metadata
-        assert event.metadata.records["relation"] == "gte"
+        assert event.metadata.records == %{"count" => 11, "relation" => "gte"}
         refute inspect(event) =~ "etl"
       end
 

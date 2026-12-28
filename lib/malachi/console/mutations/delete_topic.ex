@@ -58,11 +58,13 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
   @impl true
   def plan(%{topic: topic}) do
     with {:ok, view} <- Topics.inspect_topic(topic) do
+      plan = plan_body(view)
+
       {:ok,
        %{
          target: %{"topic" => topic},
          expected: expected(view),
-         plan: plan_body(view),
+         plan: plan,
          extra: %{"views_refresh_ms" => BrokerServer.default_brokers_refresh_interval_ms()},
          command: view,
          audit: %{
@@ -70,8 +72,8 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
            root: view.root,
            ranges: view.ranges.total,
            segments: view.segments.total,
-           records: at_commit(view, view.sealed.records),
-           bytes: at_commit(view, view.sealed.bytes),
+           records: at_commit(view, plan["records"]["count"]),
+           bytes: plan["bytes"],
            groups: Map.take(view.groups, [:count, :digest])
          }
        }}
@@ -112,7 +114,8 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
 
   defp counts(%{active: active, total: total}), do: %{"active" => active, "total" => total}
 
-  # What is known to go when the delete commits: the sealed segments, and whatever the active ones hold by then.
+  # A count as of the plan, for something that happens later: a floor, since an active segment may be written to until
+  # the delete commits.
   defp at_commit(view, count), do: %{"count" => count, "relation" => if(view.active == [], do: "eq", else: "gte")}
 
   # The sealed records and those of the active segments, with the nodes whose copy of one could not be measured.
@@ -154,7 +157,7 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
            "root" => view.root,
            "ranges" => view.ranges.total,
            "segments" => view.segments.total,
-           "records" => %{plan.plan["records"] | "relation" => at_commit(view, 0)["relation"]},
+           "records" => at_commit(view, plan.plan["records"]["count"]),
            "bytes" => plan.plan["bytes"],
            "groups" => %{"count" => view.groups.count},
            "views_refresh_ms" => plan.extra["views_refresh_ms"]
