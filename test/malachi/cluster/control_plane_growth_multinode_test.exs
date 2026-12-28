@@ -198,6 +198,33 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
     assert {:ok, _apps} = boot(a, overrides(all))
   end
 
+  # A cluster's first formation: every node configured with all of them, booted together. Every store forms once,
+  # over all three, and every node serves.
+  test "a brand new cluster whose nodes boot together forms and serves on every node" do
+    members = for prefix <- ["fresh_a", "fresh_b", "fresh_c"], do: member(prefix)
+    all = Enum.map(members, & &1.node)
+
+    booting = for m <- members, do: boot_waiting(m, all)
+    for task <- booting, do: assert({:ok, _apps} = Task.await(task, 180_000))
+
+    for name <- unsharded_stores(hd(all)),
+        do: PollingHelper.wait_until!(fn -> voters?(hd(all), name, all) end, timeout: 60_000)
+
+    # A broker places by the live set it reads as it starts and on every refresh; the first one can come before
+    # the membership has heard every peer, and a new segment needs the replica floor.
+    replication = Enum.sort(for node <- all, do: {Malachi.LogReplication, node})
+
+    PollingHelper.wait_until!(
+      fn -> Enum.sort(:erpc.call(hd(all), :sys, :get_state, [Malachi.LogBroker]).broker.brokers) == replication end,
+      timeout: 30_000
+    )
+
+    range_id = write_records(hd(all), "fresh_topic", 5)
+
+    for node <- all,
+        do: PollingHelper.wait_until!(fn -> values(node, range_id) == expected_values(5) end, timeout: 30_000)
+  end
+
   test "the order reversed: the single node restarted with the list first serves alone, and adds each node later" do
     a = member("grow_rev_a")
     b = member("grow_rev_b")
