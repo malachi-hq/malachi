@@ -45,6 +45,7 @@ defmodule Malachi.Broker do
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.I18n
   alias Malachi.Keyspace
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Holes
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -127,7 +128,8 @@ defmodule Malachi.Broker do
           durable: %{Metadata.range_id() => non_neg_integer()},
           horizon_pending: %{Metadata.range_id() => true},
           view_epoch: non_neg_integer(),
-          starts_table: :ets.tid() | nil
+          starts_table: :ets.tid() | nil,
+          clock: (-> integer())
         }
 
   defstruct dsrsm: nil,
@@ -167,6 +169,8 @@ defmodule Malachi.Broker do
             # object of the cluster (`Malachi.Cluster.PolicyStore`), not per-vnode state, so this is a
             # local read of the policy store's replica rather than a lookup inside the metadata.
             policy_fun: &PolicyStore.get/1,
+            # The wall clock that stamps and judges expiry (`Malachi.Log.Expiry`), a parameter for the tests.
+            clock: &Expiry.now_ms/0,
             # Failure-domain guarantee: `min_domains` distinct `spread_by` values a segment's replica set
             # must span; `placement_policy` :hard rejects a segment that cannot reach it (produce fails
             # fast), :soft (default) places best-effort. nil min_domains = no requirement.
@@ -228,6 +232,7 @@ defmodule Malachi.Broker do
       `:record`). Asked once per segment, when it is registered, and recorded in the control plane.
     * `:command_fun` - how metadata mutations are routed and applied (default `&DSRSM.command/3`, an
       in-memory single vnode); pass a Raft-backed function to make the metadata authoritative.
+    * `:clock` - the wall clock in epoch ms that judges message expiry (default `&Malachi.Log.Expiry.now_ms/0`).
     * `:dsrsm` - the initial sharded metadata view (default a single-vnode `DSRSM.single/1`), e.g.
       seeded from a replicated cluster.
   """
@@ -250,6 +255,7 @@ defmodule Malachi.Broker do
        segment_format: Keyword.get(opts, :segment_format, fn -> :record end),
        spread_by: Keyword.get(opts, :spread_by),
        policy_fun: Keyword.get(opts, :policy_fun, &PolicyStore.get/1),
+       clock: Keyword.get(opts, :clock, &Expiry.now_ms/0),
        broker_attributes: Keyword.get(opts, :broker_attributes, %{}),
        min_domains: Keyword.get(opts, :min_domains),
        placement_policy: Keyword.get(opts, :placement_policy, :soft),

@@ -50,6 +50,10 @@ defmodule Malachi.Log.Expiry do
   """
   @type segment :: :none | :some | {:all, non_neg_integer()}
 
+  @doc "This node's wall clock in epoch milliseconds, which stamps and judges every expiry."
+  @spec now_ms() :: integer()
+  def now_ms, do: System.system_time(:millisecond)
+
   @doc "The header a producer asks for a lifetime with."
   @spec ttl_header() :: String.t()
   def ttl_header, do: @ttl_header
