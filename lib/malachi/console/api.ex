@@ -523,13 +523,12 @@ defmodule Malachi.Console.Api do
             else: problem(conn, {:group_not_found, group, topic})
 
         found ->
-          lag = Lag.of_group(metadata, group, topic, found.positions, [times: time_lag?] ++ fanout_opts())
-          standings = GroupsView.standings(found, metadata, fates(topic, metadata), lag)
+          %{standings: standings, missing: missing} = standing(found, metadata, time_lag?)
 
           body =
             found
             |> GroupsView.render_detail(standings, System.system_time(:millisecond), time_lag?)
-            |> Map.merge(fanout |> Fanout.add_missing(lag.missing) |> Fanout.members())
+            |> Map.merge(fanout |> Fanout.add_missing(missing) |> Fanout.members())
             |> Map.merge(sample_members)
             |> Map.put("unanswered_coordinators", GroupsView.unanswered_coordinators(fanout))
 
@@ -771,6 +770,28 @@ defmodule Malachi.Console.Api do
   defp flag("true"), do: {:ok, true}
   defp flag("false"), do: {:ok, false}
   defp flag(_other), do: :error
+
+  # The time lag is asked for by one side sheet and sampled by itself (`Samples.group_times/4`); the rest is what
+  # every row of every open screen asks for.
+  defp standing(found, metadata, true), do: measure_standing(found, metadata, true)
+
+  defp standing(%{group: group, topic: topic, positions: positions} = found, metadata, false) do
+    # the sampler's task takes the metadata itself rather than being sent a copy
+    read = fn ->
+      with {:ok, %{value: metadata}} <- Samples.metadata(), do: {:ok, measure_standing(found, metadata, false)}
+    end
+
+    case Samples.group_standing(group, topic, positions, read) do
+      {:ok, %{value: standing, stale: false}} -> standing
+      _not_measured_now -> measure_standing(found, metadata, false)
+    end
+  end
+
+  defp measure_standing(%{group: group, topic: topic, positions: positions} = found, metadata, time_lag?) do
+    lag = Lag.of_group(metadata, group, topic, positions, [times: time_lag?] ++ fanout_opts())
+    standings = GroupsView.standings(found, metadata, fates(topic, metadata), lag)
+    %{positions: positions, standings: standings, missing: lag.missing}
+  end
 
   # What the retention sweep would do with the segments of `topic` now, nil when the policy store does not
   # answer: under which rules its records are kept is then not known.

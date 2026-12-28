@@ -8,7 +8,9 @@ defmodule Malachi.Console.ApiGroupsTest do
 
   alias Malachi.BrokerServer
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Console.Reads
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Samples
   alias Malachi.Consumer.GroupCoordinator
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -161,6 +163,33 @@ defmodule Malachi.Console.ApiGroupsTest do
       assert %{status: 400} = get("/api/v1/groups/api-group?topic=#{ctx.topic}&time_lag=yes", ctx.token)
     end
 
+    test "how far behind it is is worked out once however many ask, and again from other positions", ctx do
+      Application.put_env(:malachi, :console_sample_ms, 60_000)
+      on_exit(fn -> Application.delete_env(:malachi, :console_sample_ms) end)
+      asked = :counters.new(1, [])
+
+      with_failing(:range_ends, fn ->
+        :counters.add(asked, 1, 1)
+        Reads.range_ends([ctx.topic])
+      end)
+
+      for _tab <- 1..8, do: assert({%{"behind" => %{"records" => %{"count" => 60}}}, _detail} = only_position(ctx))
+      assert :counters.get(asked, 1) == 1
+
+      moved = %{{ctx.topic, 0} => {0, 70}}
+
+      assert {:ok, %{value: %{positions: ^moved}}} =
+               Samples.group_standing("api-group", ctx.topic, moved, fn -> {:ok, %{positions: moved}} end)
+    end
+
+    test "what the sampler could not work out is worked out for the request", ctx do
+      # a failed read inside the sample's interval leaves nothing current to serve
+      {:error, :unavailable} =
+        Samples.group_standing("api-group", ctx.topic, %{}, fn -> {:error, :refused} end)
+
+      assert {%{"behind" => %{"records" => %{"count" => 60}}}, _detail} = only_position(ctx)
+    end
+
     test "a time that could not be read is null, with the records still counted", ctx do
       with_failing(:first_unread_times, fn -> exit({:erpc, :timeout}) end)
       assert {%{"time_lag_ms" => nil, "behind" => behind}, detail} = only_position(ctx, "&time_lag=true")
@@ -176,8 +205,10 @@ defmodule Malachi.Console.ApiGroupsTest do
               %{"unanswered_nodes" => [^me]}} = only_position(ctx)
 
       with_failing(:range_ends, fn ->
-        :erlang.error({:exception, :undef, [{Malachi.Console.Reads, :range_ends, [[]], []}]})
+        :erlang.error({:exception, :undef, [{Reads, :range_ends, [[]], []}]})
       end)
+
+      Sampler.clear()
 
       assert {%{"behind" => %{"records" => nil}}, %{"unanswered_nodes" => [], "unsupported_nodes" => [^me]}} =
                only_position(ctx)

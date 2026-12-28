@@ -29,6 +29,9 @@ defmodule Malachi.Console.Samples do
   @sample_opts [timeout_ms: @read_timeout_ms]
 
   @times_interval_ms 10_000
+
+  # Longer than a fan-out waits for a silent node (`Malachi.Console.Fanout`), which says who did not answer.
+  @standing_timeout_ms 3_000
   @ready_ms 1_000
 
   # What the signals are classified from scans every segment or asks several processes, and changes slowly: once in
@@ -68,6 +71,20 @@ defmodule Malachi.Console.Samples do
           @sample_opts
         ),
       else: :none
+  end
+
+  @doc """
+  What `read` finds of how far behind `group` is on `topic`, as a map with the `positions` it was measured from. It
+  goes over every segment of the topic, and each open Consumers screen asks for every group in view, so this node
+  works it out once per interval for a group and topic however many ask, or again once the group has committed.
+  """
+  @spec group_standing(Metadata.group(), Metadata.topic_name(), map(), (-> {:ok, map()})) :: result()
+  def group_standing(group, topic, positions, read) do
+    Sampler.fetch({:group_standing, group, topic}, read,
+      current?: &(&1.positions == positions),
+      timeout_ms: @standing_timeout_ms,
+      expire_ms: 6 * @times_interval_ms
+    )
   end
 
   @doc """
