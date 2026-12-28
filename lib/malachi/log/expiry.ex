@@ -74,10 +74,16 @@ defmodule Malachi.Log.Expiry do
   """
   @spec stamp([Record.t()], pos_integer() | nil, integer()) :: {:ok, [Record.t()]} | {:error, :invalid_ttl}
   def stamp(records, default_ttl_ms, now_ms) do
-    if default_ttl_ms == nil and Enum.all?(records, &(&1.headers == [])),
+    if default_ttl_ms == nil and not Enum.any?(records, &reserved?(&1.headers)),
       do: {:ok, records},
       else: stamp_each(records, default_ttl_ms, now_ms, [])
   end
+
+  # Whether a reserved name is among `headers`: without one, and without a default, a record is left as it came.
+  defp reserved?([]), do: false
+  defp reserved?([{@ttl_header, _value} | _rest]), do: true
+  defp reserved?([{@stamp_header, _value} | _rest]), do: true
+  defp reserved?([_other | rest]), do: reserved?(rest)
 
   defp stamp_each([], _default, _now, stamped), do: {:ok, Enum.reverse(stamped)}
 
@@ -115,13 +121,13 @@ defmodule Malachi.Log.Expiry do
   """
   @spec expires_at([{binary(), binary()}]) :: non_neg_integer() | nil
   def expires_at([]), do: nil
+  def expires_at([{@stamp_header, value} | rest]), do: if(stamp?(rest), do: nil, else: digits(value))
+  def expires_at([_other | rest]), do: expires_at(rest)
 
-  def expires_at(headers) do
-    case values(headers, @stamp_header) do
-      [value] -> digits(value)
-      _none_or_repeated -> nil
-    end
-  end
+  # Every read and every append asks this of every record, so nothing is built to answer it.
+  defp stamp?([]), do: false
+  defp stamp?([{@stamp_header, _value} | _rest]), do: true
+  defp stamp?([_other | rest]), do: stamp?(rest)
 
   @doc "Whether `record`'s time has passed at `now_ms`."
   @spec expired?(Record.t(), integer()) :: boolean()

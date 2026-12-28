@@ -29,6 +29,12 @@ defmodule Malachi.Log.ExpiryTest do
       assert Expiry.stamp([], 5, @now) == {:ok, []}
     end
 
+    test "a header of the producer's own does not have its record rebuilt" do
+      records = [Record.new("v", headers: [{"trace", "1"}, {"malachi-ttl", "9"}]), Record.new("w")]
+      assert {:ok, same} = Expiry.stamp(records, nil, 1_000)
+      assert :erts_debug.same(same, records)
+    end
+
     test "counts the lifetime from the broker's clock, never from the record's timestamp" do
       for timestamp <- [0, @now * 2] do
         record = Record.new("v", headers: [{@ttl, "1000"}], timestamp: timestamp)
