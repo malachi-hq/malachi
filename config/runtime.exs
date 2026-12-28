@@ -198,8 +198,10 @@ config :malachi,
   # tick is one segment scan, measured at 24 to 86ms of a core for 64MB (the scan checks checksums
   # without deserializing records). Raise the interval on a busy or slow disk; lower it, or raise the
   # per-tick count, to verify a large dataset more often.
+  scrub_interval_ms: parse_int.("MALACHI_SCRUB_INTERVAL_MS", 60_000),
+  scrub_segments_per_tick: parse_int.("MALACHI_SCRUB_SEGMENTS_PER_TICK", 1),
   # Heal pacing (`Malachi.Cluster.SelfHealing.heal_sealed/4`, "Pacing"): the most under-replicated sealed segments
-  # one heal pass backfills, and the milliseconds past which a pass starts no new backfill or integrity repair. The
+  # one heal pass backfills, and the milliseconds past which a pass starts no new integrity repair or backfill. The
   # rest is taken by the next pass, the fewest live copies first. The budget stays below the heal interval (5 s),
   # since the failover plan runs after the heal in the same pass.
   # A value below 1 would stop the heal, so it takes the default instead.
@@ -217,8 +219,6 @@ config :malachi,
       4_000,
       &(is_integer(&1) and &1 > 0)
     ),
-  scrub_interval_ms: parse_int.("MALACHI_SCRUB_INTERVAL_MS", 60_000),
-  scrub_segments_per_tick: parse_int.("MALACHI_SCRUB_SEGMENTS_PER_TICK", 1),
   # How often each node measures the backlog of the topics whose policy sets backlog_max_bytes, so how far
   # behind a topic's refusal (or its return to taking appends) can trail its consumer groups, on top of the
   # metadata refresh (a second by default). With no such

@@ -177,7 +177,8 @@ defmodule Malachi.Cluster.SelfHealing do
   One pass backfills them one after the other, and the failover plan that runs after the heal in the same pass
   waits for it. So the segments are taken in order of risk, the fewest live copies first (ties by id), the ones
   whose heal failed on the previous pass after every other, at most `:max_segments_per_pass` of them, and none
-  starts once `:pass_budget_ms` is spent; the integrity repairs that follow stop at the same budget. What is left
+  starts once `:pass_budget_ms` is spent. The integrity repairs of the segments whose replica set is whole run
+  first, under the same budget, so a long backfill never holds them back from one pass to the next. What is left
   is taken by the next pass, in the same order, so nothing is dropped: the factor is restored over several
   passes instead of one long one. Segments with a failed copy come first and are not counted against the cap,
   since one of their copies is known to be bad.
@@ -195,6 +196,19 @@ defmodule Malachi.Cluster.SelfHealing do
     unknown_replicas = Keyword.get(opts, :unknown_replicas, MapSet.new())
 
     unknown_failed = MapSet.new(unknown_replicas, fn {segment_id, _replica} -> segment_id end)
+
+    # First, as the copies they repair are known to be short (see "Pacing"). Only a segment that is
+    # under-replicated is left to the membership pass. One held in `to_heal` just because of a latched copy
+    # still gets its integrity probe, with the latched replica left out of it. A segment whose latch state could
+    # not be read this tick is left out of the integrity pass as well.
+    integrity =
+      repair_lost_copies(
+        metadata,
+        MapSet.union(MapSet.new(under_replicated), unknown_failed),
+        live_brokers,
+        failed,
+        opts
+      )
 
     sealed = paced(metadata, live_counts, with_failed_copy(metadata, failed), opts)
     placement = placement_opts(sealed, metadata, opts)
@@ -216,19 +230,6 @@ defmodule Malachi.Cluster.SelfHealing do
           )
         )
       end)
-
-    # Only a segment that is under-replicated is left to the membership pass. One held in `to_heal` just
-    # because of a latched copy still gets its integrity probe, with the latched replica left out of it.
-    # A segment whose latch state could not be read this tick is left out of the integrity pass as well.
-
-    integrity =
-      repair_lost_copies(
-        metadata,
-        MapSet.union(MapSet.new(under_replicated), unknown_failed),
-        live_brokers,
-        failed,
-        opts
-      )
 
     finalize(%{
       applied: healed.applied,

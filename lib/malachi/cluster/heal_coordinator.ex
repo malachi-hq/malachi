@@ -187,6 +187,7 @@ defmodule Malachi.Cluster.HealCoordinator do
   alias Malachi.Cluster.Failover
   alias Malachi.Cluster.OrphanedFence
   alias Malachi.Cluster.PeriodicWorker
+  alias Malachi.Cluster.Placement
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.RottedTail
   alias Malachi.Cluster.SealedOverrun
@@ -231,8 +232,8 @@ defmodule Malachi.Cluster.HealCoordinator do
         replica_floor: Keyword.get(opts, :replica_floor),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
         heal_opts: Keyword.get(opts, :heal_opts, []),
-        # The segments whose heal failed on the last pass, taken after the others on the next one, so a segment
-        # that keeps failing at the head of the order does not hold back the rest (`SelfHealing.heal_sealed/4`).
+        # The segments whose heal failed, taken after the others until they heal, so a segment that keeps failing
+        # at the head of the order does not hold back the rest (`SelfHealing.heal_sealed/4`, `deferred/3`).
         heal_deferred: MapSet.new(),
         # The brokers the cluster is configured with, and the name its pass reports are logged under. A pass whose
         # live set lacks one of them is a pass during an outage, which is when what the pass did is worth a line:
@@ -379,7 +380,7 @@ defmodule Malachi.Cluster.HealCoordinator do
       |> Keyword.put(:deferred, state.heal_deferred)
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
-    state = %{state | heal_deferred: MapSet.new(healed.failed, &elem(&1, 0))}
+    state = %{state | heal_deferred: deferred(state.heal_deferred, healed, {metadata, live, state.replication_factor})}
     {rotted_reports, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
     rotted = Enum.map(rotted_reports, &elem(&1, 0))
     probe_started = System.monotonic_time(:millisecond)
@@ -1013,6 +1014,26 @@ defmodule Malachi.Cluster.HealCoordinator do
   # Returns `{failed, unknown}`: the latched copies that were seen, and the `{segment_id, replica}` pairs whose latch
   # state could not be read this tick. Those segments are left out of the integrity pass, and those replicas are
   # never backfill sources.
+  # The segments the next pass takes last: those whose heal failed on this one, and those that failed before and
+  # this one never reached (its cap or its budget ran out first), so a segment that keeps failing is not back at
+  # the head of the order every other pass. One that no longer needs a heal is forgotten. The under-replicated
+  # ones are counted again only while something is deferred, so a pass with nothing deferred pays nothing.
+  defp deferred(previous, healed, {metadata, live, replication_factor}) do
+    failed = MapSet.new(healed.failed, &elem(&1, 0))
+
+    if MapSet.size(previous) == 0 do
+      failed
+    else
+      healed_ids = MapSet.new(healed.applied, fn {:set_segment_replicas, id, _set} -> id end)
+      still = MapSet.new(Placement.under_replicated(metadata, live, replication_factor))
+
+      previous
+      |> MapSet.difference(healed_ids)
+      |> MapSet.intersection(still)
+      |> MapSet.union(failed)
+    end
+  end
+
   defp probe_failures(state, metadata, live) do
     metadata
     |> Failover.failure_probes(live)

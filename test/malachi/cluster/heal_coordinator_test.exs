@@ -136,6 +136,51 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert read_values(d, held) == ["x"]
   end
 
+  test "a segment that failed stays last while a pass does not reach it, not only on the pass right after" do
+    [a, d] = [start_broker(), start_broker()]
+    {metadata, {:ok, lost_root}} = Metadata.apply(Metadata.new(), {:create_topic, "lost", 1})
+
+    {ids, metadata} =
+      Enum.map_reduce(["s", "t"], metadata, fn topic, metadata ->
+        {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, topic, 1})
+        {{root, 0}, metadata}
+      end)
+
+    lost = {lost_root, 0}
+    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, lost_root, lost, [:b, :c], 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, lost, 1, 0, 0})
+
+    metadata =
+      Enum.reduce(ids, metadata, fn {root, 0} = id, metadata ->
+        {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, id, [a, :c], 0})
+        {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, id, 1, 0, 0})
+        {:ok, _last} = ReplicationServer.replicate(a, id, [a], 0, records(["x"]))
+        metadata
+      end)
+
+    {source, apply} = metadata_store(metadata)
+
+    coordinator =
+      start_coordinator(
+        live_brokers: fn -> [a, d] end,
+        metadata_source: source,
+        apply_command: apply,
+        replication_factor: 2,
+        heal_opts: [max_segments_per_pass: 1]
+      )
+
+    healed =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert [{^lost, _reason}] = HealCoordinator.heal_now(coordinator).failed
+        send(self(), {:passes, for(_ <- 1..2, do: HealCoordinator.heal_now(coordinator))})
+      end)
+
+    assert is_binary(healed)
+    assert_received {:passes, [second, third]}
+    assert second.failed == [] and third.failed == []
+    assert Enum.sort(Enum.map(second.applied ++ third.applied, &elem(&1, 1))) == Enum.sort(ids)
+  end
+
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
     a = start_broker()
     d = start_broker()

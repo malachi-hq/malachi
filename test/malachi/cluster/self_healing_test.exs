@@ -1441,8 +1441,9 @@ defmodule Malachi.Cluster.SelfHealingTest do
       empty = %{applied: [], below_min_domains: [], failed: [], repaired: [], unsettled: []}
       assert SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, pass_budget_ms: 0, now_ms: now_ms) == empty
 
-      # A budget of 25 ms on a clock that moves 10 ms a read: the first two segments start, the third does not.
-      result = SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, pass_budget_ms: 25, now_ms: now_ms)
+      # A budget of 35 ms on a clock that moves 10 ms a read, read once for the deadline and once by the integrity
+      # pass that runs first: the first two segments start, the third does not.
+      result = SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, pass_budget_ms: 35, now_ms: now_ms)
       assert failed_ids(result) ++ healed_ids(result) == [ctx.none, ctx.one]
     end
 
@@ -1455,6 +1456,23 @@ defmodule Malachi.Cluster.SelfHealingTest do
       assert two_live < one_live
       result = SelfHealing.heal_sealed(metadata, [a, b, c], 3, max_segments_per_pass: 1)
       assert healed_ids(result) == [one_live]
+    end
+
+    test "the integrity repairs run before the backfills, so a budget the backfills would spend does not skip them" do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      # `whole` has its replica set live but c lost its copy; `short` is under-replicated.
+      {metadata, [whole, short]} = paced_segments([{[a, c], [a]}, {[a, dead_broker()], [a]}])
+      clock = :counters.new(1, [])
+
+      now_ms = fn ->
+        :counters.add(clock, 1, 10)
+        :counters.get(clock, 1)
+      end
+
+      # Room for one step after the deadline and the integrity pass read the clock: the repair takes it.
+      result = SelfHealing.heal_sealed(metadata, [a, b, c], 2, pass_budget_ms: 25, now_ms: now_ms)
+      assert result.repaired == [{whole, c}]
+      refute short in healed_ids(result)
     end
 
     # Fresh brokers: the setup's already hold the segment ids a new metadata gives its first topics.
