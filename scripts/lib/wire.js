@@ -362,6 +362,7 @@ const POLICY_FIELDS = {
   'retention.max_pin_age_ms': 'bound',
   'retention.max_pin_bytes': 'bound',
   backlog_max_bytes: 'bound',
+  default_ttl_ms: 'bound',
   spread_by: 'attribute',
 };
 

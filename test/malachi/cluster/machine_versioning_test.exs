@@ -73,10 +73,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, 17 where the policy store and
         # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands, 18 where
         # `Malachi.Metadata` introduced the seal of a blocked segment, 19 where `Malachi.Cluster.ClusterFlags`
-        # introduced the pause and the compare-and-set form of its enable command, and 20 where `Malachi.Metadata`
-        # introduced the delete that names the topic's root range; each time the others moved with it, paying
-        # nothing but a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 20
+        # introduced the pause and the compare-and-set form of its enable command, 20 where `Malachi.Metadata`
+        # introduced the delete that names the topic's root range, and 21 where `Malachi.Cluster.Policy` introduced
+        # `default_ttl_ms` and `Malachi.Metadata` the seals and the delete of the per-message TTL; each time the
+        # others moved with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 21
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))

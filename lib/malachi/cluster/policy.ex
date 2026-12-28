@@ -64,6 +64,7 @@ defmodule Malachi.Cluster.Policy do
           },
           optional(:consumer_groups) => [String.t(), ...] | nil,
           optional(:backlog_max_bytes) => pos_integer() | nil,
+          optional(:default_ttl_ms) => pos_integer() | nil,
           optional(:spread_by) => String.t() | nil
         }
 
@@ -92,8 +93,8 @@ defmodule Malachi.Cluster.Policy do
 
   # Every field a policy can set, and the machine version that introduced each one.
   #
-  # This table is the only thing that grows when a field is added (as `max_records` and the pin caps were; a
-  # default TTL and a cleanup mode are next), and every surface reads
+  # This table is the only thing that grows when a field is added (as `max_records`, the pin caps and the
+  # default TTL were; a cleanup mode is next), and every surface reads
   # it: validation here, the wire codec, the mix task and the dashboard. A new field goes in at the release's new
   # `Malachi.Cluster.MachineVersion.code_version/0`, raised in the same change. That is what keeps a
   # replay deterministic: `{:define_policy, name, policy}` is validated against the group's EFFECTIVE
@@ -155,6 +156,10 @@ defmodule Malachi.Cluster.Policy do
       requires: ["consumer_groups", "retention.max_pin_age_ms", "retention.max_pin_bytes"],
       policy_only: true
     },
+    # How long a message lives when it asks for nothing, and the most it may ask for: the broker stamps the
+    # lower of the two on each record as it arrives (`Malachi.Log.Expiry`). It is not a retention bound: it
+    # hides records one by one at read time, and what is stamped already does not change with the policy.
+    %{name: "default_ttl_ms", path: [:default_ttl_ms], type: :bound, since: 21, min: 1, policy_only: true},
     %{name: "spread_by", path: [:spread_by], type: :attribute, since: 3}
   ]
 
@@ -358,7 +363,8 @@ defmodule Malachi.Cluster.Policy do
       {nil, :global}
 
   """
-  @spec effective_policy_only(t() | nil, :consumer_groups | :backlog_max_bytes) :: {term(), :policy | :global}
+  @spec effective_policy_only(t() | nil, :consumer_groups | :backlog_max_bytes | :default_ttl_ms) ::
+          {term(), :policy | :global}
   def effective_policy_only(%{} = policy, key) when is_map_key(policy, key), do: {Map.fetch!(policy, key), :policy}
   def effective_policy_only(_policy, _key), do: {nil, :global}
 

@@ -30,6 +30,10 @@ defmodule Mix.Tasks.Malachi.Policy do
   `backlog_max_bytes` (at least 1), set with the other three, refuses produces while the slowest of those groups
   has more than that many sealed bytes unread. All four need version 14 and have no global value.
 
+  `default_ttl_ms` (at least 1) is how long a message lives when it asks for nothing, and the most it may ask
+  for: a consumer no longer gets it after that, and a sealed segment whose messages have all expired is
+  deleted. It applies to messages produced from then on, needs version 21 and has no global value.
+
   `define` replaces the whole definition: a field the new one leaves out is gone.
 
   `delete` refuses a policy a topic is still bound to, because such a topic stops expiring anything once

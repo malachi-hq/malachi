@@ -74,6 +74,7 @@ defmodule Malachi.Policies do
           spread_by: {String.t() | nil, :policy | :global},
           consumer_groups: {[String.t()] | nil, :policy | :global},
           backlog_max_bytes: {pos_integer() | nil, :policy | :global},
+          default_ttl_ms: {pos_integer() | nil, :policy | :global},
           unknown_groups: [String.t()],
           legal_hold: Malachi.Metadata.legal_hold() | nil
         }
@@ -244,6 +245,7 @@ defmodule Malachi.Policies do
          spread_by: Policy.effective_spread_by(definition, Application.get_env(:malachi, :log_spread_by)),
          consumer_groups: consumer_groups,
          backlog_max_bytes: Policy.effective_policy_only(definition, :backlog_max_bytes),
+         default_ttl_ms: Policy.effective_policy_only(definition, :default_ttl_ms),
          unknown_groups: unknown,
          legal_hold: hold
        }}
@@ -257,7 +259,7 @@ defmodule Malachi.Policies do
   """
   @spec effective_pairs(topic_policy()) :: [{String.t(), term(), atom()}]
   def effective_pairs(%{} = topic_policy) do
-    effective = Map.take(topic_policy, [:retention, :spread_by, :consumer_groups, :backlog_max_bytes])
+    effective = Map.take(topic_policy, [:retention, :spread_by, :consumer_groups, :backlog_max_bytes, :default_ttl_ms])
 
     for %{name: name, path: path} <- Policy.fields(), {value, origin} <- [get_in(effective, path)] do
       {name, value, origin}
