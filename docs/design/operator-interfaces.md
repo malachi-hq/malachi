@@ -1214,7 +1214,7 @@ covers the integration layer.
 
 ## 9. The consistency contract
 
-Four generated artifacts, each with exactly one source of truth, each with a CI gate. This is what
+Five artifacts, each with exactly one source of truth, each with a CI gate. This is what
 makes three interfaces one product rather than three that resemble each other.
 
 | Artifact | Source | Consumers | Gate |
@@ -1222,7 +1222,8 @@ makes three interfaces one product rather than three that resemble each other.
 | `docs/design/design-tokens.json` | Hand authored in OKLCH | `tokens.css`, `generated.rs`, `tokens.ex`, `tokens.snapshot.json` | `mix malachi.tokens --check`: stale output; no raw colour literals; cross language contract; contrast, deuteranopia, colors kept apart, gamut and terminal distinctness |
 | `docs/design/keymap.json` | Hand authored | Web registry, kbd hints, cmdk entries, `?` overlay, ratatui dispatcher, native menu | Collision lint per surface |
 | `docs/design/commands.json` | Hand authored | Web palette, TUI palette, workspace context menus, native menu | Every command has both locales and a destructiveness flag |
-| Translation catalog | `lib/malachi/i18n.ex` | Web, TUI, desktop | Freshness check in CI |
+| Translation catalog | `lib/malachi/i18n.ex` | Web (`assets/src/generated/i18n/`), TUI, desktop | `mix malachi.console.export --check` |
+| `docs/api/openapi.json` | Hand authored | The web console's types | `Malachi.Console.ApiContractTest`, and every answer the console's tests get: routes, roles, error types, bodies and stream events are the documented ones |
 
 `commands.json` carries, per command: id, parameters, a **destructiveness flag**, and both locales.
 That flag is not decoration: it picks `Dialog` versus `AlertDialog` on the web, the confirmation
@@ -1286,6 +1287,10 @@ The split is the first item of work in this whole document:
 | `/stream` | No bucket. One long lived connection |
 
 ### 10.3 The API, and the gaps in priority order
+
+`docs/api/openapi.json` (OpenAPI 3.1) describes every `/api/v1` route and the login's, with the role each one
+takes (`x-required-role`), the events of each stream (`x-events`) and an example of every read. A test fails when a
+route, a role, an error type or a member of an answer is not in it.
 
 All new routes live under `/api/v1`. Errors are **RFC 9457 `application/problem+json`** with `type`
 as a **translation key** and the data in extension members, because `Malachi.I18n.locale/0` is node

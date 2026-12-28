@@ -488,6 +488,11 @@ jobs:
       - name: 🎨 Check design tokens
         run: mix malachi.tokens --check
 
+      # The web console bundles the interface texts of Malachi.I18n from generated files, so it builds
+      # without Elixir. This fails when a text changed and the files were not regenerated.
+      - name: 🌍 Check console texts
+        run: mix malachi.console.export --check
+
       - name: 🔎 Run Credo (static analysis)
         run: mix credo --strict
 

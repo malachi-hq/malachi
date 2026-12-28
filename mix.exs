@@ -398,6 +398,8 @@ defmodule Malachi.MixProject do
       # there renders Markdown.
       {:earmark_parser, "~> 1.4.46", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.18.5", only: :test},
+      # Validates what the console API answers against docs/api/openapi.json (JSON Schema 2020-12).
+      {:jsv, "~> 0.28.3", only: :test, runtime: false},
       {:mix_audit, "~> 2.1.5", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.19.0", only: [:dev, :test], runtime: false},
       {:benchee, "~> 1.5.0", only: :dev, runtime: false},

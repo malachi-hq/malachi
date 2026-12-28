@@ -14,6 +14,7 @@ defmodule Malachi.Console.ApiStreamTest do
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.ApiContract
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.HttpClient
 
@@ -108,9 +109,13 @@ defmodule Malachi.Console.ApiStreamTest do
   defp rechunk(data), do: Integer.to_string(byte_size(data), 16) <> "\r\n" <> data <> "\r\n"
 
   defp event(block) do
-    for line <- String.split(block, "\n"), [key, value] = String.split(line, ": ", parts: 2), into: %{} do
-      if key == "data", do: {key, Jason.decode!(value)}, else: {key, value}
-    end
+    event =
+      for line <- String.split(block, "\n"), [key, value] = String.split(line, ": ", parts: 2), into: %{} do
+        if key == "data", do: {key, Jason.decode!(value)}, else: {key, value}
+      end
+
+    ApiContract.check_event!("/api/v1/stream", event["event"], event["data"])
+    event
   end
 
   test "the stream opens with an explicit retry and a snapshot, then carries numbered deltas", ctx do

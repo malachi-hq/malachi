@@ -2,13 +2,15 @@ defmodule Malachi.Test.AccessHelper do
   @moduledoc """
   Accounts and requests for the tests of `Malachi.Console.Access` across both HTTP endpoints: an account
   with given wire permissions and console role, its session token, and one request to either endpoint
-  answered as `%{status, headers, json}`, with the body decoded when it is JSON.
+  answered as `%{status, headers, json}`, with the body decoded when it is JSON. What the console endpoint
+  answers is held against its OpenAPI document on the way (`Malachi.Test.ApiContract`).
   """
 
   import ExUnit.Callbacks, only: [on_exit: 1]
 
   alias Malachi.Auth
   alias Malachi.Console.Endpoint
+  alias Malachi.Test.ApiContract
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.HttpClient
 
@@ -50,7 +52,9 @@ defmodule Malachi.Test.AccessHelper do
     body = opts |> Keyword.get(:body) |> encode()
     headers = auth_headers(token) ++ body_headers(body) ++ Keyword.get(opts, :headers, [])
     response = send_to(endpoint, method, path, headers, body, Keyword.take(opts, [:timeout]))
-    Map.put(response, :json, decode(response))
+    json = decode(response)
+    if endpoint == :console, do: ApiContract.check!(method, path, response, json)
+    Map.put(response, :json, json)
   end
 
   defp send_to(:dashboard, method, path, headers, body, _opts) do
