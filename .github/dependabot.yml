@@ -45,6 +45,35 @@ updates:
           - "minor"
           - "patch"
 
+  # The web console. What it bundles is in the image; the rest only builds and tests it.
+  - package-ecosystem: "npm"
+    directory: "/assets"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    # A version is taken once it has been public for a week, as the lock file was first written.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    assignees:
+      - "HectorIFC"
+    commit-message:
+      prefix: "chore(deps):"
+      prefix-development: "chore(dev-deps):"
+    groups:
+      console-runtime:
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+      console-tools:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"

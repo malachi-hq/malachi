@@ -212,6 +212,7 @@ defmodule DepsCheck do
     "benchee" => :tool,
     "benchee_html" => :tool,
     "stream_data" => :tool,
+    "jsv" => :tool,
     "jason" => :runtime,
     "telemetry" => :runtime,
     "inet_cidr" => :runtime,

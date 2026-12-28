@@ -1,0 +1,10 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+body {
+  background: var(--surface-page);
+  color: var(--text-body);
+  font: var(--type-body);
+}

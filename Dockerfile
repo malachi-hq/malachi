@@ -1,3 +1,15 @@
+# The web console's bundle. Its output is the same on every platform, so it is built once, on the builder's own.
+# Nothing of Node reaches the image: only the files under dist do.
+FROM --platform=$BUILDPLATFORM node:22.24.0-alpine3.25@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS console
+
+WORKDIR /console
+
+COPY assets/package.json assets/package-lock.json assets/.npmrc ./
+RUN npm ci --no-audit --no-fund
+
+COPY assets ./
+RUN npm run build
+
 FROM elixir:1.19-otp-28-alpine@sha256:ae6fe457b11a76dfe8cb182d4414002352ba7371b1d45dfc6ddd56b1fc55ad4b AS builder
 
 WORKDIR /app
@@ -29,8 +41,10 @@ COPY priv/static priv/static
 # The release bakes a cookie into releases/COOKIE when it is built without one: every container of the published image
 # would share it, and anyone who pulls the image could read it. The image ships none; rel/env.sh.eex gives a single
 # node a random one per start, and a clustered node refuses to start without its own RELEASE_COOKIE.
-RUN mix compile && \
-    mix release && \
+# The console comes after the compile, so a change to it alone does not compile the broker again.
+RUN mix compile
+COPY --from=console /console/dist priv/static/console
+RUN mix release && \
     rm _build/prod/rel/malachi/releases/COOKIE
 
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runner

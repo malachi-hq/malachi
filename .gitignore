@@ -59,6 +59,12 @@ node_modules/
 scripts/node_modules/
 package-lock.json
 !site/checks/package-lock.json
+!assets/package-lock.json
+# The console build (copied into priv/static/console) and what its tests leave
+assets/dist/
+assets/coverage/
+assets/playwright-report/
+assets/test-results/
 scripts/package-lock.json
 
 # Release artifacts (keep rel/ for vm.args.eex template, built releases go in /_build/)

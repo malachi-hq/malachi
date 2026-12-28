@@ -1,0 +1,5 @@
+# What a local build of the web console leaves: the image builds its own.
+assets/node_modules
+assets/dist
+assets/coverage
+priv/static/console/*
