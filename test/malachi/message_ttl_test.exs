@@ -8,9 +8,11 @@ defmodule Malachi.MessageTtlTest do
   import Malachi.Test.TeardownHelper
 
   alias Malachi.Broker
+  alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.RetentionCoordinator
   alias Malachi.ConsumeStreams
   alias Malachi.Log.Expiry
   alias Malachi.Log.Record
@@ -488,6 +490,119 @@ defmodule Malachi.MessageTtlTest do
         assert drain(server, root, max) == {good, {0, batches |> List.flatten() |> length()}}
         stop_quietly(server)
       end
+    end
+  end
+
+  describe "reclaiming" do
+    # Sweeps `server` as the application's coordinator does, on the test's clock, and answers what it removed.
+    defp sweep(ctx, server, policy \\ %{}) do
+      coordinator =
+        start_supervised!(
+          {RetentionCoordinator,
+           metadata_source: fn -> BrokerServer.metadata(server) end,
+           expire_segment: &Malachi.Application.expire_segment(&1, server, &2),
+           policy: policy,
+           policies: fn -> {:ok, %{}} end,
+           clock: fn -> Agent.get(ctx.clock, & &1) end,
+           interval: 3_600_000}
+        )
+
+      expired = RetentionCoordinator.run_now(coordinator)
+      stop_supervised!(RetentionCoordinator)
+      expired
+    end
+
+    # A segment for each of `messages` (`{value, ttl}`), all sealed but the last.
+    defp segments(ctx, messages, opts \\ []) do
+      {server, root} = start(ctx, Keyword.merge([segment_max_bytes: 1], opts))
+
+      for {value, ttl} <- messages do
+        {:ok, _} = BrokerServer.produce(server, "events", [record(value, if(ttl, do: [{@ttl, ttl}], else: []))])
+      end
+
+      wait_until!(fn -> length(sealed(server, root)) >= length(messages) - 1 end)
+      {server, root}
+    end
+
+    defp starts(server, root) do
+      server
+      |> BrokerServer.metadata()
+      |> Metadata.segments_of_range(root)
+      |> Enum.map(& &1.start_offset)
+      |> Enum.sort()
+    end
+
+    test "removes whole expired segments, and tells no reader it lost them", ctx do
+      {server, root} = segments(ctx, [{"a", "10"}, {"b", "20"}, {"c", nil}, {"d", "10"}, {"e", nil}])
+      advance(ctx, 60_010)
+      assert sweep(ctx, server) == [{root, 0}, {root, 3}]
+      assert starts(server, root) == [1, 2, 4]
+
+      # one apart takes the place of the older stretch, which then reads as expired
+      assert {:ok, [%{value: "c"}, %{value: "e"}], {0, 5}, skips} = BrokerServer.read_consume(server, root, :start, 10)
+      assert Enum.map(skips, &{&1.from, &1.offsets, &1.cause}) == [{0, 1, :expired}, {3, 1, :ttl}]
+    end
+
+    test "a stretch gone for age beside one gone for its TTL is still told as a loss", ctx do
+      {server, root} = segments(ctx, [{"a", nil}, {"b", "10"}, {"c", "10"}, {"d", nil}, {"e", nil}])
+      advance(ctx, 60_010)
+      assert Enum.sort(sweep(ctx, server)) == [{root, 1}, {root, 2}]
+      assert BrokerServer.delete_segment(server, {root, 0}) == :ok
+
+      assert {:ok, _records, _next, skips} = BrokerServer.read_consume(server, root, :start, 10)
+      assert Enum.map(skips, &{&1.from, &1.offsets, &1.cause}) == [{0, 1, :expired}, {1, 2, :ttl}]
+      assert {:ok, view} = BrokerServer.scan_view(server, "events")
+      assert {:ok, %{expired: 1, moved: true}, 2} = ConsumeStreams.read_page(view, root, {0, 0}, 10, 1_000, nil)
+
+      # a search walks the same offsets, in either direction
+      assert {:ok, %{skips: forward}} = Broker.read_source(view, root, 0, 10, &ReplicationServer.read/4)
+      assert Enum.map(forward, & &1.cause) == [:expired, :ttl]
+      assert BrokerServer.delete_segment(server, {root, 3}) == :ok
+      assert {:ok, view} = BrokerServer.scan_view(server, "events")
+      assert ReadView.ttl_span(view, root) == nil
+    end
+
+    test "a search going back over a removed stretch says why it is gone", ctx do
+      {server, root} = segments(ctx, [{"a", nil}, {"b", "10"}, {"c", nil}, {"d", nil}])
+      advance(ctx, 60_010)
+      assert sweep(ctx, server) == [{root, 1}]
+      {:ok, view} = BrokerServer.scan_view(server, "events")
+      assert {:ok, page} = Broker.read_source_before(view, root, 2, 10, &ReplicationServer.read/4)
+      assert %{next: 1, skips: [%{cause: :ttl, from: 1, offsets: 1}]} = page
+    end
+
+    test "an idle range keeps the segment it ends with, and goes on from there", ctx do
+      # the only segment, sealed by nothing but its age
+      {server, root} = start(ctx)
+      {:ok, _} = BrokerServer.produce(server, "events", [record("a", [{@ttl, "10"}])])
+      BrokerServer.request_rolls(server, Metadata.segments_of_range(BrokerServer.metadata(server), root))
+      wait_until!(fn -> sealed(server, root) != [] end)
+      advance(ctx, 100_000)
+
+      for _ <- 1..2, do: assert(sweep(ctx, server) == [])
+      assert starts(server, root) == [0]
+      assert {:ok, [], {0, 1}, []} = BrokerServer.read_consume(server, root, :start, 10)
+
+      assert BrokerServer.produce(server, "events", [record("b")]) == {:ok, %{root => {1, 1}}}
+      assert sweep(ctx, server) == [{root, 0}]
+      assert {:ok, [%{value: "b"}], {0, 2}, [%{cause: :ttl}]} = BrokerServer.read_consume(server, root, :start, 10)
+    end
+
+    test "an ancestor emptied by TTL says so after a restart forgot where it ended", ctx do
+      {server, root} = segments(ctx, [{"a", "10"}, {"b", "10"}])
+      {:ok, left, _right} = BrokerServer.split_range(server, root)
+      advance(ctx, 60_010)
+      assert Enum.sort(sweep(ctx, server)) == [{root, 0}, {root, 1}]
+
+      :sys.replace_state(server, fn state -> update_in(state.broker.offsets, &Map.delete(&1, root)) end)
+
+      for {cursor, from} <- [{:start, 0}, {{0, 1}, 1}] do
+        assert {:ok, [], {1, 0}, [skip]} = BrokerServer.read_consume(server, left, cursor, 10)
+        assert %{cause: :ttl, from: ^from, source: :ancestor, source_range_id: ^root} = skip
+        assert skip.offsets == 2 - from
+      end
+
+      assert {:ok, [], {1, 0}, []} = BrokerServer.read_consume(server, left, {0, 2}, 10)
     end
   end
 

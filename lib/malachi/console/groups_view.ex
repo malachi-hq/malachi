@@ -118,6 +118,8 @@ defmodule Malachi.Console.GroupsView do
     # Once per range, outside the loop: after many splits every reader shares the same long ancestors.
     firsts = for {id, [_ | _] = all} <- segments, into: %{}, do: {id, all |> Enum.map(& &1.start_offset) |> Enum.min()}
 
+    ttl_spans = for range <- ranges, span = Metadata.ttl_span(range), into: %{}, do: {range.id, span}
+
     for range <- ranges, is_map_key(positions, range.id), into: %{} do
       marks = ConsumerMarks.marks(%{view | readers: [range]}, positions, :lineage)
       unread = ConsumerMarks.unread(view, marks)
@@ -127,25 +129,31 @@ defmodule Malachi.Console.GroupsView do
          records: Map.get(lag.records, range.id, :unknown),
          sealed_bytes: ConsumerMarks.total_bytes(unread),
          first_unread_at: Map.get(lag.times, range.id),
-         headroom: fates && (lost(range, marks, view.starts, firsts) || headroom(unread, fates))
+         headroom: fates && (lost(range, marks, view.starts, firsts, ttl_spans) || headroom(unread, fates))
        }}
     end
   end
 
   # Whether records the reader still needs of some source are gone: below the range's logical start, or below
-  # the first offset the range has left (`firsts`, without an entry for a range with no segment).
-  defp lost(range, marks, starts, firsts) do
+  # the first offset the range has left (`firsts`, without an entry for a range with no segment), unless they went
+  # because of their TTL (`ttl_spans`).
+  defp lost(range, marks, starts, firsts, ttl_spans) do
     Enum.find_value(RangeHistory.sources(range), fn source_id ->
       mark = Map.get(marks, source_id)
 
       cond do
         mark == nil -> nil
         mark < Map.get(starts, source_id, 0) -> %{state: :lost, reason: :purged}
+        ttl_covers?(Map.get(ttl_spans, source_id), mark, Map.get(firsts, source_id, 0)) -> nil
         mark < Map.get(firsts, source_id, 0) -> %{state: :lost, reason: :expired}
         true -> nil
       end
     end)
   end
+
+  # Messages removed after their TTL are not data the reader lost: it would not have been given them.
+  defp ttl_covers?({from, to}, mark, first), do: from <= mark and first <= to
+  defp ttl_covers?(nil, _mark, _first), do: false
 
   defp headroom(unread, fates) do
     met = for {_range_id, segments} <- unread, {segment, _bytes} <- segments, uniq: true, do: Map.get(fates, segment.id)

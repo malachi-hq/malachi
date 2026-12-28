@@ -129,7 +129,7 @@ defmodule Malachi.BacklogQuotaTCPTest do
       start_supervised!(
         {RetentionCoordinator,
          metadata_source: fn -> only(BrokerServer.metadata(ctx.broker), ctx.topic) end,
-         expire_segment: &Malachi.Application.expire_segment(&1, ctx.broker),
+         expire_segment: &Malachi.Application.expire_segment(&1, ctx.broker, &2),
          policy: %{},
          policies: &PolicyStore.fetch_all/0,
          clock: fn -> Agent.get(clock, & &1) end,

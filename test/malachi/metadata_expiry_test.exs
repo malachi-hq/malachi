@@ -160,6 +160,109 @@ defmodule Malachi.MetadataExpiryTest do
     end
   end
 
+  describe "removing a segment for its messages' TTL" do
+    # Topic "events" with one sealed segment of ten offsets per expiry, and an active one after them unless `:idle`.
+    defp sealed(expiries, tail \\ :active) do
+      {state, {:ok, root}} = Metadata.apply(Metadata.new(), {:create_topic, "events", 2})
+
+      state =
+        for {expiry, i} <- Enum.with_index(expiries), reduce: state do
+          state ->
+            state = apply!(state, Metadata.register_command(root, {root, i}, @set, i * 10, :record))
+            segment = Metadata.get_segment(state, {root, i})
+            apply!(state, Metadata.seal_command(segment, i * 10 + 10, sizes(expiry), 7))
+        end
+
+      next = length(expiries)
+      open = Metadata.register_command(root, {root, next}, @set, next * 10, :record)
+      {if(tail == :active, do: apply!(state, open), else: state), root}
+    end
+
+    defp apply!(state, command) do
+      {state, :ok} = Metadata.apply(state, command)
+      state
+    end
+
+    defp span(state, root), do: Metadata.ttl_span(state.ranges[root])
+
+    test "remembers the stretch, longer with each segment next to it, on either side" do
+      {state, root} = sealed([{:all, 1}, {:all, 2}, {:all, 3}, :none, {:all, 5}])
+      assert span(state, root) == nil
+
+      state = apply!(state, {:delete_segment, {root, 1}, :ttl})
+      assert Metadata.get_segment(state, {root, 1}) == nil
+      assert Enum.sort(Enum.map(Metadata.segments_of_range(state, root), & &1.start_offset)) == [0, 20, 30, 40, 50]
+      assert span(state, root) == {10, 20}
+      assert span(apply!(state, {:delete_segment, {root, 2}, :ttl}), root) == {10, 30}
+      assert span(apply!(state, {:delete_segment, {root, 0}, :ttl}), root) == {0, 20}
+
+      # one apart from it takes its place
+      assert span(apply!(state, {:delete_segment, {root, 4}, :ttl}), root) == {40, 50}
+    end
+
+    test "is forgotten once records past the stretch go for another reason, not for one below it" do
+      {state, root} = sealed([:none, {:all, 1}, :none])
+      state = apply!(state, {:delete_segment, {root, 1}, :ttl})
+      assert span(apply!(state, {:delete_segment, {root, 0}}), root) == {10, 20}
+
+      state = apply!(state, {:delete_segment, {root, 2}})
+      assert span(state, root) == nil
+      refute Map.has_key?(state.ranges[root], :ttl_span)
+    end
+
+    test "is refused, with the state unchanged, for a segment that is active, unknown or not all expiring" do
+      {state, root} = sealed([:none, :some])
+
+      for {seq, reason} <- [{0, :not_all_expire}, {1, :not_all_expire}, {2, :segment_active}, {9, :no_such_segment}],
+          do: assert({^state, {:error, ^reason}} = Metadata.apply(state, {:delete_segment, {root, seq}, :ttl}))
+    end
+
+    test "is refused for the segment an active range ends with, until another follows or the range retires" do
+      {idle, root} = sealed([{:all, 1}, {:all, 1}], :idle)
+      last = {:delete_segment, {root, 1}, :ttl}
+      assert {^idle, {:error, :last_segment}} = Metadata.apply(idle, last)
+
+      alone = apply!(idle, {:delete_segment, {root, 0}, :ttl})
+      assert {^alone, {:error, :last_segment}} = Metadata.apply(alone, last)
+
+      followed = apply!(alone, Metadata.register_command(root, {root, 2}, @set, 20, :record))
+      assert span(apply!(followed, last), root) == {0, 20}
+
+      {split, {:ok, _left, _right}} = Metadata.apply(alone, {:split_range, root})
+      assert span(apply!(split, last), root) == {0, 20}
+    end
+
+    test "is refused under a legal hold, and while the topic is moving" do
+      {state, root} = sealed([{:all, 1}])
+      command = {:delete_segment, {root, 0}, :ttl}
+
+      {held, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "case 1", actor: "ana"}}, 1)
+      assert {^held, {:error, :legal_hold}} = Metadata.apply(held, command)
+
+      moving = apply!(state, {:begin_migration, "events"})
+      assert {^moving, {:error, :migrating}} = Metadata.apply(moving, command)
+    end
+
+    test "is refused below 21, and names its topic" do
+      {state, root} = sealed([{:all, 1}])
+      command = {:delete_segment, {root, 0}, :ttl}
+      assert {^state, refusal} = MetadataMachine.apply(%{index: 1, machine_version: 20}, command, state)
+      assert MachineVersion.refusal?(refusal)
+      assert {_state, :ok} = MetadataMachine.apply(%{index: 1, machine_version: 21}, command, state)
+      assert Metadata.routed_range_topics(command) == ["events"]
+      assert Metadata.command_target_topic(command) == "events"
+    end
+
+    test "goes with the topic to another vnode, whose members must know it" do
+      {state, root} = sealed([{:all, 1}])
+      state = apply!(state, {:delete_segment, {root, 0}, :ttl})
+      {_without, export} = Metadata.extract_topic(state, "events")
+      assert export.export_format == 21
+      {moved, :ok} = Metadata.apply(Metadata.new(), {:insert_topic, export})
+      assert span(moved, root) == {0, 10}
+    end
+  end
+
   test "every seal shape names its segment and its topic" do
     {_state, segment} = active()
     seal = Metadata.seal_command(segment, 110, sizes(:none), 7)

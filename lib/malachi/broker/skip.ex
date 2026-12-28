@@ -1,7 +1,7 @@
 defmodule Malachi.Broker.Skip do
   @moduledoc """
   One stretch of a range's history that a consume read moved a consumer past because it was no longer
-  served: expired by retention, removed by an operator, purged below the range's logical start, or lost with the
+  served: expired by retention, past its messages' TTL, removed by an operator, purged below the range's logical start, or lost with the
   damaged frames a segment's seal declared. `Malachi.Broker.read_consume/5` returns one
   per stretch it stepped over, so the layers above can tell an operator which reader lost data.
 
@@ -23,7 +23,9 @@ defmodule Malachi.Broker.Skip do
       position: below the start the purge is the cause even where retention had already deleted the
       segments, and a purged stretch stays `:purged` after retention reclaims its segments. `:lost` for a
       stretch the segment's seal declared lost (`Malachi.Metadata.lost/1`): the frames that held it rotted on
-      the only copy, and the records on both sides of it are served.
+      the only copy, and the records on both sides of it are served. `:ttl` for offsets retention removed because
+      every message in them was past its TTL (`Malachi.Metadata.ttl_span/1`): the reader would not have been given
+      them, so it lost nothing.
     * `bound` - `:exact`, or `:upper_bound` for a lost stretch whose size the seal only bounded (the damage
       ran to the end of the file, so its size is counted from the bytes it took).
 
@@ -48,7 +50,7 @@ defmodule Malachi.Broker.Skip do
         }
 
   @typedoc "Why the stretch was no longer served."
-  @type cause :: :expired | :purged | :lost
+  @type cause :: :expired | :purged | :lost | :ttl
 
   @typedoc "How far `offsets` can be trusted as a count of what this reader missed."
   @type span :: :exact | :upper_bound | :unknown

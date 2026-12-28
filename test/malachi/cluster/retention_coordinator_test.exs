@@ -26,7 +26,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
     defaults = [
       metadata_source: fn -> with_sealed([{"old", 0, 100, 1_000}, {"new", 1, 100, 9_500}]) end,
-      expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end,
+      expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end,
       policy: %{max_age_ms: 5_000},
       policies: fn -> {:ok, %{}} end,
       clock: fn -> 10_000 end,
@@ -47,7 +47,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
   test "expire_segment receives the segment's full metadata (for its replica set)" do
     test_pid = self()
-    server = start(expire_segment: fn segment -> send(test_pid, {:expired, segment}) end)
+    server = start(expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment}) end)
 
     RetentionCoordinator.run_now(server)
     assert_receive {:expired, %{id: "old", replica_set: [:b1], state: :sealed}}
@@ -55,7 +55,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
   test "a sweep runs on the tick" do
     test_pid = self()
-    _server = start(expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end, interval: 20)
+    _server = start(expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end, interval: 20)
 
     # no synchronous run_now: the scheduled tick drives it
     assert_receive {:expired, "old"}, 1_000
@@ -66,7 +66,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
     _server =
       start(
-        expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end,
+        expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end,
         interval: 20,
         leader?: fn -> false end
       )
@@ -177,7 +177,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       RetentionCoordinator.start_link(
         metadata_source: fn -> BrokerServer.metadata(broker) end,
         # the real expire function, pointed at this test's broker
-        expire_segment: &Malachi.Application.expire_segment(&1, broker),
+        expire_segment: &Malachi.Application.expire_segment(&1, broker, &2),
         policy: %{max_age_ms: 5_000},
         clock: fn -> System.system_time(:millisecond) + 60_000 end,
         interval: 60_000
@@ -214,7 +214,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       {:ok, coordinator} =
         RetentionCoordinator.start_link(
           metadata_source: metadata_source,
-          expire_segment: &Malachi.Application.expire_segment(&1, broker),
+          expire_segment: &Malachi.Application.expire_segment(&1, broker, &2),
           policy: %{max_age_ms: 0},
           clock: fn -> System.system_time(:millisecond) + 60_000 end,
           interval: 60_000
@@ -437,7 +437,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       retention = %{max_age_ms: 0, max_pin_age_ms: 1_000, max_pin_bytes: 1_000}
       policies = fn -> {:ok, %{"p" => %{consumer_groups: [ctx.group], retention: retention}}} end
 
-      expire = fn segment ->
+      expire = fn segment, _cause ->
         if segment.id in Agent.get(ctx.world, & &1.refused), do: {:error, :migrating}, else: :ok
       end
 
@@ -467,7 +467,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       end
 
       group = ctx.group
-      server = start(Keyword.merge(ctx.opts, policies: policies, expire_segment: fn _segment -> :ok end))
+      server = start(Keyword.merge(ctx.opts, policies: policies, expire_segment: fn _segment, _cause -> :ok end))
       pinned = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pinned, &(&1.topic == topic)) end
       overrides = fn -> Enum.filter(Malachi.Metrics.retention_snapshot().pin_overrides, &(&1.topic == topic)) end
 
@@ -535,7 +535,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
 
       start(
         metadata_source: fn -> metadata end,
-        expire_segment: fn segment ->
+        expire_segment: fn segment, _cause ->
           Process.put(:retention_test_topic, topic)
           expire_segment.(segment)
         end

@@ -14,7 +14,7 @@ defmodule Malachi.RecordScan.Lookup do
   otherwise hand back the next record under the cursor of the one asked for:
 
     * `{:error, {:gone, cause}}`, the record can no longer be read (`cause` as the skip that covered it
-      says: `:expired`, `:purged` or `:lost`);
+      says: `:expired`, `:purged`, `:lost` or `:ttl`);
     * `{:error, :not_found}`, no record was ever written at the offset: it is at or past the end, or an
       offset a failed produce burned.
   """

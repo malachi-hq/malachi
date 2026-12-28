@@ -1412,7 +1412,7 @@ defmodule Malachi.Application do
   def retention_opts(metadata_source, leader?) do
     [
       metadata_source: metadata_source,
-      expire_segment: &expire_segment/1,
+      expire_segment: &expire_segment(&1, Malachi.LogBroker, &2),
       roll_segments: &BrokerServer.request_rolls(Malachi.LogBroker, &1),
       policy: retention_policy(),
       unresolved_policy_max_age_ms: Application.get_env(:malachi, :retention_unresolved_policy_max_age_ms),
@@ -1459,8 +1459,8 @@ defmodule Malachi.Application do
   # The retention coordinator's delete seam: `Malachi.Retention.Expirer.expire/3` against this node's
   # broker. Public (and documented false) only so it can be tested directly. The rule about WHEN the
   # stored bytes may go lives there, next to the reasoning for it.
-  @spec expire_segment(Metadata.segment_meta(), GenServer.server()) :: term()
-  def expire_segment(segment, broker \\ Malachi.LogBroker), do: Expirer.expire(segment, broker)
+  @spec expire_segment(Metadata.segment_meta(), GenServer.server(), Malachi.Cluster.Retention.cause()) :: term()
+  def expire_segment(segment, broker, cause \\ :retention), do: Expirer.expire(segment, broker, cause: cause)
 
   @doc """
   The configured retention policy: `:max_age_ms` / `:max_bytes` (`nil` = that rule is off) and
@@ -2153,7 +2153,7 @@ defmodule Malachi.Application do
   end
 
   # A single vnode's retention coordinator: reads only that vnode's Metadata and acts only while this
-  # node leads its ra group (defense-in-depth on top of the manager). Reuses expire_segment/1 (routed).
+  # node leads its ra group (defense-in-depth on top of the manager). Reuses expire_segment/3 (routed).
   defp retention_vnode_child(vnode_id) do
     opts = retention_opts(vnode_metadata_source!(vnode_id), vnode_leader_gate(vnode_id))
     %{id: Malachi.LogRetention, start: {RetentionCoordinator, :start_link, [opts]}}

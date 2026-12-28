@@ -481,8 +481,9 @@ defmodule Malachi.BrokerServer do
   def active_range_ids(server, topic), do: GenServer.call(server, {:active_range_ids, topic})
 
   @doc "Removes a sealed segment from the control plane (retention); returns the control-plane reply."
-  @spec delete_segment(GenServer.server(), Malachi.Metadata.segment_id()) :: term()
-  def delete_segment(server, segment_id), do: GenServer.call(server, {:delete_segment, segment_id})
+  @spec delete_segment(GenServer.server(), Malachi.Metadata.segment_id(), Malachi.Cluster.Retention.cause()) :: term()
+  def delete_segment(server, segment_id, cause \\ :retention),
+    do: GenServer.call(server, {:delete_segment, segment_id, cause})
 
   @doc "The current control-plane metadata (e.g. for a healing coordinator to inspect)."
   @spec metadata(GenServer.server()) :: Malachi.Metadata.t()
@@ -1032,8 +1033,8 @@ defmodule Malachi.BrokerServer do
     {:reply, reply, sweep_streams(%{state | broker: broker})}
   end
 
-  def handle_call({:delete_segment, segment_id}, _from, state) do
-    {broker, reply} = Broker.delete_segment(state.broker, segment_id)
+  def handle_call({:delete_segment, segment_id, cause}, _from, state) do
+    {broker, reply} = Broker.delete_segment(state.broker, segment_id, cause)
     {:reply, reply, %{state | broker: broker}}
   end
 

@@ -43,6 +43,7 @@ defmodule Malachi.Broker do
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
+  alias Malachi.Cluster.Retention
   alias Malachi.I18n
   alias Malachi.Keyspace
   alias Malachi.Log.Expiry
@@ -1775,12 +1776,17 @@ defmodule Malachi.Broker do
   @doc """
   Removes a sealed `segment_id` from the control plane (retention), through the control plane
   (Raft-backed when configured). Returns `{broker, reply}` (`:ok`, or a `Metadata` error such as
-  `:segment_active`/`:no_such_segment`).
+  `:segment_active`/`:no_such_segment`). `cause` is `:ttl` for one removed because its messages are all past their
+  TTL, which the control plane remembers so that no reader is told it lost them.
   """
-  @spec delete_segment(t(), Metadata.segment_id()) :: {t(), term()}
-  def delete_segment(%__MODULE__{} = broker, segment_id) do
-    apply_metadata(broker, {:delete_segment, segment_id})
-  end
+  @spec delete_segment(t(), Metadata.segment_id(), Retention.cause()) :: {t(), term()}
+  def delete_segment(broker, segment_id, cause \\ :retention)
+
+  def delete_segment(%__MODULE__{} = broker, segment_id, :retention),
+    do: apply_metadata(broker, {:delete_segment, segment_id})
+
+  def delete_segment(%__MODULE__{} = broker, segment_id, :ttl),
+    do: apply_metadata(broker, {:delete_segment, segment_id, :ttl})
 
   @doc "A consumer group's committed offsets for `topic` (empty if it never committed)."
   @spec committed_offsets(t(), Metadata.group(), Metadata.topic_name()) :: Metadata.offsets()
@@ -2168,7 +2174,7 @@ defmodule Malachi.Broker do
     with {:ok, range} <- source_range(view, range_id) do
       page = %{range_id: range_id, origin: :cursor}
       stored = clamp_to_stored(view, range_id, offset)
-      logical = ReadView.logical_start(view, range_id)
+      gone = gone(view, range_id)
       range_end = source_end(view, range_id, range)
 
       case locate_source(view, range_id, stored) do
@@ -2177,7 +2183,7 @@ defmodule Malachi.Broker do
         {:lost, past, bound} ->
           skips =
             []
-            |> add_step_skips(page, range_id, :self, offset, stored, logical)
+            |> add_step_skips(page, range_id, :self, offset, stored, gone)
             |> add_skip(page, range_id, :self, stored, past - stored, :lost, bound)
             |> Enum.reverse()
 
@@ -2185,14 +2191,14 @@ defmodule Malachi.Broker do
 
         {:ok, segment} ->
           start = max(stored, segment.start_offset)
-          skips = [] |> add_step_skips(page, range_id, :self, offset, start, logical) |> Enum.reverse()
+          skips = [] |> add_step_skips(page, range_id, :self, offset, start, gone) |> Enum.reverse()
           read_source_segment(view, range, segment, start, max_records, read_fun, range_end, skips)
 
         :eof ->
           # Nothing at or past the floor: the range is read to its end. A retired range whose tail is gone
           # owed what lies between the floor and its end, as a consume read reports it.
           to = if range.state == :active, do: stored, else: max(stored, range_end)
-          skips = [] |> add_step_skips(page, range_id, :self, offset, to, logical) |> Enum.reverse()
+          skips = [] |> add_step_skips(page, range_id, :self, offset, to, gone) |> Enum.reverse()
           {:ok, %{records: [], next: to, skips: skips, status: source_status(range, to, range_end)}}
       end
     end
@@ -2284,7 +2290,8 @@ defmodule Malachi.Broker do
       |> Enum.max()
 
     to = max(below, floor)
-    skips = add_skip([], %{range_id: range.id, origin: :cursor}, range.id, :self, to, top - to, :expired)
+    page = %{range_id: range.id, origin: :cursor}
+    skips = add_gone_skips([], page, range.id, :self, to, top, Metadata.ttl_span(range))
     {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
   end
 
@@ -3280,7 +3287,7 @@ defmodule Malachi.Broker do
       source: if(index == last_index, do: :self, else: :ancestor),
       offset: offset,
       stored: stored,
-      logical: ReadView.logical_start(page.view, source_range_id)
+      gone: gone(page.view, source_range_id)
     }
 
     case declared_lost(page.view, source_range_id, stored) do
@@ -3309,7 +3316,7 @@ defmodule Malachi.Broker do
 
   # The skips of the reader moved from where it asked to read (`at.offset`) to `to`.
   defp stepped(read, page, at, to),
-    do: %{read | skips: add_step_skips(read.skips, page, at.id, at.source, at.offset, to, at.logical)}
+    do: %{read | skips: add_step_skips(read.skips, page, at.id, at.source, at.offset, to, at.gone)}
 
   defp consume_stored(page, at, read) do
     case locate_segment(page.view, at.id, at.stored) do
@@ -3415,19 +3422,39 @@ defmodule Malachi.Broker do
   defp consume_drained(page, %{source: :self, stored: stored} = at, read),
     do: read |> stepped(page, at, stored) |> consumed({at.index, stored}, false)
 
-  # The skips for a reader moved from `from` to `to`, split at the source's logical start `logical`: what
-  # lies below the start is `:purged`, what lies at or above it is `:expired` (data retention or an
-  # operator removed, or a hole). The rule is by position, not by which floor moved the reader: below the
+  # What tells why offsets of `range_id` are no longer served: where its operator purged it to, and the stretch
+  # retention removed because every message in it was past its TTL.
+  defp gone(view, range_id),
+    do: %{logical: ReadView.logical_start(view, range_id), ttl_span: ReadView.ttl_span(view, range_id)}
+
+  # The skips for a reader moved from `from` to `to`, split at the source's logical start: what
+  # lies below the start is `:purged`, what lies at or above it is `:ttl` or `:expired`
+  # (`add_gone_skips/7`). The rule is by position, not by which floor moved the reader: below the
   # start the purge is the cause reported even where retention had already deleted the segments, since
   # the operator purged past them anyway, and a purged stretch stays `:purged` after retention reclaims
-  # its segments and the stored floor rises to meet the start. With no purge (`logical` 0) the whole step
-  # is one expired skip, as it always was.
-  defp add_step_skips(skips, page, source_range_id, source, from, to, logical) do
+  # its segments and the stored floor rises to meet the start. With no purge (a start of 0) and no TTL the
+  # whole step is one expired skip, as it always was.
+  defp add_step_skips(skips, page, source_range_id, source, from, to, %{logical: logical, ttl_span: ttl_span}) do
     purged_to = min(max(from, logical), to)
 
     skips
     |> add_skip(page, source_range_id, source, from, purged_to - from, :purged)
-    |> add_skip(page, source_range_id, source, purged_to, to - purged_to, :expired)
+    |> add_gone_skips(page, source_range_id, source, purged_to, to, ttl_span)
+  end
+
+  # The skips over offsets nothing stores any more: `:ttl` inside the stretch removed for its messages' TTL, and
+  # `:expired` around it (data retention or an operator removed, or a hole).
+  defp add_gone_skips(skips, page, source_range_id, source, from, to, nil),
+    do: add_skip(skips, page, source_range_id, source, from, to - from, :expired)
+
+  defp add_gone_skips(skips, page, source_range_id, source, from, to, {ttl_from, ttl_to}) do
+    ttl_from = ttl_from |> max(from) |> min(to)
+    ttl_to = ttl_to |> max(ttl_from) |> min(to)
+
+    skips
+    |> add_skip(page, source_range_id, source, from, ttl_from - from, :expired)
+    |> add_skip(page, source_range_id, source, ttl_from, ttl_to - ttl_from, :ttl)
+    |> add_skip(page, source_range_id, source, ttl_to, to - ttl_to, :expired)
   end
 
   defp add_skip(skips, page, source_range_id, source, from, offsets, cause, bound \\ :exact)
@@ -3468,7 +3495,9 @@ defmodule Malachi.Broker do
   # The ancestor's end is this frontend's `offsets` entry. After a restart it is seeded from the stored
   # segments, so an ancestor with none left has no entry: a reader that held a position inside it may
   # have lost what was past that position, and `:unknown` says so. A reader starting from offset 0 held
-  # no position, and an ancestor that never held a record looks exactly the same, so that is 0.
+  # no position, and an ancestor that never held a record looks exactly the same, so that is 0. An ancestor whose
+  # last segments went for their messages' TTL still says where it ended: nothing else was removed past that stretch,
+  # or the control plane would have forgotten it.
   defp unread_remainder(view, range_id, offset) do
     segments = ReadView.segments(view, range_id)
 
@@ -3479,8 +3508,12 @@ defmodule Malachi.Broker do
         stored_end = segments |> Enum.map(&sealed_end/1) |> Enum.max(fn -> 0 end)
         max(0, range_end - max(offset, stored_end))
 
-      :error when segments == [] and offset > 0 ->
-        :unknown
+      :error when segments == [] ->
+        case ReadView.ttl_span(view, range_id) do
+          {_from, range_end} -> max(0, range_end - offset)
+          nil when offset > 0 -> :unknown
+          nil -> 0
+        end
 
       :error ->
         0

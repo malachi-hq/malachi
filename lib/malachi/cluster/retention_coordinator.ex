@@ -5,8 +5,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   in-process and wired to the real broker/replication later without change:
 
     * `:metadata_source` - `(-> Malachi.Metadata.t())`, the current control-plane metadata;
-    * `:expire_segment` - `(Malachi.Metadata.segment_meta() -> :ok | {:error, term()})`, removes one
-      expired segment from the control plane **and** deletes its stored data on the replicas, and
+    * `:expire_segment` - `(Malachi.Metadata.segment_meta(), Malachi.Cluster.Retention.cause() ->
+      :ok | {:error, term()})`, removes one expired segment from the control plane **and** deletes its stored data on the replicas, and
       answers what the control plane answered (labeled by `Malachi.Cluster.Retention.reply_label/1`);
     * `:policy` - a `Malachi.Cluster.Retention.policy()` (`:max_age_ms` / `:max_bytes`; `nil` = off); a
       record count comes only from a topic's policy, never from here;
@@ -172,7 +172,12 @@ defmodule Malachi.Cluster.RetentionCoordinator do
 
     for topic <- Retention.unresolved_policies(metadata, policies), do: Telemetry.retention_unresolved_policy(topic)
 
-    replies = for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: {id, expire(state, segment)}
+    ttl = MapSet.new(plan.ttl)
+    cause = fn id -> if id in ttl, do: :ttl, else: :retention end
+
+    replies =
+      for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: {id, expire(state, segment, cause.(id))}
+
     labels = Enum.map(replies, &elem(&1, 1))
 
     overridden = deleted(plan.overridden, replies)
@@ -232,8 +237,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   defp cap_field(:age), do: "retention.max_pin_age_ms"
   defp cap_field(:bytes), do: "retention.max_pin_bytes"
 
-  defp expire(state, segment) do
-    label = segment |> state.expire_segment.() |> Retention.reply_label()
+  defp expire(state, segment, cause) do
+    label = segment |> state.expire_segment.(cause) |> Retention.reply_label()
     Telemetry.retention_expire(elem(segment.range_id, 0), segment.id, segment.byte_size || 0, label)
     label
   end

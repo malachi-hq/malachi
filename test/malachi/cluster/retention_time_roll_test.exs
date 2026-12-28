@@ -34,7 +34,7 @@ defmodule Malachi.Cluster.RetentionTimeRollTest do
     {:ok, coordinator} =
       RetentionCoordinator.start_link(
         metadata_source: fn -> BrokerServer.metadata(name) end,
-        expire_segment: &Malachi.Application.expire_segment(&1, name),
+        expire_segment: &Malachi.Application.expire_segment(&1, name, &2),
         roll_segments: &BrokerServer.request_rolls(name, &1),
         policy: %{max_age_ms: @hour, segment_max_age_ms: @minute},
         policies: fn -> {:ok, Map.get(context, :policies, %{})} end,
