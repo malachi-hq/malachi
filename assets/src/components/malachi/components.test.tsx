@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
@@ -11,6 +11,7 @@ import { Answer, LinesSkeleton } from "./answer";
 import { CopyButton, CursorChip } from "./cursor-chip";
 import { type Column, compareCells, DataTable, filterRows, ListPanel } from "./data-table";
 import { InertButton } from "./inert-button";
+import { LineChart } from "./line-chart";
 import { CoverageNotice, EmptyState } from "./notices";
 import { Page, setPageCount, usePage } from "./page";
 import { Facts, MetricStrip, Panel } from "./panel";
@@ -406,5 +407,58 @@ describe("parts", () => {
     expect(screen.getByText("Topics > orders")).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("orders · Topics");
     expect(document.title).toContain("orders · Topics");
+  });
+});
+
+describe("lines over time", () => {
+  test("the moment under the pointer says every series, and what nobody measured", async () => {
+    // jsdom lays nothing out, and a chart of no size is not drawn
+    const box = { x: 0, y: 0, left: 0, top: 0, right: 600, bottom: 200, width: 600, height: 200, toJSON: () => ({}) };
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(box);
+    const size = { inlineSize: 600, blockSize: 200 };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly told: ResizeObserverCallback) {}
+        observe(target: Element) {
+          const entry = { target, contentRect: box, contentBoxSize: [size], borderBoxSize: [size] };
+          this.told([entry as unknown as ResizeObserverEntry], this as unknown as ResizeObserver);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    for (const name of ["clientWidth", "offsetWidth"] as const) {
+      vi.spyOn(HTMLElement.prototype, name, "get").mockReturnValue(600);
+    }
+    for (const name of ["clientHeight", "offsetHeight"] as const) {
+      vi.spyOn(HTMLElement.prototype, name, "get").mockReturnValue(200);
+    }
+    const at = Date.UTC(2026, 11, 28, 12);
+    show(
+      <LineChart
+        label="Throughput"
+        unit="records/s"
+        series={[
+          { id: "a", label: "Produced", color: "red" },
+          { id: "b", label: "Consumed", color: "blue", dash: "4 2" },
+        ]}
+        points={[
+          { at, a: 1200, b: 10 },
+          { at: at + 1000, a: 1300.4, b: null },
+        ]}
+      />,
+    );
+    const figure = screen.getByRole("figure", { name: "Throughput" });
+    expect(figure).toHaveTextContent("Produced1,300 records/sConsumed10 records/s");
+    const chart = await waitFor(() => {
+      const drawn = figure.querySelector(".recharts-wrapper");
+      if (!drawn) throw new Error("the chart is not drawn");
+      return drawn;
+    });
+    fireEvent.mouseMove(chart, { clientX: 580, clientY: 100 });
+    await waitFor(() => expect(figure).toHaveTextContent("12:00:01Produced: 1,300 records/sConsumed: not measured"));
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 });

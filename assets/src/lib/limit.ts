@@ -3,8 +3,10 @@ export function limiter(most: number) {
   let running = 0;
   const waiting: (() => void)[] = [];
   const release = () => {
-    running -= 1;
-    waiting.shift()?.();
+    const next = waiting.shift();
+    // the place is handed over, so nobody who comes in between can take it as well
+    if (next) next();
+    else running -= 1;
   };
   return async function run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (running >= most) {
@@ -17,8 +19,9 @@ export function limiter(most: number) {
           reject(signal.reason);
         });
       });
+    } else {
+      running += 1;
     }
-    running += 1;
     try {
       return await task();
     } finally {

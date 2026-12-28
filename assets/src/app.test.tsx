@@ -122,6 +122,39 @@ describe("the shell", () => {
     expect(localStorage.getItem("malachi.console.preferences")).toContain('"sidebar":"collapsed"');
   });
 
+  test("the bar reads again, opens the search and changes the theme", async () => {
+    let asked = 0;
+    server.use(
+      http.get("*/api/v1/me", () => {
+        asked += 1;
+        return HttpResponse.json(account());
+      }),
+    );
+    const { router } = open("/signals");
+    await userEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(asked).toBe(2));
+
+    await userEvent.click(screen.getByRole("button", { name: "Dark" }));
+    expect(screen.getByRole("button", { name: "Dark" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByRole("button", { name: /^Search/ }));
+    await userEvent.type(await screen.findByPlaceholderText(/Go to a section/), "settings{Enter}");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/settings"));
+  });
+
+  test("the account's menu leads to the settings", async () => {
+    const { router } = open("/signals");
+    await userEvent.click(await screen.findByRole("button", { name: "Account of ana" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/settings"));
+  });
+
+  test("the first stop of the keyboard skips to the content", async () => {
+    open("/settings");
+    await screen.findByRole("heading", { name: "Appearance" });
+    await userEvent.tab();
+    expect(document.activeElement).toHaveTextContent("Skip to");
+  });
+
   test("the language changes on the spot", async () => {
     open("/settings");
     await userEvent.click(await screen.findByRole("button", { name: "Language" }));

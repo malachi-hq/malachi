@@ -648,6 +648,14 @@ describe("Access", () => {
     expect(await table("Lockouts")).toHaveTextContent("15 min");
   });
 
+  test("a revocation or a lift is there to see, with what it takes", async () => {
+    open("/access?tab=sessions");
+    const sessions = await table("Sessions");
+    for (const button of within(sessions).getAllByRole("button", { name: /Revoke/ })) {
+      expect(button).toHaveAttribute("aria-disabled", "true");
+    }
+  });
+
   test("a role that does not reach it is refused before anything is asked", async () => {
     const asked = vi.fn();
     server.use(answers("/api/v1/me", viewer), http.get("*/api/v1/users", asked));
@@ -660,5 +668,42 @@ describe("Access", () => {
     server.use(answers("/api/v1/me", account({ role: null, capabilities: [] })));
     open("/topics");
     expect(await screen.findByText("This account cannot read the cluster")).toBeInTheDocument();
+  });
+});
+
+describe("the lists", () => {
+  const lists = [
+    ["/topics", "Topics"],
+    ["/topics?tab=policies", "Policies"],
+    ["/ranges?topic=orders", "Range lineage"],
+    ["/segments?topic=orders", "Segments"],
+    ["/consumers", "Consumers"],
+    ["/cluster", "Nodes"],
+    ["/cluster?tab=machines", "State machines"],
+    ["/cluster?tab=compatibility", "Feature flags"],
+    ["/cluster?tab=ring", "Vnodes"],
+    ["/cluster?tab=producers", "Producers"],
+    ["/signals", "Signals"],
+    ["/access", "Users"],
+    ["/access?tab=grants", "Grants"],
+    ["/access?tab=sessions", "Sessions"],
+    ["/access?tab=lockouts", "Lockouts"],
+  ] as const;
+
+  test.each(lists)("%s sorts by every column that has values, and filters by text", async (address, name) => {
+    open(address);
+    const list = await table(name);
+    const rows = within(list).getAllByRole("row").length;
+    for (const header of within(list).queryAllByRole("columnheader")) {
+      const sort = within(header).queryByRole("button");
+      if (!sort) continue;
+      await userEvent.click(sort);
+      expect(header).toHaveAttribute("aria-sort", expect.stringMatching(/ascending|descending/));
+      expect(within(list).getAllByRole("row")).toHaveLength(rows);
+    }
+    const filter = screen.queryByRole("searchbox") ?? screen.getByPlaceholderText("Filter");
+    await userEvent.type(filter, "no row says this");
+    expect(await screen.findByRole("button", { name: /Clear/ })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name })).not.toBeInTheDocument();
   });
 });
