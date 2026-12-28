@@ -38,7 +38,7 @@ defmodule Malachi.Test.SamplerHelper do
   """
   @spec seed_failed!(Enumerable.t()) :: :ok
   def seed_failed!(failed) do
-    {:ok, %{sampled_at: basis}} = Sampler.fetch(:metadata, fn -> {:error, :not_seeded} end, interval_ms: 600_000)
+    {:ok, %{version: basis}} = Sampler.fetch(:metadata, fn -> {:error, :not_seeded} end, interval_ms: 600_000)
     seed!(:failed, {MapSet.new(failed), basis})
   end
 end

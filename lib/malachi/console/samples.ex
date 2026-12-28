@@ -17,6 +17,7 @@ defmodule Malachi.Console.Samples do
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
+  alias Malachi.Console.MetadataMirror
   alias Malachi.Console.Sampler
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.GroupCoordinator
@@ -46,13 +47,62 @@ defmodule Malachi.Console.Samples do
 
   @doc """
   The broker's merged metadata on this node (`Malachi.BrokerServer.metadata/1`): every topic, range and
-  segment, as this node's cache of the control plane holds it.
+  segment, as this node's cache of the control plane holds it. The broker is asked only for what changed
+  (`Malachi.Console.MetadataMirror`).
+
+  Every caller gets a copy of all of it, so a request that needs less asks for less: `topics/0`, `structure/0` or
+  `topic_segments/1`, each worked out from it once for however many ask, and again only when it changed.
   """
   @spec metadata() :: result()
-  def metadata do
-    if Process.whereis(Malachi.LogBroker),
-      do: Sampler.fetch(:metadata, fn -> {:ok, BrokerServer.metadata(Malachi.LogBroker)} end, @sample_opts),
-      else: :none
+  def metadata, do: with_broker(fn -> Sampler.fetch(:metadata, &read_metadata/1, @sample_opts) end)
+
+  # How old the metadata sample is and which one it is, without a copy of it.
+  defp metadata_head, do: with_broker(fn -> Sampler.head(:metadata, &read_metadata/1, @sample_opts) end)
+
+  defp read_metadata(known), do: MetadataMirror.read(known, @read_timeout_ms)
+
+  defp with_broker(sample), do: if(Process.whereis(Malachi.LogBroker), do: sample.(), else: :none)
+
+  @doc "Every topic's summary (`Malachi.Console.TopicsView.topics/1`)."
+  @spec topics() :: result()
+  def topics, do: derived(:topics, &TopicsView.topics/1, [])
+
+  @doc "The metadata without its segments: topics, ranges, and what the consumer groups committed."
+  @spec structure() :: result()
+  def structure, do: derived(:structure, &%{&1 | segments: %{}, range_segments: %{}}, [])
+
+  @doc "The metadata with the ranges and segments of `topic` alone."
+  @spec topic_segments(Metadata.topic_name()) :: result()
+  def topic_segments(topic), do: derived({:topic_segments, topic}, &only_topic(&1, topic), expire_ms: 60_000)
+
+  defp only_topic(metadata, topic) do
+    ranges = Metadata.ranges_of_topic(metadata, topic)
+    ids = Enum.map(ranges, & &1.id)
+    segments = Enum.flat_map(ids, &Metadata.segments_of_range(metadata, &1))
+
+    %Metadata{
+      topics: Map.take(metadata.topics, [topic]),
+      ranges: Map.new(ranges, &{&1.id, &1}),
+      segments: Map.new(segments, &{&1.id, &1}),
+      topic_ranges: Map.take(metadata.topic_ranges, [topic]),
+      range_segments: Map.take(metadata.range_segments, ids)
+    }
+  end
+
+  # What `work_out` makes of the metadata, kept until the metadata is another. It is as old as the metadata it was made
+  # from, which is the sample's own age when that is the one of now.
+  defp derived(key, work_out, opts) do
+    with {:ok, %{version: version, sampled_at: at, stale: stale}} <- metadata_head() do
+      read = fn _known ->
+        with {:ok, %{value: metadata, version: version}} <- metadata(), do: {:ok, work_out.(metadata), version}
+      end
+
+      case Sampler.fetch({:derived, key}, read, [version: version] ++ opts ++ @sample_opts) do
+        {:ok, %{version: ^version} = sample} -> {:ok, %{sample | sampled_at: at, stale: stale}}
+        {:ok, sample} -> {:ok, %{sample | stale: sample.stale or stale}}
+        unavailable -> unavailable
+      end
+    end
   end
 
   @doc """
@@ -208,7 +258,7 @@ defmodule Malachi.Console.Samples do
   """
   @spec domain_violations() :: result()
   def domain_violations do
-    with {:ok, %{stale: stale}} <- metadata() do
+    with {:ok, %{stale: stale}} <- metadata_head() do
       :domain_violations
       |> Sampler.fetch(&read_domain_violations/0, @sample_opts)
       |> stale_with(stale)
@@ -241,7 +291,7 @@ defmodule Malachi.Console.Samples do
   """
   @spec under_replicated([node()], pos_integer()) :: result()
   def under_replicated(alive, replication_factor) do
-    with {:ok, %{stale: stale}} <- metadata() do
+    with {:ok, %{stale: stale}} <- metadata_head() do
       read = fn -> over_metadata(&{TopicsView.under_replicated(&1, alive, replication_factor), alive}) end
 
       case Sampler.fetch(:under_replicated, read, signals_opts(current?: fn {_segments, of} -> of == alive end)) do
@@ -291,10 +341,12 @@ defmodule Malachi.Console.Samples do
   """
   @spec failed() :: result()
   def failed do
-    case metadata() do
-      {:ok, %{value: %Metadata{} = metadata, sampled_at: basis, stale: metadata_stale}} ->
+    case metadata_head() do
+      {:ok, %{version: basis, stale: metadata_stale}} ->
         read = fn ->
-          with {:ok, failed} <- read_failed(metadata), do: {:ok, {failed, basis}}
+          with {:ok, %{value: %Metadata{} = metadata, version: built_from}} <- metadata(),
+               {:ok, failed} <- read_failed(metadata),
+               do: {:ok, {failed, built_from}}
         end
 
         current? = fn {_failed, built_from} -> built_from == basis end

@@ -160,14 +160,14 @@ defmodule Malachi.Console.StreamHub do
   # samples. Public so a test can build one the same way.
   @spec read_overview() :: {:ok, map()} | {:error, term()}
   def read_overview do
-    case Samples.metadata() do
+    case Samples.topics() do
       {:error, :unavailable} ->
         {:error, :metadata_unavailable}
 
       sampled ->
         topics =
           case sampled do
-            {:ok, %{value: metadata}} -> TopicsView.topics(metadata)
+            {:ok, %{value: topics}} -> topics
             :none -> []
           end
 

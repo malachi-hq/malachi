@@ -250,4 +250,11 @@ defmodule Malachi.Console.ApiTopicsTest do
       assert %{status: 403} = get(path, wire_only)
     end
   end
+
+  test "the name of a topic nobody created leaves no sample behind", %{token: token} do
+    for listing <- ["segments", "ranges"],
+        do: assert(%{status: 404} = get("/api/v1/topics/never-created/#{listing}", token))
+
+    assert :ets.lookup(:malachi_console_samples, {:derived, {:topic_segments, "never-created"}}) == []
+  end
 end

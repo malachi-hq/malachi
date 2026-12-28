@@ -445,25 +445,25 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["topics"], _subject) do
-    with_metadata(conn, topics_listing(), fn metadata ->
+    with_sample(conn, topics_listing(), Samples.topics(), [], fn topics ->
       violations = domain_violations()
 
       render = fn topic ->
         Map.put(TopicsView.render_topic(topic), "domain_violations", violations && Map.get(violations, topic.name, 0))
       end
 
-      {:ok, {TopicsView.topics(metadata), "topics", render, %{}}}
+      {:ok, {topics, "topics", render, %{}}}
     end)
   end
 
   defp serve(conn, ["topics", topic, "ranges"], _subject) do
-    with_topic(conn, topic, integer_listing("ranges", & &1.seq), fn metadata, name ->
+    with_topic(conn, topic, integer_listing("ranges", & &1.seq), &structure/1, fn metadata, name ->
       {:ok, {TopicsView.ranges(metadata, name), "ranges", &TopicsView.render_range/1, %{"topic" => name}}}
     end)
   end
 
   defp serve(conn, ["topics", topic, "segments"], _subject) do
-    with_topic(conn, topic, segments_listing(), fn metadata, name ->
+    with_topic(conn, topic, segments_listing(), &Samples.topic_segments/1, fn metadata, name ->
       # one list of nodes for both the copies asked and the replica count
       fanout = Fanout.call(:copy_health, [], fanout_opts())
       alive = if fanout.membership_unavailable, do: :unknown, else: fanout.asked
@@ -476,7 +476,7 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["groups"], _subject) do
-    with_metadata(conn, groups_listing(), fn metadata ->
+    with_sample(conn, groups_listing(), Samples.structure(), %Malachi.Metadata{}, fn metadata ->
       fanout = Fanout.call(:groups, [], fanout_opts())
       groups = GroupsView.groups(%{fanout: fanout, metadata: metadata})
 
@@ -506,7 +506,7 @@ defmodule Malachi.Console.Api do
     with {:ok, group} <- Admission.decode_segment(raw_group),
          topic when is_binary(topic) and topic != "" <- conn.query_params["topic"],
          {:ok, time_lag?} <- flag(conn.query_params["time_lag"]),
-         {:ok, metadata, sample_members} <- sampled_metadata() do
+         {:ok, metadata, sample_members} <- metadata_sample(Samples.structure(), %Malachi.Metadata{}) do
       fanout = Fanout.call(:groups, [], fanout_opts())
 
       case Enum.find(
@@ -523,7 +523,7 @@ defmodule Malachi.Console.Api do
             else: problem(conn, {:group_not_found, group, topic})
 
         found ->
-          %{standings: standings, missing: missing} = standing(found, metadata, time_lag?)
+          %{standings: standings, missing: missing} = standing(found, time_lag?)
 
           body =
             found
@@ -617,7 +617,7 @@ defmodule Malachi.Console.Api do
     listing = blocked_listing()
 
     with {:ok, request} <- page_request(conn, listing),
-         {:ok, metadata, sample_members} <- sampled_metadata(),
+         {:ok, metadata, sample_members} <- metadata_sample(Samples.metadata(), %Malachi.Metadata{}),
          {:ok, found} <- BlockedListing.find(metadata, fanout_opts()) do
       page = Page.page(found.blocked, request, listing, found.partial)
       render = BlockedListing.renderer(page.items, found, fanout_opts())
@@ -710,14 +710,14 @@ defmodule Malachi.Console.Api do
   defp current({:ok, %{value: value, stale: false}}), do: value
   defp current(_stale_or_unread), do: :unknown
 
-  # A listing read from this node's sampled metadata: `build` turns it into the items, the name they go
+  # A listing read from a sample of this node's metadata: `build` turns it into the items, the name they go
   # under, how each renders and the members the body adds, or refuses with an error. No broker on this node
-  # is an empty listing; metadata that could not be read is a 503, since an empty page would read as no
+  # is a listing of `empty`; metadata that could not be read is a 503, since an empty page would read as no
   # topics.
-  defp with_metadata(conn, listing, build) do
+  defp with_sample(conn, listing, sample, empty, build) do
     with {:ok, request} <- page_request(conn, listing),
-         {:ok, metadata, sample_members} <- sampled_metadata(),
-         {:ok, {items, name, render, members}} <- build.(metadata) do
+         {:ok, value, sample_members} <- metadata_sample(sample, empty),
+         {:ok, {items, name, render, members}} <- build.(value) do
       # a builder that gathered from other nodes says whether some did not answer, which makes the
       # listing a lower bound
       page = Page.page(items, request, listing, Map.get(members, :partial, false))
@@ -738,10 +738,14 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp with_topic(conn, raw_topic, listing, build) do
+  # A listing of one topic, from the `sample` of it. Whether the topic exists is asked first, so a name nobody created
+  # leaves no sample behind.
+  defp with_topic(conn, raw_topic, listing, sample, build) do
     case Admission.decode_segment(raw_topic) do
       {:ok, topic} ->
-        with_metadata(conn, listing, fn metadata ->
+        sampled = if unknown_topic?(topic), do: Samples.structure(), else: sample.(topic)
+
+        with_sample(conn, listing, sampled, %Malachi.Metadata{}, fn metadata ->
           if TopicsView.topic?(metadata, topic),
             do: build.(metadata, topic),
             else: {:error, {:topic_not_found, topic}}
@@ -752,6 +756,15 @@ defmodule Malachi.Console.Api do
     end
   end
 
+  defp unknown_topic?(topic) do
+    case Samples.structure() do
+      {:ok, %{value: metadata}} -> not TopicsView.topic?(metadata, topic)
+      _unread -> true
+    end
+  end
+
+  defp structure(_topic), do: Samples.structure()
+
   defp page_request(conn, listing) do
     case Page.request(conn.query_params, listing) do
       {:ok, request} -> {:ok, request}
@@ -759,13 +772,14 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp sampled_metadata do
-    case Samples.metadata() do
-      {:ok, %{value: metadata, sampled_at: at, stale: stale}} ->
-        {:ok, metadata, %{"sampled_at" => iso8601(at), "stale" => stale}}
+  # What a sample of the metadata holds, `empty` on a node without a broker, and when it was read.
+  defp metadata_sample(sample, empty) do
+    case sample do
+      {:ok, %{value: value, sampled_at: at, stale: stale}} ->
+        {:ok, value, %{"sampled_at" => iso8601(at), "stale" => stale}}
 
       :none ->
-        {:ok, %Malachi.Metadata{}, %{"sampled_at" => nil, "stale" => false}}
+        {:ok, empty, %{"sampled_at" => nil, "stale" => false}}
 
       {:error, :unavailable} ->
         {:error, :metadata_unavailable}
@@ -779,9 +793,9 @@ defmodule Malachi.Console.Api do
 
   # The time lag is asked for by one side sheet and sampled by itself (`Samples.group_times/4`); the rest is what
   # every row of every open screen asks for.
-  defp standing(found, metadata, true), do: measure_standing(found, metadata, true)
+  defp standing(found, true), do: measure_standing(found, whole_metadata(), true)
 
-  defp standing(%{group: group, topic: topic, positions: positions} = found, metadata, false) do
+  defp standing(%{group: group, topic: topic, positions: positions} = found, false) do
     # the sampler's task takes the metadata itself rather than being sent a copy
     read = fn ->
       with {:ok, %{value: metadata}} <- Samples.metadata(), do: {:ok, measure_standing(found, metadata, false)}
@@ -790,7 +804,15 @@ defmodule Malachi.Console.Api do
     case Samples.group_standing(group, topic, positions, read) do
       # a read another request started, and this one joined, may be of earlier positions
       {:ok, %{value: %{positions: ^positions} = standing, stale: false}} -> standing
-      _not_measured_now -> measure_standing(found, metadata, false)
+      _not_measured_now -> measure_standing(found, whole_metadata(), false)
+    end
+  end
+
+  # The group was found in this sample a moment ago, so not finding it now is a node that is stopping.
+  defp whole_metadata do
+    case Samples.metadata() do
+      {:ok, %{value: metadata}} -> metadata
+      _gone -> %Malachi.Metadata{}
     end
   end
 

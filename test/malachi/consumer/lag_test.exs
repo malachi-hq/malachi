@@ -173,9 +173,9 @@ defmodule Malachi.Consumer.LagTest do
       assert of_group.().times == %{@left => 14}
 
       :sys.replace_state(Sampler, fn state ->
-        [{^key, {value, sampled_at}, nil, expires_at}] = :ets.lookup(:malachi_console_samples, key)
+        [{^key, value, sampled_at, nil, expires_at, version}] = :ets.lookup(:malachi_console_samples, key)
         failed_at = System.system_time(:millisecond)
-        :ets.insert(:malachi_console_samples, {key, {value, sampled_at - 60_000}, failed_at, expires_at})
+        :ets.insert(:malachi_console_samples, {key, value, sampled_at - 60_000, failed_at, expires_at, version})
         state
       end)
 

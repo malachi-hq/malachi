@@ -1647,6 +1647,10 @@ defmodule Malachi.Broker do
   @spec metadata(t()) :: Metadata.t()
   def metadata(%__MODULE__{} = broker), do: DSRSM.merged_metadata(broker.dsrsm)
 
+  @doc "The metadata of each vnode as this broker has it, for a caller that compares two moments of it."
+  @spec vnodes(t()) :: %{DSRSM.vnode_id() => Metadata.t()}
+  def vnodes(%__MODULE__{} = broker), do: broker.dsrsm.vnodes
+
   @doc """
   Per-topic count of segments whose replica set spans fewer than `min_domains` failure domains
   (`Malachi.Cluster.Placement.domain_violations/3`), keyed by topic. The domains are the ones the topic's segments are

@@ -1540,6 +1540,10 @@ ids. While no
   that falls 100 events behind drops what is queued and resumes from the ring. The page before the
   console made that call for each connection, on the hot produce and consume path, so every open tab taxed the
   data plane once a second.
+- The metadata a sample needs is not copied out of the broker each time: `Malachi.Console.MetadataMirror` keeps a
+  copy for the console and asks only for what changed since its last read. What a screen shows of it (the topics'
+  summaries, the structure without segments, one topic's segments) is worked out once for every tab, and again only
+  when the metadata changed.
 
 **Gap events are reported by the server**, because the client cannot subtract cursors:
 `{type: "gap", from, to, dropped | null, reason}`, rendered as a full width seam in the record list.

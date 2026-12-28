@@ -506,6 +506,7 @@ defmodule Malachi.Console.EndpointTest do
       assert Malachi.Application.console_read_children() == [
                Malachi.Console.Slots,
                {Task.Supervisor, name: Malachi.Console.SamplerTasks},
+               Malachi.Console.MetadataMirror,
                Malachi.Console.Sampler,
                Malachi.Console.StreamHub,
                Malachi.RecordScan.Governor,
@@ -516,6 +517,7 @@ defmodule Malachi.Console.EndpointTest do
       for name <- [
             Malachi.Console.Slots,
             Malachi.Console.SamplerTasks,
+            Malachi.Console.MetadataMirror,
             Malachi.Console.Sampler,
             Malachi.Console.StreamHub,
             Malachi.RecordScan.Governor,

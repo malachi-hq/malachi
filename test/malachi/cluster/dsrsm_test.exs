@@ -1,7 +1,9 @@
 defmodule Malachi.Cluster.DSRSMTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Metadata
 
   defp with_vnodes(tokens, ring_bits \\ 4) do
     Enum.reduce(tokens, DSRSM.new(ring_bits: ring_bits), fn {vnode_id, token}, dsrsm ->
@@ -409,6 +411,37 @@ defmodule Malachi.Cluster.DSRSMTest do
   end
 
   # Whether `topic` exists in the given vnode's metadata shard.
+  describe "changes/2" do
+    property "applied to the old vnodes gives the new ones, whatever happened in between" do
+      entries = StreamData.list_of({StreamData.integer(1..4), StreamData.integer(1..3)}, max_length: 6)
+      field = StreamData.map(entries, &Map.new/1)
+
+      metadata =
+        StreamData.map({field, field, StreamData.integer(0..2)}, fn {topics, segments, floor} ->
+          %Metadata{topics: topics, segments: segments, range_seq_floor: floor}
+        end)
+
+      vnodes =
+        {StreamData.member_of([:a, :b, :c]), metadata}
+        |> StreamData.list_of(max_length: 4)
+        |> StreamData.map(&Map.new/1)
+
+      check all(old <- vnodes, new <- vnodes) do
+        changes = DSRSM.changes(old, new)
+        assert DSRSM.apply_changes(old, changes) == new
+        assert is_nil(changes) == (old == new)
+      end
+    end
+
+    test "carries the entries that changed and not the ones that did not" do
+      old = %{a: %Metadata{segments: Map.new(1..100, &{&1, :sealed}), range_seq_floor: 1}, b: %Metadata{}}
+      new = %{a: %{old.a | segments: old.a.segments |> Map.delete(7) |> Map.merge(%{8 => :lost, 101 => :active})}}
+
+      assert DSRSM.changes(old, new) ==
+               %{dropped: [:b], changed: %{a: %{segments: {:entries, %{8 => :lost, 101 => :active}, [7]}}}}
+    end
+  end
+
   defp topic_in_vnode?(dsrsm, vnode_id, topic) do
     metadata = Map.fetch!(dsrsm.vnodes, vnode_id)
     Malachi.Metadata.get_topic(metadata, topic) != nil
