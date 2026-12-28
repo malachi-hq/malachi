@@ -378,7 +378,7 @@ describe("parts", () => {
   test("a cursor is copied whole, and says it was", async () => {
     const user = userEvent.setup();
     show(<CursorChip cursor="abcdefghijklmnop" />);
-    expect(screen.getByText("abcdefghij…")).toBeInTheDocument();
+    expect(screen.getByText("abcdefghijklmnop")).toBeInTheDocument();
     await user.click(screen.getByRole("button"));
     expect(await navigator.clipboard.readText()).toBe("abcdefghijklmnop");
     expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();

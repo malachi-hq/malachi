@@ -29,7 +29,7 @@ export function CopyButton({ text, label, children }: { text: string; label: str
       aria-label={copied ? t("common.copied") : label}
       className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-sm border bg-muted px-2 font-mono text-xs whitespace-nowrap text-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
     >
-      {children ? <span className="truncate">{children}</span> : null}
+      {children ? <span className="max-w-[11ch] truncate">{children}</span> : null}
       {copied ? (
         <CheckIcon aria-hidden="true" className="size-3 shrink-0 text-state-active" />
       ) : (
@@ -39,12 +39,15 @@ export function CopyButton({ text, label, children }: { text: string; label: str
   );
 }
 
-/** A position in the log: opaque, copied whole, never a number to count with. */
+/**
+ * A position in the log: opaque, copied whole, never a number to count with. It is cut short by the style alone, so
+ * what is seen stays part of the name it is called by.
+ */
 export function CursorChip({ cursor }: { cursor: string }) {
   const { t } = useI18n();
   return (
     <CopyButton text={cursor} label={t("cursor.copy", { cursor })}>
-      {cursor.length > 12 ? `${cursor.slice(0, 10)}…` : cursor}
+      {cursor}
     </CopyButton>
   );
 }
