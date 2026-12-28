@@ -1,9 +1,9 @@
 defmodule Malachi.DashboardSecurityHeadersTest do
   use ExUnit.Case, async: true
 
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
 
-  doctest Malachi.Dashboard.SecurityHeaders
+  doctest Malachi.HTTP.SecurityHeaders
 
   # The full deny-all value, spelled out once in Malachi.Test.SecurityHeadersFixture: a literal is what makes
   # the test fail when a feature is dropped from the policy by accident. Asserting only this one line (never

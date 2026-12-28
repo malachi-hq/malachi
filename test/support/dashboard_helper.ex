@@ -102,7 +102,7 @@ defmodule Malachi.Test.DashboardHelper do
 
   @doc """
   Loads the login page the way a browser does and returns what its form carries against login CSRF
-  (`Malachi.Dashboard.LoginGuard`): the `csrf_token` of the form and the `Cookie` header value that sends
+  (`Malachi.HTTP.LoginGuard`): the `csrf_token` of the form and the `Cookie` header value that sends
   the matching cookie back. Takes `:port`.
   """
   def login_form(opts \\ []) do

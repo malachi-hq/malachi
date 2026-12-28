@@ -491,7 +491,7 @@ config :malachi,
        nil -> ["*"]
        str -> String.split(str, ",") |> Enum.map(&String.trim/1)
      end),
-  # Security headers. Unset (or blank) means Malachi.Dashboard.SecurityHeaders.default_csp/0, the one place the
+  # Security headers. Unset (or blank) means Malachi.HTTP.SecurityHeaders.default_csp/0, the one place the
   # default policy is written.
   dashboard_csp: System.get_env("MALACHI_DASHBOARD_CSP"),
   # Header limits; see config/config.exs for what happens past each.

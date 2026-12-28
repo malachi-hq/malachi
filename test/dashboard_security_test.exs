@@ -7,7 +7,7 @@ defmodule Malachi.DashboardSecurityTest do
 
   alias Malachi.Auth.AclStore
   alias Malachi.Auth.UserStore
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.PollingHelper
   alias Malachi.Test.SecurityHeadersFixture

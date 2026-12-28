@@ -5,7 +5,7 @@ defmodule Malachi.Console.Router do
     1. **Header budget.** Bandit already bounds the header count and each header's length; the bytes of
        names plus values across all headers are bounded here, from the same setting the dashboard
        enforces (`Malachi.HTTP.Limits`), and past it the answer is the dashboard's 431 problem.
-    2. **Security headers.** The dashboard's set, from `Malachi.Dashboard.SecurityHeaders.headers/3`,
+    2. **Security headers.** The dashboard's set, from `Malachi.HTTP.SecurityHeaders.headers/3`,
        including its configurable CSP. CORS is left out: it belongs to the dashboard's API routes.
     3. **API.** A path under `/api/v1` goes to `Malachi.Console.Api`, which authorizes it through
        `Malachi.Console.Access` and answers every error as `application/problem+json`. It is matched
@@ -23,8 +23,8 @@ defmodule Malachi.Console.Router do
   alias Malachi.Console.Api
   alias Malachi.Console.HeaderDeadline
   alias Malachi.Console.Static
-  alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.HTTP.Problem
+  alias Malachi.HTTP.SecurityHeaders
 
   @behaviour Plug
 

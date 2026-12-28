@@ -1,12 +1,12 @@
 defmodule Malachi.DashboardLoginCsrfTest do
   use ExUnit.Case, async: false
 
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
   alias Malachi.Test.DashboardHelper
 
   # Login CSRF: another site must not be able to make a browser log in to the dashboard. POST /login takes
   # only JSON, refuses a browser that says the request came from another site, and wants the token of the
-  # login page in its body and in its cookie (Malachi.Dashboard.LoginGuard). Scripts log in on POST /token,
+  # login page in its body and in its cookie (Malachi.HTTP.LoginGuard). Scripts log in on POST /token,
   # which answers with a Bearer token and sets no cookie. Every refusal here also checks that no session
   # cookie was set, which is the outcome the attack is after.
 

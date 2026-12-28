@@ -20,7 +20,7 @@ function getErrorMessage(type) {
 }
 
 // The fetch options of one login: JSON, which a form on another site cannot send without a preflight, with
-// the page's token, which another site cannot read (Malachi.Dashboard.LoginGuard).
+// the page's token, which another site cannot read (Malachi.HTTP.LoginGuard).
 function buildLoginRequest(username, password, csrfToken) {
   return {
     method: 'POST',

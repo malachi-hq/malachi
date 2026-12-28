@@ -5,7 +5,7 @@ defmodule Malachi.Dashboard do
 
   It accepts connections on its listen socket and handles each request in a spawned process, wrapping
   the routed handlers with authentication (`Malachi.Auth`), per-IP rate limiting
-  (`Malachi.RateLimiter`), security headers (`Malachi.Dashboard.SecurityHeaders`), and audit logging
+  (`Malachi.RateLimiter`), security headers (`Malachi.HTTP.SecurityHeaders`), and audit logging
   (`Malachi.AuditLog`).
   """
   use GenServer
@@ -20,10 +20,10 @@ defmodule Malachi.Dashboard do
   alias Malachi.Console.Reads
   alias Malachi.Console.StreamAccess
   alias Malachi.Dashboard.Assets
-  alias Malachi.Dashboard.LoginGuard
-  alias Malachi.Dashboard.SecurityHeaders
   alias Malachi.HTTP.Limits
+  alias Malachi.HTTP.LoginGuard
   alias Malachi.HTTP.Problem
+  alias Malachi.HTTP.SecurityHeaders
   alias Malachi.I18n
   alias Malachi.IPAddress
   alias Malachi.Metadata
@@ -443,7 +443,7 @@ defmodule Malachi.Dashboard do
 
   # The browser's login (POST /login) and the scripts' one (POST /token) share the credential check and
   # differ in what they prove first and what they answer: the browser proves the request came from the
-  # login page (Malachi.Dashboard.LoginGuard) and gets only the HttpOnly session cookie; a script gets the
+  # login page (Malachi.HTTP.LoginGuard) and gets only the HttpOnly session cookie; a script gets the
   # Bearer token in the body and no cookie, which is why it needs no proof that another site could forge.
   defp handle_login(socket, headers, client_ip, kind) do
     with :ok <- check_login_headers(headers, kind),
@@ -531,7 +531,7 @@ defmodule Malachi.Dashboard do
     {"Cache-Control", "no-store, no-cache, must-revalidate"}
   ]
 
-  # Every login page carries a fresh token, in its form and in a cookie (Malachi.Dashboard.LoginGuard).
+  # Every login page carries a fresh token, in its form and in a cookie (Malachi.HTTP.LoginGuard).
   defp serve_login_page(socket) do
     token = LoginGuard.new_token()
     headers = [{"Set-Cookie", LoginGuard.set_cookie(token, secure_cookie?())} | @html_headers]

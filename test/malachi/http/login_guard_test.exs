@@ -1,7 +1,7 @@
-defmodule Malachi.Dashboard.LoginGuardTest do
+defmodule Malachi.HTTP.LoginGuardTest do
   use ExUnit.Case, async: true
 
-  alias Malachi.Dashboard.LoginGuard
+  alias Malachi.HTTP.LoginGuard
 
   doctest LoginGuard
 

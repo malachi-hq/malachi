@@ -1,4 +1,4 @@
-defmodule Malachi.Dashboard.LoginGuard do
+defmodule Malachi.HTTP.LoginGuard do
   @moduledoc """
   The checks that keep another site from logging a browser in to the dashboard (login CSRF).
 
@@ -47,7 +47,7 @@ defmodule Malachi.Dashboard.LoginGuard do
 
   ## Examples
 
-      iex> token = Malachi.Dashboard.LoginGuard.new_token()
+      iex> token = Malachi.HTTP.LoginGuard.new_token()
       iex> byte_size(token)
       43
       iex> token =~ ~r/\\A[A-Za-z0-9_-]+\\z/
@@ -62,10 +62,10 @@ defmodule Malachi.Dashboard.LoginGuard do
 
   ## Examples
 
-      iex> Malachi.Dashboard.LoginGuard.cookie_name(true)
+      iex> Malachi.HTTP.LoginGuard.cookie_name(true)
       "__Host-malachi_csrf"
 
-      iex> Malachi.Dashboard.LoginGuard.cookie_name(false)
+      iex> Malachi.HTTP.LoginGuard.cookie_name(false)
       "malachi_csrf"
 
   """
@@ -78,10 +78,10 @@ defmodule Malachi.Dashboard.LoginGuard do
 
   ## Examples
 
-      iex> Malachi.Dashboard.LoginGuard.set_cookie("abc", false)
+      iex> Malachi.HTTP.LoginGuard.set_cookie("abc", false)
       "malachi_csrf=abc; HttpOnly; Path=/; SameSite=Strict"
 
-      iex> Malachi.Dashboard.LoginGuard.set_cookie("abc", true)
+      iex> Malachi.HTTP.LoginGuard.set_cookie("abc", true)
       "__Host-malachi_csrf=abc; HttpOnly; Path=/; SameSite=Strict; Secure"
 
   """
@@ -96,13 +96,13 @@ defmodule Malachi.Dashboard.LoginGuard do
 
   ## Examples
 
-      iex> Malachi.Dashboard.LoginGuard.json?(%{"content-type" => "Application/JSON; charset=utf-8"})
+      iex> Malachi.HTTP.LoginGuard.json?(%{"content-type" => "Application/JSON; charset=utf-8"})
       true
 
-      iex> Malachi.Dashboard.LoginGuard.json?(%{"content-type" => "text/plain"})
+      iex> Malachi.HTTP.LoginGuard.json?(%{"content-type" => "text/plain"})
       false
 
-      iex> Malachi.Dashboard.LoginGuard.json?(%{})
+      iex> Malachi.HTTP.LoginGuard.json?(%{})
       false
 
   """
@@ -122,13 +122,13 @@ defmodule Malachi.Dashboard.LoginGuard do
 
   ## Examples
 
-      iex> Malachi.Dashboard.LoginGuard.check_headers(%{"content-type" => "application/json"})
+      iex> Malachi.HTTP.LoginGuard.check_headers(%{"content-type" => "application/json"})
       :ok
 
-      iex> Malachi.Dashboard.LoginGuard.check_headers(%{"content-type" => "text/plain"})
+      iex> Malachi.HTTP.LoginGuard.check_headers(%{"content-type" => "text/plain"})
       {:error, :unsupported_media_type}
 
-      iex> Malachi.Dashboard.LoginGuard.check_headers(%{"content-type" => "application/json", "sec-fetch-site" => "cross-site"})
+      iex> Malachi.HTTP.LoginGuard.check_headers(%{"content-type" => "application/json", "sec-fetch-site" => "cross-site"})
       {:error, :csrf_rejected}
 
   """
@@ -155,11 +155,11 @@ defmodule Malachi.Dashboard.LoginGuard do
   ## Examples
 
       iex> headers = %{"cookie" => "malachi_csrf=abc; other=1"}
-      iex> Malachi.Dashboard.LoginGuard.check_token(headers, %{"csrf_token" => "abc"}, false)
+      iex> Malachi.HTTP.LoginGuard.check_token(headers, %{"csrf_token" => "abc"}, false)
       :ok
-      iex> Malachi.Dashboard.LoginGuard.check_token(headers, %{"csrf_token" => "abd"}, false)
+      iex> Malachi.HTTP.LoginGuard.check_token(headers, %{"csrf_token" => "abd"}, false)
       {:error, :csrf_rejected}
-      iex> Malachi.Dashboard.LoginGuard.check_token(headers, %{}, false)
+      iex> Malachi.HTTP.LoginGuard.check_token(headers, %{}, false)
       {:error, :csrf_rejected}
 
   """

@@ -1,6 +1,6 @@
-defmodule Malachi.Dashboard.SecurityHeaders do
+defmodule Malachi.HTTP.SecurityHeaders do
   @moduledoc """
-  Security headers for dashboard HTTP responses.
+  Security headers for the responses of every HTTP listener on the node.
 
   Implements defense-in-depth security controls:
   - Content Security Policy (CSP)
@@ -41,7 +41,7 @@ defmodule Malachi.Dashboard.SecurityHeaders do
   ## Examples
 
       iex> response = "HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n<html>"
-      iex> with_headers = Malachi.Dashboard.SecurityHeaders.add_security_headers(response, "/")
+      iex> with_headers = Malachi.HTTP.SecurityHeaders.add_security_headers(response, "/")
       iex> String.contains?(with_headers, "Permissions-Policy: accelerometer=(), autoplay=()")
       true
 
@@ -65,7 +65,7 @@ defmodule Malachi.Dashboard.SecurityHeaders do
 
   ## Examples
 
-      iex> headers = Malachi.Dashboard.SecurityHeaders.headers("/", nil, cors: false)
+      iex> headers = Malachi.HTTP.SecurityHeaders.headers("/", nil, cors: false)
       iex> List.keyfind(headers, "x-frame-options", 0)
       {"x-frame-options", "DENY"}
 
@@ -105,7 +105,7 @@ defmodule Malachi.Dashboard.SecurityHeaders do
 
   ## Examples
 
-      iex> Malachi.Dashboard.SecurityHeaders.default_csp()
+      iex> Malachi.HTTP.SecurityHeaders.default_csp()
       "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'"
 
   """
@@ -131,10 +131,10 @@ defmodule Malachi.Dashboard.SecurityHeaders do
 
   ## Examples
 
-      iex> Malachi.Dashboard.SecurityHeaders.weak_csp?("script-src 'self' 'UNSAFE-INLINE'")
+      iex> Malachi.HTTP.SecurityHeaders.weak_csp?("script-src 'self' 'UNSAFE-INLINE'")
       true
 
-      iex> Malachi.Dashboard.SecurityHeaders.weak_csp?(Malachi.Dashboard.SecurityHeaders.default_csp())
+      iex> Malachi.HTTP.SecurityHeaders.weak_csp?(Malachi.HTTP.SecurityHeaders.default_csp())
       false
 
   """
@@ -257,7 +257,7 @@ defmodule Malachi.Dashboard.SecurityHeaders do
 
       iex> response = "HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\nBody"
       iex> headers = [{"x-frame-options", "DENY"}]
-      iex> Malachi.Dashboard.SecurityHeaders.prepend_headers(response, headers)
+      iex> Malachi.HTTP.SecurityHeaders.prepend_headers(response, headers)
       "HTTP/1.1 200 OK\\r\\nX-Frame-Options: DENY\\r\\nContent-Type: text/html\\r\\n\\r\\nBody"
   """
   def prepend_headers(response, headers) do

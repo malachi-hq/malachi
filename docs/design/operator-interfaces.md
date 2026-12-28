@@ -1243,7 +1243,7 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 
 | Route | Auth | Shape |
 |---|---|---|
-| `POST /login` | Public, rate limited | The browser's login: JSON with the login page's `csrf_token`, refused cross-site (`Malachi.Dashboard.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
+| `POST /login` | Public, rate limited | The browser's login: JSON with the login page's `csrf_token`, refused cross-site (`Malachi.HTTP.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
 | `POST /token` | Public, rate limited | The scripts' login: JSON in, `{"s":"ok","token":"<43 chars>"}` out, no cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
 | `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives the dashboard JSON |
 | `GET /stream` | Viewer | SSE, the identical JSON payload, once a second, **no `event:`, no `id:`, no `retry:`, no heartbeat** |
@@ -1607,12 +1607,12 @@ different ranges are not comparable.
 
 | Concern | Decision |
 |---|---|
-| CSP script | `script-src 'self'`, no `unsafe-inline`, no `unsafe-eval`. Achievable because a Vite build emits no inline script, provided `@vitejs/plugin-legacy` stays out. #38 made this the default for the dashboard and the console, which share one policy (`Malachi.Dashboard.SecurityHeaders`) |
+| CSP script | `script-src 'self'`, no `unsafe-inline`, no `unsafe-eval`. Achievable because a Vite build emits no inline script, provided `@vitejs/plugin-legacy` stays out. #38 made this the default for the dashboard and the console, which share one policy (`Malachi.HTTP.SecurityHeaders`) |
 | CSP style | `style-src 'self'`, the default since #38. Styles a component sets through the DOM (`element.style`, as React does) are not affected by the directive; a `<style>` element or a `style` attribute in markup is. If a bundle ever needs one, that is decided with evidence from the real bundle (the violations a browser reports), and the path is a per request nonce with an `index.html` placeholder, decided **before** components are written, because retrofitting means touching every use site |
 | Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self' data:`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
 | Transport | The console gets TLS. Today it is plain HTTP (#70), which also caps the browser at HTTP/1.1 and its six connections per origin |
 | Auth | `Authorization: Bearer` as the single primary mechanism for all three clients, with SSE consumed through `fetch` rather than the native `EventSource`, which cannot set a header. The cookie remains a browser login convenience |
-| CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.Dashboard.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
+| CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.HTTP.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
 | Static serving | Only from the manifest built at startup, looked up by exact path, never a catch all over `priv/`. `Plug.Static` was measured against this contract and rejected: it serves brotli to `br;q=0`, matches `If-None-Match` only byte for byte, sets one `Cache-Control` for every file, and follows symlinks below its `:only` prefix |
 | Sobelow | Adding Plug wakes `Config.CSP`, `Config.HTTPS`, `XSS.SendResp` and `Traversal.SendDownload`, and `.sobelow-conf` sets `exit: "high"`. The first pull request will break CI for reasons unrelated to the feature unless this is handled first |
 

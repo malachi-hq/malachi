@@ -7,7 +7,7 @@ defmodule Malachi.Console.RouterCorsTest do
 
   alias Malachi.Console.Assets
   alias Malachi.Console.Router
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
   alias Malachi.Test.ConsoleFixture
 
   setup do

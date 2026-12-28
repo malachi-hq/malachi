@@ -14,7 +14,7 @@ defmodule Malachi.Console.Mutation do
      literal (`host_allowed?/1`); anything else is `403 errors.auth.host_rejected`. A page that reached the
      node through DNS rebinding has a name of its own as its host. This is not access control: whoever can
      reach the port can set the header. The headers then pass the login's own check
-     (`Malachi.Dashboard.LoginGuard.check_headers/1`): `application/json` only, which a cross-origin page
+     (`Malachi.HTTP.LoginGuard.check_headers/1`): `application/json` only, which a cross-origin page
      cannot send without a preflight the console never grants, and `Sec-Fetch-Site` `cross-site` or
      `same-site` refused. Both before the body is read.
   2. **Body.** At most #{64 * 1024} bytes, with its length stated: a `content-length` above it is refused
@@ -97,8 +97,8 @@ defmodule Malachi.Console.Mutation do
   alias Malachi.AuditLog
   alias Malachi.Console.Access
   alias Malachi.Console.Response
-  alias Malachi.Dashboard.LoginGuard
   alias Malachi.HTTP.Limits
+  alias Malachi.HTTP.LoginGuard
   alias Malachi.HTTP.Problem
   alias Malachi.IPAddress
 

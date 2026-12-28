@@ -221,7 +221,7 @@ defmodule DashboardSecurityBenchmark do
     # HSTS, CORS and the configured CSP), and then the benchmark measures something the server never runs.
     response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html></html>"
 
-    Malachi.Dashboard.SecurityHeaders.add_security_headers(response, "/")
+    Malachi.HTTP.SecurityHeaders.add_security_headers(response, "/")
   end
 
   defp validate_token(token) do

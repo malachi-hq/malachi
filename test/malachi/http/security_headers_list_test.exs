@@ -1,8 +1,8 @@
-defmodule Malachi.Dashboard.SecurityHeadersListTest do
+defmodule Malachi.HTTP.SecurityHeadersListTest do
   # Not async: the CORS, CSP and HSTS cases rewrite application env other suites read.
   use ExUnit.Case, async: false
 
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
 
   @keys [:dashboard_cors_enabled, :dashboard_cors_origins, :dashboard_csp, :enable_tls, :hsts_enabled]
 

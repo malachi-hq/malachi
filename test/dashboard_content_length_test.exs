@@ -142,7 +142,7 @@ defmodule Malachi.DashboardContentLengthTest do
   end
 
   # :login_form loads the login page first, as a browser does, and sends its token in the body and its cookie
-  # back, which is what POST /login asks of a browser (Malachi.Dashboard.LoginGuard).
+  # back, which is what POST /login asks of a browser (Malachi.HTTP.LoginGuard).
   defp request(method, path, :login_form, headers, body, _token) do
     form = DashboardHelper.login_form()
     body = body |> request_body() |> Jason.decode!() |> Map.put("csrf_token", form.token) |> Jason.encode!()

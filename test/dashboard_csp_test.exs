@@ -5,7 +5,7 @@ defmodule Malachi.DashboardCSPTest do
   import ExUnit.CaptureLog
 
   alias Malachi.Dashboard.Assets
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
   alias Malachi.Test.DashboardHelper
 
   # #38: no page carries inline script or style, so the policy can forbid both. These run against the
