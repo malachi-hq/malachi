@@ -34,19 +34,30 @@ defmodule Malachi.Storage.ExpiryCountTest do
 
   defp count(expiries), do: expiries |> Enum.map(&Expiry.tally/1) |> Enum.reduce(Expiry.empty(), &Expiry.merge/2)
 
+  # What a restart says of records stored in frames of `size`: the count stops after the first frame that holds a
+  # record without a stamp, and any frame past it leaves the answer unknown.
+  defp recovered(expiries, size) do
+    counted = expiries |> Enum.chunk_every(size) |> Enum.drop_while(&Enum.all?/1)
+    if length(counted) > 1, do: :unknown, else: count(expiries)
+  end
+
   defp manifest_path(dir), do: SegmentFiles.path(dir, @id, :manifest)
 
   for format <- [:record, :batch] do
     describe "a #{format} segment" do
       @describetag format: format
 
-      property "counts the same as it is written, verified, recovered and cut", %{tmp_dir: dir, format: format} do
+      property "counts the same as it is written, verified and cut, and while all are stamped as it is recovered", %{
+        tmp_dir: dir,
+        format: format
+      } do
         check all(
                 expiries <- list_of(one_of([constant(nil), integer(0..99)]), min_length: 1, max_length: 10),
                 keep <- integer(1..length(expiries)),
                 max_runs: 25
               ) do
           dir = Path.join(dir, "#{System.unique_integer([:positive])}")
+          recovered = recovered(expiries, if(format == :record, do: 1, else: 3))
           store = store(dir, format, expiries)
           assert ElixirStore.expiry(store) == count(expiries)
 
@@ -55,10 +66,11 @@ defmodule Malachi.Storage.ExpiryCountTest do
           assert verified == count(expiries)
 
           {:ok, store} = ElixirStore.recover(dir, @id, base_offset: 0)
-          assert ElixirStore.expiry(store) == count(expiries)
+          assert ElixirStore.expiry(store) == recovered
 
           {:ok, store} = ElixirStore.truncate_to(store, keep)
-          assert ElixirStore.expiry(store) == count(Enum.take(expiries, keep))
+          cut = if keep == length(expiries), do: recovered, else: count(Enum.take(expiries, keep))
+          assert ElixirStore.expiry(store) == cut
           :ok = ElixirStore.close(store)
         end
       end
@@ -121,11 +133,14 @@ defmodule Malachi.Storage.ExpiryCountTest do
     end
 
     # Recovery reads 64 KiB at a time. The sizes are odd so that stamps fall on both sides of a window's end.
-    test "a restart finds every stamp, wherever the reads of the file cut it", %{tmp_dir: dir} do
-      for format <- [:record, :batch], size <- [1_013, 65_521] do
-        dir = Path.join(dir, "#{format}-#{size}")
+    test "a scan finds every stamp, wherever the reads of the file cut it", %{tmp_dir: dir} do
+      # stamped every so many records, what a scrub counts, and what a restart does
+      for {every, verified, restarted} <- [{1, {150, 150}, {150, 150}}, {3, {50, 150}, :unknown}],
+          format <- [:record, :batch],
+          size <- [1_013, 65_521] do
+        dir = Path.join(dir, "#{every}-#{format}-#{size}")
         {:ok, log} = Log.open(dir, format: format)
-        records = for n <- 1..150, do: %{rec("v", if(rem(n, 3) == 0, do: n)) | value: String.duplicate("v", size)}
+        records = for n <- 1..150, do: %{rec("v", if(rem(n, every) == 0, do: n)) | value: String.duplicate("v", size)}
 
         log =
           Enum.reduce(Enum.chunk_every(records, 2), log, fn batch, log ->
@@ -134,12 +149,29 @@ defmodule Malachi.Storage.ExpiryCountTest do
           end)
 
         {:ok, log} = Log.sync(log)
-        assert Log.expiry(log) == {50, 150}
+        assert Log.expiry(log) == verified
         :ok = Log.close(log)
+        assert {:ok, %{expiry: ^verified}} = ElixirStore.verify(dir, @id, base_offset: 0)
 
         {:ok, log} = Log.recover(dir, format: format)
-        assert Log.expiry(log) == {50, 150}
+        assert Log.expiry(log) == restarted
         :ok = Log.close(log)
+      end
+    end
+
+    test "a restart that lost count seals a segment that still verifies and can be appended to", %{tmp_dir: dir} do
+      for format <- [:record, :batch] do
+        dir = Path.join(dir, "#{format}")
+        :ok = dir |> store(format, [nil, nil, nil, nil]) |> ElixirStore.close()
+
+        {:ok, store} = ElixirStore.recover(dir, @id, base_offset: 0)
+        {:ok, store, 4, 4} = ElixirStore.append(store, [rec("v", 7)])
+        {:ok, store} = ElixirStore.seal(store)
+        assert ElixirStore.expiry(store) == :unknown
+        :ok = ElixirStore.close(store)
+
+        assert {:ok, %{expiry: {1, 7}}} = ElixirStore.verify(dir, @id, [])
+        assert Log.directory_expiry(dir) == :unknown
       end
     end
 
