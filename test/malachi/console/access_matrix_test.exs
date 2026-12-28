@@ -12,6 +12,7 @@ defmodule Malachi.Console.AccessMatrixTest do
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Console.Access
   alias Malachi.Console.Api
+  alias Malachi.Console.Root
   alias Malachi.Test.AccessHelper
 
   # The caller kinds: no credentials, a valid session with no role, each role, and a wire superuser.
@@ -35,8 +36,17 @@ defmodule Malachi.Console.AccessMatrixTest do
   defp concrete(pattern),
     do: "/" <> Enum.map_join(pattern, "/", fn segment -> if segment == :param, do: "matrix_absent", else: segment end)
 
-  defp endpoint(["api", "v1" | _rest]), do: :console
-  defp endpoint(_pattern), do: :dashboard
+  # The endpoints that serve a row. The dashboard's own pages are its alone, and what the console adds is not on
+  # the dashboard; every other row outside `/api/v1` is on both.
+  defp endpoints(_method, ["api", "v1" | _rest]), do: [:console]
+  defp endpoints("GET", ["csrf"]), do: [:console]
+  defp endpoints("POST", ["logout"]), do: [:console]
+  defp endpoints(_method, :any), do: [:dashboard, :console]
+
+  defp endpoints(method, pattern),
+    do: if(List.keymember?(served_by_root(method), pattern, 1), do: [:dashboard, :console], else: [:dashboard])
+
+  defp served_by_root(method), do: Enum.filter(Root.routes(), &(elem(&1, 0) == method))
 
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
@@ -59,11 +69,13 @@ defmodule Malachi.Console.AccessMatrixTest do
   end
 
   test "every route on both endpoints answers as the table decides, for every caller", %{subjects: subjects} do
-    for {method, pattern, level} <- Access.routes(), {kind, {token, subject}} <- subjects do
+    for {method, pattern, level} <- Access.routes(),
+        endpoint <- endpoints(method, pattern),
+        {kind, {token, subject}} <- subjects do
       path = concrete(pattern)
       # A public row is the same for every caller, and GET /logout would end the caller's session.
-      response = AccessHelper.call(endpoint(pattern), method, path, if(level == :public, do: nil, else: token))
-      label = "#{kind} #{method} #{path} (requires #{level})"
+      response = AccessHelper.call(endpoint, method, path, if(level == :public, do: nil, else: token))
+      label = "#{endpoint} #{kind} #{method} #{path} (requires #{level})"
 
       case Access.authorize(subject, level) do
         :ok ->
@@ -72,7 +84,7 @@ defmodule Malachi.Console.AccessMatrixTest do
             assert %{status: 403, json: %{"type" => "errors.records.forbidden"}} = response, label
           else
             refute response.status in [401, 403], "#{label}: refused with #{response.status}"
-            if endpoint(pattern) == :console, do: assert_served(response, label)
+            if endpoint == :console, do: assert_served(pattern, response, label)
           end
 
         {:error, :authentication_required} ->
@@ -124,9 +136,12 @@ defmodule Malachi.Console.AccessMatrixTest do
       token = AccessHelper.api_token!("matrix_#{kind}")
 
       reached =
-        for {method, pattern, level} <- Access.routes(), level != :public, into: MapSet.new() do
+        for {method, pattern, level} <- Access.routes(),
+            level != :public,
+            endpoint <- endpoints(method, pattern),
+            into: MapSet.new() do
           path = concrete(pattern)
-          response = AccessHelper.call(endpoint(pattern), method, path, token)
+          response = AccessHelper.call(endpoint, method, path, token)
           refute response.status == 401, "#{kind} token #{method} #{path}: not authenticated"
 
           cond do
@@ -141,7 +156,7 @@ defmodule Malachi.Console.AccessMatrixTest do
               nil
 
             true ->
-              if endpoint(pattern) == :console, do: assert_served(response, "#{kind} token #{method} #{path}")
+              if endpoint == :console, do: assert_served(pattern, response, "#{kind} token #{method} #{path}")
               {method, path}
           end
         end
@@ -241,9 +256,12 @@ defmodule Malachi.Console.AccessMatrixTest do
 
   # An admitted `/api/v1` row is served: a row the API has no handler for would crash (500) or fall through
   # to the generic not found, which names no resource.
-  defp assert_served(response, label) do
+  # `/topic` answers that same not found for a topic that does not exist.
+  defp assert_served(pattern, response, label) do
     refute response.status in [405, 500], "#{label}: not served (#{response.status})"
-    refute match?(%{status: 404, json: %{"type" => "errors.http.not_found"}}, response), "#{label}: not served"
+
+    unless pattern == ["topic"],
+      do: refute(match?(%{status: 404, json: %{"type" => "errors.http.not_found"}}, response), "#{label}: not served")
   end
 
   test "every /api/v1 row is served by the console API, which takes its routes from the table" do
@@ -252,7 +270,9 @@ defmodule Malachi.Console.AccessMatrixTest do
   end
 
   test "the table covers both endpoints" do
-    endpoints = Access.routes() |> Enum.map(fn {_method, pattern, _level} -> endpoint(pattern) end) |> Enum.uniq()
+    endpoints =
+      Enum.flat_map(Access.routes(), fn {method, pattern, _level} -> endpoints(method, pattern) end) |> Enum.uniq()
+
     assert Enum.sort(endpoints) == [:console, :dashboard]
   end
 end

@@ -28,7 +28,7 @@ defmodule Malachi.Console.Endpoint do
   long an idle keep alive connection waits for its next request. Bandit's per-read timeout for the
   request line and the headers is set to twice that, so it never races the deadline. It does not
   bound a request body: Bandit reads a body with the `:read_timeout` given to `Plug.Conn.read_body/2`,
-  15 seconds unless the caller says otherwise. The one reader, `Malachi.Console.Mutation`, reads at
+  15 seconds unless the caller says otherwise. The one reader, `Malachi.Console.RequestBody`, reads at
   most 64 KiB against a deadline for the whole body. Acceptors and connections are bounded explicitly, so idle
   keep alive connections cannot pile up without limit: 10 acceptors (`:console_num_acceptors`) and
   1024 connections in total (`:console_max_connections`). Thousand Island counts connections per

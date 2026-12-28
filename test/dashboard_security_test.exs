@@ -8,6 +8,7 @@ defmodule Malachi.DashboardSecurityTest do
   alias Malachi.Auth.AclStore
   alias Malachi.Auth.UserStore
   alias Malachi.HTTP.SecurityHeaders
+  alias Malachi.HTTP.SessionCookie
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.PollingHelper
   alias Malachi.Test.SecurityHeadersFixture
@@ -1557,7 +1558,7 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   # The refusal's warning is said once an interval, process-wide: each test starts from none said.
-  defp forget_csrf_warning, do: :persistent_term.erase({Malachi.Dashboard, :csrf_proto_warning})
+  defp forget_csrf_warning, do: :persistent_term.erase(SessionCookie.csrf_warning_key())
 
   defp clearing_response do
     {:ok, socket} = DashboardHelper.connect()

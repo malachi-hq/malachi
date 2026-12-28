@@ -135,7 +135,7 @@ defmodule Malachi.Console.ApiMeTest do
       response = AccessHelper.call(:console, "POST", "/api/v1/me", nil)
 
       assert response.status == 405
-      assert AccessHelper.header(response, "allow") == "GET"
+      assert AccessHelper.header(response, "allow") == "GET, HEAD"
       assert response.json == %{"type" => "errors.http.method_not_allowed", "status" => 405}
     end
   end

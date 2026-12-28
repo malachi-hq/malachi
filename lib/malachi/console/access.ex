@@ -158,6 +158,8 @@ defmodule Malachi.Console.Access do
             {"POST", ["login"], :public},
             {"POST", ["token"], :public},
             {"GET", ["logout"], :public},
+            {"GET", ["csrf"], :public},
+            {"POST", ["logout"], :public},
             {"GET", ["health"], :public},
             {"GET", ["ready"], :public},
             {"GET", ["logo.svg"], :public},
@@ -279,10 +281,21 @@ defmodule Malachi.Console.Access do
 
   defp params(pattern, segments), do: for({:param, segment} <- Enum.zip(pattern, segments), do: segment)
 
-  defp matches?(:any, _segments), do: true
-  defp matches?(pattern, segments) when length(pattern) != length(segments), do: false
+  @doc """
+  Whether `segments`, a request path split on `/`, fit `pattern`.
 
-  defp matches?(pattern, segments) do
+      iex> Malachi.Console.Access.matches?(["users", :param], ["users", "alice"])
+      true
+
+      iex> Malachi.Console.Access.matches?(["users", :param], ["users"])
+      false
+
+  """
+  @spec matches?(pattern(), [String.t()]) :: boolean()
+  def matches?(:any, _segments), do: true
+  def matches?(pattern, segments) when length(pattern) != length(segments), do: false
+
+  def matches?(pattern, segments) do
     pattern
     |> Enum.zip(segments)
     |> Enum.all?(fn

@@ -10,28 +10,24 @@ defmodule Malachi.Dashboard do
   """
   use GenServer
   require Logger
-  alias Malachi.AuditLog
   alias Malachi.Auth
-  alias Malachi.Auth.ConsoleRole
-  alias Malachi.Auth.Isolation
-  alias Malachi.BrokerServer
-  alias Malachi.Cluster.Policy
   alias Malachi.Console.Access
-  alias Malachi.Console.Reads
+  alias Malachi.Console.Exposition
+  alias Malachi.Console.Login
+  alias Malachi.Console.PoliciesView
+  alias Malachi.Console.Probes
   alias Malachi.Console.StreamAccess
+  alias Malachi.Console.Users
   alias Malachi.Dashboard.Assets
   alias Malachi.HTTP.Limits
   alias Malachi.HTTP.LoginGuard
   alias Malachi.HTTP.Problem
   alias Malachi.HTTP.SecurityHeaders
+  alias Malachi.HTTP.SessionCookie
   alias Malachi.I18n
   alias Malachi.IPAddress
-  alias Malachi.Metadata
   alias Malachi.Metrics
   alias Malachi.Metrics.Prometheus
-  alias Malachi.Policies
-  alias Malachi.RateLimiter
-  alias Malachi.Text
   alias Plug.Conn.Status
 
   @doc """
@@ -84,7 +80,7 @@ defmodule Malachi.Dashboard do
         # The two states need different advice, not one sentence with a boolean in it, so they are two
         # messages: one names the variable to set, the other names the assumption being made.
         Logger.info(
-          if secure_cookie?(),
+          if SessionCookie.secure?(),
             do: I18n.t(:dashboard_cookie_secure),
             else: I18n.t(:dashboard_cookie_plain)
         )
@@ -317,81 +313,17 @@ defmodule Malachi.Dashboard do
   end
 
   defp redirect_clearing_cookie do
-    "HTTP/1.1 302 Found\r\nLocation: /login\r\nSet-Cookie: malachi_token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0#{secure_cookie_flag()}\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n"
-  end
-
-  # "; Secure" comes from the dashboard's own setting, and from nothing else. This module listens with
-  # `:gen_tcp.listen` and has no TLS path, so the transport it serves is always plain HTTP; the only way it
-  # is reached over HTTPS is behind a proxy that terminates TLS, and that is a fact about the deployment
-  # which only the operator can state. It used to read `:enable_tls`, the broker's switch for another port,
-  # which marked the cookie Secure over plain HTTP: browsers refuse to store that, so login failed for
-  # anyone not on localhost (once with a 200 that did nothing; since the login page's CSRF cookie is Secure
-  # too, with a 403 that blames an expired page). Shared by the login cookie and the cookie-clearing
-  # redirects, so a change to the policy cannot make them disagree.
-  defp secure_cookie_flag do
-    if secure_cookie?(), do: "; Secure", else: ""
-  end
-
-  defp secure_cookie?, do: Application.get_env(:malachi, :dashboard_secure_cookie, false)
-
-  # `X-Forwarded-Proto` is read here to REPORT, never to decide. The cookie policy comes from configuration
-  # and nothing a client sends can change it, which is why this needs no trusted-proxy gate. What it buys is
-  # the one diagnosis the server can otherwise not make: whether the policy matches how the browser actually
-  # reached the dashboard. Only a header that is present and disagrees is worth a line, in either direction.
-  # A proxy that forwards nothing is ordinary, so its absence has to stay silent or the warning becomes
-  # noise and stops being read.
-  defp warn_on_proto_mismatch(headers) do
-    case {secure_cookie?(), Map.get(headers, "x-forwarded-proto")} do
-      {_same, nil} -> :ok
-      {true, "https"} -> :ok
-      {false, proto} when proto != "https" -> :ok
-      {true, proto} -> Logger.warning(I18n.t(:dashboard_cookie_secure_over_plain, proto: proto))
-      {false, _https} -> Logger.warning(I18n.t(:dashboard_cookie_plain_over_https))
-    end
-  end
-
-  # The one refusal a misconfigured cookie policy also causes: a browser drops the CSRF cookie when it is
-  # Secure and the page came over plain HTTP, so this login never reaches the success that says so. Only that
-  # case is said here (a plain cookie over HTTPS is kept, and never causes the refusal). The refusal comes
-  # before the login rate limit, from anyone, with a header the client sets itself, so the line is said at
-  # most once an interval (`:dashboard_csrf_warning_interval_ms`, a minute by default): enough to diagnose,
-  # never a flood.
-  defp warn_on_dropped_csrf_cookie(headers) do
-    proto = Map.get(headers, "x-forwarded-proto")
-
-    if secure_cookie?() and is_binary(proto) and proto != "https" and claim_csrf_warning() do
-      Logger.warning(I18n.t(:dashboard_cookie_secure_over_plain, proto: proto))
-    end
-
-    :ok
-  end
-
-  # True when the interval since the last such warning has passed, and marks now as the last. Two refusals
-  # racing may both win once; the bound is on the rate, not an exact count. :persistent_term is written at most
-  # once an interval, so its global cost on update stays negligible.
-  defp claim_csrf_warning do
-    key = {__MODULE__, :csrf_proto_warning}
-    now = System.monotonic_time(:millisecond)
-    interval = Application.get_env(:malachi, :dashboard_csrf_warning_interval_ms, 60_000)
-
-    case :persistent_term.get(key, nil) do
-      last when is_integer(last) and now - last < interval ->
-        false
-
-      _never_or_stale ->
-        :persistent_term.put(key, now)
-        true
-    end
+    "HTTP/1.1 302 Found\r\nLocation: /login\r\nSet-Cookie: #{SessionCookie.clear()}\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n"
   end
 
   # The browser gets the session only as the HttpOnly cookie: no script on the page ever holds it. A script
   # gets it only in the body, and no cookie, so a forged /token request leaves nothing in the browser.
   defp send_login_success(socket, token, headers, :browser) do
-    warn_on_proto_mismatch(headers)
+    SessionCookie.warn_on_proto_mismatch(headers)
 
     headers = [
       {"Content-Type", "application/json"},
-      {"Set-Cookie", "malachi_token=#{token}; HttpOnly; Path=/; SameSite=Strict#{secure_cookie_flag()}"}
+      {"Set-Cookie", SessionCookie.set(token)}
     ]
 
     send_response(socket, "200 OK", headers, Jason.encode!(%{"s" => "ok"}), "/login")
@@ -449,10 +381,13 @@ defmodule Malachi.Dashboard do
     with :ok <- check_login_headers(headers, kind),
          {:ok, %{"username" => username, "password" => password} = body} <- read_json_body(socket, headers),
          :ok <- check_login_token(headers, body, kind) do
-      authenticate_login(socket, headers, client_ip, kind, username, password)
+      case Login.authenticate(username, password, client_ip, extract_user_agent(headers)) do
+        {:ok, token} -> send_login_success(socket, token, headers, kind)
+        {:error, reason} -> send_problem(socket, reason, login_path(kind))
+      end
     else
       {:error, :csrf_rejected} ->
-        warn_on_dropped_csrf_cookie(headers)
+        SessionCookie.warn_on_dropped_csrf_cookie(headers)
         Metrics.increment_dashboard_auth_blocked()
         send_problem(socket, :csrf_rejected, login_path(kind))
 
@@ -470,55 +405,11 @@ defmodule Malachi.Dashboard do
   defp check_login_headers(headers, :token),
     do: if(LoginGuard.json?(headers), do: :ok, else: {:error, :unsupported_media_type})
 
-  defp check_login_token(headers, body, :browser), do: LoginGuard.check_token(headers, body, secure_cookie?())
+  defp check_login_token(headers, body, :browser), do: LoginGuard.check_token(headers, body, SessionCookie.secure?())
   defp check_login_token(_headers, _body, :token), do: :ok
 
   defp login_path(:browser), do: "/login"
   defp login_path(:token), do: "/token"
-
-  defp authenticate_login(socket, headers, client_ip, kind, username, password) do
-    # Said as what it is, as on the wire: the password was not looked at, so nothing counts against it or the address.
-    if Isolation.isolated?(),
-      do: send_problem(socket, :principal_unavailable, login_path(kind)),
-      else: check_login(socket, headers, client_ip, kind, username, password)
-  end
-
-  defp check_login(socket, headers, client_ip, kind, username, password) do
-    case Access.check_login_bucket(client_ip) do
-      :ok ->
-        case Auth.authenticate(username, password, client_ip, extract_user_agent(headers)) do
-          {:ok, token} ->
-            Metrics.increment_dashboard_auth_success()
-
-            AuditLog.log_event(
-              :dashboard_login_success,
-              %{username: username, ip: client_ip},
-              "login",
-              :success,
-              %{}
-            )
-
-            send_login_success(socket, token, headers, kind)
-
-          {:error, _reason} ->
-            Metrics.increment_dashboard_auth_failed()
-
-            AuditLog.log_event(
-              :dashboard_auth_failure,
-              %{username: username, ip: client_ip},
-              "login",
-              :failure,
-              %{reason: :invalid_credentials}
-            )
-
-            send_problem(socket, :invalid_credentials, login_path(kind))
-        end
-
-      {:error, :rate_limit_exceeded, retry_after_ms} ->
-        Metrics.increment_dashboard_auth_blocked()
-        send_problem(socket, {:rate_limited, retry_after_ms}, login_path(kind))
-    end
-  end
 
   # The asset routes, matched by exact path in handle_route/5; every other path goes on to the routes after them.
   @asset_paths Assets.paths()
@@ -534,170 +425,53 @@ defmodule Malachi.Dashboard do
   # Every login page carries a fresh token, in its form and in a cookie (Malachi.HTTP.LoginGuard).
   defp serve_login_page(socket) do
     token = LoginGuard.new_token()
-    headers = [{"Set-Cookie", LoginGuard.set_cookie(token, secure_cookie?())} | @html_headers]
+    headers = [{"Set-Cookie", LoginGuard.set_cookie(token, SessionCookie.secure?())} | @html_headers]
     send_response(socket, "200 OK", headers, login_page_html(token), "/login")
   end
 
-  # --- user management: REST CRUD over the replicated user store. The auth stage already gated these to
-  # the console :admin role (Malachi.Console.Access), so the handlers run only for console admins.
-  # Passwords arrive in the JSON body in the clear, so run the dashboard over TLS in production. ---
+  # --- users, ACLs and storage policies: `Malachi.Console.Users` and `Malachi.Console.PoliciesView` do the work
+  # for both HTTP servers; what is here is this one's framing. ---
 
-  defp handle_list_users(socket) do
-    users =
-      Enum.map(Auth.list_users(), fn %{username: u, permissions: perms, role: role} ->
-        %{
-          "username" => Text.printable(u),
-          "permissions" => Enum.map(perms, &to_string/1),
-          "role" => role && to_string(role)
-        }
-      end)
+  defp handle_users(socket, method, rest, headers, subject) do
+    path = rest |> String.split("/", trim: true) |> Enum.map(&URI.decode/1)
 
-    send_json(socket, "200 OK", %{"s" => "ok", "users" => users})
-  end
-
-  defp handle_create_user(socket, headers) do
-    with {:ok, %{"username" => username, "password" => password} = body} <- read_json_body(socket, headers),
-         {:permissions, {:ok, permissions}} <-
-           {:permissions, Auth.parse_permissions(Map.get(body, "permissions", ["produce", "consume"]))},
-         {:role, {:ok, role}} <- {:role, ConsoleRole.parse(Map.get(body, "role"))} do
-      respond_user_result(socket, Auth.add_user(username, password, permissions, role), "201 Created")
-    else
-      {:permissions, :error} -> send_problem(socket, :invalid_permissions, "/users")
-      {:role, :error} -> send_problem(socket, :invalid_role, "/users")
-      _malformed -> send_problem(socket, :invalid_request, "/users")
+    cond do
+      not users_route?(method, path) -> serve_404(socket)
+      method == "GET" and path == [] -> respond(socket, Users.list(), "/users")
+      method == "GET" -> respond(socket, Users.list_acls(hd(path)), "/users")
+      true -> respond(socket, Users.write(method, path, body_or_nil(socket, headers), Access.actor(subject)), "/users")
     end
   end
 
-  # PUT /users/:username/password rotates a user's password; PUT /users/:username/role sets its console role.
-  defp handle_user_update(socket, rest, headers, actor) do
-    case String.split(rest, "/") do
-      [name, "password"] -> with_path_name(socket, name, &handle_change_password(socket, &1, headers))
-      [name, "role"] -> with_path_name(socket, name, &handle_set_role(socket, &1, headers, actor))
-      _other -> serve_404(socket)
-    end
-  end
-
-  # The body names the role, or `null` (or "none") to remove it. `Auth.set_role/3` audits the change.
-  defp handle_set_role(socket, username, headers, actor) do
-    with {:ok, %{"role" => raw}} <- read_json_body(socket, headers),
-         {:ok, role} <- ConsoleRole.parse(raw) do
-      respond_user_result(socket, Auth.set_role(username, role, actor), "200 OK")
-    else
-      :error -> send_problem(socket, :invalid_role, "/users")
-      _malformed -> send_problem(socket, :invalid_request, "/users")
-    end
-  end
-
-  defp handle_change_password(socket, username, headers) do
-    case read_json_body(socket, headers) do
-      {:ok, %{"password" => password}} ->
-        respond_user_result(socket, Auth.change_password(username, password), "200 OK")
-
-      _malformed ->
-        send_problem(socket, :invalid_request, "/users")
-    end
-  end
-
-  defp handle_delete_user(socket, username, actor),
-    do: respond_user_result(socket, Auth.remove_user(username, actor), "200 OK")
-
-  # --- per-topic ACL management: /users/:username/acls, gated to the console :admin role. ---
-
-  # Routes a /users/<rest> request: `acl_fun.(username)` when `rest` is `"<username>/acls"`, else `fallback`.
-  defp route_acl(socket, rest, acl_fun, fallback) do
-    case String.split(rest, "/") do
-      [name, "acls"] -> with_path_name(socket, name, acl_fun)
-      _other -> fallback.()
-    end
-  end
-
-  defp handle_list_acls(socket, username) do
-    acls =
-      Enum.map(Auth.list_acls(username), fn %{operation: operation, resource: resource} ->
-        %{"operation" => to_string(operation), "resource" => Text.printable(resource)}
-      end)
-
-    send_json(socket, "200 OK", %{"s" => "ok", "acls" => acls})
-  end
-
-  defp handle_grant_acl(socket, username, headers) do
-    with_acl_body(socket, headers, fn operation, pattern ->
-      respond_user_result(socket, Auth.grant_acl(username, operation, pattern), "201 Created")
+  defp users_route?(method, path) do
+    Enum.any?(Access.routes(), fn {route_method, pattern, _level} ->
+      route_method == method and pattern != :any and Access.matches?(pattern, ["users" | path])
     end)
   end
 
-  defp handle_revoke_acl(socket, username, headers) do
-    with_acl_body(socket, headers, fn operation, pattern ->
-      respond_user_result(socket, Auth.revoke_acl(username, operation, pattern), "200 OK")
-    end)
-  end
-
-  # Reads `{operation, pattern}` from the JSON body, parsing the operation string; runs `fun` or answers 400.
-  defp with_acl_body(socket, headers, fun) do
+  defp body_or_nil(socket, headers) do
     case read_json_body(socket, headers) do
-      {:ok, %{"operation" => operation, "pattern" => pattern}} when is_binary(pattern) ->
-        case Auth.parse_acl_operation(operation) do
-          {:ok, op} -> fun.(op, pattern)
-          :error -> send_problem(socket, :invalid_operation, "/users")
-        end
-
-      _malformed ->
-        send_problem(socket, :invalid_request, "/users")
-    end
-  end
-
-  # --- storage policies: thin adapters over Malachi.Policies, which validates, audits and names every
-  # refusal. A policy's fields travel as a JSON object keyed by the flat field name: a key left out
-  # inherits the global value, `null` turns that rule off, and 0 is a real budget. ---
-
-  # A path segment is percent-decoded (leniently: a malformed escape stays as typed); an empty one is not
-  # a name.
-  defp with_path_name(socket, segment, fun) do
-    case URI.decode(segment) do
-      "" -> serve_404(socket)
-      name -> fun.(name)
+      {:ok, body} -> body
+      {:error, _malformed} -> nil
     end
   end
 
   defp handle_list_policies(socket) do
-    case Policies.list() do
-      {:ok, policies} ->
-        listed =
-          policies
-          |> Enum.sort_by(&elem(&1, 0))
-          |> Enum.map(fn {name, policy} -> %{"name" => name, "fields" => Map.new(Policy.to_pairs(policy))} end)
-
-        send_json(socket, "200 OK", %{"s" => "ok", "policies" => listed})
-
-      {:error, reason} ->
-        send_problem(socket, reason, "/policies")
+    with {:ok, policies} <- PoliciesView.list() do
+      {:ok, 200, %{"s" => "ok", "policies" => policies}}
     end
+    |> then(&respond(socket, &1, "/policies"))
   end
 
   defp handle_topic_policy(socket, topic) do
-    case Policies.topic_policy(topic) do
-      {:ok, topic_policy} ->
-        send_json(socket, "200 OK", %{
-          "s" => "ok",
-          "topic" => topic_policy.topic,
-          "policy" => topic_policy.policy,
-          "resolution" => Atom.to_string(topic_policy.resolution),
-          "definition" => topic_policy.definition && Map.new(Policy.to_pairs(topic_policy.definition)),
-          "effective" =>
-            Enum.map(Policies.effective_pairs(topic_policy), fn {field, value, origin} ->
-              %{"field" => field, "value" => value, "origin" => Atom.to_string(origin)}
-            end),
-          "unknown_groups" => topic_policy.unknown_groups
-        })
-
-      {:error, reason} ->
-        send_problem(socket, reason, "/policies")
+    with {:ok, policy} <- PoliciesView.topic(topic) do
+      {:ok, 200, Map.put(policy, "s", "ok")}
     end
+    |> then(&respond(socket, &1, "/policies"))
   end
 
-  defp respond_user_result(socket, :ok, ok_status), do: send_json(socket, ok_status, %{"s" => "ok"})
-
-  defp respond_user_result(socket, {:error, reason}, _ok_status), do: send_problem(socket, reason, "/users")
+  defp respond(socket, {:ok, status, body}, _route), do: send_json(socket, status_line(status), body)
+  defp respond(socket, {:error, reason}, route), do: send_problem(socket, reason, route)
 
   # A single request body is capped at 1 MiB. The dashboard only ever receives small JSON payloads (login,
   # user, ACL), so anything larger is malformed or hostile and is not read.
@@ -769,7 +543,10 @@ defmodule Malachi.Dashboard do
   # JSON dashboard payload otherwise: same auth (any authenticated user), one conventional path.
   defp handle_route(socket, %{method: :GET, path: "/metrics"}, headers, _client_ip, _session) do
     origin = extract_origin(headers)
-    if prometheus_scrape?(headers), do: serve_prometheus(socket, origin), else: serve_metrics(socket, origin)
+
+    if Exposition.prometheus?(Map.get(headers, "accept")),
+      do: serve_prometheus(socket, origin),
+      else: serve_metrics(socket, origin)
   end
 
   defp handle_route(socket, %{method: :GET, path: "/topic"} = request, _headers, _client_ip, _session),
@@ -798,29 +575,10 @@ defmodule Malachi.Dashboard do
   defp handle_route(socket, %{method: :OPTIONS, path: path}, headers, _client_ip, _session),
     do: serve_cors_preflight(socket, headers, path)
 
-  # User management: gated to the console :admin role by the auth stage above.
-  defp handle_route(socket, %{method: :GET, path: "/users"}, _headers, _client_ip, _session),
-    do: handle_list_users(socket)
-
-  defp handle_route(socket, %{method: :POST, path: "/users"}, headers, _client_ip, _session),
-    do: handle_create_user(socket, headers)
-
-  defp handle_route(socket, %{method: :PUT, path: "/users/" <> rest}, headers, _client_ip, session),
-    do: handle_user_update(socket, rest, headers, Access.actor(session))
-
-  # Per-topic ACL management: /users/:username/acls: GET lists, POST grants, DELETE revokes. A DELETE
-  # on a bare /users/:username (no /acls suffix) falls back to deleting the user.
-  defp handle_route(socket, %{method: :GET, path: "/users/" <> rest}, _headers, _client_ip, _session),
-    do: route_acl(socket, rest, &handle_list_acls(socket, &1), fn -> serve_404(socket) end)
-
-  defp handle_route(socket, %{method: :POST, path: "/users/" <> rest}, headers, _client_ip, _session),
-    do: route_acl(socket, rest, &handle_grant_acl(socket, &1, headers), fn -> serve_404(socket) end)
-
-  defp handle_route(socket, %{method: :DELETE, path: "/users/" <> rest}, headers, _client_ip, session),
-    do:
-      route_acl(socket, rest, &handle_revoke_acl(socket, &1, headers), fn ->
-        with_path_name(socket, rest, &handle_delete_user(socket, &1, Access.actor(session)))
-      end)
+  # User and ACL management: gated to the console :admin role by the auth stage above.
+  defp handle_route(socket, %{method: method, path: "/users" <> rest}, headers, _client_ip, session)
+       when rest == "" or binary_part(rest, 0, 1) == "/",
+       do: handle_users(socket, to_string(method), rest, headers, session)
 
   # Storage policies, read by a console :viewer: /policies lists them and /topics/:name/policy reads a
   # topic's effective retention. Defining, deleting and binding are mutations of `/api/v1`
@@ -830,8 +588,8 @@ defmodule Malachi.Dashboard do
 
   defp handle_route(socket, %{method: :GET, path: "/topics/" <> rest}, _headers, _client_ip, _session) do
     case String.split(rest, "/") do
-      [topic, "policy"] ->
-        with_path_name(socket, topic, &handle_topic_policy(socket, &1))
+      [topic, "policy"] when topic != "" ->
+        handle_topic_policy(socket, URI.decode(topic))
 
       _other ->
         serve_404(socket)
@@ -842,68 +600,25 @@ defmodule Malachi.Dashboard do
 
   defp serve_html(socket), do: send_response(socket, "200 OK", @html_headers, dashboard_html(), "/")
 
-  # The light payload served by both /metrics (one-shot) and /stream (per-tick): the BEAM/security system
-  # snapshot plus a per-topic log-stack summary (counts/bytes/groups). The per-range/segment drill-down is
-  # NOT here: it is fetched on demand per topic via /topic, so the stream stays small as segments grow.
-  defp dashboard_metrics do
-    %{system: Metrics.get_system_metrics(), topics: topics_overview()}
-  end
-
-  # A read-only summary of the live log stack (each topic annotated with its failure-domain violation
-  # count), or [] when the broker is not running (e.g. a minimal test boot) so the dashboard degrades
-  # gracefully instead of crashing the connection.
-  defp topics_overview do
-    case Process.whereis(Malachi.LogBroker) do
-      nil -> []
-      _pid -> BrokerServer.topics_overview(Malachi.LogBroker)
-    end
-  end
-
   defp serve_metrics(socket, request_origin) do
-    serve_json(socket, "/metrics", dashboard_metrics(), request_origin)
-  end
-
-  # True when the caller wants the Prometheus exposition format rather than the JSON dashboard payload.
-  defp prometheus_scrape?(headers) do
-    accept = Map.get(headers, "accept", "")
-    String.contains?(accept, "text/plain") or String.contains?(accept, "openmetrics")
+    serve_json(socket, "/metrics", Exposition.snapshot(), request_origin)
   end
 
   defp serve_prometheus(socket, request_origin) do
-    text =
-      Metrics.get_system_metrics()
-      |> Prometheus.export(
-        topics_overview(),
-        Metrics.storage_flush_histogram(),
-        Metrics.retention_snapshot(),
-        Reads.machine_versions(),
-        Metrics.group_lag_snapshot(),
-        Metrics.blocked_ranges()
-      )
-      |> IO.iodata_to_binary()
-
     headers = [{"Content-Type", Prometheus.content_type()}, {"Cache-Control", "no-cache"}]
-    send_response(socket, "200 OK", headers, text, "/metrics", request_origin)
+    send_response(socket, "200 OK", headers, Exposition.prometheus(), "/metrics", request_origin)
   end
 
   # On-demand drill-down for one topic (its ranges and segments), read from `?name=`. 404 for an unknown
   # or missing topic. Keeps the per-second stream light: segment detail is fetched only on expand.
   defp serve_topic_detail(socket, query) do
     name = query |> URI.decode_query() |> Map.get("name")
-    detail = name && with_metadata(nil, &Metadata.topic_detail(&1, name))
+    detail = Exposition.topic_detail(name)
 
     if detail do
       serve_json(socket, "/topic", detail)
     else
       serve_404(socket)
-    end
-  end
-
-  # Runs `fun` against the live broker's metadata, or returns `default` when the broker is not running.
-  defp with_metadata(default, fun) do
-    case Process.whereis(Malachi.LogBroker) do
-      nil -> default
-      _pid -> Malachi.LogBroker |> BrokerServer.metadata() |> fun.()
     end
   end
 
@@ -915,32 +630,11 @@ defmodule Malachi.Dashboard do
   # Liveness: the HTTP server answered, so the node is up. Always 200, unauthenticated (probes).
   defp serve_health(socket), do: serve_status(socket, "/health", 200, "ok")
 
-  # Readiness: 200 once the log broker is running AND has read every metadata vnode at least once, else
-  # 503, so a load balancer / k8s stops routing to a node that is still booting, has lost its broker, or
-  # holds an empty placeholder for a vnode and would answer reads of its topics with an empty page.
+  # Readiness: `Malachi.Console.Probes`.
   defp serve_ready(socket) do
-    if broker_ready?(),
+    if Probes.ready?(),
       do: serve_status(socket, "/ready", 200, "ready"),
       else: serve_status(socket, "/ready", 503, "not_ready")
-  end
-
-  # A short timeout, and a busy broker counts as not ready: a readiness check that blocks on the loop it
-  # reports on would hang exactly when the node is under the pressure worth reporting.
-  #
-  # Readiness deliberately does NOT wait on the cluster feature flags. A node that has not read them is
-  # not yet sure what the cluster has committed to, and gating on that sounds right until you follow it
-  # through the release that introduces the flag store: the store cannot reach a quorum until enough
-  # nodes run a build that has its machine module, and a StatefulSet rolling update will not start the
-  # second pod until the first is Ready, so the rollout would stall on its first step. See
-  # `Malachi.Cluster.ClusterFlagsCache.read?/0`, which is the hook the first feature to need one will
-  # use, once the store is already formed cluster-wide and there is no bootstrap left to deadlock.
-  defp broker_ready? do
-    case Process.whereis(Malachi.LogBroker) do
-      nil -> false
-      pid -> BrokerServer.metadata_ready?(pid, 1_000)
-    end
-  catch
-    :exit, _reason -> false
   end
 
   defp serve_status(socket, route, code, status) do
@@ -976,7 +670,7 @@ defmodule Malachi.Dashboard do
   end
 
   defp send_metrics(socket, access) do
-    json = Jason.encode!(dashboard_metrics())
+    json = Jason.encode!(Exposition.snapshot())
     event = "data: #{json}\n\n"
 
     update_interval = Application.get_env(:malachi, :dashboard_update_interval_ms, 1000)
@@ -991,43 +685,7 @@ defmodule Malachi.Dashboard do
     end
   end
 
-  # The enforced limit for an opt-in action, or nulls when it is not limited.
-  defp action_config_json(action) do
-    RateLimiter.action_config(action) || %{limit: nil, window_ms: nil}
-  end
-
-  defp serve_rate_limits(socket) do
-    rate_limits = %{
-      enabled: Application.get_env(:malachi, :rate_limit_enabled, true),
-      top_blocked: %{
-        auth: format_top_blocked(RateLimiter.get_top_blocked(:auth, 20)),
-        dashboard_auth: format_top_blocked(RateLimiter.get_top_blocked(:dashboard_auth, 20)),
-        dashboard_api: format_top_blocked(RateLimiter.get_top_blocked(:dashboard_api, 20)),
-        api_token: format_top_blocked(RateLimiter.get_top_blocked(:api_token, 20)),
-        publish: format_top_blocked(RateLimiter.get_top_blocked(:publish, 20)),
-        publish_bytes: format_top_blocked(RateLimiter.get_top_blocked(:publish_bytes, 20)),
-        subscribe: format_top_blocked(RateLimiter.get_top_blocked(:subscribe, 20)),
-        channel_publish: format_top_blocked(RateLimiter.get_top_blocked(:channel_publish, 20)),
-        channel_subscribe: format_top_blocked(RateLimiter.get_top_blocked(:channel_subscribe, 20))
-      },
-      config: %{
-        auth: %{
-          limit: Application.get_env(:malachi, :auth_rate_limit, 10),
-          window_ms: Application.get_env(:malachi, :auth_rate_window_ms, 60_000)
-        },
-        # Read through the limiter so the dashboard cannot disagree with what is actually enforced;
-        # an unconfigured action reports a null limit rather than a default nobody applies.
-        dashboard_auth: Access.login_bucket_config(),
-        publish: action_config_json(:publish),
-        publish_bytes: action_config_json(:publish_bytes),
-        subscribe: action_config_json(:subscribe),
-        dashboard_api: action_config_json(:dashboard_api),
-        api_token: action_config_json(:api_token)
-      }
-    }
-
-    serve_json(socket, "/rate_limits", rate_limits)
-  end
+  defp serve_rate_limits(socket), do: serve_json(socket, "/rate_limits", Exposition.rate_limits())
 
   defp serve_logout(socket, headers) do
     # Revoke the session if a token is present
@@ -1066,13 +724,6 @@ defmodule Malachi.Dashboard do
   end
 
   defp serve_404(socket), do: send_problem(socket, :not_found, "/404")
-
-  # Convert list of {identifier, count} tuples to JSON-encodable list of maps
-  defp format_top_blocked(entries) do
-    Enum.map(entries, fn {identifier, count} ->
-      %{"identifier" => to_string(identifier), "count" => count}
-    end)
-  end
 
   defp dashboard_html do
     """

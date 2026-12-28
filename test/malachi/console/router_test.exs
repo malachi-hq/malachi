@@ -57,7 +57,7 @@ defmodule Malachi.Console.RouterTest do
     end
 
     test "every answer carries the dashboard's security headers and no CORS", ctx do
-      for path <- [@script, "/", "/metrics", "/missing.png"] do
+      for path <- [@script, "/", "/login", "/missing.png"] do
         conn = call(ctx.opts, path)
         assert get_resp_header(conn, "x-frame-options") == ["DENY"], path
         assert get_resp_header(conn, "x-content-type-options") == ["nosniff"], path
@@ -291,8 +291,16 @@ defmodule Malachi.Console.RouterTest do
   end
 
   describe "the pipeline" do
+    test "an OPTIONS is a 204 with the security headers and no body", ctx do
+      conn = request(ctx.opts, "OPTIONS", "/login")
+      assert conn.status == 204
+      assert conn.resp_body == ""
+      assert get_resp_header(conn, "x-frame-options") == ["DENY"]
+      assert get_resp_header(conn, "access-control-allow-origin") == []
+    end
+
     test "a method other than GET or HEAD is 405 with Allow", ctx do
-      for method <- ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] do
+      for method <- ["POST", "PUT", "DELETE", "PATCH"] do
         conn = request(ctx.opts, method, "/")
         assert conn.status == 405, method
         assert get_resp_header(conn, "allow") == ["GET, HEAD"]

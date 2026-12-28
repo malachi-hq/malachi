@@ -251,6 +251,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Cluster.Retention
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
+  alias Malachi.Console.Admission
   alias Malachi.Console.BlockedListing
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
@@ -281,12 +282,13 @@ defmodule Malachi.Console.Api do
   @doc "Answers an `/api/v1` request."
   @spec call(Plug.Conn.t()) :: Plug.Conn.t()
   def call(%Plug.Conn{path_info: ["api", "v1" | path]} = conn) do
-    case Enum.filter(routes(), fn {_method, pattern} -> matches?(pattern, path) end) do
+    case Enum.filter(routes(), fn {_method, pattern} -> Access.matches?(pattern, path) end) do
       [] ->
         problem(conn, :not_found)
 
       matching ->
-        methods = matching |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+        methods =
+          matching |> Enum.flat_map(fn {method, pattern} -> answered_methods(method, pattern) end) |> Enum.uniq()
 
         if conn.method in methods,
           do: authorized(conn, path),
@@ -304,48 +306,23 @@ defmodule Malachi.Console.Api do
     for {method, ["api", "v1" | pattern], _level} <- Access.routes(), do: {method, pattern}
   end
 
-  defp matches?(pattern, path) when length(pattern) != length(path), do: false
-
-  defp matches?(pattern, path) do
-    pattern
-    |> Enum.zip(path)
-    |> Enum.all?(fn
-      {:param, segment} -> segment != ""
-      {literal, segment} -> literal == segment
-    end)
-  end
+  # A `HEAD` is the `GET` without its body, except where the body is what the request costs: the event stream,
+  # which would never end, and the reads of records.
+  defp answered_methods("GET", ["stream"]), do: ["GET"]
+  defp answered_methods("GET", pattern), do: if("records" in pattern, do: ["GET"], else: ["GET", "HEAD"])
+  defp answered_methods(method, _pattern), do: [method]
 
   defp authorized(conn, path) do
-    token = Access.token(header(conn, "authorization"), header(conn, "cookie"))
+    case Admission.admit(conn) do
+      {:ok, subject, conn} -> admitted(conn, path, subject)
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
 
-    request = %{
-      ip: IPAddress.format(conn.remote_ip),
-      user_agent: header(conn, "user-agent") || "",
-      method: conn.method,
-      path: conn.request_path
-    }
-
-    case Access.admit(token, Access.required_role(conn.method, conn.request_path), request) do
-      {:ok, subject} ->
-        case Access.mutation(conn.method, conn.request_path) do
-          nil ->
-            conn
-            |> put_private(:malachi_console_origin, %{token: token, ip: request.ip, user_agent: request.user_agent})
-            |> fetch_query_params()
-            |> serve(path, subject)
-
-          {module, raw_params, mode} ->
-            mutate(conn, module, raw_params, subject, mode)
-        end
-
-      {:error, :api_rate_limit_exceeded, retry_after_ms, _digest, _username} ->
-        problem(conn, {:rate_limited, retry_after_ms})
-
-      {:error, :rate_limit_exceeded, retry_after_ms} ->
-        problem(conn, {:rate_limited, retry_after_ms})
-
-      {:error, reason} ->
-        problem(conn, reason)
+  defp admitted(conn, path, subject) do
+    case Access.mutation(conn.method, conn.request_path) do
+      nil -> conn |> fetch_query_params() |> serve(path, subject)
+      {module, raw_params, mode} -> mutate(conn, module, raw_params, subject, mode)
     end
   end
 
@@ -358,14 +335,14 @@ defmodule Malachi.Console.Api do
   end
 
   defp decode_param(raw, {:ok, acc}) do
-    case decode_segment(raw) do
+    case Admission.decode_segment(raw) do
       {:ok, param} -> {:cont, {:ok, [param | acc]}}
       :error -> {:halt, :error}
     end
   end
 
   defp serve(conn, ["records"], subject) do
-    case Records.search(conn, subject, conn.private.malachi_console_origin) do
+    case Records.search(conn, subject, Admission.origin(conn)) do
       %Plug.Conn{} = conn -> conn
       {:error, reason} -> problem(conn, reason)
     end
@@ -491,7 +468,7 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["groups", raw_group], _subject) do
-    with {:ok, group} <- decode_segment(raw_group),
+    with {:ok, group} <- Admission.decode_segment(raw_group),
          topic when is_binary(topic) and topic != "" <- conn.query_params["topic"],
          {:ok, time_lag?} <- flag(conn.query_params["time_lag"]),
          {:ok, metadata, sample_members} <- sampled_metadata() do
@@ -580,7 +557,7 @@ defmodule Malachi.Console.Api do
       StreamAccess.watch(
         subject,
         Access.required_role(conn.method, conn.request_path),
-        conn.private.malachi_console_origin
+        Admission.origin(conn)
       )
 
     Malachi.Console.Stream.serve(conn, access, stream_opts())
@@ -660,8 +637,8 @@ defmodule Malachi.Console.Api do
   end
 
   defp record(conn, raw_topic, cursor, subject, form) do
-    with {:ok, topic} <- decode_segment(raw_topic),
-         %Plug.Conn{} = conn <- Records.record(conn, subject, conn.private.malachi_console_origin, topic, cursor, form) do
+    with {:ok, topic} <- Admission.decode_segment(raw_topic),
+         %Plug.Conn{} = conn <- Records.record(conn, subject, Admission.origin(conn), topic, cursor, form) do
       conn
     else
       :error -> problem(conn, :invalid_request)
@@ -670,7 +647,7 @@ defmodule Malachi.Console.Api do
   end
 
   defp with_topic(conn, raw_topic, listing, build) do
-    case decode_segment(raw_topic) do
+    case Admission.decode_segment(raw_topic) do
       {:ok, topic} ->
         with_metadata(conn, listing, fn metadata ->
           if TopicsView.topic?(metadata, topic),
@@ -701,15 +678,6 @@ defmodule Malachi.Console.Api do
       {:error, :unavailable} ->
         {:error, :metadata_unavailable}
     end
-  end
-
-  # A path segment arrives percent-encoded (`path_info` is not decoded); a topic name is the decoded text.
-  # `URI.decode/1` leaves a malformed escape such as `%zz` as it is, which would then be looked up as a name,
-  # so a `%` not followed by two hex digits is refused here. So is a name that is not UTF-8, which no answer
-  # could carry back.
-  defp decode_segment(raw) do
-    name = URI.decode(raw)
-    if raw =~ ~r/%(?![0-9A-Fa-f]{2})/ or not String.valid?(name), do: :error, else: {:ok, name}
   end
 
   defp flag(nil), do: {:ok, false}
@@ -888,13 +856,6 @@ defmodule Malachi.Console.Api do
 
   defp role_string(nil), do: nil
   defp role_string(role), do: Atom.to_string(role)
-
-  defp header(conn, name) do
-    case get_req_header(conn, name) do
-      [value | _rest] -> value
-      [] -> nil
-    end
-  end
 
   defp json(conn, status, body), do: Response.json(conn, status, body)
   defp problem(conn, error), do: Response.problem(conn, error)
