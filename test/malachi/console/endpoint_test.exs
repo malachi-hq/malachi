@@ -8,6 +8,8 @@ defmodule Malachi.Console.EndpointTest do
   alias Malachi.Console.Assets
   alias Malachi.Console.Endpoint
   alias Malachi.Console.HeaderDeadline
+  alias Malachi.Console.Slots
+  alias Malachi.Metrics
   alias Malachi.Test.ConsoleFixture
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.HttpClient
@@ -306,6 +308,59 @@ defmodule Malachi.Console.EndpointTest do
     end
   end
 
+  describe "the bound per address" do
+    setup do
+      on_exit(fn ->
+        for key <- [:console_max_connections_per_ip, :console_proxy_addresses],
+            do: Application.delete_env(:malachi, key)
+      end)
+    end
+
+    defp held, do: Map.get(Slots.in_use(:connections), {127, 0, 0, 1}, 0)
+
+    defp await_held(count, attempts \\ 200) do
+      cond do
+        held() == count -> :ok
+        attempts == 0 -> flunk("#{held()} connections counted, expected #{count}")
+        true -> Process.sleep(10) && await_held(count, attempts - 1)
+      end
+    end
+
+    test "a connection past it is closed unanswered and counted, and one that ends makes room", %{dir: dir} do
+      port = start!(dir)
+      await_held(0)
+      Application.put_env(:malachi, :console_max_connections_per_ip, 2)
+      blocked = Metrics.get_system_metrics().rate_limiting.connection_blocks
+
+      # idle: neither has sent a byte
+      {:ok, first} = HttpClient.connect(port)
+      {:ok, second} = HttpClient.connect(port)
+      await_held(2)
+
+      {:ok, third} = HttpClient.connect(port)
+      assert {:error, :closed} = :gen_tcp.recv(third, 0, 2_000)
+      assert Metrics.get_system_metrics().rate_limiting.connection_blocks == blocked + 1
+      assert held() == 2
+
+      :gen_tcp.close(first)
+      await_held(1)
+      assert %{status: 200} = HttpClient.get(port, "/health")
+
+      :gen_tcp.close(second)
+      await_held(0)
+    end
+
+    test "a connection cut off at the header deadline stops counting", %{dir: dir} do
+      Application.put_env(:malachi, :dashboard_recv_timeout_ms, 200)
+      port = start!(dir)
+      await_held(0)
+      {:ok, socket} = HttpClient.connect(port)
+      :ok = HttpClient.send_raw(socket, "GET / HTTP/1.1\r\nHost:")
+      await_held(1)
+      await_held(0)
+    end
+  end
+
   describe "bandit_options/2" do
     test "maps the shared header limits and the read deadline" do
       Application.put_env(:malachi, :dashboard_max_header_count, 7)
@@ -319,7 +374,8 @@ defmodule Malachi.Console.EndpointTest do
       assert opts[:thousand_island_options][:read_timeout] == 2_468
       assert opts[:thousand_island_options][:handler_module] == HeaderDeadline
       assert opts[:http_2_options] == [enabled: false]
-      assert {Malachi.Console.Router, %{manifest: :absent, max_header_bytes: 1_400}} = opts[:plug]
+      assert {Malachi.Console.Router, %{manifest: {Assets, _ref} = key, max_header_bytes: 1_400}} = opts[:plug]
+      assert Assets.published(key) == :absent
       assert opts[:scheme] == :http
       assert opts[:startup_log] == false
       assert opts[:http_options] == [compress: false, log_protocol_errors: false]
@@ -414,6 +470,7 @@ defmodule Malachi.Console.EndpointTest do
 
     test "what answers the console's reads runs whether or not this node serves the console" do
       assert Malachi.Application.console_read_children() == [
+               Malachi.Console.Slots,
                {Task.Supervisor, name: Malachi.Console.SamplerTasks},
                Malachi.Console.Sampler,
                Malachi.Console.StreamHub,
@@ -423,6 +480,7 @@ defmodule Malachi.Console.EndpointTest do
 
       # the application starts them apart from the listener: they are running on the test node
       for name <- [
+            Malachi.Console.Slots,
             Malachi.Console.SamplerTasks,
             Malachi.Console.Sampler,
             Malachi.Console.StreamHub,

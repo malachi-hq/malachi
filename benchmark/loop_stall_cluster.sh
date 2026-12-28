@@ -2,7 +2,7 @@
 # One sample of the loop stall of issue #283 on the three-node cluster, for the tree this script sits in.
 #
 # Starts a fresh RF=3 cluster on the per-node named volumes (scripts/chaos_lib.sh), seeds single-range
-# topics through node 1, then samples node 1's `GET /ready` every 20ms (benchmark/support/ready_probe.exs)
+# topics through node 1, then samples node 1's `GET /topic` every 20ms (benchmark/support/ready_probe.exs)
 # for 55s: 15s healthy, then node 3 frozen with `docker pause` for 40s, which is a peer that drops what it
 # is sent rather than refusing it, so every call to it costs its whole timeout. 40s stays under the
 # distribution tick (60s), past which the peers disconnect, calls fail at once and the stall would vanish

@@ -124,6 +124,13 @@ defmodule Malachi.ConfigTest do
     end
   end
 
+  describe "addresses/2" do
+    test "blank items are skipped, and anything that is not an address stops the node" do
+      assert Config.addresses("MALACHI_X", " , 10.0.0.7,") == [{10, 0, 0, 7}]
+      assert_raise RuntimeError, ~r/MALACHI_X.*10\.0\.0\.0\/8/, fn -> Config.addresses("MALACHI_X", "10.0.0.0/8") end
+    end
+  end
+
   describe "retention_bound/2" do
     test "absent or blank is no bound, and a bound is a whole number from 0 through 2^64 - 1" do
       assert Config.retention_bound("MALACHI_X", nil) == nil

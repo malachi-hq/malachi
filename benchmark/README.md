@@ -608,7 +608,7 @@ AB_CELLS="restart:100:67108864:volume:10 burst:12:67108864:volume:10" \
 
 A paired A/B of how long a node's broker loop keeps a client waiting while one peer is frozen (issue
 #283, Part 2). One sample is a fresh three-node cluster (`loop_stall_cluster.sh`, through
-`scripts/chaos_lib.sh`): single-range topics are seeded, node 1's `GET /ready` is sampled every 20ms
+`scripts/chaos_lib.sh`): single-range topics are seeded, node 1's `GET /topic` is sampled every 20ms
 (`support/ready_probe.exs`), and node 3 is frozen with `docker pause` for 40s, under the distribution
 tick. The frozen window's latencies are judged by `support/paired_stats.exs`. It brings a cluster up,
 so it is serial with every chaos drill: check `docker ps` first.

@@ -16,7 +16,7 @@ defmodule Malachi.Console.RouterTest do
   setup do
     dir = ConsoleFixture.bundle!()
     manifest = Assets.build(dir)
-    %{dir: dir, manifest: manifest, opts: Router.init(%{manifest: manifest, max_header_bytes: 32_768})}
+    %{dir: dir, manifest: manifest, opts: Router.init(%{manifest: Assets.publish(manifest), max_header_bytes: 32_768})}
   end
 
   defp call(opts, path, headers \\ []), do: request(opts, "GET", path, headers)
@@ -236,7 +236,7 @@ defmodule Malachi.Console.RouterTest do
       link = TmpDir.path("console_root_link")
       File.ln_s!(ctx.dir, link)
       on_exit(fn -> File.rm(link) end)
-      opts = Router.init(%{manifest: Assets.build(link), max_header_bytes: 32_768})
+      opts = Router.init(%{manifest: Assets.publish(Assets.build(link)), max_header_bytes: 32_768})
 
       assert call(opts, @script).status == 200
       assert call(opts, "/").status == 200
@@ -311,7 +311,7 @@ defmodule Malachi.Console.RouterTest do
       opts =
         capture_log(fn -> send(self(), Assets.build(ConsoleFixture.headless_bundle!())) end)
         |> then(fn _ -> receive do: (manifest -> manifest) end)
-        |> then(&Router.init(%{manifest: &1, max_header_bytes: 32_768}))
+        |> then(&Router.init(%{manifest: Assets.publish(&1), max_header_bytes: 32_768}))
 
       for path <- ["/", "/assets/app.js", "/index.html"] do
         conn = call(opts, path)

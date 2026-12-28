@@ -21,7 +21,7 @@ defmodule Malachi.Console.RouterCorsTest do
 
     Application.put_env(:malachi, :dashboard_cors_enabled, true)
     Application.put_env(:malachi, :dashboard_cors_origins, ["*"])
-    %{opts: Router.init(%{manifest: Assets.build(ConsoleFixture.bundle!()), max_header_bytes: 32_768})}
+    %{opts: Router.init(%{manifest: Assets.publish(Assets.build(ConsoleFixture.bundle!())), max_header_bytes: 32_768})}
   end
 
   test "/metrics, and only /metrics, grants CORS when it is on", %{opts: opts} do

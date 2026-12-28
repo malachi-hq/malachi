@@ -1,8 +1,8 @@
 # How long a node's broker loop keeps a caller waiting, sampled from outside (issue #283).
 #
-# `GET /ready` answers from `Malachi.BrokerServer.metadata_ready?/2`, a call into the broker's own loop with a
-# one second bound (`Malachi.Dashboard`), so its latency is how long that loop made a client wait, read the
-# same way on any build. Run inside the cluster's compose network by benchmark/loop_stall_cluster.sh:
+# `GET /topic` answers from `Malachi.BrokerServer.metadata/1`, a call into the broker's own loop on every request,
+# so its latency is how long that loop made a client wait, read the same way on any build. `/ready` no longer
+# does: it answers from a sample at most a second old. Run inside the cluster's compose network by benchmark/loop_stall_cluster.sh:
 #
 #   PROBE_HOST=malachi1 PROBE_SECONDS=55 mix run --no-start benchmark/support/ready_probe.exs
 #
@@ -25,29 +25,41 @@ defmodule ReadyProbe do
     IO.puts("READY_PROBE_STARTED")
 
     started = System.monotonic_time(:millisecond)
-    samples = sample(host, started, started + seconds * 1_000, [])
+    samples = sample({host, token(host)}, started, started + seconds * 1_000, [])
     IO.puts(@marker <> Jason.encode!(%{host: host, interval_ms: @interval_ms, samples: samples}))
   end
 
-  defp sample(host, started, deadline, acc) do
+  defp sample(target, started, deadline, acc) do
     now = System.monotonic_time(:millisecond)
 
     if now >= deadline do
       Enum.reverse(acc)
     else
-      {elapsed_us, status} = :timer.tc(fn -> ready(host) end)
+      {elapsed_us, status} = :timer.tc(fn -> topic(target) end)
       Process.sleep(@interval_ms)
-      sample(host, started, deadline, [[now - started, elapsed_us, status] | acc])
+      sample(target, started, deadline, [[now - started, elapsed_us, status] | acc])
     end
   end
 
-  defp ready(host) do
-    url = ~c"http://#{host}:4041/ready"
+  # A 404 (nothing was seeded) has asked the loop just the same.
+  defp topic({host, token}) do
+    url = ~c"http://#{host}:4041/topic?name=stall_1"
+    headers = [{~c"authorization", ~c"Bearer #{token}"}]
 
-    case :httpc.request(:get, {url, []}, [timeout: @request_timeout_ms], []) do
+    case :httpc.request(:get, {url, headers}, [timeout: @request_timeout_ms], []) do
       {:ok, {{_version, status, _reason}, _headers, _body}} -> status
       {:error, reason} -> inspect(reason)
     end
+  end
+
+  defp token(host) do
+    url = ~c"http://#{host}:4041/token"
+    body = Jason.encode!(%{username: "admin", password: "admin123"})
+
+    {:ok, {{_version, 200, _reason}, _headers, answer}} =
+      :httpc.request(:post, {url, [], ~c"application/json", body}, [timeout: @request_timeout_ms], [])
+
+    answer |> IO.iodata_to_binary() |> Jason.decode!() |> Map.fetch!("token")
   end
 
   defp seed_topics(host, count) do

@@ -382,6 +382,10 @@ config :malachi,
   vnode_stray_sweep_interval_ms: parse_int.("MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS", 60_000),
   vnode_stray_dir_min_age_ms: parse_int.("MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS", 600_000)
 
+positive_int = fn var, setting, default ->
+  Malachi.Config.checked(parse_int.(var, default), setting, default, &(is_integer(&1) and &1 > 0))
+end
+
 # Everything in this block is owned by config/test.exs when running tests. runtime.exs is evaluated after
 # the environment file, so setting any of it unconditionally would silently overwrite the test values,
 # which for the rate limits are deliberately permissive (integration tests make many connections), and
@@ -396,13 +400,16 @@ if config_env() != :test do
     console_enabled: System.get_env("MALACHI_CONSOLE_ENABLED") != "false",
     # How old a sample of costly state the console reads may be before it is taken again
     # (`Malachi.Console.Sampler`): the most each such read costs is one per interval, however many look.
-    console_sample_ms:
-      Malachi.Config.checked(
-        parse_int.("MALACHI_CONSOLE_SAMPLE_MS", 1_000),
-        :console_sample_ms,
-        1_000,
-        &(is_integer(&1) and &1 > 0)
-      ),
+    console_sample_ms: positive_int.("MALACHI_CONSOLE_SAMPLE_MS", :console_sample_ms, 1_000),
+    # What one address and one user may hold of the console's listener (`Malachi.Console.ConnectionCap`,
+    # `Malachi.Console.Stream`), and the proxies whose address stands for many clients.
+    console_max_connections_per_ip:
+      positive_int.("MALACHI_CONSOLE_MAX_CONN_PER_IP", :console_max_connections_per_ip, 128),
+    console_proxy_addresses:
+      Malachi.Config.addresses("MALACHI_CONSOLE_PROXY_ADDRESSES", System.get_env("MALACHI_CONSOLE_PROXY_ADDRESSES")),
+    console_max_streams_per_user:
+      positive_int.("MALACHI_CONSOLE_MAX_STREAMS_PER_USER", :console_max_streams_per_user, 8),
+    console_max_streams: positive_int.("MALACHI_CONSOLE_MAX_STREAMS", :console_max_streams, 256),
     # Rate limiting configuration
     auth_rate_limit: parse_int.("MALACHI_AUTH_RATE_LIMIT", 10),
     auth_rate_window_ms: parse_int.("MALACHI_AUTH_RATE_WINDOW_MS", 60_000),

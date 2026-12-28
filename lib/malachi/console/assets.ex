@@ -59,6 +59,25 @@ defmodule Malachi.Console.Assets do
 
   @type t :: %{files: %{required(String.t()) => entry()}, index: entry()} | :absent
 
+  @typedoc "Where a manifest is published for the requests to read."
+  @type key :: {module(), binary()}
+
+  @doc """
+  Publishes a manifest and answers its key. What the endpoint hands its plug is copied into every connection's
+  process, and a manifest lists every file of the bundle, so connections share this one instead. The key comes from
+  the manifest, so an endpoint that restarts over the same bundle leaves nothing behind.
+  """
+  @spec publish(t()) :: key()
+  def publish(manifest) do
+    key = {__MODULE__, manifest |> :erlang.term_to_binary() |> :erlang.md5()}
+    :persistent_term.put(key, manifest)
+    key
+  end
+
+  @doc "The manifest published under `key`."
+  @spec published(key()) :: t()
+  def published(key), do: :persistent_term.get(key)
+
   # A file under assets/ whose name ends in a build hash, as Vite writes it (app-B9x1C4d5.js), never
   # has different bytes under the same name, so a browser may keep it for a year without asking.
   # Everything else, index.html first and any name the rule below does not recognize as hashed even

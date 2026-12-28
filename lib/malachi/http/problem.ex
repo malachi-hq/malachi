@@ -44,6 +44,7 @@ defmodule Malachi.HTTP.Problem do
     "errors.http.unsupported_media_type" => 415,
     "errors.http.header_fields_too_large" => 431,
     "errors.http.rate_limited" => 429,
+    "errors.streams.limit_reached" => 429,
     "errors.users.exists" => 409,
     "errors.users.not_found" => 404,
     "errors.users.invalid_permissions" => 400,
@@ -188,6 +189,9 @@ defmodule Malachi.HTTP.Problem do
 
   defp classify({:rate_limited, retry_after_ms}),
     do: {"errors.http.rate_limited", %{"retry_after_ms" => retry_after_ms}}
+
+  defp classify({:stream_limit, scope, limit}),
+    do: {"errors.streams.limit_reached", %{"scope" => Atom.to_string(scope), "limit" => limit}}
 
   defp classify(:user_exists), do: {"errors.users.exists", %{}}
   defp classify(:user_not_found), do: {"errors.users.not_found", %{}}

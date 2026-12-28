@@ -380,6 +380,9 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CONSOLE_PORT` | 4042 | Operator console port |
 | `MALACHI_CONSOLE_ENABLED` | true | `false` starts no console listener |
 | `MALACHI_CONSOLE_SAMPLE_MS` | 1000 | How old a sample of costly state the console API reads may be before it is taken again |
+| `MALACHI_CONSOLE_MAX_CONN_PER_IP` | 128 | Connections one address may hold on the console port (an IPv6 client counts by its /64) |
+| `MALACHI_CONSOLE_PROXY_ADDRESSES` | (none) | Proxies in front of the console, separated by commas: each may hold all the port takes but one address's share |
+| `MALACHI_CONSOLE_MAX_STREAMS_PER_USER` / `MALACHI_CONSOLE_MAX_STREAMS` | 8 / 256 | Live streams one user, and one node, may have open; past it the console answers 429 |
 | `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` | 1048576 | What record searches may read on a node, all of them together, in charged bytes a second |
 | `MALACHI_RECORD_SCAN_READERS` | 8 | Search readers a node runs at once |
 | `MALACHI_RECORD_SCAN_SEARCHES` / `_SEARCHES_PER_USER` | 8 / 2 | Searches a node receives at once, in all and from one user |

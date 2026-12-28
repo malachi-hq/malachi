@@ -33,7 +33,7 @@ defmodule Malachi.Console.Endpoint do
   keep alive connections cannot pile up without limit: 10 acceptors (`:console_num_acceptors`) and
   1024 connections in total (`:console_max_connections`). Thousand Island counts connections per
   acceptor, so the total is split evenly and rounded up (103 each by default). A connection past its
-  acceptor's share waits for one to close, up to five seconds, and is then closed unanswered. Compression at request time is off: assets ship
+  acceptor's share waits for one to close, up to five seconds, and is then closed unanswered. One address holds at most 128 of them (`Malachi.Console.ConnectionCap`). Compression at request time is off: assets ship
   precompressed, and Bandit would not compress a response carrying a strong ETag anyway.
 
   ## Authentication during the transition
@@ -125,7 +125,7 @@ defmodule Malachi.Console.Endpoint do
     max_connections = positive_setting(:console_max_connections, @default_max_connections)
 
     [
-      plug: {Malachi.Console.Router, %{manifest: manifest, max_header_bytes: headers.total}},
+      plug: {Malachi.Console.Router, %{manifest: Assets.publish(manifest), max_header_bytes: headers.total}},
       scheme: :http,
       port: port,
       startup_log: false,

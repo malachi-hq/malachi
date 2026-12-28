@@ -53,7 +53,11 @@ answers `503` as described below.
   modification time, nor a swap made between the check and the send. Replace a bundle by restarting the
   node, not by writing into it.
 - **Limits.** The header limits and read deadline are the dashboard's (`MALACHI_DASHBOARD_MAX_HEADER_*`),
-  and an idle keep alive connection is closed after that deadline.
+  and an idle keep alive connection is closed after that deadline. One address may hold 128 connections
+  (`MALACHI_CONSOLE_MAX_CONN_PER_IP`), and one past that is closed unanswered. Behind a proxy or a load balancer
+  that hides the client's address, name its addresses in `MALACHI_CONSOLE_PROXY_ADDRESSES`, or all its clients
+  share the bound of one. A user may have 8 live streams open (one per console tab) and a node 256
+  (`MALACHI_CONSOLE_MAX_STREAMS_PER_USER`, `MALACHI_CONSOLE_MAX_STREAMS`).
 - **Sessions.** The application shell needs no login; the `/api/v1` routes do, with
   `Authorization: Bearer` or the `malachi_token` cookie a login on the dashboard sets, which the browser
   also sends to the console's port on the same host. Each route requires a console role

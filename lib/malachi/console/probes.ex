@@ -15,8 +15,8 @@ defmodule Malachi.Console.Probes do
   is the hook the first feature to need one will use.
   """
 
-  alias Malachi.BrokerServer
   alias Malachi.Console.Response
+  alias Malachi.Console.Samples
 
   @doc "Answers `GET /health`."
   @spec health(Plug.Conn.t()) :: Plug.Conn.t()
@@ -31,16 +31,15 @@ defmodule Malachi.Console.Probes do
   end
 
   @doc """
-  Whether the node is ready. A short timeout, and a busy broker counts as not ready: a check that blocks on
-  the loop it reports on would hang exactly when the node is under the pressure worth reporting.
+  Whether the node is ready, from a sample at most a second old (`Malachi.Console.Samples.ready/0`): the route is
+  public and the answer comes from the process that serves appends, which anyone could otherwise keep busy. A busy
+  broker counts as not ready, and so does an answer that is no longer current.
   """
   @spec ready?() :: boolean()
   def ready? do
-    case Process.whereis(Malachi.LogBroker) do
-      nil -> false
-      pid -> BrokerServer.metadata_ready?(pid, 1_000)
-    end
+    Process.whereis(Malachi.LogBroker) != nil and match?({:ok, %{value: true, stale: false}}, Samples.ready())
   catch
+    # no sampler to ask, while the node starts or stops
     :exit, _reason -> false
   end
 end

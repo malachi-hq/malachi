@@ -1744,6 +1744,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "Requisições demais. Tente de novo em %{retry_after_ms} ms.",
       "en_US" => "Too many requests. Try again in %{retry_after_ms} ms."
     },
+    "errors.streams.limit_reached" => %{
+      "pt_BR" => "Já há %{limit} streams abertos, o máximo permitido. Feche outra aba do console e tente de novo.",
+      "en_US" => "%{limit} streams are open already, the most allowed. Close another console tab and try again."
+    },
     "errors.users.exists" => %{
       "pt_BR" => "Esse usuário já existe.",
       "en_US" => "That user already exists."

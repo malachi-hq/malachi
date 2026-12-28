@@ -18,6 +18,9 @@ defmodule Malachi.Console.HeaderDeadline do
       request and that request's headers share one deadline, whether the next request arrives later
       or was already pipelined behind this one.
 
+  Before any of that, the connection is counted against its address
+  (`Malachi.Console.ConnectionCap`), and closed at once when that address holds its share already.
+
   The watchdog is registered in a `Registry` rather than the process dictionary because Bandit clears
   the dictionary between keep alive requests. It monitors its connection and exits with it.
 
@@ -28,7 +31,9 @@ defmodule Malachi.Console.HeaderDeadline do
   use ThousandIsland.Handler
 
   alias Bandit.DelegatingHandler
+  alias Malachi.Console.ConnectionCap
   alias Malachi.HTTP.Limits
+  alias ThousandIsland.Socket
 
   @registry Malachi.Console.HeaderDeadlines
 
@@ -55,6 +60,21 @@ defmodule Malachi.Console.HeaderDeadline do
 
   @impl ThousandIsland.Handler
   def handle_connection(socket, state) do
+    case admit(socket) do
+      :ok -> watched(socket, state)
+      :refused -> {:close, state}
+    end
+  end
+
+  # A peer that cannot be read has already gone, which Bandit finds out by itself.
+  defp admit(socket) do
+    case Socket.peername(socket) do
+      {:ok, {address, _port}} when is_tuple(address) -> ConnectionCap.admit(address)
+      _gone -> :ok
+    end
+  end
+
+  defp watched(socket, state) do
     connection = self()
     deadline = Limits.recv_timeout_ms()
     watchdog = spawn(fn -> watch(connection, socket, deadline) end)
@@ -91,7 +111,7 @@ defmodule Malachi.Console.HeaderDeadline do
   # which traps exits, as an exit from its own port. Bandit ignores that message, so without this
   # clause the connection would linger until its read timeout; it stops here instead.
   @impl GenServer
-  def handle_info({:EXIT, port, _reason}, {%ThousandIsland.Socket{socket: port} = socket, state}) do
+  def handle_info({:EXIT, port, _reason}, {%Socket{socket: port} = socket, state}) do
     {:stop, {:shutdown, :header_deadline}, {socket, state}}
   end
 

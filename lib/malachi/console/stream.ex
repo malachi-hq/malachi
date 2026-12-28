@@ -17,6 +17,11 @@ defmodule Malachi.Console.Stream do
   `Malachi.Console.Api`), because the client reads the stream through `fetch` and can re-authenticate on
   it. Once the 200 is sent, an error is an `error` event on the stream.
 
+  A user may have 8 streams open at once and a node 256 (`:console_max_streams_per_user`,
+  `:console_max_streams`); past either, the answer is a 429 (`errors.streams.limit_reached`) naming the bound.
+  The slot is taken before the 200 is sent, and returned however the stream ends (`Malachi.Console.Slots`). The
+  connection closes with the stream.
+
   The stream is authorized when it opens, as `Malachi.Console.Access` describes, and checked again while it
   runs: it ends once the session or API token that opened it no longer admits it
   (`Malachi.Console.StreamAccess`). A subscriber that
@@ -29,16 +34,63 @@ defmodule Malachi.Console.Stream do
 
   import Plug.Conn
 
+  alias Malachi.Console.ConnectionCap
+  alias Malachi.Console.Response
+  alias Malachi.Console.Slots
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
 
   @retry_ms 5_000
   @default_heartbeat_ms 15_000
   @behind_threshold 100
+  @default_per_user 8
+  @default_per_node 256
 
-  @doc "Opens the stream on an authorized `conn` and serves it until the client goes away or `access` ends."
+  @doc """
+  Opens the stream on an authorized `conn` and serves it until the client goes away or `access` ends, or answers
+  429 when its user, or the node, has as many open as it may.
+  """
   @spec serve(Plug.Conn.t(), StreamAccess.t(), keyword()) :: Plug.Conn.t()
   def serve(conn, access, opts \\ []) do
+    {scope, holder} = holder(access)
+    limits = limits()
+
+    case Slots.take(:streams, holder, limits) do
+      :ok ->
+        # counted as a stream from here on, and no longer as one of its address's connections
+        ConnectionCap.release()
+
+        try do
+          open(conn, access, opts)
+        after
+          Slots.give_back(:streams)
+        end
+
+      {:error, :key} ->
+        Response.problem(conn, {:stream_limit, scope, limits.key})
+
+      {:error, :node} ->
+        Response.problem(conn, {:stream_limit, :node, limits.node})
+
+      {:error, :unavailable} ->
+        Response.problem(conn, :streams_unavailable)
+    end
+  end
+
+  # With authentication off every client is the same nobody, so they are told apart by address.
+  defp holder(%{subject: %{username: username}}) when is_binary(username), do: {:user, {:user, username}}
+  defp holder(%{origin: %{ip: ip}}), do: {:address, {:address, ip}}
+
+  @doc "How many streams one user, and this node, may have open."
+  @spec limits() :: Slots.limits()
+  def limits do
+    %{
+      key: Application.get_env(:malachi, :console_max_streams_per_user, @default_per_user),
+      node: Application.get_env(:malachi, :console_max_streams, @default_per_node)
+    }
+  end
+
+  defp open(conn, access, opts) do
     hub = Keyword.get(opts, :hub, StreamHub)
     heartbeat = Keyword.get_lazy(opts, :heartbeat_ms, &heartbeat_ms/0)
     last_event_id = last_event_id(conn)
@@ -48,6 +100,8 @@ defmodule Malachi.Console.Stream do
       |> put_resp_header("content-type", "text/event-stream")
       |> put_resp_header("cache-control", "no-store")
       |> put_resp_header("x-accel-buffering", "no")
+      # what comes after a stream would be a connection nobody counts
+      |> put_resp_header("connection", "close")
       |> send_chunked(200)
 
     with {:ok, conn} <- chunk(conn, "retry: #{@retry_ms}\n\n"),
@@ -71,8 +125,8 @@ defmodule Malachi.Console.Stream do
     end
   end
 
-  # The client is still there, so the connection may carry another request: leave the hub and take its
-  # messages out of the mailbox, or they would pile up in a process that no longer reads them.
+  # The client is still there, and the connection closes behind the response: leave the hub, and take its
+  # messages out of the mailbox, so none is read as something else on the way out.
   defp end_stream(conn, state) do
     StreamHub.unsubscribe(state.hub)
     Process.demonitor(state.monitor, [:flush])

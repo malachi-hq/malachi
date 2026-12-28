@@ -1,5 +1,5 @@
 # Judges the samples of benchmark/loop_stall_ab.sh (issue #283, Part 2) by the rule every paired A/B here uses
-# (`support/paired_stats.exs` through `support/ab_run.exs`): the latency of node 1's `GET /ready` while node 3
+# (`support/paired_stats.exs` through `support/ab_run.exs`): the latency of node 1's `GET /topic` while node 3
 # is frozen, one repetition's samples reduced to their p50 and p99.
 #
 # The probe starts sampling, the driver freezes node 3 fifteen seconds later and keeps it frozen for forty, and

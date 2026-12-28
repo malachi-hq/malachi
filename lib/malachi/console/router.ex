@@ -25,6 +25,7 @@ defmodule Malachi.Console.Router do
   import Plug.Conn
 
   alias Malachi.Console.Api
+  alias Malachi.Console.Assets
   alias Malachi.Console.HeaderDeadline
   alias Malachi.Console.Root
   alias Malachi.Console.Static
@@ -35,8 +36,8 @@ defmodule Malachi.Console.Router do
 
   @allowed_methods ["GET", "HEAD"]
 
-  @typedoc "What the endpoint hands the router at start: the manifest and the header byte budget."
-  @type opts :: %{manifest: Malachi.Console.Assets.t(), max_header_bytes: pos_integer()}
+  @typedoc "What the endpoint hands the router at start: where the manifest is published and the header byte budget."
+  @type opts :: %{manifest: Assets.key(), max_header_bytes: pos_integer()}
 
   @impl true
   def init(%{manifest: _, max_header_bytes: _} = opts), do: opts
@@ -54,7 +55,9 @@ defmodule Malachi.Console.Router do
     end
   end
 
-  defp route(conn, %{manifest: manifest, max_header_bytes: max_header_bytes}) do
+  defp route(conn, %{manifest: key, max_header_bytes: max_header_bytes}) do
+    manifest = Assets.published(key)
+
     cond do
       header_bytes(conn) > max_header_bytes ->
         {status, headers, body} = Problem.for_error(:header_fields_too_large)

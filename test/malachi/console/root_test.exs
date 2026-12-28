@@ -12,7 +12,9 @@ defmodule Malachi.Console.RootTest do
   alias Malachi.Console.Admission
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Exposition
+  alias Malachi.Console.Probes
   alias Malachi.Console.Root
+  alias Malachi.Console.Sampler
   alias Malachi.HTTP.SessionCookie
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.HttpClient
@@ -221,6 +223,34 @@ defmodule Malachi.Console.RootTest do
       for {path, status} <- [{"/health", 200}, {"/ready", status}] do
         {:ok, socket} = HttpClient.connect(Endpoint.port())
         assert {:ok, %{status: ^status, body: ""}} = HttpClient.request(socket, "HEAD", path)
+      end
+    end
+
+    test "/ready asks the broker once a second at most, and says no while nobody can answer" do
+      Sampler.clear()
+      Application.put_env(:malachi, :console_sample_ms, 600_000)
+      on_exit(fn -> Application.delete_env(:malachi, :console_sample_ms) end)
+      ready = Probes.ready?()
+
+      # within the second it answers without the broker's loop, and past it, whatever the sampling interval, asks again
+      :ok = :sys.suspend(Malachi.LogBroker)
+
+      try do
+        assert Probes.ready?() == ready
+        Process.sleep(1_050)
+        refute Probes.ready?()
+      after
+        :sys.resume(Malachi.LogBroker)
+      end
+
+      Sampler.clear()
+      assert Probes.ready?() == ready
+      :ok = Supervisor.terminate_child(Malachi.Supervisor, Sampler)
+
+      try do
+        refute Probes.ready?()
+      after
+        {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, Sampler)
       end
     end
 

@@ -29,6 +29,7 @@ defmodule Malachi.Console.Samples do
   @sample_opts [timeout_ms: @read_timeout_ms]
 
   @times_interval_ms 10_000
+  @ready_ms 1_000
 
   # What the signals are classified from scans every segment or asks several processes, and changes slowly: once in
   # this long, or in the sampling interval when that is longer.
@@ -152,6 +153,17 @@ defmodule Malachi.Console.Samples do
   """
   @spec lockouts() :: result()
   def lockouts, do: Sampler.fetch(:lockouts, &LockoutManager.locked_accounts/0, @sample_opts)
+
+  @doc """
+  Whether this node's broker has read every metadata vnode (`Malachi.BrokerServer.metadata_ready?/2`), asked at
+  most once a second. The interval is fixed: an orchestrator acts on the answer, so raising
+  `MALACHI_CONSOLE_SAMPLE_MS` must not make it older.
+  """
+  @spec ready() :: result()
+  def ready do
+    read = fn -> {:ok, BrokerServer.metadata_ready?(Malachi.LogBroker, @ready_ms)} end
+    Sampler.fetch(:ready, read, interval_ms: @ready_ms, timeout_ms: @ready_ms)
+  end
 
   @doc """
   Every account with its grants and when it was created, from this node's replicas of the user and ACL stores.
