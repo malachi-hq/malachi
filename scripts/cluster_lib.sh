@@ -97,12 +97,13 @@ cluster_flag_seen() {
     "IO.inspect(:rpc.call($(cluster_node_atom "$2"), Malachi.Cluster.ClusterFlagsCache, :enabled?, [:$3]))" | tail -1
 }
 
-# Waits until each of the three nodes of cluster $1 sees cluster flag $2: a node learns of a flag on its own next
-# refresh, up to half a minute after it was switched on. Polls every 2 seconds, up to $3 times per node (default
-# 45). Status 1 when a node never does, naming it and its last answer.
+# Waits until each node of cluster $1 sees cluster flag $2: a node learns of a flag on its own next refresh, up to
+# half a minute after it was switched on. Polls every 2 seconds, up to $3 times per node (default 45). The nodes are
+# CLUSTER_AWAIT_NODES (default all three: "1 2 3"), for a drill that runs fewer. Status 1 when a node never does,
+# naming it and its last answer.
 cluster_await_flag() {
   local prefix="$1" flag="$2" polls="${3:-45}" n seen
-  for n in 1 2 3; do
+  for n in ${CLUSTER_AWAIT_NODES:-1 2 3}; do
     seen=""
     for _ in $(seq 1 "$polls"); do
       seen=$(cluster_flag_seen "$prefix" "$n" "$flag")
