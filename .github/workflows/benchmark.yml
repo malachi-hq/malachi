@@ -108,13 +108,14 @@ on:
         type: string
         default: '7'
       record_scan_ab:
-        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15 (one choice for them all: a dispatch takes 25 inputs).'
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes, and as console_parts, which part of those tabs costs it; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15 (one choice for them all: a dispatch takes 25 inputs).'
         type: choice
         options:
           - 'no'
           - all
           - group_lag
           - console
+          - console_parts
           - heal_pass
           - batch_format
           - batch_format_15_reps
@@ -588,9 +589,14 @@ jobs:
   # baseline. Its own job, so no other work shares the runner; the runner's temp dir is ext4 on a real disk.
   record-scan-ab:
     name: Record search cost, searching against not
-    if: ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "group_lag", "console"]'), inputs.record_scan_ab) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "group_lag", "console", "console_parts"]'), inputs.record_scan_ab) }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # A runner for each part of the console, so none waits for another; every other choice is one job.
+        cases: ${{ fromJSON(inputs.record_scan_ab == 'console_parts' && '["console_streams", "console_lists", "console_groups", "console_ready open"]' || inputs.record_scan_ab == 'console' && '["routes console"]' || inputs.record_scan_ab == 'group_lag' && '["group_lag open"]' || '[""]') }}
     env:
       MIX_ENV: dev
 
@@ -620,7 +626,7 @@ jobs:
 
       - name: Run the record search A/B
         env:
-          AB_CASES: ${{ inputs.record_scan_ab == 'group_lag' && 'group_lag open' || inputs.record_scan_ab == 'console' && 'routes console' || '' }}
+          AB_CASES: ${{ matrix.cases }}
         run: |
           mv record-scan-baseline "$RUNNER_TEMP/baseline"
           benchmark/record_scan_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/record-scan-ab"
@@ -629,7 +635,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: record-scan-ab
+          name: record-scan-ab${{ inputs.record_scan_ab == 'console_parts' && format('-{0}', strategy.job-index) || '' }}
           path: |
             ${{ runner.temp }}/record-scan-ab
             ${{ runner.temp }}/record-scan-ab.open
