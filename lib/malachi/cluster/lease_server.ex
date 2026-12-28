@@ -32,13 +32,11 @@ defmodule Malachi.Cluster.LeaseServer do
   end
 
   @doc """
-  Ensures this node participates in the lease cluster (self-join), so a **staggered boot** converges to a
-  fully-replicated lease. Idempotent and best-effort: it tries to form the cluster if it is not yet
-  formed (`start/2`, auto-fenced) **and** to start the local server if it is not running
-  (`:ra.start_server`). The local node is already a config member (the initial `start_cluster` lists every
-  node), so starting its server rejoins the existing cluster and `ra` replicates the lease state to it:
-  recovering a node that was down when the cluster first formed. A no-op once the local server is up.
-  Meant to be called periodically by `Malachi.Cluster.LeaseReconciler` until the node has joined.
+  Keeps this node in the lease cluster and the cluster at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`): resumes the local member; a node the group counts whose server
+  was lost here starts it again and `ra` replicates the lease state to it; a node the group does not count
+  waits until the leader adds it. A no-op once the local server is up and not leading. Meant to be called
+  periodically by `Malachi.Cluster.LeaseReconciler`.
   """
   @spec reconcile(cluster_name(), [node()]) :: :ok
   def reconcile(cluster_name, nodes), do: RaCluster.reconcile(LeaseMachine, cluster_name, nodes)

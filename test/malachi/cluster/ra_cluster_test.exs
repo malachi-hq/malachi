@@ -149,6 +149,67 @@ defmodule Malachi.Cluster.RaClusterTest do
     assert RaCluster.ready?({name, node()})
   end
 
+  describe "start/4 and reconcile/3 on a node with peers" do
+    defp fresh_name, do: :"racluster_grow_#{System.unique_integer([:positive])}"
+
+    defp registered?(name), do: :ra_directory.uid_of(:default, name) != :undefined
+
+    test "a store another node registers is waited for, never created here" do
+      name = fresh_name()
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], {:registered, [:peer@nowhere]}) ==
+               {:awaiting, {name, :peer@nowhere}}
+
+      refute registered?(name)
+    end
+
+    test "silence neither forms nor waits for a member" do
+      name = fresh_name()
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], {:silent, [:peer@nowhere]}) ==
+               {:awaiting, :silent}
+
+      refute registered?(name)
+    end
+
+    test "a formation decided earlier is probed again, and a peer gone silent since does not form" do
+      name = fresh_name()
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], :none) == {:awaiting, :silent}
+      refute registered?(name)
+    end
+
+    test "a formation every node still agrees on forms" do
+      name = fresh_name()
+      on_exit(fn -> RaCluster.delete(name) end)
+
+      assert RaCluster.start(RingMachine, name, [node()], :none) == {:ok, {name, node()}}
+      assert RaCluster.ready?({name, node()})
+    end
+
+    test "a store started here before is resumed, whatever the verdict says" do
+      {name, server_id} = start_cluster()
+      :ok = :ra.stop_server(:default, server_id)
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], {:silent, [:peer@nowhere]}) ==
+               {:ok, server_id}
+
+      assert RaCluster.ready?(server_id)
+    end
+
+    test "reconcile/3 never creates a server over a cluster this node cannot see" do
+      name = fresh_name()
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere]) == :ok
+      refute registered?(name)
+    end
+
+    test "reconcile/3 on the leader admits the configured nodes the group lacks, and answers at once" do
+      {name, _server_id} = start_cluster()
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere]) == :ok
+      assert {:ok, [{^name, member}], _leader} = :ra.members({name, node()})
+      assert member == node()
+    end
+  end
+
   test "query/2 and ready?/2 bound the wait on a member that answers nothing" do
     # The production shape #178 is about: a peer that swallows the call instead of refusing it. The
     # default is ra's 5s, which is what used to be paid inside the broker's own loop; a caller that

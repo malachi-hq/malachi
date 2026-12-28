@@ -29,17 +29,21 @@ defmodule Malachi.Auth.UserServer do
   @doc """
   Starts the user store's Raft cluster named `cluster_name` across `nodes` (default the local node) and
   returns a `server_id` addressing a real member (the local node when it is one, else the first).
+
+  `verdict` is what the boot's registration probe said of the store (`Malachi.Cluster.RaCluster.start/4`):
+  a node joining a running cluster waits to be added rather than forming it.
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(UserMachine, cluster_name, nodes)
+  @spec start(cluster_name(), [node()], RaCluster.verdict() | nil) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(cluster_name, nodes \\ [node()], verdict \\ nil) do
+    RaCluster.start(UserMachine, cluster_name, nodes, verdict)
   end
 
   @doc """
-  Ensures this node participates in the user cluster (self-join), so a **staggered boot** converges to a
-  fully-replicated user store. Idempotent and best-effort: forms the cluster if not yet formed (`start/2`,
-  auto-fenced) and starts the local server if it is not running (`:ra.start_server`). Meant to be called
-  periodically until the node has joined. Mirrors `LeaseServer.reconcile/2`.
+  Keeps this node in the user cluster and the cluster at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`): resumes the local member, forms the cluster only when no
+  configured node registers it, and on the leader adds the configured nodes it lacks. Idempotent and
+  best-effort, meant to be called periodically. Mirrors `LeaseServer.reconcile/2`.
   """
   @spec reconcile(cluster_name(), [node()]) :: :ok
   def reconcile(cluster_name, nodes), do: RaCluster.reconcile(UserMachine, cluster_name, nodes)

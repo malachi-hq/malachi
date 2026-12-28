@@ -95,7 +95,7 @@ defmodule Malachi.Cluster.VnodeMemberTest do
   defp add(d_role, opts \\ []) do
     roles = %{a@h: @voter, b@h: @voter}
     roles = if d_role, do: Map.put(roles, :d@h, d_role), else: roles
-    passed = Keyword.take(opts, [:budget, :start_timeout_ms])
+    passed = Keyword.take(opts, [:budget, :start_timeout_ms, :machine, :on_foreign])
     VnodeMember.ra_add_member(:vn_0, :d@h, [:a@h, :b@h], seams(opts) ++ [roles: roles] ++ passed)
   end
 
@@ -719,6 +719,86 @@ defmodule Malachi.Cluster.VnodeMemberTest do
 
       assert budget.() == {:ok, 2_500}
       assert budget.() == :expired
+    end
+  end
+
+  describe "ra_add_member/4 for a control-plane store other than a vnode" do
+    @user_machine Malachi.Auth.UserMachine
+
+    test "starts the member through the entry that takes the machine, with no seams" do
+      assert add(nil, reads: [{:promotable, "NEW1"}, {:voter, "NEW1"}], machine: @user_machine) == :ok
+
+      assert [[:resume_or_create, @d, "NEW1", "NEW1", [{:vn_0, :a@h}, {:vn_0, :b@h}], 10_000, @user_machine, []]] =
+               starts_made(seam_calls())
+    end
+
+    test "a vnode keeps calling the entry without a machine, which every release has" do
+      assert add(nil, reads: [{:voter, "NEW1"}], machine: Malachi.Cluster.MetadataMachine) == :ok
+      assert [[:resume_or_create, @d, "NEW1", "NEW1", _ids, 10_000]] = starts_made(seam_calls())
+    end
+
+    test "an older node without that entry answers undef, which is an error and joins nothing" do
+      undef = {:error, {:error, :undef}}
+      assert add(nil, starts: [undef], machine: @user_machine) == undef
+      assert joins_made(seam_calls()) == []
+    end
+
+    test "on_foreign: :refuse leaves a stopped server, or one that believes itself a voter, as it is" do
+      for liveness <- [:stopped, {:running, :voter}, {:running, :non_voter}] do
+        starts = [{:other, "OLD", liveness}, {:created, "NEW2"}]
+
+        assert add(nil, starts: starts, machine: @user_machine, on_foreign: :refuse) ==
+                 {:error, {:foreign_member, "OLD"}}
+
+        calls = seam_calls()
+        assert length(starts_made(calls)) == 1
+        assert joins_made(calls) == []
+      end
+    end
+
+    test "on_foreign: :refuse still reuses a promotable leftover of an interrupted add" do
+      starts = [{:other, "LEFT", {:running, :promotable}}]
+      opts = [starts: starts, reads: [{:voter, "LEFT"}], machine: @user_machine, on_foreign: :refuse]
+      assert add(nil, opts) == :ok
+      assert joins_made(seam_calls()) == [promotable("LEFT")]
+    end
+  end
+
+  describe "start_local_member/8 (a member of another control-plane store)" do
+    test "creates the member over the machine it is given, when that machine is a control-plane store's" do
+      test_pid = self()
+
+      ra = [
+        uid_of: fn :users -> :undefined end,
+        start_server: fn :default, :users, conf, machine, ids ->
+          send(test_pid, {:start_server, conf, machine, ids})
+          :ok
+        end
+      ]
+
+      for machine <- VnodeMember.control_plane_machines() do
+        assert VnodeMember.start_local_member(:resume_or_create, {:users, :d@h}, "U", "U", [], 700, machine, ra) ==
+                 {:created, "U"}
+
+        assert_received {:start_server, %{id: {:users, :d@h}, uid: "U", membership: :promotable},
+                         {:module, ^machine, %{}}, []}
+      end
+    end
+
+    test "refuses any other machine, a function included, and starts nothing" do
+      ra = [uid_of: fn _ -> flunk("read the registry") end]
+
+      for machine <- [Malachi.Broker, :erlang, fn -> :ok end, "Malachi.Auth.UserMachine"] do
+        assert VnodeMember.start_local_member(:resume_or_create, {:users, :d@h}, "U", "U", [], 700, machine, ra) ==
+                 {:error, {:machine_not_allowed, machine}}
+      end
+    end
+
+    test "is reachable through Rebalance, the remote entry point" do
+      ra = [uid_of: fn :users -> "U" end, restart: fn :default, _ -> :ok end]
+      args = [:resume_only, {:users, :d@h}, "U", nil, [], 700, @user_machine, ra]
+
+      assert apply(Rebalance, :start_local_member, args) == {:resumed, "U"}
     end
   end
 

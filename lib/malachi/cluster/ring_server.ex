@@ -41,14 +41,15 @@ defmodule Malachi.Cluster.RingServer do
   addressing a real member. Resume-first, so a node that already hosted this cluster comes back with
   its history rather than as an empty member.
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
+  @spec start(cluster_name(), [node()]) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
   def start(cluster_name, nodes \\ [node()]) do
     RaCluster.start(RingMachine, cluster_name, nodes)
   end
 
   @doc """
-  Keeps this node joined to the ring cluster, so a staggered boot converges to a fully-replicated
-  ring. Idempotent and best-effort; meant to be called periodically until the node has joined.
+  Keeps this node in the ring cluster and the cluster at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`). Idempotent and best-effort; meant to be called periodically.
   """
   @spec reconcile(cluster_name(), [node()]) :: :ok
   def reconcile(cluster_name, nodes), do: RaCluster.reconcile(RingMachine, cluster_name, nodes)

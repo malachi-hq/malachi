@@ -28,15 +28,19 @@ defmodule Malachi.Auth.LockoutServer do
   @doc """
   Starts the lockout store's Raft cluster named `cluster_name` across `nodes` (default the local node) and
   returns a `server_id` addressing a real member (the local node when it is one, else the first).
+
+  `verdict` is what the boot's registration probe said of the store (`Malachi.Cluster.RaCluster.start/4`):
+  a node joining a running cluster waits to be added rather than forming it.
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(LockoutMachine, cluster_name, nodes)
+  @spec start(cluster_name(), [node()], RaCluster.verdict() | nil) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(cluster_name, nodes \\ [node()], verdict \\ nil) do
+    RaCluster.start(LockoutMachine, cluster_name, nodes, verdict)
   end
 
   @doc """
-  Ensures this node participates in the lockout cluster (self-join), so a **staggered boot** converges to a
-  fully-replicated lockout store. Idempotent and best-effort. Mirrors `UserServer.reconcile/2`.
+  Keeps this node in the lockout cluster and the cluster at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`). Idempotent and best-effort. Mirrors `UserServer.reconcile/2`.
   """
   @spec reconcile(cluster_name(), [node()]) :: :ok
   def reconcile(cluster_name, nodes), do: RaCluster.reconcile(LockoutMachine, cluster_name, nodes)

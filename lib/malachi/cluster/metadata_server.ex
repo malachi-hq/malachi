@@ -33,6 +33,13 @@ defmodule Malachi.Cluster.MetadataServer do
   end
 
   @doc """
+  Keeps this node in the unsharded metadata cluster `cluster_name` and the cluster at the configured `nodes`:
+  its leader adds the configured nodes it lacks (`Malachi.Cluster.RaCluster.reconcile/3`). Called periodically.
+  """
+  @spec reconcile(cluster_name(), [node()]) :: :ok
+  def reconcile(cluster_name, nodes), do: RaCluster.reconcile(MetadataMachine, cluster_name, nodes)
+
+  @doc """
   Like `start/2`, but **idempotent**: if the cluster is already running (reachable via `:ra.members`),
   returns its `server_id` without restarting; otherwise starts it. This is what *resuming* a split needs:
   a coordinator that crashed after starting the new vnode's cluster must be able to re-drive the split
