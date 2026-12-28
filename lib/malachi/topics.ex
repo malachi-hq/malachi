@@ -29,19 +29,42 @@ defmodule Malachi.Topics do
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
 
-  @typedoc "Why a delete was refused. `Malachi.AdminCall.reason_string/1` renders every one of them."
-  @type reason :: :invalid_topic | :no_such_topic | :legal_hold | :migrating | :timeout | term()
+  @typedoc "Why a delete was refused. `reason_string/1` renders every one of them."
+  @type reason :: :invalid_topic | :no_such_topic | :topic_changed | :legal_hold | :migrating | :timeout | term()
 
-  @doc "Deletes `topic` on behalf of `actor`. Audited either way."
-  @spec delete(String.t(), AdminCall.actor()) :: :ok | {:error, reason()}
-  def delete(topic, actor) do
+  @doc """
+  Deletes, on behalf of `actor`, the topic `topic` whose root range is `root` (`Malachi.Metadata.root_seq/1`): a topic
+  created since under the same name has another root and is refused as `:topic_changed`, by the command itself. Audited
+  either way.
+
+  Options: `:audit_id`, the id of the request's own audit entry, which the entry written here repeats.
+  """
+  @spec delete(String.t(), non_neg_integer(), AdminCall.actor(), keyword()) :: :ok | {:error, reason()}
+  def delete(topic, root, actor, opts \\ []) when is_integer(root) and root >= 0 do
     result =
       with :ok <- AdminCall.check_topic(topic) do
-        AdminCall.call(fn -> BrokerServer.delete_topic(DataPlaneRouter.shard_for(topic), topic) end)
+        AdminCall.call(fn -> BrokerServer.delete_topic(DataPlaneRouter.shard_for(topic), topic, root) end)
       end
 
-    AdminCall.audit(:topic_deleted, actor, "delete_topic", result, %{topic: topic})
+    metadata = %{topic: AdminCall.describe_topic(topic), root: root, audit_id: Keyword.get(opts, :audit_id)}
+    AdminCall.audit(:topic_deleted, actor, "delete_topic", result, metadata, &reason_string/1)
     AdminCall.log(result, :topic_deleted, topic: topic, actor: actor)
     result
   end
+
+  @doc """
+  A refusal as the audit log records it.
+
+      iex> Malachi.Topics.reason_string(:topic_changed)
+      "topic_changed: the topic of that name is not the one the request was about; it was created since"
+  """
+  @spec reason_string(reason()) :: String.t()
+  def reason_string(:topic_changed),
+    do: "topic_changed: the topic of that name is not the one the request was about; it was created since"
+
+  # `ra` sends a command again to the next member when the one it asked goes down, so the first try may have applied.
+  def reason_string(:no_such_topic),
+    do: "no_such_topic: the topic was gone when the delete was applied, possibly deleted by this same request"
+
+  def reason_string(reason), do: AdminCall.reason_string(reason)
 end

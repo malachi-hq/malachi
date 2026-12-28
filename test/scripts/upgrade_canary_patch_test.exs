@@ -96,8 +96,8 @@ defmodule UpgradeCanaryPatchTest do
     patch = File.read!(@patch)
 
     assert patch =~ "+  @capabilities [:batch_format, :producer_streams, :upgrade_canary, :verbatim_replication]"
-    assert patch =~ "+  @code_version 20"
-    assert patch =~ "+      {:canary_note, 3} => 20"
+    assert patch =~ "+  @code_version 21"
+    assert patch =~ "+      {:canary_note, 3} => 21"
     assert patch =~ "+  @supported_format 4"
     assert patch =~ "+  @first_release %{1 => \"0.12.0\", 2 => \"0.26.0\", 3 => \"0.30.0\", 4 => \"upgrade-canary\"}"
     assert patch =~ "FormatMarker.raise_to(log_data_dir(), 4)"

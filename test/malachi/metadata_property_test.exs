@@ -149,6 +149,29 @@ defmodule Malachi.MetadataPropertyTest do
     })
   end
 
+  # The delete an operator orders (machine version 20): from any state the operations reach, a root that is not the
+  # topic's current one changes nothing, and the current one does what the delete by name does.
+  property "a delete that names a root range applies only to the topic that has it" do
+    check all(
+            ops <- StreamData.list_of(op(), max_length: 30),
+            topic <- StreamData.member_of(@topic_pool),
+            guessed <- StreamData.integer(0..6),
+            max_runs: 200
+          ) do
+      state = run(ops)
+      by_name = Metadata.apply(state, {:retire_topic, topic})
+
+      case state |> Metadata.ranges_of_topic(topic) |> Metadata.root_seq() do
+        ^guessed ->
+          assert Metadata.apply(state, {:retire_topic, topic, guessed}) == by_name
+
+        current ->
+          assert {^state, {:error, reply}} = Metadata.apply(state, {:retire_topic, topic, guessed})
+          assert reply in if(current, do: [:topic_changed, :legal_hold], else: [:no_such_topic])
+      end
+    end
+  end
+
   property "the machine is deterministic (same ops -> same state)" do
     check all(ops <- StreamData.list_of(op(), max_length: 30), max_runs: 100) do
       assert run(ops) == run(ops)

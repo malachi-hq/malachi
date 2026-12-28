@@ -68,14 +68,14 @@ index c285fab..6538545 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -146,7 +146,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # the segment was opened with, and whose refusal brings the segments the caller missed.
-   # 19 introduces the pause of a cluster flag in `Malachi.Cluster.ClusterFlags`: `{:pause_flag, flag, expected}`,
    # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
--  @code_version 19
+   # 20 introduces the delete of the topic an operator saw in `Malachi.Metadata`: `{:retire_topic, topic, root_seq}`,
+   # refused when the topic of that name has another root range.
+-  @code_version 20
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 20 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 21 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 20
++  @code_version 21
  
    # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
    # A new version is added with the release it is planned for.
@@ -133,7 +133,7 @@ index d3c1c68..aa31156 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 20
++      {:canary_note, 3} => 21
      }
    end
  

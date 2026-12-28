@@ -150,7 +150,7 @@ defmodule Malachi.BrokerServerRaTest do
     {:ok, old_root} = BrokerServer.create_topic(one, "orders", 4)
     {:ok, _} = BrokerServer.produce(one, "orders", for(i <- 1..5, do: Record.new("old#{i}", key: "k#{i}")))
     {:ok, 1} = BrokerServer.open_group(one, "billing", "orders")
-    :ok = BrokerServer.delete_topic(one, "orders")
+    :ok = BrokerServer.delete_topic(one, "orders", elem(old_root, 1))
 
     # `two` heard of neither the first topic nor its delete, and its own counters start from nothing: under
     # the old ids its first segment would be the deleted topic's, whose directory is still on disk
@@ -166,16 +166,43 @@ defmodule Malachi.BrokerServerRaTest do
     assert {:ok, 3} = BrokerServer.open_group(two, "billing", "orders")
   end
 
+  test "a delete of another topic of the name is refused, and one still queued when its caller gave up never happens" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
+    {:ok, broker} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(broker) end)
+    {:ok, {"orders", seq} = root} = BrokerServer.create_topic(broker, "orders", 4)
+
+    assert BrokerServer.delete_topic(broker, "orders", seq + 1) == {:error, :topic_changed}
+    assert BrokerServer.delete_topic(broker, "nope", 0) == {:error, :no_such_topic}
+
+    :ok = :sys.suspend(broker)
+
+    try do
+      # the broker cannot take the request within the caller's 4 s
+      assert {:timeout, _call} = catch_exit(BrokerServer.delete_topic(broker, "orders", seq))
+    after
+      :ok = :sys.resume(broker)
+    end
+
+    # the broker now reaches the stale request and drops it
+    _ = :sys.get_state(broker)
+    assert BrokerServer.active_range_ids(broker, "orders") == [root]
+    assert {:ok, metadata} = MetadataServer.query({cluster, node()}, & &1)
+    assert Map.keys(metadata.topics) == ["orders"]
+  end
+
   test "a refresh after a topic was deleted and created again keeps the new one, and what was written to it" do
     cluster = :"bs_meta_#{System.unique_integer([:positive])}"
     on_exit(fn -> MetadataServer.delete(cluster) end)
     opts = [brokers: [start_replication()], metadata_cluster: cluster, brokers_refresh_interval: 3_600_000]
     {:ok, broker} = BrokerServer.start_link("unused", opts)
     on_exit(fn -> stop_quietly(broker) end)
-    {:ok, _old_root} = BrokerServer.create_topic(broker, "orders", 4)
+    {:ok, old_root} = BrokerServer.create_topic(broker, "orders", 4)
     :ok = BrokerServer.reconcile_now(broker)
 
-    :ok = BrokerServer.delete_topic(broker, "orders")
+    :ok = BrokerServer.delete_topic(broker, "orders", elem(old_root, 1))
     {:ok, new_root} = BrokerServer.create_topic(broker, "orders", 4)
     {:ok, _} = BrokerServer.produce(broker, "orders", [Record.new("new1", key: "k1")])
 

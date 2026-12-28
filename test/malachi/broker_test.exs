@@ -3400,13 +3400,17 @@ defmodule Malachi.BrokerTest do
       assert Broker.active_range_ids(Broker.replay_journal(reseeded, commands), "orders") != []
     end
 
+    # The topic of that name as this broker knows it, which is what an operator would have been shown.
+    defp delete_topic(broker, topic),
+      do: Broker.delete_topic(broker, topic, broker.dsrsm |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq())
+
     # A broker that deleted "orders" and created it again, and the caches a read may find: before both, between
     # them, and after both.
     defp recreated do
       {broker, old_root} = broker_with_topic("orders")
       before = broker.dsrsm
       broker = Broker.journal(broker)
-      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      {broker, :ok} = delete_topic(broker, "orders")
       between = broker.dsrsm
       {broker, {:ok, new_root}} = Broker.create_topic(broker, "orders", 4)
       %{broker: broker, old_root: old_root, new_root: new_root, reads: [before, between, broker.dsrsm]}
@@ -3441,12 +3445,12 @@ defmodule Malachi.BrokerTest do
     test "a replayed delete leaves a topic another node created since, and a replayed create one it deleted" do
       {broker, _old_root} = broker_with_topic("orders")
       journaling = Broker.journal(broker)
-      {deleted, :ok} = Broker.delete_topic(journaling, "orders")
+      {deleted, :ok} = delete_topic(journaling, "orders")
       {elsewhere, {:ok, new_root}} = Broker.create_topic(deleted, "orders", 4)
       assert Broker.active_range_ids(reseed(deleted, elsewhere.dsrsm), "orders") == [new_root]
 
       {created, {:ok, _root}} = Broker.create_topic(journaling, "bills", 4)
-      {elsewhere, :ok} = Broker.delete_topic(created, "bills")
+      {elsewhere, :ok} = delete_topic(created, "bills")
       assert Broker.active_range_ids(reseed(created, elsewhere.dsrsm), "bills") == []
     end
 
@@ -3454,7 +3458,7 @@ defmodule Malachi.BrokerTest do
       {broker, _old_root} = broker_with_topic("orders")
       broker = Broker.journal(broker)
       {broker, :ok} = Broker.bind_topic_policy(broker, "orders", "short")
-      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      {broker, :ok} = delete_topic(broker, "orders")
       {broker, {:ok, _root}} = Broker.create_topic(broker, "orders", 4)
 
       assert DSRSM.get_topic(reseed(broker, broker.dsrsm).dsrsm, "orders").policy == nil
@@ -3462,8 +3466,16 @@ defmodule Malachi.BrokerTest do
 
     test "two deletes of one name replay over a read from before either" do
       %{broker: broker, reads: [before | _later]} = recreated()
-      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      {broker, :ok} = delete_topic(broker, "orders")
       assert Broker.active_range_ids(reseed(broker, before), "orders") == []
+    end
+
+    test "a delete is replayed over a read that holds the topic even when this cache never heard of it" do
+      {elsewhere, {"orders", root}} = broker_with_topic("orders")
+      # the log took the delete, and this cache had nothing to lose
+      unaware = Broker.journal(%{open_broker() | command_fun: fn dsrsm, _topic, _command -> {dsrsm, :ok} end})
+      {unaware, :ok} = Broker.delete_topic(unaware, "orders", root)
+      assert Broker.active_range_ids(reseed(unaware, elsewhere.dsrsm), "orders") == []
     end
 
     test "a replayed delete goes through a legal hold the read still shows" do
@@ -3473,7 +3485,7 @@ defmodule Malachi.BrokerTest do
       assert DSRSM.get_topic(held, "orders").legal_hold
       broker = Broker.journal(broker)
       {broker, _released} = Broker.set_topic_hold(broker, "orders", nil)
-      {broker, :ok} = Broker.delete_topic(broker, "orders")
+      {broker, :ok} = delete_topic(broker, "orders")
       assert Broker.active_range_ids(reseed(broker, held), "orders") == []
     end
 

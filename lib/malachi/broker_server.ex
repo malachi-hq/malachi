@@ -261,9 +261,18 @@ defmodule Malachi.BrokerServer do
           {:ok, Malachi.Metadata.legal_hold() | nil} | {:error, :no_such_topic | :metadata_unavailable}
   def legal_hold(server, topic), do: GenServer.call(server, {:legal_hold, topic})
 
-  @doc "Deletes `topic` from the control plane (`Malachi.Broker.delete_topic/2`); a held topic is refused."
-  @spec delete_topic(GenServer.server(), Malachi.Metadata.topic_name()) :: :ok | {:error, term()}
-  def delete_topic(server, topic), do: GenServer.call(server, {:delete_topic, topic}, @bind_call_timeout_ms)
+  @doc """
+  Deletes the topic `topic` whose root range is `root_seq` from the control plane (`Malachi.Broker.delete_topic/3`); a
+  held topic is refused, and so is another topic of that name.
+
+  The request carries the caller's deadline, as `purge/4` does: one still queued when its caller gave up is refused
+  without being submitted, so a delete that was answered `timeout` while it waited here never happens later.
+  """
+  @spec delete_topic(GenServer.server(), Malachi.Metadata.topic_name(), non_neg_integer()) :: :ok | {:error, term()}
+  def delete_topic(server, topic, root_seq) do
+    deadline = System.monotonic_time(:millisecond) + @bind_call_timeout_ms
+    GenServer.call(server, {:delete_topic, topic, root_seq, deadline}, @bind_call_timeout_ms)
+  end
 
   @doc "The topics bound to the policy `name`, sorted."
   @spec topics_bound_to(GenServer.server(), Malachi.Metadata.policy_name()) :: [Malachi.Metadata.topic_name()]
@@ -759,9 +768,13 @@ defmodule Malachi.BrokerServer do
     {:reply, reply, %{state | broker: broker}}
   end
 
-  def handle_call({:delete_topic, topic}, _from, state) do
-    {broker, reply} = Broker.delete_topic(state.broker, topic)
-    {:reply, reply, %{state | broker: broker}}
+  def handle_call({:delete_topic, topic, root_seq, deadline}, _from, state) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      {:reply, {:error, :timeout}, state}
+    else
+      {broker, reply} = Broker.delete_topic(state.broker, topic, root_seq)
+      {:reply, reply, %{state | broker: broker}}
+    end
   end
 
   def handle_call({:legal_hold, topic}, _from, state) do
