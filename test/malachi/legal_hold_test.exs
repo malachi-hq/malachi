@@ -135,14 +135,14 @@ defmodule Malachi.LegalHoldTest do
       ctx = %{ctx | topic: topic_of_its_own_broker()}
       :ok = LegalHold.set(ctx.topic, "r", ctx.actor)
 
-      assert Topics.delete(ctx.topic, ctx.actor) == {:error, :legal_hold}
+      assert Topics.delete(ctx.topic, 0, ctx.actor) == {:error, :legal_hold}
       assert {:ok, _hold} = LegalHold.get(ctx.topic)
 
       assert [%{action: "delete_topic", status: :failure, metadata: %{reason: "legal_hold: " <> _}}] =
                audited(ctx.actor, :topic_deleted)
 
       :ok = LegalHold.release(ctx.topic, ctx.actor)
-      log = capture_log(fn -> assert Topics.delete(ctx.topic, ctx.actor) == :ok end)
+      log = capture_log(fn -> assert Topics.delete(ctx.topic, 0, ctx.actor) == :ok end)
       assert log =~ "deleted"
       assert LegalHold.get(ctx.topic) == {:error, :no_such_topic}
       assert Enum.any?(audited(ctx.actor, :topic_deleted), &(&1.status == :success))
@@ -165,6 +165,6 @@ defmodule Malachi.LegalHoldTest do
   end
 
   test "Topics.delete refuses a malformed topic" do
-    assert Topics.delete("", "someone") == {:error, :invalid_topic}
+    assert Topics.delete("", 0, "someone") == {:error, :invalid_topic}
   end
 end

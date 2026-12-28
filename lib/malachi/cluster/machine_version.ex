@@ -59,7 +59,9 @@ defmodule Malachi.Cluster.MachineVersion do
   `Malachi.Metadata` introduced the seal of a blocked segment (`:seal_blocked_segment`) and the registration that
   names the primary's process (`:register_segment` with an `:opened_by`), and version 19 is where
   `Malachi.Cluster.ClusterFlags` introduced the pause of a flag (`{:pause_flag, flag, expected}`) and the
-  compare-and-set form of its enable command, so each time the others moved with nothing but that no-op.
+  compare-and-set form of its enable command, and version 20 is where `Malachi.Metadata` introduced the delete
+  that names the topic's root range (`{:retire_topic, topic, root_seq}`), so each time the others moved with
+  nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -146,7 +148,9 @@ defmodule Malachi.Cluster.MachineVersion do
   # the segment was opened with, and whose refusal brings the segments the caller missed.
   # 19 introduces the pause of a cluster flag in `Malachi.Cluster.ClusterFlags`: `{:pause_flag, flag, expected}`,
   # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
-  @code_version 19
+  # 20 introduces the delete of the topic an operator saw in `Malachi.Metadata`: `{:retire_topic, topic, root_seq}`,
+  # refused when the topic of that name has another root range.
+  @code_version 20
 
   # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
   # A new version is added with the release it is planned for.
@@ -169,7 +173,8 @@ defmodule Malachi.Cluster.MachineVersion do
     16 => "0.30.0",
     17 => "0.30.0",
     18 => "0.30.0",
-    19 => "0.30.0"
+    19 => "0.30.0",
+    20 => "0.30.0"
   }
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."

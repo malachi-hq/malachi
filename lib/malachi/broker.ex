@@ -316,13 +316,15 @@ defmodule Malachi.Broker do
 
   @doc """
   Deletes `topic` with its ranges, its segments and its groups' positions from the control plane
-  (`{:retire_topic, topic}`, machine version 14); the replicas' directories are reclaimed afterwards by
+  (`{:retire_topic, topic, root_seq}`, machine version 20); the replicas' directories are reclaimed afterwards by
   `Malachi.Retention.OrphanSweeper`. A topic created later under the same name is another topic: no range or
-  segment id of this one is ever used again. A held topic is refused by the vnode itself
+  segment id of this one is ever used again. `root_seq` says which topic of that name is meant
+  (`Malachi.Metadata.root_seq/1`): with another root it is refused as `{:error, :topic_changed}`. A held topic is refused by the vnode itself
   (`{:error, :legal_hold}`), so no view this frontend holds can get around it.
   """
-  @spec delete_topic(t(), Metadata.topic_name()) :: {t(), term()}
-  def delete_topic(%__MODULE__{} = broker, topic), do: apply_metadata(broker, {:retire_topic, topic})
+  @spec delete_topic(t(), Metadata.topic_name(), non_neg_integer()) :: {t(), term()}
+  def delete_topic(%__MODULE__{} = broker, topic, root_seq),
+    do: apply_metadata(broker, {:retire_topic, topic, root_seq})
 
   @doc """
   Moves the logical start of ranges of `topic` forward (#198): `starts` maps a range id to the offset no
@@ -2889,6 +2891,10 @@ defmodule Malachi.Broker do
 
   defp journal_put(nil, _command, _reply, _applied, _previous), do: nil
 
+  # Journaled even when the cache did not hold the topic: a read taken before the delete does, and would bring it back.
+  defp journal_put(journal, {:retire_topic, topic, root_seq}, :ok, _applied, _previous),
+    do: journal_retired(journal, topic, root_seq)
+
   # A command the control plane refused, or never answered at all, comes back with the cache UNCHANGED:
   # `Malachi.Cluster.ReplicatedMetadata.apply_command/3` returns the metadata it was given on an error,
   # and the deterministic apply returns it unchanged on a refusal. Journaling such a command would have
@@ -2900,21 +2906,25 @@ defmodule Malachi.Broker do
   # costs nothing on a path that runs on every roll and every group ack.
   defp journal_put(journal, _command, _reply, same, same), do: journal
 
+  # A refusal the cache followed: the log had already lost that topic, to an earlier delete or to this one sent twice.
+  # On `:topic_changed` the name is another topic's by now, and what was done to that one through this broker goes too:
+  # a binding does not say which of the two it was for. The log keeps it, and the next refresh brings it back.
+  defp journal_put(journal, {:retire_topic, topic, root_seq}, _refused, _applied, _previous),
+    do: journal_retired(journal, topic, root_seq)
+
   defp journal_put(journal, {:create_topic, _name, _bits} = command, {:ok, root_id}, _applied, _previous),
     do: [{:created, command, root_id} | journal]
-
-  # What was done to the topic before goes with it: replayed by name, a binding or a seal of the deleted topic
-  # would land on one created since. Earlier deletes stay, since the read may be from before any of them.
-  defp journal_put(journal, {:retire_topic, topic}, _reply, _applied, previous) do
-    root_seq = previous |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq()
-    [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
-  end
 
   # What a refused registration put in the cache is what the log has, not the segment asked for.
   defp journal_put(journal, command, {:error, {:range_ahead, _reason, segments}}, _applied, _previous),
     do: [{:learned, Metadata.command_target_topic(command), segments} | journal]
 
   defp journal_put(journal, command, _reply, _applied, _previous), do: [command | journal]
+
+  # What was done to the topic before its delete goes with it: replayed by name, a binding or a seal of the deleted
+  # topic would land on one created since. Earlier deletes stay, since the read may be from before any of them.
+  defp journal_retired(journal, topic, root_seq),
+    do: [{:retired, topic, root_seq} | Enum.reject(journal, &(entry_topic(&1) == topic and elem(&1, 0) != :retired))]
 
   # Query routing: a range/segment id embeds its topic, which is how a read is dispatched to the owning
   # vnode. The command path uses `Metadata.command_target_topic/1` instead (it takes a whole command).

@@ -63,7 +63,9 @@ defmodule Malachi.Console.BlockedView do
   What to ask each of `nodes` about the copies of `items`: the replication servers it runs, each with its
   segments. A node that holds no copy of them is left out.
   """
-  @spec copies_by_node([BlockedRange.blocked()], [node()]) :: %{node() => [{term(), [{term(), non_neg_integer()}]}]}
+  @spec copies_by_node([%{:segment => map(), optional(atom()) => term()}], [node()]) :: %{
+          node() => [{term(), [{term(), non_neg_integer()}]}]
+        }
   def copies_by_node(items, nodes) do
     copies =
       for %{segment: segment} <- items,
@@ -81,7 +83,7 @@ defmodule Malachi.Console.BlockedView do
   The evidence of each replica of `segment`, from the `fanout` that asked about it: `:down` for a node that was not
   asked, because the membership does not count it alive.
   """
-  @spec evidence(Metadata.segment_meta(), Fanout.result(), Failover.failed()) ::
+  @spec evidence(Metadata.segment_meta() | map(), Fanout.result(), Failover.failed()) ::
           %{Metadata.broker() => BlockedRange.evidence()}
   def evidence(segment, fanout, failed) do
     answers = Map.new(fanout.answers)

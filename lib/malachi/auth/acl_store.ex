@@ -66,6 +66,19 @@ defmodule Malachi.Auth.AclStore do
     end
   end
 
+  @doc """
+  How many grants cover `topic`, by its name or by a prefix of it, from the local replica, or
+  `{:error, :unavailable}` when the replica did not answer: a caller that shows the number must not show a 0 nobody
+  counted.
+  """
+  @spec count_covering(String.t()) :: {:ok, non_neg_integer()} | {:error, :unavailable}
+  def count_covering(topic) do
+    case AclServer.count_covering(server_id(), topic) do
+      {:ok, count} -> {:ok, count}
+      {:error, _reason} -> {:error, :unavailable}
+    end
+  end
+
   defp server_id, do: {@cluster, node()}
 
   defp unwrap({:ok, :ok}), do: :ok

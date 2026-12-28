@@ -144,10 +144,11 @@ SOURCE: `GET /api/v1/topics` (#230), paged by name, carries per topic `name`, `s
 metadata. The legacy `GET /metrics` (JSON) and `GET /stream` also carry `domain_violations`, which the
 read API does not yet.
 
-GAP: there is no way to delete a topic from a surface. `Malachi.Topics.delete/2` (#307) audits a delete and
-is refused for a topic under a legal hold, and a topic created later under the same name is another topic
-that shares no range id with the deleted one, but no wire key, CLI or route calls it yet, and
-`{:seal_topic, name}` still has no caller in `lib/`.
+A topic is deleted by `POST /api/v1/topics/:t/delete` (10.4), which `Malachi.Topics.delete/4` audits. It is refused
+for a topic under a legal hold, and a topic created later under the same name is another topic that shares no range id
+with the deleted one.
+
+GAP: no wire key or CLI deletes a topic, and `{:seal_topic, name}` has no caller in `lib/`.
 
 ### 3.2 Range
 
@@ -1262,6 +1263,7 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 | `GET /api/v1/sessions`, `/api/v1/lockouts` | Admin | Active sessions by digest, locked accounts (6.10) |
 | `POST /api/v1/sessions/:digest/revoke`, `/users/:u/sessions/revoke`, `/lockouts/:u/clear`, each also `.../dry_run` | Admin | End one session or all of a user's, lift an account's lockouts (6.10, 10.4) |
 | `POST /api/v1/policies/:p/define`, `/policies/:p/delete`, `/topics/:t/policy/bind`, each also `.../dry_run` | Editor | The storage policy mutations, under the contract of 10.4; an API token is refused them all |
+| `POST /api/v1/topics/:t/delete`, also `.../dry_run` | Admin | Delete a topic with its ranges, segments and committed positions (10.4) |
 | `GET /health`, `/ready` | Public | |
 
 Every Viewer route, and `GET /api/v1/me`, also takes an API token in `Authorization: Bearer`: a long lived, read
@@ -1404,6 +1406,23 @@ fenced copies, which a new dry run shows and a new apply finishes. Its plan adds
 `unknown`), `offsets_declared_lost`, `silent_replicas`, `groups_ahead` and `groups_beyond`; an unknown loss and
 each group of `groups_beyond` must be accepted in the body (`accept_unknown_loss`, `accept_groups_beyond`), or the
 apply is `409 errors.ranges.loss_not_accepted` with nothing fenced.
+
+**Deleting a topic** (`POST /api/v1/topics/:t/delete`, body `{}`, at `admin`) is one command to the topic's vnode, whose
+plan is read on the node that leads it:
+
+* `expected` is `{"root", "ranges", "segments", "sealed": {"records", "bytes"}, "groups": {"count", "digest"}}`. The
+  root range is checked by the command itself (machine version 20), so a topic created again under the name survives
+  with `409 state_changed`; the rest is compared before the command is submitted. What the active segments hold is
+  left out, since every write changes it, but a segment that rolls or expires does change `expected`.
+* The plan adds `ranges` and `segments` as `{active, total}`, `bytes` as `{count, relation}`, `groups` as
+  `{count, names}` with at most 100 names, `silent_replicas`, and `acls_kept`, how many grants cover the name and stay
+  (`null` when they could not be read). `records` is `eq` when every replica of every active segment said where its
+  copy ends, and `gte` otherwise. `bytes` counts the sealed segments of one copy, so it is `gte` while one is active.
+* `views_refresh_ms`, beside the plan and in the result, is how often a node renews its view: until it does it may
+  acknowledge a write for the deleted topic, which goes with it. Nothing is sealed first.
+* A held topic is `409 errors.topics.legal_hold` on both routes, a missing one `404 errors.topics.not_found`, one a
+  split is moving `503 errors.cluster.control_plane_unavailable` with `migrating` or `split_in_progress`. A commit
+  that failed without a refusal of the vnode's is the same `503` with `outcome_unknown`.
 
 **Sessions and lockouts**, all at `admin`:
 

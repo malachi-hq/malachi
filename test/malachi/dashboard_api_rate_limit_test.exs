@@ -251,10 +251,10 @@ defmodule Malachi.DashboardApiRateLimitTest do
       statuses = for _ <- 1..25, do: status(get(token, "/metrics", %{"User-Agent" => "ua-replayed"}))
 
       :ok = AuditLog.flush()
-      prefix = String.slice(token, 0, 8)
+      session = Malachi.Console.Access.session_digest(token)
 
       hijacks =
-        Enum.count(AuditLog.get_events_by_type(:session_hijack_attempt, 1_000), &(&1.metadata.token_prefix == prefix))
+        Enum.count(AuditLog.get_events_by_type(:session_hijack_attempt, 1_000), &(&1.metadata.session == session))
 
       assert hijacks <= 6, "#{hijacks} hijack events for 25 replays with a login budget of 5"
       assert Enum.count(statuses, &(&1 == 429)) >= 19

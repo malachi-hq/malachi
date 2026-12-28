@@ -230,6 +230,11 @@ an empty list, meaning **nothing** is trusted and binding applies to every sessi
 
 Expired sessions are reaped lazily, on the next use of the token, not by a background sweeper.
 
+Session audit entries name a session by `session`, the digest `GET /api/v1/sessions` shows. Entries written before
+v0.30.0 carry `token_prefix`, the first eight characters of the token, and keep it: the audit log is append only.
+During a rolling upgrade both fields appear. The digest is not a credential and is refused wherever a token is
+accepted. A rule or a query that reads `token_prefix` has to read `session` instead.
+
 ### Revoking sessions
 
 ```bash

@@ -9,6 +9,9 @@ defmodule Malachi.Auth.SessionManager do
   - **Activity Tracking**: Tracks last activity for dynamic timeout
   - **Session Revocation**: Allows manual revocation of specific sessions or all sessions for a user
 
+  What is audited, logged or listed names a session by `:session`, its digest
+  (`Malachi.Console.Access.session_digest/1`), which is not a credential, and never by any part of its token.
+
   ## Configuration
 
   - `session_timeout_seconds` - Session expiration time (default: 3600 = 1 hour)
@@ -35,6 +38,7 @@ defmodule Malachi.Auth.SessionManager do
   """
   require Logger
   alias Malachi.ConnectionRegistry
+  alias Malachi.Console.Access
   alias Malachi.I18n
   alias Malachi.IPAddress
 
@@ -94,7 +98,7 @@ defmodule Malachi.Auth.SessionManager do
       "create_session",
       :success,
       %{
-        token_prefix: String.slice(token, 0, 8),
+        session: Access.session_digest(token),
         ip_binding_disabled: ip_binding_disabled
       }
     )
@@ -155,7 +159,7 @@ defmodule Malachi.Auth.SessionManager do
           %{username: session_data.username},
           "validate_session",
           :expired,
-          %{token_prefix: String.slice(token, 0, 8)}
+          %{session: Access.session_digest(token)}
         )
 
         {:error, :session_expired}
@@ -240,7 +244,7 @@ defmodule Malachi.Auth.SessionManager do
           %{username: session_data.username},
           "revoke_session",
           :success,
-          %{token_prefix: String.slice(token, 0, 8)}
+          %{session: Access.session_digest(token)}
         )
 
         :ok
@@ -262,53 +266,35 @@ defmodule Malachi.Auth.SessionManager do
   end
 
   @doc """
-  Lists active sessions.
+  The active sessions of this node, of `username` or of everyone (`:all`), each named by
+  `Malachi.Console.Access.session_digest/1` and never by any part of its token:
 
-  ## Parameters
-
-  - `username` - Username (`:all` for all sessions)
-
-  ## Returns
-
-  List of maps with session information:
-  ```elixir
-  [
-    %{
-      token_prefix: "abc123...",
-      username: "admin",
-      ip: "192.168.1.1",
-      created_at: 1234567890,
-      expires_at: 1234571490,
-      last_activity: 1234570000,
-      ip_binding_disabled: false
-    },
-    ...
-  ]
-  ```
+      [
+        %{
+          session: "40FsQ0Kwn03nptcatOCLiQ",
+          username: "admin",
+          ip: "192.168.1.1",
+          created_at: 1234567890,
+          expires_at: 1234571490,
+          last_activity: 1234570000,
+          ip_binding_disabled: false,
+          time_until_expiry: 1490
+        }
+      ]
   """
+  @spec list_sessions(String.t() | :all) :: [map()]
   def list_sessions(username \\ :all) do
     now = System.system_time(:second)
 
-    for {token, session_data} <- active_sessions(username, now) do
-      session_data
-      |> describe(now)
-      |> Map.put(:token_prefix, String.slice(token, 0, 8))
-    end
+    for {token, session_data} <- active_sessions(username, now),
+        do: session_data |> describe(now) |> Map.put(:session, Access.session_digest(token))
   end
 
-  @doc """
-  The active sessions of this node, each named by `identify.(token)` instead of any part of its token, for
-  a reader that must not see one (the operator console names a session by
-  `Malachi.Console.Access.session_digest/1`). Otherwise as `list_sessions/1`: `:session` in place of
-  `:token_prefix`.
-  """
-  @spec list_sessions_identified((String.t() -> term())) :: [map()]
-  def list_sessions_identified(identify) when is_function(identify, 1) do
-    now = System.system_time(:second)
-
-    for {token, session_data} <- active_sessions(:all, now) do
-      session_data |> describe(now) |> Map.put(:session, identify.(token))
-    end
+  @doc "How many active sessions this node has, counted where they are: no session is copied and none is named."
+  @spec count_active() :: non_neg_integer()
+  def count_active do
+    active = [{{:_, %{expires_at: :"$1"}}, [{:>, :"$1", System.system_time(:second)}], [true]}]
+    :ets.select_count(@table_sessions, active)
   end
 
   @typedoc "What identifies a session to an operator: whose it is and when it was created."
@@ -471,7 +457,7 @@ defmodule Malachi.Auth.SessionManager do
   defp maybe_log_hijack_attempt([], _session_data, _token, _client_ip), do: :ok
 
   defp maybe_log_hijack_attempt(mismatches, session_data, token, client_ip) when is_list(mismatches) do
-    token_prefix = String.slice(token, 0, 8)
+    session = Access.session_digest(token)
 
     Logger.warning(
       I18n.t(:session_hijack_attempt, username: session_data.username, ip: IPAddress.format(client_ip)),
@@ -479,7 +465,7 @@ defmodule Malachi.Auth.SessionManager do
       session_ip: IPAddress.format(session_data.ip),
       request_ip: IPAddress.format(client_ip),
       mismatch: mismatches,
-      token_prefix: token_prefix
+      session: session
     )
 
     Malachi.AuditLog.log_event(
@@ -493,7 +479,7 @@ defmodule Malachi.Auth.SessionManager do
         # Which binding(s) differed: [:ip], [:user_agent], or both. A UA-only mismatch has request_ip ==
         # session_ip, so alerting must key off this rather than assuming the IP changed.
         mismatch: mismatches,
-        token_prefix: token_prefix
+        session: session
       }
     )
   end

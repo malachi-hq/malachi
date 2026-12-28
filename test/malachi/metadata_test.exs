@@ -284,6 +284,49 @@ defmodule Malachi.MetadataTest do
       assert {^moving, {:error, :migrating}} = Metadata.apply(moving, {:retire_topic, "events"})
     end
 
+    test "a delete that names the root range takes that topic and no other of the name" do
+      %{state: state, root: {"events", root}} = used_topic()
+      command = {:retire_topic, "events", root}
+      assert Metadata.apply(state, command) == Metadata.apply(state, {:retire_topic, "events"})
+      assert {^state, {:error, :topic_changed}} = Metadata.apply(state, {:retire_topic, "events", root + 1})
+
+      {deleted, :ok} = apply!(state, command)
+      assert {^deleted, {:error, :no_such_topic}} = Metadata.apply(deleted, command)
+
+      {recreated, _root} = create_topic(deleted)
+      assert {^recreated, {:error, :topic_changed}} = Metadata.apply(recreated, command)
+    end
+
+    test "a delete that names the root range is refused on a held topic and on one a split is moving" do
+      {state, {"events", root}} = create_topic()
+      {held, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "r", actor: "a"}}, 1)
+      {moving, :ok} = apply!(state, {:begin_migration, "events"})
+
+      for seq <- [root, root + 1] do
+        assert {^held, {:error, :legal_hold}} = Metadata.apply(held, {:retire_topic, "events", seq})
+        assert {^moving, {:error, :migrating}} = Metadata.apply(moving, {:retire_topic, "events", seq})
+      end
+    end
+
+    test "it is introduced at machine version 20 and routed by its topic" do
+      assert Metadata.command_versions()[{:retire_topic, 3}] == 20
+      assert Metadata.command_target_topic({:retire_topic, "events", 0}) == "events"
+    end
+
+    test "a cache follows a delete by losing that topic or the one before it, never one created since" do
+      %{state: state, root: {"events", root}} = used_topic()
+      {deleted, :ok} = apply!(state, {:retire_topic, "events"})
+      {held, :ok} = Metadata.apply(state, {:set_topic_hold, "events", %{reason: "r", actor: "a"}}, 1)
+
+      assert Metadata.follow_retire(state, "events", root) == deleted
+      assert Metadata.follow_retire(state, "events", root + 9) == deleted
+      assert Metadata.follow_retire(held, "events", root).topics == %{}
+      assert Metadata.follow_retire(deleted, "events", root) == deleted
+
+      {recreated, _root} = create_topic(deleted)
+      assert Metadata.follow_retire(recreated, "events", root) == recreated
+    end
+
     test "the commands are introduced at machine version 14, and the older delete replays as it did" do
       versions = Metadata.command_versions()
       assert {versions[{:retire_topic, 2}], versions[{:raise_floors, 3}]} == {14, 14}
@@ -1423,6 +1466,7 @@ defmodule Malachi.MetadataTest do
         {:seal_topic, topic},
         {:delete_topic, topic},
         {:retire_topic, topic},
+        {:retire_topic, topic, 0},
         {:bind_topic_policy, topic, "p"},
         {:set_range_starts, topic, %{range => 1}},
         {:set_topic_hold, topic, %{reason: "r", actor: "a"}},

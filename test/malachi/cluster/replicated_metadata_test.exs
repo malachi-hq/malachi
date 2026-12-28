@@ -305,11 +305,40 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     stale = ReplicatedMetadata.metadata(replicated)
     {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", %{reason: "r", actor: "a"}})
 
-    for command <- [{:set_range_starts, "events", %{root => 5}}, {:delete_segment, "seg1"}, {:retire_topic, "events"}] do
+    for command <- [
+          {:set_range_starts, "events", %{root => 5}},
+          {:delete_segment, "seg1"},
+          {:retire_topic, "events", elem(root, 1)}
+        ] do
       assert {^stale, {:error, :legal_hold}} =
                ReplicatedMetadata.apply_command(replicated.server_id, stale, command),
              inspect(command)
     end
+  end
+
+  test "a delete the log took reaches a cache that shows an older topic of the name, or a hold since released" do
+    replicated = start()
+    server = replicated.server_id
+    {{:ok, {_name, old}}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    holding_old = ReplicatedMetadata.metadata(replicated)
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, {:retire_topic, "events", old})
+    {{:ok, {_name, new}}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", %{reason: "r", actor: "a"}})
+    held = ReplicatedMetadata.metadata(replicated)
+    {:ok, replicated} = ReplicatedMetadata.command(replicated, {:set_topic_hold, "events", nil})
+
+    # refused for a topic created since: only a cache that still holds the one asked about lets go of it
+    stale = {:retire_topic, "events", old}
+    current = ReplicatedMetadata.metadata(replicated)
+    assert {^current, {:error, :topic_changed}} = ReplicatedMetadata.apply_command(server, current, stale)
+    assert {%{topics: gone}, {:error, :topic_changed}} = ReplicatedMetadata.apply_command(server, holding_old, stale)
+    assert gone == %{}
+
+    assert {%{topics: topics}, :ok} =
+             ReplicatedMetadata.apply_command(server, holding_old, {:retire_topic, "events", new})
+
+    assert topics == %{}
+    assert Metadata.follow_retire(held, "events", new).topics == %{}
   end
 
   test "a create reaches a cache that missed the delete before it as the topic the log created" do
@@ -411,7 +440,7 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     for command <- [
           {:set_topic_hold, "t", %{reason: "r", actor: "a"}},
           {:set_topic_hold, "t", nil},
-          {:retire_topic, "t"}
+          {:retire_topic, "t", 0}
         ] do
       {elapsed_us, result} = :timer.tc(fn -> ReplicatedMetadata.apply_command({silent, node()}, cache, command) end)
       assert result == {cache, {:error, :timeout}}, inspect(command)

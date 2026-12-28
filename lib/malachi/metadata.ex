@@ -219,6 +219,7 @@ defmodule Malachi.Metadata do
           | {:seal_topic, topic_name()}
           | {:delete_topic, topic_name()}
           | {:retire_topic, topic_name()}
+          | {:retire_topic, topic_name(), root_seq :: non_neg_integer()}
           | {:raise_floors, range_seq :: non_neg_integer(), group_epoch :: non_neg_integer()}
           | {:split_range, range_id()}
           | {:merge_ranges, range_id(), range_id()}
@@ -352,13 +353,18 @@ defmodule Malachi.Metadata do
   end
 
   @doc """
-  `cache` once the log retired the topic `name` whose root range had `root_seq` (`root_seq/1`): without it. A
-  topic of that name with another root is not the one retired, and stays. The log has decided already, so a
-  legal hold or a fence this cache still shows does not keep the topic.
+  `cache` once the log retired the topic `name` whose root range had `root_seq` (`root_seq/1`): without it, and
+  without a topic that had the name before it, which a cache behind the log may still hold: the roots under one
+  name only rise, so that one is gone from the log as well. A topic of that name with a later root was created
+  since, and stays. The log has decided already, so a legal hold or a fence this cache still shows does not keep
+  the topic.
   """
   @spec follow_retire(t(), topic_name(), non_neg_integer()) :: t()
   def follow_retire(%__MODULE__{} = cache, name, root_seq) do
-    if cache |> ranges_of_topic(name) |> root_seq() == root_seq, do: retire_topic(cache, name), else: cache
+    case cache |> ranges_of_topic(name) |> root_seq() do
+      held when is_integer(held) and held <= root_seq -> retire_topic(cache, name)
+      _later_or_none -> cache
+    end
   end
 
   @doc """
@@ -395,9 +401,12 @@ defmodule Malachi.Metadata do
       # it, and replaying that log must apply it as it did, the groups' positions left behind included.
       {:delete_topic, 2} => 0,
       # The delete that keeps a topic created later under the same name apart from this one, and what carries
-      # that over to the vnode a split creates.
+      # that over to the vnode a split creates. By the name alone no build issues it anymore; a log may hold it.
       {:retire_topic, 2} => 14,
       {:raise_floors, 3} => 14,
+      # The delete an operator orders: it applies only while the topic of that name is the one the operator saw,
+      # known by its root range.
+      {:retire_topic, 3} => 20,
       {:split_range, 2} => 0,
       {:merge_ranges, 3} => 0,
       {:register_segment, 5} => 0,
@@ -605,6 +614,7 @@ defmodule Malachi.Metadata do
   def command_target_topic({:seal_topic, name}), do: name
   def command_target_topic({:delete_topic, name}), do: name
   def command_target_topic({:retire_topic, name}), do: name
+  def command_target_topic({:retire_topic, name, _root_seq}), do: name
   def command_target_topic({:bind_topic_policy, name, _policy}), do: name
   def command_target_topic({:bind_topic_policy, name, _policy, _expected}), do: name
   def command_target_topic({:set_range_starts, name, _starts}), do: name
@@ -740,7 +750,7 @@ defmodule Malachi.Metadata do
 
   defp ceded?(%__MODULE__{} = state, command) do
     topic = command_target_topic(command)
-    is_binary(topic) and not is_map_key(state.topics, topic) and Enum.any?(state.ceded_arcs, &in_arc?(&1, topic))
+    is_binary(topic) and ceded_topic?(state, topic)
   end
 
   defp in_arc?({from, to, ring_size}, topic),
@@ -813,6 +823,7 @@ defmodule Malachi.Metadata do
   defp command_topic(_state, {:seal_topic, name}), do: name
   defp command_topic(_state, {:delete_topic, name}), do: name
   defp command_topic(_state, {:retire_topic, name}), do: name
+  defp command_topic(_state, {:retire_topic, name, _root_seq}), do: name
   defp command_topic(_state, {:bind_topic_policy, name, _policy}), do: name
   defp command_topic(_state, {:bind_topic_policy, name, _policy, _expected}), do: name
   defp command_topic(_state, {:set_range_starts, name, _starts}), do: name
@@ -893,6 +904,14 @@ defmodule Malachi.Metadata do
     if Map.has_key?(state.topics, name),
       do: {retire_topic(state, name), :ok},
       else: {state, {:error, :no_such_topic}}
+  end
+
+  defp do_apply(%__MODULE__{} = state, {:retire_topic, name, root_seq}) do
+    cond do
+      not Map.has_key?(state.topics, name) -> {state, {:error, :no_such_topic}}
+      state |> range_ids_of_topic(name) |> root_seq_of_ids() == root_seq -> {retire_topic(state, name), :ok}
+      true -> {state, {:error, :topic_changed}}
+    end
   end
 
   defp do_apply(%__MODULE__{} = state, {:raise_floors, range_seq, group_epoch})
@@ -1599,14 +1618,20 @@ defmodule Malachi.Metadata do
   def broker_ref_string(ref) when is_atom(ref), do: Atom.to_string(ref)
   def broker_ref_string(ref), do: inspect(ref)
 
-  defp groups_of_topic(state, topic_name) do
-    state.committed_offsets
-    |> Map.keys()
-    |> Enum.filter(fn {_group, topic} -> topic == topic_name end)
-    |> Enum.map(fn {group, _topic} -> group end)
-    |> Enum.sort()
-    |> Enum.map(&Text.printable/1)
-  end
+  defp groups_of_topic(state, topic_name), do: state |> group_names(topic_name) |> Enum.map(&Text.printable/1)
+
+  @doc """
+  Whether `topic` is not here because a split took its part of the ring from this vnode: another vnode may hold it,
+  so its absence says nothing about whether it exists.
+  """
+  @spec ceded_topic?(t(), topic_name()) :: boolean()
+  def ceded_topic?(%__MODULE__{} = state, topic),
+    do: not is_map_key(state.topics, topic) and Enum.any?(state.ceded_arcs, &in_arc?(&1, topic))
+
+  @doc "The consumer groups that committed a position on `topic`, sorted, by the bytes each one named itself with."
+  @spec group_names(t(), topic_name()) :: [group()]
+  def group_names(%__MODULE__{} = state, topic),
+    do: Enum.sort(for {group, ^topic} <- Map.keys(state.committed_offsets), do: group)
 
   @doc """
   The binding of `topic` (`t:binding/0`) as a compare-and-set bind checks it, or `nil` when no such topic.

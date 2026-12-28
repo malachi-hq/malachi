@@ -72,10 +72,11 @@ defmodule Malachi.Cluster.MachineVersioningTest do
         # consumer group fields, 15 where `Malachi.Metadata` introduced the seal that declares lost offsets,
         # 16 where `Malachi.Auth.UserRegistry` introduced the API tokens, 17 where the policy store and
         # `Malachi.Metadata` introduced the compare-and-set forms of their policy commands, 18 where
-        # `Malachi.Metadata` introduced the seal of a blocked segment, and 19 where `Malachi.Cluster.ClusterFlags`
-        # introduced the pause and the compare-and-set form of its enable command; each time the others
-        # moved with it, paying nothing but a no-op `{:machine_version, n - 1, n}`.
-        assert unquote(machine).version() == 19
+        # `Malachi.Metadata` introduced the seal of a blocked segment, 19 where `Malachi.Cluster.ClusterFlags`
+        # introduced the pause and the compare-and-set form of its enable command, and 20 where `Malachi.Metadata`
+        # introduced the delete that names the topic's root range; each time the others moved with it, paying
+        # nothing but a no-op `{:machine_version, n - 1, n}`.
+        assert unquote(machine).version() == 20
 
         for version <- 0..unquote(machine).version(),
             do: assert(unquote(machine).which_module(version) == unquote(machine))
@@ -286,6 +287,8 @@ defmodule Malachi.Cluster.MachineVersioningTest do
       StreamData.tuple({StreamData.constant(:delete_topic), topic}),
       # Introduced at version 14.
       StreamData.tuple({StreamData.constant(:retire_topic), topic}),
+      # Introduced at version 20.
+      StreamData.tuple({StreamData.constant(:retire_topic), topic, StreamData.integer(0..3)}),
       StreamData.tuple({StreamData.constant(:raise_floors), StreamData.integer(-1..3), StreamData.integer(0..3)}),
       StreamData.tuple({StreamData.constant(:set_topic_hold), topic, hold_request()}),
       StreamData.tuple({StreamData.constant(:begin_migration), topic}),

@@ -838,6 +838,70 @@ would have chosen it in silence.
   against the one above: a gap that keeps growing means the sweep is off, is being held back by a
   guard, or is not keeping up with `MAX_PER_PASS`.
 
+### Deleting a topic
+
+Deleting a topic removes it with its ranges, its segments and the positions of its consumer groups. It cannot be
+undone. To empty a topic and keep it, [purge it](purging-a-topic.md) instead.
+
+It takes two requests, both from a console session of an `admin` (an [API token](authentication.md#api-tokens) is read
+only and is refused). The dry run shows what would go and changes nothing in the control plane:
+
+```bash
+curl -X POST http://localhost:4042/api/v1/topics/orders/delete/dry_run \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
+The apply sends back the `expected` member of that answer, unchanged:
+
+```bash
+curl -X POST http://localhost:4042/api/v1/topics/orders/delete \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"expected": {"root": 3, "ranges": 4, "segments": 9, "sealed": {"records": 1200, "bytes": 98304}, "groups": {"count": 2, "digest": "..."}}}'
+```
+
+**What the numbers mean.** `plan.records` counts the sealed segments and, for each active one, where its furthest copy
+ends. It is exact (`"relation": "eq"`) when every replica answered, as of up to a second earlier, and a floor (`"gte"`)
+when one did not: `silent_replicas` names it. `plan.bytes` is the size of one copy of the sealed segments, not the disk
+the replicas use together, and is a floor while a segment is active. The answer to the apply gives the records as a
+floor too when the topic had an active segment, because writes may land up to the delete.
+
+**What the dry run costs.** Each replication server that holds a copy of an active segment is asked where it ends, and
+appends nothing while it answers: up to 200 ms and one copy more, for every topic it serves. It takes longest right
+after a node restarts. The apply asks again.
+
+**When the apply is refused.**
+
+| Answer | Meaning |
+|---|---|
+| `409 errors.mutations.state_changed` | The topic is not what the dry run showed. `changes` names each difference. Run the dry run again |
+| `404 errors.topics.not_found` | There is no such topic, or it is already gone. After an apply, this same request may have deleted it: the command is sent again when the control-plane member that took it goes down |
+| `409 errors.topics.legal_hold` | The topic is under a [legal hold](legal-hold.md) |
+| `409 errors.cluster.upgrade_pending` | The topic's control-plane group has not reached version 20: finish the rolling upgrade |
+| `503 errors.cluster.control_plane_unavailable` | The topic's group did not answer, or a vnode split is moving it (`migrating`, `split_in_progress`). With the reason `outcome_unknown` the topic may be gone: run the dry run again |
+
+A topic deleted and created again between the two requests is refused with `state_changed`: `root` tells the two apart,
+and it is checked in the same command that deletes. A topic with traffic can be refused with `state_changed` again and
+again, because each segment that rolls or expires changes `expected`. Stop its producers, then preview and apply.
+
+**The window for writes.** The delete takes effect in the control plane at once. Every other node answers from its
+cached view until it next reads the topic's vnode (1 s by default, `views_refresh_ms` in the answer, longer while the
+vnode does not answer). Until then it can still accept and acknowledge a write for the deleted topic, and that write
+goes with the topic. Active segments are not sealed first. Stop the producers before deleting if an acknowledged write
+must not be lost.
+
+**What stays.** Permissions are granted by name, so they outlive the topic and cover one created later under the same
+name: `plan.acls_kept` counts those that cover it, by its name or by a prefix, and is `null` when they could not be
+read. Revoke them if the name should not be reused.
+
+**Disk space does not come back at once.** The segments leave the control plane, and [the orphan
+sweep](#the-orphan-sweep) reclaims their directories on each node: after two passes have seen them, once they are older
+than 10 minutes, and up to 50 directories per pass, one pass every 5 minutes. A node that held 1,000 segments of the
+topic needs about 1 hour and 45 minutes. Raise `MALACHI_RETENTION_ORPHAN_MAX_PER_PASS` to go faster. The sweep removes
+only in its default mode, `delete`: with `report` or `off` the directories stay.
+
+Both requests are in the audit log (`mutation_dry_run`, `mutation_requested`), refusals included, under the `audit_id`
+of the answer, and the outcome is `topic_deleted` with the same id.
+
 ### Recovering a single node
 
 A single node keeps its metadata in a one-member `ra` cluster, named `malachi_log` unless
@@ -1079,7 +1143,9 @@ cluster reaches 16, creating one is refused the same way, so a compose stack bei
 `deploy/prometheus/create-token.sh` after the last node, and finalizing it gives up rolling back below the release
 that introduced them. Version **19** adds what the `batch_format` flag needs (switching a flag on or pausing it only
 from the state the operator saw): until every control-plane group reaches 19, switching that flag on is refused with
-the same "finish the rolling upgrade" message. Each time, the machines
+the same "finish the rolling upgrade" message. Version **20** adds the delete of a topic only while it is the one the
+operator saw (`retire_topic` with the root range): until a topic's group reaches 20, [deleting it](#deleting-a-topic)
+and its dry run are refused as HTTP 409 `errors.cluster.upgrade_pending`. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 

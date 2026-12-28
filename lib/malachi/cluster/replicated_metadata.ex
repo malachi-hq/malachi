@@ -113,6 +113,11 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp follow(metadata, {:bind_topic_policy, topic, policy_name, _expected}, :ok, now_ms),
     do: elem(Metadata.apply(metadata, {:bind_topic_policy, topic, policy_name}, now_ms), 0)
 
+  # Likewise a delete the log accepted: this cache may hold the topic that had the name before, or a hold since
+  # released.
+  defp follow(metadata, {:retire_topic, topic, root_seq}, :ok, _now_ms),
+    do: Metadata.follow_retire(metadata, topic, root_seq)
+
   # Likewise a seal the log accepted for the replica set it holds, which this cache may lag.
   defp follow(
          metadata,
@@ -168,7 +173,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp deadline({:bind_topic_policy, _topic, _name, _expected}), do: @admin_command_deadline_ms
   defp deadline({:set_range_starts, _topic, _starts}), do: @admin_command_deadline_ms
   defp deadline({:set_topic_hold, _topic, _request}), do: @admin_command_deadline_ms
-  defp deadline({:retire_topic, _topic}), do: @admin_command_deadline_ms
+  defp deadline({:retire_topic, _topic, _root_seq}), do: @admin_command_deadline_ms
 
   defp deadline({:seal_blocked_segment, _id, _set, _head, _accept, _next, _sizes, _at}),
     do: @admin_command_deadline_ms

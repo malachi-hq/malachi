@@ -59,16 +59,11 @@ defmodule Malachi.Console.BlockedListing do
   end
 
   @doc """
-  Asks where the copies of `items` end, and returns the function that renders each of them. Asked are the alive nodes
-  and any other this one is connected to: a node the view gave up on may still answer, which is how a segment about to
-  recover is told apart. A node that is not connected is not dialled, since that would hold the request for the whole
-  timeout.
+  Asks where the copies of `items` end (`replica_ends/2`), and returns the function that renders each of them.
   """
   @spec renderer([BlockedRange.blocked()], found(), keyword()) :: (BlockedRange.blocked() -> map())
   def renderer(items, %{metadata: metadata, failed: failed, nodes: nodes}, opts) do
-    copies = BlockedView.copies_by_node(items, Enum.uniq(nodes ++ Node.list()))
-    opts = Keyword.put(opts, :nodes, Map.keys(copies))
-    fanout = Fanout.call(:replica_ends, fn node -> [Map.fetch!(copies, node)] end, opts)
+    fanout = replica_ends(items, Keyword.put(opts, :nodes, nodes))
     ranges = for %{segment: segment} <- items, range = metadata.ranges[segment.range_id], do: range
     positions = BlockedRange.positions(metadata, ranges)
 
@@ -76,6 +71,19 @@ defmodule Malachi.Console.BlockedListing do
       evidence = BlockedView.evidence(segment, fanout, failed)
       BlockedView.render(item, evidence, Map.get(positions, segment.range_id, []))
     end
+  end
+
+  @doc """
+  Asks the nodes that hold the copies of `items` where each ends, for `Malachi.Console.BlockedView.evidence/3` to read.
+  Any item with a `:segment` will do. Asked are the alive nodes and any other this one is connected to: a node the view
+  gave up on may still answer, which is how a segment about to recover is told apart. A node that is not connected is
+  not dialled, since that would hold the request for the whole timeout.
+  """
+  @spec replica_ends([%{:segment => map(), optional(atom()) => term()}], keyword()) :: Fanout.result()
+  def replica_ends(items, opts) do
+    {nodes, _membership_unavailable} = nodes(opts)
+    copies = BlockedView.copies_by_node(items, Enum.uniq(nodes ++ Node.list()))
+    Fanout.call(:replica_ends, fn node -> [Map.fetch!(copies, node)] end, Keyword.put(opts, :nodes, Map.keys(copies)))
   end
 
   @doc """
