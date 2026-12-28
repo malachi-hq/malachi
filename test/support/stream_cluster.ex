@@ -9,6 +9,7 @@ defmodule Malachi.Test.StreamCluster do
 
   alias Malachi.BrokerServer
   alias Malachi.Cluster.HashRing
+  alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.LeaseReconciler
   alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.ReplicatedDSRSM
@@ -185,6 +186,34 @@ defmodule Malachi.Test.StreamCluster do
   @doc "Applies a heal command through the broker on this node, as the application wires it."
   @spec apply_heal(term()) :: :ok
   def apply_heal(command), do: BrokerServer.apply_heal(broker_here(), [command])
+
+  @doc """
+  Kills the replication server leading `segment` of the cluster `start/1` returned, takes it out of what every node
+  counts as live, and runs one heal pass on a survivor: `{failed_node, healer}`.
+  """
+  @spec fail_primary(%{nodes: [node()], refs: [{atom(), node()}]}, Malachi.Metadata.segment()) :: {node(), node()}
+  def fail_primary(%{nodes: nodes, refs: refs}, segment) do
+    {@repl, primary_node} = hd(segment.replica_set)
+    survivors = Enum.reject(refs, &(&1 == {@repl, primary_node}))
+
+    :erpc.call(primary_node, Process, :exit, [:erpc.call(primary_node, Process, :whereis, [@repl]), :kill])
+    for node <- nodes, do: :ok = :erpc.call(node, __MODULE__, :put_live, [survivors])
+
+    {@repl, healer} = hd(survivors)
+
+    coordinator_opts = [
+      live_brokers: &__MODULE__.live_brokers/0,
+      metadata_source: &__MODULE__.metadata/0,
+      apply_command: &__MODULE__.apply_heal/1,
+      replication_factor: 2,
+      interval: 60_000,
+      probe_timeout: 2_000
+    ]
+
+    {:ok, coordinator} = :erpc.call(healer, GenServer, :start, [HealCoordinator, coordinator_opts])
+    _report = HealCoordinator.heal_now(coordinator)
+    {primary_node, healer}
+  end
 
   # The name the cluster was started with (`:broker`).
   defp broker_here, do: :persistent_term.get(@broker_key, @broker)
