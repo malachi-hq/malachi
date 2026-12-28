@@ -266,7 +266,11 @@ defmodule Malachi.Cluster.DSRSM do
   topic lives on one vnode), so the union is unambiguous; with one vnode it is that vnode's metadata.
   """
   @spec merged_metadata(t()) :: Metadata.t()
-  def merged_metadata(%__MODULE__{vnodes: vnodes}) do
+  def merged_metadata(%__MODULE__{vnodes: vnodes}), do: merge_vnodes(vnodes)
+
+  @doc "`merged_metadata/1` of the vnodes alone, for a caller that holds a copy of them and no ring."
+  @spec merge_vnodes(%{vnode_id() => Metadata.t()}) :: Metadata.t()
+  def merge_vnodes(vnodes) do
     case Map.values(vnodes) do
       [single] -> single
       many -> Enum.reduce(many, Metadata.new(), &merge_metadata/2)

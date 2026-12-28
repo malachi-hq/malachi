@@ -56,7 +56,7 @@ defmodule Malachi.Console.MetadataMirror do
 
     if version == known,
       do: {:reply, :unchanged, state},
-      else: {:reply, {:ok, DSRSM.merged_metadata(%DSRSM{vnodes: state.vnodes}), version}, state}
+      else: {:reply, {:ok, DSRSM.merge_vnodes(state.vnodes), version}, state}
   catch
     :exit, _unavailable -> {:reply, {:error, :unavailable}, state}
   end
