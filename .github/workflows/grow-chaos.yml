@@ -28,6 +28,11 @@ on:
       - lib/malachi/storage/data_dir_guard.ex
       - lib/malachi/cluster/self_healing.ex
       - lib/malachi/cluster/heal_coordinator.ex
+      - lib/malachi/cluster/placement.ex
+      - lib/malachi/cluster/rebalance.ex
+      - lib/malachi/i18n.ex
+      - lib/malachi/startup_refusal.ex
+      - config/runtime.exs
       - .github/workflows/grow-chaos.yml
   workflow_dispatch:
     inputs:

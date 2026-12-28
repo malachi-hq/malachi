@@ -127,36 +127,54 @@ defmodule Malachi.Cluster.RaCluster do
       (`Malachi.Cluster.ControlPlaneGrowth.admit/5`), in a task, so the pass answers at once;
     * it runs and does not lead: nothing (the common case, at the cost of one `:ra.members/1`);
     * it was started here before: it is resumed;
-    * it never was: a lone node forms it; a node with peers asks every configured node first and forms
+    * it never was: a lone node forms it; a node with peers asks every configured node first, in a task
+      (`Malachi.Cluster.ControlPlaneGrowth.in_task/3`), and forms
       only when every one answered and none registers it, asks to be repaired when the group still counts it, and
       otherwise waits to be added. It never creates a server over a cluster another node runs.
+
+  `opts` reach the admission and the task (`Malachi.Cluster.ControlPlaneGrowth.admit/5`, its seams).
   """
-  @spec reconcile(module(), cluster_name(), [node()]) :: :ok
-  def reconcile(machine, cluster_name, nodes) do
+  @spec reconcile(module(), cluster_name(), [node()], keyword()) :: :ok
+  def reconcile(machine, cluster_name, nodes, opts \\ []) do
     case :ra.members({cluster_name, node()}) do
       {:ok, members, {_name, leader_node}} when leader_node == node() ->
-        _ = ControlPlaneGrowth.admit(machine, cluster_name, Enum.map(members, &elem(&1, 1)), nodes)
+        _ = ControlPlaneGrowth.admit(machine, cluster_name, Enum.map(members, &elem(&1, 1)), nodes, opts)
         :ok
 
       {:ok, _members, _leader} ->
         :ok
 
       _not_running ->
-        _ = start(machine, cluster_name, nodes, local_verdict(cluster_name, nodes))
+        # A probe asks the peers, so it runs in a task, as an admission does: the reconciler keeps its tick.
+        _ =
+          case probe_peers(cluster_name, nodes) do
+            [] ->
+              start(machine, cluster_name, nodes)
+
+            _peers ->
+              ControlPlaneGrowth.in_task(cluster_name, opts, fn -> start(machine, cluster_name, nodes, :probe) end)
+          end
+
         :ok
     end
   end
 
-  # Nothing to probe for a node alone, or for one that already registers the store (it is resumed).
   defp local_verdict(cluster_name, nodes) do
-    peers = nodes |> Enum.uniq() |> List.delete(node())
+    case probe_peers(cluster_name, nodes) do
+      [] ->
+        nil
 
-    if peers == [] or RaResume.registered?(@system, {cluster_name, node()}) do
-      nil
-    else
-      {verdicts, _failed} = ControlPlaneGrowth.probe([cluster_name], peers, ControlPlaneGrowth.ask_timeout_ms())
-      Map.fetch!(verdicts, cluster_name)
+      peers ->
+        {verdicts, _failed} = ControlPlaneGrowth.probe([cluster_name], peers, ControlPlaneGrowth.ask_timeout_ms())
+        Map.fetch!(verdicts, cluster_name)
     end
+  end
+
+  # The peers to ask before starting `cluster_name` here: none for a node alone, or for one that already registers
+  # the store (it is resumed).
+  defp probe_peers(cluster_name, nodes) do
+    peers = nodes |> Enum.uniq() |> List.delete(node())
+    if peers == [] or RaResume.registered?(@system, {cluster_name, node()}), do: [], else: peers
   end
 
   @doc "A node that actually hosts a replica: the local node when it is a member, else the first."

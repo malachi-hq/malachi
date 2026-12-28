@@ -212,15 +212,36 @@ defmodule Malachi.Cluster.RaClusterTest do
       assert RaCluster.ready?({name, node()})
     end
 
-    test "reconcile/3 never creates a server over a cluster this node cannot see" do
+    test "reconcile/3 asks the peers in a task, and never creates a server over a cluster this node cannot see" do
       name = fresh_name()
-      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere]) == :ok
+      test_pid = self()
+      later = [spawn: fn fun -> send(test_pid, {:spawned, fun}) end]
+
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere], later) == :ok
+      assert_received {:spawned, probe}
+      refute registered?(name)
+
+      assert probe.() == {:awaiting, :silent}
       refute registered?(name)
     end
 
-    test "reconcile/3 on the leader admits the configured nodes the group lacks, and answers at once" do
+    test "reconcile/3 resumes a store started here before without a task, peers or not" do
+      {name, server_id} = start_cluster()
+      :ok = :ra.stop_server(:default, server_id)
+      no_task = [spawn: fn _fun -> flunk("spawned") end]
+
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere], no_task) == :ok
+      assert RaCluster.ready?(server_id)
+    end
+
+    test "reconcile/3 on the leader admits the configured nodes the group lacks, in a task, and answers at once" do
       {name, _server_id} = start_cluster()
-      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere]) == :ok
+      test_pid = self()
+      opts = [spawn: fn fun -> send(test_pid, {:spawned, fun}) end, connected?: fn _ -> false end]
+
+      assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere], opts) == :ok
+      assert_received {:spawned, admission}
+      assert admission.() == %{peer@nowhere: {:skipped, :not_connected}}
       assert {:ok, [{^name, member}], _leader} = :ra.members({name, node()})
       assert member == node()
     end

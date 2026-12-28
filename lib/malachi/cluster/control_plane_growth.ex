@@ -40,8 +40,10 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   store formed apart: it is refused and left on disk (`on_foreign: :refuse`). A promotable one, the remains of
   an interrupted admission, is reused.
 
-  The admission runs in a task, never in the reconciler's own process, one at a time per store, every missing
-  node of the tick under one 20 second budget. A refusal is logged once per store, joiner and reason.
+  The admission runs in a task, never in the reconciler's own process, one at a time per store
+  (`in_task/3`), the missing nodes of the tick under one 20 second budget: no joiner is checked once it is
+  spent, and each of its reads takes at most 5 seconds, so a tick's admission ends within 20 seconds and the
+  reads of the joiner it was checking. A refusal is logged once per store, joiner and reason.
 
   A joiner asks each member to reconcile at once (`nudge_local/0`) rather than wait for its next tick, through
   a named function an older member answers with `undef`, which is harmless.
@@ -318,26 +320,12 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   end
 
   defp repair_counted(machine, name, joiner, nodes, opts) do
-    cond do
-      joiner not in nodes ->
-        {:error, {:not_counted, joiner}}
-
-      claim(name) ->
-        configured = Keyword.get_lazy(opts, :configured, &Malachi.Application.configured_nodes/0)
-        opts = Keyword.put_new(opts, :add_member, &VnodeMember.repair_member/4)
-
-        spawn_task(opts, fn ->
-          try do
-            admit_now(machine, name, List.delete(nodes, joiner), [joiner], configured, opts)
-          after
-            release(name)
-          end
-        end)
-
-        :started
-
-      true ->
-        :running
+    if joiner in nodes do
+      configured = Keyword.get_lazy(opts, :configured, &Malachi.Application.configured_nodes/0)
+      opts = Keyword.put_new(opts, :add_member, &VnodeMember.repair_member/4)
+      in_task(name, opts, fn -> admit_now(machine, name, List.delete(nodes, joiner), [joiner], configured, opts) end)
+    else
+      {:error, {:not_counted, joiner}}
     end
   end
 
@@ -364,25 +352,39 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
         :ok
 
       missing ->
-        if claim(name) do
-          spawn_task(opts, fn ->
-            try do
-              admit_now(machine, name, members, missing, configured, opts)
-            after
-              release(name)
-            end
-          end)
-
-          :started
-        else
-          :running
-        end
+        in_task(name, opts, fn -> admit_now(machine, name, members, missing, configured, opts) end)
     end
   end
 
   @doc """
-  `admit/5`'s work, in the calling process: each of `missing` checked and added in turn, under one budget.
-  Answers `%{joiner => :ok | {:skipped, :not_connected} | {:refused, refusal} | {:error, reason}}`.
+  Runs `fun` in a task for the store `name`, unless the store's previous one still runs: `:started` or
+  `:running`. One at a time per store, whatever it does: an admission, a repair, or the start of a store this
+  node never ran (`Malachi.Cluster.RaCluster.reconcile/3`), so none of them holds the reconciler's own process
+  on a remote call. A task that is gone without releasing the store (killed, or never started) does not hold
+  it: the next caller takes it over. `:spawn` is the seam (`((-> any) -> {:ok, pid} | {:error, term} |
+  any)`, `Malachi.TaskSupervisor` by default).
+  """
+  @spec in_task(atom(), keyword(), (-> any())) :: :started | :running
+  def in_task(name, opts, fun) do
+    if claim(name) do
+      spawn_task(name, opts, fn ->
+        try do
+          fun.()
+        after
+          release(name)
+        end
+      end)
+
+      :started
+    else
+      :running
+    end
+  end
+
+  @doc """
+  `admit/5`'s work, in the calling process: each of `missing` checked and added in turn, under one budget. A
+  joiner the budget does not reach is left to the next tick. Answers `%{joiner => :ok | {:skipped,
+  :not_connected | :budget} | {:refused, refusal} | {:error, reason}}`.
   """
   @spec admit_now(module(), atom(), [node()], [node()], [node()], keyword()) :: %{node() => term()}
   def admit_now(machine, name, members, missing, configured, opts \\ []) do
@@ -393,9 +395,11 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
     {results, _members} =
       Enum.reduce(missing, {%{}, members}, fn joiner, {results, members} ->
         result =
-          if connected?.(joiner),
-            do: admit_one(machine, name, joiner, members, configured, budget, opts),
-            else: {:skipped, :not_connected}
+          cond do
+            not connected?.(joiner) -> {:skipped, :not_connected}
+            budget.() == :expired -> {:skipped, :budget}
+            true -> admit_one(machine, name, joiner, members, configured, budget, opts)
+          end
 
         members = if result == :ok, do: members ++ [joiner], else: members
         {Map.put(results, joiner, result), members}
@@ -488,10 +492,16 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
 
   defp advertised_by(joiner), do: {:ok, :erpc.call(joiner, Capabilities, :advertised, [], @ask_timeout_ms)}
 
-  defp spawn_task(opts, fun) do
+  # Records who holds the store's claim, so a task gone without releasing it does not hold it for good; a task
+  # that never started releases it at once.
+  defp spawn_task(name, opts, fun) do
     spawn = Keyword.get(opts, :spawn, &Task.Supervisor.start_child(Malachi.TaskSupervisor, &1))
-    _ = spawn.(fun)
-    :ok
+
+    case spawn.(fun) do
+      {:ok, pid} when is_pid(pid) -> hold(name, pid)
+      {:error, _reason} -> release(name)
+      _ran_or_unknown -> :ok
+    end
   end
 
   ## Remote entry points
@@ -587,8 +597,30 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   end
 
   # Whether this caller takes the store's admission (none running): without the table, always.
+  # A claim is `:starting` until its task is known, then the task's pid. One whose task is no longer alive is taken
+  # over in one step (`:ets.select_replace/2`), so two callers never both take it.
   defp claim(name) do
-    if table?(), do: :ets.insert_new(@table, {{:running, name}, true}), else: true
+    if table?() do
+      :ets.insert_new(@table, {{:running, name}, :starting}) or take_over(name)
+    else
+      true
+    end
+  end
+
+  defp take_over(name) do
+    case :ets.lookup(@table, {:running, name}) do
+      [{key, pid}] when is_pid(pid) ->
+        not Process.alive?(pid) and :ets.select_replace(@table, [{{key, pid}, [], [{{{key}, :starting}}]}]) == 1
+
+      _starting_or_released ->
+        false
+    end
+  end
+
+  # Only over its own claim: a task that already ended has released it, or a later caller holds it.
+  defp hold(name, pid) do
+    if table?(), do: :ets.select_replace(@table, [{{{:running, name}, :starting}, [], [{{{{:running, name}}, pid}}]}])
+    :ok
   end
 
   defp release(name) do
@@ -596,26 +628,14 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
     :ok
   end
 
-  # Whether `reason` is new for this store and joiner, remembering it: a refusal is logged once.
+  # Whether `reason` is new for this store and joiner, remembering it: each reason is logged once, however the
+  # reasons alternate, until the joiner is admitted. The reasons are normalized (`normalize/1`), so few.
   defp remember(name, joiner, reason) do
-    if table?() do
-      key = {:refused, name, joiner}
-
-      case :ets.lookup(@table, key) do
-        [{^key, ^reason}] ->
-          false
-
-        _new ->
-          :ets.insert(@table, {key, reason})
-          true
-      end
-    else
-      true
-    end
+    if table?(), do: :ets.insert_new(@table, {{:refused, name, joiner, reason}}), else: true
   end
 
   defp forget(name, joiner) do
-    if table?(), do: :ets.delete(@table, {:refused, name, joiner})
+    if table?(), do: :ets.match_delete(@table, {{:refused, name, joiner, :_}})
     :ok
   end
 

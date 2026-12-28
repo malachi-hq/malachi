@@ -444,6 +444,23 @@ defmodule Malachi.Cluster.ControlPlaneGrowthTest do
       end
     end
 
+    test "two reasons that alternate are each logged once, not on every change" do
+      args = [UserMachine, :users, [:a@h], [:b@h], [:a@h, :b@h]]
+      unsupported = admit_opts(capabilities_of: fn _ -> {:ok, []} end)
+      unknown = admit_opts(capabilities_of: fn _ -> {:error, :timeout} end)
+
+      log =
+        capture_log(fn ->
+          for opts <- [unsupported, unknown, unsupported, unknown] do
+            :ets.delete(Growth, {:fact, {:capabilities, :b@h}})
+            apply(Growth, :admit_now, args ++ [opts])
+          end
+        end)
+
+      assert length(String.split(log, "unsupported")) == 2
+      assert length(String.split(log, "capabilities_unknown")) == 2
+    end
+
     test "an admission after a refusal logs the refusal again if it comes back" do
       refuse = admit_opts(capabilities_of: fn _ -> {:ok, []} end)
       args = [UserMachine, :users, [:a@h], [:b@h], [:a@h, :b@h]]
@@ -496,6 +513,55 @@ defmodule Malachi.Cluster.ControlPlaneGrowthTest do
 
     test "runs on the task supervisor by default" do
       assert Growth.admit(UserMachine, :users, [node()], [node(), :nowhere@h]) == :started
+    end
+
+    test "a task that is gone without releasing its store does not hold it, and a live one does" do
+      test_pid = self()
+      gate = make_ref()
+
+      spawn = fn fun ->
+        Task.start(fn ->
+          receive do
+            ^gate -> fun.()
+          end
+        end)
+      end
+
+      assert Growth.in_task(:users, [spawn: spawn], fn -> send(test_pid, :ran) end) == :started
+      [{_key, pid}] = :ets.lookup(Growth, {:running, :users})
+      assert is_pid(pid)
+      assert Growth.in_task(:users, [spawn: spawn], fn -> :ok end) == :running
+
+      # Killed before its `after` ran: the next caller takes the store over.
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert Growth.in_task(:users, [spawn: spawn], fn -> send(test_pid, :ran) end) == :started
+      [{_key, next}] = :ets.lookup(Growth, {:running, :users})
+      send(next, gate)
+      assert_receive :ran
+      refute_received :ran
+    end
+
+    test "a task the supervisor does not start releases its store at once" do
+      refused = fn _fun -> {:error, :max_children} end
+      assert Growth.in_task(:users, [spawn: refused], fn -> flunk("ran") end) == :started
+      assert :ets.lookup(Growth, {:running, :users}) == []
+      assert Growth.in_task(:users, [spawn: refused], fn -> flunk("ran") end) == :started
+    end
+  end
+
+  describe "admit_now/6 and its budget" do
+    test "a joiner the budget no longer reaches is left to the next tick, not checked" do
+      opts = [
+        budget_ms: 0,
+        connected?: fn _ -> true end,
+        flags_of: fn -> flunk("checked") end,
+        capabilities_of: fn _ -> flunk("checked") end
+      ]
+
+      assert Growth.admit_now(UserMachine, :users, [node()], [:b@h, :c@h], [node(), :b@h, :c@h], opts) ==
+               %{b@h: {:skipped, :budget}, c@h: {:skipped, :budget}}
     end
   end
 

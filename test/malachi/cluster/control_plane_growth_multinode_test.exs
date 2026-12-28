@@ -160,6 +160,35 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
     assert {:ok, _apps} = boot(a, overrides(all))
   end
 
+  test "the order reversed: the single node restarted with the list first serves alone, and adds each node later" do
+    a = member("grow_rev_a")
+    b = member("grow_rev_b")
+    c = member("grow_rev_c")
+    all = [a.node, b.node, c.node]
+
+    assert {:ok, _apps} = boot(a, overrides([]))
+    range_id = write_records(a.node, "reversed_topic", 10)
+    BootedPeer.stop_gracefully(a.node)
+
+    # None of the new nodes is up: the old node resumes its stores and serves, alone, at once.
+    assert {:ok, _apps} = boot(a, overrides(all))
+    assert values(a.node, range_id) == expected_values(10)
+    assert store_members(a.node, Malachi.LogUsers) == [a.node]
+
+    # Each new node comes up later, one after the other, and is added by the old node's leaders.
+    for joiner <- [b, c] do
+      assert {:ok, _apps} = Task.await(boot_waiting(joiner, all), 300_000)
+    end
+
+    for name <- unsharded_stores(a.node) do
+      PollingHelper.wait_until!(fn -> voters?(a.node, name, all) end, timeout: 60_000)
+    end
+
+    for node <- [b.node, c.node] do
+      PollingHelper.wait_until!(fn -> values(node, range_id) == expected_values(10) end, timeout: 30_000)
+    end
+  end
+
   # Admission is one store at a time: a joiner can restart a member of the early stores and of no other. The
   # state is built from a grown cluster, the ring and the metadata taken back from two of its nodes; restarted
   # together, the two would form both stores apart from the old node if they did not wait to be added again.
