@@ -120,6 +120,29 @@ defmodule Malachi.Storage.ExpiryCountTest do
       assert Log.directory_expiry(dir) == {3, 9}
     end
 
+    # Recovery reads 64 KiB at a time. The sizes are odd so that stamps fall on both sides of a window's end.
+    test "a restart finds every stamp, wherever the reads of the file cut it", %{tmp_dir: dir} do
+      for format <- [:record, :batch], size <- [1_013, 65_521] do
+        dir = Path.join(dir, "#{format}-#{size}")
+        {:ok, log} = Log.open(dir, format: format)
+        records = for n <- 1..150, do: %{rec("v", if(rem(n, 3) == 0, do: n)) | value: String.duplicate("v", size)}
+
+        log =
+          Enum.reduce(Enum.chunk_every(records, 2), log, fn batch, log ->
+            {:ok, log, _first, _last} = Log.append(log, batch)
+            log
+          end)
+
+        {:ok, log} = Log.sync(log)
+        assert Log.expiry(log) == {50, 150}
+        :ok = Log.close(log)
+
+        {:ok, log} = Log.recover(dir, format: format)
+        assert Log.expiry(log) == {50, 150}
+        :ok = Log.close(log)
+      end
+    end
+
     test "a file that cannot say makes the whole answer unknown", %{tmp_dir: dir} do
       {:ok, log} = Log.open(dir, format: :record)
       {:ok, log, _first, _last} = Log.append(log, [rec("a", 5)])
@@ -145,6 +168,9 @@ defmodule Malachi.Storage.ExpiryCountTest do
 
       assert {:ok, %{expiry: {2, 8}}, _size, <<>>} = Frames.summarize_one(:batch, frame)
       assert {:ok, %{expiry: :unknown}, _size, <<>>} = Frames.summarize_one(:batch, frame, :skip)
+
+      # compression can hide the stamp's name from a search of its bytes, which is not taken for its answer
+      assert {:ok, %{expiry: {2, 8}}, _size, <<>>} = Frames.summarize_one(:batch, frame, :unstamped)
     end
 
     test "a batch that checks out and does not read is unknown" do

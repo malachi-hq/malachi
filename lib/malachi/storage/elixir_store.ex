@@ -2322,11 +2322,13 @@ defmodule Malachi.Storage.ElixirStore do
     do_walk(file_descriptor, {format, on_frame}, base_offset, 0, <<>>, accumulator)
   end
 
-  defp do_walk(file_descriptor, {format, on_frame} = scan, expected, valid_bytes, carry, accumulator) do
-    case Frames.summarize_one(format, carry) do
+  # `expiry` is how the frames of `carry` are asked for their stamps: the window is searched once for the stamp's
+  # name, so the frames of a topic with no TTL are not looked at one by one.
+  defp do_walk(file_descriptor, {format, on_frame} = scan, expected, valid_bytes, carry, accumulator, expiry \\ :read) do
+    case Frames.summarize_one(format, carry, expiry) do
       {:ok, %{base_offset: ^expected} = summary, frame_size, rest} ->
         accumulator = on_frame.(summary, valid_bytes, accumulator)
-        do_walk(file_descriptor, scan, expected + summary.count, valid_bytes + frame_size, rest, accumulator)
+        do_walk(file_descriptor, scan, expected + summary.count, valid_bytes + frame_size, rest, accumulator, expiry)
 
       {:ok, _out_of_place, _frame_size, _rest} ->
         {valid_bytes, accumulator, {:error, :bad_offset}}
@@ -2364,9 +2366,16 @@ defmodule Malachi.Storage.ElixirStore do
 
   defp read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator) do
     case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
-      {:ok, chunk} -> do_walk(file_descriptor, scan, expected, valid_bytes, carry <> chunk, accumulator)
-      :eof -> {valid_bytes, accumulator, :eof}
-      {:error, reason} -> {valid_bytes, accumulator, {:read_error, reason}}
+      {:ok, chunk} ->
+        window = carry <> chunk
+        expiry = if Expiry.maybe_stamped?(window), do: :read, else: :unstamped
+        do_walk(file_descriptor, scan, expected, valid_bytes, window, accumulator, expiry)
+
+      :eof ->
+        {valid_bytes, accumulator, :eof}
+
+      {:error, reason} ->
+        {valid_bytes, accumulator, {:read_error, reason}}
     end
   end
 

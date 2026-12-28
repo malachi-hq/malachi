@@ -3220,7 +3220,7 @@ defmodule Malachi.Broker do
   # where the read began, which a store that assigns no offsets counts from.
   defp take_page(records, filter_range, now_ms, room, start) do
     in_slice = for {record, index} <- Enum.with_index(records), in_page?(record, filter_range), do: {record, index}
-    {expired, live} = split_expired(in_slice, now_ms)
+    {expired, live} = if any_expired?(records, now_ms), do: split_expired(in_slice, now_ms), else: {[], in_slice}
 
     with_offsets = fn kept ->
       Enum.map(kept, fn {record, index} -> {record, record_offset(record, start, index)} end)
@@ -3237,12 +3237,13 @@ defmodule Malachi.Broker do
   end
 
   # Most pages hold nothing expired, and are handed on as they are.
-  defp split_expired(indexed, nil), do: {[], indexed}
+  defp any_expired?(_records, nil), do: false
+  defp any_expired?([], _now_ms), do: false
+  defp any_expired?([%{headers: []} | rest], now_ms), do: any_expired?(rest, now_ms)
+  defp any_expired?([record | rest], now_ms), do: Expiry.expired?(record, now_ms) or any_expired?(rest, now_ms)
 
-  defp split_expired(indexed, now_ms) do
-    expired? = fn {record, _index} -> Expiry.expired?(record, now_ms) end
-    if Enum.any?(indexed, expired?), do: Enum.split_with(indexed, expired?), else: {[], indexed}
-  end
+  defp split_expired(indexed, now_ms),
+    do: Enum.split_with(indexed, fn {record, _index} -> Expiry.expired?(record, now_ms) end)
 
   defp locate_source(view, range_id, stored) do
     case declared_lost(view, range_id, stored) do

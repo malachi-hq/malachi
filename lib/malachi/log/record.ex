@@ -157,10 +157,10 @@ defmodule Malachi.Log.Record do
   which is the logical size of a record), its CRC with the payload length it covers, which chain into a
   segment's logical hash (`:erlang.crc32_combine/3`), and what it says about expiry
   (`t:Malachi.Log.Expiry.tally/0`). The same shape `Malachi.Log.BatchFrame` frames are
-  summarized to, so a scan walks either format the same way. With `:skip` the headers are not looked at, and the
-  expiry is `:unknown`.
+  summarized to, so a scan walks either format the same way. `expiry` says whether to look at the headers, as
+  `t:Malachi.Log.Frames.expiry_scan/0` does.
   """
-  @spec summarize_one(binary(), :read | :skip) ::
+  @spec summarize_one(binary(), Malachi.Log.Frames.expiry_scan()) ::
           {:ok,
            %{
              base_offset: non_neg_integer(),
@@ -182,7 +182,7 @@ defmodule Malachi.Log.Record do
           logical_bytes: frame_size,
           crc: checksum,
           crc_size: byte_size(payload),
-          expiry: if(expiry == :read, do: payload_expiry(payload), else: :unknown)
+          expiry: scan_expiry(expiry, payload)
         }
 
         {:ok, summary, frame_size, rest}
@@ -191,6 +191,10 @@ defmodule Malachi.Log.Record do
         incomplete_or_error
     end
   end
+
+  defp scan_expiry(:read, payload), do: payload_expiry(payload)
+  defp scan_expiry(:unstamped, _payload), do: Expiry.empty()
+  defp scan_expiry(:skip, _payload), do: :unknown
 
   # Read off the lengths, without building the record: most records have no header, and one that has is walked
   # only when the stamp's name is in there. A payload that passed its CRC and does not read is not vouched for.

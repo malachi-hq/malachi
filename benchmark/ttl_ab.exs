@@ -33,6 +33,8 @@ defmodule TtlAB do
   alias Malachi.Log
   alias Malachi.Log.Record
 
+  require Logger
+
   @formats [:record, :batch]
   @batch 100
   @appends 1_500
@@ -50,6 +52,8 @@ defmodule TtlAB do
 
   @doc "One repetition of every case, printed as a single marked JSON line."
   def sample(directory) do
+    # a roll logs a line, which the reads would not pay for and the appends would
+    Logger.configure(level: :error)
     File.rm_rf!(directory)
 
     for format <- @formats, name <- @no_ttl ++ @with_ttl, into: %{} do
@@ -80,7 +84,7 @@ defmodule TtlAB do
 
     range =
       if kind == "split" do
-        {:ok, {left, _right}} = BrokerServer.split_range(server, root)
+        {:ok, left, _right} = BrokerServer.split_range(server, root)
         left
       else
         root
@@ -104,6 +108,7 @@ defmodule TtlAB do
         log
       end)
 
+    {:ok, log} = Log.sync(log)
     :ok = Log.close(log)
 
     for _ <- 1..@recoveries do

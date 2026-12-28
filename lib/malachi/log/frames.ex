@@ -42,6 +42,14 @@ defmodule Malachi.Log.Frames do
           expiry: Expiry.tally()
         }
 
+  @typedoc """
+  How a summary learns what a frame's records say about expiry: `:read` looks at the frame; `:unstamped` is for a
+  caller that searched the bytes the frame is in and did not find a stamp's name
+  (`Malachi.Log.Expiry.maybe_stamped?/1`), so that only a compressed batch is still looked at; `:skip` is for one that
+  does not keep it, and answers `:unknown`. Reading can cost inflating a batch.
+  """
+  @type expiry_scan :: :read | :unstamped | :skip
+
   @doc "The formats, the default first."
   @spec formats() :: [format()]
   def formats, do: [:record, :batch]
@@ -56,10 +64,9 @@ defmodule Malachi.Log.Frames do
   The summary of the frame at the front of `binary`, checked against its CRC, or where the scan stops:
   `:incomplete`, `:blank` or `{:error, reason}` (see `Malachi.Log.Record` and `Malachi.Log.BatchFrame`).
 
-  `expiry` says whether to read what the records say about expiry. It is the one part that can cost inflating a
-  batch, so a caller that does not keep it passes `:skip`, and the summary then carries `:unknown`.
+  `expiry` says whether to read what the records say about expiry (`t:expiry_scan/0`).
   """
-  @spec summarize_one(format() | nil, binary(), :read | :skip) ::
+  @spec summarize_one(format() | nil, binary(), expiry_scan()) ::
           {:ok, summary(), pos_integer(), binary()} | :incomplete | :blank | {:error, term()}
   def summarize_one(format, binary, expiry \\ :read)
 
@@ -149,6 +156,11 @@ defmodule Malachi.Log.Frames do
   @spec empty_hash() :: non_neg_integer()
   def empty_hash, do: :erlang.crc32(<<>>)
 
+  # A compressed payload does not show the stamp's name, whatever a search of the file's bytes said.
+  defp scan_expiry(:skip, _header), do: :unknown
+  defp scan_expiry(:unstamped, %{codec: :none}), do: Expiry.empty()
+  defp scan_expiry(_read, header), do: BatchFrame.expiry(header)
+
   defp batch_summary(header, expiry) do
     %{
       base_offset: header.base_offset,
@@ -156,7 +168,7 @@ defmodule Malachi.Log.Frames do
       logical_bytes: header.logical_bytes,
       crc: header.entries_crc,
       crc_size: header.inflated_size,
-      expiry: if(expiry == :read, do: BatchFrame.expiry(header), else: :unknown)
+      expiry: scan_expiry(expiry, header)
     }
   end
 
