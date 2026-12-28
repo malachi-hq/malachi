@@ -528,7 +528,7 @@ defmodule Malachi.Cluster.ControlPlaneGrowthTest do
       end
 
       assert Growth.in_task(:users, [spawn: spawn], fn -> send(test_pid, :ran) end) == :started
-      [{_key, pid}] = :ets.lookup(Growth, {:running, :users})
+      [{_key, {pid, _token}}] = :ets.lookup(Growth, {:running, :users})
       assert is_pid(pid)
       assert Growth.in_task(:users, [spawn: spawn], fn -> :ok end) == :running
 
@@ -537,10 +537,31 @@ defmodule Malachi.Cluster.ControlPlaneGrowthTest do
       Process.exit(pid, :kill)
       assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
       assert Growth.in_task(:users, [spawn: spawn], fn -> send(test_pid, :ran) end) == :started
-      [{_key, next}] = :ets.lookup(Growth, {:running, :users})
+      [{_key, {next, _token}}] = :ets.lookup(Growth, {:running, :users})
       send(next, gate)
       assert_receive :ran
       refute_received :ran
+    end
+
+    # The first caller's task ends before its spawn returns; a second caller claims the store meanwhile. The first
+    # caller then records its task, which is gone: that must not land on the second caller's claim.
+    test "a caller whose task ended at once never records it over the next caller's claim" do
+      test_pid = self()
+      long = spawn(fn -> receive(do: (:stop -> :ok)) end)
+      on_exit(fn -> send(long, :stop) end)
+      second_spawn = fn _fun -> {:ok, long} end
+
+      first_spawn = fn fun ->
+        {gone, ref} = spawn_monitor(fun)
+        assert_receive {:DOWN, ^ref, :process, ^gone, _reason}
+        send(test_pid, {:second, Growth.in_task(:users, [spawn: second_spawn], fn -> :ok end)})
+        {:ok, gone}
+      end
+
+      assert Growth.in_task(:users, [spawn: first_spawn], fn -> :ok end) == :started
+      assert_received {:second, :started}
+      assert [{_key, {^long, _token}}] = :ets.lookup(Growth, {:running, :users})
+      assert Growth.in_task(:users, [spawn: second_spawn], fn -> flunk("ran twice") end) == :running
     end
 
     test "a task the supervisor does not start releases its store at once" do

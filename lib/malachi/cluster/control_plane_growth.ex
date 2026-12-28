@@ -366,18 +366,20 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   """
   @spec in_task(atom(), keyword(), (-> any())) :: :started | :running
   def in_task(name, opts, fun) do
-    if claim(name) do
-      spawn_task(name, opts, fn ->
-        try do
-          fun.()
-        after
-          release(name)
-        end
-      end)
+    case claim(name) do
+      {:ok, token} ->
+        spawn_task(name, token, opts, fn ->
+          try do
+            fun.()
+          after
+            release(name, token)
+          end
+        end)
 
-      :started
-    else
-      :running
+        :started
+
+      :running ->
+        :running
     end
   end
 
@@ -494,12 +496,12 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
 
   # Records who holds the store's claim, so a task gone without releasing it does not hold it for good; a task
   # that never started releases it at once.
-  defp spawn_task(name, opts, fun) do
+  defp spawn_task(name, token, opts, fun) do
     spawn = Keyword.get(opts, :spawn, &Task.Supervisor.start_child(Malachi.TaskSupervisor, &1))
 
     case spawn.(fun) do
-      {:ok, pid} when is_pid(pid) -> hold(name, pid)
-      {:error, _reason} -> release(name)
+      {:ok, pid} when is_pid(pid) -> hold(name, token, pid)
+      {:error, _reason} -> release(name, token)
       _ran_or_unknown -> :ok
     end
   end
@@ -596,21 +598,29 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
     {:ok, %{}}
   end
 
-  # Whether this caller takes the store's admission (none running): without the table, always.
-  # A claim is `:starting` until its task is known, then the task's pid. One whose task is no longer alive is taken
-  # over in one step (`:ets.select_replace/2`), so two callers never both take it.
+  # Whether this caller takes the store's admission (none running), and the token of its claim: without the table,
+  # always. A claim is `{:starting, token}` until its task is known, then `{pid, token}`, the token a reference of
+  # the caller's own, so a caller only ever changes or releases its own claim: a task that ends before its caller
+  # records it releases the claim, and the next caller's must not then be taken for it. One whose task is no
+  # longer alive is taken over in one step (`:ets.select_replace/2`), so two callers never both take it.
   defp claim(name) do
-    if table?() do
-      :ets.insert_new(@table, {{:running, name}, :starting}) or take_over(name)
-    else
-      true
+    token = make_ref()
+
+    cond do
+      not table?() -> {:ok, token}
+      :ets.insert_new(@table, {{:running, name}, {:starting, token}}) -> {:ok, token}
+      take_over(name, token) -> {:ok, token}
+      true -> :running
     end
   end
 
-  defp take_over(name) do
-    case :ets.lookup(@table, {:running, name}) do
-      [{key, pid}] when is_pid(pid) ->
-        not Process.alive?(pid) and :ets.select_replace(@table, [{{key, pid}, [], [{{{key}, :starting}}]}]) == 1
+  defp take_over(name, token) do
+    key = {:running, name}
+
+    case :ets.lookup(@table, key) do
+      [{^key, {pid, _token} = held}] when is_pid(pid) ->
+        not Process.alive?(pid) and
+          :ets.select_replace(@table, [{{key, held}, [], [{{{:const, key}, {:const, {:starting, token}}}}]}]) == 1
 
       _starting_or_released ->
         false
@@ -618,13 +628,17 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   end
 
   # Only over its own claim: a task that already ended has released it, or a later caller holds it.
-  defp hold(name, pid) do
-    if table?(), do: :ets.select_replace(@table, [{{{:running, name}, :starting}, [], [{{{{:running, name}}, pid}}]}])
+  defp hold(name, token, pid) do
+    key = {:running, name}
+
+    if table?(),
+      do: :ets.select_replace(@table, [{{key, {:starting, token}}, [], [{{{:const, key}, {:const, {pid, token}}}}]}])
+
     :ok
   end
 
-  defp release(name) do
-    if table?(), do: :ets.delete(@table, {:running, name})
+  defp release(name, token) do
+    if table?(), do: :ets.match_delete(@table, {{:running, name}, {:_, token}})
     :ok
   end
 
