@@ -8,6 +8,7 @@ defmodule Malachi.ApplicationTest do
   alias Malachi.Cluster.MemberIncarnation
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.ReplicaIdentity
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Storage.FormatMarker
@@ -1324,15 +1325,34 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
-  describe "broker_attributes_for/2" do
+  describe "broker_attributes_for/1" do
     test "maps members to their ReplicationServer refs with each member's attributes (by node)" do
-      members = [{Malachi.LogMembership, :"a@127.0.0.1"}, {Malachi.LogMembership, :"b@127.0.0.1"}]
-      attributes_of = fn {_name, node} -> %{"rack" => to_string(node)} end
+      members = [
+        {{Malachi.LogMembership, :"a@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"b@127.0.0.1"}, %{}}
+      ]
 
-      assert App.broker_attributes_for(members, attributes_of) == %{
-               {Malachi.LogReplication, :"a@127.0.0.1"} => %{"rack" => "a@127.0.0.1"},
-               {Malachi.LogReplication, :"b@127.0.0.1"} => %{"rack" => "b@127.0.0.1"}
+      assert App.broker_attributes_for(members) == %{
+               {Malachi.LogReplication, :"a@127.0.0.1"} => %{"rack" => "a"},
+               {Malachi.LogReplication, :"b@127.0.0.1"} => %{}
              }
+    end
+  end
+
+  describe "replica_targets/1" do
+    test "every alive member takes replicas but a joiner that has not registered its segment stores" do
+      members = [
+        {{Malachi.LogMembership, :"old@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"waiting@127.0.0.1"}, ServingRole.attributes(:waiting)},
+        {{Malachi.LogMembership, :"target@127.0.0.1"}, ServingRole.attributes(:target)},
+        {{Malachi.LogMembership, :"serving@127.0.0.1"}, ServingRole.attributes(:serving)}
+      ]
+
+      assert App.replica_targets(members) == [
+               {Malachi.LogReplication, :"old@127.0.0.1"},
+               {Malachi.LogReplication, :"target@127.0.0.1"},
+               {Malachi.LogReplication, :"serving@127.0.0.1"}
+             ]
     end
   end
 

@@ -19,8 +19,10 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
   alias Malachi.Auth.UserServer
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ControlPlaneGrowth
+  alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.RingServer
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Log.Record
   alias Malachi.Test.BootedPeer
   alias Malachi.Test.Distribution
@@ -79,6 +81,14 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
 
   defp registered?(node, name), do: :erpc.call(node, :ra_directory, :uid_of, [:default, name]) != :undefined
 
+  # The serving stage `of` advertises, as `seen_from` gossips it: only the two attributes of `ServingRole`.
+  defp stage(seen_from, of) do
+    attributes =
+      :erpc.call(seen_from, MembershipServer, :attributes, [Malachi.LogMembership, {Malachi.LogMembership, of}])
+
+    Map.take(attributes, Map.keys(ServingRole.attributes(:serving)))
+  end
+
   defp write_records(node, topic, count) do
     {:ok, range_id} = :erpc.call(node, BrokerServer, :create_topic, [Malachi.LogBroker, topic, 1])
     records = for n <- 1..count, do: Record.new("v#{n}", key: "k#{n}")
@@ -119,6 +129,15 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
     Process.sleep(3_000)
     for node <- [b.node, c.node], name <- [Malachi.LogUsers, Malachi.LogRing], do: refute(registered?(node, name))
 
+    # While they wait they gossip and run their replication servers, advertised as neither serving nor taking
+    # replicas: they hold no store a segment directory would belong to, so none is placed on them.
+    for node <- [b.node, c.node] do
+      PollingHelper.wait_until!(fn -> stage(c.node, node) == ServingRole.attributes(:waiting) end, timeout: 30_000)
+      assert is_pid(:erpc.call(node, Process, :whereis, [Malachi.LogReplication]))
+    end
+
+    assert :erpc.call(c.node, Malachi.Application, :live_brokers, []) == []
+
     # The old node restarted with the same list adds them.
     assert {:ok, _apps} = boot(a, overrides(all))
     for task <- joining, do: assert({:ok, _apps} = Task.await(task, 300_000))
@@ -126,6 +145,22 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
     for name <- unsharded_stores(a.node) do
       PollingHelper.wait_until!(fn -> voters?(a.node, name, all) end, timeout: 60_000)
     end
+
+    # Grown, every node serves: each one takes replicas and is in the cluster state clients route by.
+    replication = for node <- all, do: {Malachi.LogReplication, node}
+
+    PollingHelper.wait_until!(
+      fn -> Enum.sort(:erpc.call(a.node, Malachi.Application, :live_brokers, [])) == Enum.sort(replication) end,
+      timeout: 30_000
+    )
+
+    PollingHelper.wait_until!(
+      fn ->
+        {:ok, state} = :erpc.call(a.node, Malachi.Routing, :read_cluster_state, [])
+        Enum.sort(for broker <- state.brokers, do: broker.id) == Enum.sort(Enum.map(all, &Atom.to_string/1))
+      end,
+      timeout: 30_000
+    )
 
     for node <- [b.node, c.node] do
       PollingHelper.wait_until!(

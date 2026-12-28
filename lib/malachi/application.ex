@@ -62,6 +62,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.Scrubber
   alias Malachi.Cluster.ServingGate
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Cluster.SplitCoordinator
   alias Malachi.Cluster.Topology
   alias Malachi.Cluster.TopologyPublisher
@@ -149,6 +150,12 @@ defmodule Malachi.Application do
     # registers it, once for all of them, so it joins a running cluster rather than forming one over it.
     verdicts = ServingGate.boot_verdicts(cluster, nodes)
 
+    # A node joining a running cluster gossips and holds replicas while it waits at the gate, so it runs its
+    # membership and its replication server from the start, advertised as neither serving nor a replica target
+    # until the gate moves it on (`Malachi.Cluster.ServingRole`). Any other node starts them with the log stack.
+    early? = not is_nil(cluster) and ServingGate.joiner?(cluster, nodes)
+    if early?, do: ServingRole.put(:waiting)
+
     # What a node needs before it serves, and to be added to a running cluster: the replicated stores, each with a
     # reconciler for a staggered boot (on a store's leader, the same reconciler adds the configured nodes the
     # store lacks). They must precede Auth (which seeds default users on init).
@@ -175,20 +182,33 @@ defmodule Malachi.Application do
         acl_store_children(nodes, verdicts) ++
         policy_store_children(nodes, verdicts) ++
         user_store_children(nodes, verdicts) ++
-        cluster_flags_children(nodes, verdicts)
+        cluster_flags_children(nodes, verdicts) ++
+        early_log_children(early?, nodes)
 
     opts = [strategy: :one_for_one, name: Malachi.Supervisor]
 
     with {:ok, supervisor} <- Supervisor.start_link(always, opts) do
       # A node joining a running cluster waits here until it is a member of every store; any other passes at once.
-      :ok = ServingGate.await(cluster, nodes)
-      start_serving(supervisor, serving_children(ring_identity))
+      :ok = ServingGate.await(cluster, nodes, on_target: fn -> advertise(:target) end)
+      if early?, do: advertise(:serving)
+      start_serving(supervisor, serving_children(ring_identity, early?))
     end
+  end
+
+  # The membership and the replication server of a joiner (see `start/2`), in the order the log stack starts them:
+  # the replication server announces itself to the membership. No ring is read yet: the membership adopts the one
+  # its peers gossip, and the boot sets the one it reads once it serves (`log_children/2`).
+  defp early_log_children(false = _early?, _nodes), do: []
+  defp early_log_children(true, nodes), do: [membership_child(nodes, nil), replication_child()]
+
+  defp advertise(stage) do
+    Logger.info(I18n.t(:control_plane_stage, stage: stage))
+    ServingRole.advertise(stage)
   end
 
   # What serves, started once the node may serve (`Malachi.Cluster.ServingGate`), in this order after what came
   # before, so the tree is the same one a node that never waited starts.
-  defp serving_children(ring_identity) do
+  defp serving_children(ring_identity, early?) do
     [
       Malachi.Auth,
       Malachi.ConnectionRegistry,
@@ -199,9 +219,9 @@ defmodule Malachi.Application do
       # in-memory by default; with :log_cluster configured the control plane is replicated over `ra`
       # (HA metadata) and the data plane is replicated across nodes (see `log_children/1`).
     ] ++
-      log_children(ring_identity) ++
+      log_children(ring_identity, early?) ++
       [
-        # The consumer-group coordinator is wired inside `log_children/1`: node-wide when non-sharded,
+        # The consumer-group coordinator is wired inside `log_children/2`: node-wide when non-sharded,
         # or one per led vnode (on the leader) when the control plane is sharded.
         {Malachi.TCPAcceptorPool, Application.get_env(:malachi, :tcp_port, 4040)},
         {Malachi.Dashboard, Application.get_env(:malachi, :dashboard_port, 4041)}
@@ -530,7 +550,7 @@ defmodule Malachi.Application do
   # factor. The ReplicationServer must precede the BrokerServer (the latter references it). Only the
   # data-plane sharding measurement mode (MALACHI_DATA_SHARDS > 1, no cluster) runs N independent
   # in-memory brokers, whose metadata does not survive a restart (see Malachi.DataPlaneRouter).
-  defp log_children(ring_identity) do
+  defp log_children(ring_identity, early?) do
     cluster = Application.get_env(:malachi, :log_cluster)
     nodes = configured_nodes()
 
@@ -572,16 +592,18 @@ defmodule Malachi.Application do
           adopted?: ring_adopted? or match?({:adopt, _dirs}, seed_identity)
         )
 
-        [
-          ring_reconciler_child(nodes),
-          membership_child(nodes, topology),
-          # Counts the processes a full distribution buffer suspended, and says what held the membership server up,
-          # from the VM's own system monitor.
-          Malachi.Cluster.StallMonitor,
-          replication_child(),
-          skip_reporter_child(Malachi.LogBroker),
-          log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)
-        ] ++
+        [ring_reconciler_child(nodes)] ++
+          membership_children(early?, nodes, topology) ++
+          [
+            # Counts the processes a full distribution buffer suspended, and says what held the membership server
+            # up, from the VM's own system monitor.
+            Malachi.Cluster.StallMonitor
+          ] ++
+          replication_children(early?) ++
+          [
+            skip_reporter_child(Malachi.LogBroker),
+            log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)
+          ] ++
           metadata_version_watcher_children(cluster, vnodes) ++
           scrubber_children() ++ orphan_sweeper_children(cluster, nodes, vnodes)
       else
@@ -755,6 +777,18 @@ defmodule Malachi.Application do
   # Keeps this node joined to the ring cluster, so a staggered boot converges to a fully-replicated ring.
   # Runs for every clustered node, including an unsharded one whose ring store is still empty: the point
   # is that when a reshard eventually happens, every node is already a member of the store recording it.
+  # The membership of the log stack: started here, or, on a joiner that started it before the gate, given the ring
+  # this boot read, which outranks none it gossiped (the higher version wins).
+  defp membership_children(false = _early?, nodes, topology), do: [membership_child(nodes, topology)]
+
+  defp membership_children(true, _nodes, topology) do
+    if topology, do: :ok = MembershipServer.set_topology(Malachi.LogMembership, topology)
+    []
+  end
+
+  defp replication_children(false = _early?), do: [replication_child()]
+  defp replication_children(true), do: []
+
   defp ring_reconciler_child(nodes) do
     opts = [
       name: Malachi.LogRingReconciler,
@@ -1652,7 +1686,8 @@ defmodule Malachi.Application do
 
   @doc """
   This node's gossiped membership attributes: the operator's `MALACHI_LOG_ATTRIBUTES` with the capability
-  set this build advertises and the identity of its replication server (`Malachi.Cluster.ReplicaIdentity`) merged in.
+  set this build advertises, the identity of its replication server (`Malachi.Cluster.ReplicaIdentity`) and, on a
+  node that waited at the serving gate, its stage there (`Malachi.Cluster.ServingRole`) merged in.
 
   The seed the membership server starts with. `Malachi.Cluster.Membership.set_attributes/2` replaces the
   whole map, so attributes set without the capabilities would erase them and every cluster flag would
@@ -1667,6 +1702,7 @@ defmodule Malachi.Application do
       |> parse_attributes()
       |> Capabilities.attributes()
       |> Map.merge(ReplicaIdentity.announced(Malachi.LogReplication))
+      |> Map.merge(ServingRole.current())
 
     case advertised_address() do
       {:ok, address} -> Advertised.put(attributes, address)
@@ -2849,24 +2885,35 @@ defmodule Malachi.Application do
 
   @doc """
   The currently alive broker set, derived from SWIM membership: what the broker places on, the healer judges by and
-  `Malachi.BlockedRanges` checks before it seals. Exits when the membership does not answer.
+  `Malachi.BlockedRanges` checks before it seals. A node joining the cluster is in it once it is a replica target
+  (`replica_targets/1`). Exits when the membership does not answer.
   """
   @spec live_brokers() :: [{module(), node()}]
   def live_brokers do
-    Malachi.LogMembership |> MembershipServer.alive_members() |> live_replication_refs()
+    Malachi.LogMembership |> MembershipServer.alive_member_attributes() |> replica_targets()
   end
 
-  # Each alive member's ReplicationServer ref mapped to that member's attributes (both keyed by node),
-  # so placement can spread replicas over an attribute (e.g. rack). Absent attrs => an empty map.
-  defp broker_attributes do
-    members = MembershipServer.alive_members(Malachi.LogMembership)
-    broker_attributes_for(members, &MembershipServer.attributes(Malachi.LogMembership, &1))
+  @doc """
+  The ReplicationServer refs of the alive `members` (`{member, attributes}`) that take replicas: every one, but a node
+  still waiting at the serving gate to register the stores that own segments (`Malachi.Cluster.ServingRole`).
+  """
+  @spec replica_targets([{{term(), node()}, map()}]) :: [{module(), node()}]
+  def replica_targets(members) do
+    for {{_name, node}, attributes} <- members,
+        ServingRole.replica_target?(attributes),
+        do: {Malachi.LogReplication, node}
   end
 
-  @doc "Maps membership `members` to `%{ReplicationServer ref => attributes}`, keyed by node."
-  @spec broker_attributes_for([{term(), node()}], (term() -> map())) :: %{{module(), node()} => map()}
-  def broker_attributes_for(members, attributes_of) do
-    Map.new(members, fn {_name, node} = member -> {{Malachi.LogReplication, node}, attributes_of.(member)} end)
+  # Each alive member's ReplicationServer ref mapped to that member's attributes (both keyed by node), so placement can
+  # spread replicas over an attribute (e.g. rack) and lead a new segment with a broker that serves. Absent attrs => an
+  # empty map.
+  defp broker_attributes,
+    do: Malachi.LogMembership |> MembershipServer.alive_member_attributes() |> broker_attributes_for()
+
+  @doc "Maps membership `members` (`{member, attributes}`) to `%{ReplicationServer ref => attributes}`, keyed by node."
+  @spec broker_attributes_for([{{term(), node()}, map()}]) :: %{{module(), node()} => map()}
+  def broker_attributes_for(members) do
+    Map.new(members, fn {{_name, node}, attributes} -> {{Malachi.LogReplication, node}, attributes} end)
   end
 
   @doc """

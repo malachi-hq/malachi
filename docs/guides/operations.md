@@ -941,15 +941,21 @@ data. Every node runs this release or a later one before the growth starts.
    the same `MALACHI_LOG_CLUSTER`, over empty `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR`. They ask
    every configured node whether it runs the control plane, find the single node does, and wait to be
    added (`this node waits to be admitted into the control-plane store ...`, once per store). A waiting
-   node serves nothing: no broker, no client listener, no dashboard, no console, so its health check
-   fails and a load balancer leaves it out.
+   node serves no client: no broker, no client listener, no dashboard, no console, so its health check
+   fails and a load balancer leaves it out. It does gossip and run its replication server, advertised as
+   neither serving nor taking replicas.
 2. Restart the single node with the same list. On its next reconcile pass, at once when a waiting node
    asks for it and otherwise within 30 seconds, the leader of every control-plane store (the users, the
    lockouts, the ACLs, the storage policies, the cluster flags, the ring, and the metadata, or the
    rebalancing lease of a sharded control plane) adds each new node as a non-voting member, which raises
    no quorum, and promotes it once it has caught up (`node ... admitted into the control-plane store
-   ...`). A new node starts serving once it is a voter in every store (`this node is a member of every
-   control-plane store and starts serving`).
+   ...`). Once a new node holds a member of the ring and of the metadata (or the lease), the stores a
+   segment directory belongs to, it takes replicas (`This node is now advertised as target`): the other
+   brokers place new segments' followers on it and the heal starts copying the sealed segments to it,
+   before it serves. A new node starts serving once it is a voter in every store (`this node is a member
+   of every control-plane store and starts serving`, then `advertised as serving`). Until then it never
+   leads a new segment, the broker producers are sent to, and the cluster state clients route by leaves
+   it out.
 
 The order can be reversed: the single node restarted with the list first starts and serves at once,
 alone, and adds each new node when it comes up. A new node is admitted only if it is in the admitting

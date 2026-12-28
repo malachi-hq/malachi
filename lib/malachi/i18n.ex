@@ -528,6 +528,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "este nó é membro de todos os stores do control plane e passa a servir",
       "en_US" => "this node is a member of every control-plane store and starts serving"
     },
+    control_plane_stage: %{
+      "pt_BR" => "Este nó agora é anunciado como %{stage} (target: recebe réplicas; serving: atende clientes)",
+      "en_US" => "This node is now advertised as %{stage} (target: takes replicas; serving: takes clients)"
+    },
     single_replica_cluster: %{
       "pt_BR" =>
         "MALACHI_LOG_REPLICATION_FACTOR=1 com %{count} nós configurados: cada segmento tem uma réplica só, e " <>

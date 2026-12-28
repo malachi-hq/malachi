@@ -10,6 +10,7 @@ defmodule Malachi.BrokerTest do
   alias Malachi.Cluster.Placement
   alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.SegmentRoll
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Keyspace
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -3266,6 +3267,36 @@ defmodule Malachi.BrokerTest do
       [segment] = segments(broker, root_id)
       racks = Enum.map(segment.replica_set, fn broker -> @attrs[broker]["rack"] end)
       assert Enum.sort(racks) == ["a", "b", "c"]
+    end
+
+    test "a new segment is led by a broker that serves, never by a joiner that does not yet", %{store: store} do
+      waiting = ServingRole.attributes(:target)
+
+      # Each broker in turn is the only one that serves: whatever placement ranks first, that one leads.
+      for serving <- [:a1, :a2, :b1] do
+        attributes = Map.new([:a1, :a2, :b1] -- [serving], &{&1, waiting})
+
+        {broker, root_id} =
+          broker_with_topic("events", 4, brokers: [:a1, :a2, :b1], replication_factor: 3, broker_attributes: attributes)
+
+        {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
+        assert [%{replica_set: [^serving | followers]}] = segments(broker, root_id)
+        assert Enum.sort([serving | followers]) == [:a1, :a2, :b1]
+      end
+    end
+
+    test "a set placed only on joiners that do not serve takes a broker that does, in place of its last", %{
+      store: store
+    } do
+      waiting = ServingRole.attributes(:target)
+      attributes = %{j1: waiting, j2: waiting}
+
+      {broker, root_id} =
+        broker_with_topic("events", 4, brokers: [:j1, :j2, :a1], replication_factor: 2, broker_attributes: attributes)
+
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
+      assert [%{replica_set: [:a1, joiner]}] = segments(broker, root_id)
+      assert joiner in [:j1, :j2]
     end
 
     test "set_broker_attributes updates the attributes used for the next placement", %{store: store} do

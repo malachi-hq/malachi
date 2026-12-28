@@ -23,6 +23,12 @@ defmodule Malachi.Cluster.ServingGate do
   every node answered for and none registers, and asks every member to reconcile at once
   (`Malachi.Cluster.ControlPlaneGrowth.nudge/2`), so an admission does not wait for the members' next tick. It
   logs once per store what it waits for.
+
+  While it waits, a joiner already runs its membership and its replication server, advertised as neither
+  serving nor a replica target (`Malachi.Cluster.ServingRole`). Once it registers the ring and the unsharded
+  metadata or the lease, the stores that own the segment directories a replica creates, it becomes a replica
+  target (`:on_target`): the other brokers place replicas on it and the heal copies to it, before it serves,
+  and a restart from then on finds the stores those directories belong to.
   """
 
   require Logger
@@ -76,12 +82,14 @@ defmodule Malachi.Cluster.ServingGate do
   Options: `:role` (`(name -> :voter | :promotable | :non_voter | :unknown | :unregistered)`, this node's role
   in a store), `:probe` (as on `Malachi.Cluster.ControlPlaneGrowth.probe/4`), `:start` (`(machine, name,
   nodes, verdict) -> term`, how a store is formed or joined, `Malachi.Cluster.RaCluster.start/4`), `:nudge`
-  (`([node] -> any)`), `:poll_ms` (default 1000) and `:nudge_ms` (default 10000).
+  (`([node] -> any)`), `:on_target` (`(-> any)`, called once while waiting, when this node registers every store
+  formed later in the boot that its control plane runs; nothing by default), `:poll_ms` (default 1000) and
+  `:nudge_ms` (default 10000).
   """
   @spec await(atom() | nil, [node()], keyword()) :: :ok
   def await(cluster, nodes, opts \\ []) do
     if joiner?(cluster, nodes, opts) do
-      wait(cluster, nodes, opts, %{logged: MapSet.new(), nudged_at: nil})
+      wait(cluster, nodes, opts, %{logged: MapSet.new(), nudged_at: nil, targeted?: false})
       Logger.info(I18n.t(:control_plane_serving))
     end
 
@@ -90,6 +98,7 @@ defmodule Malachi.Cluster.ServingGate do
 
   defp wait(cluster, nodes, opts, state) do
     role = Keyword.get(opts, :role, &local_role/1)
+    state = target(state, cluster, role, opts)
 
     pending = pending(cluster, role, &(&1 == :voter))
 
@@ -112,6 +121,24 @@ defmodule Malachi.Cluster.ServingGate do
       state = state |> log_waiting(waiting, verdicts) |> nudge(waiting, verdicts, opts)
       Process.sleep(Keyword.get(opts, :poll_ms, @poll_ms))
       wait(cluster, nodes, opts, state)
+    end
+  end
+
+  # Once, when this node registers every store formed later in the boot that its control plane runs (the ring, and
+  # the unsharded metadata or the lease): the ones a segment directory belongs to.
+  defp target(%{targeted?: true} = state, _cluster, _role, _opts), do: state
+
+  defp target(state, cluster, role, opts) do
+    registered? =
+      Enum.all?(ControlPlaneGrowth.stores(cluster), fn {name, _machine, late?} ->
+        not late? or role.(name) != :unregistered or alternative_here?(cluster, name, role)
+      end)
+
+    if registered? do
+      _ = Keyword.get(opts, :on_target, fn -> :ok end).()
+      %{state | targeted?: true}
+    else
+      state
     end
   end
 

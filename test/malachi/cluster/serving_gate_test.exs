@@ -114,6 +114,88 @@ defmodule Malachi.Cluster.ServingGateTest do
       assert log =~ "starts serving"
     end
 
+    test "becomes a replica target once, when it registers the ring and the metadata, and not before" do
+      test_pid = self()
+      {agent, role} = roles(voters(@early))
+      {:ok, passes} = Agent.start_link(fn -> 0 end)
+
+      # The ring is created here (promotable) on the second pass, the metadata on the fourth; both are voters later.
+      start = fn _machine, name, _nodes, _verdict ->
+        pass = Agent.get_and_update(passes, &{&1, &1 + 1})
+        if name == Malachi.LogRing and pass >= 2, do: Agent.update(agent, &Map.put_new(&1, name, :promotable))
+        if name == :meta and pass >= 4, do: Agent.update(agent, &Map.put_new(&1, name, :promotable))
+        if pass >= 10, do: Agent.update(agent, &Map.put(&1, name, :voter))
+        {:awaiting, {name, @peer}}
+      end
+
+      on_target = fn ->
+        send(test_pid, {:target, Agent.get(agent, &Map.take(&1, [Malachi.LogRing, :meta]))})
+      end
+
+      capture_log(fn ->
+        assert ServingGate.await(:meta, [node(), @peer],
+                 role: role,
+                 probe: probe(@unsharded),
+                 start: start,
+                 nudge: fn _members -> :ok end,
+                 on_target: on_target,
+                 poll_ms: 1
+               ) == :ok
+      end)
+
+      assert_received {:target, held}
+      assert Enum.sort(Map.keys(held)) == Enum.sort([Malachi.LogRing, :meta])
+      refute_received {:target, _}
+    end
+
+    test "a sharded control plane is a replica target with the ring and the lease, not the unsharded metadata" do
+      test_pid = self()
+
+      {_agent, role} =
+        roles(Map.merge(voters(@early), %{Malachi.LogRing => :promotable, Malachi.LogLease => :promotable}))
+
+      start = fn _machine, name, _nodes, _verdict -> {:awaiting, {name, @peer}} end
+
+      task =
+        Task.async(fn ->
+          capture_log(fn ->
+            ServingGate.await(:meta, [node(), @peer],
+              role: role,
+              probe: probe(@sharded),
+              start: start,
+              nudge: fn _members -> :ok end,
+              on_target: fn -> send(test_pid, :target) end,
+              poll_ms: 1
+            )
+          end)
+        end)
+
+      assert_receive :target, 1_000
+      assert Task.shutdown(task, :brutal_kill) == nil
+    end
+
+    test "never a replica target while it has not registered the ring" do
+      {_agent, role} = roles(Map.put(voters(@early), :meta, :promotable))
+      start = fn _machine, name, _nodes, _verdict -> {:awaiting, {name, @peer}} end
+
+      task =
+        Task.async(fn ->
+          capture_log(fn ->
+            ServingGate.await(:meta, [node(), @peer],
+              role: role,
+              probe: probe(@unsharded),
+              start: start,
+              nudge: fn _members -> :ok end,
+              on_target: fn -> flunk("a replica target without the ring") end,
+              poll_ms: 1
+            )
+          end)
+        end)
+
+      assert Task.yield(task, 200) == nil
+      Task.shutdown(task, :brutal_kill)
+    end
+
     test "silence is waited for, and never formed" do
       test_pid = self()
       {agent, role} = roles(%{})

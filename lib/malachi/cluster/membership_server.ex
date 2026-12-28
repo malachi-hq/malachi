@@ -121,6 +121,10 @@ defmodule Malachi.Cluster.MembershipServer do
   @spec alive_members(GenServer.server()) :: [Membership.member()]
   def alive_members(server), do: GenServer.call(server, :alive_members)
 
+  @doc "The currently alive members, sorted, each with its attributes (`%{}` when none are known), in one call."
+  @spec alive_member_attributes(GenServer.server()) :: [{Membership.member(), Membership.attributes()}]
+  def alive_member_attributes(server), do: GenServer.call(server, :alive_member_attributes)
+
   @doc """
   The current `Malachi.Cluster.Membership` view. A caller on a request path passes a short `timeout`:
   the server also runs the gossip loop, and a wait on it is a wait on that.
@@ -269,6 +273,13 @@ defmodule Malachi.Cluster.MembershipServer do
   @impl true
   def handle_call(:alive_members, _from, state), do: {:reply, Membership.alive_members(state.view), state}
   def handle_call(:view, _from, state), do: {:reply, state.view, state}
+
+  def handle_call(:alive_member_attributes, _from, state) do
+    members =
+      for member <- Membership.alive_members(state.view), do: {member, Membership.attributes(state.view, member)}
+
+    {:reply, members, state}
+  end
 
   def handle_call({:attributes, member}, _from, state) do
     {:reply, Membership.attributes(state.view, member), state}

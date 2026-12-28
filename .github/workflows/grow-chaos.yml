@@ -23,6 +23,7 @@ on:
       - lib/malachi/application.ex
       - lib/malachi/cluster/control_plane_growth.ex
       - lib/malachi/cluster/serving_gate.ex
+      - lib/malachi/cluster/serving_role.ex
       - lib/malachi/cluster/ra_cluster.ex
       - lib/malachi/cluster/vnode_member.ex
       - lib/malachi/storage/data_dir_guard.ex

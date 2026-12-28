@@ -79,6 +79,43 @@ defmodule Malachi.Cluster.Placement do
   end
 
   @doc """
+  `replica_set` with a broker `leads?` accepts at its head: the first such member moved there, the others kept in
+  their order. With no such member, its last one gives way to the first broker of `available_brokers` (in their
+  order: the one `place/4` ranked first) that `leads?` accepts. With none at all, the set is as it was.
+
+  The head of an active segment's set is its primary, the broker producers are routed to, so a broker that does
+  not take clients yet must not lead one (`Malachi.Cluster.ServingRole`).
+
+  ## Examples
+
+      iex> serving? = &(&1 != :joiner)
+      iex> Malachi.Cluster.Placement.lead_with([:joiner, :a, :b], [:joiner, :a, :b], serving?)
+      [:a, :joiner, :b]
+      iex> Malachi.Cluster.Placement.lead_with([:joiner], [:joiner, :a], serving?)
+      [:a]
+      iex> Malachi.Cluster.Placement.lead_with([:a, :b], [:a, :b], serving?)
+      [:a, :b]
+  """
+  @spec lead_with([Metadata.broker()], [Metadata.broker()], (Metadata.broker() -> boolean())) :: [Metadata.broker()]
+  def lead_with([], _available_brokers, _leads?), do: []
+
+  def lead_with([head | _] = replica_set, available_brokers, leads?) do
+    cond do
+      leads?.(head) ->
+        replica_set
+
+      leader = Enum.find(replica_set, leads?) ->
+        [leader | List.delete(replica_set, leader)]
+
+      leader = Enum.find(available_brokers, &(leads?.(&1) and &1 not in replica_set)) ->
+        [leader | Enum.drop(replica_set, -1)]
+
+      true ->
+        replica_set
+    end
+  end
+
+  @doc """
   Fills the vacated slots of a replica set around the replicas that are still there: `place/4` for a set
   that already has members. Every survivor that is in `available_brokers` is kept, in its current order
   (reads go to the head of a sealed segment's set, and the scrubber moves a corrupt head to the back, so

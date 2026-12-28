@@ -42,6 +42,17 @@ defmodule Malachi.Cluster.MembershipServerTest do
     assert MembershipServer.alive_members(name) == [self_ref]
   end
 
+  test "alive_member_attributes/1 answers each alive member with its attributes in one call" do
+    name = :"msr_#{System.unique_integer([:positive])}"
+    self_ref = {:msr_id, name}
+    opts = [name: name, self_ref: self_ref, peers: [], attributes: %{"rack" => "a"}] ++ @timings
+    start_supervised!({MembershipServer, opts}, id: name)
+
+    assert [{^self_ref, attributes}] = MembershipServer.alive_member_attributes(name)
+    assert attributes["rack"] == "a"
+    assert attributes == MembershipServer.attributes(name, self_ref)
+  end
+
   test "gossip spreads partial seed knowledge until every node knows every node" do
     suffix = System.unique_integer([:positive])
     a = :"ms_a_#{suffix}"
