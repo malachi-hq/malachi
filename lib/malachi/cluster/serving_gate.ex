@@ -4,8 +4,10 @@ defmodule Malachi.Cluster.ServingGate do
 
   A node that starts every control-plane store it ever ran (a restart) passes at once, and so does a node
   alone: the boot goes on as it always did. A **joiner**, a node with peers that lacks a member of one of the
-  stores every clustered node runs (users, lockouts, ACLs, storage policies, cluster flags), does not serve
-  until a member has added it (`Malachi.Cluster.ControlPlaneGrowth`): the boot (`Malachi.Application.start/2`)
+  stores every clustered node runs (users, lockouts, ACLs, storage policies, cluster flags, and when clustered
+  the ring and either the unsharded metadata or the lease), does not serve until a member has added it
+  (`Malachi.Cluster.ControlPlaneGrowth`). A node restarted between two admissions is one too, so it never forms
+  a store the cluster already runs. The boot (`Malachi.Application.start/2`)
   starts what every node needs to be admitted (`ra`, the stores' reconcilers, the task supervisor), then
   waits here, and only then starts what serves: the authentication with its default users, the log stack
   with its ring seed and its broker, the client acceptor, the dashboard and the console. So a joiner never
@@ -14,7 +16,9 @@ defmodule Malachi.Cluster.ServingGate do
 
   It passes once every one of those stores has a local voter, and every store formed later in the boot (the
   ring, the unsharded metadata, the lease) either has one or is registered by no node (`:none`), which the
-  boot's own path then forms. While some configured node does not answer, a store none registers is waited
+  boot's own path then forms. Of the unsharded metadata and the lease, a control plane runs one
+  (`Malachi.Cluster.ControlPlaneGrowth.alternative/2`): the other is not waited for once the one is registered,
+  here or on a peer. While some configured node does not answer, a store none registers is waited
   for: silence never forms. Each pass asks the stores still missing of every node at once, forms the ones
   every node answered for and none registers, and asks every member to reconcile at once
   (`Malachi.Cluster.ControlPlaneGrowth.nudge/2`), so an admission does not wait for the members' next tick. It
@@ -63,7 +67,7 @@ defmodule Malachi.Cluster.ServingGate do
   @spec joiner?(atom() | nil, [node()], keyword()) :: boolean()
   def joiner?(cluster, nodes, opts \\ []) do
     role = Keyword.get(opts, :role, &local_role/1)
-    peers(nodes) != [] and Enum.any?(early(cluster), &(not passes?(role.(&1))))
+    peers(nodes) != [] and pending(cluster, role, &passes?/1) != []
   end
 
   @doc """
@@ -87,8 +91,7 @@ defmodule Malachi.Cluster.ServingGate do
   defp wait(cluster, nodes, opts, state) do
     role = Keyword.get(opts, :role, &local_role/1)
 
-    pending =
-      for {name, _machine, _late?} = store <- ControlPlaneGrowth.stores(cluster), role.(name) != :voter, do: store
+    pending = pending(cluster, role, &(&1 == :voter))
 
     {verdicts, _failed} =
       ControlPlaneGrowth.probe(
@@ -98,7 +101,10 @@ defmodule Malachi.Cluster.ServingGate do
         Keyword.get(opts, :probe)
       )
 
-    waiting = Enum.reject(pending, &settled?(&1, Map.fetch!(verdicts, elem(&1, 0)), nodes, opts))
+    waiting =
+      Enum.reject(pending, fn {name, _machine, _late?} = store ->
+        stands_in?(cluster, name, verdicts) or settled?(store, Map.fetch!(verdicts, name), nodes, opts)
+      end)
 
     if waiting == [] do
       :ok
@@ -106,6 +112,33 @@ defmodule Malachi.Cluster.ServingGate do
       state = state |> log_waiting(waiting, verdicts) |> nudge(waiting, verdicts, opts)
       Process.sleep(Keyword.get(opts, :poll_ms, @poll_ms))
       wait(cluster, nodes, opts, state)
+    end
+  end
+
+  # The stores this node lacks a member of that `held?` does not accept, leaving out the one of the unsharded
+  # metadata and the lease whose alternative this node registers: the control plane runs that one.
+  defp pending(cluster, role, held?) do
+    for {name, _machine, _late?} = store <- ControlPlaneGrowth.stores(cluster),
+        not held?.(role.(name)),
+        not alternative_here?(cluster, name, role),
+        do: store
+  end
+
+  defp alternative_here?(cluster, name, role) do
+    case ControlPlaneGrowth.alternative(cluster, name) do
+      nil -> false
+      alternative -> role.(alternative) != :unregistered
+    end
+  end
+
+  # Of the unsharded metadata and the lease, the one no node registers while a peer registers the other: the
+  # control plane runs the other one, so this one is never formed and not waited for.
+  defp stands_in?(cluster, name, verdicts) do
+    with alternative when not is_nil(alternative) <- ControlPlaneGrowth.alternative(cluster, name),
+         {:registered, _holders} <- Map.get(verdicts, alternative) do
+      not match?({:registered, _holders}, Map.fetch!(verdicts, name))
+    else
+      _not_found -> false
     end
   end
 
@@ -165,8 +198,6 @@ defmodule Malachi.Cluster.ServingGate do
       state
     end
   end
-
-  defp early(cluster), do: for({name, _machine, false} <- ControlPlaneGrowth.stores(cluster), do: name)
 
   defp passes?(role), do: role in [:voter, :unknown]
 

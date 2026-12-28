@@ -26,10 +26,14 @@ defmodule Malachi.Cluster.MetadataServer do
   vnode on a subset of nodes, so the node bootstrapping it may not host a replica; `ra` still routes
   commands/queries from that member to the leader.) With several nodes the metadata is replicated and
   survives the loss of a member. `ra` must be running on every node (`:ra.start_in/1`).
+
+  `verdict` is passed to `Malachi.Cluster.RaCluster.start/4`: `nil` for a vnode, whose bootstrap already
+  decided, and `:probe` for the unsharded metadata, whose membership is the configured nodes.
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(MetadataMachine, cluster_name, nodes)
+  @spec start(cluster_name(), [node()], RaCluster.verdict() | :probe | nil) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(cluster_name, nodes \\ [node()], verdict \\ nil) do
+    RaCluster.start(MetadataMachine, cluster_name, nodes, verdict)
   end
 
   @doc """

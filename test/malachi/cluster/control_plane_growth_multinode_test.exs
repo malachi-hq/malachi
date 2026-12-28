@@ -19,6 +19,8 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
   alias Malachi.Auth.UserServer
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ControlPlaneGrowth
+  alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RingServer
   alias Malachi.Log.Record
   alias Malachi.Test.BootedPeer
   alias Malachi.Test.Distribution
@@ -156,6 +158,56 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
     BootedPeer.stop_gracefully(a.node)
     assert boot(a, overrides([])) == :halted
     assert {:ok, _apps} = boot(a, overrides(all))
+  end
+
+  # Admission is one store at a time: a joiner can restart a member of the early stores and of no other. The
+  # state is built from a grown cluster, the ring and the metadata taken back from two of its nodes; restarted
+  # together, the two would form both stores apart from the old node if they did not wait to be added again.
+  test "joiners restarted between two admissions wait again, and never form the ring or the metadata apart" do
+    a = member("between_a")
+    b = member("between_b")
+    c = member("between_c")
+    all = [a.node, b.node, c.node]
+
+    assert {:ok, _apps} = boot(a, overrides([]))
+    BootedPeer.stop_gracefully(a.node)
+    joining = [boot_waiting(b, all), boot_waiting(c, all)]
+    assert {:ok, _apps} = boot(a, overrides(all))
+    for task <- joining, do: assert({:ok, _apps} = Task.await(task, 300_000))
+    late = [Malachi.LogRing, cluster(a.node)]
+    for name <- late, do: PollingHelper.wait_until!(fn -> voters?(a.node, name, all) end, timeout: 60_000)
+
+    for node <- [b.node, c.node] do
+      :ok = :erpc.call(node, Application, :stop, [:malachi], 60_000)
+
+      for name <- late do
+        {:ok, _, _} = :ra.remove_member({name, a.node}, {name, node})
+        :ok = :erpc.call(node, :ra, :force_delete_server, [:default, {name, node}])
+      end
+    end
+
+    for name <- late, do: assert(store_members(a.node, name) == [a.node])
+
+    # What the boot of either would start next, with `ra` up on both: each store is awaited through the old node,
+    # and nothing is created on either. Formed over the configured nodes, the two would have made a quorum.
+    assert :erpc.call(b.node, RingServer, :start, [Malachi.LogRing, all]) == {:awaiting, {Malachi.LogRing, a.node}}
+
+    assert :erpc.call(b.node, MetadataServer, :start, [cluster(a.node), all, :probe]) ==
+             {:awaiting, {cluster(a.node), a.node}}
+
+    for node <- [b.node, c.node], name <- late, do: refute(registered?(node, name))
+    for node <- [b.node, c.node], do: BootedPeer.stop_gracefully(node)
+
+    joining = [boot_waiting(b, all), boot_waiting(c, all)]
+    for task <- joining, do: assert({:ok, _apps} = Task.await(task, 300_000))
+
+    # The old node's groups count both again: a group formed apart would leave them out of it for good.
+    for name <- late, do: PollingHelper.wait_until!(fn -> voters?(a.node, name, all) end, timeout: 60_000)
+
+    for node <- [b.node, c.node], name <- late do
+      {:ok, _members, {_name, leader}} = :erpc.call(node, :ra, :members, [{name, node}])
+      {:ok, _members, {_name, ^leader}} = :ra.members({name, a.node})
+    end
   end
 
   # A sharded single node grows its static stores the same way, the rebalancing lease among them; its vnodes'

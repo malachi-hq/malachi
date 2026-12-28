@@ -196,6 +196,22 @@ defmodule Malachi.Cluster.RaClusterTest do
       assert RaCluster.ready?(server_id)
     end
 
+    test ":probe asks the configured nodes first: a node that cannot hear one never forms the store" do
+      name = fresh_name()
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], :probe) == {:awaiting, :silent}
+      refute registered?(name)
+    end
+
+    test ":probe forms at once for a node alone, and resumes a store started here before" do
+      name = fresh_name()
+      on_exit(fn -> RaCluster.delete(name) end)
+      assert RaCluster.start(RingMachine, name, [node()], :probe) == {:ok, {name, node()}}
+
+      :ok = :ra.stop_server(:default, {name, node()})
+      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], :probe) == {:ok, {name, node()}}
+      assert RaCluster.ready?({name, node()})
+    end
+
     test "reconcile/3 never creates a server over a cluster this node cannot see" do
       name = fresh_name()
       assert RaCluster.reconcile(RingMachine, name, [node(), :peer@nowhere]) == :ok

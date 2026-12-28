@@ -2666,7 +2666,8 @@ defmodule Malachi.BrokerServer do
   defp with_metadata_authority(opts, nil, _nodes, _no_vnodes, _orchestrator?, _read_timeout), do: {opts, nil, nil}
 
   defp with_metadata_authority(opts, cluster_name, nodes, _no_vnodes, _orchestrator?, read_timeout) do
-    {:ok, server_id} = MetadataServer.start(cluster_name, nodes)
+    # Its membership is the configured nodes: a node that never ran it asks them before it forms it.
+    {:ok, server_id} = MetadataServer.start(cluster_name, nodes, :probe)
     # Consumer-group coordination follows this group's leader, so members connected to any node reach one
     # coordinator rather than each node's own.
     CoordinatorRouter.put_leader(server_id)

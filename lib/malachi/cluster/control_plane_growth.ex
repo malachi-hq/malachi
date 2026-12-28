@@ -154,6 +154,26 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
     stores(nil) ++ [{@log_ring, RingMachine, true}, {cluster, MetadataMachine, true}, {@log_lease, LeaseMachine, true}]
   end
 
+  @doc """
+  The store that runs instead of `name` in the control plane `cluster`, or `nil`: a control plane runs either the
+  unsharded metadata (`cluster`) or the lease of a sharded one, never both, so the one a cluster lacks is not
+  waited for once the other is found (`Malachi.Cluster.ServingGate`).
+
+  ## Examples
+
+      iex> Malachi.Cluster.ControlPlaneGrowth.alternative(:meta, :meta)
+      Malachi.LogLease
+      iex> Malachi.Cluster.ControlPlaneGrowth.alternative(:meta, Malachi.LogLease)
+      :meta
+      iex> Malachi.Cluster.ControlPlaneGrowth.alternative(:meta, Malachi.LogRing)
+      nil
+  """
+  @spec alternative(atom() | nil, atom()) :: atom() | nil
+  def alternative(nil, _name), do: nil
+  def alternative(cluster, cluster), do: @log_lease
+  def alternative(cluster, @log_lease), do: cluster
+  def alternative(_cluster, _name), do: nil
+
   @doc "The cluster names of `stores/1`."
   @spec names(atom() | nil) :: [atom()]
   def names(cluster), do: Enum.map(stores(cluster), &elem(&1, 0))

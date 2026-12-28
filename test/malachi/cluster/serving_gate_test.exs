@@ -9,6 +9,9 @@ defmodule Malachi.Cluster.ServingGateTest do
   alias Malachi.Cluster.ServingGate
 
   @early ControlPlaneGrowth.names(nil)
+  # what a node of the unsharded control plane `:meta` runs, and of a sharded one
+  @unsharded @early ++ [Malachi.LogRing, :meta]
+  @sharded @early ++ [Malachi.LogRing, Malachi.LogLease]
   @peer :b@h
 
   # A role seam over an Agent holding `name => role`, every name absent being `:unregistered`.
@@ -35,12 +38,26 @@ defmodule Malachi.Cluster.ServingGateTest do
       refute ServingGate.joiner?(:meta, [node()], role: role)
     end
 
-    test "a node with a voter, or a member still starting, of every early store passes" do
-      {_agent, role} = roles(voters(@early))
-      refute ServingGate.joiner?(:meta, [node(), @peer], role: role)
+    test "a node with a voter, or a member still starting, of every store its control plane runs passes" do
+      for stores <- [@unsharded, @sharded] do
+        {_agent, role} = roles(voters(stores))
+        refute ServingGate.joiner?(:meta, [node(), @peer], role: role)
 
-      {_agent, role} = roles(Map.new(@early, &{&1, :unknown}))
-      refute ServingGate.joiner?(:meta, [node(), @peer], role: role)
+        {_agent, role} = roles(Map.new(stores, &{&1, :unknown}))
+        refute ServingGate.joiner?(:meta, [node(), @peer], role: role)
+      end
+
+      # with no control plane, only the early stores
+      {_agent, role} = roles(voters(@early))
+      refute ServingGate.joiner?(nil, [node(), @peer], role: role)
+    end
+
+    test "a node admitted to the early stores but not yet to the ring or the metadata waits, so it forms neither" do
+      {_agent, role} = roles(voters(@early))
+      assert ServingGate.joiner?(:meta, [node(), @peer], role: role)
+
+      {_agent, role} = roles(voters(@early ++ [Malachi.LogRing]))
+      assert ServingGate.joiner?(:meta, [node(), @peer], role: role)
     end
 
     test "a node lacking one, or holding a non-voter of one, waits" do
@@ -54,7 +71,7 @@ defmodule Malachi.Cluster.ServingGateTest do
 
   describe "await/3" do
     test "passes at once when not a joiner, without probing" do
-      {_agent, role} = roles(voters(@early))
+      {_agent, role} = roles(voters(@unsharded))
       assert ServingGate.await(:meta, [node(), @peer], role: role, probe: fn _, _ -> flunk("probed") end) == :ok
     end
 
@@ -122,6 +139,49 @@ defmodule Malachi.Cluster.ServingGateTest do
       for name <- @early, do: assert_received({:start, ^name, :none})
       refute_received {:start, _name, {:silent, _}}
       assert log =~ "silence never forms"
+    end
+
+    test "never waits for the lease of an unsharded control plane, nor the metadata of a sharded one" do
+      # A peer runs the one, the other is registered nowhere and a third node never answers: the other is not
+      # this control plane's, and silence about it must not hold this node.
+      third = :c@h
+
+      for {runs, other} <- [{:meta, Malachi.LogLease}, {Malachi.LogLease, :meta}] do
+        test_pid = self()
+        {agent, role} = roles(voters(@early ++ [Malachi.LogRing]))
+
+        probe = fn
+          ^third, _names -> {:error, :nodedown}
+          node, names -> probe([runs]).(node, names)
+        end
+
+        start = fn _machine, name, _nodes, verdict ->
+          send(test_pid, {:start, name, verdict})
+          Agent.update(agent, &Map.put(&1, name, :voter))
+          {:ok, {name, node()}}
+        end
+
+        capture_log(fn ->
+          assert ServingGate.await(:meta, [node(), @peer, third], role: role, probe: probe, start: start, poll_ms: 1) ==
+                   :ok
+        end)
+
+        assert_received {:start, ^runs, {:registered, [@peer]}}
+        refute_received {:start, ^other, _}
+      end
+    end
+
+    test "still waits for both while neither is registered anywhere and a node does not answer" do
+      {_agent, role} = roles(voters(@early ++ [Malachi.LogRing]))
+      probe = fn node, names -> probe([], node == @peer).(node, names) end
+
+      task =
+        Task.async(fn ->
+          capture_log(fn -> ServingGate.await(:meta, [node(), @peer], role: role, probe: probe, poll_ms: 1) end)
+        end)
+
+      assert Task.yield(task, 200) == nil
+      Task.shutdown(task, :brutal_kill)
     end
   end
 

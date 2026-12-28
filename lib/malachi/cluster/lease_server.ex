@@ -24,11 +24,14 @@ defmodule Malachi.Cluster.LeaseServer do
 
   @doc """
   Starts the lease's Raft cluster named `cluster_name` across `nodes` (default the local node) and
-  returns a `server_id` addressing a real member (the local node when it is one, else the first).
+  returns a `server_id` addressing a real member (the local node when it is one, else the first). A node with
+  peers that never ran it asks them first, and forms it only when none registers it
+  (`Malachi.Cluster.RaCluster.start/4` with `:probe`).
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
+  @spec start(cluster_name(), [node()]) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
   def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(LeaseMachine, cluster_name, nodes)
+    RaCluster.start(LeaseMachine, cluster_name, nodes, :probe)
   end
 
   @doc """

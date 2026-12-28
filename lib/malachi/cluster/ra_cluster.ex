@@ -52,15 +52,22 @@ defmodule Malachi.Cluster.RaCluster do
 
   `verdict` is what the registration probe said of `cluster_name` (`Malachi.Cluster.ControlPlaneGrowth`), for
   a store whose membership is the configured nodes and that this node never started: `nil` forms as before (a
-  node alone, or a caller that already decided, as a vnode's bootstrap does). Otherwise it forms only on
-  `:none`, after probing once more right before forming; a store another node registers answers
-  `{:awaiting, {cluster_name, member}}`, the member to read through until this node is added (or, when its
-  group still counts this node, repaired: `Malachi.Cluster.ControlPlaneGrowth.request_repair/4`); silence
-  answers `{:awaiting, :silent}`.
+  node alone, or a caller that already decided, as a vnode's bootstrap does), and `:probe` asks the configured
+  nodes now, as a store whose membership is the configured nodes must when no probe decided it before (the
+  ring, the unsharded metadata and the lease): `nil` for a node alone or one that ran it, the probe's verdict
+  otherwise. It forms only on `:none`, after probing once more right before forming; a store another node
+  registers answers `{:awaiting, {cluster_name, member}}`, the member to read through until this node is added
+  (or, when its group still counts this node, repaired: `Malachi.Cluster.ControlPlaneGrowth.request_repair/4`);
+  silence answers `{:awaiting, :silent}`.
   """
-  @spec start(module(), cluster_name(), [node()], verdict() | nil) ::
+  @spec start(module(), cluster_name(), [node()], verdict() | :probe | nil) ::
           {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
-  def start(machine, cluster_name, nodes \\ [node()], verdict \\ nil) do
+  def start(machine, cluster_name, nodes \\ [node()], verdict \\ nil)
+
+  def start(machine, cluster_name, nodes, :probe),
+    do: start(machine, cluster_name, nodes, local_verdict(cluster_name, nodes))
+
+  def start(machine, cluster_name, nodes, verdict) do
     case RaResume.resume_or(@system, {cluster_name, node()}, fn ->
            form_or_await(machine, cluster_name, nodes, verdict)
          end) do
