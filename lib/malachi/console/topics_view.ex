@@ -140,6 +140,17 @@ defmodule Malachi.Console.TopicsView do
     |> Enum.sort_by(&{&1.range, &1.segment})
   end
 
+  @doc """
+  The ids of every segment under replicated, over all topics, given the `alive` nodes.
+  """
+  @spec under_replicated(Metadata.t(), [node()], pos_integer()) :: [Metadata.segment_id()]
+  def under_replicated(%Metadata{} = metadata, alive, replication_factor) do
+    metadata
+    |> under_replicated(Map.values(metadata.segments), alive, replication_factor)
+    |> Map.keys()
+    |> Enum.sort()
+  end
+
   # Only this topic's segments are checked, against one live broker per alive node: the reference this
   # topic's replicas use for that node (a single node's replicas are pids), or the replication server as a
   # cluster names it when none of them is there. So the target is clamped by the nodes there are, not by the

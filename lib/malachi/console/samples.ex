@@ -8,13 +8,17 @@ defmodule Malachi.Console.Samples do
   `:log_cluster`, has no membership; an unsharded control plane has no ring).
   """
 
+  alias Malachi.Auth.AclStore
   alias Malachi.Auth.LockoutManager
+  alias Malachi.Auth.UserStore
+  alias Malachi.Broker
   alias Malachi.BrokerServer
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
   alias Malachi.Console.Sampler
+  alias Malachi.Console.TopicsView
   alias Malachi.Consumer.GroupCoordinator
   alias Malachi.Metadata
   alias Malachi.ProducerDirectory
@@ -25,6 +29,10 @@ defmodule Malachi.Console.Samples do
   @sample_opts [timeout_ms: @read_timeout_ms]
 
   @times_interval_ms 10_000
+
+  # What the signals are classified from scans every segment or asks several processes, and changes slowly: once in
+  # this long, or in the sampling interval when that is longer.
+  @signals_interval_ms 15_000
 
   # How long one listing may hold a replication server (`replica_ends/1`).
   @evidence_budget_ms 200
@@ -144,6 +152,79 @@ defmodule Malachi.Console.Samples do
   """
   @spec lockouts() :: result()
   def lockouts, do: Sampler.fetch(:lockouts, &LockoutManager.locked_accounts/0, @sample_opts)
+
+  @doc """
+  Every account with its grants and when it was created, from this node's replicas of the user and ACL stores.
+  Either one unread is an error, never an account with nothing.
+  """
+  @spec users() :: result()
+  def users do
+    Sampler.fetch(
+      :users,
+      fn ->
+        with {:ok, users} <- UserStore.fetch_users(),
+             {:ok, created_at} <- UserStore.created_at(Enum.map(users, & &1.username)),
+             {:ok, grants} <- AclStore.fetch_all() do
+          {:ok, %{users: users, created_at: created_at, grants: Enum.group_by(grants, &elem(&1, 0))}}
+        end
+      end,
+      @sample_opts
+    )
+  end
+
+  @doc """
+  How many segments of each topic span too few failure domains (`Malachi.Broker.domain_violations/2`), or `:off`
+  when no such policy is configured. The broker is asked for the policy alone; the count is made here, over the
+  metadata sample. A sample that is stale is answered stale.
+  """
+  @spec domain_violations() :: result()
+  def domain_violations do
+    with {:ok, %{value: metadata, stale: stale}} <- metadata() do
+      :domain_violations
+      |> Sampler.fetch(fn -> read_domain_violations(metadata) end, @sample_opts)
+      |> stale_with(stale)
+    end
+  end
+
+  defp read_domain_violations(metadata) do
+    case BrokerServer.failure_domains(Malachi.LogBroker, @read_timeout_ms) do
+      nil -> {:ok, :off}
+      domains -> {:ok, Broker.domain_violations_of(metadata, domains)}
+    end
+  end
+
+  defp stale_with({:ok, sample}, stale), do: {:ok, %{sample | stale: sample.stale or stale}}
+  defp stale_with(unavailable, _stale), do: unavailable
+
+  @doc """
+  The segments with fewer live replicas than the replication factor asks, given the `alive` nodes
+  (`Malachi.Console.TopicsView.under_replicated/3`). It scans every segment, so it is taken once in
+  #{div(@signals_interval_ms, 1_000)} seconds, and again when the nodes alive change.
+  """
+  @spec under_replicated([node()], pos_integer()) :: result()
+  def under_replicated(alive, replication_factor) do
+    with {:ok, %{value: metadata, stale: stale}} <- metadata() do
+      read = fn -> {:ok, {TopicsView.under_replicated(metadata, alive, replication_factor), alive}} end
+
+      case Sampler.fetch(:under_replicated, read, signals_opts(current?: fn {_segments, of} -> of == alive end)) do
+        {:ok, %{value: {segments, of}} = sample} ->
+          {:ok, %{sample | value: segments, stale: sample.stale or stale or of != alive}}
+
+        unavailable ->
+          unavailable
+      end
+    end
+  end
+
+  @doc """
+  What this node reports for the signals (`Malachi.Console.Reads.signals/0`), read by `read` once in
+  #{div(@signals_interval_ms, 1_000)} seconds however many operators watch.
+  """
+  @spec signals((-> {:ok, term()})) :: result()
+  def signals(read), do: Sampler.fetch(:signals, read, signals_opts(timeout_ms: 2_000))
+
+  defp signals_opts(opts),
+    do: Keyword.merge([interval_ms: max(@signals_interval_ms, Sampler.interval_ms())] ++ @sample_opts, opts)
 
   @doc """
   The segments this node's scrubber found damaged (`Malachi.Cluster.Scrubber.damaged/1`). The scrubber

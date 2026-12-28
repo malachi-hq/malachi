@@ -125,7 +125,8 @@ defmodule Malachi.Console.Api do
 
   The topics by name with their state, keyspace, policy, ranges and segments (active of total), bytes and
   the consumer groups that committed a position (section 6.3), and how many segments each storage format has
-  (`segment_formats`), at the `viewer` role, read from this node's sampled metadata (`Malachi.Console.Samples.metadata/0`): `sampled_at` says
+  (`segment_formats`) and how many span too few failure domains (`domain_violations`, `null` where no such policy is
+  set or nobody could count), at the `viewer` role, read from this node's sampled metadata (`Malachi.Console.Samples.metadata/0`): `sampled_at` says
   when it was taken and `stale` whether a newer read failed. Metadata that could not be read at all is a
   503, never an empty list.
 
@@ -167,6 +168,32 @@ defmodule Malachi.Console.Api do
   `errors.groups.not_found` problem when every node and coordinator answered, and a 503
   (`errors.http.unavailable`, naming what did not answer) when one did not, since the group may be held
   there. The listing is then a lower bound (`gte`, `complete: false`).
+
+  ## `GET /api/v1/policies` and `GET /api/v1/topics/:topic/policy`
+
+  The storage policies by name, each with the fields it sets, and the policy one topic is under with every field in
+  effect and where it comes from (`Malachi.Console.PoliciesView`), at the `viewer` role.
+
+  ## `GET /api/v1/signals`
+
+  What needs attention (section 6.9), at the `viewer` role: every check, always listed, `firing`, `ok` or
+  `not_measured`. `Malachi.Console.Signals` classifies what each alive node reported about itself, read at most once
+  in 15 seconds per node. `window_seconds` is the shortest history a counter was judged over.
+
+      {
+        "signals": [{
+          "key": "copy_damaged", "severity": "error", "state": "firing", "count": 1,
+          "resources": [{"node": "malachi@10.0.0.2", "topic": "orders", "range": 0, "segment": 7}],
+          "actions": ["open_segments", "check_disk"]
+        }],
+        "window_seconds": 300, "unanswered_nodes": [], "unsupported_nodes": []
+      }
+
+  ## `GET /api/v1/users`
+
+  The accounts by name (section 6.10), at the `admin` role: wire permissions, console role as stored and in effect,
+  when each was created, and every ACL grant it holds, from this node's replicas, sampled. A store that could not be
+  read is a 503, never an account without grants.
 
   ## `GET /api/v1/sessions`
 
@@ -259,10 +286,12 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.GroupsView
   alias Malachi.Console.Mutation
   alias Malachi.Console.Page
+  alias Malachi.Console.PoliciesView
   alias Malachi.Console.Reads
   alias Malachi.Console.Records
   alias Malachi.Console.Response
   alias Malachi.Console.Samples
+  alias Malachi.Console.Signals
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.Lag
@@ -417,7 +446,13 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["topics"], _subject) do
     with_metadata(conn, topics_listing(), fn metadata ->
-      {:ok, {TopicsView.topics(metadata), "topics", &TopicsView.render_topic/1, %{}}}
+      violations = domain_violations()
+
+      render = fn topic ->
+        Map.put(TopicsView.render_topic(topic), "domain_violations", violations && Map.get(violations, topic.name, 0))
+      end
+
+      {:ok, {TopicsView.topics(metadata), "topics", render, %{}}}
     end)
   end
 
@@ -525,12 +560,52 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["lockouts"], _subject) do
     with {:ok, request} <- page_request(conn, lockouts_listing()),
-         {:ok, lockouts, sample_members} <- sampled_lockouts() do
+         {:ok, lockouts, sample_members} <- sampled(Samples.lockouts(), :lockouts_unavailable) do
       page = Page.page(lockouts, request, lockouts_listing(), false)
       json(conn, 200, page |> Page.to_json("lockouts", &AccessView.render_lockout/1) |> Map.merge(sample_members))
     else
       {:error, error} -> problem(conn, error)
     end
+  end
+
+  defp serve(conn, ["users"], _subject) do
+    with {:ok, request} <- page_request(conn, users_listing()),
+         {:ok, %{users: users} = sample, sample_members} <- sampled(Samples.users(), :users_unavailable) do
+      page = Page.page(users, request, users_listing(), false)
+      json(conn, 200, page |> Page.to_json("users", &AccessView.render_user(&1, sample)) |> Map.merge(sample_members))
+    else
+      {:error, error} -> problem(conn, error)
+    end
+  end
+
+  defp serve(conn, ["policies"], _subject) do
+    case PoliciesView.list() do
+      {:ok, policies} -> json(conn, 200, %{"policies" => policies})
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
+
+  defp serve(conn, ["topics", raw_topic, "policy"], _subject) do
+    with {:ok, topic} <- Admission.decode_segment(raw_topic),
+         {:ok, policy} <- PoliciesView.topic(topic) do
+      json(conn, 200, policy)
+    else
+      :error -> problem(conn, :invalid_request)
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
+
+  defp serve(conn, ["signals"], _subject) do
+    fanout = Fanout.call(:signals, [], fanout_opts())
+    cluster = %{under_replicated: under_replicated(fanout), domain_violations: violations_or_unknown()}
+
+    body = %{
+      "signals" => Signals.classify(fanout.answers, Fanout.partial?(fanout), cluster),
+      "window_seconds" =>
+        fanout.answers |> Enum.map(fn {_node, report} -> report.window_seconds end) |> Enum.min(fn -> 0 end)
+    }
+
+    json(conn, 200, Map.merge(body, Fanout.members(fanout)))
   end
 
   defp serve(conn, ["ranges", "blocked"], _subject) do
@@ -607,16 +682,28 @@ defmodule Malachi.Console.Api do
 
   defp history_series(_repeated), do: :error
 
-  # An empty list would say nobody is locked out; a store that could not be read is a 503 instead.
-  defp sampled_lockouts do
-    case Samples.lockouts() do
-      {:ok, %{value: lockouts, sampled_at: at, stale: stale}} ->
-        {:ok, lockouts, %{"sampled_at" => iso8601(at), "stale" => stale}}
+  # An empty list would say nobody is locked out, or that there are no accounts; a store that could not be read is
+  # the error `unavailable`, a 503, instead.
+  defp sampled({:ok, %{value: value, sampled_at: at, stale: stale}}, _unavailable),
+    do: {:ok, value, %{"sampled_at" => iso8601(at), "stale" => stale}}
 
-      {:error, :unavailable} ->
-        {:error, :lockouts_unavailable}
+  defp sampled({:error, :unavailable}, unavailable), do: {:error, unavailable}
+
+  # Nil where no failure domain policy is set, or nobody could count: 0 would say that placements were checked.
+  defp domain_violations do
+    case violations_or_unknown() do
+      %{} = violations -> violations
+      _off_or_unknown -> nil
     end
   end
+
+  defp violations_or_unknown, do: current(Samples.domain_violations())
+
+  defp under_replicated(%{membership_unavailable: true}), do: :unknown
+  defp under_replicated(fanout), do: current(Samples.under_replicated(fanout.asked, replication_factor()))
+
+  defp current({:ok, %{value: value, stale: false}}), do: value
+  defp current(_stale_or_unread), do: :unknown
 
   # A listing read from this node's sampled metadata: `build` turns it into the items, the name they go
   # under, how each renders and the members the body adds, or refuses with an error. No broker on this node
@@ -745,6 +832,8 @@ defmodule Malachi.Console.Api do
   end
 
   # Topics sort by name, which is unique.
+  defp users_listing, do: %{kind: "users", key: & &1.username, encode: &[&1], decode: &decode_text/1}
+
   defp topics_listing, do: %{kind: "topics", key: & &1.name, encode: &[&1], decode: &decode_text/1}
 
   defp decode_text([text]), do: {:ok, text}

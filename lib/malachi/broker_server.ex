@@ -476,6 +476,13 @@ defmodule Malachi.BrokerServer do
   def metadata(server), do: GenServer.call(server, :metadata)
 
   @doc """
+  The failure domain policy placements are held to (`Malachi.Broker.failure_domains/1`), a few fields read from
+  the state, so a reader counts the violations over its own copy of the metadata instead of here.
+  """
+  @spec failure_domains(GenServer.server(), timeout()) :: {term(), pos_integer(), map()} | nil
+  def failure_domains(server, timeout \\ 5_000), do: GenServer.call(server, :failure_domains, timeout)
+
+  @doc """
   The `Malachi.Cluster.ReplicationServer` this broker owns, or `nil` when it was given an external
   broker set (the clustered shape, where the replication server is supervised and named separately).
 
@@ -1004,6 +1011,10 @@ defmodule Malachi.BrokerServer do
 
   def handle_call(:metadata, _from, state) do
     {:reply, Broker.metadata(state.broker), state}
+  end
+
+  def handle_call(:failure_domains, _from, state) do
+    {:reply, Broker.failure_domains(state.broker), state}
   end
 
   def handle_call(:replication_ref, _from, state) do

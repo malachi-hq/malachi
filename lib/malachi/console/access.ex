@@ -180,6 +180,9 @@ defmodule Malachi.Console.Access do
             {"GET", ["api", "v1", "groups", :param], :viewer},
             {"GET", ["api", "v1", "metrics", "history"], :viewer},
             {"GET", ["api", "v1", "stream"], :viewer},
+            {"GET", ["api", "v1", "signals"], :viewer},
+            {"GET", ["api", "v1", "policies"], :viewer},
+            {"GET", ["api", "v1", "topics", :param, "policy"], :viewer},
             # Reading records shows the producers' data: an editor or above, and the topic's consume permission on
             # top, which the route checks itself (`Malachi.Console.Records`).
             {"GET", ["api", "v1", "records"], :editor},
@@ -187,6 +190,7 @@ defmodule Malachi.Console.Access do
             {"GET", ["api", "v1", "topics", :param, "records", :param, "value"], :editor},
             # Who is signed in and who is locked out name users and their addresses.
             {"GET", ["api", "v1", "sessions"], :admin},
+            {"GET", ["api", "v1", "users"], :admin},
             {"GET", ["api", "v1", "lockouts"], :admin},
             # What a manual seal would give up, for the people who may order one.
             {"GET", ["api", "v1", "ranges", "blocked"], :admin},

@@ -6,6 +6,8 @@ defmodule Malachi.Console.ApiTopicsTest do
   # async: false. The sampler and its interval are the node's.
   use ExUnit.Case, async: false
 
+  alias Malachi.Broker
+  alias Malachi.BrokerServer
   alias Malachi.Console.Sampler
   alias Malachi.Metadata
   alias Malachi.Test.AccessHelper
@@ -72,6 +74,56 @@ defmodule Malachi.Console.ApiTopicsTest do
         end
     end)
     |> Enum.to_list()
+  end
+
+  test "domain violations are counted per topic, and null where nobody could count", %{token: token} do
+    seed!(metadata(3))
+    violations = fn -> for topic <- get("/api/v1/topics", token).json["topics"], do: topic["domain_violations"] end
+
+    SamplerHelper.seed!(:domain_violations, %{"big" => 2})
+    assert violations.() == [2, 0]
+    SamplerHelper.seed!(:domain_violations, :off)
+    assert violations.() == [nil, nil]
+  end
+
+  test "the violations are counted here over the metadata sample, with the broker's policy", %{token: token} do
+    broker = Malachi.LogBroker
+
+    set = fn key, min ->
+      :sys.replace_state(broker, &%{&1 | broker: %{&1.broker | spread_by: key, min_domains: min}})
+    end
+
+    %{broker: %{spread_by: key, min_domains: min}} = :sys.get_state(broker)
+    on_exit(fn -> set.(key, min) end)
+    listed = fn -> Map.new(get("/api/v1/topics", token).json["topics"], &{&1["name"], &1["domain_violations"]}) end
+
+    set.(nil, nil)
+    seed!(metadata(3))
+    assert BrokerServer.failure_domains(broker) == nil
+    assert listed.() == %{"big" => nil, "payments" => nil}
+
+    # one replica never spans two domains
+    set.("rack", 2)
+    seed!(metadata(3))
+    assert {"rack", 2, %{}} = BrokerServer.failure_domains(broker)
+    violations = Broker.domain_violations_of(metadata(3), BrokerServer.failure_domains(broker))
+    assert listed.() == %{"big" => Map.get(violations, "big", 0), "payments" => 0}
+  end
+
+  test "the policies, and the one a topic is under, are read under the API too", %{token: token} do
+    assert %{status: 200, json: %{"policies" => policies}} = get("/api/v1/policies", token)
+    assert policies == get("/policies", token).json["policies"]
+
+    assert %{status: 404, json: %{"type" => "errors.policies.no_such_topic"}} =
+             get("/api/v1/topics/absent_topic/policy", token)
+
+    assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} = get("/api/v1/topics/%ZZ/policy", token)
+
+    name = "policy_read_#{System.unique_integer([:positive])}"
+    {:ok, _root} = BrokerServer.create_topic(Malachi.LogBroker, name, 4)
+
+    assert %{status: 200, json: %{"topic" => ^name, "policy" => nil, "effective" => [%{"origin" => _} | _]}} =
+             get("/api/v1/topics/#{name}/policy", token)
   end
 
   test "topics are listed by name with their counts and the sample's age", %{token: token} do

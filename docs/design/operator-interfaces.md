@@ -1327,6 +1327,9 @@ Two more members recur, and the client renders both (#230):
 | 12 | `GET /api/v1/i18n?locale=` | 12.2 | |
 | 13 | Per range load signal | 6.4's heatmap | #29. The hardest one: the measurement does not exist |
 | 14 | `GET /api/v1/producers` | 6.8.1 | The open producer streams. **Delivered (#275)**, across the cluster since #230 |
+| 15 | `GET /api/v1/signals` | 6.9 | **Delivered**: every check, `firing`, `ok` or `not_measured`. Vnodes without coordinators and a split behind the load are never measured yet |
+| 16 | `GET /api/v1/users` | 6.10 | **Delivered**, with every ACL grant, at `admin` |
+| 17 | `GET /api/v1/policies`, `GET /api/v1/topics/:t/policy` | 6.3 | **Delivered**: the policies, and what one topic resolves to field by field |
 
 #### The design system's screens against the read API
 
@@ -1338,14 +1341,14 @@ routes. A field the client derives from what a route returns counts as served.
 | Screen | Served | GAP |
 |---|---|---|
 | Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/stream`) | |
-| Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, signal summary, flush maximum |
-| Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace | Domain violations, the activity sparkline, retention in force, its source and last sweep (#194) |
+| Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, flush maximum |
+| Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace, domain violations | The activity sparkline, retention in force, its source and last sweep (#194) |
 | Ranges | Key slice, state, lineage; blocked ranges with where each copy ends, for an admin (`GET /api/v1/ranges/blocked`) | Split and merge history, the keyspace map (#29) |
 | Segments | Seg, range, records, bytes, copies, primary by node name, age (from `opened_at` and `sealed_at`), composite health, under replicated and damaged counts, scrub verified per hour (from its counter) | `behind`; per copy records, bytes, tail, digest and the authoritative copy; rebuild progress; explain placement |
 | Consumers | Group, topic, members, generation, a restarted coordinator, positions per range and the cursor token the cursor chip shows, the age of the last commit, records and sealed bytes behind, the time lag and the headroom state | The bytes left before the headroom changes |
 | Producers | Open streams; per stream label, topic, node, client address, opened at, sequences, window, in flight | Principal, codec, accepted rate, rejects by reason, shrunk and idle states, the per node window panel |
 | Cluster | Members and SWIM status, attributes, uptime, binary and machine versions, vnodes per node (the `machine_versions` members that `/ring/vnodes` lists), lease, format marker, effective version; flag states, rollback floor and segments per storage format (`/flags`) | Failure tolerance, leader, term and commit per state machine, segments and disk per node, stability of each flag, upgrade status |
-| Signals | | The whole screen: no signal route yet |
+| Signals | Every check with its severity, count, resources and next steps (`/signals`) | Vnodes without coordinators, a split behind the load |
 | Access (sessions, lockouts) | Principal, address, started, last request; locked principal, reason (from the attempt count), when it began, expiry | MFA and last seen; strict ACL impact |
 
 ### 10.4 Mutations

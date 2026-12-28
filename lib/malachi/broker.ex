@@ -1656,16 +1656,30 @@ defmodule Malachi.Broker do
   @spec domain_violations(t()) :: %{String.t() => non_neg_integer()}
   def domain_violations(%__MODULE__{} = broker), do: domain_violations(broker, metadata(broker))
 
+  @doc """
+  What a caller needs to compute `domain_violations/2` itself, away from the process that holds the broker:
+  `{spread_by, min_domains, broker_attributes}`, or `nil` when there is nothing to check.
+  """
+  @spec failure_domains(t()) :: {term(), pos_integer(), map()} | nil
+  def failure_domains(%__MODULE__{spread_by: key, min_domains: min} = broker) when not is_nil(key) and not is_nil(min),
+    do: {key, min, broker.broker_attributes}
+
+  def failure_domains(%__MODULE__{}), do: nil
+
   @doc "Like `domain_violations/1` but over an already-computed metadata view (avoids a second merge)."
   @spec domain_violations(t(), Metadata.t()) :: %{String.t() => non_neg_integer()}
-  def domain_violations(%__MODULE__{spread_by: key, min_domains: min} = broker, %Metadata{} = metadata)
-      when not is_nil(key) and not is_nil(min) do
+  def domain_violations(%__MODULE__{} = broker, %Metadata{} = metadata),
+    do: domain_violations_of(metadata, failure_domains(broker))
+
+  @doc "The violations of `metadata` by topic, given what `failure_domains/1` answered."
+  @spec domain_violations_of(Metadata.t(), {term(), pos_integer(), map()} | nil) :: %{String.t() => non_neg_integer()}
+  def domain_violations_of(%Metadata{}, nil), do: %{}
+
+  def domain_violations_of(%Metadata{} = metadata, {key, min, attributes}) do
     metadata
-    |> Placement.domain_violations(key, broker.broker_attributes, min)
+    |> Placement.domain_violations(key, attributes, min)
     |> Enum.frequencies_by(&topic_of_segment/1)
   end
-
-  def domain_violations(%__MODULE__{}, %Metadata{}), do: %{}
 
   @doc """
   Durably records a group member's committed position (`offsets`, per range) for `topic`, taken at

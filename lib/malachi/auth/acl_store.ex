@@ -60,11 +60,18 @@ defmodule Malachi.Auth.AclStore do
   @doc "Every grant across all users as `{username, operation, resource}` (empty on error)."
   @spec list_all() :: [AclRegistry.grant()]
   def list_all do
-    case AclServer.list_all(server_id()) do
+    case fetch_all() do
       {:ok, grants} -> grants
       {:error, _reason} -> []
     end
   end
+
+  @doc """
+  `list_all/0` for a caller that must not show an account with no grants because nobody could read them: an
+  unreachable replica is `{:error, reason}`.
+  """
+  @spec fetch_all() :: {:ok, [AclRegistry.grant()]} | {:error, term()}
+  def fetch_all, do: AclServer.list_all(server_id())
 
   @doc """
   How many grants cover `topic`, by its name or by a prefix of it, from the local replica, or
