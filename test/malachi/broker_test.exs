@@ -3464,6 +3464,29 @@ defmodule Malachi.BrokerTest do
       assert DSRSM.get_topic(reseed(broker, broker.dsrsm).dsrsm, "orders").policy == nil
     end
 
+    test "nor when the log refused the delete as one it no longer needed" do
+      # the log had already taken a delete of this topic, so it refuses this one, which the cache still follows
+      for refusal <- [:no_such_topic, :topic_changed] do
+        {broker, root} = broker_with_topic("orders")
+        broker = Broker.journal(broker)
+        {broker, :ok} = Broker.bind_topic_policy(broker, "orders", "short")
+        command_fun = broker.command_fun
+
+        refusing = fn dsrsm, topic, command ->
+          {dsrsm, :ok} = command_fun.(dsrsm, topic, command)
+          {dsrsm, {:error, refusal}}
+        end
+
+        {broker, {:error, ^refusal}} =
+          Broker.delete_topic(%{broker | command_fun: refusing}, "orders", elem(root, 1))
+
+        broker = %{broker | command_fun: command_fun}
+        {broker, {:ok, _root}} = Broker.create_topic(broker, "orders", 4)
+
+        assert DSRSM.get_topic(reseed(broker, broker.dsrsm).dsrsm, "orders").policy == nil
+      end
+    end
+
     test "two deletes of one name replay over a read from before either" do
       %{broker: broker, reads: [before | _later]} = recreated()
       {broker, :ok} = delete_topic(broker, "orders")
