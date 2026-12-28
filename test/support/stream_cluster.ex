@@ -82,6 +82,7 @@ defmodule Malachi.Test.StreamCluster do
         metadata_nodes: nodes,
         live_brokers: &__MODULE__.live_brokers/0,
         policy_fun: &__MODULE__.no_policy/1,
+        policy_reader: &__MODULE__.read_no_policy/1,
         segment_max_bytes: Keyword.get(opts, :segment_max_bytes, 3 * Record.encoded_size(Record.new("r00", key: "k")))
       ]
 
@@ -182,6 +183,10 @@ defmodule Malachi.Test.StreamCluster do
   @doc "No storage policy: every topic keeps the global defaults."
   @spec no_policy(term()) :: nil
   def no_policy(_name), do: nil
+
+  @doc "The same, as the broker reads a topic's default TTL: these nodes run no policy store to ask."
+  @spec read_no_policy(term()) :: {:ok, nil}
+  def read_no_policy(_name), do: {:ok, nil}
 
   @doc "Applies a heal command through the broker on this node, as the application wires it."
   @spec apply_heal(term()) :: :ok
