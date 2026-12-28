@@ -68,6 +68,11 @@ defmodule Malachi.Console.Endpoint do
   @default_num_acceptors 10
   @default_max_connections 1_024
 
+  # How long a connection may take to finish what it is answering when the node stops. The acceptors stop one after
+  # another, so this counts once for each: all of them have to fit in the stop grace an orchestrator gives, with the
+  # drain before it and the lease release after it. Streams end by themselves (`Malachi.Console.Stream`).
+  @shutdown_timeout_ms 2_000
+
   @doc false
   def child_spec(arg) do
     %{id: child_id(arg), start: {__MODULE__, :start_link, [arg]}, type: :supervisor}
@@ -151,6 +156,7 @@ defmodule Malachi.Console.Endpoint do
       thousand_island_options: [
         handler_module: Malachi.Console.HeaderDeadline,
         num_acceptors: acceptors,
+        shutdown_timeout: @shutdown_timeout_ms,
         num_connections: div(max_connections + acceptors - 1, acceptors),
         # Twice the deadline, so the header deadline (HeaderDeadline) always fires first and the two
         # never race. Bandit applies it to the request line and header reads only, not to a body.

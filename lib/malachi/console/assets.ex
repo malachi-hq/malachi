@@ -27,11 +27,8 @@ defmodule Malachi.Console.Assets do
   startup, or one below a directory swapped for a link, is refused at request time instead of served.
   `unchanged?/1` says what that check cannot see.
 
-  The manifest is handed to the plug as its options (`plug: {Malachi.Console.Router, opts}`), so no
-  global state is involved. The price is memory: plug options are copied into every connection
-  process, so each open connection holds its own copy of the manifest (large binaries excepted, which
-  the VM shares), and the total grows with the number of files times the number of connections. It is
-  bounded by `:console_max_connections`.
+  The manifest is published once, in `:persistent_term`, and the plug's options hold only its key (`publish/1`): plug
+  options are copied into every connection's process, and connections share the one manifest instead.
   """
 
   require Logger

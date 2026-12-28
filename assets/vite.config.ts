@@ -17,6 +17,9 @@ export default defineConfig({
     },
   },
   server: {
+    // The tests read the API's description. Named here because Vitest's cache of the module that imports it skips the
+    // step that would let it through, so a change to the description alone would be refused.
+    fs: { allow: [".", "../docs/api"] },
     // `npm run dev` against a running node.
     proxy: Object.fromEntries(["/api", "/login", "/logout", "/csrf"].map((path) => [path, node])),
   },

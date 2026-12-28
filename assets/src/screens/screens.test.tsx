@@ -336,6 +336,29 @@ describe("a screen about one topic", () => {
     await waitFor(() => expect(router.state.location.search).toBe("?topic=orders&f=health%3Adamaged"));
   });
 
+  test("a screen that reads what a listing pages does not leave it in the listing's place", async () => {
+    // the live view is silent, so the picker reads the topics by itself
+    streams("/api/v1/stream", []);
+    const { router } = open("/ranges?topic=orders");
+    await table("Range lineage");
+    await waitFor(() => expect(screen.getAllByRole("option").map((option) => option.textContent)).toContain("audit"));
+    await act(() => router.navigate("/topics"));
+    expect(await table("Topics")).toBeInTheDocument();
+    await act(() => router.navigate("/records?topic=orders"));
+    expect(await screen.findByRole("combobox", { name: "Range" })).toBeInTheDocument();
+    await act(() => router.navigate("/ranges?topic=orders"));
+    expect(await table("Range lineage")).toBeInTheDocument();
+  });
+
+  test("opening a segment keeps every filter", async () => {
+    open("/segments?topic=orders&f=health:damaged&f=health:sealed&q=1");
+    const link = within(await table("Segments")).getByRole("link", { name: "1:2" });
+    const search = new URL(link.getAttribute("href") ?? "", "http://console.invalid").searchParams;
+    expect(search.getAll("f")).toEqual(["health:damaged", "health:sealed"]);
+    expect(search.get("q")).toBe("1");
+    expect(search.get("segment")).toBe("1:2");
+  });
+
   test("a segment being written has no size yet, and one that left says so", async () => {
     const { unmount } = open("/segments?topic=orders&segment=1:3");
     const sheet = await screen.findByRole("dialog", { name: "1:3" });
@@ -362,6 +385,16 @@ describe("Consumers", () => {
     await waitFor(() => expect(screen.getAllByText("no position yet")).toHaveLength(2));
     expect(asked).toBe(2);
     Observer.show(false);
+  });
+
+  test("opening a group keeps every filter", async () => {
+    const [first, second] = example("/api/v1/groups").groups;
+    if (!first || !second) throw new Error("the example has two groups");
+    open(`/consumers?f=topic:${first.topic}&f=topic:${second.topic}`);
+    const link = within(await table("Consumers")).getByRole("link", { name: first.group });
+    const search = new URL(link.getAttribute("href") ?? "", "http://console.invalid").searchParams;
+    expect(search.getAll("f")).toEqual([`topic:${first.topic}`, `topic:${second.topic}`]);
+    expect(search.get("topic")).toBe(first.topic);
   });
 
   test("a group whose standing cannot be read is not measured", async () => {
@@ -536,10 +569,20 @@ describe("Cluster", () => {
     const cluster = example("/api/v1/cluster");
     if (!cluster.ring) throw new Error("the example has a ring");
     const pending = { vnode: "vnode_9", token: 5, nodes: [] };
-    server.use(answers("/api/v1/cluster", { ...cluster, ring: { ...cluster.ring, pending } }));
+    const ring = example("/api/v1/ring/vnodes");
+    server.use(
+      answers("/api/v1/cluster", { ...cluster, ring: { ...cluster.ring, pending } }),
+      answers("/api/v1/ring/vnodes", {
+        ...ring,
+        vnodes: ring.vnodes.map((vnode, index) => ({ ...vnode, formed: index === 0 })),
+      }),
+    );
     open("/cluster?tab=ring");
     expect(await screen.findByText("vnode_9")).toBeInTheDocument();
-    expect(await table("Vnodes")).toHaveTextContent("2,147,483,648");
+    const vnodes = await table("Vnodes");
+    expect(vnodes).toHaveTextContent("2,147,483,648");
+    expect(within(vnodes).getByRole("columnheader", { name: /Formed on/ })).toBeInTheDocument();
+    expect(vnodes).toHaveTextContent("not confirmed");
     expect(screen.getByRole("region", { name: "Lease" })).toHaveTextContent("malachi@node");
   });
 

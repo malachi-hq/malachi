@@ -57,8 +57,9 @@ export function ConsumersScreen() {
         columns={columns}
         rowId={(row) => `${row.group}\n${row.topic}`}
         rowHref={(row) => {
-          const next = Object.fromEntries(new URLSearchParams(search));
-          return to("group", { group: row.group }, { ...next, topic: row.topic });
+          const next = new URLSearchParams(search);
+          next.set("topic", row.topic);
+          return `${to("group", { group: row.group })}?${next}`;
         }}
         isSelected={(row) => row.group === group && row.topic === topic}
         empty={<EmptyState icon={UsersIcon} title={t("groups.empty")} description={t("groups.empty_hint")} />}

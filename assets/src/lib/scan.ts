@@ -135,8 +135,9 @@ export function createScan() {
       const { scanned, consumed, elapsed } = store.get();
       before = { scanned, consumed, elapsed };
       let failure: unknown;
+      let more = true;
       try {
-        await readEvents(address(asked), {
+        more = await readEvents(address(asked), {
           signal: current.signal,
           lastEventId: resume.lastEventId,
           onEvent: (event) => {
@@ -150,6 +151,12 @@ export function createScan() {
       if (current.signal.aborted) return;
       draw();
       if (store.get().status !== "running") return;
+      if (!more) {
+        // The last event had left the limit nothing to owe: only the ending was lost. The next page starts there.
+        resume = { next: resume.lastEventId?.split(".")[0] ?? "" };
+        put({ status: "done", reason: "limit" });
+        return;
+      }
       // The connection ended and the search did not say it had.
       if (!shouldRetry(attempt, failure)) {
         put({ status: "failed", error: failure ?? new UnreachableError("the stream closed") });

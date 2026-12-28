@@ -3,13 +3,13 @@ defmodule Malachi.Console.StreamHub do
   The one sampler behind every open `/api/v1/stream` on this node (section 10.5 of
   `docs/design/operator-interfaces.md`): it takes the overview once per interval, whatever the number of
   streams open, turns it into a delta against the previous one, numbers it, keeps the recent ones in a
-  bounded ring, and sends it to every subscriber. Today's dashboard stream calls into the broker once per
-  connection per second instead, which taxes the data plane hardest during an incident.
+  bounded ring, and sends it to every subscriber. A read per connection would tax the data plane hardest
+  during an incident, when everybody is looking.
 
   ## What the overview is
 
   The system series `Malachi.Console.Reads.history_series/0` serves, at their latest value, and every
-  topic's summary as `GET /api/v1/topics` renders it. A delta names the series whose value changed, the
+  topic's summary as `GET /api/v1/topics` renders it, without its count of `domain_violations`. A delta names the series whose value changed, the
   topics that changed or appeared (each in full) and the topics that went away. A tick that changed nothing
   sends nothing.
 

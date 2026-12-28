@@ -66,8 +66,10 @@ function Inventory({ topic }: { topic: string }) {
         columns={columns}
         rowId={segmentName}
         rowHref={(segment) => {
-          const next = Object.fromEntries(search);
-          return to("segments", {}, { ...next, topic, segment: segmentName(segment) });
+          const next = new URLSearchParams(search);
+          next.set("topic", topic);
+          next.set("segment", segmentName(segment));
+          return `${to("segments")}?${next}`;
         }}
         isSelected={(segment) => segmentName(segment) === open}
         empty={<EmptyState title={t("segments.empty")} />}

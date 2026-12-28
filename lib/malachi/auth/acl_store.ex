@@ -51,11 +51,15 @@ defmodule Malachi.Auth.AclStore do
   @doc "The grants for `username` as `{operation, resource}` (empty on error)."
   @spec list_grants(String.t()) :: [{AclRegistry.operation(), AclRegistry.resource()}]
   def list_grants(username) do
-    case AclServer.list_grants(server_id(), username) do
+    case fetch_grants(username) do
       {:ok, grants} -> grants
       {:error, _reason} -> []
     end
   end
+
+  @doc "`list_grants/1` for a caller that must not show an empty list nobody read: the error is handed back."
+  @spec fetch_grants(String.t()) :: {:ok, [{AclRegistry.operation(), AclRegistry.resource()}]} | {:error, term()}
+  def fetch_grants(username), do: AclServer.list_grants(server_id(), username)
 
   @doc "Every grant across all users as `{username, operation, resource}` (empty on error)."
   @spec list_all() :: [AclRegistry.grant()]

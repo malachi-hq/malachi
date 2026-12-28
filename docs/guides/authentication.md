@@ -149,9 +149,9 @@ wide and strictly nested, the model Redpanda Console uses:
 
 | role | adds | capabilities (`GET /api/v1/me`) |
 |---|---|---|
-| `viewer` | every read of the cluster's operational state: the reads of `/api/v1`, `/metrics`, `/topic`, `/rate_limits`, the storage policies | `read_cluster` |
-| `editor` | the mutations that are not security: defining, deleting and binding storage policies | `manage_policies` |
-| `admin` | users, ACLs and diagnostics | `manage_users`, `manage_acls`, `diagnostics` |
+| `viewer` | every read of the cluster's operational state: the reads of `/api/v1` except those below, `/metrics`, `/topic`, `/rate_limits`, the storage policies | `read_cluster` |
+| `editor` | the mutations that are not security: defining, deleting and binding storage policies; and reading a topic's records, with the topic's consume permission as well | `manage_policies`, `inspect_records` |
+| `admin` | users, ACLs and diagnostics: the sessions, accounts, lockouts and blocked ranges of `/api/v1` among them | `manage_users`, `manage_acls`, `diagnostics` |
 
 The two are orthogonal. `produce` and `consume` grant **no** console role, so an account that publishes
 records cannot read the cluster's state over HTTP; and a console role grants nothing on the wire, so a

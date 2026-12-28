@@ -376,6 +376,8 @@ defmodule Malachi.Console.EndpointTest do
       assert opts[:http_1_options] == [max_request_line_length: 700, max_header_length: 700, max_header_count: 7]
       assert opts[:thousand_island_options][:read_timeout] == 2_468
       assert opts[:thousand_island_options][:handler_module] == HeaderDeadline
+      # ten acceptors stop one after another, inside the stop grace of deploy/kubernetes/malachi.yaml
+      assert opts[:thousand_island_options][:shutdown_timeout] == 2_000
       assert opts[:http_2_options] == [enabled: false]
 
       assert {Malachi.Console.Router, %{manifest: {Assets, _ref} = key, max_header_bytes: 1_400, console: true}} =

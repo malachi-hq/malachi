@@ -160,7 +160,7 @@ the server cannot work out for itself: it only ever sees a plain-HTTP connection
 whether the browser reached it over HTTPS is a fact about your deployment. Leave it off for a
 console reached directly, because a browser refuses to store a `Secure` cookie served over plain
 HTTP: the login page's CSRF cookie is dropped with the session one, and every login is refused with
-"This login page expired", however often the page is reloaded. The boot log states which of the two
+"This login did not come from the console's login page", however often the page is reloaded. The boot log states which of the two
 is in effect, and a proxy that forwards `X-Forwarded-Proto: http` gets a warning on each such login. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
 and made every production build mark the cookie `Secure` over plain HTTP; if you run behind a proxy
 and login worked before without setting anything, that is the setting you now need.

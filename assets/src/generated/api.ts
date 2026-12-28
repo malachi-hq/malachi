@@ -1298,7 +1298,7 @@ state: "unavailable";
 export type Signal = {
 key: "range_blocked" | "segment_under_replicated" | "orphaned_fence" | "copy_damaged" | "scrub_unrepairable" | "storage_failure" | "single_failure_domain" | "consumer_lost_records" | "retention_not_running" | "machine_version_stuck" | "rollback_floor_above_release" | "vnode_without_coordinators" | "unexpected_messages" | "split_behind";
 severity: "error" | "warning" | "info";
-/** `not_measured` is never `ok`: nobody looked, or somebody did not answer. */
+/** `not_measured` is never `ok`: nobody looked, somebody did not answer, or what answered cannot speak for every vnode. */
 state: "firing" | "ok" | "not_measured";
 count: Int;
 resources: Array<Resource>;

@@ -182,6 +182,26 @@ defmodule Malachi.Console.ApiGroupsTest do
                Samples.group_standing("api-group", ctx.topic, moved, fn -> {:ok, %{positions: moved}} end)
     end
 
+    test "a request that joins a read of other positions does not answer with them", ctx do
+      stale = %{{ctx.topic, 0} => {0, 1}}
+      test = self()
+
+      other =
+        Task.async(fn ->
+          Samples.group_standing("api-group", ctx.topic, stale, fn ->
+            send(test, {:reading, self()})
+            receive do: (:go -> {:ok, %{positions: stale, standings: %{}, missing: []}})
+          end)
+        end)
+
+      assert_receive {:reading, reader}, 5_000
+      asked = Task.async(fn -> only_position(ctx) end)
+      Process.sleep(200)
+      send(reader, :go)
+      assert {:ok, %{value: %{positions: ^stale}}} = Task.await(other)
+      assert {%{"behind" => %{"records" => %{"count" => 60}}}, _detail} = Task.await(asked)
+    end
+
     test "what the sampler could not work out is worked out for the request", ctx do
       # a failed read inside the sample's interval leaves nothing current to serve
       {:error, :unavailable} =

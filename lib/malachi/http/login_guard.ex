@@ -1,22 +1,21 @@
 defmodule Malachi.HTTP.LoginGuard do
   @moduledoc """
-  The checks that keep another site from logging a browser in to the dashboard (login CSRF).
+  The checks that keep another site from logging a browser in to the console (login CSRF).
 
   `POST /login` is the browser's login: it answers with the `malachi_token` session cookie and nothing a
   script can read. A page on another site that makes the victim's browser send that request would leave the
-  browser signed in as the attacker, so the request has to prove it came from the dashboard's own login
+  browser signed in as the attacker, so the request has to prove it came from the console's own login
   page. Three checks do that, each enough on its own against a browser that follows the standards:
 
     1. **Media type.** The body must be sent as `application/json`. A cross-site form can only send
        `application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain`; anything else needs a
-       CORS preflight, and the dashboard grants none on `/login`.
+       CORS preflight, and the console grants none on `/login`.
     2. **Fetch metadata.** A browser that sends `Sec-Fetch-Site` and names another site (`cross-site`) or a
        sibling subdomain (`same-site`) is refused. Clients that send no such header (scripts) pass, which is
        why this check is a second layer and not the only one.
-    3. **Double-submit token.** `GET /login` sets a fresh random value both in the `csrf_token` field of the
-       form and in a cookie that is `HttpOnly` and `SameSite=Strict`. The login must carry the same value in
-       both. Another site can neither read the field nor set the cookie, and the check needs no server
-       state, so a page served by one node and a login sent to another agree.
+    3. **Double-submit token.** `GET /csrf` answers a fresh random value as `csrf_token` and sets it in a cookie
+       that is `HttpOnly` and `SameSite=Strict`. The login must carry the same value in both. Another site can
+       neither read the answer nor set the cookie, and the check needs no server state, so a value from one node and a login sent to another agree.
 
   Scripts and API clients do not use this route: `POST /token` takes the same credentials and returns a
   Bearer token, and sets no cookie, so forging it from another site gains the attacker nothing it can read.
@@ -37,7 +36,7 @@ defmodule Malachi.HTTP.LoginGuard do
   @typedoc "Why a login request was refused before its credentials were looked at."
   @type refusal :: :unsupported_media_type | :csrf_rejected
 
-  @doc "The name of the form field that carries the token."
+  @doc "The name of the body's field that carries the token."
   @spec field() :: String.t()
   def field, do: @field
 

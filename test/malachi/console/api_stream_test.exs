@@ -55,8 +55,8 @@ defmodule Malachi.Console.ApiStreamTest do
   end
 
   # Opens the stream and answers the status line, the headers and a reader of what follows.
-  defp open(token, headers \\ []) do
-    {:ok, socket} = HttpClient.connect(Endpoint.port())
+  defp open(token, headers \\ [], port \\ Endpoint.port()) do
+    {:ok, socket} = HttpClient.connect(port)
     auth = if token, do: [{"Authorization", "Bearer #{token}"}], else: []
     :ok = HttpClient.send_raw(socket, HttpClient.encode("GET", "/api/v1/stream", auth ++ headers))
     {head, rest} = read_head(socket, "")
@@ -313,6 +313,21 @@ defmodule Malachi.Console.ApiStreamTest do
       :gen_tcp.close(socket)
     end
 
+    test "an open stream counts as a stream, and no longer as a connection of its address", ctx do
+      connections = fn -> Slots.in_use(:connections) |> Map.values() |> Enum.sum() end
+      before = connections.()
+      {:ok, idle} = HttpClient.connect(Endpoint.port())
+      wait_until(fn -> connections.() == before + 1 end)
+
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      assert map_size(Slots.in_use(:streams)) == 1
+      assert connections.() == before + 1
+
+      :gen_tcp.close(stream.socket)
+      :gen_tcp.close(idle)
+    end
+
     test "a client that leaves a quiet stream frees its slot at once, not at the next write", ctx do
       Application.put_env(:malachi, :console_stream, hub: ctx.hub, heartbeat_ms: 60_000)
       stream = open(ctx.token)
@@ -398,6 +413,24 @@ defmodule Malachi.Console.ApiStreamTest do
         {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, Slots)
       end
     end
+  end
+
+  test "an endpoint that stops ends its streams at once, each to its end", ctx do
+    Application.put_env(:malachi, :console_stream, hub: ctx.hub, heartbeat_ms: 60_000)
+    name = :"stream_stop_#{System.unique_integer([:positive])}"
+    start_supervised!({Endpoint, {0, name: name}}, id: name)
+
+    streams =
+      for _tab <- 1..4 do
+        {_retry, stream} = ctx.token |> open([], Endpoint.port(name)) |> next_block()
+        {_snapshot, stream} = next_block(stream)
+        stream
+      end
+
+    {stopped_us, :ok} = :timer.tc(fn -> stop_supervised(name) end)
+    # one connection killed at the shutdown timeout would take 2 s by itself
+    assert stopped_us < 1_500_000
+    for stream <- streams, do: assert({:ok, "0\r\n\r\n"} = :gen_tcp.recv(stream.socket, 0, 1_000))
   end
 
   test "a closed stream leaves the hub", ctx do

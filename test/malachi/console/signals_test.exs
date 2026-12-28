@@ -5,7 +5,6 @@ defmodule Malachi.Console.SignalsTest do
 
   @growth %{
     orphaned_fences: 0,
-    fences_reconciled: 0,
     scrub_verified: 5,
     scrub_unrepairable: 0,
     storage_failures: 0,
@@ -26,7 +25,7 @@ defmodule Malachi.Console.SignalsTest do
     retention_interval_ms: 60_000
   }
 
-  @cluster %{under_replicated: [], domain_violations: %{}}
+  @cluster %{under_replicated: [], domain_violations: %{}, metadata_complete?: true, sharded?: false}
   @unmeasured ["vnode_without_coordinators", "split_behind"]
   @segment {{"orders", 2}, 7}
   @named %{"topic" => "orders", "range" => 2, "segment" => 7}
@@ -118,10 +117,32 @@ defmodule Malachi.Console.SignalsTest do
     assert %{"state" => "not_measured"} = signals([@healthy, grew(scrub_verified: 0)])["scrub_unrepairable"]
   end
 
-  test "a fence reconciled by another node no longer counts" do
-    reports = [grew(orphaned_fences: 2), grew(fences_reconciled: 2)]
-    assert %{"state" => "ok"} = signals(reports)["orphaned_fence"]
-    assert %{"state" => "firing", "count" => 1} = signals([hd(reports), grew(fences_reconciled: 1)])["orphaned_fence"]
+  test "a fence reconciled in the same window does not hide the ones left behind in it" do
+    reports = [grew(orphaned_fences: 1), Map.update!(@healthy, :growth, &Map.put(&1, :fences_reconciled, 1))]
+    assert %{"state" => "firing", "count" => 1} = signals(reports)["orphaned_fence"]
+  end
+
+  test "on a sharded control plane one vnode's healer or sweep does not speak for the others" do
+    sharded = %{sharded?: true}
+    silent = report(blocked: nil)
+
+    for key <- ["range_blocked", "retention_not_running"],
+        do: assert(%{"state" => "not_measured"} = signals([silent, @healthy], false, sharded)[key], key)
+
+    # what one of them found still fires, and so does a sweep that ran for no vnode at all
+    assert %{"state" => "firing"} = signals([silent, report(blocked: [@segment])], false, sharded)["range_blocked"]
+    assert %{"state" => "firing"} = signals([grew(retention_sweeps: 0)], false, sharded)["retention_not_running"]
+  end
+
+  test "with a vnode of the metadata never read, nothing found is not measured, and what was found fires" do
+    for {key, field, found} <- [
+          {"segment_under_replicated", :under_replicated, [@segment]},
+          {"single_failure_domain", :domain_violations, %{"orders" => 1}}
+        ] do
+      assert %{"state" => "not_measured"} = signals([@healthy], false, %{metadata_complete?: false})[key]
+      incomplete = %{field => found, metadata_complete?: false}
+      assert %{"state" => "firing"} = signals([@healthy], false, incomplete)[key]
+    end
   end
 
   test "the retention sweep fires only when it ran nowhere over two of its intervals" do

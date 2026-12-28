@@ -196,7 +196,6 @@ defmodule Malachi.Console.Reads do
   defp signal_counters do
     %{
       orphaned_fences: [[:operations, :orphaned_fences]],
-      fences_reconciled: [[:operations, :fences_reconciled]],
       scrub_verified: [[:operations, :scrub_segments_verified]],
       scrub_unrepairable: [[:operations, :scrub_segments_unrepairable]],
       storage_failures: [

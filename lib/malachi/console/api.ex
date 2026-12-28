@@ -596,7 +596,13 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["signals"], _subject) do
     fanout = Fanout.call(:signals, [], fanout_opts())
-    cluster = %{under_replicated: under_replicated(fanout), domain_violations: violations_or_unknown()}
+
+    cluster = %{
+      under_replicated: under_replicated(fanout),
+      domain_violations: violations_or_unknown(),
+      metadata_complete?: current(Samples.ready()) == true,
+      sharded?: ClusterView.control_plane(ClusterView.gather_ring()) != "unsharded"
+    }
 
     body = %{
       "signals" => Signals.classify(fanout.answers, Fanout.partial?(fanout), cluster),
@@ -782,7 +788,8 @@ defmodule Malachi.Console.Api do
     end
 
     case Samples.group_standing(group, topic, positions, read) do
-      {:ok, %{value: standing, stale: false}} -> standing
+      # a read another request started, and this one joined, may be of earlier positions
+      {:ok, %{value: %{positions: ^positions} = standing, stale: false}} -> standing
       _not_measured_now -> measure_standing(found, metadata, false)
     end
   end

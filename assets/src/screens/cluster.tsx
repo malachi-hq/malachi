@@ -248,12 +248,12 @@ function Compatibility() {
 const vnodeColumns = ({ t }: Translator): Column<Vnode>[] => [
   { id: "vnode", header: t("ring.vnode"), value: ({ vnode }) => vnode, mono: true },
   { id: "token", header: t("ring.token"), value: ({ token }) => token, numeric: true },
-  { id: "nodes", header: t("cluster.nodes"), value: ({ seed_nodes }) => seed_nodes.join(" "), mono: true },
+  { id: "nodes", header: t("ring.formed_on"), value: ({ seed_nodes }) => seed_nodes.join(" "), mono: true },
   {
     id: "state",
     header: t("common.state"),
-    value: ({ formed }) => (formed ? "formed" : "forming"),
-    cell: ({ formed }) => <StateBadge words={[formed ? "formed" : "forming"]} />,
+    value: ({ formed }) => (formed ? "formed" : "unconfirmed"),
+    cell: ({ formed }) => <StateBadge words={[formed ? "formed" : "unconfirmed"]} />,
     facet: true,
   },
 ];

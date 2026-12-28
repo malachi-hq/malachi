@@ -22,7 +22,10 @@ defmodule Malachi.Console.Users do
   """
 
   alias Malachi.Auth
+  alias Malachi.Auth.AclRegistry
+  alias Malachi.Auth.AclStore
   alias Malachi.Auth.ConsoleRole
+  alias Malachi.Auth.UserStore
   alias Malachi.Console.Access
   alias Malachi.Console.RequestBody
   alias Malachi.Console.RequestGuard
@@ -103,28 +106,38 @@ defmodule Malachi.Console.Users do
   defp done(:ok, status), do: {:ok, status, %{"s" => "ok"}}
   defp done({:error, reason}, _status), do: {:error, reason}
 
-  @doc "Every user with its wire permissions and console role, never a password hash."
+  @doc """
+  Every user with its wire permissions and console role, never a password hash. `:users_unavailable` when the accounts
+  could not be read, rather than an empty list.
+  """
   @spec list() :: result()
   def list do
-    users =
-      for %{username: username, permissions: permissions, role: role} <- Auth.list_users() do
-        %{
-          "username" => Text.printable(username),
-          "permissions" => Enum.map(permissions, &to_string/1),
-          "role" => role && to_string(role)
-        }
-      end
-
-    {:ok, 200, %{"s" => "ok", "users" => users}}
+    case UserStore.fetch_users() do
+      {:ok, users} -> {:ok, 200, %{"s" => "ok", "users" => Enum.map(users, &render_user/1)}}
+      {:error, _reason} -> {:error, :users_unavailable}
+    end
   end
 
-  @doc "The grants `username` holds."
+  defp render_user(%{username: username, permissions: permissions, role: role}) do
+    %{
+      "username" => Text.printable(username),
+      "permissions" => Enum.map(permissions, &to_string/1),
+      "role" => role && to_string(role)
+    }
+  end
+
+  @doc "The grants `username` holds, or `:users_unavailable` when they could not be read."
   @spec list_acls(String.t()) :: result()
   def list_acls(username) do
-    acls =
-      for %{operation: operation, resource: resource} <- Auth.list_acls(username),
-          do: %{"operation" => to_string(operation), "resource" => Text.printable(resource)}
-
-    {:ok, 200, %{"s" => "ok", "acls" => acls}}
+    case AclStore.fetch_grants(username) do
+      {:ok, grants} -> {:ok, 200, %{"s" => "ok", "acls" => Enum.map(grants, &render_grant/1)}}
+      {:error, _reason} -> {:error, :users_unavailable}
+    end
   end
+
+  defp render_grant({operation, resource}),
+    do: %{
+      "operation" => to_string(operation),
+      "resource" => resource |> AclRegistry.render_resource() |> Text.printable()
+    }
 end

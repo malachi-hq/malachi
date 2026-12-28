@@ -608,16 +608,20 @@ itself loads, which holds no data. Set `MALACHI_DASHBOARD_AUTH_ENABLED=false` on
 You **MUST** configure credentials when deploying to production:
 
 ```bash
-# Option 1: Use existing admin user credentials
 docker run \
   -e MALACHI_DEFAULT_USERS="admin:your_strong_password:admin" \
   hectorcardoso/malachi:latest
+```
 
-# Option 2: Separate console credentials (recommended)
-docker run \
-  -e MALACHI_DASHBOARD_USER="dashboard_admin" \
-  -e MALACHI_DASHBOARD_PASS="dashboard_secure_pass_123" \
-  hectorcardoso/malachi:latest
+That account is an administrator of the console and of the wire protocol alike. For whoever only looks at the
+cluster, create an account with a console role and no wire permission, with the administrator's token
+([below](#api-access-with-bearer-token)):
+
+```bash
+curl -X POST http://localhost:4041/users \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"username": "operator", "password": "another_strong_password", "permissions": [], "role": "viewer"}'
 ```
 
 ### Accessing the Console
@@ -704,7 +708,10 @@ Access is by **console role** (`viewer` reads, `editor` adds storage policy chan
 and ACLs), independent of the wire permissions: `produce` and `consume` grant none, and the wire `admin` is
 a console `admin`. See [console roles](docs/guides/authentication.md#console-roles).
 
-- **`/api/v1`**, **`/metrics`**, **`/topic`** and **`/rate_limits`**: `viewer` to read
+- **`/api/v1`**, **`/metrics`**, **`/topic`** and **`/rate_limits`**: `viewer` to read, except
+  - **the records** of a topic (`/api/v1/records`, `/api/v1/topics/:topic/records/:cursor`): `editor`, with the topic's
+    consume permission
+  - **sessions, accounts, lockouts and blocked ranges**: `admin`
 - **Storage policy writes**: `editor`
 - **Users and ACLs**: `admin`
 - **`/csrf`**, **`/login`**, **`/token`**, **`/logout`**, **`/health`**, **`/ready`** and the console's pages: public

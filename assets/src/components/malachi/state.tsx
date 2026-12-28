@@ -62,7 +62,7 @@ const synonyms: Record<string, State> = {
   current: "active",
   stuck: "damaged",
   formed: "active",
-  forming: "behind",
+  unconfirmed: "unknown",
   info: "sealed",
   warning: "fenced",
   error: "damaged",

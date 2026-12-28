@@ -65,6 +65,7 @@ assets/dist/
 assets/coverage/
 assets/playwright-report/
 assets/test-results/
+assets/.vitest/
 scripts/package-lock.json
 
 # Release artifacts (keep rel/ for vm.args.eex template, built releases go in /_build/)

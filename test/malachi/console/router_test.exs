@@ -168,8 +168,23 @@ defmodule Malachi.Console.RouterTest do
       end
     end
 
+    test "the page of an object is the index whatever the object is called", ctx do
+      screens = "assets/src/paths.json" |> File.read!() |> JSON.decode!() |> Map.values()
+      pages = for screen <- screens, screen =~ ":", do: String.split(screen, "/", trim: true)
+      assert length(pages) == 3
+
+      for page <- pages, name <- ["events.json", ".internal", "team%2Forders", "a%5Cb", "caf%C3%A9.csv"] do
+        path = "/" <> Enum.map_join(page, "/", &if(String.starts_with?(&1, ":"), do: name, else: &1))
+        conn = call(ctx.opts, path)
+        assert {conn.status, conn.resp_body} == {200, ConsoleFixture.index_body()}, path
+      end
+
+      for path <- ["/topics/%2e%2e", "/consumers/%2e", "/records/orders/%2e%2e"],
+          do: assert(call(ctx.opts, path).status == 400, path)
+    end
+
     test "a missing file with an extension is 404, not the index", ctx do
-      for path <- ["/missing.png", "/topics/x.json", "/assets/missing.js", "/assets/chunk", "/assets/%zz"] do
+      for path <- ["/missing.png", "/topics/orders/x.json", "/assets/missing.js", "/assets/chunk", "/assets/%zz"] do
         conn = call(ctx.opts, path)
         assert conn.status == 404, path
         assert get_resp_header(conn, "cache-control") == ["no-store"], path

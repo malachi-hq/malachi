@@ -73,11 +73,12 @@ describe("a search", () => {
   const query: ScanQuery = { topic: "orders", seek: "earliest", key: "k", limit: 3 };
   let requests: { url: URL; lastEventId: string | null }[];
   // Each request takes the next answer; `null` keeps the connection open, anything else closes after its events.
-  const answer = (...answers: { events: Parameters<typeof eventText>[0]; open?: boolean }[]) =>
+  const answer = (...answers: { events: Parameters<typeof eventText>[0]; open?: boolean; status?: number }[]) =>
     streams("/api/v1/records", (request) => {
       requests.push({ url: new URL(request.url), lastEventId: request.headers.get("last-event-id") });
       const next = answers.shift();
       if (!next) throw new TypeError("no more answers");
+      if (next.status) return new Response(null, { status: next.status });
       return streamOf(eventText(next.events), request, !next.open);
     });
   const cursors = (scan: ReturnType<typeof createScan>) => scan.store.get().rows.map(({ id }) => id);
@@ -156,6 +157,24 @@ describe("a search", () => {
     expect(requests.map(({ lastEventId }) => lastEventId)).toEqual([null, "a.2", "b.1"]);
     expect(cursors(scan)).toEqual(["1", "2"]);
     expect(scan.store.get().error).toBeInstanceOf(Error);
+  });
+
+  test("a full page whose ending was lost is done, and the next one starts where it stopped", async () => {
+    answer(
+      { events: [data("a.0", "1", "2", "3")] },
+      { events: [], status: 204 },
+      { events: [data("b.2", "4"), done("exhausted")] },
+    );
+    const scan = createScan();
+    scan.start(query);
+    await status(scan, "done");
+    expect(scan.store.get()).toMatchObject({ reason: "limit", matching: 3, error: null });
+    expect(requests.map(({ lastEventId }) => lastEventId)).toEqual([null, "a.0"]);
+    scan.proceed();
+    await vi.waitFor(() => expect(scan.store.get().reason).toBe("exhausted"));
+    expect(cursors(scan)).toEqual(["4"]);
+    expect(requests[2]?.url.searchParams.get("next")).toBe("a");
+    expect(requests[2]?.lastEventId).toBeNull();
   });
 
   test("stopped while it waits to connect again, it does not", async () => {

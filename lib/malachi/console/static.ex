@@ -18,7 +18,11 @@ defmodule Malachi.Console.Static do
     * 304 with those same headers and no body when `If-None-Match` matches, compared weakly as RFC 9110
       section 13.1.2 requires: a list, `*`, and `W/` validators all count.
 
-  A miss outside `assets/` whose last segment names no known file type (no extension, or one the MIME
+  The page of one object (`/topics/:topic`, `/consumers/:group`, `/records/:topic/:cursor`) is `index.html` whatever
+  the object is called: a topic may be named `events.json` or `.internal`, and a name is not a path, so what it holds
+  is neither looked up nor refused, but for an empty or dot segment.
+
+  Any other miss outside `assets/` whose last segment names no known file type (no extension, or one the MIME
   table does not know, as in a topic named `orders.v1`) and in which no segment starts with a dot is a
   route of the single page application, answered with `index.html` under the same rules. Any other
   miss is 404: a missing script must not come back as HTML with a 200, which a browser would try to
@@ -45,11 +49,23 @@ defmodule Malachi.Console.Static do
 
   @impl true
   def call(conn, manifest) do
-    case decoded_segments(conn.path_info) do
-      {:ok, segments} -> serve(conn, manifest, segments)
-      :error -> plain(conn, :bad_request)
+    # URI.decode/1 leaves a malformed escape such as "%zz" as it is; no manifest key holds one, so such a path is
+    # simply not found.
+    segments = Enum.map(conn.path_info, &URI.decode/1)
+
+    cond do
+      Enum.any?(segments, &(&1 in ["", ".", ".."])) -> plain(conn, :bad_request)
+      object_page?(segments) -> respond(conn, manifest.index)
+      Enum.any?(segments, &String.contains?(&1, ["/", "\\", <<0>>])) -> plain(conn, :bad_request)
+      true -> serve(conn, manifest, segments)
     end
   end
+
+  # The console's pages that carry a name of the operator's in their address (`assets/src/paths.json`).
+  defp object_page?(["topics", _topic]), do: true
+  defp object_page?(["consumers", _group]), do: true
+  defp object_page?(["records", _topic, _cursor]), do: true
+  defp object_page?(_segments), do: false
 
   defp serve(conn, %{files: files, index: index}, segments) do
     case Map.fetch(files, Enum.join(segments, "/")) do
@@ -63,20 +79,9 @@ defmodule Malachi.Console.Static do
     end
   end
 
-  defp decoded_segments(path_info) do
-    segments = Enum.map(path_info, &URI.decode/1)
-    # URI.decode/1 leaves a malformed escape such as "%zz" as it is; no manifest key holds one, so
-    # such a path is simply not found.
-    if Enum.any?(segments, &invalid_segment?/1), do: :error, else: {:ok, segments}
-  end
-
-  defp invalid_segment?(segment) when segment in ["", ".", ".."], do: true
-  defp invalid_segment?(segment), do: String.contains?(segment, ["/", "\\", <<0>>])
-
   # "/" (no segments) is the application's root, and so is any path outside assets/ whose last segment
-  # does not name a known file type. Known means the MIME table has the extension: a route such as
-  # /topics/orders.v1 carries a topic name with a dot in it and is still a route, while /logo.png is a
-  # missing file. A segment starting with a dot is never a route: it names a hidden file.
+  # does not name a known file type. Known means the MIME table has the extension: /logo.png is a missing
+  # file. A segment starting with a dot is never a route: it names a hidden file.
   defp spa_route?([]), do: true
   defp spa_route?(["assets" | _]), do: false
 

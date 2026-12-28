@@ -62,6 +62,18 @@ test("a stream that ends is taken up again from the last event, and a gap is kep
   expect(resumed).toEqual([null, "e.7"]);
 });
 
+test("a stream lost between a gap and its snapshot asks again from before the gap", async () => {
+  const gap = { type: "gap", from: "e.7", to: "f.1", dropped: null, reason: "unknown" };
+  const { resumed } = serve(
+    { events: event("e.7", "snapshot", snapshot), close: true },
+    { events: event("f.1", "gap", gap), close: true },
+    { events: event("f.1", "gap", gap) + event("f.1", "snapshot", { ...snapshot, topics: [topic("z")] }) },
+  );
+  stop = followLive();
+  await vi.waitFor(() => expect(names()).toEqual(["z"]));
+  expect(resumed).toEqual([null, "e.7", "e.7"]);
+});
+
 test("a hidden page holds no connection, and takes the view up again when seen", async () => {
   const { resumed, closed } = serve({ events: event("e.1", "snapshot", snapshot) }, { events: "" });
   stop = followLive();

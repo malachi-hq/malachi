@@ -9861,7 +9861,7 @@
               "ok",
               "not_measured"
             ],
-            "description": "`not_measured` is never `ok`: nobody looked, or somebody did not answer."
+            "description": "`not_measured` is never `ok`: nobody looked, somebody did not answer, or what answered cannot speak for every vnode."
           },
           "count": {
             "type": "integer",

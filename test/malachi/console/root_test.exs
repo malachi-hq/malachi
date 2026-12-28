@@ -15,7 +15,10 @@ defmodule Malachi.Console.RootTest do
   alias Malachi.Console.Probes
   alias Malachi.Console.Root
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Users
+  alias Malachi.HTTP.Problem
   alias Malachi.HTTP.SessionCookie
+  alias Malachi.Metrics
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.HttpClient
 
@@ -41,6 +44,7 @@ defmodule Malachi.Console.RootTest do
   end
 
   defp call(method, path, token \\ nil, opts \\ []), do: AccessHelper.call(method, path, token, opts)
+  defp audited_failures, do: Metrics.get_system_metrics().security.audit_events.dashboard_auth_failure
   defp header(response, name), do: AccessHelper.header(response, name)
 
   # The form's token and the cookie that goes with it, as a browser holds them.
@@ -125,10 +129,16 @@ defmodule Malachi.Console.RootTest do
     end
 
     test "credentials that are not text, a body that is not an object and a body too large are refused" do
-      for {username, password} <- [{1, "p"}, {"u", ["p"]}] do
+      before = audited_failures()
+      malformed = [{1, "p"}, {"u", ["p"]}, {%{"a" => 1}, "p"}, {[%{}], "p"}, {[-1], "p"}, {nil, "p"}]
+
+      for {username, password} <- malformed do
         response = call("POST", "/token", nil, body: %{username: username, password: password})
         assert %{status: 401, json: %{"type" => "errors.auth.invalid_credentials"}} = response
       end
+
+      # each one is audited as the failed login it is
+      assert audited_failures() - before == length(malformed)
 
       for body <- [%{username: "u"}, [1]] do
         assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} =
@@ -318,6 +328,22 @@ defmodule Malachi.Console.RootTest do
 
       assert %{status: 200} = call("DELETE", path, admin, headers: [{"Content-Type", "application/json"}])
       assert {:error, :user_not_found} = UserStore.get_user(name)
+    end
+
+    test "accounts and grants that cannot be read are a 503, never an empty list" do
+      for {store, read} <- [
+            {Malachi.LogUsers, fn -> Users.list() end},
+            {Malachi.LogAcls, fn -> Users.list_acls("root_admin") end}
+          ] do
+        :ok = :sys.suspend({store, node()})
+
+        try do
+          assert {:error, reason} = read.()
+          assert {503, "errors.http.unavailable", %{}} = Problem.from_error(reason)
+        after
+          :sys.resume({store, node()})
+        end
+      end
     end
 
     test "a user stored under a name that is not text can still be deleted by it", %{admin: admin} do

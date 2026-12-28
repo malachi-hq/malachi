@@ -892,7 +892,7 @@ permanently and meaninglessly here.
 |---|---|---|
 | Range blocked, no replica set majority | Error | `malachi_blocked_ranges`, `GET /api/v1/ranges/blocked` |
 | Segment under replicated | Error | `Placement.under_replicated/3` |
-| Orphaned fence, seal did not land | Error | `malachi_cluster_orphaned_fences_total` versus `fences_reconciled` |
+| Orphaned fence, seal did not land | Error | `malachi_cluster_orphaned_fences_total` growing in the last five minutes, reconciled since or not |
 | Copy damaged, rot or torn tail on a sealed segment | Error | `malachi_storage_integrity_failures_total{reason}` |
 | Scrub found something unrepairable | Error | `malachi_storage_scrub_segments_total{result="unrepairable"}` |
 | Storage failure | Error | `malachi_storage_failures_total{reason}` |
@@ -904,6 +904,11 @@ permanently and meaninglessly here.
 | Vnode without coordinators | Warning | #217 |
 | Unexpected messages rising | Info | `malachi_unexpected_messages_total{server,kind}` |
 | Split not keeping up | Info | GAP, needs the per range load signal |
+
+On a sharded control plane the leader of each vnode heals and sweeps for its own vnode, and no report says which
+vnodes it covers. So a blocked range fires, and so does a sweep that ran nowhere, but neither signal is `ok` there:
+it is `not_measured` until each vnode reports for itself. The two signals read from the answering node's metadata
+(under replicated, one failure domain) are `ok` only once that node has read every vnode at least once.
 
 Two rules from Kpow's Signals screen carry over. Each issue row's **first column is Actions**, a short
 list of next best investigative steps specific to that check and that resource, so the row says what
@@ -1040,8 +1045,10 @@ open the children. Merge is mirrored. This is VS Code's `closeOnFileDelete: fals
 to an object that genuinely ceased to be writable.
 
 Silently re-anchoring a cached cursor after a split would show an operator the wrong records during
-an incident, which is the worst possible moment. A child restarts at zero, so a cursor from the
-parent is not merely stale, it is meaningless.
+an incident, which is the worst possible moment. After a split the children take the parent's cursor and it
+names the same record there (section 3.4), but only in the child whose keys hold it, which is for the operator to
+choose; after a merge the merged range refuses it. An offset is another matter: a child restarts at zero, so an
+offset of the parent means nothing in it.
 
 The tree is keyed by range id and expansion state is an id set, so a split or merge storm cannot
 destroy expansion and scroll position. Auto reveal is defeatable, for the same reason VS Code makes
@@ -1344,7 +1351,7 @@ Two more members recur, and the client renders both (#230):
 | 12 | `GET /api/v1/i18n?locale=` | 12.2 | |
 | 13 | Per range load signal | 6.4's heatmap | #29. The hardest one: the measurement does not exist |
 | 14 | `GET /api/v1/producers` | 6.8.1 | The open producer streams. **Delivered (#275)**, across the cluster since #230 |
-| 15 | `GET /api/v1/signals` | 6.9 | **Delivered**: every check, `firing`, `ok` or `not_measured`. Vnodes without coordinators and a split behind the load are never measured yet |
+| 15 | `GET /api/v1/signals` | 6.9 | **Delivered**: every check, `firing`, `ok` or `not_measured`. Vnodes without coordinators and a split behind the load are never measured yet, nor is the absence of blocked ranges or of a stopped sweep on a sharded control plane |
 | 16 | `GET /api/v1/users` | 6.10 | **Delivered**, with every ACL grant, at `admin` |
 | 17 | `GET /api/v1/policies`, `GET /api/v1/topics/:t/policy` | 6.3 | **Delivered**: the policies, and what one topic resolves to field by field |
 

@@ -65,7 +65,8 @@ export function useRead<P extends ReadPath>(
   { every, once = false, enabled = true, ...options }: Options<P> & { once?: boolean } = {},
 ): UseQueryResult<Reads[P]["answer"]> {
   return useQuery({
-    queryKey: [path, options],
+    // apart from the listing of the same path, whose pages are cached in another shape
+    queryKey: ["read", path, options],
     queryFn: ({ signal }) => read(path, options, signal),
     enabled,
     ...(every ? { refetchInterval: every } : {}),
@@ -101,7 +102,7 @@ export function useListing<P extends PagedPath, K extends RowsKey<P>>(
   { every, enabled = true, ...options }: Options<P> = {},
 ): ListingQuery<RowOf<P, K>> {
   const query = useInfiniteQuery({
-    queryKey: [path, options],
+    queryKey: ["listing", path, options],
     queryFn: async ({ pageParam, signal }) => {
       const paged = { ...options, query: { ...options.query, page_token: pageParam } } as ReadOptions<P>;
       return (await read(path, paged, signal)) as Page<P>;

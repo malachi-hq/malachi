@@ -4,7 +4,7 @@ defmodule Malachi.Console.Stream do
   `Malachi.Console.StreamHub`, discriminated by `event:` (section 10.5 of
   `docs/design/operator-interfaces.md`).
 
-  What the wire carries, against what today's dashboard stream does not:
+  What the wire carries, against a plain repetition of the whole overview:
 
     * an `id:` on every event, which a client sends back as `Last-Event-ID` to resume (the hub describes
       how a resume either replays what it missed or says it cannot);
@@ -12,6 +12,8 @@ defmodule Malachi.Console.Stream do
     * a `:` comment every heartbeat interval while nothing else is sent, so a proxy's idle timeout never
       closes a quiet stream;
     * deltas rather than a whole snapshot every second.
+
+  A node that is stopping ends its streams at once, and their clients come back to it, or to another node, on their own.
 
   A refusal before the stream opens keeps its status (401, 403, 429 as `application/problem+json`, from
   `Malachi.Console.Api`), because the client reads the stream through `fetch` and can re-authenticate on
@@ -163,6 +165,12 @@ defmodule Malachi.Console.Stream do
         {:tcp_error, client, reason} when client == state.client ->
           {:error, reason}
 
+        # The endpoint is stopping: end the response now, or the node would wait for this stream. The message goes back
+        # for the connection itself, which stops on it.
+        {:EXIT, _supervisor, :shutdown} = stop ->
+          send(self(), stop)
+          :stopping
+
         # A stream takes nothing from its client. Not asking for more leaves the rest unread in the socket.
         {:tcp, client, _data} when client == state.client ->
           {:ok, conn, state.last}
@@ -174,6 +182,7 @@ defmodule Malachi.Console.Stream do
     case written do
       {:ok, conn, last} -> loop(conn, %{state | last: last})
       {:ok, conn, last, monitor} -> loop(conn, %{state | last: last, monitor: monitor})
+      :stopping -> end_stream(conn, state)
       {:error, _closed} -> halt(conn)
     end
   end

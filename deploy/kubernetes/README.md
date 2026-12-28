@@ -94,7 +94,10 @@ kubectl get pods -l app=malachi
 
 # the cluster's metrics, including the failure-domain gauge
 kubectl port-forward svc/malachi-console 4041:4041
-curl -H 'Accept: text/plain' -u app:<app-pass> localhost:4041/metrics | grep malachi_domain_violations
+# with an account that has a console role: the admin here, a viewer for a scraper
+TOKEN=$(curl -s -H 'Content-Type: application/json' -d '{"username":"admin","password":"<admin-pass>"}' \
+  localhost:4041/token | jq -r .token)
+curl -s -H 'Accept: text/plain' -H "Authorization: Bearer $TOKEN" localhost:4041/metrics | grep malachi_domain_violations
 
 # the console: http://localhost:4041, on the pod the port-forward picked
 

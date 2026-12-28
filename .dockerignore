@@ -2,4 +2,5 @@
 assets/node_modules
 assets/dist
 assets/coverage
+assets/.vitest
 priv/static/console/*

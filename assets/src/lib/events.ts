@@ -4,7 +4,10 @@ import { parseJson } from "./json";
 
 export type ServerEvent = { event: string; id: string | undefined; data: unknown };
 
-/** Reads one event stream to its end, calling `onEvent` for each event and `onBytes` for any sign of life. */
+/**
+ * Reads one event stream to its end, calling `onEvent` for each event and `onBytes` for any sign of life. False when
+ * the server says there is nothing after the last event.
+ */
 export async function readEvents(
   url: string,
   options: {
@@ -15,13 +18,12 @@ export async function readEvents(
     onBytes?: () => void;
     onRetry?: (ms: number) => void;
   },
-): Promise<void> {
+): Promise<boolean> {
   const headers: Record<string, string> = { accept: "text/event-stream" };
   if (options.lastEventId) headers["last-event-id"] = options.lastEventId;
   const response = await request(url, { signal: options.signal, headers });
   options.onOpen?.();
-  // 204: there is nothing after the last event
-  if (!response.body) return;
+  if (response.status === 204 || !response.body) return false;
 
   const parser = createParser({
     onEvent: ({ event, id, data }) => options.onEvent({ event: event ?? "message", id, data: parseJson(data) }),
@@ -30,7 +32,7 @@ export async function readEvents(
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) return;
+    if (done) return true;
     options.onBytes?.();
     parser.feed(value);
   }

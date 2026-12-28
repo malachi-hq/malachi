@@ -113,8 +113,10 @@ defmodule Malachi.Console.Login do
   defp check_token(headers, body, :browser), do: LoginGuard.check_token(headers, body, SessionCookie.secure?())
   defp check_token(_headers, _body, :token), do: :ok
 
-  # Whatever they are: credentials that are not text are wrong ones, answered like any other.
-  defp credentials(%{"username" => username, "password" => password}), do: {:ok, username, password}
+  # Credentials that are not text are wrong ones, answered and audited like any other. No account has an empty name, and
+  # what was sent in place of a name is not text to log.
+  defp credentials(%{"username" => username, "password" => password}),
+    do: {:ok, if(is_binary(username), do: username, else: ""), password}
 
   defp credentials(_body), do: {:error, :invalid_request}
 

@@ -26,6 +26,15 @@ defmodule Malachi.Console.Signals do
   A scrub that found nothing unrepairable is `ok` only when segments were verified in the same window, since
   that counter also reads zero when nothing is looking. The retention sweep is only judged when the window
   covers two of its intervals.
+
+  ## What one report cannot say for the cluster
+
+  On a sharded control plane each vnode's leader heals and sweeps for its own vnode, and a report does not say which
+  vnodes it speaks for. A blocked range or a sweep that ran nowhere still fires, but nothing found is `not_measured`
+  there: the vnode with no leader is the one nobody would hear from.
+
+  What is read from this node's metadata is `ok` only once every vnode has been read at least once. A vnode that
+  stopped answering after that is judged by the last copy read of it, against the nodes alive now.
   """
 
   @max_resources 20
@@ -43,10 +52,15 @@ defmodule Malachi.Console.Signals do
           retention_interval_ms: pos_integer()
         }
 
-  @typedoc "What the answering node read: segments under replicated, and topics with too few failure domains."
+  @typedoc """
+  What the answering node read: segments under replicated, topics with too few failure domains, whether its metadata
+  has every vnode, and whether the control plane is sharded (true as well when that is not known).
+  """
   @type cluster :: %{
           under_replicated: [term()] | :unknown,
-          domain_violations: %{String.t() => pos_integer()} | :off | :unknown
+          domain_violations: %{String.t() => pos_integer()} | :off | :unknown,
+          metadata_complete?: boolean(),
+          sharded?: boolean()
         }
 
   # In the order they are listed: the severe first. `actions` name the next steps a client words and links.
@@ -95,20 +109,20 @@ defmodule Malachi.Console.Signals do
 
   # Only the nodes that heal a vnode report, so one with nothing to say is ordinary and none at all means that
   # nobody looked.
-  defp check("range_blocked", reports, partial?, _cluster) do
+  defp check("range_blocked", reports, partial?, %{sharded?: sharded?}) do
     measured = for {_node, %{blocked: blocked}} <- reports, blocked != nil, do: blocked
 
     measured
     |> Enum.concat()
     |> Enum.uniq()
     |> Enum.map(&segment/1)
-    |> verdict(partial? or measured == [])
+    |> verdict(partial? or sharded? or measured == [])
   end
 
   defp check("segment_under_replicated", _reports, _partial?, %{under_replicated: :unknown}), do: not_measured()
 
-  defp check("segment_under_replicated", _reports, _partial?, %{under_replicated: segments}),
-    do: segments |> Enum.map(&segment/1) |> verdict(false)
+  defp check("segment_under_replicated", _reports, _partial?, %{under_replicated: segments} = cluster),
+    do: segments |> Enum.map(&segment/1) |> verdict(not cluster.metadata_complete?)
 
   defp check("copy_damaged", reports, partial?, _cluster), do: copies(reports, :damaged, partial?)
 
@@ -123,9 +137,9 @@ defmodule Malachi.Console.Signals do
        when violations in [:off, :unknown],
        do: not_measured()
 
-  defp check("single_failure_domain", _reports, _partial?, %{domain_violations: violations}) do
+  defp check("single_failure_domain", _reports, _partial?, %{domain_violations: violations} = cluster) do
     resources = for {topic, count} <- Enum.sort(violations), do: %{"topic" => topic, "count" => count}
-    verdict(resources, false)
+    verdict(resources, not cluster.metadata_complete?)
   end
 
   defp check("machine_version_stuck", reports, partial?, _cluster) do
@@ -153,13 +167,9 @@ defmodule Malachi.Console.Signals do
 
   # ---- counters over the window ---------------------------------------------------------------------------
 
-  # A fence left behind by one node may be reconciled by another, so both counters are the cluster's.
-  defp check("orphaned_fence", reports, partial?, _cluster) do
-    {orphaned, unknown?} = total(reports, :orphaned_fences)
-    {reconciled, _same} = total(reports, :fences_reconciled)
-    count = max(orphaned - reconciled, 0)
-    grown(count, by_node(reports, [:orphaned_fences]), partial? or unknown?)
-  end
+  # Every fence left behind in the window, reconciled since or not: the reconciliations say nothing of which fence they
+  # settled, so taking them off could hide a new one behind the repair of an old one.
+  defp check("orphaned_fence", reports, partial?, _cluster), do: grew(reports, [:orphaned_fences], partial?)
 
   defp check("scrub_unrepairable", reports, partial?, _cluster) do
     nobody_looked? =
@@ -173,12 +183,12 @@ defmodule Malachi.Console.Signals do
 
   defp check("unexpected_messages", reports, partial?, _cluster), do: grew(reports, [:unexpected_messages], partial?)
 
-  defp check("retention_not_running", reports, partial?, _cluster) do
+  defp check("retention_not_running", reports, partial?, %{sharded?: sharded?}) do
     judged? = Enum.all?(reports, fn {_node, report} -> covers_two_sweeps?(report) end)
     {sweeps, unknown?} = total(reports, :retention_sweeps)
 
     cond do
-      sweeps > 0 -> {:ok, 0, []}
+      sweeps > 0 -> verdict([], sharded?)
       partial? or unknown? or not judged? or reports == [] -> not_measured()
       true -> {:firing, length(reports), for({node, _report} <- reports, do: %{"node" => Atom.to_string(node)})}
     end

@@ -42,6 +42,16 @@ defmodule Malachi.Console.ApiSignalsTest do
     refute signal(body, "machine_version_stuck")["state"] == "ok"
   end
 
+  test "what is read from this node's metadata is ok only once it has every vnode", %{token: token} do
+    SamplerHelper.seed!(:metadata, Metadata.new())
+    states = fn -> signal(get(token).json, "segment_under_replicated")["state"] end
+
+    SamplerHelper.seed!(:ready, true)
+    assert states.() == "ok"
+    SamplerHelper.seed!(:ready, false)
+    assert states.() == "not_measured"
+  end
+
   test "a failure another node reports shows on the node that is asked", %{token: token} do
     report = %{Reads.signals() | damaged: [{{"orders", 0}, 3}]}
 

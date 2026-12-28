@@ -318,6 +318,11 @@ defmodule Malachi.RecordScan.Search do
       # only a reader's: the request's process may monitor other things, which are not the search's to take
       {:DOWN, monitor, :process, _pid, _reason} when is_map_key(monitors, monitor) ->
         done(conn, %{state | monitors: Map.delete(monitors, monitor)}, :node_unavailable)
+
+      # This node is stopping: say where to go on from, and leave the message for the connection, which stops on it.
+      {:EXIT, _supervisor, :shutdown} = stop ->
+        send(self(), stop)
+        done(conn, state, :node_unavailable)
     after
       progress_wait(state) ->
         with_written(conn, state, &progress/2, fn conn, state -> await({conn, state}) end)

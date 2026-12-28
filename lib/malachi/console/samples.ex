@@ -208,17 +208,26 @@ defmodule Malachi.Console.Samples do
   """
   @spec domain_violations() :: result()
   def domain_violations do
-    with {:ok, %{value: metadata, stale: stale}} <- metadata() do
+    with {:ok, %{stale: stale}} <- metadata() do
       :domain_violations
-      |> Sampler.fetch(fn -> read_domain_violations(metadata) end, @sample_opts)
+      |> Sampler.fetch(&read_domain_violations/0, @sample_opts)
       |> stale_with(stale)
     end
   end
 
-  defp read_domain_violations(metadata) do
+  defp read_domain_violations do
     case BrokerServer.failure_domains(Malachi.LogBroker, @read_timeout_ms) do
       nil -> {:ok, :off}
-      domains -> {:ok, Broker.domain_violations_of(metadata, domains)}
+      domains -> over_metadata(&Broker.domain_violations_of(&1, domains))
+    end
+  end
+
+  # What `count` finds in the metadata sample. For the sampler's task, which takes the sample itself: a read that held
+  # the metadata would copy it to the sampler, and again to its task, on every refresh and for whoever joins one.
+  defp over_metadata(count) do
+    case metadata() do
+      {:ok, %{value: metadata}} -> {:ok, count.(metadata)}
+      _unread -> {:error, :unavailable}
     end
   end
 
@@ -232,8 +241,8 @@ defmodule Malachi.Console.Samples do
   """
   @spec under_replicated([node()], pos_integer()) :: result()
   def under_replicated(alive, replication_factor) do
-    with {:ok, %{value: metadata, stale: stale}} <- metadata() do
-      read = fn -> {:ok, {TopicsView.under_replicated(metadata, alive, replication_factor), alive}} end
+    with {:ok, %{stale: stale}} <- metadata() do
+      read = fn -> over_metadata(&{TopicsView.under_replicated(&1, alive, replication_factor), alive}) end
 
       case Sampler.fetch(:under_replicated, read, signals_opts(current?: fn {_segments, of} -> of == alive end)) do
         {:ok, %{value: {segments, of}} = sample} ->

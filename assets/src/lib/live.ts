@@ -102,7 +102,8 @@ export function followLive(): () => void {
           retryMs = ms;
         },
         onEvent: (event) => {
-          if (event.id) lastEventId = event.id;
+          // A gap has the id of the snapshot that repairs it: until that arrives, nothing has been caught up with.
+          if (event.id && event.event !== "gap") lastEventId = event.id;
           live.set(applyEvent(live.get(), event, Date.now()));
         },
       });
