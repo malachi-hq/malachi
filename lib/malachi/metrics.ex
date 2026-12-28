@@ -1151,7 +1151,7 @@ defmodule Malachi.Metrics do
   defp get_active_session_count do
     if Code.ensure_loaded?(SessionManager) do
       try do
-        SessionManager.list_sessions() |> length()
+        SessionManager.count_active()
       rescue
         ArgumentError -> 0
       end

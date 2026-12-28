@@ -282,8 +282,7 @@ defmodule Malachi.Console.Reads do
   def sessions do
     node = Atom.to_string(node())
 
-    for session <- SessionManager.list_sessions_identified(&Access.session_digest/1),
-        do: Map.put(session, :node, node)
+    for session <- SessionManager.list_sessions(), do: Map.put(session, :node, node)
   end
 
   @doc """

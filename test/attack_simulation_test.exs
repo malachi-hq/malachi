@@ -295,7 +295,7 @@ defmodule Malachi.AttackSimulationTest do
     test "a user-agent-only mismatch records mismatch: [:user_agent] in the audit event", %{victim: victim} do
       ip = {192, 168, 1, 1}
       {:ok, token} = Auth.authenticate(victim, "strong_password_1!", ip, "Mozilla/5.0 (original)")
-      token_prefix = String.slice(token, 0, 8)
+      session = Malachi.Console.Access.session_digest(token)
 
       # Same IP, different UA: the only mismatch dimension is the User-Agent.
       {:error, :session_hijack_attempt} = SessionManager.validate_session(token, ip, "curl/8.0")
@@ -306,7 +306,7 @@ defmodule Malachi.AttackSimulationTest do
 
       event =
         Enum.find(events, fn e ->
-          e.event_type == :session_hijack_attempt and e.metadata[:token_prefix] == token_prefix
+          e.event_type == :session_hijack_attempt and e.metadata[:session] == session
         end)
 
       assert event, "expected a session_hijack_attempt event for this token"
