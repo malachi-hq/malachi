@@ -9,16 +9,6 @@ include "ranges";
 def cpu($node): (.mid_window_cpu // "") | [scan("malachi-cluster-" + $node + " ([0-9.]+)%") | .[0] | tonumber + 0] | first;
 def cpu_all: [cpu("1", "2", "3") | select(. != null)] | if length == 3 then add | round else null end;
 
-# $again is the second run of $a's own code: the noise the difference from $a to $b has to clear.
-def against($name; $an; $a; $again; $bn; $b):
-  "\($an) \($a | show), \($bn) \($b | show), median change \(change($a; $b) // "n/a")%, noise \(change($a; $again) // "n/a")%" as $numbers
-  | if $a.median == null or $b.median == null or $again.median == null then "\($name): not comparable, an arm has no result (\($numbers))"
-    elif $a.runs < 2 or $b.runs < 2 then "\($name): a single run has no noise floor, no difference is claimed (\($numbers))"
-    elif ($b.max < $a.min or $a.max < $b.min) and (($b.median - $a.median) | fabs) > (($again.median - $a.median) | fabs)
-      then "\($name): DIFFERENT (\($numbers))"
-    else "\($name): no difference is claimed (\($numbers))"
-    end;
-
 def arm($name): map(select(.arm == $name));
 
 map(select(.kind == "message")) as $messages

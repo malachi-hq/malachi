@@ -58,7 +58,7 @@ defmodule VerbatimBackfill do
   # The push itself, taken from a real server whose follower is this process, so nothing here restates its shape.
   defp push_size(format, size, verbatim?) do
     directory = Path.join(System.tmp_dir!(), "verbatim_message_#{System.unique_integer([:positive])}")
-    {:ok, server} = ReplicationServer.start_link(directory: directory, verbatim: fn -> verbatim? end)
+    {:ok, server} = ReplicationServer.start_link(directory: directory, verbatim: fn _format -> verbatim? end)
 
     try do
       :ok = ReplicationServer.replicate_async(server, segment(format, size), [server, self()], 0, batch(size), self(), :sized, format)

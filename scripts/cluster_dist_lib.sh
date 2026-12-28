@@ -23,8 +23,9 @@
 # MALACHI_DIST_BUF_BUSY_LIMIT_KB sets the buffer busy limit, as it does for a release. The nodes of
 # docker-compose.cluster.yml run `mix run`, which never reads rel/env.sh.eex, so the same rules are applied here.
 
-# The host names the node certificate carries: the compose services, which are the nodes' host names.
-CLUSTER_DIST_HOSTS="malachi1,malachi2,malachi3"
+# The host names the node certificate carries: the compose services, which are the nodes' host names. A harness that
+# starts another node names them all before sourcing this.
+CLUSTER_DIST_HOSTS="${CLUSTER_DIST_HOSTS:-malachi1,malachi2,malachi3}"
 
 # The default and the range of the buffer busy limit, in KB: Malachi.Cluster.DistBuffer's, repeated because the hosts
 # that source this have no Elixir. test/scripts/cluster_dist_lib_test.exs fails when the two differ.

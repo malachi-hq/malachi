@@ -49,6 +49,13 @@ test('escapeHtml escapes every character that can open markup or an attribute', 
   assert.equal(app.escapeHtml(null), 'null');
 });
 
+test('a topic card counts its batch segments, and says nothing while there are none', () => {
+  const formats = { record: { active: 1, sealed: 2 }, batch: { active: 1, sealed: 3 } };
+  assert.match(app.renderTopicCard(topic({ segment_formats: formats }), 0, false, null), / segs \(4 batch\)/);
+  assert.equal(app.formatCounts({ record: { active: 1, sealed: 2 }, batch: { active: 0, sealed: 0 } }), '');
+  assert.equal(app.formatCounts(undefined), '');
+});
+
 test('formatBytes at its edges', () => {
   assert.equal(app.formatBytes(0), '0 B');
   assert.equal(app.formatBytes(null), '0 B');

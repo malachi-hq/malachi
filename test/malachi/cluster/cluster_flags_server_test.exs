@@ -13,6 +13,8 @@ defmodule Malachi.Cluster.ClusterFlagsServerTest do
   alias Malachi.Cluster.Capabilities
   alias Malachi.Cluster.ClusterFlags
   alias Malachi.Cluster.ClusterFlagsServer
+  alias Malachi.Cluster.MachineVersion
+  alias Malachi.Test.RaPeers
 
   @cap :batch_format
   @known [@cap, :compaction]
@@ -73,9 +75,70 @@ defmodule Malachi.Cluster.ClusterFlagsServerTest do
     assert ClusterFlags.enabled(flags) == []
   end
 
-  test "the registry this release ships knows nothing, so every name is refused", %{server_id: server_id} do
-    assert ClusterFlagsServer.enable(server_id, "batch_format", [node()], all_good()) ==
+  test "a name outside the registry this release ships is refused", %{server_id: server_id} do
+    assert ClusterFlagsServer.enable(server_id, "compaction", [node()], all_good()) ==
              {:error, :unknown_flag}
+  end
+
+  describe "from a state the caller saw" do
+    # A group is born at version 0 and reaches its own once the leader has applied the version bump.
+    setup %{server_id: server_id} do
+      version = MachineVersion.version()
+
+      assert RaPeers.eventually(fn ->
+               MachineVersion.effective_version(server_id) == version
+             end)
+
+      :ok
+    end
+
+    test "enables, pauses and resumes", %{server_id: server_id} do
+      assert enable_from(server_id, :off) == :ok
+      assert state(server_id) == :on
+
+      log = capture_log(fn -> assert ClusterFlagsServer.pause(server_id, "batch_format", :on, @known) == :ok end)
+      assert log =~ "batch_format"
+      assert state(server_id) == :paused
+
+      assert enable_from(server_id, :paused) == :ok
+      assert state(server_id) == :on
+    end
+
+    test "a state that moved is refused", %{server_id: server_id} do
+      assert enable_from(server_id, :paused) == {:error, :flag_changed}
+      assert ClusterFlagsServer.pause(server_id, "batch_format", :on, @known) == {:error, :flag_changed}
+      assert state(server_id) == :off
+    end
+
+    test "enabling goes through the same admission as the unconditional form", %{server_id: server_id} do
+      reads = reads(%{node() => {:alive, @known}, :old@h => {:alive, []}})
+
+      capture_log(fn ->
+        assert ClusterFlagsServer.enable_from(server_id, "batch_format", :off, [node(), :old@h], reads, @known) ==
+                 {:error, {:unsupported, [:old@h]}}
+      end)
+
+      assert state(server_id) == :off
+    end
+
+    test "a name this build does not know is refused", %{server_id: server_id} do
+      assert ClusterFlagsServer.pause(server_id, "nope", :on, @known) == {:error, :unknown_flag}
+
+      assert ClusterFlagsServer.enable_from(server_id, "nope", :off, [node()], all_good(), @known) ==
+               {:error, :unknown_flag}
+    end
+
+    test "a store that does not answer is an error" do
+      assert {:error, _reason} = ClusterFlagsServer.pause({:flags_never_started, node()}, "batch_format", :on, @known)
+    end
+
+    defp enable_from(server_id, expected),
+      do: ClusterFlagsServer.enable_from(server_id, "batch_format", expected, [node()], all_good(), @known)
+
+    defp state(server_id) do
+      {:ok, flags} = ClusterFlagsServer.read(server_id, :consistent)
+      ClusterFlags.state(flags, :batch_format)
+    end
   end
 
   test "reads the same state consistently and locally", %{server_id: server_id} do

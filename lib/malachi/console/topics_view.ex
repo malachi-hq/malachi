@@ -52,9 +52,18 @@ defmodule Malachi.Console.TopicsView do
       "policy" => topic.policy,
       "ranges" => %{"active" => topic.active_range_count, "total" => topic.range_count},
       "segments" => %{"active" => topic.active_segment_count, "total" => topic.segment_count},
+      "segment_formats" => render_formats(topic.segment_formats),
       "bytes" => topic.total_bytes,
       "groups" => topic.groups
     }
+  end
+
+  @doc "How many segments each storage format has, by state, as JSON."
+  @spec render_formats(Metadata.format_counts()) :: map()
+  def render_formats(formats) do
+    Map.new(formats, fn {format, %{active: active, sealed: sealed}} ->
+      {Atom.to_string(format), %{"active" => active, "sealed" => sealed}}
+    end)
   end
 
   @doc "Whether `name` is a topic of `metadata`."
@@ -117,6 +126,7 @@ defmodule Malachi.Console.TopicsView do
         range: range_seq,
         segment: Metadata.segment_seq(segment.id),
         state: segment.state,
+        format: Metadata.segment_format(segment),
         start_offset: segment.start_offset,
         length: segment.length,
         byte_size: segment.byte_size,
@@ -175,6 +185,7 @@ defmodule Malachi.Console.TopicsView do
       "range" => segment.range,
       "segment" => segment.segment,
       "state" => Atom.to_string(segment.state),
+      "format" => Atom.to_string(segment.format),
       "start_offset" => segment.start_offset,
       "length" => segment.length,
       "byte_size" => segment.byte_size,

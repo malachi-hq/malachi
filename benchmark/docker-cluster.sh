@@ -53,7 +53,10 @@
 #                        "plain tls", for the A/B of what TLS distribution costs replication (#385). Every mode runs
 #                        every RF on fresh clusters, with its own cookie and certificates (scripts/cluster_dist_lib.sh);
 #                        a rotation of the order across repetitions is the caller's, as for REAL_DISK.
-#   MALACHI_SEGMENT_FORMAT  how the nodes frame new segments: record (the default) or batch
+#   SEGMENT_FORMAT       how the nodes frame new segments: record (the default) or batch
+#   SEGMENT_FORMAT_BY    how `batch` is asked for: flag (the default) switches the batch_format cluster flag on, as
+#                        VERBATIM_REPLICATION=1 does its own, wait included; env is for a NODE_IMAGE of a release from
+#                        before the flag, which reads MALACHI_SEGMENT_FORMAT
 #   NODE_IMAGE           an image already built for the three nodes, instead of building this checkout: the way to
 #                        measure another build with this checkout's load generator
 #   VERBATIM_REPLICATION 1 switches the verbatim_replication cluster flag on and fails the case unless all three
@@ -129,7 +132,8 @@ DISK_PREALLOC_BYTES="${DISK_PREALLOC_BYTES:-$MAX_PREALLOC_BYTES}"
 # How much room the store makes at a time: `@default_prealloc_step_bytes` in lib/malachi/storage/elixir_store.ex.
 PREALLOC_STEP_BYTES=4194304
 CASE_TIMEOUT="${CASE_TIMEOUT:-300}"
-export MALACHI_SEGMENT_FORMAT="${MALACHI_SEGMENT_FORMAT:-record}"
+SEGMENT_FORMAT="${SEGMENT_FORMAT:-record}"
+SEGMENT_FORMAT_BY="${SEGMENT_FORMAT_BY:-flag}"
 NODE_IMAGE="${NODE_IMAGE:-}"
 VERBATIM_REPLICATION="${VERBATIM_REPLICATION:-}"
 SETTLE_S="${SETTLE_S:-60}"
@@ -186,10 +190,26 @@ case "$REAL_DISK" in
   0 | 1) ;;
   *) usage_error "REAL_DISK must be 0 or 1, got '$REAL_DISK'" ;;
 esac
-case "$MALACHI_SEGMENT_FORMAT" in
+case "$SEGMENT_FORMAT" in
   record | batch) ;;
-  *) usage_error "MALACHI_SEGMENT_FORMAT must be record or batch, got '$MALACHI_SEGMENT_FORMAT'" ;;
+  *) usage_error "SEGMENT_FORMAT must be record or batch, got '$SEGMENT_FORMAT'" ;;
 esac
+case "$SEGMENT_FORMAT_BY" in
+  flag | env) ;;
+  *) usage_error "SEGMENT_FORMAT_BY must be flag or env, got '$SEGMENT_FORMAT_BY'" ;;
+esac
+if [ "$SEGMENT_FORMAT_BY" = env ] && [ -z "$NODE_IMAGE" ]; then
+  usage_error "SEGMENT_FORMAT_BY=env needs a NODE_IMAGE of a release from before the batch_format flag"
+fi
+[ -z "${MALACHI_SEGMENT_FORMAT:-}" ] || usage_error "MALACHI_SEGMENT_FORMAT is not read here; use SEGMENT_FORMAT"
+# The cluster flags every case switches on before its generator starts.
+CASE_FLAGS=""
+[ "$VERBATIM_REPLICATION" = 1 ] && CASE_FLAGS="verbatim_replication"
+if [ "$SEGMENT_FORMAT_BY" = env ]; then
+  export MALACHI_SEGMENT_FORMAT="$SEGMENT_FORMAT"
+elif [ "$SEGMENT_FORMAT" = batch ]; then
+  CASE_FLAGS="$CASE_FLAGS batch_format"
+fi
 case "$VERBATIM_REPLICATION" in
   '' | 0 | 1) ;;
   *) usage_error "VERBATIM_REPLICATION must be 0 or 1, got '$VERBATIM_REPLICATION'" ;;
@@ -624,18 +644,17 @@ sample_cpu() {
   done
 }
 
-# Switches verbatim replication on when the case asks for it, then waits out what is left of SETTLE_S since $1, the
-# $SECONDS value at which the cluster was healthy. Prints why and returns 1 when the flag was refused, when a node
-# never saw it, or when that took longer than the wait every other arm gets.
+# Switches on the flags the case asks for, then waits out what is left of SETTLE_S since $1, the $SECONDS value at
+# which the cluster was healthy. Prints why and returns 1 when a flag was refused, when a node never saw one, or when
+# that took longer than the wait every other arm gets.
 settle() {
-  local spent
-  if [ "$VERBATIM_REPLICATION" = 1 ]; then
-    cluster_enable_flag malachi-cluster verbatim_replication || return 1
-    cluster_await_flag malachi-cluster verbatim_replication || return 1
-  fi
+  local spent flag
+  # All of them first, then one wait: a node reads them in the same refresh.
+  for flag in $CASE_FLAGS; do cluster_enable_flag malachi-cluster "$flag" || return 1; done
+  for flag in $CASE_FLAGS; do cluster_await_flag malachi-cluster "$flag" || return 1; done
   spent=$((SECONDS - $1))
   if [ "$spent" -gt "$SETTLE_S" ]; then
-    echo "switching the flag on took ${spent}s, longer than SETTLE_S=$SETTLE_S; raise it in every arm"
+    echo "switching the flags on took ${spent}s, longer than SETTLE_S=$SETTLE_S; raise it in every arm"
     return 1
   fi
   sleep $((SETTLE_S - spent))
@@ -652,7 +671,7 @@ record_case() {
     --arg docker "$DOCKER_DESC" --arg docker_root_backing "$BACKING" --argjson smoke "$SMOKE" \
     --arg mid_window_cpu "$cpu" --argjson loadtest "$loadtest" --argjson flush "$flush" --arg dist "$DIST" \
     --arg arm "$ARM" --argjson stall "${STALL_SECONDS:-null}" --argjson dist_buffer "$DIST_BUFFER_JSON" \
-    --arg segment_format "$MALACHI_SEGMENT_FORMAT" --arg verbatim "$VERBATIM_REPLICATION" \
+    --arg segment_format "$SEGMENT_FORMAT" --arg verbatim "$VERBATIM_REPLICATION" \
     '{data_mode: $data_mode, dist: $dist, rf: $rf, regime_label: $regime_label, outcome: $outcome,
       prealloc_bytes: $prealloc_bytes, du_bytes: $du_bytes, nodes: $nodes, host: $host, docker: $docker,
       docker_root_backing: $docker_root_backing, smoke_test: ($smoke == 1),
@@ -728,7 +747,7 @@ for rf in $RFS; do
     fi
   fi
 
-  if [ -n "$VERBATIM_REPLICATION" ] && ! settle_error="$(settle "$healthy_at")"; then
+  if [ -n "$VERBATIM_REPLICATION$CASE_FLAGS" ] && ! settle_error="$(settle "$healthy_at")"; then
     fail_case "$rf" "flag not on" "$settle_error"
     continue
   fi

@@ -97,8 +97,8 @@ defmodule Malachi.Cluster.Scrubber do
     * `:call_timeout` - how long the calls that decide the seal and the latch of a rebuilt copy wait for their
       answer, in ms (default 1s). The demotion, the metadata read and the latch lookup keep the fixed one-second bound,
       and the peer verification keeps its own longer timeout;
-    * `:verbatim` - `(-> boolean)`, whether a repair copies the peer's frames rather than its records, asked once per
-      repair (default `Malachi.Cluster.Catchup.verbatim?/0`);
+    * `:verbatim` - `(format -> boolean)`, whether a repair of a segment of that format copies the peer's frames rather
+      than its records, asked once per repair (default `Malachi.Cluster.Catchup.verbatim?/1`);
     * `:confirm_clock` - `(-> integer)`, the clock the confirmation budget is measured by (default: monotonic ms);
     * `:fail_copy` - `(ref, segment_id, reason -> any)`, the latch call of a rebuilt copy (default:
       `ReplicationServer.fail_copy/3`). It is a seam for tests, which make a latch fail on demand;
@@ -203,7 +203,7 @@ defmodule Malachi.Cluster.Scrubber do
         # The clock the confirmation budget is measured with (milliseconds). Injectable so a test can spend the budget
         # between two reads deterministically.
         confirm_clock: Keyword.get(opts, :confirm_clock, &monotonic_ms/0),
-        verbatim: Keyword.get(opts, :verbatim, &Catchup.verbatim?/0),
+        verbatim: Keyword.get(opts, :verbatim, &Catchup.verbatim?/1),
         on_result: Keyword.get(opts, :on_result, &log_result/1),
         # Segments still to visit in this cycle; refilled from the metadata when it empties, so every
         # sealed copy is revisited on a fixed period instead of the walk restarting from the top.
@@ -480,7 +480,7 @@ defmodule Malachi.Cluster.Scrubber do
     else
       # How the peer is read is settled here, once, and travels with it: the confirmation is only worth something
       # if the refetch reads the same way, so a flag that comes on between two ticks starts the confirmation over.
-      source = {peer, state.verbatim.()}
+      source = {peer, state.verbatim.(Metadata.segment_format(segment))}
 
       case confirm_source(segment, source, state) do
         :ok ->

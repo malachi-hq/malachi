@@ -1,7 +1,7 @@
 # What the benchmark summaries share: medians with their min to max range, and the rule that claims a difference.
 # Two sets of runs differ only when their ranges do not touch, which is the one claim a handful of runs supports.
 # Included by benchmark/docker-cluster-summary.jq, benchmark/verbatim-replication-summary.jq,
-# benchmark/dist-buffer-summary.jq and benchmark/dist-buffer-stalled.jq.
+# benchmark/batch-format-summary.jq, benchmark/dist-buffer-summary.jq and benchmark/dist-buffer-stalled.jq.
 
 def median:
   sort | length as $n
@@ -34,3 +34,13 @@ def change($a; $b):
   if $a.median == null or $b.median == null or $a.median == 0 then null
   else (($b.median - $a.median) / $a.median * 1000 | round) / 10
   end;
+
+# $again is the second run of $a's own code: the noise the difference from $a to $b has to clear.
+def against($name; $an; $a; $again; $bn; $b):
+  "\($an) \($a | show), \($bn) \($b | show), median change \(change($a; $b) // "n/a")%, noise \(change($a; $again) // "n/a")%" as $numbers
+  | if $a.median == null or $b.median == null or $again.median == null then "\($name): not comparable, an arm has no result (\($numbers))"
+    elif $a.runs < 2 or $b.runs < 2 then "\($name): a single run has no noise floor, no difference is claimed (\($numbers))"
+    elif ($b.max < $a.min or $a.max < $b.min) and (($b.median - $a.median) | fabs) > (($again.median - $a.median) | fabs)
+      then "\($name): DIFFERENT (\($numbers))"
+    else "\($name): no difference is claimed (\($numbers))"
+    end;

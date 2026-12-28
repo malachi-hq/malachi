@@ -11,14 +11,23 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
 
   ## Why a lagging cache is safe
 
-  Because a flag only ever goes from off to on here, and it only goes on once **every** node advertises
-  the capability it names. The first half of that is enforced by `adopt/2`, which merges rather than
-  replaces: the replicated set only grows, but a read of a lagging local replica can still answer with
-  fewer flags than a previous read did. A node that has not yet noticed a flip keeps to the old behaviour, which every
-  node in the cluster still understands, and a node that has noticed it produces the new behaviour,
-  which every node can already handle. Neither direction can surprise a peer. That is the whole
-  argument for refreshing on a 30 second tick instead of reading Raft per batch, and it is why
-  `Malachi.Cluster.ClusterFlags` has no command to switch a flag off.
+  Because a flag only ever goes from off to on here (a pause, below, is not off), and it only goes on
+  once **every** node advertises the capability it names. The first half of that is enforced by
+  `adopt/2`, which merges rather than replaces: the replicated set only grows, but a read of a lagging
+  local replica can still answer with fewer flags than a previous read did. A node that has not yet
+  noticed a flip keeps to the old behaviour, which every node in the cluster still understands, and a
+  node that has noticed it produces the new behaviour, which every node can already handle. Neither
+  direction can surprise a peer. That is the whole argument for refreshing on a 30 second tick instead
+  of reading Raft per batch, and it is why `Malachi.Cluster.ClusterFlags` has no command to switch a
+  flag off.
+
+  ## Enabled and active
+
+  `enabled?/1` says the cluster committed to a feature: what a peer may send, what a build must support to
+  start. `active?/1` says new work should use it: enabled and not paused. A pause can lag here too, in both
+  directions, and only decides what this node starts next, which every node handles either way. It does not go
+  back once seen: a local read that would change a pause already published is confirmed by a consistent one first,
+  since this node's replica may be behind the read that published it.
 
   ## Why the write is conditional
 
@@ -28,11 +37,12 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
 
   ## Order of adoption
 
-  A flag's local side effect runs **before** the flag is published to the cache. #207 raises the
+  A flag's local side effect runs **before** the flag is published to the cache. The batch format raises the
   data-directory format marker when its flag flips, and the marker has to be up before the first byte of
   the new format is written; publishing first would leave a window where this node believes the feature
-  is on and its own directory still says otherwise. If the side effect raises, nothing is published and
-  the next tick tries again.
+  is on and its own directory still says otherwise. A side effect that answers an error is logged, its flag
+  is not published, and the next tick tries again; the other flags are published as usual. One that raises
+  takes the reconciler down with nothing published, which is for a bug, not for a full disk.
 
   ## The gate
 
@@ -60,7 +70,7 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
   alias Malachi.I18n
   alias Malachi.StartupRefusal
 
-  @key {__MODULE__, :enabled}
+  @key {__MODULE__, :flags}
 
   # Never published, so it tells "this node has not read the store yet" apart from "the store answered
   # and no flag is on". The first read has to be consistent, and after that the local replica is enough.
@@ -72,6 +82,15 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
   """
   @spec enabled?(ClusterFlags.flag()) :: boolean()
   def enabled?(flag), do: flag in enabled()
+
+  @doc "Whether new work should use the feature of `flag`: this node has seen it switched on, and not paused."
+  @spec active?(ClusterFlags.flag()) :: boolean()
+  def active?(flag) do
+    case published() do
+      :unread -> false
+      {enabled, paused} -> flag in enabled and flag not in paused
+    end
+  end
 
   @doc """
   Whether this node has read the flag store at least once, as opposed to having read it and found
@@ -90,16 +109,27 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
   needs it.
   """
   @spec read?() :: boolean()
-  def read?, do: :persistent_term.get(@key, @unread) != @unread
+  def read?, do: published() != @unread
 
-  @doc "Every flag this node has seen switched on, sorted. `[]` before the store has been read."
+  @doc "Every flag this node has seen switched on, paused or not, sorted. `[]` before the store has been read."
   @spec enabled() :: [ClusterFlags.flag()]
   def enabled do
-    case :persistent_term.get(@key, @unread) do
+    case published() do
       @unread -> []
-      flags -> flags
+      {enabled, _paused} -> enabled
     end
   end
+
+  @doc "Every flag this node has seen paused, sorted: a subset of `enabled/0`."
+  @spec paused() :: [ClusterFlags.flag()]
+  def paused do
+    case published() do
+      @unread -> []
+      {_enabled, paused} -> paused
+    end
+  end
+
+  defp published, do: :persistent_term.get(@key, @unread)
 
   @doc """
   One pass over the flag store: read, refuse if this build cannot honour what is on, adopt what is new,
@@ -111,19 +141,21 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
   Options, all seams so the pass is testable without a cluster or a live VM to halt:
 
     * `:read` (required) - `(mode -> {:ok, ClusterFlags.t()} | {:error, reason})`, normally
-      `Malachi.Cluster.ClusterFlagsServer.read/2` bound to this node's member;
+      `Malachi.Cluster.ClusterFlagsServer.read/3` bound to this node's member;
+    * `:mode` - how to read (default: consistent until this node has read the store once, local from then on);
     * `:advertised` - what this build can honour (default `Capabilities.advertised/0`);
-    * `:adopt` - `(flag -> any)`, the local side effect of a newly enabled flag (default none);
+    * `:adopt` - `(flag -> :ok | {:error, reason})`, the local side effect of a newly enabled flag (default none);
     * `:halt_fun` - how a refusal stops the node (default `System.halt/1`).
   """
   @spec refresh(keyword()) :: :ok
   def refresh(opts) do
     read = Keyword.fetch!(opts, :read)
+    mode = Keyword.get_lazy(opts, :mode, &mode/0)
 
-    case read.(mode()) do
-      {:ok, %ClusterFlags{} = flags} ->
-        adopt(flags, opts)
-
+    with {:ok, %ClusterFlags{} = flags} <- read.(mode),
+         {:ok, %ClusterFlags{} = flags} <- confirm_pauses(flags, mode, read) do
+      adopt(flags, opts)
+    else
       # Not formed, no quorum, or this node is still joining: no answer is not an answer, so nothing is
       # published and nothing is refused. The tick is the only reader and it simply tries again; what a
       # node has or has not read is observable through `read?/0`.
@@ -146,20 +178,39 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
     # the newer answer at face value would turn an enabled flag off here. The replicated set only ever
     # grows, so the local view of it must only ever grow too: that is the property everything else
     # rests on, and this is where it is enforced rather than assumed.
-    apply_flags(Enum.sort(Enum.uniq(ClusterFlags.enabled(flags) ++ enabled())), opts)
+    enabled = Enum.sort(Enum.uniq(ClusterFlags.enabled(flags) ++ enabled()))
+    apply_flags(enabled, paused_among(enabled, flags), opts)
+  end
+
+  # The replica of this node can be behind the read that published a pause, or a resume, so what it says of a flag
+  # already published is only taken to change that once the leader says so too.
+  defp confirm_pauses(flags, :consistent, _read), do: {:ok, flags}
+
+  defp confirm_pauses(flags, :local, read),
+    do: if(paused_among(enabled(), flags) == paused(), do: {:ok, flags}, else: read.(:consistent))
+
+  # Taken from the read, which is where a resume shows. A flag the read has not reached at all keeps what is
+  # published: a replica that far behind says nothing about its pause.
+  defp paused_among(enabled, flags) do
+    Enum.filter(enabled, fn flag ->
+      case ClusterFlags.state(flags, flag) do
+        :off -> flag in paused()
+        state -> state == :paused
+      end
+    end)
   end
 
   @doc false
-  # Publishes `enabled`, and only when it differs from what is already there, answering which of the two
-  # happened. Public (and documented false) so the conditional write can be asserted directly: a
-  # persistent_term write is invisible from outside, and writing on every tick is a regression no
-  # behavioural test would catch.
-  @spec put([ClusterFlags.flag()]) :: :published | :unchanged
-  def put(enabled) do
-    if :persistent_term.get(@key, @unread) == enabled do
+  # Publishes `enabled` and which of them are `paused`, and only when that differs from what is already
+  # there, answering which of the two happened. Public (and documented false) so the conditional write
+  # can be asserted directly: a persistent_term write is invisible from outside, and writing on every
+  # tick is a regression no behavioural test would catch.
+  @spec put([ClusterFlags.flag()], [ClusterFlags.flag()]) :: :published | :unchanged
+  def put(enabled, paused \\ []) do
+    if published() == {enabled, paused} do
       :unchanged
     else
-      :persistent_term.put(@key, enabled)
+      :persistent_term.put(@key, {enabled, paused})
       :published
     end
   end
@@ -173,34 +224,37 @@ defmodule Malachi.Cluster.ClusterFlagsCache do
     :ok
   end
 
-  defp mode do
-    case :persistent_term.get(@key, @unread) do
-      @unread -> :consistent
-      _published -> :local
-    end
-  end
+  defp mode, do: if(read?(), do: :local, else: :consistent)
 
-  defp apply_flags(enabled, opts) do
+  defp apply_flags(enabled, paused, opts) do
     advertised = Keyword.get(opts, :advertised, Capabilities.advertised())
 
     case Enum.reject(enabled, &(&1 in advertised)) do
-      [] -> adopt_and_publish(enabled, opts)
+      [] -> adopt_and_publish(enabled, paused, opts)
       missing -> refuse(missing, advertised, Keyword.get(opts, :halt_fun, &System.halt/1))
     end
   end
 
   # The side effect first, the publication second: a flag is only true here once this node has actually
   # done what the flag means locally.
-  defp adopt_and_publish(enabled, opts) do
+  defp adopt_and_publish(enabled, paused, opts) do
     adopt = Keyword.get(opts, :adopt, fn _flag -> :ok end)
+    withheld = Enum.reject(enabled -- enabled(), &adopted?(&1, adopt))
 
-    Enum.each(enabled -- enabled(), fn flag ->
-      adopt.(flag)
-      Logger.info(I18n.t(:cluster_flag_adopted, flag: flag))
-    end)
-
-    _ = put(enabled)
+    _ = put(enabled -- withheld, paused -- withheld)
     :ok
+  end
+
+  defp adopted?(flag, adopt) do
+    case adopt.(flag) do
+      :ok ->
+        Logger.info(I18n.t(:cluster_flag_adopted, flag: flag))
+        true
+
+      {:error, reason} ->
+        Logger.error(I18n.t(:cluster_flag_adoption_failed, flag: flag, reason: inspect(reason)))
+        false
+    end
   end
 
   defp refuse(missing, advertised, halt_fun) do

@@ -37,6 +37,10 @@ defmodule Malachi.Console.TopicsViewTest do
              "state" => "active",
              "ranges" => %{"active" => 2, "total" => 3},
              "segments" => %{"active" => 1, "total" => 2},
+             "segment_formats" => %{
+               "record" => %{"active" => 1, "sealed" => 1},
+               "batch" => %{"active" => 0, "sealed" => 0}
+             },
              "bytes" => 100,
              "groups" => []
            } = TopicsView.render_topic(orders)
@@ -84,6 +88,7 @@ defmodule Malachi.Console.TopicsViewTest do
              "range" => 0,
              "segment" => 0,
              "state" => "sealed",
+             "format" => "record",
              "length" => 10,
              "byte_size" => 100,
              "lost" => [],

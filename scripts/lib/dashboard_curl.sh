@@ -51,6 +51,14 @@ ms_http_post() { # ms_http_post <path> <json>
   dashboard_request "$2" -X POST -H 'Content-Type: application/json' --data-binary @- "$DASHBOARD_URL$1"
 }
 
+# POSTs JSON to URL, a full one since the console listens on a port of its own, as the session TOKEN. curl has one stdin
+# and the token takes it, so the JSON is an argument: never put a secret in it.
+ms_http_post_as() { # ms_http_post_as <url> <json> <token>
+  local config
+  printf -v config 'header = "Authorization: Bearer %s"\n' "$3"
+  dashboard_request "$config" -K - -X POST -H 'Content-Type: application/json' --data "$2" "$1"
+}
+
 # GETs PATH as the session TOKEN, the Authorization header on curl's stdin as a curl config line. The token
 # is written unescaped: ms_login only hands out base64url tokens, which hold no quote, backslash or newline.
 # `printf -v` is a builtin and keeps the trailing newline a command substitution would strip.

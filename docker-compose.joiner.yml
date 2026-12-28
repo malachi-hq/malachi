@@ -1,0 +1,26 @@
+# Override for scripts/docker-format-chaos.sh: malachi4, a fourth node with a name and an empty volume of its own, which
+# lists itself with the other three as an operator adding a node would. The drill starts it on a release that must not
+# get into the cluster and removes it again; nothing else starts it, since every harness names the services it brings up.
+#
+# `restart: "no"` keeps the first exit there to be read.
+#
+#   docker compose -f docker-compose.cluster.yml -f docker-compose.upgrade.yml -f docker-compose.joiner.yml up malachi4
+services:
+  malachi4:
+    extends:
+      file: docker-compose.cluster.yml
+      service: malachi3
+    image: ${UPGRADE_IMAGE_4:?set by scripts/docker-format-chaos.sh}
+    pull_policy: never
+    container_name: malachi-cluster-4
+    hostname: malachi4
+    restart: "no"
+    environment:
+      MALACHI_LOG_NODES: "malachi@malachi1,malachi@malachi2,malachi@malachi3,malachi@malachi4"
+      MALACHI_ADVERTISED_HOST: malachi4
+      MALACHI_RA_MACHINE_VERSION: ${MALACHI_RA_MACHINE_VERSION:-}
+    volumes:
+      - malachi-chaos-4:/data
+
+volumes:
+  malachi-chaos-4:

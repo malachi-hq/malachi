@@ -2,6 +2,7 @@ defmodule Malachi.Console.ReadsTest do
   use ExUnit.Case, async: false
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.Membership
   alias Malachi.Console.Access
@@ -22,6 +23,15 @@ defmodule Malachi.Console.ReadsTest do
     assert info.version == :malachi |> Application.spec(:vsn) |> List.to_string()
     assert info.format.state in ["present", "absent", "none", "invalid", "unreadable"]
     assert info.machine_versions == Reads.machine_versions()
+  end
+
+  test "a node says which flags it acts on, and what its disk and its groups require" do
+    adoption = Reads.flag_adoption()
+    assert adoption.read == ClusterFlagsCache.read?()
+    assert adoption.enabled == Enum.map(ClusterFlagsCache.enabled(), &Atom.to_string/1)
+    assert adoption.paused == Enum.map(ClusterFlagsCache.paused(), &Atom.to_string/1)
+    assert adoption.format == Reads.node_info().format
+    assert adoption.machine_versions == Reads.machine_versions()
   end
 
   test "every member this node hosts is named by its machine, sorted, and none is stuck" do

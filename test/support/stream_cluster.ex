@@ -8,10 +8,12 @@ defmodule Malachi.Test.StreamCluster do
   """
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.LeaseReconciler
   alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Log.Record
   alias Malachi.Retention.BacklogQuota
+  alias Malachi.Storage.FormatMarker
   alias Malachi.Test.RaPeers
 
   @key {__MODULE__, :live}
@@ -150,6 +152,26 @@ defmodule Malachi.Test.StreamCluster do
     Process.unlink(pid)
     :ok
   end
+
+  @doc """
+  Gives this node what the cluster's flags need: a data directory with its format marker, as every boot has, and the
+  reconciler the application runs (`Malachi.Application.cluster_flags_child/1`), which adopts the flags `nodes`
+  replicate and joins the store if it has to. Unlinked, and passing every half second.
+  """
+  @spec start_flag_reconciler([node()]) :: :ok
+  def start_flag_reconciler(nodes) do
+    directory = data_directory(node())
+    Application.put_env(:malachi, :log_data_dir, directory)
+    :ok = FormatMarker.enforce(directory)
+    %{start: {LeaseReconciler, :start_link, [opts]}} = Malachi.Application.cluster_flags_child(nodes)
+    {name, opts} = Keyword.pop!(opts, :name)
+    {:ok, _pid} = GenServer.start(LeaseReconciler, Keyword.put(opts, :interval, 500), name: name)
+    :ok
+  end
+
+  @doc "Where `node` keeps its format marker."
+  @spec data_directory(node()) :: Path.t()
+  def data_directory(node), do: Path.join(directory(node), "data")
 
   @doc "No storage policy: every topic keeps the global defaults."
   @spec no_policy(term()) :: nil

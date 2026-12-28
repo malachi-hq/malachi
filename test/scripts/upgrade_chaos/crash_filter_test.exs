@@ -27,7 +27,7 @@ defmodule UpgradeChaos.CrashFilterTest do
       """
 
       System.cmd("bash", ["-c", script],
-        env: [{"DRILL", Path.join(scripts_dir(), "docker-upgrade-chaos.sh")}, {"LOG", log}],
+        env: [{"DRILL", Path.join(scripts_dir(), "upgrade_lib.sh")}, {"LOG", log}],
         stderr_to_stdout: true
       )
     end
@@ -71,6 +71,11 @@ defmodule UpgradeChaos.CrashFilterTest do
       assert output =~ "FAIL: a process crashed during the upgrade"
     end
 
+    test "fails on a crash report that a long log goes on after", ctx do
+      assert {output, 1} = run_drill(ctx, [{"STUB_CRASH", "1"}, {"STUB_LONG_LOG", "1"}])
+      assert output =~ "FAIL: a process crashed during the upgrade"
+    end
+
     test "an OLD build's crash that is listed as known is shown, not failed: it is that release's own", ctx do
       # What the drill met on Linux: v0.17.0's heal coordinator died on a broker call timing out, the bug
       # this branch fixes. A released build cannot be fixed by certifying the next one.
@@ -108,7 +113,7 @@ defmodule UpgradeChaos.CrashFilterTest do
 
     # The list is the drill's own, so these edit the copy of the drill this test runs.
     defp known_crashes!(ctx, entry) do
-      drill = Path.join([ctx.root, "scripts", "docker-upgrade-chaos.sh"])
+      drill = Path.join([ctx.root, "scripts", "upgrade_lib.sh"])
       text = File.read!(drill)
       [known] = Regex.run(~r/^  'GenServer.*:metadata'$/m, text)
       File.write!(drill, String.replace(text, known, "  " <> entry))

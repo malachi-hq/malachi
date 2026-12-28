@@ -68,8 +68,15 @@ defmodule PublishWorkflowsTest do
                "#{id} would run on the release App's own push"
       end
 
-      assert jobs["loadtest"] =~ "if: github.event_name != 'push' || #{@app_guard}"
+      assert jobs["loadtest"] =~ "if: (github.event_name != 'push' || #{@app_guard}) && !inputs.batch_format"
       assert jobs["chaos"] =~ "if: github.event_name != 'push' || #{@app_guard}"
+    end
+
+    test "a dispatch can certify batch segments alone, and everything else certifies the record format",
+         %{results: text, results_jobs: jobs} do
+      assert text =~ ~r/      batch_format:\n        description: [^\n]+\n        type: boolean\n/
+      assert jobs["chaos"] =~ "BATCH_FORMAT: ${{ inputs.batch_format && '1' || '0' }}"
+      refute jobs["commit-results"] =~ "workflow_dispatch"
     end
 
     test "the header says why the App's pushes are skipped", %{results: text} do
@@ -112,6 +119,17 @@ defmodule PublishWorkflowsTest do
                  "inputs.phase3_window_s == '' }}"
 
       assert_pushes_as_the_app(job, "upgrade-chaos publish")
+    end
+
+    test "publishes both drills' results, each measured on a runner of its own", %{upgrade_jobs: jobs} do
+      assert jobs["publish"] =~ "needs: [upgrade-chaos, format-chaos]"
+      assert jobs["publish"] =~ ~r/^          pattern: chaos-\*$/m
+      job = jobs["format-chaos"]
+      assert job =~ "results/chaos-format.json\" scripts/docker-format-chaos.sh"
+      assert job =~ ~r/^          name: chaos-format$/m
+      # its releases are tags, exported by git
+      assert job =~ "fetch-depth: 0"
+      refute job =~ "inputs."
     end
 
     test "takes an optional phase 3 window, read only through the environment and checked before the run",
@@ -162,14 +180,17 @@ defmodule PublishWorkflowsTest do
     end
 
     test "keeps every run's evidence, passing or not, for 30 days", %{upgrade_jobs: jobs} do
-      job = jobs["upgrade-chaos"]
-      assert job =~ ~r/^          CHAOS_KEEP_EVIDENCE: always$/m
-      assert job =~ ~r/if-no-files-found: warn\n          retention-days: 30\n/
+      for job <- [jobs["upgrade-chaos"], jobs["format-chaos"]] do
+        assert job =~ ~r/^          CHAOS_KEEP_EVIDENCE: always$/m
+        assert job =~ ~r/if-no-files-found: warn\n          retention-days: 30\n/
+      end
     end
 
-    test "the drill itself holds no App token and no environment", %{upgrade_jobs: jobs} do
-      refute jobs["upgrade-chaos"] =~ "environment:"
-      refute jobs["upgrade-chaos"] =~ "create-github-app-token"
+    test "the drills themselves hold no App token and no environment", %{upgrade_jobs: jobs} do
+      for job <- [jobs["upgrade-chaos"], jobs["format-chaos"]] do
+        refute job =~ "environment:"
+        refute job =~ "create-github-app-token"
+      end
     end
   end
 

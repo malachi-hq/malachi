@@ -101,6 +101,7 @@ defmodule Malachi.Console.AccessMatrixTest do
                   {"GET", "/api/v1/me"},
                   {"GET", "/api/v1/producers"},
                   {"GET", "/api/v1/cluster"},
+                  {"GET", "/api/v1/flags"},
                   {"GET", "/api/v1/ring/vnodes"},
                   {"GET", "/api/v1/topics"},
                   {"GET", "/api/v1/topics/matrix_absent/ranges"},
@@ -151,6 +152,8 @@ defmodule Malachi.Console.AccessMatrixTest do
 
   # Every mutation, written out, so a new one is a decision made here as well.
   @mutation_routes [
+    "/api/v1/flags/matrix_absent/enable",
+    "/api/v1/flags/matrix_absent/pause",
     "/api/v1/policies/matrix_absent/define",
     "/api/v1/policies/matrix_absent/delete",
     "/api/v1/topics/matrix_absent/policy/bind",

@@ -65,6 +65,14 @@ defmodule Mix.Tasks.Malachi.Docs.Results do
       title: "Rolling upgrade certification results",
       generator: "`scripts/docker-upgrade-chaos.sh`, the rolling upgrade and rollback drill",
       how_to: {"../guides/running-chaos-drills.md", "Running the chaos drills"}
+    },
+    %{
+      kind: :chaos,
+      source: "chaos-format.json",
+      output: "chaos-format-results.md",
+      title: "Batch format activation certification results",
+      generator: "`scripts/docker-format-chaos.sh`, the batch format activation and refused rollback drill",
+      how_to: {"../guides/running-chaos-drills.md", "Running the chaos drills"}
     }
   ]
 

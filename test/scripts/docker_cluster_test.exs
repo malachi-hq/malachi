@@ -141,8 +141,14 @@ defmodule DockerClusterTest do
     end
 
     test "a segment format or a flag setting that does not exist", ctx do
-      assert {output, 2} = run_script(ctx, [{"MALACHI_SEGMENT_FORMAT", "batches"}])
-      assert output =~ "MALACHI_SEGMENT_FORMAT must be record or batch, got 'batches'"
+      assert {output, 2} = run_script(ctx, [{"SEGMENT_FORMAT", "batches"}])
+      assert output =~ "SEGMENT_FORMAT must be record or batch, got 'batches'"
+      assert {output, 2} = run_script(ctx, [{"SEGMENT_FORMAT_BY", "luck"}])
+      assert output =~ "SEGMENT_FORMAT_BY must be flag or env, got 'luck'"
+      assert {output, 2} = run_script(ctx, [{"SEGMENT_FORMAT", "batch"}, {"SEGMENT_FORMAT_BY", "env"}])
+      assert output =~ "SEGMENT_FORMAT_BY=env needs a NODE_IMAGE"
+      assert {output, 2} = run_script(ctx, [{"MALACHI_SEGMENT_FORMAT", "batch"}])
+      assert output =~ "MALACHI_SEGMENT_FORMAT is not read here; use SEGMENT_FORMAT"
       assert {output, 2} = run_script(ctx, [{"VERBATIM_REPLICATION", "on"}])
       assert output =~ "VERBATIM_REPLICATION must be 0 or 1, got 'on'"
       assert {output, 2} = run_script(ctx, [{"SETTLE_S", "0"}])
@@ -289,22 +295,34 @@ defmodule DockerClusterTest do
     end
 
     test "VERBATIM_REPLICATION=1 has every node see the flag before the generator starts", ctx do
-      env = [{"RFS", "3"}, {"VERBATIM_REPLICATION", "1"}, {"MALACHI_SEGMENT_FORMAT", "batch"}]
+      env = [{"RFS", "3"}, {"VERBATIM_REPLICATION", "1"}, {"SEGMENT_FORMAT", "batch"}]
       assert {_output, 0} = run_script(ctx, env ++ [{"ARM", "on"}, {"OUT", ctx.out}])
       args = Enum.map(docker_calls(ctx), & &1.args)
 
       assert enabled = Enum.find_index(args, &(&1 =~ "malachi.flag enable verbatim_replication"))
       assert generator = Enum.find_index(args, &(&1 =~ "--scenario produce"))
 
-      for n <- 1..3 do
-        seen = for {call, i} <- Enum.with_index(args), call =~ "malachi-cluster-#{n} " and call =~ "enabled?", do: i
+      assert batches = Enum.find_index(args, &(&1 =~ "malachi.flag enable batch_format --accept-floor 0.30.0 "))
+
+      for n <- 1..3, flag <- ~w(verbatim_replication batch_format) do
+        seen = for {call, i} <- Enum.with_index(args), call =~ "malachi-cluster-#{n} " and call =~ ":#{flag}]", do: i
         assert [first, second] = seen
-        assert enabled < first and second < generator
+        assert enabled < first and batches < first and second < generator
       end
 
+      # A node of this tree refuses to start on the variable.
+      assert [up] = compose_calls(ctx, ["up"])
+      assert up.env["FORMAT"] in [nil, ""]
+      assert [%{"arm" => "on", "segment_format" => "batch", "verbatim_replication" => true}] = cases(ctx)
+    end
+
+    test "SEGMENT_FORMAT_BY=env asks an older image for batches through its environment, and touches no flag", ctx do
+      env = [{"RFS", "3"}, {"NODE_IMAGE", "other:build"}, {"SEGMENT_FORMAT", "batch"}, {"SEGMENT_FORMAT_BY", "env"}]
+      assert {_output, 0} = run_script(ctx, env ++ [{"OUT", ctx.out}])
+      refute Enum.any?(docker_calls(ctx), &(&1.args =~ "malachi.flag"))
       assert [up] = compose_calls(ctx, ["up"])
       assert up.env["FORMAT"] == "batch"
-      assert [%{"arm" => "on", "segment_format" => "batch", "verbatim_replication" => true}] = cases(ctx)
+      assert [%{"segment_format" => "batch"}] = cases(ctx)
     end
 
     test "VERBATIM_REPLICATION=0 leaves the flag alone and waits as long", ctx do
@@ -1042,6 +1060,8 @@ defmodule DockerClusterTest do
       {"STALL_SECONDS", nil},
       {"MALACHI_DIST_BUF_BUSY_LIMIT_KB", nil},
       {"MALACHI_SEGMENT_FORMAT", nil},
+      {"SEGMENT_FORMAT", nil},
+      {"SEGMENT_FORMAT_BY", nil},
       {"NODE_IMAGE", nil},
       {"VERBATIM_REPLICATION", nil},
       {"SETTLE_S", nil},
@@ -1142,9 +1162,11 @@ defmodule DockerClusterTest do
       *"malachi.flag enable verbatim_replication"*)
         [ "${STUB_FLAG:-}" = refused ] && { echo "these nodes are not alive or do not support that flag: x"; exit 1; }
         echo "cluster flag enabled: verbatim_replication"; exit 0 ;;
-      *"ClusterFlagsCache, :enabled?, [:verbatim_replication]"*)
+      *"malachi.flag enable batch_format"*) echo "cluster flag enabled: batch_format"; exit 0 ;;
+      *"ClusterFlagsCache, :enabled?, ["*)
         [ "$2" = "${STUB_FLAG_UNSEEN_BY:-}" ] && { echo false; exit 0; }
-        if [ -f "$STUB_LOG.seen.$2" ]; then echo true; else touch "$STUB_LOG.seen.$2"; echo false; fi
+        seen="$*"; seen="${seen##*:enabled?, [:}"; seen="$STUB_LOG.seen.$2.${seen%%]*}"
+        if [ -f "$seen" ]; then echo true; else touch "$seen"; echo false; fi
         exit 0 ;;
     esac
 

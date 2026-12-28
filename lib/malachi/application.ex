@@ -99,6 +99,8 @@ defmodule Malachi.Application do
   @log_policies Malachi.LogPolicies
   # The cluster feature flag store's dedicated ra cluster name (see `cluster_flags_children/1`).
   @log_flags Malachi.LogClusterFlags
+  # How long the flag store's reconciler waits for the store's leader, once this node has read the store.
+  @flags_read_timeout_ms 1_000
 
   def start(_type, _args) do
     # Validate authentication configuration before starting
@@ -282,7 +284,9 @@ defmodule Malachi.Application do
 
   # The cluster's node set (the same list the log stack uses): the configured `:log_nodes`, or the local
   # node when single-node. The replicated user store spans exactly these nodes.
-  defp configured_nodes do
+  @doc "The nodes this cluster is configured with (`MALACHI_LOG_NODES`), or this one alone."
+  @spec configured_nodes() :: [node()]
+  def configured_nodes do
     case Application.get_env(:malachi, :log_nodes, []) do
       [] -> [node()]
       configured -> configured
@@ -375,13 +379,15 @@ defmodule Malachi.Application do
   single-node deployment, and the flag pass has to run there too. A one-node deployment still commits to
   a format-changing feature, and still must not come back on a build that cannot read what it wrote.
   """
-  @spec cluster_flags_child([node()]) :: Supervisor.child_spec()
-  def cluster_flags_child(nodes) do
-    server_id = {@log_flags, node()}
+  @spec cluster_flags_child([node()], atom()) :: Supervisor.child_spec()
+  def cluster_flags_child(nodes, store \\ @log_flags) do
+    server_id = {store, node()}
 
     reconcile = fn ->
-      if length(nodes) > 1, do: ClusterFlagsServer.reconcile(@log_flags, nodes)
-      ClusterFlagsCache.refresh(read: &ClusterFlagsServer.read(server_id, &1))
+      if length(nodes) > 1, do: ClusterFlagsServer.reconcile(store, nodes)
+      # The first read decides whether this node may serve, so it waits as long as `ra` does.
+      timeout = if ClusterFlagsCache.read?(), do: @flags_read_timeout_ms, else: RaCluster.default_timeout()
+      refresh_cluster_flags(server_id, timeout)
     end
 
     opts = [
@@ -393,39 +399,49 @@ defmodule Malachi.Application do
     %{id: Malachi.LogClusterFlagsReconciler, start: {LeaseReconciler, :start_link, [opts]}}
   end
 
-  @doc """
-  Switches the cluster feature flag named `name` on, from this running node. The entry point
-  `mix malachi.flag` reaches over RPC.
-
-  Refuses, naming them, unless every configured node is alive and advertises the capability the flag
-  names. That population is `MALACHI_LOG_NODES`, not the membership's alive set and not the flag
-  store's Raft members: the first silently omits a node that has just joined on an old build, and the
-  second omits every node not yet upgraded, since a build without the flag machine never joins that
-  group at all.
-
-  `:nodes`, `:reads` and `:known` override that population, the membership view and the flag registry;
-  they exist so the wiring can be driven from a test while this build's own registry is still empty.
-  """
-  @spec enable_cluster_flag(String.t(), keyword()) :: :ok | {:error, term()}
-  def enable_cluster_flag(name, opts \\ []) do
-    nodes = Keyword.get(opts, :nodes, configured_nodes())
-    reads = Keyword.get(opts, :reads, membership_reads())
-    known = Keyword.get(opts, :known, Capabilities.known())
-
-    ClusterFlagsServer.enable({@log_flags, node()}, name, nodes, reads, known)
+  # One pass over the flag store, in the reconciler's process. `timeout` bounds a read that asks the leader: one that
+  # gets no answer is tried again on the next pass, and holds the reconciler no longer than that.
+  defp refresh_cluster_flags(server_id, timeout, opts \\ []) do
+    read = &ClusterFlagsServer.read(server_id, &1, timeout)
+    ClusterFlagsCache.refresh([read: read, adopt: &adopt_cluster_flag/1] ++ opts)
   end
 
   @doc """
-  What this cluster knows and what it has switched on: `%{known: [flag], enabled: [flag]}`, read
-  through consensus so an operator never sees a stale answer to a question they are about to act on.
+  What this node does locally the first time it sees `flag` switched on, before anything here acts on it.
+
+  The batch format raises the data directory's format marker to its activated level
+  (`Malachi.Storage.FormatMarker`), which is where the rollback floor is recorded. Every start adopts every
+  enabled flag again, since the cache begins empty: the raise is idempotent, and it is what a node that joined
+  after the flip, or was down during it, gets its marker from.
   """
-  @spec cluster_flags() :: {:ok, %{known: [atom()], enabled: [atom()]}} | {:error, term()}
-  def cluster_flags do
-    case ClusterFlagsServer.read({@log_flags, node()}, :consistent) do
-      {:ok, flags} -> {:ok, %{known: Capabilities.known(), enabled: ClusterFlags.enabled(flags)}}
-      {:error, reason} -> {:error, reason}
-    end
+  @spec adopt_cluster_flag(ClusterFlags.flag()) :: :ok | {:error, term()}
+  def adopt_cluster_flag(:batch_format),
+    do: FormatMarker.raise_to(log_data_dir(), FormatMarker.batch_activated_format())
+
+  def adopt_cluster_flag(_flag), do: :ok
+
+  @doc """
+  Has this node read the flag store now, through consensus, and adopt what it says, rather than on its reconciler's
+  next pass. Answers whether it now acts on `flag` being in `state`: `:pending` when the read, the adoption or the wait
+  for either failed, which the next pass tries again.
+
+  It runs in the reconciler's own process, so it cannot interleave with a pass that read the store before the change.
+  """
+  @spec adopt_cluster_flags_now(ClusterFlags.flag(), :on | :paused) :: :adopted | :pending
+  def adopt_cluster_flags_now(flag, state) do
+    LeaseReconciler.run(Malachi.LogClusterFlagsReconciler, fn ->
+      refresh_cluster_flags(cluster_flags_server(), @flags_read_timeout_ms, mode: :consistent)
+    end)
+
+    adopted? = ClusterFlagsCache.enabled?(flag) and ClusterFlagsCache.active?(flag) == (state == :on)
+    if adopted?, do: :adopted, else: :pending
+  catch
+    :exit, _not_answered -> :pending
   end
+
+  @doc "The member of the flag store this node hosts."
+  @spec cluster_flags_server() :: ClusterFlagsServer.server_id()
+  def cluster_flags_server, do: {@log_flags, node()}
 
   @doc """
   The membership view as `node -> {status, attributes}`, for the capability check.
@@ -436,10 +452,15 @@ defmodule Malachi.Application do
   @spec membership_reads() :: Capabilities.reads()
   def membership_reads do
     case Process.whereis(Malachi.LogMembership) do
-      nil -> local_only_reads()
-      _pid -> view_reads(MembershipServer.view(Malachi.LogMembership))
+      nil -> membership_reads(nil)
+      _pid -> membership_reads(MembershipServer.view(Malachi.LogMembership))
     end
   end
+
+  @doc "`membership_reads/0` over a `view` already taken, or `nil` for a node that runs no membership."
+  @spec membership_reads(Membership.t() | nil) :: Capabilities.reads()
+  def membership_reads(nil), do: local_only_reads()
+  def membership_reads(view), do: view_reads(view)
 
   defp local_only_reads do
     this = node()

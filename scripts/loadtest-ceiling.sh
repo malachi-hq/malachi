@@ -27,6 +27,12 @@
 #   MARKER_TIMEOUT=300  MALACHI_USER=admin  MALACHI_PASS=admin123  MALACHI_PORT=4040
 #   MALACHI_DASHBOARD_PORT=4041  CURL=curl (the client the flush scrape uses)
 #   BOOT_POLL_S=1  BOOT_SETTLE_S=1.5 (how often a booting server's port is tried, and the wait once it opens)
+#   AA_CONTROL=1 (0 skips the repeat of the headline peak, for a caller that repeats whole arms itself)
+#   SERVER_ROOT=<this tree>  the checkout the server is booted from; the generator is always this tree's
+#   BATCH_FORMAT=0 (1 switches the batch_format cluster flag on over the console API at every boot, and fails the point
+#     unless the node acts on it. The node must be able to audit the change: MALACHI_AUDIT_LOG_FILE has to be writable)
+#   SERVER_SEGMENT_FORMAT  the server's MALACHI_SEGMENT_FORMAT, for a SERVER_ROOT from before that flag
+#   MALACHI_CONSOLE_PORT=4042
 # Exit: 0 with a headline peak, 1 without one ($OUT is still written) or on a failed step, 2 on invalid
 # knobs.
 #
@@ -82,6 +88,19 @@ if ! awk -v s="$BOOT_POLL_S" 'BEGIN { exit !(s > 0) }'; then
   echo "BOOT_POLL_S must be above 0, got '$BOOT_POLL_S'" >&2
   exit 2
 fi
+AA_CONTROL="${AA_CONTROL:-1}"
+BATCH_FORMAT="${BATCH_FORMAT:-0}"
+for knob in AA_CONTROL BATCH_FORMAT; do
+  case "${!knob}" in
+    0 | 1) ;;
+    *) echo "$knob must be 0 or 1, got '${!knob}'" >&2; exit 2 ;;
+  esac
+done
+SERVER_ROOT="${SERVER_ROOT:-$ROOT}"
+[ -f "$SERVER_ROOT/mix.exs" ] || { echo "SERVER_ROOT is not a checkout: $SERVER_ROOT" >&2; exit 2; }
+# Only the server gets it: this tree's own configuration, which the generator loads, refuses `batch`.
+server_env=()
+if [ -n "${SERVER_SEGMENT_FORMAT:-}" ]; then server_env+=("MALACHI_SEGMENT_FORMAT=$SERVER_SEGMENT_FORMAT"); fi
 # The span sampled inside the measured window: one second short of DUR when DUR allows it. The window
 # ends when the generator stops measuring, and a generator that has already exited by the closing read
 # leaves its side unsampled.
@@ -211,6 +230,7 @@ wait_for_marker() { # wait_for_marker <marker> <gen_pid>
 source "$ROOT/scripts/metrics_scrape_lib.sh"
 CURL="${CURL:-curl}"
 DASHBOARD_URL="http://127.0.0.1:${MALACHI_DASHBOARD_PORT:-4041}"
+CONSOLE_URL="http://127.0.0.1:${MALACHI_CONSOLE_PORT:-4042}"
 # The curl transport: dashboard_request, ms_http_post and ms_http_get, with the password and the token
 # on curl's stdin rather than its argv (#180).
 # shellcheck source=scripts/lib/dashboard_curl.sh
@@ -245,7 +265,7 @@ boot_server() {
   # off for the same reason (a spinning scheduler would burn a pinned core doing nothing).
   # shellcheck disable=SC2086  # $srv_pin is a controlled 'taskset -c N' prefix (or empty); split intended
   MIX_ENV=dev ERL_AFLAGS="+S ${SRV_BUDGET}:${SRV_BUDGET} +sbwt none +sbwtdcpu none +sbwtdio none" \
-    $srv_pin mix run --no-halt >> "$SERVER_LOG" 2>&1 &
+    env -C "$SERVER_ROOT" ${server_env[@]+"${server_env[@]}"} $srv_pin mix run --no-halt >> "$SERVER_LOG" 2>&1 &
   SERVER_PID=$!
   # 60 tries at the default poll; the same 60 seconds at any other
   local tries
@@ -256,7 +276,7 @@ boot_server() {
     sleep "$BOOT_POLL_S"
   done
   port_open || { echo "server did not open :$MALACHI_PORT; see $SERVER_LOG" >&2; return 1; }
-  # taskset/mix exec straight into the beam, so $! IS the server beam: sample and kill it directly.
+  # env/taskset/mix exec straight into the beam, so $! IS the server beam: sample and kill it directly.
   BEAM_PID="$SERVER_PID"
   return 0
 }
@@ -267,6 +287,17 @@ kill_server() {
   SERVER_PID=""; BEAM_PID=""
 }
 trap kill_server EXIT
+
+# Switches batch_format on through the console API, as the session $1. The one node acts on it before it answers, so the
+# first segment the generator opens is already in batches; anything else is a point measured in the wrong format.
+enable_batch_format() { # enable_batch_format <token>
+  local answer
+  answer="$(ms_http_post_as "$CONSOLE_URL/api/v1/flags/batch_format/enable" \
+    '{"accept_floor":"0.30.0","expected":{"state":"off"}}' "$1")" &&
+    jq -e '.result.state == "on" and .result.adoption == "adopted"' > /dev/null 2>&1 <<< "$answer" && return 0
+  echo "the batch_format flag is not on: $answer" >&2
+  return 1
+}
 
 # run_point <batch> <conns> <out.json>: one generator run against a fresh server, written to <out.json>
 # with the CPU attribution stamped on. Nothing is written for a run whose generator failed.
@@ -286,6 +317,11 @@ run_point() {
   if ! flush_token="$(ms_login "$MALACHI_USER" "$MALACHI_PASS")"; then
     flush_login_failure="$flush_token"
     flush_token=""
+  fi
+
+  if [ "$BATCH_FORMAT" = 1 ] && ! enable_batch_format "$flush_token"; then
+    kill_server
+    return 1
   fi
 
   # The generator runs in the background so its pid can be sampled alongside the server's; its exit
@@ -403,7 +439,7 @@ done <<< "$points"
 # The A-A control: the headline peak once more, on a fresh server, after everything else. How far it
 # moves is the noise floor the published curve is read against.
 peak_connections="$(ceiling peak --run-dir "$RUN_DIR" --sweep "$SWEEP" | grep -E '^[0-9]+$' | tail -n 1)"
-if [ -n "$peak_connections" ]; then
+if [ -n "$peak_connections" ] && [ "$AA_CONTROL" = 1 ]; then
   echo ">> A-A control: batch=$headline connections=$peak_connections ($((SECONDS - started))s elapsed)" >&2
   run_point "$headline" "$peak_connections" "$RUN_DIR/aa-b$headline-c$peak_connections.json" < /dev/null
 fi

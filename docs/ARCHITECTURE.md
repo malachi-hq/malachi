@@ -80,6 +80,10 @@ never mixed inside it (`Malachi.Log.Frames`):
   without computing the checksum again, and every scan checks that each batch starts where the previous one
   ended, which is what catches a flipped bit there.
 
+Which one a new segment gets is the cluster flag `batch_format` (see the
+[operations guide](guides/operations.md#the-batch-storage-format)), read once when the segment is registered. A change of
+the flag reaches a range when its next segment opens.
+
 The format travels with every write: the frontend that registers a segment records its format in the control
 plane, passes it to the primary, and the primary's push carries it to the followers, so every replica writes
 the frames the control plane named. A reader takes the format from the magic of a file's first frame.
@@ -252,8 +256,8 @@ flowchart LR
 
 ### Records or frames
 
-The primary encodes a batch once, for its own disk. What it then sends each follower has two shapes, chosen by
-the cluster flag `verbatim_replication` (see the
+The primary encodes a batch once, for its own disk. What it then sends each follower has two shapes. A batch segment
+always goes as frames. For a record segment the cluster flag `verbatim_replication` chooses (see the
 [operations guide](guides/operations.md#cluster-flags)):
 
 - **Flag off: records.** The push carries the records, uncompressed, and every follower encodes them again.
@@ -262,8 +266,8 @@ the cluster flag `verbatim_replication` (see the
   of the segment's format, as one binary, with their first and last offsets and record count. A follower
   encodes nothing and decompresses nothing. It checks the run and writes the bytes it was sent.
 
-Catch-up, healing's backfill and the scrub's repair follow the same flag through `Malachi.Cluster.Catchup`: with
-it on they read the source's committed frames (`Malachi.Cluster.ReplicationServer.read_frames/5`, at most 256 KiB and always at
+Catch-up, healing's backfill and the scrub's repair follow the same rule through `Malachi.Cluster.Catchup`: for
+frames they read the source's committed frames (`Malachi.Cluster.ReplicationServer.read_frames/5`, at most 256 KiB and always at
 least one frame) and write those bytes on the target. Consumers read records either way.
 
 What makes it safe to write bytes another node encoded:

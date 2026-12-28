@@ -8,6 +8,7 @@ defmodule Malachi.Cluster.VerbatimPushTest do
   import ExUnit.CaptureLog
 
   alias Malachi.BatchCodec
+  alias Malachi.Cluster.Catchup
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Record
@@ -26,7 +27,7 @@ defmodule Malachi.Cluster.VerbatimPushTest do
     name = :"verbatim_#{System.unique_integer([:positive])}"
     directory = TmpDir.path("malachi_verbatim")
     on_exit(fn -> File.rm_rf!(directory) end)
-    opts = Keyword.merge([name: name, directory: directory, verbatim: fn -> true end], opts)
+    opts = Keyword.merge([name: name, directory: directory, verbatim: fn _format -> true end], opts)
     start_supervised!({ReplicationServer, opts}, id: name)
     {name, directory}
   end
@@ -85,7 +86,7 @@ defmodule Malachi.Cluster.VerbatimPushTest do
     end
 
     test "with the flag off the follower encodes, which the same trace sees" do
-      [{p, _}, {f, _}] = for _ <- 1..2, do: start(verbatim: fn -> false end)
+      [{p, _}, {f, _}] = for _ <- 1..2, do: start(verbatim: fn _format -> false end)
 
       for {format, expected, segment} <- [{:record, Record, {{"r", 0}, 0}}, {:batch, BatchCodec, {{"b", 0}, 0}}] do
         calls =
@@ -99,7 +100,7 @@ defmodule Malachi.Cluster.VerbatimPushTest do
 
     test "the flag picks the shape of each push, and the other shape keeps its exact tuple" do
       flag = :atomics.new(1, [])
-      {p, _} = start(verbatim: fn -> :atomics.get(flag, 1) == 1 end)
+      {p, _} = start(verbatim: fn _format -> :atomics.get(flag, 1) == 1 end)
       primary = {p, node()}
       [first, second, third] = for v <- ~w(a b c), do: records([v])
 
@@ -127,7 +128,7 @@ defmodule Malachi.Cluster.VerbatimPushTest do
 
     test "pushes queued behind the window before the flag came on are applied in order with the new ones" do
       flag = :atomics.new(1, [])
-      {p, pd} = start(verbatim: fn -> :atomics.get(flag, 1) == 1 end, replication_window: 1)
+      {p, pd} = start(verbatim: fn _format -> :atomics.get(flag, 1) == 1 end, replication_window: 1)
       {f, fd} = start()
       follower = Process.whereis(f)
       :sys.suspend(follower)
@@ -146,17 +147,32 @@ defmodule Malachi.Cluster.VerbatimPushTest do
 
     test "a primary with no follower never asks for the shape" do
       test = self()
-      {p, _} = start(verbatim: fn -> send(test, :asked) && true end)
+      {p, _} = start(verbatim: fn _format -> send(test, :asked) && true end)
 
       assert {:ok, 0} = ReplicationServer.replicate(p, @segment, [p], 0, records(~w(a)))
       refute_received :asked
     end
 
-    test "a server started with no option follows the cluster flag, which is off" do
+    test "a server started with no option pushes a batch segment as frames, whatever the cluster flag says" do
+      {p, pd} = start(verbatim: &Catchup.verbatim?/1)
+      {f, fd} = start(verbatim: &Catchup.verbatim?/1)
+
+      calls =
+        CallTrace.calls(@encoders, [pids: [Process.whereis(f)]], fn ->
+          assert {:ok, 1} = ReplicationServer.replicate(p, @segment, [p, f], 0, records(~w(a b)), :batch)
+          assert eventually(fn -> values(f) == ~w(a b) end)
+        end)
+
+      assert calls == []
+      assert bytes(fd) == bytes(pd)
+    end
+
+    test "a server started with no option follows the cluster flag, which is off, for a record segment" do
       {p, _} = start()
-      assert :sys.get_state(p).verbatim.()
+      assert :sys.get_state(p).verbatim.(:record)
       {:ok, server} = ReplicationServer.start_link(directory: TmpDir.path("malachi_verbatim_default"))
-      refute :sys.get_state(server).verbatim.()
+      refute :sys.get_state(server).verbatim.(:record)
+      assert :sys.get_state(server).verbatim.(:batch)
       GenServer.stop(server)
     end
   end

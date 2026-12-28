@@ -19,7 +19,8 @@
 # scripts/docker-storage-chaos.sh; shared plumbing lives in scripts/chaos_lib.sh.
 #
 # The cluster runs with verbatim replication on (the flag a cluster ends up with after an upgrade);
-# VERBATIM_REPLICATION=0 leaves it off.
+# VERBATIM_REPLICATION=0 leaves it off. Its segments stay in the record format, which is what a cluster writes until
+# an operator switches batch_format on; BATCH_FORMAT=1 switches it on.
 #
 # Usage: scripts/docker-chaos-test.sh    (requires the Docker cluster images; builds them if needed)
 set -uo pipefail
@@ -43,7 +44,7 @@ source "$(dirname "$0")/chaos_lib.sh"
 
 build_images
 start_cluster
-enable_verbatim_replication || abort_run "$FLAG_PROBLEM"
+enable_storage_flags || abort_run "$FLAG_PROBLEM"
 start_checker "$CHECKER_WINDOW_S"
 start_traffic $((CHECKER_WINDOW_S - 20))
 sleep 15

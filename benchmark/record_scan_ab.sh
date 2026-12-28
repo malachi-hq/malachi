@@ -43,10 +43,8 @@ run_one() {
     open) [ "$arm" = branch ] || return 0; tree=$BRANCH ;;
     *) tree=$BRANCH ;;
   esac
-  format=record
-  [ "$kase" = scan_batch ] && format=batch
   rm -rf "$DATA" && mkdir -p "$DATA"
-  if ! (cd "$tree" && MALACHI_SEGMENT_FORMAT=$format AB_MODE=sample AB_CASE=$kase AB_ARM=$arm \
+  if ! (cd "$tree" && AB_MODE=sample AB_CASE=$kase AB_ARM=$arm \
     mix run --no-start benchmark/record_scan_ab.exs) >"$OUT/$kase/$rep-$arm.out" 2>&1; then
     tail -40 "$OUT/$kase/$rep-$arm.out" >&2
     exit 1

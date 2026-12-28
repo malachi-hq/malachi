@@ -38,6 +38,7 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Broker.Skip
   alias Malachi.BrokerServer.ConsumeIndex
   alias Malachi.Cluster.BoundedFanout
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
@@ -602,7 +603,7 @@ defmodule Malachi.BrokerServer do
       |> maybe_put(:placement_policy, placement_policy)
       |> Keyword.put(
         :segment_format,
-        Keyword.get(opts, :segment_format, Application.get_env(:malachi, :segment_format, :record))
+        Keyword.get(opts, :segment_format, &flagged_segment_format/0)
       )
       |> with_metadata_authority(
         metadata_cluster,
@@ -2820,6 +2821,9 @@ defmodule Malachi.BrokerServer do
       DSRSM.update_vnode(dsrsm, topic, &ReplicatedMetadata.apply_command(server_id, &1, command))
     end
   end
+
+  # The format the next segment is opened in: batch frames once the cluster flag is on and while it is not paused.
+  defp flagged_segment_format, do: if(ClusterFlagsCache.active?(:batch_format), do: :batch, else: :record)
 
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)

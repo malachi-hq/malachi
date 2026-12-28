@@ -61,11 +61,82 @@ defmodule Malachi.Cluster.ClusterFlagsTest do
       assert ClusterFlags.enabled(state) == [:batch_format]
     end
 
-    test "there is no command that switches a flag off" do
-      # The grow-only property is what makes the local cache safe to lag and the log safe to replay in
-      # any order. A release that adds a :disable_flag command breaks both, and this is where it is
-      # noticed.
-      assert Map.keys(ClusterFlags.command_versions()) == [{:enable_flag, 2}]
+    test "there is no command that takes a flag out of the set" do
+      # That the set only grows is what makes the local cache safe to lag and the startup refusal safe to rely on.
+      # A pause does not break it: the flag stays enabled. A command that removed one would, and this is where a
+      # new command is noticed.
+      assert Enum.sort(Map.keys(ClusterFlags.command_versions())) ==
+               [{:enable_flag, 2}, {:enable_flag, 3}, {:pause_flag, 3}]
+    end
+  end
+
+  describe "apply/2, pausing and resuming" do
+    test "a flag goes off, on, paused and on again, each step from the state its caller saw" do
+      state = ClusterFlags.new()
+      assert ClusterFlags.state(state, :batch_format) == :off
+
+      assert {state, :ok} = ClusterFlags.apply(state, {:enable_flag, :batch_format, :off})
+      assert ClusterFlags.state(state, :batch_format) == :on
+
+      assert {state, :ok} = ClusterFlags.apply(state, {:pause_flag, :batch_format, :on})
+      assert ClusterFlags.state(state, :batch_format) == :paused
+
+      assert {state, :ok} = ClusterFlags.apply(state, {:enable_flag, :batch_format, :paused})
+      assert ClusterFlags.state(state, :batch_format) == :on
+    end
+
+    test "a paused flag is still enabled, so a build that lacks it is still refused" do
+      state = applied([{:enable_flag, :batch_format, :off}, {:pause_flag, :batch_format, :on}])
+
+      assert ClusterFlags.enabled?(state, :batch_format)
+      assert ClusterFlags.enabled(state) == [:batch_format]
+      assert ClusterFlags.paused(state) == [:batch_format]
+    end
+
+    test "a command whose caller saw another state is refused with the state unchanged" do
+      off = ClusterFlags.new()
+      on = applied([{:enable_flag, :batch_format, :off}])
+      paused = applied([{:enable_flag, :batch_format, :off}, {:pause_flag, :batch_format, :on}])
+
+      for {state, actual} <- [{off, :off}, {on, :on}, {paused, :paused}],
+          expected <- [:off, :on, :paused, :nonsense, "on"],
+          expected != actual,
+          tag <- [:enable_flag, :pause_flag] do
+        assert ClusterFlags.apply(state, {tag, :batch_format, expected}) == {state, {:error, :flag_changed}}
+      end
+    end
+
+    test "an operator resuming does not undo a pause ordered after they looked" do
+      # Both saw the flag paused. One resumes it, a third pauses it again, and the second resume is late.
+      state = applied([{:enable_flag, :f, :off}, {:pause_flag, :f, :on}, {:enable_flag, :f, :paused}])
+      assert {^state, {:error, :flag_changed}} = ClusterFlags.apply(state, {:enable_flag, :f, :paused})
+    end
+
+    test "a flag that is not on cannot be paused" do
+      assert ClusterFlags.apply(ClusterFlags.new(), {:pause_flag, :batch_format, :off}) ==
+               {ClusterFlags.new(), {:error, :flag_not_enabled}}
+    end
+
+    test "pausing a paused flag from that state answers ok and changes nothing" do
+      state = applied([{:enable_flag, :f, :off}, {:pause_flag, :f, :on}])
+      assert ClusterFlags.apply(state, {:pause_flag, :f, :paused}) == {state, :ok}
+    end
+
+    test "the unconditional command never resumes a paused flag" do
+      state = applied([{:enable_flag, :f, :off}, {:pause_flag, :f, :on}])
+      assert ClusterFlags.apply(state, {:enable_flag, :f}) == {state, :ok}
+    end
+
+    test "a flag that is not an atom is refused, not raised on" do
+      for tag <- [:enable_flag, :pause_flag] do
+        assert ClusterFlags.apply(ClusterFlags.new(), {tag, "f", :off}) == {ClusterFlags.new(), {:error, :invalid_flag}}
+      end
+    end
+
+    test "the state a release before the pause wrote is the state it is now" do
+      # A member restored from an older snapshot and one that replayed the log must hold the same term.
+      assert applied([{:enable_flag, :f}]) == applied([{:enable_flag, :f, :off}])
+      assert Map.from_struct(applied([{:enable_flag, :f}])) == %{enabled: %{f: true}}
     end
   end
 
@@ -74,7 +145,19 @@ defmodule Malachi.Cluster.ClusterFlagsTest do
       # At 0 a member on a pre-bridge build would skip the command instead of refusing it, which is the
       # exact divergence the machine version exists to close. Registering it at 2 is what makes the
       # refusal below happen.
-      assert ClusterFlags.command_versions() == %{{:enable_flag, 2} => 2}
+      assert ClusterFlags.command_versions()[{:enable_flag, 2}] == 2
+    end
+
+    test "a member below machine version 19 refuses the conditional commands with the state unchanged" do
+      refused = fn _meta, _command, _state -> flunk("the gate let a command through") end
+
+      for command <- [{:enable_flag, :f, :off}, {:pause_flag, :f, :on}] do
+        key = {elem(command, 0), 3}
+        assert gate(18, command, refused) == {ClusterFlags.new(), {:error, {:unsupported_command, key, 19, 18}}}
+      end
+
+      assert {state, :ok} = gate(19, {:enable_flag, :f, :off}, &apply_pure/3)
+      assert ClusterFlags.state(state, :f) == :on
     end
 
     test "a member still at machine version 1 refuses the command rather than applying it" do
@@ -111,6 +194,32 @@ defmodule Malachi.Cluster.ClusterFlagsTest do
       assert ClusterFlags.enabled(replayed) == ClusterFlags.enabled(folded)
       assert ClusterFlags.enabled(folded) == commands |> Enum.uniq() |> Enum.sort()
     end
+  end
+
+  property "no sequence of commands takes a flag out of the enabled set" do
+    commands =
+      StreamData.bind(member_of([:a, :b]), fn flag ->
+        StreamData.bind(member_of([:off, :on, :paused]), fn expected ->
+          member_of([{:enable_flag, flag}, {:enable_flag, flag, expected}, {:pause_flag, flag, expected}])
+        end)
+      end)
+
+    check all(log <- list_of(commands, max_length: 30)) do
+      Enum.reduce(log, ClusterFlags.new(), fn command, state ->
+        {next, _reply} = ClusterFlags.apply(state, command)
+
+        assert ClusterFlags.enabled(state) -- ClusterFlags.enabled(next) == []
+        assert ClusterFlags.paused(next) -- ClusterFlags.enabled(next) == []
+        next
+      end)
+    end
+  end
+
+  defp applied(commands) do
+    Enum.reduce(commands, ClusterFlags.new(), fn command, state ->
+      assert {state, :ok} = ClusterFlags.apply(state, command)
+      state
+    end)
   end
 
   defp enable(flag, state), do: state |> ClusterFlags.apply({:enable_flag, flag}) |> elem(0)

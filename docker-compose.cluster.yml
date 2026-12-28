@@ -98,7 +98,8 @@ x-malachi-node: &malachi-node
     # them tiny, because otherwise no `.idx` exists in a test window and its integrity is untestable.
     MALACHI_LOG_ROLL_MAX_BYTES: "${MALACHI_LOG_ROLL_MAX_BYTES:-}"
     MALACHI_LOG_ROLL_MAX_AGE_MS: "${MALACHI_LOG_ROLL_MAX_AGE_MS:-}"
-    # How new segments frame their records (#202): record by default; the drills also run with batch.
+    # How new segments frame their records, for the images of a release that reads it: a build of this tree takes the
+    # format from the batch_format cluster flag, ignores `record` here and refuses to start on `batch`.
     MALACHI_SEGMENT_FORMAT: "${MALACHI_SEGMENT_FORMAT:-record}"
     # Integrity scrub. Unset keeps the production defaults (enabled, one segment a minute); the
     # storage-chaos drill turns the cadence way up so a repair happens inside a test window, and

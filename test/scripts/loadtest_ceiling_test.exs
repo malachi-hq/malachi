@@ -37,6 +37,7 @@ defmodule LoadtestCeilingTest do
   setup %{tmp_dir: dir} do
     root = Path.join(dir, "tree")
     File.mkdir_p!(Path.join(root, "scripts"))
+    File.write!(Path.join(root, "mix.exs"), "")
     File.cp!(@script, Path.join([root, "scripts", "loadtest-ceiling.sh"]))
     File.cp!(@scrape_lib, Path.join([root, "scripts", "metrics_scrape_lib.sh"]))
     File.cp!(@bench_lib, Path.join([root, "scripts", "bench_lib.sh"]))
@@ -60,6 +61,7 @@ defmodule LoadtestCeilingTest do
       log: Path.join(dir, "generator.log"),
       curl_log: Path.join(dir, "curl.log"),
       argv_log: Path.join(dir, "argv.log"),
+      server_log: Path.join(dir, "server-started.log"),
       rules: Path.join(dir, "rules"),
       tmp: dir
     }
@@ -89,6 +91,18 @@ defmodule LoadtestCeilingTest do
       script = File.read!(@script)
       assert script =~ ~s[BOOT_POLL_S="${BOOT_POLL_S:-1}"]
       assert script =~ ~s[BOOT_SETTLE_S="${BOOT_SETTLE_S:-1.5}"]
+    end
+
+    for {knob, value, message} <- [
+          {"AA_CONTROL", "no", "AA_CONTROL must be 0 or 1"},
+          {"BATCH_FORMAT", "batch", "BATCH_FORMAT must be 0 or 1"},
+          {"SERVER_ROOT", "/nonexistent", "SERVER_ROOT is not a checkout"}
+        ] do
+      test "#{knob}=#{value}", ctx do
+        assert {output, 2} = run_script(ctx, [{unquote(knob), unquote(value)}])
+        assert output =~ unquote(message)
+        refute File.exists?(ctx.log)
+      end
     end
 
     test "an unknown generator", ctx do
@@ -264,6 +278,52 @@ defmodule LoadtestCeilingTest do
     end
   end
 
+  describe "comparing builds and formats" do
+    @one_point [{"BATCH_LADDER", "10"}, {"CONNS_LADDER_10", "4"}]
+
+    test "a sweep switches no flag, and passes the server no format", ctx do
+      assert {_output, 0} = run_script(ctx, @one_point)
+      refute Enum.any?(curl_calls(ctx), fn {call, _line} -> call =~ "flags" end)
+      assert File.read!(ctx.server_log) =~ "server format= root=#{ctx.root}\n"
+    end
+
+    test "BATCH_FORMAT=1 switches the flag on at every boot, before the generator, token off argv", ctx do
+      assert {_output, 0} = run_script(ctx, [{"BATCH_FORMAT", "1"} | @one_point])
+      # the point and its A-A repeat: a server of its own each, whose store starts empty
+      assert [first, _second] = for({"POST /api/v1/flags/batch_format/enable", line} <- curl_calls(ctx), do: line)
+      assert first =~ "Authorization: Bearer stub-token"
+      assert first =~ ~s({"accept_floor":"0.30.0","expected":{"state":"off"}})
+
+      argv = ctx.argv_log |> File.read!() |> String.split("\n", trim: true)
+      assert Enum.find_index(argv, &(&1 =~ "flags/batch_format")) < Enum.find_index(argv, &(&1 =~ ~r/^generator /))
+      refute Enum.any?(argv, &(&1 =~ "stub-token"))
+    end
+
+    for {answer, what} <- [{"flagpending", "not adopted"}, {"flagrefused", "refused"}] do
+      test "a flag #{what} measures nothing", ctx do
+        assert {output, 1} = run_script(ctx, [{"BATCH_FORMAT", "1"}, {"STUB_CURL", unquote(answer)} | @one_point])
+        assert output =~ "the batch_format flag is not on"
+        assert generator_calls(ctx) == []
+      end
+    end
+
+    test "AA_CONTROL=0 runs each point once", ctx do
+      assert {_output, 0} = run_script(ctx, [{"AA_CONTROL", "0"} | @one_point])
+      assert generator_calls(ctx) == [{"elixir", 10, 4}]
+      assert read_json!(ctx.out)["sweep"]["aa_control"] == nil
+    end
+
+    test "SERVER_ROOT boots another checkout with its own format, which the generator never sees", ctx do
+      other = Path.join(ctx.tmp, "other")
+      File.mkdir_p!(other)
+      File.write!(Path.join(other, "mix.exs"), "")
+      env = [{"SERVER_ROOT", other}, {"SERVER_SEGMENT_FORMAT", "batch"} | @one_point]
+      assert {_output, 0} = run_script(ctx, env)
+      assert File.read!(ctx.server_log) =~ "server format=batch root=#{other}\n"
+      assert File.read!(ctx.log <> ".format") == "format= \nformat= \n"
+    end
+  end
+
   describe "the server's flush latency" do
     test "each run carries the window between the marker and the generator's exit", ctx do
       assert {_output, 0} = run_script(ctx, [{"BATCH_LADDER", "10"}, {"CONNS_LADDER_10", "4 8"}])
@@ -427,6 +487,7 @@ defmodule LoadtestCeilingTest do
       {"STUB_CURL", "ok"},
       {"STUB_CURL_LOG", ctx.curl_log},
       {"STUB_ARGV_LOG", ctx.argv_log},
+      {"STUB_SERVER_LOG", ctx.server_log},
       # The curl stub answers everything, but a real client must never reach a dashboard another run
       # on this machine is serving.
       {"MALACHI_DASHBOARD_PORT", Integer.to_string(free_port())},
@@ -439,6 +500,12 @@ defmodule LoadtestCeilingTest do
       {"HEADLINE_BATCH", nil},
       {"CONNS_LADDER", nil},
       {"REPS", nil},
+      {"AA_CONTROL", nil},
+      {"BATCH_FORMAT", nil},
+      {"SERVER_ROOT", nil},
+      {"SERVER_SEGMENT_FORMAT", nil},
+      {"MALACHI_SEGMENT_FORMAT", nil},
+      {"MALACHI_CONSOLE_PORT", nil},
       {"PAYLOAD", nil},
       {"PAYLOAD_SEED", nil},
       {"MALACHI_USER", nil},
@@ -474,7 +541,7 @@ defmodule LoadtestCeilingTest do
   defp curl_calls(ctx) do
     if File.exists?(ctx.curl_log) do
       for line <- String.split(File.read!(ctx.curl_log), "\n", trim: true) do
-        [_, call] = Regex.run(~r/^(\w+ \/\w+)/, line)
+        [_, call] = Regex.run(~r/^(\w+ \/[\w\/]+)/, line)
         {call, line}
       end
     else
@@ -494,7 +561,8 @@ defmodule LoadtestCeilingTest do
     ~S"""
     #!/usr/bin/env bash
     case "$1" in
-      run) exec python3 "$STUB_DIR/listen.py" "$MALACHI_PORT" ;;
+      run) echo "server format=${MALACHI_SEGMENT_FORMAT:-} root=$(pwd)" >> "$STUB_SERVER_LOG"
+           exec python3 "$STUB_DIR/listen.py" "$MALACHI_PORT" ;;
       malachi.loadtest) shift; STUB_KIND=elixir exec "$STUB_DIR/generator" "$@" ;;
       malachi.loadtest.ceiling) cd "$REAL_PROJECT" && MIX_ENV=test exec "$REAL_MIX" "$@" ;;
       *) echo "stub mix: unexpected $*" >&2; exit 97 ;;
@@ -531,6 +599,7 @@ defmodule LoadtestCeilingTest do
       shift
     done
     echo "gen kind=$STUB_KIND batch=$batch conns=$conns rsize=$rsize group_commit=$MALACHI_GROUP_COMMIT prealloc=$MALACHI_SEGMENT_PREALLOC_BYTES marker=${marker:+yes} user=$MALACHI_USER pass=$MALACHI_PASS payload=$payload seed=$seed" >> "$STUB_LOG"
+    echo "format=${MALACHI_SEGMENT_FORMAT:-} " >> "$STUB_LOG.format"
 
     # What the real generators report: constant bytes with no seed unless told otherwise, and seed 1
     # for json or random when none was given.
@@ -570,6 +639,7 @@ defmodule LoadtestCeilingTest do
       case "$1" in
         -X) method="$2"; shift ;;
         --data-binary) [ "$2" = @- ] && data="$(cat)"; shift ;;
+        --data) data="$2"; shift ;;
         -K) if [ "$2" = - ]; then
               while IFS= read -r line; do
                 case "$line" in
@@ -606,6 +676,15 @@ defmodule LoadtestCeilingTest do
           badtoken) printf '{"s":"ok","token":"stub\\"token"}
     200' ;;
           *) printf '{"s":"ok","token":"stub-token"}
+    200' ;;
+        esac ;;
+      "POST /api/v1/flags/batch_format/enable")
+        case "$STUB_CURL" in
+          flagpending) printf '{"result":{"state":"on","adoption":"pending"}}
+    200' ;;
+          flagrefused) printf '{"type":"errors.cluster.upgrade_pending"}
+    409' ;;
+          *) printf '{"result":{"state":"on","adoption":"adopted"}}
     200' ;;
         esac ;;
       "GET /metrics")

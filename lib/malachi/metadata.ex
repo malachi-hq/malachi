@@ -1448,7 +1448,8 @@ defmodule Malachi.Metadata do
 
   @doc """
   A read-only, JSON-serializable **summary** of the whole log stack for the ops dashboard: one entry per
-  topic (sorted by name) with state, keyspace, policy, range/segment counts, total bytes, and the
+  topic (sorted by name) with state, keyspace, policy, range/segment counts, how many segments each storage
+  format has (`t:format_counts/0`), total bytes, and the
   consumer groups that have committed a position. Pure. This is the light payload the dashboard streams
   every tick; the per-range/segment drill-down is fetched on demand via `topic_detail/2`.
   """
@@ -1462,7 +1463,7 @@ defmodule Malachi.Metadata do
 
   defp topic_summary(state, topic) do
     ranges = ranges_of_topic(state, topic.name)
-    segments = Enum.flat_map(ranges, &segments_of_range(state, &1.id))
+    %{formats: formats, bytes: bytes} = ranges |> Enum.flat_map(&segments_of_range(state, &1.id)) |> tally_segments()
 
     %{
       name: topic.name,
@@ -1471,11 +1472,35 @@ defmodule Malachi.Metadata do
       policy: topic.policy,
       range_count: length(ranges),
       active_range_count: Enum.count(ranges, &(&1.state == :active)),
-      segment_count: length(segments),
-      active_segment_count: Enum.count(segments, &(&1.state == :active)),
-      total_bytes: segments |> Enum.map(&(&1.byte_size || 0)) |> Enum.sum(),
+      segment_count: formats |> Map.values() |> Enum.map(&(&1.active + &1.sealed)) |> Enum.sum(),
+      active_segment_count: formats |> Map.values() |> Enum.map(& &1.active) |> Enum.sum(),
+      segment_formats: formats,
+      total_bytes: bytes,
       groups: groups_of_topic(state, topic.name)
     }
+  end
+
+  # One pass over the segments for everything the summary counts of them: this runs every second for every topic.
+  defp tally_segments(segments) do
+    Enum.reduce(segments, %{formats: no_segments(), bytes: 0}, fn segment, %{formats: formats, bytes: bytes} ->
+      counted =
+        Map.update!(formats, segment_format(segment), fn by_state -> Map.update!(by_state, segment.state, &(&1 + 1)) end)
+
+      %{formats: counted, bytes: bytes + (segment.byte_size || 0)}
+    end)
+  end
+
+  defp no_segments, do: Map.new([:record, :batch], &{&1, %{active: 0, sealed: 0}})
+
+  @typedoc "How many segments each storage format has, by state."
+  @type format_counts :: %{Malachi.Log.Frames.format() => %{active: non_neg_integer(), sealed: non_neg_integer()}}
+
+  @doc "The `segment_formats` of several topics of `overview/1`, added up."
+  @spec sum_segment_formats([%{segment_formats: format_counts()}]) :: format_counts()
+  def sum_segment_formats(topics) do
+    Enum.reduce(topics, no_segments(), fn %{segment_formats: formats}, sum ->
+      Map.merge(sum, formats, fn _format, a, b -> Map.merge(a, b, fn _state, m, n -> m + n end) end)
+    end)
   end
 
   @doc """
@@ -1521,6 +1546,7 @@ defmodule Malachi.Metadata do
   defp segment_detail(segment) do
     segment
     |> Map.take([:state, :start_offset, :length, :byte_size, :sealed_at, :opened_at])
+    |> Map.put(:format, segment_format(segment))
     |> Map.put(:lost, lost_detail(segment))
     |> Map.put(:seq, segment_seq(segment.id))
     |> Map.put(:primary, segment.replica_set |> List.first() |> broker_ref_string())

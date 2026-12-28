@@ -80,7 +80,8 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
             {"loadtest-node-results.md", "running-the-node-loadtest.md"},
             {"loadtest-elixir-results.md", "running-the-elixir-loadtest.md"},
             {"chaos-results.md", "running-chaos-drills.md"},
-            {"chaos-upgrade-results.md", "running-chaos-drills.md"}
+            {"chaos-upgrade-results.md", "running-chaos-drills.md"},
+            {"chaos-format-results.md", "running-chaos-drills.md"}
           ] do
         body = page(context, file)
         assert body =~ "No run has been recorded yet"
@@ -704,7 +705,8 @@ defmodule Mix.Tasks.Malachi.Docs.ResultsTest do
           "loadtest-node-results.md",
           "loadtest-elixir-results.md",
           "chaos-results.md",
-          "chaos-upgrade-results.md"
+          "chaos-upgrade-results.md",
+          "chaos-format-results.md"
         ] do
       assert_received {:mix_shell, :info, [message]} when is_binary(message)
       assert message =~ file

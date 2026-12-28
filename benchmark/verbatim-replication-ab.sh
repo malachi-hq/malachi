@@ -4,7 +4,8 @@
 #
 #   base        the baseline checkout
 #   base-again  the same image: how far two runs of one build land apart
-#   off         this checkout with the verbatim_replication cluster flag off, what an upgrade alone changes
+#   off         this checkout with the verbatim_replication cluster flag off, what an upgrade alone changes; its batch
+#               segments replicate as frames all the same, since the flag decides for record segments only
 #   on          this checkout with the flag on, seen by all three nodes
 #
 # Every arm runs both segment formats in every repetition, each case on a fresh cluster (benchmark/docker-cluster.sh,
@@ -40,13 +41,17 @@ docker build -q -t "$BRANCH_IMAGE" -f benchmark/Dockerfile.loadtest . || { echo 
 FAILED=0
 ARMS=(base off on base-again)
 
+# A baseline from before the batch_format cluster flag takes the format from its environment.
+BASE_FORMAT_BY=env
+grep -q ':batch_format' "$BASELINE/lib/malachi/cluster/capabilities.ex" 2> /dev/null && BASE_FORMAT_BY=flag
+
 run_case() { # run_case <arm> <format>
-  local image="$BRANCH_IMAGE" verbatim=0
+  local image="$BRANCH_IMAGE" verbatim=0 format_by=flag
   case "$1" in
-    base | base-again) image="$BASE_IMAGE" ;;
+    base | base-again) image="$BASE_IMAGE" format_by="$BASE_FORMAT_BY" ;;
     on) verbatim=1 ;;
   esac
-  ARM="$1" NODE_IMAGE="$image" VERBATIM_REPLICATION="$verbatim" MALACHI_SEGMENT_FORMAT="$2" \
+  ARM="$1" NODE_IMAGE="$image" VERBATIM_REPLICATION="$verbatim" SEGMENT_FORMAT="$2" SEGMENT_FORMAT_BY="$format_by" \
     RFS=3 REAL_DISK=0 PAYLOAD=json OUT="$CASES" benchmark/docker-cluster.sh
 }
 
