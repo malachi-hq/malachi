@@ -63,13 +63,15 @@ defmodule RecordScanAB do
   @produce_cases ~w(routes scan_record scan_batch cold group_lag console)
   @tabs 8
   # what the screens ask for while they are open, and how often (assets/src/screens): the lists, the segments of a
-  # topic's side sheet, and the standing of the 25 groups in view
+  # topic's side sheet, and the standing of the 25 groups in view, which a tab asks for four at a time
   @tab_reads [
                {"/api/v1/topics?page_size=1000", 10_000},
                {"/api/v1/topics/#{@scan_topic}/segments?page_size=1000", 10_000},
                {"/api/v1/groups?page_size=1000", 10_000},
                {"/api/v1/signals", 15_000}
-             ] ++ for(i <- 1..25, do: {"/api/v1/groups/ab-group-#{i}?topic=#{@scan_topic}", 30_000})
+             ]
+  @tab_groups for i <- 1..25, do: "/api/v1/groups/ab-group-#{i}?topic=#{@scan_topic}"
+  @groups_at_once 4
   @tolerance_pct 5
 
   # --- samples ---
@@ -337,10 +339,15 @@ defmodule RecordScanAB do
     for _tab <- 1..@tabs do
       {:ok, token} = Malachi.Auth.authenticate("ab-operator", "ab-operator-pass", {127, 0, 0, 1})
       spawn_link(fn -> follow_stream(token, seen) end)
-      for {path, every} <- @tab_reads, do: spawn_link(fn -> ask_forever(path, token, every, seen) end)
+      for {path, every} <- @tab_reads, do: spawn_link(fn -> ask_forever([path], token, every, seen) end)
+
+      for lane <- 0..(@groups_at_once - 1) do
+        paths = @tab_groups |> Enum.drop(lane) |> Enum.take_every(@groups_at_once)
+        spawn_link(fn -> ask_forever(paths, token, 30_000, seen) end)
+      end
     end
 
-    spawn_link(fn -> ask_forever("/ready", nil, 1_000, seen) end)
+    spawn_link(fn -> ask_forever(["/ready"], nil, 1_000, seen) end)
     seen
   end
 
@@ -366,7 +373,14 @@ defmodule RecordScanAB do
     read_events(socket, seen)
   end
 
-  defp ask_forever(path, token, every, seen) do
+  # The `paths` one after another, and all of them again after `every`.
+  defp ask_forever(paths, token, every, seen) do
+    Enum.each(paths, &ask(&1, token, seen))
+    Process.sleep(every)
+    ask_forever(paths, token, every, seen)
+  end
+
+  defp ask(path, token, seen) do
     url = ~c"http://127.0.0.1:#{Malachi.Console.Endpoint.port()}#{path}"
     headers = if token, do: [{~c"authorization", ~c"Bearer #{token}"}], else: []
 
@@ -377,16 +391,13 @@ defmodule RecordScanAB do
       counts = %{counts | reads: counts.reads + 1}
       if status == 200, do: counts, else: %{counts | refused: [{path, status} | counts.refused]}
     end)
-
-    Process.sleep(every)
-    ask_forever(path, token, every, seen)
   end
 
   # Tabs that read nothing, or were refused, would pass for tabs that cost nothing.
   defp tabs_seen(seen) do
     %{events: events, reads: reads, refused: refused} = Agent.get(seen, & &1)
 
-    if events < @tabs or reads < @tabs * length(@tab_reads) or refused != [],
+    if events < @tabs or reads < @tabs * (length(@tab_reads) + length(@tab_groups)) or refused != [],
       do: raise("the tabs saw #{events} events and #{reads} answers, refused: #{inspect(Enum.uniq(refused))}")
 
     %{tab_events: events, tab_reads: reads}
