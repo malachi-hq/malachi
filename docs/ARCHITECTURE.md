@@ -384,6 +384,18 @@ no append asks the control plane anything. Both are off until a policy sets them
 held inside the cluster; the NorthGuard talk describes retention by the administrator's policies alone and
 keeps consumer checkpoints outside the cluster, so this is Malachi's own.
 
+A **message TTL** is the one rule that looks at a record. The broker that takes an append stamps each message with
+the time it expires (`Malachi.Log.Expiry`), from a reserved header or the topic's policy, and the stamp is stored as
+a header, so the record and batch formats do not change. A consumer read drops what has expired beside the filter by
+key slice, and walks a bounded number of records per page. Stores count the stamps as they write, the fence reports
+them, and the seal records the segment's expiry in the control plane: `:none`, `:some`, or `{:all, latest}` when every
+record has one. Only the last lets retention remove the segment, whole, and whatever could not be measured is
+`:some`. The policy is read off the append path, and a topic without TTL pays a check of its records' headers and
+nothing else. **Rule for a read path that serves stored bytes as they are**: it may do so only for a segment whose
+seal says `:none`; no seal, no expiry in it, `:some` and `{:all, _}` all go through the filter. The public
+NorthGuard material describes retention by policy over whole segments and says nothing of a TTL, so the headers
+and the filter are Malachi's own.
+
 Placement is **deterministic** (raft-safe: every replica computes the same result, with no randomized
 tie-break). It honors a maximum skew across domains, a minimum number of distinct domains, and a hard
 versus soft distinction for unsatisfiable constraints. Healing prefers surviving replicas, which keeps

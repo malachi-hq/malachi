@@ -688,16 +688,29 @@ The sweep (only the node that leads a vnode sweeps it, so read these summed acro
   the flush histogram. Its `_count` is the number of sweeps this node ran. **A `_count` that stops
   advancing on every node means no sweep is running**, the question an operator cannot answer otherwise.
 - **`malachi_retention_segments_expired_total{topic}`** and **`malachi_retention_bytes_expired_total{topic}`**:
-  what the sweep deleted.
+  what the sweep deleted, except for an expired TTL, which has its own series below.
 - **`malachi_retention_expire_failures_total{reply}`**: deletes the control plane refused, by reply:
   `migrating` (the topic was moving between vnodes), `segment_active` (still the write head), `legal_hold`
-  (a hold landed after the sweep read the metadata) or `other` (anything else, a Raft timeout included). A segment the sweep found already gone is neither expired
+  (a hold landed after the sweep read the metadata), `last_segment` (an expired-TTL segment that the range still
+  needs to know where its offsets go on) or `other` (anything else, a Raft timeout included). A segment the sweep found already gone is neither expired
   again nor a failure.
 - **`malachi_retention_held_segments{topic}`** and **`malachi_retention_held_bytes{topic}`**: gauges of what
   a [legal hold](legal-hold.md) kept from the latest completed sweep, per held topic. A topic leaves them at
   the first sweep after its hold is released, and a node that stops leading a vnode stops reporting its
   topics. A sweep skipped because the policies or the metadata could not be read changes nothing, so
   during such an outage the gauges show the last completed sweep.
+
+Messages with a [TTL](per-topic-retention.md#message-ttl):
+
+- **`malachi_ttl_segments_reclaimed_total{topic}`** and **`malachi_ttl_bytes_reclaimed_total{topic}`**: sealed
+  segments the sweep removed because every message in them was past its TTL. On a topic where every message has
+  one, a counter that stands still while the disk grows usually means segments do not seal: see
+  `retention.segment_max_age_ms`.
+- **`malachi_ttl_offsets_filtered_total{topic}`**: offsets that reads for consumers passed over because their
+  messages had expired and were still stored, counted by the node that served the read. A stretch read again
+  counts again, and a segment of a split range's ancestor passed over whole counts in full, whatever share of it
+  was the reader's. A steady rate means consumers spend reads on expired data: they run behind the TTL, or
+  start over a history that is mostly expired.
 
 The consumer groups a policy lists ([Per-topic retention](per-topic-retention.md#waiting-for-consumer-groups)),
 from the latest completed sweep of the same node:
@@ -745,7 +758,9 @@ The readers:
   moved past data no longer served. `cause="expired"` is data retention expired or an operator deleted;
   `cause="purged"` is a stretch below the range's logical start, which an operator's purge removed from
   every reader on purpose (see [Purging a topic](purging-a-topic.md)); `cause="lost"` is a stretch a
-  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets)).
+  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets));
+  `cause="ttl"` is messages the sweep removed after their TTL, which no reader would have been given. Each range
+  remembers its latest such stretch: an older one can be reported as `expired`, never the other way around.
   Each distinct skip is counted once, however often a group re-reads it before committing. `reader` says which kind of reader
   it was: `group` names it in `group`, `none` is a fetch outside a group and `other` a group folded by
   the label cap, both with an empty `group`. Nothing reserves a group name, so `reader` is what keeps a
@@ -1145,7 +1160,11 @@ that introduced them. Version **19** adds what the `batch_format` flag needs (sw
 from the state the operator saw): until every control-plane group reaches 19, switching that flag on is refused with
 the same "finish the rolling upgrade" message. Version **20** adds the delete of a topic only while it is the one the
 operator saw (`retire_topic` with the root range): until a topic's group reaches 20, [deleting it](#deleting-a-topic)
-and its dry run are refused as HTTP 409 `errors.cluster.upgrade_pending`. Each time, the machines
+and its dry run are refused as HTTP 409 `errors.cluster.upgrade_pending`. Version **21** adds what a seal records of
+[message TTLs](per-topic-retention.md#message-ttl), the delete of a segment for that reason, and the policy field
+`default_ttl_ms`: until the cluster reaches 21, setting the field is refused the same way, while a
+`malachi-ttl-ms` header is honoured by each upgraded node, and segments go on sealing without the expiry, so those wait
+for the other retention rules. Each time, the machines
 that gained nothing move with it at no cost, and a member on the older build refuses the new command until
 the whole group has moved.
 

@@ -72,6 +72,10 @@ Metadata is small, changes rarely and needs linearizability, which is what Raft 
 high-volume and sequential, where routing every batch through a consensus log would pay for a second
 durable write to no benefit: the segment already *is* the log.
 
+A record's [expiry](produce-and-consume.md#messages-that-expire) is stamped once, by the broker that takes the
+append, and replicated with the record, so every replica holds the same one and a failover does not change it.
+What differs is the clock each broker compares it with, so keep the brokers' clocks synchronized.
+
 > **Analogy.** Same split as the town-hall minutes versus the warehouse: the minutes (metadata) change
 > rarely and everyone must agree; the warehouse (records) takes constant shipments and only needs a majority
 > of shelves to confirm storage. See the [two planes diagram](../ARCHITECTURE.md#replication-two-planes).
