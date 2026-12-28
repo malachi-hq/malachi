@@ -2907,6 +2907,8 @@ defmodule Malachi.Broker do
   defp journal_put(journal, _command, _reply, same, same), do: journal
 
   # A refusal the cache followed: the log had already lost that topic, to an earlier delete or to this one sent twice.
+  # On `:topic_changed` the name is another topic's by now, and what was done to that one through this broker goes too:
+  # a binding does not say which of the two it was for. The log keeps it, and the next refresh brings it back.
   defp journal_put(journal, {:retire_topic, topic, root_seq}, _refused, _applied, _previous),
     do: journal_retired(journal, topic, root_seq)
 
