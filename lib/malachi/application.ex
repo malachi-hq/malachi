@@ -190,8 +190,30 @@ defmodule Malachi.Application do
     with {:ok, supervisor} <- Supervisor.start_link(always, opts) do
       # A node joining a running cluster waits here until it is a member of every store; any other passes at once.
       :ok = ServingGate.await(cluster, nodes, on_target: fn -> advertise(:target) end)
-      if early?, do: advertise(:serving)
-      start_serving(supervisor, serving_children(ring_identity, early?))
+      serve(supervisor, serving_children(ring_identity, early?))
+    end
+  end
+
+  @doc """
+  Starts what serves under `supervisor` (`start_serving/2`), then, on a node that waited at the serving gate,
+  advertises it as serving (`Malachi.Cluster.ServingRole`): only once its listener is up, so no client is routed to
+  it, and no new segment led by it, before it can answer.
+
+  Whether the node waited is whether it moved off the default stage, which `Malachi.Cluster.ServingGate.await/3`
+  may do on a node the boot did not take for a joiner: one whose stores were not running yet when the boot asked.
+
+  Options, for tests: `:waited?` (default: `Malachi.Cluster.ServingRole.current/0` is not `%{}`) and
+  `:advertise` (`(stage -> any)`).
+  """
+  @spec serve(Supervisor.supervisor(), [Supervisor.child_spec() | {module(), term()} | module()], keyword()) ::
+          {:ok, Supervisor.supervisor()} | {:error, term()}
+  def serve(supervisor, children, opts \\ []) do
+    waited? = Keyword.get_lazy(opts, :waited?, fn -> ServingRole.current() != %{} end)
+    advertise = Keyword.get(opts, :advertise, &advertise/1)
+
+    with {:ok, _supervisor} = started <- start_serving(supervisor, children) do
+      if waited?, do: advertise.(:serving)
+      started
     end
   end
 
@@ -2394,8 +2416,8 @@ defmodule Malachi.Application do
 
   @doc """
   The bootstrap-orchestrator policy used at runtime: a `(-> boolean())` true only on the
-  lowest-sorted **live** member (per SWIM membership on `membership_server`), so the role **fails over**
-  when the current leader dies: unlike `static_seed/1`, which is fixed to the lowest configured node.
+  lowest-sorted **live** member that serves (`live_leader/1`, per SWIM membership on `membership_server`), so
+  the role **fails over** when the current leader dies: unlike `static_seed/1`, which is fixed to the lowest configured node.
   Conservative: if membership is unavailable it returns false (never risking two orchestrators); a
   transient double-leader is still fenced by the ra cluster name at bootstrap.
   """
@@ -2404,17 +2426,33 @@ defmodule Malachi.Application do
     fn -> node() == live_leader(membership_server) end
   end
 
-  # The lowest-sorted live member's node, or nil when membership is unavailable/empty (→ not leader).
-  # alive_members/1 returns the members sorted, so the head is the lowest node.
-  defp live_leader(membership_server) do
-    case safe_alive_members(membership_server) do
-      [{_name, leader_node} | _] -> leader_node
-      _empty_or_unavailable -> nil
-    end
+  @doc """
+  The node of the lowest-sorted live member of `membership_server` that serves, or nil when membership is
+  unavailable or no live member serves (then no node is the leader). A node waiting at the serving gate is alive
+  but runs none of what the leader runs (the healer, retention, the bootstrap orchestrator), so it never leads:
+  otherwise a joiner whose name sorts first would stop that work on every node for as long as it waits.
+  """
+  @spec live_leader(GenServer.server()) :: node() | nil
+  def live_leader(membership_server), do: membership_server |> safe_alive_member_attributes() |> serving_leader()
+
+  @doc """
+  The node of the first of `members` (`{member, attributes}`, sorted) that serves (`Malachi.Cluster.ServingRole`).
+
+  ## Examples
+
+      iex> waiting = Malachi.Cluster.ServingRole.attributes(:waiting)
+      iex> Malachi.Application.serving_leader([{{:m, :a@h}, waiting}, {{:m, :b@h}, %{}}])
+      :b@h
+      iex> Malachi.Application.serving_leader([{{:m, :a@h}, waiting}])
+      nil
+  """
+  @spec serving_leader([{{term(), node()}, map()}]) :: node() | nil
+  def serving_leader(members) do
+    Enum.find_value(members, fn {{_name, node}, attributes} -> if ServingRole.serving?(attributes), do: node end)
   end
 
-  defp safe_alive_members(membership_server) do
-    MembershipServer.alive_members(membership_server)
+  defp safe_alive_member_attributes(membership_server) do
+    MembershipServer.alive_member_attributes(membership_server)
   catch
     _kind, _reason -> []
   end

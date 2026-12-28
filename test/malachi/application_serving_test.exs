@@ -49,6 +49,39 @@ defmodule Malachi.ApplicationServingTest do
     end
   end
 
+  describe "serve/3" do
+    test "a node that waited is advertised as serving only once what serves has started" do
+      supervisor = serving_supervisor()
+      test_pid = self()
+      children = [{Agent, fn -> send(test_pid, :listener_started) end}]
+      advertise = fn stage -> send(test_pid, {:advertised, stage}) end
+
+      assert Malachi.Application.serve(supervisor, children, waited?: true, advertise: advertise) == {:ok, supervisor}
+      assert {:messages, [:listener_started, {:advertised, :serving}]} = Process.info(self(), :messages)
+    end
+
+    test "a node that never waited advertises nothing" do
+      supervisor = serving_supervisor()
+      advertise = fn stage -> send(self(), {:advertised, stage}) end
+
+      assert Malachi.Application.serve(supervisor, [], waited?: false, advertise: advertise) == {:ok, supervisor}
+      refute_received {:advertised, _stage}
+    end
+
+    test "a node whose serving tree fails to start is never advertised as serving" do
+      supervisor = serving_supervisor()
+      test_pid = self()
+      advertise = fn stage -> send(test_pid, {:advertised, stage}) end
+
+      capture_log(fn ->
+        assert {:error, _reason} =
+                 Malachi.Application.serve(supervisor, [{Refuses, :no_port}], waited?: true, advertise: advertise)
+      end)
+
+      refute_received {:advertised, _stage}
+    end
+  end
+
   describe "warn_single_replica_cluster/2" do
     test "warns for a factor of 1 on more than one node, and only then" do
       log = capture_log(fn -> assert Malachi.Application.warn_single_replica_cluster(1, 3) == :warned end)

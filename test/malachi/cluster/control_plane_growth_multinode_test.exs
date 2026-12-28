@@ -136,7 +136,10 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
       assert is_pid(:erpc.call(node, Process, :whereis, [Malachi.LogReplication]))
     end
 
-    assert :erpc.call(c.node, Malachi.Application, :live_brokers, []) == []
+    # Polled: the old node, stopped, is seeded alive with no attributes until the membership suspects it.
+    PollingHelper.wait_until!(fn -> :erpc.call(c.node, Malachi.Application, :live_brokers, []) == [] end,
+      timeout: 30_000
+    )
 
     # The old node restarted with the same list adds them.
     assert {:ok, _apps} = boot(a, overrides(all))
@@ -274,6 +277,38 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
     end
   end
 
+  # A joiner that holds the ring and the metadata, the stores that own segment directories, takes replicas before it
+  # serves: a restart finds the stores its replicas belong to. Here it lost one of the early stores, and the only
+  # group that could add it back has no quorum while the old node is down, so it stays at that stage.
+  test "a joiner that registers the ring and the metadata but not every store takes replicas and does not serve" do
+    a = member("target_a")
+    b = member("target_b")
+    c = member("target_c")
+    all = [a.node, b.node, c.node]
+
+    assert {:ok, _apps} = boot(a, overrides([]))
+    BootedPeer.stop_gracefully(a.node)
+    joining = [boot_waiting(b, all), boot_waiting(c, all)]
+    assert {:ok, _apps} = boot(a, overrides(all))
+    for task <- joining, do: assert({:ok, _apps} = Task.await(task, 300_000))
+    PollingHelper.wait_until!(fn -> voters?(a.node, Malachi.LogUsers, all) end, timeout: 60_000)
+
+    :ok = :erpc.call(b.node, Application, :stop, [:malachi], 60_000)
+    {:ok, _, _} = :ra.remove_member({Malachi.LogUsers, a.node}, {Malachi.LogUsers, b.node})
+    :ok = :erpc.call(b.node, :ra, :force_delete_server, [:default, {Malachi.LogUsers, b.node}])
+    BootedPeer.stop_gracefully(a.node)
+    BootedPeer.stop_gracefully(b.node)
+
+    waiting = boot_waiting(b, all)
+    PollingHelper.wait_until!(fn -> stage(c.node, b.node) == ServingRole.attributes(:target) end, timeout: 60_000)
+    assert {Malachi.LogReplication, b.node} in :erpc.call(c.node, Malachi.Application, :live_brokers, [])
+
+    # The old node back, the users group adds it again, and it serves.
+    assert {:ok, _apps} = boot(a, overrides(all))
+    assert {:ok, _apps} = Task.await(waiting, 300_000)
+    PollingHelper.wait_until!(fn -> stage(c.node, b.node) == ServingRole.attributes(:serving) end, timeout: 30_000)
+  end
+
   # A sharded single node grows its static stores the same way, the rebalancing lease among them; its vnodes'
   # replicas then grow through the rebalance, which is the operator's (or the auto rebalancer's).
   test "a sharded single node grows its static stores, the lease included" do
@@ -294,6 +329,28 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
 
     # The unsharded metadata never ran here, and the joiner did not form it either.
     refute registered?(b.node, cluster(b.node))
+  end
+
+  # The healer, retention and the bootstrap orchestrator run on the lowest-sorted live member, and a joiner runs none
+  # of them until it serves. A joiner whose name sorts first is seen alive while it waits (here for good: the old node
+  # is not configured with it, so it never admits it), and must not take that role from the node that serves.
+  test "a waiting joiner whose name sorts first never takes the leader role from the node that serves" do
+    old = member("lead_z")
+    joiner = member("lead_a")
+    assert joiner.node < old.node
+
+    assert {:ok, _apps} = boot(old, overrides([]))
+    waiting = boot_waiting(joiner, [old.node, joiner.node])
+
+    PollingHelper.wait_until!(fn -> stage(old.node, joiner.node) == ServingRole.attributes(:waiting) end,
+      timeout: 30_000
+    )
+
+    assert :erpc.call(old.node, Malachi.Application, :live_leader, [Malachi.LogMembership]) == old.node
+    assert :erpc.call(joiner.node, Malachi.Application, :live_leader, [Malachi.LogMembership]) == old.node
+
+    Task.shutdown(waiting, :brutal_kill)
+    BootedPeer.stop_gracefully(joiner.node)
   end
 
   test "the new nodes never form while the old node is down, and are added once it is back" do

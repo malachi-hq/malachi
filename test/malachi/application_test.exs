@@ -15,6 +15,8 @@ defmodule Malachi.ApplicationTest do
   alias Malachi.Test.PollingHelper
   alias Malachi.Test.TmpDir
 
+  doctest Malachi.Application, only: [serving_leader: 1]
+
   describe "metadata_cluster_opts/2" do
     test "no cluster configured yields no metadata options (single-node in-memory default)" do
       assert App.metadata_cluster_opts(nil, [:"a@127.0.0.1"]) == []
@@ -1353,6 +1355,27 @@ defmodule Malachi.ApplicationTest do
                {Malachi.LogReplication, :"target@127.0.0.1"},
                {Malachi.LogReplication, :"serving@127.0.0.1"}
              ]
+    end
+  end
+
+  describe "serving_leader/1" do
+    test "the lowest-sorted member that serves leads: a joiner that sorts first, waiting or a replica target, does not" do
+      members = [
+        {{Malachi.LogMembership, :"a_waiting@127.0.0.1"}, ServingRole.attributes(:waiting)},
+        {{Malachi.LogMembership, :"b_target@127.0.0.1"}, ServingRole.attributes(:target)},
+        {{Malachi.LogMembership, :"c_old@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"d_serving@127.0.0.1"}, ServingRole.attributes(:serving)}
+      ]
+
+      assert App.serving_leader(members) == :"c_old@127.0.0.1"
+      assert App.serving_leader(Enum.drop(members, 2)) == :"c_old@127.0.0.1"
+      assert App.serving_leader(Enum.take(members, 2)) == nil
+      assert App.serving_leader([]) == nil
+    end
+
+    test "a membership that does not answer leaves no leader" do
+      assert App.live_leader(:no_such_membership_server) == nil
+      refute App.membership_leader(:no_such_membership_server).()
     end
   end
 
