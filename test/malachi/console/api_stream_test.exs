@@ -108,6 +108,14 @@ defmodule Malachi.Console.ApiStreamTest do
   defp rechunk(""), do: ""
   defp rechunk(data), do: Integer.to_string(byte_size(data), 16) <> "\r\n" <> data <> "\r\n"
 
+  # The next block that is an event, past any heartbeat.
+  defp next_event(stream) do
+    case next_block(stream) do
+      {": " <> _heartbeat, stream} -> next_event(stream)
+      found -> found
+    end
+  end
+
   defp event(block) do
     event =
       for line <- String.split(block, "\n"), [key, value] = String.split(line, ": ", parts: 2), into: %{} do
@@ -268,7 +276,7 @@ defmodule Malachi.Console.ApiStreamTest do
 
   describe "the bounds on open streams" do
     setup do
-      # A stream another test left open is noticed at its next write only, and would still hold its slot.
+      # A stream another test left open would still hold its slot.
       :ok = Supervisor.terminate_child(Malachi.Supervisor, Slots)
       {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, Slots)
 
@@ -303,6 +311,38 @@ defmodule Malachi.Console.ApiStreamTest do
       wait_until(fn -> Slots.in_use(:streams) == %{} end)
       assert %{status: 200, socket: socket} = open(ctx.token)
       :gen_tcp.close(socket)
+    end
+
+    test "a client that leaves a quiet stream frees its slot at once, not at the next write", ctx do
+      Application.put_env(:malachi, :console_stream, hub: ctx.hub, heartbeat_ms: 60_000)
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      {_snapshot, stream} = next_block(stream)
+      assert map_size(Slots.in_use(:streams)) == 1
+
+      :gen_tcp.close(stream.socket)
+      wait_until(fn -> Slots.in_use(:streams) == %{} end)
+    end
+
+    test "what a client sends while its stream runs changes nothing", ctx do
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      {_snapshot, stream} = next_block(stream)
+      for _request <- 1..3, do: :ok = HttpClient.send_raw(stream.socket, HttpClient.encode("GET", "/health", []))
+
+      next!(ctx, 5)
+      {delta, stream} = next_event(stream)
+      assert %{"event" => "overview", "data" => %{"system" => %{"run_queue" => 5}}} = event(delta)
+      :gen_tcp.close(stream.socket)
+    end
+
+    test "a connection that breaks ends its stream" do
+      {:ok, subject} = Access.resolve(AccessHelper.account!("stream_broken", [], :viewer), {127, 0, 0, 1}, "")
+      access = StreamAccess.watch(subject, :viewer, %{token: "any", ip: "127.0.0.1", user_agent: ""})
+      # a plug test is no connection, so the stream watches the socket `nil`
+      send(self(), {:tcp_error, nil, :etimedout})
+      assert ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), access, heartbeat_ms: 60_000).halted
+      refute Map.has_key?(Slots.in_use(:streams), {:user, "stream_broken"})
     end
 
     test "the node has a bound of its own", ctx do

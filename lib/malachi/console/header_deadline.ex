@@ -49,9 +49,28 @@ defmodule Malachi.Console.HeaderDeadline do
   @spec arm() :: :ok
   def arm, do: notify(:arm)
 
+  @doc """
+  Asks for one message when the client of the calling connection goes away, for a response that may be quiet for
+  long: `{:tcp_closed, port}` or `{:tcp_error, port, reason}`, `port` being what this returns. `nil` when the
+  caller is not a connection. Only for a response the connection closes behind, since anything the client sends
+  from here on arrives as one `{:tcp, port, data}` message rather than as a request.
+  """
+  @spec watch_client() :: port() | nil
+  def watch_client do
+    case Registry.lookup(@registry, self()) do
+      [{_connection, {_watchdog, socket}}] ->
+        # an error here is a client that left already, which the next write finds
+        _set = Socket.setopts(socket, active: :once)
+        socket.socket
+
+      [] ->
+        nil
+    end
+  end
+
   defp notify(message) do
     case Registry.lookup(@registry, self()) do
-      [{_connection, watchdog}] -> send(watchdog, message)
+      [{_connection, {watchdog, _socket}}] -> send(watchdog, message)
       [] -> :ok
     end
 
@@ -78,7 +97,7 @@ defmodule Malachi.Console.HeaderDeadline do
     connection = self()
     deadline = Limits.recv_timeout_ms()
     watchdog = spawn(fn -> watch(connection, socket, deadline) end)
-    {:ok, _owner} = Registry.register(@registry, connection, watchdog)
+    {:ok, _owner} = Registry.register(@registry, connection, {watchdog, socket})
 
     DelegatingHandler.handle_connection(socket, state)
   end

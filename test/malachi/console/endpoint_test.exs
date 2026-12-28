@@ -120,9 +120,9 @@ defmodule Malachi.Console.EndpointTest do
       # Not before the first request: until its first bytes arrive, Bandit waits in a blocking read, outside
       # the gen_server loop that hibernates.
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
-      [{connection, watchdog}] = await_connection(socket)
+      [{connection, {watchdog, _socket}}] = await_connection(socket)
       assert await_hibernated(connection)
-      assert connections_of(socket) == [{connection, watchdog}]
+      assert [{^connection, {^watchdog, _socket}}] = connections_of(socket)
 
       assert {:ok, %{status: 200} = second} = HttpClient.request(socket, "GET", "/assets/app-3f2aB9x1.js")
       assert byte_size(second.body) == declared_length(second)
@@ -154,7 +154,7 @@ defmodule Malachi.Console.EndpointTest do
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
 
-      assert [{connection, watchdog}] = connections_of(socket)
+      assert [{connection, {watchdog, _socket}}] = connections_of(socket)
 
       assert Process.alive?(watchdog)
       ref = Process.monitor(watchdog)
@@ -170,7 +170,7 @@ defmodule Malachi.Console.EndpointTest do
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
 
-      [{connection, _watchdog}] = connections_of(socket)
+      [{connection, {_watchdog, _socket}}] = connections_of(socket)
       ref = Process.monitor(connection)
 
       assert_receive {:DOWN, ^ref, :process, ^connection, reason}, 3_000
@@ -194,7 +194,7 @@ defmodule Malachi.Console.EndpointTest do
       Application.put_env(:malachi, :dashboard_recv_timeout_ms, 600)
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       opened = System.monotonic_time(:millisecond)
-      [{_connection, watchdog}] = await_connection(socket)
+      [{_connection, {watchdog, _socket}}] = await_connection(socket)
 
       # Armed since the connection opened: moving the deadline to about 1,000 ms keeps it open at 800.
       sleep_until(opened + 400)
@@ -208,7 +208,7 @@ defmodule Malachi.Console.EndpointTest do
       Application.put_env(:malachi, :dashboard_recv_timeout_ms, 300)
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       opened = System.monotonic_time(:millisecond)
-      [{_connection, watchdog}] = await_connection(socket)
+      [{_connection, {watchdog, _socket}}] = await_connection(socket)
 
       send(watchdog, :disarm)
       send(watchdog, :disarm)
@@ -273,7 +273,7 @@ defmodule Malachi.Console.EndpointTest do
     end
   end
 
-  # The {connection, watchdog} pairs registered for the server side of our client `socket`.
+  # The {connection, {watchdog, socket}} pairs registered for the server side of our client `socket`.
   defp connections_of(socket) do
     HeaderDeadline.registry()
     |> Registry.select([{{:"$1", :"$2", :"$3"}, [], [{{:"$1", :"$3"}}]}])
