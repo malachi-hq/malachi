@@ -527,6 +527,20 @@ asking for batches, and not between the two formats at 1 or 10 records per reque
 by 0.4% at 10 records and 2.7% at 1, but single runs of one arm spread by about 8% and more, so what this rules out is a
 large effect, not a small one. One run of the baseline in batches fell to half the rate of its others.
 
+### `record_scan_ab.sh` / `record_scan_ab.exs`
+
+A paired A/B of what reading the cluster costs the node that serves it: record searches, the consumer group lag and
+the web console, each against the same node with nobody asking, and the release's own code against the branch with
+nobody connected. The cases and the limit each was given before any number existed are at the top of
+`record_scan_ab.exs`. The `console` case holds 8 tabs open (live stream, topics, a topic's
+segments, consumer groups, signals, and `/ready` every second) over 4000 sealed segments and 100 groups, and fails when produce, consume or segment flushes
+get more than 5% slower. One node only: it does not measure the calls between the nodes of a cluster. Only a Linux run
+counts; in CI it is the `record_scan_ab` input of the benchmark workflow (`all`, `group_lag` or `console`).
+
+```bash
+AB_CASES="routes console" benchmark/record_scan_ab.sh /path/to/baseline-checkout . /tmp/record-scan-ab
+```
+
 ### `dashboard_security_benchmark.exs`
 
 Measures the overhead that authentication, security headers, and audit logging add

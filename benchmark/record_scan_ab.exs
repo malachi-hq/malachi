@@ -21,12 +21,19 @@
 #                 second, 15 times as often as it ships (branch arm), or never (main       up to 5% slower
 #                 arms), with 50 groups on a topic of 4000 sealed segments and on the
 #                 topic produced to; this tree in every arm
+#   console       produce and consume while 8 tabs of the console are open (branch         the 95% interval
+#                 arm) or none is (main arms): 8 live streams, and in each the topics,     up to 5% slower,
+#                 a topic's segments, the consumer groups with 25 in view and the          flushes included
+#                 signals, as often as the screens ask, with `/ready` every second,
+#                 over the 4000 segments and 100 groups of group_lag; this tree in
+#                 every arm, on one node, so it says nothing of the calls a cluster's
+#                 nodes make to each other
 #
 # The searches use a key prefix nothing matches, so they read every range from the start and hand out
 # nothing: the most a search reads for the least it shows. A produce sample is 32 closed-loop producers over
 # TCP in the node's own BEAM, so the numbers are relative, not a ceiling. Every produce sample also carries
 # the broker's and its replication server's queue lengths, the broker's memory and its garbage collections,
-# the p999 and the longest append, and what the searches read.
+# the p999 and the longest append, how long the segment flushes took, and what the searches read.
 #
 #   AB_MODE=sample AB_CASE=scan_record AB_ARM=branch mix run --no-start benchmark/record_scan_ab.exs
 #   AB_MODE=analyze AB_RESULTS=dir AB_OUT=file mix run --no-start benchmark/record_scan_ab.exs
@@ -53,7 +60,16 @@ defmodule RecordScanAB do
   @scan_topic "ab-scan"
   @searches 4
   @lag_groups 50
-  @produce_cases ~w(routes scan_record scan_batch cold group_lag)
+  @produce_cases ~w(routes scan_record scan_batch cold group_lag console)
+  @tabs 8
+  # what the screens ask for while they are open, and how often (assets/src/screens): the lists, the segments of a
+  # topic's side sheet, and the standing of the 25 groups in view
+  @tab_reads [
+               {"/api/v1/topics?page_size=1000", 10_000},
+               {"/api/v1/topics/#{@scan_topic}/segments?page_size=1000", 10_000},
+               {"/api/v1/groups?page_size=1000", 10_000},
+               {"/api/v1/signals", 15_000}
+             ] ++ for(i <- 1..25, do: {"/api/v1/groups/ab-group-#{i}?topic=#{@scan_topic}", 30_000})
   @tolerance_pct 5
 
   # --- samples ---
@@ -107,6 +123,19 @@ defmodule RecordScanAB do
     end)
   end
 
+  def sample("console", arm) do
+    start_node()
+    preload_sealed()
+    commit_groups(@scan_topic)
+
+    if arm == "branch" do
+      seen = open_tabs()
+      produce_sample(false, fn -> tabs_seen(seen) end)
+    else
+      produce_sample(false)
+    end
+  end
+
   def sample("cold", arm) do
     start_node()
     preload_cold()
@@ -131,9 +160,10 @@ defmodule RecordScanAB do
   # `extra` is what the case itself adds to the sample, taken once the load is over.
   defp produce_sample(searching?, extra \\ fn -> %{} end) do
     {:ok, root} = BrokerServer.create_topic(@broker, @topic, 4)
-    if System.get_env("AB_CASE") == "group_lag", do: commit_groups(@topic)
+    if System.get_env("AB_CASE") in ~w(group_lag console), do: commit_groups(@topic)
     seconds = env("AB_DUR", 12)
     watcher = watch()
+    flushes = watch_flushes()
     scan = if searching?, do: start_searches()
     consumer = start_consumer(root)
     latencies = TcpProducer.run(@topic, seconds)
@@ -149,6 +179,7 @@ defmodule RecordScanAB do
       records_per_s: length(latencies) * TcpProducer.batch() / seconds,
       consume: PairedStats.summarize(consumed),
       node: stop_watching(watcher),
+      flush: PairedStats.summarize(flushes.()),
       scan: read
     })
     |> Map.merge(extra.())
@@ -293,6 +324,92 @@ defmodule RecordScanAB do
     })
   end
 
+  # --- the tabs of the console ---
+
+  # Each tab is a session of its own: a stream it keeps reading and the lists it asks for again, over HTTP as a
+  # browser does. One more client asks `/ready`, as an orchestrator does.
+  defp open_tabs do
+    {:ok, _apps} = Application.ensure_all_started(:inets)
+    :ok = :httpc.set_options(max_sessions: 4 * @tabs)
+    :ok = Malachi.Auth.add_user("ab-operator", "ab-operator-pass", [:admin])
+    {:ok, seen} = Agent.start_link(fn -> %{events: 0, reads: 0, refused: []} end)
+
+    for _tab <- 1..@tabs do
+      {:ok, token} = Malachi.Auth.authenticate("ab-operator", "ab-operator-pass", {127, 0, 0, 1})
+      spawn_link(fn -> follow_stream(token, seen) end)
+      for {path, every} <- @tab_reads, do: spawn_link(fn -> ask_forever(path, token, every, seen) end)
+    end
+
+    spawn_link(fn -> ask_forever("/ready", nil, 1_000, seen) end)
+    seen
+  end
+
+  defp follow_stream(token, seen) do
+    {:ok, socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, Malachi.Console.Endpoint.port(), [:binary, active: false])
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "GET /api/v1/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n",
+        "Authorization: Bearer #{token}\r\n\r\n"
+      ])
+
+    {:ok, "HTTP/1.1 200 " <> _rest} = :gen_tcp.recv(socket, 0, 10_000)
+    read_events(socket, seen)
+  end
+
+  # A stream that ends takes the sample down with it: a tab that lost its stream costs less than one that did not.
+  defp read_events(socket, seen) do
+    {:ok, data} = :gen_tcp.recv(socket, 0, 60_000)
+    events = data |> :binary.matches("\nevent:") |> length()
+    Agent.update(seen, &%{&1 | events: &1.events + events})
+    read_events(socket, seen)
+  end
+
+  defp ask_forever(path, token, every, seen) do
+    url = ~c"http://127.0.0.1:#{Malachi.Console.Endpoint.port()}#{path}"
+    headers = if token, do: [{~c"authorization", ~c"Bearer #{token}"}], else: []
+
+    {:ok, {{_version, status, _reason}, _headers, _body}} =
+      :httpc.request(:get, {url, headers}, [timeout: 30_000], body_format: :binary)
+
+    Agent.update(seen, fn counts ->
+      counts = %{counts | reads: counts.reads + 1}
+      if status == 200, do: counts, else: %{counts | refused: [{path, status} | counts.refused]}
+    end)
+
+    Process.sleep(every)
+    ask_forever(path, token, every, seen)
+  end
+
+  # Tabs that read nothing, or were refused, would pass for tabs that cost nothing.
+  defp tabs_seen(seen) do
+    %{events: events, reads: reads, refused: refused} = Agent.get(seen, & &1)
+
+    if events < @tabs or reads < @tabs * length(@tab_reads) or refused != [],
+      do: raise("the tabs saw #{events} events and #{reads} answers, refused: #{inspect(Enum.uniq(refused))}")
+
+    %{tab_events: events, tab_reads: reads}
+  end
+
+  # How long every segment flush took, in us, from here until the function it answers is called.
+  defp watch_flushes do
+    {:ok, durations} = Agent.start_link(fn -> [] end)
+    handler = "record-scan-ab-flushes"
+
+    :telemetry.attach(
+      handler,
+      [:malachi, :storage, :flush],
+      fn _event, %{duration_us: took}, _meta, _config -> Agent.cast(durations, &[took | &1]) end,
+      nil
+    )
+
+    fn ->
+      :telemetry.detach(handler)
+      Agent.get(durations, & &1)
+    end
+  end
+
   # --- the consumer ---
 
   # One reader at the produced topic's tail, timing each page it asks the broker for, in us.
@@ -424,7 +541,7 @@ defmodule RecordScanAB do
 
   def analyze(results, out) do
     ran = results |> File.ls!() |> Enum.filter(&File.dir?(Path.join(results, &1))) |> Enum.sort()
-    verdicted = Enum.filter(ran, &(&1 in ~w(routes scan_record scan_batch group_lag)))
+    verdicted = Enum.filter(ran, &(&1 in ~w(routes scan_record scan_batch group_lag console)))
 
     cases =
       Enum.flat_map(verdicted, fn name ->
@@ -434,7 +551,7 @@ defmodule RecordScanAB do
           {name <> " produce", name, &stats/1, tolerance},
           {name <> " us per 1000 records", name, &per_record/1, tolerance},
           {name <> " consume", name, &consume/1, tolerance}
-        ]
+        ] ++ if(name == "console", do: [{name <> " flush", name, &flush/1, tolerance}], else: [])
       end)
 
     recorded = Map.new(Enum.filter(ran, &(&1 in @produce_cases)), &{&1, recorded(results, &1)})
@@ -462,6 +579,11 @@ defmodule RecordScanAB do
 
   defp consume(output) do
     %{"p50" => p50, "p99" => p99} = ABRun.marked(output)["consume"]
+    %{p50: p50, p99: p99}
+  end
+
+  defp flush(output) do
+    %{"p50" => p50, "p99" => p99} = ABRun.marked(output)["flush"]
     %{p50: p50, p99: p99}
   end
 

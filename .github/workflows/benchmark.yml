@@ -108,12 +108,13 @@ on:
         type: string
         default: '7'
       record_scan_ab:
-        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15 (one choice for them all: a dispatch takes 25 inputs).'
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15 (one choice for them all: a dispatch takes 25 inputs).'
         type: choice
         options:
           - 'no'
           - all
           - group_lag
+          - console
           - heal_pass
           - batch_format
           - batch_format_15_reps
@@ -587,7 +588,7 @@ jobs:
   # baseline. Its own job, so no other work shares the runner; the runner's temp dir is ext4 on a real disk.
   record-scan-ab:
     name: Record search cost, searching against not
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.record_scan_ab == 'all' || inputs.record_scan_ab == 'group_lag') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "group_lag", "console"]'), inputs.record_scan_ab) }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -619,7 +620,7 @@ jobs:
 
       - name: Run the record search A/B
         env:
-          AB_CASES: ${{ inputs.record_scan_ab == 'group_lag' && 'group_lag open' || '' }}
+          AB_CASES: ${{ inputs.record_scan_ab == 'group_lag' && 'group_lag open' || inputs.record_scan_ab == 'console' && 'routes console' || '' }}
         run: |
           mv record-scan-baseline "$RUNNER_TEMP/baseline"
           benchmark/record_scan_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/record-scan-ab"
