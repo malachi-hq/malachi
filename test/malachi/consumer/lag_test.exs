@@ -50,6 +50,24 @@ defmodule Malachi.Consumer.LagTest do
 
   defp of_group(metadata, positions, opts), do: Lag.of_group(metadata, "g", "t", positions, opts)
 
+  test "of_groups/4 measures each group as of_group/5 does, asking each node once, and names to each only its own" do
+    groups = [
+      {"near", %{@left => {1, 4}}},
+      {"far", %{@right => {1, 2}}},
+      {"both", %{@left => {0, 7}, @right => {0, 7}}}
+    ]
+
+    ends = %{a@h: %{@left => 9}}
+    together = Lag.of_groups(split(), "t", groups, rpc: rpc(ends))
+    assert_received {:asked, :a@h, :range_ends, _topics}
+    assert_received {:asked, :b@h, :range_ends, _topics}
+    refute_received {:asked, _node, _function, _args}
+
+    for {group, positions} <- groups, do: assert(together[group] == of_group(split(), positions, rpc: rpc(ends)))
+    assert together["near"].missing.unanswered == []
+    assert together["far"].missing.unanswered == [:b@h]
+  end
+
   describe "of_group/5" do
     test "asks only the nodes that lead a range the group committed in, for the group's topic" do
       lag = of_group(split(), %{@left => {1, 4}}, rpc: rpc(%{a@h: %{@left => 9}}))

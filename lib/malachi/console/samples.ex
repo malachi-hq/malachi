@@ -124,14 +124,16 @@ defmodule Malachi.Console.Samples do
   end
 
   @doc """
-  What `read` finds of how far behind `group` is on `topic`, as a map with the `positions` it was measured from. It
-  goes over every segment of the topic, and each open Consumers screen asks for every group in view, so this node
-  works it out once per interval for a group and topic however many ask, or again once the group has committed.
+  What `read` finds of how far behind some groups of `topic` are, the `chunk` of them `group` is in, by group: each a map
+  with the `positions` it was measured from. It goes over every segment of the topic, and each open Consumers screen asks
+  for every group in view one by one, so this node works a chunk out once per interval however many ask for its groups,
+  or again once `group` has committed.
   """
-  @spec group_standing(Metadata.group(), Metadata.topic_name(), map(), (-> {:ok, map()})) :: result()
-  def group_standing(group, topic, positions, read) do
-    Sampler.fetch({:group_standing, group, topic}, read,
-      current?: &(&1.positions == positions),
+  @spec group_standings(Metadata.topic_name(), non_neg_integer(), {Metadata.group(), map()}, (-> {:ok, map()})) ::
+          result()
+  def group_standings(topic, chunk, {group, positions}, read) do
+    Sampler.fetch({:group_standings, topic, chunk}, read,
+      current?: &match?(%{^group => %{positions: ^positions}}, &1),
       timeout_ms: @standing_timeout_ms,
       expire_ms: 6 * @times_interval_ms
     )

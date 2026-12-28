@@ -299,6 +299,9 @@ defmodule Malachi.Console.Api do
   alias Malachi.IPAddress
   alias Malachi.Metadata
 
+  # How many groups of a topic one read works out: two pages of the Consumers screen.
+  @groups_measured_together 50
+
   # How long each node waits for its connections to describe their streams; the fan-out's own bound is
   # looser, so a node whose connections are slow still answers, with them counted.
   @producer_answer_ms 500
@@ -508,11 +511,9 @@ defmodule Malachi.Console.Api do
          {:ok, time_lag?} <- flag(conn.query_params["time_lag"]),
          {:ok, metadata, sample_members} <- metadata_sample(Samples.structure(), %Malachi.Metadata{}) do
       fanout = Fanout.call(:groups, [], fanout_opts())
+      groups = GroupsView.groups(%{fanout: fanout, metadata: metadata})
 
-      case Enum.find(
-             GroupsView.groups(%{fanout: fanout, metadata: metadata}),
-             &(&1.group == group and &1.topic == topic)
-           ) do
+      case Enum.find(groups, &(&1.group == group and &1.topic == topic)) do
         # not found where something did not answer: the group may be held by what did not answer, so it
         # is not reported missing
         nil ->
@@ -523,7 +524,7 @@ defmodule Malachi.Console.Api do
             else: problem(conn, {:group_not_found, group, topic})
 
         found ->
-          %{standings: standings, missing: missing} = standing(found, time_lag?)
+          %{standings: standings, missing: missing} = standing(found, groups, time_lag?)
 
           body =
             found
@@ -793,17 +794,27 @@ defmodule Malachi.Console.Api do
 
   # The time lag is asked for by one side sheet and sampled by itself (`Samples.group_times/4`); the rest is what
   # every row of every open screen asks for.
-  defp standing(found, true), do: measure_standing(found, whole_metadata(), true)
+  defp standing(found, _groups, true), do: measure_standing(found, whole_metadata(), true)
 
-  defp standing(%{group: group, topic: topic, positions: positions} = found, false) do
+  # Every row of a screen asks for its own group, and the work is nearly all in the topic's segments, which they share:
+  # the groups listed near this one are measured with it.
+  defp standing(%{group: group, topic: topic, positions: positions} = found, groups, false) do
+    {nearby, chunk} =
+      groups
+      |> Enum.filter(&(&1.topic == topic))
+      |> Enum.chunk_every(@groups_measured_together)
+      |> Enum.with_index()
+      |> Enum.find(fn {nearby, _chunk} -> Enum.any?(nearby, &(&1.group == group)) end)
+
     # the sampler's task takes the metadata itself rather than being sent a copy
     read = fn ->
-      with {:ok, %{value: metadata}} <- Samples.metadata(), do: {:ok, measure_standing(found, metadata, false)}
+      with {:ok, %{value: metadata}} <- Samples.metadata(),
+           do: {:ok, measure_standings(nearby, topic, metadata, false)}
     end
 
-    case Samples.group_standing(group, topic, positions, read) do
+    case Samples.group_standings(topic, chunk, {group, positions}, read) do
       # a read another request started, and this one joined, may be of earlier positions
-      {:ok, %{value: %{positions: ^positions} = standing, stale: false}} -> standing
+      {:ok, %{value: %{^group => %{positions: ^positions} = standing}, stale: false}} -> standing
       _not_measured_now -> measure_standing(found, whole_metadata(), false)
     end
   end
@@ -816,10 +827,22 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp measure_standing(%{group: group, topic: topic, positions: positions} = found, metadata, time_lag?) do
-    lag = Lag.of_group(metadata, group, topic, positions, [times: time_lag?] ++ fanout_opts())
-    standings = GroupsView.standings(found, metadata, fates(topic, metadata), lag)
-    %{positions: positions, standings: standings, missing: lag.missing}
+  defp measure_standing(%{group: group, topic: topic} = found, metadata, time_lag?),
+    do: [found] |> measure_standings(topic, metadata, time_lag?) |> Map.fetch!(group)
+
+  # How far behind each of `groups`, all of `topic`, is, by group.
+  defp measure_standings(groups, topic, metadata, time_lag?) do
+    lags =
+      Lag.of_groups(metadata, topic, Enum.map(groups, &{&1.group, &1.positions}), [times: time_lag?] ++ fanout_opts())
+
+    segments = GroupsView.segments_view(metadata, topic)
+    fates = fates(topic, metadata)
+
+    Map.new(groups, fn %{group: group, positions: positions} = found ->
+      lag = Map.fetch!(lags, group)
+      standings = GroupsView.standings(found, segments, fates, lag)
+      {group, %{positions: positions, standings: standings, missing: lag.missing}}
+    end)
   end
 
   # What the retention sweep would do with the segments of `topic` now, nil when the policy store does not
