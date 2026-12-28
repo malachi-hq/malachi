@@ -40,6 +40,7 @@ defmodule Malachi.Broker do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.MachineVersion
   alias Malachi.Cluster.Placement
+  alias Malachi.Cluster.Policy
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
