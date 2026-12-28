@@ -203,6 +203,23 @@ defmodule Malachi.BatchCodec do
     }
   end
 
+  @doc """
+  What the records of a stored payload say about expiry (`t:Malachi.Log.Expiry.tally/0`), with the arguments and the
+  refusals of `decode/6`. The payload is inflated, and its records are read only when it can hold a stamp
+  (`Malachi.Log.Expiry.maybe_stamped?/1`).
+  """
+  @spec stored_expiry(non_neg_integer(), pos_integer(), non_neg_integer(), binary(), pos_integer()) ::
+          {:ok, Expiry.tally()} | {:error, error()}
+  def stored_expiry(code, count, inflated_size, payload, cap) do
+    with {:ok, codec} <- codec(code),
+         :ok <- within(inflated_size, cap),
+         {:ok, inflated} <- inflate(codec, payload, inflated_size) do
+      if Expiry.maybe_stamped?(inflated),
+        do: with({:ok, entries} <- entries(inflated, count, :plain), do: {:ok, expiry(entries)}),
+        else: {:ok, Expiry.empty()}
+    end
+  end
+
   @doc "What plain `entries` say about expiry (`t:Malachi.Log.Expiry.tally/0`)."
   @spec expiry([plain()]) :: Expiry.tally()
   def expiry(entries) do

@@ -16,8 +16,9 @@
 #   read_live        the whole range, every record stamped and none expired
 #   read_expired     the whole range, every record expired: the baseline delivers them all
 #   recover_plain, recover_headers  reopening a log whose active file holds every record
+#   recover_compressed  the same over zstd batches, which have to be inflated to be asked for stamps (batch only)
 #
-# Each case runs in both segment formats. A read latency is one pass over the range's @records records, so a page that
+# Each other case runs in both segment formats. A read latency is one pass over the range's @records records, so a page that
 # filters costs what it costs and one that passes a whole segment counts too.
 #
 # Modes (normally driven by ttl_ab.sh, not by hand):
@@ -27,10 +28,12 @@
 Code.require_file("support/ab_run.exs", __DIR__)
 
 defmodule TtlAB do
+  alias Malachi.BatchCodec
   alias Malachi.Bench.ABRun
   alias Malachi.Bench.PairedStats
   alias Malachi.BrokerServer
   alias Malachi.Log
+  alias Malachi.Log.FrameRun
   alias Malachi.Log.Record
 
   require Logger
@@ -47,7 +50,8 @@ defmodule TtlAB do
   @value String.duplicate("v", 100)
   @ttl_tolerance_pct 100
 
-  @no_ttl ~w(produce_plain produce_headers read_plain read_headers read_split recover_plain recover_headers)
+  @no_ttl ~w(produce_plain produce_headers read_plain read_headers read_split recover_plain recover_headers
+             recover_compressed)
   @with_ttl ~w(produce_ttl read_live read_expired)
 
   @doc "One repetition of every case, printed as a single marked JSON line."
@@ -56,7 +60,7 @@ defmodule TtlAB do
     Logger.configure(level: :error)
     File.rm_rf!(directory)
 
-    for format <- @formats, name <- @no_ttl ++ @with_ttl, into: %{} do
+    for {format, name} <- cases(), into: %{} do
       scratch = Path.join(directory, "#{format}-#{name}")
       File.mkdir_p!(scratch)
       latencies = run(name, scratch, format)
@@ -104,8 +108,7 @@ defmodule TtlAB do
 
     log =
       Enum.reduce(1..div(@records, @batch), log, fn _, log ->
-        {:ok, log, _first, _last} = Log.append(log, records(@batch, headers(kind)))
-        log
+        append(log, kind)
       end)
 
     {:ok, log} = Log.sync(log)
@@ -119,6 +122,22 @@ defmodule TtlAB do
       end)
     end
   end
+
+  # As a node stores a batch its producer compressed.
+  defp append(log, "compressed") do
+    batch = for record <- records(@batch, headers("headers")), do: {record, false}
+    frame = batch |> BatchCodec.build(:zstd) |> FrameRun.frame(log.next_offset)
+    {:ok, log, _first, _last} = Log.append_frames(log, :batch, [frame])
+    log
+  end
+
+  defp append(log, kind) do
+    {:ok, log, _first, _last} = Log.append(log, records(@batch, headers(kind)))
+    log
+  end
+
+  defp cases,
+    do: for(format <- @formats, name <- @no_ttl ++ @with_ttl, format == :batch or name != "recover_compressed", do: {format, name})
 
   defp broker(directory, opts) do
     {:ok, server} = BrokerServer.start_link(directory, opts)
@@ -159,7 +178,7 @@ defmodule TtlAB do
   @doc "Reads the samples under `results` and judges them (see `Malachi.Bench.ABRun.analyze/5`)."
   def analyze(results, out) do
     cases =
-      for format <- @formats, kind <- @no_ttl ++ @with_ttl, name = "#{format}_#{kind}" do
+      for {format, kind} <- cases(), name = "#{format}_#{kind}" do
         {name, "ttl", &parse(&1, name), if(kind in @with_ttl, do: @ttl_tolerance_pct)}
       end
 

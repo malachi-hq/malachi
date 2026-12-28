@@ -263,22 +263,15 @@ defmodule Malachi.Log.BatchFrame do
   end
 
   @doc """
-  What the records of a checked frame say about expiry. An uncompressed payload that cannot hold a stamp
-  (`Malachi.Log.Expiry.maybe_stamped?/1`) is not read; a compressed one is inflated first. A payload that does
+  What the records of a checked frame say about expiry (`Malachi.BatchCodec.stored_expiry/5`). A payload that does
   not read is `:unknown`: its CRC passed, so this is for the readers of its records to report.
   """
   @spec expiry(header()) :: Expiry.tally()
-  def expiry(%{codec: :none} = header) do
-    if Expiry.maybe_stamped?(header.payload), do: read_expiry(header), else: Expiry.empty()
-  end
-
-  def expiry(header), do: read_expiry(header)
-
-  defp read_expiry(header) do
+  def expiry(header) do
     code = BatchCodec.codec_code(header.codec)
 
-    case BatchCodec.decode(code, header.count, header.inflated_size, header.payload, @max_stored_inflated) do
-      {:ok, entries} -> BatchCodec.expiry(entries)
+    case BatchCodec.stored_expiry(code, header.count, header.inflated_size, header.payload, @max_stored_inflated) do
+      {:ok, tally} -> tally
       {:error, _reason} -> :unknown
     end
   end
