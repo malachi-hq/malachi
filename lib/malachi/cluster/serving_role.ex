@@ -13,7 +13,7 @@ defmodule Malachi.Cluster.ServingRole do
       and a restart would refuse to start over it.
     * `serving`: whether it takes clients. A new segment's primary, the head of its replica set, is where
       producers are routed (`Malachi.Routing.topic_routes/2`), so it is chosen among serving brokers only
-      (`Malachi.Cluster.Placement.lead_with/3`), and the cluster state clients route by lists serving brokers
+      (`Malachi.Cluster.Placement.lead_with/4`), and the cluster state clients route by lists serving brokers
       only (`Malachi.Routing.cluster_state/2`).
 
   An attribute that is absent counts as `true`: a node that never waited, or one on an older build, advertises

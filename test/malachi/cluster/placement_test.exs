@@ -211,6 +211,38 @@ defmodule Malachi.Cluster.PlacementTest do
   defp live_subset([]), do: constant([])
   defp live_subset(all_brokers), do: member_subset(all_brokers)
 
+  describe "lead_with/4 and place_led/5" do
+    property "the set is led by a broker that leads when there is one, and covers every domain it did" do
+      check all(
+              brokers <- uniq_list_of(broker(), min_length: 1, max_length: 8),
+              racks <- list_of(member_of(["a", "b", "c"]), length: length(brokers)),
+              leading <- list_of(boolean(), length: length(brokers)),
+              rf <- integer(1..4),
+              segment_id <- segment_id()
+            ) do
+        attributes = brokers |> Enum.zip(racks) |> Map.new(fn {broker, rack} -> {broker, %{"rack" => rack}} end)
+        leads = for {broker, true} <- Enum.zip(brokers, leading), into: MapSet.new(), do: broker
+        opts = [spread: {"rack", attributes}]
+        {:ok, placed} = Placement.place(segment_id, brokers, rf, opts)
+
+        assert {:ok, led} = Placement.place_led(segment_id, brokers, rf, opts, &MapSet.member?(leads, &1))
+        assert length(led) == length(placed)
+        assert length(Enum.uniq(led)) == length(led)
+        assert Placement.domains_covered(led, opts) >= Placement.domains_covered(placed, opts)
+        if MapSet.size(leads) > 0, do: assert(hd(led) in leads), else: assert(led == placed)
+      end
+    end
+
+    test "a :hard placement the leader keeps is placed, and one place/4 refuses is refused" do
+      attributes = %{j1: %{"rack" => "a"}, j2: %{"rack" => "b"}, s1: %{"rack" => "a"}}
+      opts = [spread: {"rack", attributes}, min_domains: 2, policy: :hard]
+      assert {:ok, [:s1, other]} = Placement.place_led({"t", 0}, [:j1, :j2, :s1], 2, opts, &(&1 == :s1))
+      assert Placement.domains_covered([:s1, other], opts) == 2
+
+      assert Placement.place_led({"t", 0}, [:j1, :s1], 2, opts, &(&1 == :s1)) == {:error, {:insufficient_domains, 1, 2}}
+    end
+  end
+
   describe "place/4, spread (rack-aware)" do
     # rack of each broker; brokers a1/a2 share rack "a"
     @attrs %{a1: %{"rack" => "a"}, a2: %{"rack" => "a"}, b1: %{"rack" => "b"}, c1: %{"rack" => "c"}}

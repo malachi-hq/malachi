@@ -79,39 +79,89 @@ defmodule Malachi.Cluster.Placement do
   end
 
   @doc """
+  `place/4`, then `lead_with/4` over the placed set under the same `opts`: a set led by a broker `leads?` accepts,
+  that covers every failure domain the placed one does, so `:min_domains` holds as `place/4` checked it.
+  """
+  @spec place_led(
+          Metadata.segment_id(),
+          [Metadata.broker()],
+          pos_integer(),
+          keyword(),
+          (Metadata.broker() -> boolean())
+        ) ::
+          {:ok, [Metadata.broker()]}
+          | {:error,
+             :no_brokers
+             | :invalid_replication_factor
+             | {:insufficient_domains, non_neg_integer(), pos_integer()}}
+  def place_led(segment_id, available_brokers, replication_factor, opts, leads?) do
+    with {:ok, placed} <- place(segment_id, available_brokers, replication_factor, opts) do
+      {:ok, lead_with(placed, available_brokers, leads?, opts)}
+    end
+  end
+
+  @doc """
   `replica_set` with a broker `leads?` accepts at its head: the first such member moved there, the others kept in
-  their order. With no such member, its last one gives way to the first broker of `available_brokers` (in their
-  order: the one `place/4` ranked first) that `leads?` accepts. With none at all, the set is as it was.
+  their order. With no such member, the first broker of `available_brokers` (in their order: the one `place/4`
+  ranked first) that `leads?` accepts comes in at the head, and one member gives way: the last one in that
+  broker's failure domain under `opts`, else the last one whose domain another member also covers, else the last
+  one. So the set never covers fewer domains (`domains_covered/2`) than it did, and a `:min_domains` that
+  `place/4` met still holds. With none at all, the set is as it was.
 
   The head of an active segment's set is its primary, the broker producers are routed to, so a broker that does
   not take clients yet must not lead one (`Malachi.Cluster.ServingRole`).
 
   ## Examples
 
-      iex> serving? = &(&1 != :joiner)
+      iex> serving? = &(&1 not in [:joiner, :j1, :j2])
       iex> Malachi.Cluster.Placement.lead_with([:joiner, :a, :b], [:joiner, :a, :b], serving?)
       [:a, :joiner, :b]
       iex> Malachi.Cluster.Placement.lead_with([:joiner], [:joiner, :a], serving?)
       [:a]
       iex> Malachi.Cluster.Placement.lead_with([:a, :b], [:a, :b], serving?)
       [:a, :b]
+      iex> racks = %{j1: %{"rack" => "a"}, j2: %{"rack" => "b"}, s1: %{"rack" => "a"}}
+      iex> Malachi.Cluster.Placement.lead_with([:j1, :j2], [:j1, :j2, :s1], serving?, spread: {"rack", racks})
+      [:s1, :j2]
   """
-  @spec lead_with([Metadata.broker()], [Metadata.broker()], (Metadata.broker() -> boolean())) :: [Metadata.broker()]
-  def lead_with([], _available_brokers, _leads?), do: []
+  @spec lead_with([Metadata.broker()], [Metadata.broker()], (Metadata.broker() -> boolean()), keyword()) ::
+          [Metadata.broker()]
+  def lead_with(replica_set, available_brokers, leads?, opts \\ [])
 
-  def lead_with([head | _] = replica_set, available_brokers, leads?) do
+  def lead_with([], _available_brokers, _leads?, _opts), do: []
+
+  def lead_with([head | _] = replica_set, available_brokers, leads?, opts) do
     cond do
-      leads?.(head) ->
-        replica_set
+      leads?.(head) -> replica_set
+      leader = Enum.find(replica_set, leads?) -> [leader | List.delete(replica_set, leader)]
+      true -> lead_from_outside(replica_set, available_brokers, leads?, opts)
+    end
+  end
 
-      leader = Enum.find(replica_set, leads?) ->
-        [leader | List.delete(replica_set, leader)]
+  defp lead_from_outside(replica_set, available_brokers, leads?, opts) do
+    case Enum.find(available_brokers, &(leads?.(&1) and &1 not in replica_set)) do
+      nil -> replica_set
+      leader -> [leader | give_way(replica_set, leader, opts)]
+    end
+  end
 
-      leader = Enum.find(available_brokers, &(leads?.(&1) and &1 not in replica_set)) ->
-        [leader | Enum.drop(replica_set, -1)]
+  # `replica_set` without the member that gives way to `leader` (see `lead_with/4`). With no :spread each broker
+  # is its own domain, so that is the last member.
+  defp give_way(replica_set, leader, opts) do
+    domain = &domain_in(&1, opts)
+    backwards = Enum.reverse(replica_set)
+    shared? = fn member -> Enum.count(replica_set, &(domain.(&1) == domain.(member))) > 1 end
 
-      true ->
-        replica_set
+    member =
+      Enum.find(backwards, &(domain.(&1) == domain.(leader))) || Enum.find(backwards, shared?) || hd(backwards)
+
+    List.delete(replica_set, member)
+  end
+
+  defp domain_in(broker, opts) do
+    case Keyword.get(opts, :spread) do
+      {attribute_key, attributes} -> domain_of(broker, attribute_key, attributes)
+      nil -> broker
     end
   end
 

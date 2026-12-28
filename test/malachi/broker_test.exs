@@ -3285,18 +3285,45 @@ defmodule Malachi.BrokerTest do
       end
     end
 
+    # Rendezvous ranks :x2 then :x1 then :s1 for this segment, so the set is placed on the two joiners alone.
     test "a set placed only on joiners that do not serve takes a broker that does, in place of its last", %{
       store: store
     } do
       waiting = ServingRole.attributes(:target)
-      attributes = %{j1: waiting, j2: waiting}
 
       {broker, root_id} =
-        broker_with_topic("events", 4, brokers: [:j1, :j2, :a1], replication_factor: 2, broker_attributes: attributes)
+        broker_with_topic("events", 4,
+          brokers: [:x1, :x2, :s1],
+          replication_factor: 2,
+          broker_attributes: %{x1: waiting, x2: waiting}
+        )
 
       {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
-      assert [%{replica_set: [:a1, joiner]}] = segments(broker, root_id)
-      assert joiner in [:j1, :j2]
+      assert [%{replica_set: [:s1, :x2]}] = segments(broker, root_id)
+    end
+
+    test "the broker that comes in to lead keeps the failure domains a :hard policy requires", %{store: store} do
+      waiting = ServingRole.attributes(:target)
+
+      # The set is placed on the two joiners, :x2 first; :s1 shares a rack with :x2, the one that gives way.
+      attributes = %{
+        x1: Map.put(waiting, "rack", "b"),
+        x2: Map.put(waiting, "rack", "a"),
+        s1: %{"rack" => "a"}
+      }
+
+      {broker, root_id} =
+        broker_with_topic("events", 4,
+          brokers: [:x1, :x2, :s1],
+          replication_factor: 2,
+          spread_by: "rack",
+          min_domains: 2,
+          placement_policy: :hard,
+          broker_attributes: attributes
+        )
+
+      {broker, {:ok, _placements}} = produce(broker, store, "events", [record("v", "k")])
+      assert [%{replica_set: [:s1, :x1]}] = segments(broker, root_id)
     end
 
     test "set_broker_attributes updates the attributes used for the next placement", %{store: store} do

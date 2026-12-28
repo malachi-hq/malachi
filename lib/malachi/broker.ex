@@ -2627,9 +2627,15 @@ defmodule Malachi.Broker do
     # surface it so the produce fails fast instead of silently placing a non-HA replica set.
     # Below the replica floor the segment is refused rather than placed on what the view holds: it stored
     # nothing, so the client sends it again, by when the view has usually caught up.
-    with {:ok, placed} <-
-           Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)),
-         replica_set = Placement.lead_with(placed, broker.brokers, &serving_broker?(broker, &1)),
+    # The head of the set leads the segment, so it is a broker that serves (`Placement.place_led/5`).
+    with {:ok, replica_set} <-
+           Placement.place_led(
+             segment_id,
+             broker.brokers,
+             broker.replication_factor,
+             place_opts(broker, range_id),
+             &serving_broker?(broker, &1)
+           ),
          :ok <- check_replica_floor(broker, replica_set) do
       case register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
         {:behind, broker, reason, segments} -> after_lost_race(broker, range_id, segments, reason, attempts - 1)
