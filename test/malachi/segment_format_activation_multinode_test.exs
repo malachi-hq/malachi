@@ -186,9 +186,12 @@ defmodule Malachi.SegmentFormatActivationMultinodeTest do
     for node <- ctx.nodes, do: :ok = restart_reconciler(node, all)
     :ok = start_reconciler(late.node, all)
 
-    assert RaPeers.eventually(fn ->
-             match?({:ok, members, _} when length(members) == 4, :ra.members({@store, hd(ctx.nodes)}))
-           end, 60_000)
+    assert RaPeers.eventually(
+             fn ->
+               match?({:ok, members, _} when length(members) == 4, :ra.members({@store, hd(ctx.nodes)}))
+             end,
+             60_000
+           )
 
     assert adopted?([late.node], true)
     assert marker(late.node) == FormatMarker.batch_activated_format()
