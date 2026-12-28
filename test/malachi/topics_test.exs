@@ -31,6 +31,18 @@ defmodule Malachi.TopicsTest do
     assert %{root: _, audit_id: "a1", reason: "topic_changed: " <> _} = metadata
   end
 
+  test "the leader sums the vnode at low priority, which the request's own priority does not reach", ctx do
+    {:ok, {vnode, _location}} = Malachi.Application.topic_vnode(ctx.topic)
+
+    looked =
+      Task.async(fn ->
+        {:ok, _view} = Topics.inspect_here(vnode, ctx.topic)
+        Process.info(self(), :priority)
+      end)
+
+    assert Task.await(looked) == {:priority, :low}
+  end
+
   test "a malformed topic is refused by both, and audited by its size" do
     assert Topics.inspect_topic("a\nb") == {:error, :invalid_topic}
     assert Topics.delete("a\nb", 0, "topics-malformed") == {:error, :invalid_topic}

@@ -12,6 +12,7 @@ defmodule Malachi.TopicsDeleteMultinodeTest do
 
   alias Malachi.BrokerServer
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.ReplicationServer
   alias Malachi.Console.Sampler
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -81,7 +82,10 @@ defmodule Malachi.TopicsDeleteMultinodeTest do
   test "it leaves the control plane, every node's view and every replica's disk", ctx do
     segments = ctx |> state() |> Metadata.segments_of_range(ctx.root)
     assert length(segments) > 1
-    for node <- ctx.nodes, do: assert(length(directories(node, segments)) == length(segments))
+    # a produce is acknowledged by a majority, so the third replica may still be creating its copy
+    for node <- ctx.nodes,
+        do:
+          PollingHelper.wait_until!(fn -> length(directories(node, segments)) == length(segments) end, timeout: 30_000)
 
     assert %{status: 200, json: %{"plan" => plan, "expected" => expected}} = post(@path <> "/dry_run", ctx.token, %{})
     assert %{"records" => %{"count" => 7, "relation" => "eq"}, "silent_replicas" => []} = plan
@@ -102,6 +106,21 @@ defmodule Malachi.TopicsDeleteMultinodeTest do
       for _sighting <- 1..2, do: OrphanSweeper.sweep_now({OrphanSweeper, node})
       assert directories(node, segments) == []
     end
+  end
+
+  test "the records are counted up to the furthest copy, whichever replica has it", ctx do
+    active = ctx |> state() |> Metadata.segments_of_range(ctx.root) |> Enum.find(&(&1.state == :active))
+    # neither the first nor the last of the replicas in order, and one record past the seven the others hold
+    ahead = {StreamCluster.repl(), ctx.nodes |> Enum.sort() |> Enum.at(1)}
+
+    PollingHelper.wait_until!(
+      fn -> match?({:ok, 7}, ReplicationServer.follow(ahead, active.id, 7, [Record.new("ahead")])) end,
+      timeout: 30_000
+    )
+
+    assert %{status: 200, json: %{"plan" => plan}} = post(@path <> "/dry_run", ctx.token, %{})
+    assert plan["records"] == %{"count" => 8, "relation" => "eq"}
+    assert plan["silent_replicas"] == []
   end
 
   test "with a node down the records are a floor, the node is named, and the delete goes through", ctx do

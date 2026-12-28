@@ -182,6 +182,20 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
       assert plan["silent_replicas"] == ["gone@delete.test"]
     end
 
+    test "the records of every active segment are added", ctx do
+      {:ok, left, right} = command(ctx, {:split_range, @range})
+
+      for {range, count} <- [{left, 5}, {right, 3}] do
+        :ok = command(ctx, {:register_segment, range, {range, 0}, [ctx.replica], 0})
+        records = for n <- 1..count, do: Record.new("r#{n}")
+        {:ok, _last} = ReplicationServer.follow(ctx.replica, {range, 0}, 0, records)
+      end
+
+      assert %{status: 200, json: %{"plan" => plan}} = dry_run(ctx)
+      assert plan["segments"] == %{"active" => 2, "total" => 2}
+      assert plan["records"] == %{"count" => 8, "relation" => "eq"}
+    end
+
     test "a hundred groups are named and every one is counted", ctx do
       for n <- 1..101, do: commit!(ctx, "g#{n}")
       assert %{status: 200, json: %{"plan" => %{"groups" => groups}, "expected" => expected}} = dry_run(ctx)
