@@ -226,11 +226,13 @@ describe("the keyboard", () => {
     await userEvent.keyboard("{Control>}k{/Control}");
     await userEvent.type(await screen.findByPlaceholderText(/Go to a section/), "orders{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/topics/orders"));
+    await userEvent.click(await screen.findByRole("button", { name: "Close" }));
 
     await userEvent.click(screen.getByRole("button", { name: /Search/ }));
     await userEvent.type(await screen.findByPlaceholderText(/Go to a section/), "billing{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/consumers/billing"));
     expect(router.state.location.search).toBe("?topic=orders");
+    await userEvent.click(await screen.findByRole("button", { name: "Close" }));
 
     await userEvent.click(screen.getByRole("button", { name: /Search/ }));
     await userEvent.type(await screen.findByPlaceholderText(/Go to a section/), "zzz");

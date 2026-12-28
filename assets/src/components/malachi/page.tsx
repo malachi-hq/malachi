@@ -25,7 +25,7 @@ export function Page({ title, crumbs = [], children }: { title: string; crumbs?:
   const { t } = useI18n();
   const name = [...crumbs.map((crumb) => crumb.label).reverse(), title].join(" · ");
   return (
-    <div className="grid gap-4">
+    <div className="grid grid-cols-1 gap-4">
       <title>{t("page.title", { page: name })}</title>
       <h1 className="sr-only">{name}</h1>
       {children}

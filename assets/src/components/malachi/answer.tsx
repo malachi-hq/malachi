@@ -53,7 +53,7 @@ export function Answer<T>({
   const covered = coverage?.(data) ?? {};
   const notice = <CoverageNotice coverage={covered} error={error} onReload={reload} />;
   return (
-    <div className="grid gap-3">
+    <div className="grid grid-cols-1 gap-3">
       <div className="px-3 pt-3 empty:hidden">{notice}</div>
       {isEmpty?.(data) ? empty : children(data)}
     </div>

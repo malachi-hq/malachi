@@ -125,3 +125,27 @@ export function useListing<P extends PagedPath, K extends RowsKey<P>>(
   }, [pages, rowsKey, hasNextPage]);
   return { data, error, isFetching, isFetchingNextPage, fetchNextPage, refetch, dataUpdatedAt };
 }
+
+/** A read that comes whole, as the listing the tables take. */
+export function useRows<T extends object, Row>(
+  { data, error, isFetching, refetch, dataUpdatedAt }: UseQueryResult<T>,
+  rowsOf: (data: T) => Row[],
+): ListingQuery<Row> {
+  const listing = useMemo(() => {
+    if (!data) return undefined;
+    const rows = rowsOf(data);
+    const coverage: Coverage = data;
+    const missing = [coverage.unanswered_nodes, coverage.unsupported_nodes].some((nodes) => nodes?.length);
+    const total: Total = { count: rows.length, relation: missing ? "gte" : "eq" };
+    return { rows, total, coverage, hasMore: false };
+  }, [data, rowsOf]);
+  return {
+    data: listing,
+    error,
+    isFetching,
+    isFetchingNextPage: false,
+    fetchNextPage: refetch as ListingQuery<Row>["fetchNextPage"],
+    refetch: refetch as ListingQuery<Row>["refetch"],
+    dataUpdatedAt,
+  };
+}

@@ -40,19 +40,43 @@ const states = {
 } as const;
 
 export type State = keyof typeof states;
+// The other vocabularies, each word drawn as the state it means for whoever is on call.
+const synonyms: Record<string, State> = {
+  failed: "damaged",
+  // a node
+  alive: "active",
+  suspect: "behind",
+  dead: "damaged",
+  // the unread data of a group
+  reserved: "active",
+  extended: "behind",
+  unreserved: "fenced",
+  lost: "damaged",
+  // a flag, a sample, a signal
+  on: "active",
+  paused: "fenced",
+  fresh: "active",
+  stale: "behind",
+  ok: "active",
+  // a state machine, a vnode
+  current: "active",
+  stuck: "damaged",
+  formed: "active",
+  forming: "behind",
+  info: "sealed",
+  warning: "fenced",
+  error: "damaged",
+};
 const ranked = Object.keys(states) as State[];
 
 /** The state a word of the server's maps to; a word this release does not know is drawn as unknown. */
 export function toState(word: string): State {
-  if (word === "failed") return "damaged";
-  return word in states ? (word as State) : "unknown";
+  return synonyms[word] ?? (word in states ? (word as State) : "unknown");
 }
 
 export function worstState(all: State[]): State {
   return all.reduce((worst, state) => (ranked.indexOf(state) > ranked.indexOf(worst) ? state : worst), "active");
 }
-
-export const severityStates = { ok: "active", info: "sealed", warning: "fenced", error: "damaged" } as const;
 
 export function StateShape({ state, className }: { state: State; className?: string }) {
   return (
@@ -75,7 +99,7 @@ export function StateBadge({ words, label }: { words: string[]; label?: string }
   return (
     <span
       className={cn(
-        "inline-flex h-5 items-center gap-1.5 rounded-sm border px-1.5 font-mono text-xs whitespace-nowrap text-foreground",
+        "inline-flex h-5 items-center gap-1.5 align-middle rounded-sm border px-1.5 font-mono text-xs whitespace-nowrap text-foreground",
         states[state].tint,
       )}
     >

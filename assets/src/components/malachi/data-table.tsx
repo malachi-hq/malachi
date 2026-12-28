@@ -39,6 +39,8 @@ export type Column<Row> = {
   numeric?: boolean;
   /** A name of the system's. */
   mono?: boolean;
+  /** A sentence, shown whole over as many lines as it takes. */
+  wrap?: boolean;
   /** Its few values are offered as filters. */
   facet?: boolean;
 };
@@ -177,7 +179,8 @@ export function DataTable<Row extends object>({
                     <TableCell
                       key={column.id}
                       className={cn(
-                        "max-w-80 truncate px-3 py-0",
+                        "px-3 py-0",
+                        column.wrap ? "max-w-md py-1 whitespace-normal" : "max-w-80 truncate",
                         (column.numeric || column.mono) && "font-mono text-sm tabular-nums",
                         column.numeric && "text-right",
                       )}

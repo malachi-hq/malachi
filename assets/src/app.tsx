@@ -40,6 +40,15 @@ export const routes: RouteObject[] = [
     ErrorBoundary: ScreenError,
     HydrateFallback: Blank,
     children: [
+      // The last part is what the side sheet shows, so one screen answers for the list and for each thing in it.
+      screen(paths.overview, "read_cluster", async () => (await import("./screens/overview")).OverviewScreen),
+      screen(`${paths.topic}?`, "read_cluster", async () => (await import("./screens/topics")).TopicsScreen),
+      screen(paths.ranges, "read_cluster", async () => (await import("./screens/ranges")).RangesScreen),
+      screen(paths.segments, "read_cluster", async () => (await import("./screens/segments")).SegmentsScreen),
+      screen(`${paths.group}?`, "read_cluster", async () => (await import("./screens/consumers")).ConsumersScreen),
+      screen(paths.cluster, "read_cluster", async () => (await import("./screens/cluster")).ClusterScreen),
+      screen(paths.signals, "read_cluster", async () => (await import("./screens/signals")).SignalsScreen),
+      screen(paths.access, "manage_users", async () => (await import("./screens/access")).AccessScreen),
       screen(paths.settings, null, async () => (await import("./screens/settings")).SettingsScreen),
       { path: "*", Component: NotFound },
     ],
