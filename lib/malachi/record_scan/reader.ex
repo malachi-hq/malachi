@@ -12,7 +12,8 @@ defmodule Malachi.RecordScan.Reader do
   when it is read. Pages are read one at a time, in the order asked, each in a read turn of the governor,
   and each is charged when it ends. A page is a `Malachi.Broker.read_source/5` (forwards) or
   `Malachi.Broker.read_source_before/5` (backwards) of one range, then the seek of a timestamp search, the
-  key filter and the cut to the target size (`Malachi.RecordScan.Page`).
+  key filter and the cut to the target size (`Malachi.RecordScan.Page`). A record whose TTL has passed is read,
+  and charged, but not answered.
 
   ## Copies
 
@@ -34,6 +35,7 @@ defmodule Malachi.RecordScan.Reader do
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.RecordScan.Governor
   alias Malachi.RecordScan.Nodes
@@ -321,9 +323,11 @@ defmodule Malachi.RecordScan.Reader do
 
   defp page(state, range_id, position, source) do
     {records, seeking} = seek(state, range_id, position, source)
+    now_ms = ReadView.now_ms(state.view)
 
     items =
       for record <- records,
+          not Expiry.expired?(record, now_ms),
           Page.in_slice?(record, state.slice),
           Page.keep?(record, state.key),
           do: Page.item(record, state.max_inline_bytes)

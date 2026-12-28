@@ -269,6 +269,17 @@ defmodule Malachi.Loadtest.ConsumerTest do
       {_f, {:page, %{values: [], from: {:position, ^at_end}}}} = Fetcher.fetch_page(f, ctx.topic, now())
     end
 
+    test "goes on past a stretch of messages whose TTL is over, whatever at_tail says", ctx do
+      gone = List.duplicate(Record.new("gone", key: "k", headers: [{"malachi-ttl-ms", "1"}]), 1_000)
+      for _ <- 1..11, do: {:ok, _} = BrokerServer.produce(DataPlaneRouter.shard_for(ctx.topic), ctx.topic, gone)
+      Process.sleep(10)
+      produce!(ctx, ["alive"])
+
+      f = fetcher(ctx, at_tail: :restart, max: 1)
+      {f, {:page, %{values: [], to: to}}} = Fetcher.fetch_page(f, ctx.topic, now())
+      assert {_f, {:page, %{values: ["alive"], from: {:position, ^to}}}} = Fetcher.fetch_page(f, ctx.topic, now())
+    end
+
     test "at_tail must be :restart or :wait", ctx do
       assert_raise ArgumentError, ~r/at_tail must be :restart or :wait/, fn -> fetcher(ctx, at_tail: :never) end
     end

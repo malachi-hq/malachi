@@ -2,15 +2,21 @@ defmodule Malachi.MessageTtlTest do
   # The per-message TTL through a whole broker, on a clock the tests move: what the broker stamps, what it takes
   # the topic's default from, and what a reader still gets afterwards.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Malachi.Test.PollingHelper
   import Malachi.Test.TeardownHelper
 
+  alias Malachi.Broker
   alias Malachi.BrokerServer
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Cluster.ReplicationServer
+  alias Malachi.ConsumeStreams
   alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.Metadata
+  alias Malachi.Wire
+  alias Malachi.Wire.Batch
 
   @moduletag :tmp_dir
 
@@ -222,6 +228,266 @@ defmodule Malachi.MessageTtlTest do
       assert_received {:seal, 8}
       assert_received {:seal, 5}
       assert {:ok, [%Record{value: "b"}]} = BrokerServer.read(server, root, 1, 100)
+    end
+  end
+
+  describe "reading" do
+    defp advance(ctx, ms), do: Agent.update(ctx.clock, &(&1 + ms))
+
+    # One page of `range_id` as a consumer's connection reads it, telling the test of every read of a copy.
+    defp page(server, range_id, cursor, max) do
+      {:ok, view} = BrokerServer.scan_view(server, "events")
+      test = self()
+
+      read = fn copy, segment, offset, count ->
+        send(test, {:copy_read, offset, count})
+        ReplicationServer.read(copy, segment, offset, count)
+      end
+
+      {:ok, page} = Broker.read_consume_page(view, range_id, cursor, max, read)
+      {page, view}
+    end
+
+    defp copy_reads(seen \\ []) do
+      receive do
+        {:copy_read, offset, count} -> copy_reads([{offset, count} | seen])
+      after
+        0 -> Enum.reverse(seen)
+      end
+    end
+
+    defp page_values(page), do: Enum.map(page.records, fn {_position, record} -> record.value end)
+
+    # Every value from the start of `range_id`, page by page until the view holds nothing more.
+    defp drain(server, range_id, max, cursor \\ :start, seen \\ []) do
+      {page, _view} = page(server, range_id, cursor, max)
+      seen = seen ++ page_values(page)
+      if page.more?, do: drain(server, range_id, max, page.next, seen), else: {seen, page.next}
+    end
+
+    test "a message is delivered until its time, by the broker's clock alone, and the cursor moves past it", ctx do
+      {server, root} = start(ctx)
+      far = Record.new("b", key: "k", timestamp: 9_000_000_000_000, headers: [{@ttl, "1000"}])
+      records = [record("a", [{@ttl, "1000"}]), far, record("c"), record("d", [{@ttl, "5000"}])]
+      {:ok, _} = BrokerServer.produce(server, "events", records)
+
+      advance(ctx, 999)
+      assert {:ok, all, {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)
+      assert Enum.map(all, & &1.value) == ["a", "b", "c", "d"]
+
+      advance(ctx, 1)
+      assert {:ok, left, {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)
+      assert Enum.map(left, & &1.value) == ["c", "d"]
+      assert {:ok, [%{value: "c"}, %{value: "d"}], {0, 4}} = BrokerServer.stream_history(server, root)
+
+      advance(ctx, 10_000_000)
+      assert {:ok, [%{value: "c"}], {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)
+
+      # what is stored is not touched, and the page says which ones it left out
+      assert length(stored(server, root)) == 4
+      {page, _view} = page(server, root, :start, 10)
+      assert Enum.sort(page.dropped) == [{{0, 0}, 1}, {{0, 1}, 1}, {{0, 3}, 1}]
+    end
+
+    test "a full page stops right after its last message, and leaves the rest to the next one", ctx do
+      {server, root} = start(ctx)
+      gone = &record(&1, [{@ttl, "1"}])
+      records = [gone.("a"), record("b"), record("c"), gone.("d"), record("e"), record("f"), gone.("g")]
+      {:ok, _} = BrokerServer.produce(server, "events", records)
+      advance(ctx, 1)
+
+      # two reads of three: the second holds one message more than the page has room for
+      {first, _view} = page(server, root, :start, 3)
+      assert %{next: {0, 5}, more?: true, dropped: [{{0, 3}, 1}, {{0, 0}, 1}]} = first
+      assert page_values(first) == ["b", "c", "e"]
+      {second, _view} = page(server, root, first.next, 3)
+      assert %{next: {0, 7}, more?: false, dropped: [{{0, 6}, 1}]} = second
+      assert page_values(second) == ["f"]
+    end
+
+    test "a sealed segment that expired whole is passed unread", ctx do
+      {server, root} = start(ctx, segment_max_bytes: 1)
+
+      for {value, headers} <- [{"a", [{@ttl, "10"}]}, {"b", [{@ttl, "20"}]}, {"c", []}, {"d", []}],
+          do: {:ok, _} = BrokerServer.produce(server, "events", [record(value, headers)])
+
+      wait_until!(fn -> length(sealed(server, root)) >= 3 end)
+      advance(ctx, 20)
+      {page, _view} = page(server, root, :start, 10)
+      assert page_values(page) == ["c", "d"]
+      assert Enum.sort(page.dropped) == [{{0, 0}, 1}, {{0, 1}, 1}]
+      assert Enum.all?(copy_reads(), fn {offset, _count} -> offset >= 2 end)
+    end
+
+    test "a long expired stretch takes few reads, even one message at a time, and a page says there is more", ctx do
+      {server, root} = start(ctx)
+      gone = List.duplicate(record("gone", [{@ttl, "1"}]), 1_000)
+      for _ <- 1..12, do: {:ok, _} = BrokerServer.produce(server, "events", gone)
+      {:ok, _} = BrokerServer.produce(server, "events", [record("alive")])
+      advance(ctx, 1)
+
+      {page, _view} = page(server, root, :start, 1)
+      assert %{records: [], more?: true, next: {0, offset}} = page
+      assert offset in 10_000..11_000
+      assert length(copy_reads()) < 40
+
+      assert drain(server, root, 1) == {["alive"], {0, 12_001}}
+    end
+
+    test "large expired messages end a page by their bytes", ctx do
+      {server, root} = start(ctx)
+      gone = List.duplicate(record(:binary.copy("x", 1024 * 1024), [{@ttl, "1"}]), 4)
+      for _ <- 1..5, do: {:ok, _} = BrokerServer.produce(server, "events", gone)
+      {:ok, _} = BrokerServer.produce(server, "events", [record("alive")])
+      advance(ctx, 1)
+
+      {page, _view} = page(server, root, :start, 1)
+      assert %{records: [], more?: true, next: {0, offset}} = page
+      assert offset in 15..17
+      assert drain(server, root, 1) == {["alive"], {0, 21}}
+    end
+
+    test "a topic with no TTL is read with the reads it always took", ctx do
+      {server, root} = start(ctx)
+      {:ok, _} = BrokerServer.produce(server, "events", for(i <- 1..5, do: record("v#{i}")))
+      {page, _view} = page(server, root, :start, 2)
+      assert %{next: {0, 2}, more?: true, dropped: []} = page
+      assert copy_reads() == [{0, 2}]
+    end
+
+    test "a page cut short reports only what it passed", ctx do
+      {server, root} = start(ctx)
+      gone = &record(&1, [{@ttl, "1"}])
+      {:ok, _} = BrokerServer.produce(server, "events", [gone.("a"), record("b"), gone.("c"), record("d")])
+      advance(ctx, 1)
+      {page, view} = page(server, root, :start, 10)
+
+      assert %{records: [{{0, 1}, _b}], next: {0, 2}, more?: true, skips: [], dropped: [{{0, 0}, 1}]} =
+               Broker.cut_consume_page(view, root, page, 1)
+
+      assert {:ok, %{next: {0, 2}, more?: true, moved: true}, 1} =
+               ConsumeStreams.read_page(view, root, {0, 0}, 10, 1, nil)
+    end
+
+    test "a stream goes past a long expired stretch without a new produce, and hands out the last position", ctx do
+      {server, root} = start(ctx)
+      gone = List.duplicate(record("gone", [{@ttl, "1"}]), 1_000)
+      for _ <- 1..12, do: {:ok, _} = BrokerServer.produce(server, "events", gone)
+      {:ok, _} = BrokerServer.produce(server, "events", [record("alive"), record("gone", [{@ttl, "1"}])])
+      advance(ctx, 1)
+
+      {:ok, token, position, pid} = BrokerServer.open_consume(server, root, :earliest)
+
+      streams =
+        ConsumeStreams.open(ConsumeStreams.new(), %{
+          id: 1,
+          corr: 20,
+          broker: server,
+          broker_pid: pid,
+          topic: "events",
+          range_id: root,
+          token: token,
+          position: position,
+          window: 1,
+          max: 1,
+          max_bytes: 1_048_576,
+          allowed: fn -> :ok end
+        })
+
+      pages = pushed(streams, {0, 12_002}, [])
+      assert [%{records: 0, ack: {0, first}} | _] = pages
+      assert first < 12_000
+      assert Enum.map(pages, & &1.records) |> Enum.sum() == 1
+      assert List.last(pages).ack == {0, 12_002}
+    end
+
+    # The pages pushed until one ends at `last`, each acknowledged as it comes.
+    defp pushed(streams, last, seen) do
+      receive do
+        message ->
+          case ConsumeStreams.handle_message(streams, message) do
+            :no -> pushed(streams, last, seen)
+            {streams, frames} -> acked(streams, frames, last, seen)
+          end
+      after
+        5_000 -> flunk("the stream stopped after #{inspect(seen)}")
+      end
+    end
+
+    defp acked(streams, [], last, seen), do: pushed(streams, last, seen)
+
+    defp acked(streams, [frame], last, seen) do
+      {:ok, body, <<>>} = Wire.decode_frame(frame)
+      {20, 0, payload} = Wire.decode_response(body)
+      {:records, page} = Wire.decode_push(payload)
+      {%{count: count}, _rest} = Batch.split(page.batch)
+      seen = seen ++ [%{records: count, ack: page.ack}]
+
+      if page.ack == last do
+        seen
+      else
+        {streams, frames} = ConsumeStreams.ack(streams, 1, page.ack, 0)
+        acked(streams, frames, last, seen)
+      end
+    end
+
+    test "after a split each child reads its share of the parent's messages that are still good", ctx do
+      {server, root} = start(ctx)
+      keyed = fn i, headers -> Record.new("v#{i}", key: "k#{i}", headers: headers) end
+
+      {:ok, _} =
+        BrokerServer.produce(
+          server,
+          "events",
+          for(i <- 1..40, do: keyed.(i, if(rem(i, 2) == 0, do: [{@ttl, "1"}], else: [])))
+        )
+
+      {:ok, left, right} = BrokerServer.split_range(server, root)
+      advance(ctx, 1)
+
+      for max <- [1, 3, 100] do
+        {in_left, _} = drain(server, left, max)
+        {in_right, _} = drain(server, right, max)
+        assert Enum.sort(in_left ++ in_right) == Enum.sort(for(i <- 1..40//2, do: "v#{i}"))
+        assert Enum.all?([in_left, in_right], &(&1 != []))
+      end
+    end
+
+    property "reading page by page gives exactly the messages still good, in order", ctx do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      check all(
+              batches <- list_of(list_of(member_of([nil, "1", "50"]), min_length: 1, max_length: 6), max_length: 6),
+              max <- integer(1..4),
+              later <- member_of([0, 1, 50]),
+              segment_bytes <- member_of([1, 200, 1_000_000]),
+              max_runs: 40
+            ) do
+        n = Agent.get_and_update(counter, &{&1, &1 + 1})
+        clock = fn -> Agent.get(ctx.clock, & &1) end
+        Agent.update(ctx.clock, fn _ -> @start end)
+        opts = [clock: clock, segment_max_bytes: segment_bytes]
+        {:ok, server} = BrokerServer.start_link(Path.join(ctx.tmp_dir, "#{n}"), opts)
+        {:ok, root} = BrokerServer.create_topic(server, "events", 4)
+
+        for {batch, b} <- Enum.with_index(batches) do
+          records =
+            for {ttl, i} <- Enum.with_index(batch), do: record("#{b}.#{i}", if(ttl, do: [{@ttl, ttl}], else: []))
+
+          {:ok, _} = BrokerServer.produce(server, "events", records)
+        end
+
+        advance(ctx, later)
+
+        good =
+          for {batch, b} <- Enum.with_index(batches),
+              {ttl, i} <- Enum.with_index(batch),
+              ttl == nil or String.to_integer(ttl) > later,
+              do: "#{b}.#{i}"
+
+        assert drain(server, root, max) == {good, {0, batches |> List.flatten() |> length()}}
+        stop_quietly(server)
+      end
     end
   end
 

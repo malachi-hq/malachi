@@ -22,6 +22,7 @@ defmodule Malachi.Broker.ReadView do
 
   alias Malachi.Broker
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Log.Expiry
   alias Malachi.Metadata
 
   @type t :: %__MODULE__{
@@ -31,7 +32,8 @@ defmodule Malachi.Broker.ReadView do
           starts: %{Metadata.range_id() => non_neg_integer()},
           live_starts: :ets.tid() | nil,
           unrecovered: MapSet.t(Metadata.range_id()),
-          horizon_pending: MapSet.t(Metadata.range_id())
+          horizon_pending: MapSet.t(Metadata.range_id()),
+          clock: (-> integer())
         }
 
   defstruct ranges: %{},
@@ -40,7 +42,8 @@ defmodule Malachi.Broker.ReadView do
             starts: %{},
             live_starts: nil,
             unrecovered: MapSet.new(),
-            horizon_pending: MapSet.new()
+            horizon_pending: MapSet.new(),
+            clock: &Expiry.now_ms/0
 
   @doc """
   The view of `range_ids` from `broker`: each range the control plane knows, plus the segments, the end
@@ -65,9 +68,14 @@ defmodule Malachi.Broker.ReadView do
       starts: Map.new(touched, &{&1, range_logical_start(broker, &1)}),
       live_starts: broker.starts_table,
       unrecovered: touched |> Enum.filter(&Broker.unrecovered?(broker, &1)) |> MapSet.new(),
-      horizon_pending: touched |> Enum.filter(&Broker.horizon_pending?(broker, &1)) |> MapSet.new()
+      horizon_pending: touched |> Enum.filter(&Broker.horizon_pending?(broker, &1)) |> MapSet.new(),
+      clock: broker.clock
     }
   end
+
+  @doc "The wall clock's reading, in epoch ms, that says which records have expired for a read through this view."
+  @spec now_ms(t()) :: integer()
+  def now_ms(%__MODULE__{clock: clock}), do: clock.()
 
   @doc "The metadata of `range_id`, or `nil` if the view does not hold it."
   @spec range(t(), Metadata.range_id()) :: Metadata.range_meta() | nil

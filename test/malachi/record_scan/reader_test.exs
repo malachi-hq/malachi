@@ -87,6 +87,23 @@ defmodule Malachi.RecordScan.ReaderTest do
     assert %Item{value: "small", value_size: 5} = small
   end
 
+  test "a message past its TTL is read and charged, not answered, in either direction", ctx do
+    ttl = fn ms -> [headers: [{"malachi-ttl-ms", ms}]] end
+    records = for {v, ms} <- [{"a", "600000"}, {"b", "1"}, {"c", "1"}], do: Record.new(v, [key: "k"] ++ ttl.(ms))
+    topic = topic_with(records)
+    Process.sleep(10)
+
+    {:ok, forward} = start_reader(ctx, topic)
+    assert {:ok, %{at: 3, status: :caught_up, scanned: 3} = page} = page(forward, 0, %{at: 0, seeking: false})
+    assert values(page) == ["a"]
+    Reader.stop(forward)
+
+    {:ok, backward} = start_reader(ctx, topic, direction: :backward)
+    next_turn(ctx)
+    assert {:ok, %{at: 0, status: :end} = page} = page(backward, 0, %{at: 3, seeking: false})
+    assert values(page) == ["a"]
+  end
+
   test "reads backwards, newest first, to the range's first record", ctx do
     topic = topic_with(for i <- 0..2, do: Record.new("v#{i}", key: "k#{i}"))
     {:ok, reader} = start_reader(ctx, topic, direction: :backward)

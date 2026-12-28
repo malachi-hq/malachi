@@ -271,9 +271,10 @@ defmodule Malachi.Loadtest.Fetcher do
 
   # Where a range's next fetch starts after a page: past it; or, when it brought nothing new, back at the
   # start of its history (`at_tail: :restart`) or where the page says the next one starts (`:wait`), which
-  # is past an ancestor's history the range's slice held nothing of.
+  # is past an ancestor's history the range's slice held nothing of. An empty page with a backlog is not the end:
+  # it passed messages whose TTL is over, and there is more to read past them.
   defp advance(f, key, lane, page, brought_any?) do
-    start = if brought_any? or f.at_tail == :wait, do: {:position, page.next}, else: :earliest
+    start = if brought_any? or f.at_tail == :wait or page.backlog > 0, do: {:position, page.next}, else: :earliest
 
     %{f | lanes: Map.put(f.lanes, key, %{lane | start: start})}
   end

@@ -105,9 +105,11 @@ async function run(topic, { group, member, max, follow }) {
     }
     const { page } = answer;
     for (const rec of page.records) printRecord(rec, ++total);
-    if (page.records.length > 0) {
+    // a page with no records can still have moved, past data that is not delivered: that is progress to commit too
+    const moved = page.records.length > 0 || page.from.position !== page.to;
+    if (moved && groupMember) await groupMember.commit([{ range: page.range, position: page.to }]);
+    if (page.records.length > 0 || (moved && page.backlog > 0)) {
       emptyInARow = 0;
-      if (groupMember) await groupMember.commit([{ range: page.range, position: page.to }]);
     } else {
       emptyInARow += 1;
       const ranges = groupMember ? groupMember.assignment.ranges.length : page.active.length;
