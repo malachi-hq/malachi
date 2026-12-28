@@ -191,7 +191,7 @@ defmodule Malachi.Test.StreamCluster do
   Kills the replication server leading `segment` of the cluster `start/1` returned, takes it out of what every node
   counts as live, and runs one heal pass on a survivor: `{failed_node, healer}`.
   """
-  @spec fail_primary(%{nodes: [node()], refs: [{atom(), node()}]}, Malachi.Metadata.segment()) :: {node(), node()}
+  @spec fail_primary(%{nodes: [node()], refs: [{atom(), node()}]}, Malachi.Metadata.segment_meta()) :: {node(), node()}
   def fail_primary(%{nodes: nodes, refs: refs}, segment) do
     {@repl, primary_node} = hd(segment.replica_set)
     survivors = Enum.reject(refs, &(&1 == {@repl, primary_node}))
