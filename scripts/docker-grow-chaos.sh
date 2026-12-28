@@ -66,11 +66,13 @@ wait_healthy_count() {
   return 1
 }
 
-# `name=voters` for every static control-plane store, as the leader that node 1 reaches counts them.
+# `name=voters` for every static control-plane store node 1 runs, as the leader it reaches counts them. Node 1 ran
+# every store before the growth; the list also names the lease store, which only a sharded node runs, so it is
+# counted only when registered there.
 store_voters() {
   node_eval 1 "node = $(node_atom 1)
     names = :rpc.call(node, Malachi.Cluster.ControlPlaneGrowth, :names, [:malachi_log])
-    for name <- names do
+    for name <- names, :rpc.call(node, :ra_directory, :uid_of, [:default, name]) != :undefined do
       voters =
         case :rpc.call(node, :ra, :members_info, [{name, node}]) do
           {:ok, info, _leader} -> Enum.count(info, fn {_id, member} -> match?(%{voter_status: %{membership: :voter}}, member) end)
@@ -130,6 +132,9 @@ verify_phase() {
 preflight_cluster
 build_images
 OWN_CLUSTER=1
+# The drill starts every node itself, and a node that waits to be admitted is not healthy: the checker must not
+# start, or wait for, the cluster it measures.
+CHECKER_RUN_ARGS=(--no-deps)
 
 say "phase 1: a single node"
 $COMPOSE down -v >/dev/null 2>&1

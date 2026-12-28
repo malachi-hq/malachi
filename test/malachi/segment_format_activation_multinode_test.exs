@@ -51,6 +51,11 @@ defmodule Malachi.SegmentFormatActivationMultinodeTest do
 
   defp start_reconciler(node, nodes), do: :erpc.call(node, StreamCluster, :start_flag_reconciler, [nodes])
 
+  defp restart_reconciler(node, nodes) do
+    :ok = :erpc.call(node, GenServer, :stop, [Malachi.LogClusterFlagsReconciler])
+    start_reconciler(node, nodes)
+  end
+
   # `Malachi.Flags` as the first node would run it, with each node advertising its entry of `lacking` less.
   defp seams(ctx, lacking \\ %{}) do
     first = hd(ctx.nodes)
@@ -167,7 +172,8 @@ defmodule Malachi.SegmentFormatActivationMultinodeTest do
     change!(:enable, ctx)
     assert adopted?(ctx.nodes, true)
 
-    # A fourth node with an empty data directory, told of the store by the configured node set.
+    # A fourth node with an empty data directory, added to every node's configured set: the store's leader admits
+    # it on its next pass, as it admits any configured node its group lacks, and it waits for that meanwhile.
     late = RaPeers.start(nil)
 
     on_exit(fn ->
@@ -175,8 +181,15 @@ defmodule Malachi.SegmentFormatActivationMultinodeTest do
       File.rm_rf!(Path.dirname(StreamCluster.data_directory(late.node)))
     end)
 
-    {:ok, _, _} = :ra.add_member({@store, hd(ctx.nodes)}, {@store, late.node})
-    :ok = start_reconciler(late.node, ctx.nodes ++ [late.node])
+    all = ctx.nodes ++ [late.node]
+    :ok = :erpc.call(late.node, StreamCluster, :start_task_supervisor, [])
+    for node <- ctx.nodes, do: :ok = restart_reconciler(node, all)
+    :ok = start_reconciler(late.node, all)
+
+    assert RaPeers.eventually(fn ->
+             match?({:ok, members, _} when length(members) == 4, :ra.members({@store, hd(ctx.nodes)}))
+           end, 60_000)
+
     assert adopted?([late.node], true)
     assert marker(late.node) == FormatMarker.batch_activated_format()
   end

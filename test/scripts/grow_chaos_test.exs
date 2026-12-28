@@ -82,6 +82,23 @@ defmodule GrowChaosTest do
       assert is_integer(details["seconds_to_three_copies_after_a_broker_returned"])
     end
 
+    test "never lets a checker run start or wait for a node: the drill starts them itself", ctx do
+      assert {_output, 0} = run_drill(ctx)
+
+      runs = for call <- docker_calls(ctx), call =~ "chaos_checker.exs", do: call
+      assert runs != []
+      assert Enum.all?(runs, &String.starts_with?(&1, "run --rm --no-deps "))
+    end
+
+    test "counts the voters only of the stores node 1 runs, so the lease store of a sharded node is not expected",
+         ctx do
+      assert {_output, 0} = run_drill(ctx)
+
+      evals = for call <- docker_calls(ctx), call =~ "ControlPlaneGrowth, :names", do: call
+      assert evals != []
+      assert Enum.all?(evals, &(&1 =~ ":ra_directory, :uid_of, [:default, name]"))
+    end
+
     test "waits for the flags on the single node only", ctx do
       assert {_output, 0} = run_drill(ctx)
 
