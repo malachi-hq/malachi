@@ -720,8 +720,10 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
       for pid <- pids do
         :erlang.trace(pid, false, [:receive])
+        # The answer comes once every trace message of `pid` is delivered, which under a loaded suite can take
+        # longer than assert_receive's default of 100 ms; it always comes, so the wait is only a bound.
         ref = :erlang.trace_delivered(pid)
-        assert_receive {:trace_delivered, ^pid, ^ref}
+        assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
       end
 
       {result, collect_calls([])}
