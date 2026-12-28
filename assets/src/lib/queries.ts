@@ -59,16 +59,17 @@ export function mergeCoverage(pages: Coverage[]): Coverage {
 
 type Options<P extends ReadPath> = ReadOptions<P> & { every?: number; enabled?: boolean };
 
-/** One read, taken again `every` so many milliseconds while the page is visible. */
+/** One read, taken again `every` so many milliseconds while the page is visible, or never again when it is `once`. */
 export function useRead<P extends ReadPath>(
   path: P,
-  { every, enabled = true, ...options }: Options<P> = {},
+  { every, once = false, enabled = true, ...options }: Options<P> & { once?: boolean } = {},
 ): UseQueryResult<Reads[P]["answer"]> {
   return useQuery({
     queryKey: [path, options],
     queryFn: ({ signal }) => read(path, options, signal),
     enabled,
     ...(every ? { refetchInterval: every } : {}),
+    ...(once ? { staleTime: Number.POSITIVE_INFINITY } : {}),
   });
 }
 
