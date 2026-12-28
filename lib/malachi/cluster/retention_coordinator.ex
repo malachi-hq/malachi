@@ -239,7 +239,7 @@ defmodule Malachi.Cluster.RetentionCoordinator do
 
   defp expire(state, segment, cause) do
     label = segment |> state.expire_segment.(cause) |> Retention.reply_label()
-    Telemetry.retention_expire(elem(segment.range_id, 0), segment.id, segment.byte_size || 0, label)
+    Telemetry.retention_expire(elem(segment.range_id, 0), segment.id, segment.byte_size || 0, label, cause)
     label
   end
 

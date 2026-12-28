@@ -281,6 +281,7 @@ defmodule Malachi.ConsumeStreams do
     with {:ok, read} <- Broker.read_consume_page(view, range_id, position, max, &ReplicationServer.read/4) do
       %{records: kept, next: next, skips: skips} = read = within_bytes(view, range_id, read, max_bytes)
       SkipReporter.report(reporter, topic, nil, skips)
+      Telemetry.ttl_filtered(topic, read.dropped |> Enum.map(&elem(&1, 1)) |> Enum.sum())
       entries = Enum.map(kept, fn {record_position, record} -> {record_position, record, false} end)
       {expired, exact?} = expired(skips)
 

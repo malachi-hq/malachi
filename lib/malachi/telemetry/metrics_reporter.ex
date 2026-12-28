@@ -30,6 +30,7 @@ defmodule Malachi.Telemetry.MetricsReporter do
     [:malachi, :cluster, :reconcile_degraded],
     [:malachi, :cluster, :dist_busy],
     [:malachi, :retention, :skip],
+    [:malachi, :ttl, :filtered],
     [:malachi, :purge, :done],
     [:malachi, :retention, :expire],
     [:malachi, :retention, :orphan_left],
@@ -148,8 +149,12 @@ defmodule Malachi.Telemetry.MetricsReporter do
     )
   end
 
-  def handle_event([:malachi, :retention, :expire], %{bytes: bytes}, %{topic: topic, result: result}, _config) do
-    Metrics.record_retention_expire(topic, bytes, result)
+  def handle_event([:malachi, :retention, :expire], %{bytes: bytes}, metadata, _config) do
+    Metrics.record_retention_expire(metadata.topic, bytes, metadata.result, metadata.cause)
+  end
+
+  def handle_event([:malachi, :ttl, :filtered], %{offsets: offsets}, %{topic: topic}, _config) do
+    Metrics.record_ttl_filtered(topic, offsets)
   end
 
   def handle_event([:malachi, :retention, :orphan_left], %{count: count}, %{topic: topic}, _config) do

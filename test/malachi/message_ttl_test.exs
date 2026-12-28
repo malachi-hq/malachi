@@ -571,6 +571,26 @@ defmodule Malachi.MessageTtlTest do
       assert %{next: 1, skips: [%{cause: :ttl, from: 1, offsets: 1}]} = page
     end
 
+    test "is counted: what pages left out, and what the sweep removed", ctx do
+      {server, root} = segments(ctx, [{"a", "10"}, {"b", "10"}, {"c", nil}])
+      {:ok, _} = BrokerServer.produce(server, "events", [record("d", [{@ttl, "10"}])])
+      advance(ctx, 60_010)
+
+      ref =
+        :telemetry_test.attach_event_handlers(self(), [[:malachi, :ttl, :filtered], [:malachi, :retention, :expire]])
+
+      on_exit(fn -> :telemetry.detach(ref) end)
+
+      {:ok, view} = BrokerServer.scan_view(server, "events")
+      assert {:ok, _page, 1} = ConsumeStreams.read_page(view, root, {0, 0}, 10, 1_000, nil)
+      assert_received {[:malachi, :ttl, :filtered], ^ref, %{offsets: 3}, %{topic: "events"}}
+
+      sweep(ctx, server)
+
+      assert_received {[:malachi, :retention, :expire], ^ref, %{count: 1},
+                       %{segment: {^root, 0}, cause: :ttl, result: :ok}}
+    end
+
     test "an idle range keeps the segment it ends with, and goes on from there", ctx do
       # the only segment, sealed by nothing but its age
       {server, root} = start(ctx)
