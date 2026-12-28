@@ -1,0 +1,137 @@
+import type { Problem, Reads } from "../generated/api";
+import { parseJson } from "./json";
+
+/** A refusal the server explained, or an answer that was not one of its own. */
+export class ApiError extends Error {
+  readonly problem: Problem;
+
+  constructor(problem: Problem) {
+    super(problem.type);
+    this.name = "ApiError";
+    this.problem = problem;
+  }
+
+  get status() {
+    return this.problem.status;
+  }
+}
+
+/** The request got no answer: the node is down or the network is. */
+export class UnreachableError extends Error {
+  constructor(cause: unknown) {
+    super("the node did not answer", { cause });
+    this.name = "UnreachableError";
+  }
+}
+
+export type ReadPath = keyof Reads;
+type PathParams<P extends string> = P extends `${string}{${infer Name}}${infer Rest}` ? Name | PathParams<Rest> : never;
+
+export type ReadOptions<P extends ReadPath> = {
+  params?: Record<PathParams<P>, string>;
+  query?: Partial<Reads[P]["query"]>;
+};
+
+/** The address of a read, with its path parameters and query encoded. */
+export function readUrl<P extends ReadPath>(path: P, { params, query }: ReadOptions<P> = {}): string {
+  const filled = path.replace(/\{(\w+)\}/g, (_match, name: string) =>
+    encodeURIComponent((params as Record<string, string>)[name] ?? ""),
+  );
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(query ?? {})) {
+    if (value !== undefined && value !== "") search.set(name, String(value));
+  }
+  return search.size > 0 ? `${filled}?${search}` : filled;
+}
+
+// One session per page. When it ends, every request in flight and every one asked for afterwards stops before it
+// is sent: the node charges each expired credential to the address, out of the budget the next login needs.
+let live = new AbortController();
+let onEnd: (problem: Problem) => void = () => {};
+
+/** Calls `handler` the first time a request finds the session over. */
+export function onSessionEnd(handler: (problem: Problem) => void) {
+  onEnd = handler;
+}
+
+/** Allows requests again, after a login. */
+export function startSession() {
+  if (live.signal.aborted) live = new AbortController();
+}
+
+/** Stops everything the session was doing. */
+export function endSession() {
+  live.abort();
+}
+
+/** Sends a request of the session: throws `ApiError` for a refusal and `UnreachableError` for no answer. */
+export async function request(url: string, init: RequestInit = {}): Promise<Response> {
+  const session = live;
+  const signal = init.signal ? AbortSignal.any([init.signal, session.signal]) : session.signal;
+  const response = await send(url, { ...init, signal });
+  if (response.ok) return response;
+
+  const problem = await readProblem(response);
+  if (problem.status === 401 && !session.signal.aborted) {
+    session.abort();
+    onEnd(problem);
+  }
+  throw new ApiError(problem);
+}
+
+/** Reads `path` of the API. */
+export async function read<P extends ReadPath>(
+  path: P,
+  options: ReadOptions<P> = {},
+  signal?: AbortSignal,
+): Promise<Reads[P]["answer"]> {
+  const response = await request(readUrl(path, options), signal ? { signal } : {});
+  return parseJson(await response.text()) as Reads[P]["answer"];
+}
+
+const json = { "content-type": "application/json" };
+
+/** Signs in. The session comes back as a cookie no script can read. */
+export async function login(username: string, password: string) {
+  const csrf = await answered(await send("/csrf"));
+  const { csrf_token } = (await csrf.json()) as Reads["/csrf"]["answer"];
+  await answered(
+    await send("/login", { method: "POST", headers: json, body: JSON.stringify({ username, password, csrf_token }) }),
+  );
+  startSession();
+}
+
+/** Signs out, on the node and here. */
+export async function logout() {
+  endSession();
+  await answered(await send("/logout", { method: "POST", headers: json, body: "{}" }));
+}
+
+async function answered(response: Response) {
+  if (!response.ok) throw new ApiError(await readProblem(response));
+  return response;
+}
+
+async function send(url: string, init: RequestInit = {}) {
+  try {
+    return await fetch(url, { credentials: "same-origin", redirect: "error", ...init });
+  } catch (error) {
+    if (init.signal?.aborted) throw new DOMException("the request was stopped", "AbortError");
+    throw new UnreachableError(error);
+  }
+}
+
+// What a proxy in front of the node answers is not a problem document; its status is all there is to go by.
+async function readProblem(response: Response): Promise<Problem> {
+  try {
+    const body = parseJson(await response.text());
+    if (isProblem(body)) return body;
+  } catch {
+    // not JSON
+  }
+  return { type: "errors.http.unavailable", status: response.status };
+}
+
+function isProblem(body: unknown): body is Problem {
+  return typeof body === "object" && body !== null && "type" in body && "status" in body;
+}

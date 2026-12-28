@@ -1,10 +1,14 @@
 // After vite build: precompresses what the node serves, and fails when the first load grew past its budget.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
 const BUDGET = 250 * 1024;
 const dist = new URL("../dist/", import.meta.url).pathname;
+
+// The components copied from shadcn/ui are no package, so the bundler cannot name their licence.
+const copied = readFileSync(new URL("../src/components/ui/LICENSE", import.meta.url), "utf8");
+appendFileSync(join(dist, "third-party-licenses.txt"), `\n\n## shadcn/ui (src/components/ui)\n\n${copied}`);
 
 const files = readdirSync(dist, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile())

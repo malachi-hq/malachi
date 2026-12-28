@@ -1,0 +1,15 @@
+{
+  "overview": "1",
+  "topics": "2",
+  "ranges": "3",
+  "segments": "4",
+  "consumers": "5",
+  "records": "6",
+  "cluster": "7",
+  "signals": "8",
+  "access": "9",
+  "settings": "0",
+  "filter": "/",
+  "refresh": "r",
+  "pause": "p"
+}

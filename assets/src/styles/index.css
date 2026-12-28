@@ -3,6 +3,12 @@
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
+@layer base {
+  * {
+    border-color: var(--border-default);
+  }
+}
+
 body {
   background: var(--surface-page);
   color: var(--text-body);

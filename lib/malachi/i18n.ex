@@ -1679,7 +1679,7 @@ defmodule Malachi.I18n do
   # words of the payloads), translated for the console, the terminal UI and the desktop build. The server
   # never translates these itself, since its locale is the node's and not the operator's; a client resolves
   # the key with `ui_t/3` or from the exported catalog. The values interpolate the problem's members.
-  @ui_translations %{
+  @api_texts %{
     "errors.auth.unauthenticated" => %{
       "pt_BR" => "Entre para continuar.",
       "en_US" => "Sign in to continue."
@@ -2020,8 +2020,11 @@ defmodule Malachi.I18n do
     }
   }
 
+  # With what the console's own screens say.
+  @ui_translations Map.merge(Malachi.I18n.Console.texts(), @api_texts)
+
   @doc """
-  Every key of the interface catalog: the keys an `/api/v1` response can carry.
+  Every key of the interface catalog: the keys an `/api/v1` response can carry, and the console's own texts.
   """
   @spec ui_keys() :: [String.t()]
   def ui_keys, do: Map.keys(@ui_translations)

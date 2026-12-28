@@ -21,13 +21,23 @@ export default defineConfig({
     proxy: Object.fromEntries(["/api", "/login", "/logout", "/csrf"].map((path) => [path, node])),
   },
   test: {
-    environment: "jsdom",
-    setupFiles: ["src/test/setup.ts"],
-    include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.mjs"],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "console",
+          environment: "jsdom",
+          setupFiles: ["src/test/setup.ts"],
+          include: ["src/**/*.test.{ts,tsx}"],
+        },
+      },
+      { test: { name: "scripts", environment: "node", include: ["scripts/**/*.test.mjs"] } },
+    ],
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}"],
-      exclude: ["src/generated/**", "src/test/**", "src/main.tsx", "**/*.test.{ts,tsx}"],
+      // components/ui is copied from shadcn/ui; what the console uses of it is exercised through its own components
+      exclude: ["src/generated/**", "src/components/ui/**", "src/test/**", "src/main.tsx", "**/*.test.{ts,tsx}"],
       thresholds: { lines: 95, statements: 95, functions: 95, branches: 95 },
     },
   },

@@ -1,0 +1,306 @@
+{
+  "numTotalTestSuites": 5,
+  "numPassedTestSuites": 2,
+  "numFailedTestSuites": 3,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 26,
+  "numPassedTests": 0,
+  "numFailedTests": 2,
+  "numPendingTests": 24,
+  "numTodoTests": 0,
+  "snapshot": {
+    "added": 0,
+    "failure": false,
+    "filesAdded": 0,
+    "filesRemoved": 0,
+    "filesRemovedList": [],
+    "filesUnmatched": 0,
+    "filesUpdated": 0,
+    "matched": 0,
+    "total": 0,
+    "unchecked": 0,
+    "uncheckedKeysByFile": [],
+    "unmatched": 0,
+    "updated": 0,
+    "didUpdate": false
+  },
+  "startTime": 1798481441912,
+  "success": false,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part loading, empty and data",
+          "status": "skipped",
+          "title": "loading, empty and data",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part a failure is said in place, with a way to try again",
+          "status": "failed",
+          "title": "a failure is said in place, with a way to try again",
+          "duration": 47.6411250000001,
+          "failureMessages": [
+            "Error: \u001b[2mexpect(\u001b[22m\u001b[31melement\u001b[39m\u001b[2m).toHaveTextContent()\u001b[22m\n\nExpected element to have text content:\n\u001b[32m  Could not load Topics\u001b[39m\nReceived:\n\u001b[31m  Could not load: TopicsThe cluster could not answer right now. Try again shortly.HTTP 503 · audit a1Retry\u001b[39m\n    at Proxy.__VITEST_EXTEND_ASSERTION__ (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/index.D5jWOaqm.js:2306:12)\n    at Proxy.<anonymous> (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/index.D5jWOaqm.js:1659:14)\n    at Proxy.methodWrapper (file:///Users/hectorcardoso/malachi-231/assets/node_modules/chai/index.js:1737:25)\n    at /Users/hectorcardoso/malachi-231/assets/src/components/malachi/components.test.tsx:68:19\n    at file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:1695:35\n    at file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2864:26\n    at file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:3402:20\n    at new Promise (<anonymous>)\n    at runWithCancel (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:3397:10)\n    at file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:3381:20"
+          ],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part an unreachable node and an unforeseen error are told apart",
+          "status": "skipped",
+          "title": "an unreachable node and an unforeseen error are told apart",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part what was read stays when the refresh fails, marked",
+          "status": "skipped",
+          "title": "what was read stays when the refresh fails, marked",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part a refused role names the one that is needed, and hides what was read under another",
+          "status": "skipped",
+          "title": "a refused role names the one that is needed, and hides what was read under another",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part everything an answer leaves out is said",
+          "status": "skipped",
+          "title": "everything an answer leaves out is said",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["the state of a screen's part"],
+          "fullName": "the state of a screen's part the lines of a loading panel",
+          "status": "skipped",
+          "title": "the lines of a loading panel",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a table"],
+          "fullName": "a table sorts by what a cell means, with the unknown last both ways",
+          "status": "skipped",
+          "title": "sorts by what a cell means, with the unknown last both ways",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a table"],
+          "fullName": "a table a big integer keeps every digit, and the unknown is said",
+          "status": "skipped",
+          "title": "a big integer keeps every digit, and the unknown is said",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a table"],
+          "fullName": "a table a row leads where its first cell does, and what is inside it acts for itself",
+          "status": "skipped",
+          "title": "a row leads where its first cell does, and what is inside it acts for itself",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a table"],
+          "fullName": "a table a long list draws only what is in view, and says how long it is",
+          "status": "failed",
+          "title": "a long list draws only what is in view, and says how long it is",
+          "duration": 5004.558334,
+          "failureMessages": [
+            "TestTimeoutError: Test timed out in 5000ms.\nIf this is a long-running test, pass a timeout value as the last argument or configure it globally with \"testTimeout\".\n    at task (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2763:43)\n    at Object.<anonymous> (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2780:16)\n    at Object.<anonymous> (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2549:28)\n    at chain (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:1933:14)\n    at /Users/hectorcardoso/malachi-231/assets/src/components/malachi/components.test.tsx:193:3\n    at file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2844:52\n    at runWithSuite (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:3330:8)\n    at Object.collect (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2844:22)\n    at Object.collect (file:///Users/hectorcardoso/malachi-231/assets/node_modules/vitest/dist/chunks/run.zBhXlcZQ.js:2849:51)\n    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)"
+          ],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a table"],
+          "fullName": "a table cells compare",
+          "status": "skipped",
+          "title": "cells compare",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a listing"],
+          "fullName": "a listing the filters live in the address, by text and by value",
+          "status": "skipped",
+          "title": "the filters live in the address, by text and by value",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a listing"],
+          "fullName": "a listing filters that leave nothing are cleared from there",
+          "status": "skipped",
+          "title": "filters that leave nothing are cleared from there",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a listing"],
+          "fullName": "a listing more pages are asked for, and a filter says what it did not see",
+          "status": "skipped",
+          "title": "more pages are asked for, and a filter says what it did not see",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a listing"],
+          "fullName": "a listing its count shows beside the breadcrumb while it is there",
+          "status": "skipped",
+          "title": "its count shows beside the breadcrumb while it is there",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a listing"],
+          "fullName": "a listing an empty one, and one still loading",
+          "status": "skipped",
+          "title": "an empty one, and one still loading",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["a listing"],
+          "fullName": "a listing chips of one column widen it, of several narrow, and an unknown column is ignored",
+          "status": "skipped",
+          "title": "chips of one column widen it, of several narrow, and an unknown column is ignored",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a figure nobody measured is not a zero",
+          "status": "skipped",
+          "title": "a figure nobody measured is not a zero",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a panel and its facts",
+          "status": "skipped",
+          "title": "a panel and its facts",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a state is a word, and a composite takes its worst",
+          "status": "skipped",
+          "title": "a state is a word, and a composite takes its worst",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a time follows the chosen timezone",
+          "status": "skipped",
+          "title": "a time follows the chosen timezone",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a control out of reach can be reached by keyboard, and says why",
+          "status": "skipped",
+          "title": "a control out of reach can be reached by keyboard, and says why",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a cursor is copied whole, and says it was",
+          "status": "skipped",
+          "title": "a cursor is copied whole, and says it was",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts where there is no clipboard the text is shown to copy by hand",
+          "status": "skipped",
+          "title": "where there is no clipboard the text is shown to copy by hand",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        },
+        {
+          "ancestorTitles": ["parts"],
+          "fullName": "parts a page names itself for the tab, the breadcrumb and a screen reader",
+          "status": "skipped",
+          "title": "a page names itself for the tab, the breadcrumb and a screen reader",
+          "failureMessages": [],
+          "meta": {},
+          "tags": [],
+          "benchmarks": []
+        }
+      ],
+      "startTime": 1798481443059,
+      "endTime": 1798481448111.5583,
+      "status": "failed",
+      "message": "",
+      "name": "/Users/hectorcardoso/malachi-231/assets/src/components/malachi/components.test.tsx"
+    }
+  ]
+}
