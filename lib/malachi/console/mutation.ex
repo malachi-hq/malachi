@@ -152,13 +152,19 @@ defmodule Malachi.Console.Mutation do
   @callback audit_refusal(reason :: term()) :: map()
 
   @doc """
+  What the audit entry of a request refused before it had a plan records of the request itself, bounded and checked as
+  audit text (such as the topic a refused delete was for). Optional: nothing by default.
+  """
+  @callback audit_request(request :: term()) :: map()
+
+  @doc """
   The request `parse/2` answered, told who is asking, for a mutation whose effect on the caller itself is worth
   saying (such as revoking the session the request came with). It decides nothing about access, which
   was settled before. Optional: the request stays as it is by default.
   """
   @callback with_caller(request :: term(), Access.subject()) :: term()
 
-  @optional_callbacks audit_refusal: 1, with_caller: 2
+  @optional_callbacks audit_refusal: 1, audit_request: 1, with_caller: 2
 
   @doc "The largest request body a mutation takes, in bytes."
   @spec max_body_bytes() :: pos_integer()
@@ -329,13 +335,13 @@ defmodule Malachi.Console.Mutation do
 
   # ---- plan, audit, apply ---------------------------------------------------------------------------------
 
-  defp planned(conn, %{mode: :apply} = context, _request, :missing),
-    do: refuse_audited(conn, context, :expected_required, %{})
+  defp planned(conn, %{mode: :apply} = context, request, :missing),
+    do: refuse_audited(conn, context, request, :expected_required)
 
   defp planned(conn, context, request, expected) do
     case plan_at_low_priority(context.module, request) do
       {:ok, plan} -> with_plan(conn, context, request, expected, plan)
-      {:error, reason} -> refuse_audited(conn, context, reason, %{})
+      {:error, reason} -> refuse_audited(conn, context, request, reason)
     end
   end
 
@@ -442,8 +448,8 @@ defmodule Malachi.Console.Mutation do
   defp fetch_path(%{} = map, [key | rest]), do: with({:ok, value} <- Map.fetch(map, key), do: fetch_path(value, rest))
   defp fetch_path(_value, _path), do: :error
 
-  defp refuse_audited(conn, context, reason, metadata) do
-    case audit(context, {:error, reason}, Map.merge(metadata, refusal_audit(context.module, reason))) do
+  defp refuse_audited(conn, %{module: module} = context, request, reason) do
+    case audit(context, {:error, reason}, Map.merge(request_audit(module, request), refusal_audit(module, reason))) do
       {:ok, audit_id} -> problem(conn, reason, audit_id)
       {:error, :audit_unavailable} -> problem(conn, {:mutations, :audit_unavailable}, nil)
     end
@@ -483,6 +489,9 @@ defmodule Malachi.Console.Mutation do
 
   defp refusal_audit(module, reason),
     do: if(implements?(module, :audit_refusal, 1), do: module.audit_refusal(reason), else: %{})
+
+  defp request_audit(module, request),
+    do: if(implements?(module, :audit_request, 1), do: module.audit_request(request), else: %{})
 
   defp with_caller(module, request, subject),
     do: if(implements?(module, :with_caller, 2), do: module.with_caller(request, subject), else: request)

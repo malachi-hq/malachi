@@ -262,6 +262,13 @@ defmodule Malachi.BrokerServer do
   def legal_hold(server, topic), do: GenServer.call(server, {:legal_hold, topic})
 
   @doc """
+  How often a broker tries to read the control plane again, in milliseconds, when nothing configures it: how long a
+  node may go on answering from the view it has after a change made through another one.
+  """
+  @spec default_brokers_refresh_interval_ms() :: pos_integer()
+  def default_brokers_refresh_interval_ms, do: @default_brokers_refresh_interval
+
+  @doc """
   Deletes the topic `topic` whose root range is `root_seq` from the control plane (`Malachi.Broker.delete_topic/3`); a
   held topic is refused, and so is another topic of that name.
 

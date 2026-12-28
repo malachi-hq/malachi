@@ -69,6 +69,10 @@ defmodule Malachi.Auth.AclServer do
   @spec list_all(server_id()) :: {:ok, [AclRegistry.grant()]} | {:error, term()}
   def list_all(server_id), do: local_query(server_id, &AclRegistry.list_all/1)
 
+  @doc "How many grants cover `topic` (`Malachi.Auth.AclRegistry.count_covering/2`), from the local replica."
+  @spec count_covering(server_id(), String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def count_covering(server_id, topic), do: local_query(server_id, &AclRegistry.count_covering(&1, topic))
+
   @doc "Stops and deletes the ACL store's Raft cluster (removing its on-disk state)."
   @spec delete(cluster_name()) :: :ok
   def delete(cluster_name) do

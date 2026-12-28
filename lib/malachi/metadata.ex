@@ -750,7 +750,7 @@ defmodule Malachi.Metadata do
 
   defp ceded?(%__MODULE__{} = state, command) do
     topic = command_target_topic(command)
-    is_binary(topic) and not is_map_key(state.topics, topic) and Enum.any?(state.ceded_arcs, &in_arc?(&1, topic))
+    is_binary(topic) and ceded_topic?(state, topic)
   end
 
   defp in_arc?({from, to, ring_size}, topic),
@@ -1618,14 +1618,20 @@ defmodule Malachi.Metadata do
   def broker_ref_string(ref) when is_atom(ref), do: Atom.to_string(ref)
   def broker_ref_string(ref), do: inspect(ref)
 
-  defp groups_of_topic(state, topic_name) do
-    state.committed_offsets
-    |> Map.keys()
-    |> Enum.filter(fn {_group, topic} -> topic == topic_name end)
-    |> Enum.map(fn {group, _topic} -> group end)
-    |> Enum.sort()
-    |> Enum.map(&Text.printable/1)
-  end
+  defp groups_of_topic(state, topic_name), do: state |> group_names(topic_name) |> Enum.map(&Text.printable/1)
+
+  @doc """
+  Whether `topic` is not here because a split took its part of the ring from this vnode: another vnode may hold it,
+  so its absence says nothing about whether it exists.
+  """
+  @spec ceded_topic?(t(), topic_name()) :: boolean()
+  def ceded_topic?(%__MODULE__{} = state, topic),
+    do: not is_map_key(state.topics, topic) and Enum.any?(state.ceded_arcs, &in_arc?(&1, topic))
+
+  @doc "The consumer groups that committed a position on `topic`, sorted, by the bytes each one named itself with."
+  @spec group_names(t(), topic_name()) :: [group()]
+  def group_names(%__MODULE__{} = state, topic),
+    do: Enum.sort(for {group, ^topic} <- Map.keys(state.committed_offsets), do: group)
 
   @doc """
   The binding of `topic` (`t:binding/0`) as a compare-and-set bind checks it, or `nil` when no such topic.

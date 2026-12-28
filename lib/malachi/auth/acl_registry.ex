@@ -90,6 +90,11 @@ defmodule Malachi.Auth.AclRegistry do
     for {username, set} <- grants, {operation, resource} <- set, do: {username, operation, resource}
   end
 
+  @doc "How many grants, of any user and operation, cover `topic` by its name or by a prefix of it."
+  @spec count_covering(t(), String.t()) :: non_neg_integer()
+  def count_covering(%__MODULE__{} = registry, topic),
+    do: registry |> list_all() |> Enum.count(fn {_user, _operation, resource} -> match_resource?(resource, topic) end)
+
   @doc """
   Parses a resource pattern string into a `resource`: a trailing `*` marks a **prefix** (`\"orders.*\"` →
   `{:prefix, \"orders.\"}`, `\"*\"` → `{:prefix, \"\"}` = all topics), otherwise a **literal** exact topic.

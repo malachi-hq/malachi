@@ -135,6 +135,8 @@ defmodule Malachi.Console.Access do
     {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy},
     # Gives up data for good, so it is an administrator's.
     {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange},
+    # As irreversible, for a whole topic.
+    {["api", "v1", "topics", :param, "delete"], :admin, Malachi.Console.Mutations.DeleteTopic},
     # Ends rollback for the whole cluster, so both are an administrator's.
     {["api", "v1", "flags", :param, "enable"], :admin, Malachi.Console.Mutations.EnableFlag},
     {["api", "v1", "flags", :param, "pause"], :admin, Malachi.Console.Mutations.PauseFlag},

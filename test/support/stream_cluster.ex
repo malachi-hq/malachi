@@ -8,11 +8,16 @@ defmodule Malachi.Test.StreamCluster do
   """
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.LeaseReconciler
   alias Malachi.Cluster.PeriodicWorker
+  alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.RingTopology
   alias Malachi.Log.Record
   alias Malachi.Retention.BacklogQuota
+  alias Malachi.Retention.Orphans
+  alias Malachi.Retention.OrphanSweeper
   alias Malachi.Storage.FormatMarker
   alias Malachi.Test.RaPeers
 
@@ -201,6 +206,29 @@ defmodule Malachi.Test.StreamCluster do
         name: BacklogQuota
       )
 
+    :ok
+  end
+
+  @doc """
+  Starts, unlinked, the orphan sweeper of this node over its replication server's copies, asking the vnode
+  `control_plane` of `nodes` which segments exist, as the application wires it. It sweeps only when asked to, by a clock
+  that makes every directory old enough.
+  """
+  @spec start_orphan_sweeper(atom(), [node()]) :: :ok
+  def start_orphan_sweeper(control_plane, nodes) do
+    {:ok, ring} = HashRing.add_vnode(HashRing.new(), control_plane, 0)
+    topology = RingTopology.new(ring, %{control_plane => nodes})
+
+    opts = [
+      authority: &Orphans.explain(&1, fn ids -> ReplicatedDSRSM.known_segments(topology, ids, 5_000) end),
+      local_ref: {@repl, node()},
+      directory: replication_directory(node()),
+      interval: 3_600_000,
+      clock: fn -> System.system_time(:millisecond) + 700_000 end,
+      on_result: fn _result -> :ok end
+    ]
+
+    {:ok, _pid} = GenServer.start(OrphanSweeper, opts, name: OrphanSweeper)
     :ok
   end
 
