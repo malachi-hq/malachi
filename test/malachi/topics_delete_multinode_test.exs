@@ -58,6 +58,13 @@ defmodule Malachi.TopicsDeleteMultinodeTest do
         BrokerServer.produce({StreamCluster.broker(), first}, "events", [Record.new("r0#{n}", key: "k")])
     end
 
+    # a produce is acknowledged by a majority, so the third replica may still be creating its copy
+    segments = %{location: location} |> state() |> Metadata.segments_of_range(cluster.root)
+
+    for node <- cluster.nodes,
+        do:
+          PollingHelper.wait_until!(fn -> length(directories(node, segments)) == length(segments) end, timeout: 30_000)
+
     {:ok, :ok} = MetadataServer.command(location, {:commit_offset, "billing", "events", %{cluster.root => {0, 2}}})
     Map.merge(cluster, %{location: location, token: AccessHelper.account!("delete_multinode", [], :admin)})
   end
@@ -82,10 +89,6 @@ defmodule Malachi.TopicsDeleteMultinodeTest do
   test "it leaves the control plane, every node's view and every replica's disk", ctx do
     segments = ctx |> state() |> Metadata.segments_of_range(ctx.root)
     assert length(segments) > 1
-    # a produce is acknowledged by a majority, so the third replica may still be creating its copy
-    for node <- ctx.nodes,
-        do:
-          PollingHelper.wait_until!(fn -> length(directories(node, segments)) == length(segments) end, timeout: 30_000)
 
     assert %{status: 200, json: %{"plan" => plan, "expected" => expected}} = post(@path <> "/dry_run", ctx.token, %{})
     assert %{"records" => %{"count" => 7, "relation" => "eq"}, "silent_replicas" => []} = plan
