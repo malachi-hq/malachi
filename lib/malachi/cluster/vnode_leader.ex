@@ -6,7 +6,9 @@ defmodule Malachi.Cluster.VnodeLeader do
   the vnode runs known (`Malachi.Cluster.MachineVersion.effective_version/1`), so a plan can say that its command would
   be refused before anyone is told it would work. Used by `Malachi.BlockedRanges` and `Malachi.Topics`.
 
-  What stands in the way of an answer is always `{:error, {:control_plane_unavailable, reason}}`, never a raise.
+  What stands in the way of an answer is returned, as one of the refusals of `t:error/0`: a leader that cannot be found,
+  does not answer or goes down is `{:control_plane_unavailable, reason}`. An exception inside the function itself is a
+  defect, and is raised here again.
   """
 
   alias Malachi.AdminCall

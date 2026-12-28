@@ -190,8 +190,8 @@ defmodule Malachi.Console.Reads do
   end
 
   @doc """
-  Where this node's copies of blocked segments end, by segment id, for the blocked ranges listing
-  (`Malachi.Console.Samples.replica_ends/1`). `copies` names each replication server of this node with the segments
+  Where this node's copies of some segments end, by segment id, for the blocked ranges listing and for the plan of a
+  topic's delete (`Malachi.Console.Samples.replica_ends/1`). `copies` names each replication server of this node with the segments
   it is asked about. A sample that could not be taken now exits, which the fan-out counts as a node that did not
   answer: an operator decides what to give up on these numbers, so an older one is not offered as current.
   """

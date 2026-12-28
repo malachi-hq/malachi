@@ -28,9 +28,9 @@ defmodule Malachi.Topics do
 
   ## What a look costs
 
-  `inspect_topic/2` reads the vnode on the node that leads it, at low priority, and only the summary crosses the
-  network. The read copies the vnode's whole state to the process that sums it, as each broker's refresh does once a
-  second: with 4,000 segments that copy takes a few milliseconds, and it grows with them.
+  `inspect_topic/2` reads the vnode on the node that leads it, and only the summary crosses the network. The read copies
+  the vnode's whole state to the process that sums it, as each broker's refresh does once a second, and grows with the
+  segments the vnode has. The summing runs at low priority; the copy is made by the vnode's own process, at its own.
   """
 
   alias Malachi.AdminCall

@@ -865,12 +865,16 @@ when one did not: `silent_replicas` names it. `plan.bytes` is the size of one co
 the replicas use together, and is a floor while a segment is active. The answer to the apply gives the records as a
 floor too when the topic had an active segment, because writes may land up to the delete.
 
+**What the dry run costs.** Each replication server that holds a copy of an active segment is asked where it ends, and
+appends nothing while it answers: up to 200 ms and one copy more, for every topic it serves. It takes longest right
+after a node restarts. The apply asks again.
+
 **When the apply is refused.**
 
 | Answer | Meaning |
 |---|---|
 | `409 errors.mutations.state_changed` | The topic is not what the dry run showed. `changes` names each difference. Run the dry run again |
-| `404 errors.topics.not_found` | There is no such topic, or it is already gone |
+| `404 errors.topics.not_found` | There is no such topic, or it is already gone. After an apply, this same request may have deleted it: the command is sent again when the control-plane member that took it goes down |
 | `409 errors.topics.legal_hold` | The topic is under a [legal hold](legal-hold.md) |
 | `409 errors.cluster.upgrade_pending` | The topic's control-plane group has not reached version 20: finish the rolling upgrade |
 | `503 errors.cluster.control_plane_unavailable` | The topic's group did not answer, or a vnode split is moving it (`migrating`, `split_in_progress`). With the reason `outcome_unknown` the topic may be gone: run the dry run again |

@@ -25,13 +25,18 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
   A dry run changes nothing in the control plane. Asking a replica where its copy ends opens the copy, and one found
   damaged is reported to the heal pass, as any other read of it would.
 
-  A refusal the vnode gave means the topic is still there. Any other failure of the apply is
-  `errors.cluster.control_plane_unavailable` with the reason `outcome_unknown`: the topic may be gone, so look again.
+  An apply refused for a legal hold, a migration or the machine version leaves the topic where it was. One answered
+  `404 errors.topics.not_found`, or `409` because the root range differs, says that the topic it was for is gone, and
+  this same request may have deleted it: when the member of the vnode it was sent to goes down, the command is sent to
+  another, which then finds it done. Any other failure of the apply is `errors.cluster.control_plane_unavailable` with
+  the reason `outcome_unknown`: the topic may be gone, so look again.
 
   ## Cost
 
   Each plan, the apply's included, is one read of the vnode (`Malachi.Topics`), one count of the grants, and one sampled
-  question to each node with a copy of an active segment (`Malachi.Console.Samples.replica_ends/1`).
+  question to each node with a copy of an active segment (`Malachi.Console.Samples.replica_ends/1`). That question is
+  answered by the replication servers, the produce path: each appends nothing meanwhile, for 200 ms and one copy more at
+  most. It is longest right after a restart, when a copy not opened yet has its file scanned.
   """
 
   @behaviour Malachi.Console.Mutation
@@ -168,8 +173,8 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
     end
   end
 
-  # What the vnode refused it said, and changed nothing. Whatever else stopped the delete may have done so after it
-  # was submitted.
+  # What the vnode answered is passed on, though a topic it no longer has may be gone by this very request. Whatever
+  # else stopped the delete may have done so after it was submitted.
   defp refusal(reason) when reason in [:legal_hold, :topic_changed, :no_such_topic], do: reason
   defp refusal(:migrating), do: {:control_plane_unavailable, :migrating}
   defp refusal({:unsupported_command, _command, _introduced, _effective} = refused), do: refused

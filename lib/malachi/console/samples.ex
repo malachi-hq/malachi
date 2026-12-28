@@ -190,11 +190,12 @@ defmodule Malachi.Console.Samples do
   end
 
   @doc """
-  What the replication servers of this node hold of blocked segments
-  (`Malachi.Cluster.ReplicationServer.seal_evidence/4`), by segment id. `copies` names each server with the
-  segments to ask it about. The servers are the produce path, so a set of copies is asked about once per interval
-  however many operators look, and each is held for #{@evidence_budget_ms} ms and one copy more at most: a copy it
-  did not get to is `:unmeasured`.
+  What the replication servers of this node hold of some segments
+  (`Malachi.Cluster.ReplicationServer.seal_evidence/4`), by segment id: the blocked ones, for the listing of blocked
+  ranges, and the active ones of a topic about to be deleted. `copies` names each server with the segments to ask it
+  about. The servers are the produce path, so a set of copies is asked about once per interval however many operators
+  look, and each is held for #{@evidence_budget_ms} ms and one copy more at most: a copy it did not get to is
+  `:unmeasured`.
   """
   @spec replica_ends([{term(), [{term(), non_neg_integer()}]}]) :: result()
   def replica_ends(copies) do
