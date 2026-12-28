@@ -1386,7 +1386,7 @@ segment_formats: SegmentFormats;
 bytes: Int;
 /** The consumer groups that committed on it. */
 groups: Array<string>;
-/** Segments spanning too few failure domains; null when nobody could count. */
+/** Segments covering fewer failure domains than required, by the attribute the topic's storage policy spreads over or else the cluster's; null when none is required or nobody could count. */
 domain_violations: Int | null;
 };
 

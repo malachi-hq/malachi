@@ -713,6 +713,44 @@ defmodule Malachi.BrokerTest do
       assert Broker.domain_violations(broker) == %{}
     end
 
+    test "domain_violations counts over the attribute the topic's own policy spreads by", %{store: store} do
+      # both on rack a, in two zones; one zone and two racks for the cluster-wide attribute to disagree with
+      policies = %{"by-zone" => %{spread_by: "zone"}, "anywhere" => %{spread_by: nil}}
+      zones = %{a1: %{"rack" => "a", "zone" => "x"}, a2: %{"rack" => "a", "zone" => "y"}}
+
+      opts = [
+        brokers: [:a1, :a2],
+        replication_factor: 2,
+        spread_by: "rack",
+        broker_attributes: zones,
+        min_domains: 2,
+        placement_policy: :soft,
+        policy_fun: &policies[&1]
+      ]
+
+      {broker, _root} = broker_with_topic("events", 4, opts)
+      {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
+      assert Broker.domain_violations(broker) == %{"events" => 1}
+
+      # two zones, and with no attribute two brokers, are what those policies ask for
+      for name <- ["by-zone", "anywhere"] do
+        {bound, _reply} = Broker.bind_topic_policy(broker, "events", name)
+        assert Broker.domain_violations(bound) == %{}, name
+      end
+
+      # and a policy's attribute can fail where the cluster's is met
+      flipped = %{
+        broker
+        | broker_attributes: %{a1: %{"rack" => "a", "zone" => "x"}, a2: %{"rack" => "b", "zone" => "x"}}
+      }
+
+      assert Broker.domain_violations(flipped) == %{}
+      {bound, _reply} = Broker.bind_topic_policy(flipped, "events", "by-zone")
+      assert Broker.domain_violations(bound) == %{"events" => 1}
+      # with no attribute anywhere the domains are the brokers, as a placement counts them
+      assert Broker.domain_violations(%{broker | spread_by: nil, min_domains: 3}) == %{"events" => 1}
+    end
+
     test "domain_violations is empty when spread/min_domains are unconfigured" do
       {broker, _root} = broker_with_topic()
       assert Broker.domain_violations(broker) == %{}

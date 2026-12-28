@@ -105,7 +105,7 @@ defmodule Malachi.Console.ApiTopicsTest do
     # one replica never spans two domains
     set.("rack", 2)
     seed!(metadata(3))
-    assert {"rack", 2, %{}} = BrokerServer.failure_domains(broker)
+    assert %{spread_by: "rack", min_domains: 2} = BrokerServer.failure_domains(broker)
     violations = Broker.domain_violations_of(metadata(3), BrokerServer.failure_domains(broker))
     assert listed.() == %{"big" => Map.get(violations, "big", 0), "payments" => 0}
   end

@@ -105,7 +105,8 @@ permission); one with only `produce` or `consume` is refused with a 403.
 
 Worth alerting on:
 
-- **`malachi_domain_violations`**: segments that cannot meet their placement spread requirement. Non-zero
+- **`malachi_domain_violations`**: segments that cover fewer failure domains than `MALACHI_LOG_MIN_DOMAINS`, by
+  the attribute the topic's storage policy spreads over, or else the cluster's. Non-zero
   means replicas are concentrating where they should not be, which is a real availability risk that is
   otherwise silent.
 - **`malachi_segments_refused_insufficient_replicas_total`**: new segments a node refused to open because

@@ -1647,24 +1647,33 @@ defmodule Malachi.Broker do
   def metadata(%__MODULE__{} = broker), do: DSRSM.merged_metadata(broker.dsrsm)
 
   @doc """
-  Per-topic count of segments whose replica set spans fewer than `min_domains` distinct `spread_by`
-  domains: the failure-domain diversity violations (`Malachi.Cluster.Placement.domain_violations/4`),
-  keyed by topic. Empty when `spread_by` or `min_domains` is unset (nothing to check). This surfaces the
-  HA degradation a `:soft` policy allows (under-diversified placements are kept, not rejected), for
+  Per-topic count of segments whose replica set spans fewer than `min_domains` failure domains
+  (`Malachi.Cluster.Placement.domain_violations/3`), keyed by topic. The domains are the ones the topic's segments are
+  placed over: the attribute its storage policy sets, else the broker's `spread_by`, and distinct brokers with neither.
+  Empty when `min_domains` is unset (nothing to check). This surfaces the HA degradation a `:soft` policy allows (under-diversified placements are kept, not rejected), for
   metrics/alerting.
   """
   @spec domain_violations(t()) :: %{String.t() => non_neg_integer()}
   def domain_violations(%__MODULE__{} = broker), do: domain_violations(broker, metadata(broker))
 
+  @typedoc "What `domain_violations_of/2` counts by."
+  @type failure_domains :: %{
+          spread_by: String.t() | nil,
+          min_domains: pos_integer(),
+          broker_attributes: %{Metadata.broker() => map()},
+          placement_policy: :soft | :hard,
+          policy_fun: (Metadata.policy_name() | nil -> Policy.t() | nil)
+        }
+
   @doc """
   What a caller needs to compute `domain_violations/2` itself, away from the process that holds the broker:
-  `{spread_by, min_domains, broker_attributes}`, or `nil` when there is nothing to check.
+  the placement settings, and how to read a storage policy by name. `nil` when there is nothing to check.
   """
-  @spec failure_domains(t()) :: {term(), pos_integer(), map()} | nil
-  def failure_domains(%__MODULE__{spread_by: key, min_domains: min} = broker) when not is_nil(key) and not is_nil(min),
-    do: {key, min, broker.broker_attributes}
+  @spec failure_domains(t()) :: failure_domains() | nil
+  def failure_domains(%__MODULE__{min_domains: nil}), do: nil
 
-  def failure_domains(%__MODULE__{}), do: nil
+  def failure_domains(%__MODULE__{} = broker),
+    do: Map.take(broker, [:spread_by, :min_domains, :broker_attributes, :placement_policy, :policy_fun])
 
   @doc "Like `domain_violations/1` but over an already-computed metadata view (avoids a second merge)."
   @spec domain_violations(t(), Metadata.t()) :: %{String.t() => non_neg_integer()}
@@ -1672,12 +1681,18 @@ defmodule Malachi.Broker do
     do: domain_violations_of(metadata, failure_domains(broker))
 
   @doc "The violations of `metadata` by topic, given what `failure_domains/1` answered."
-  @spec domain_violations_of(Metadata.t(), {term(), pos_integer(), map()} | nil) :: %{String.t() => non_neg_integer()}
+  @spec domain_violations_of(Metadata.t(), failure_domains() | nil) :: %{String.t() => non_neg_integer()}
   def domain_violations_of(%Metadata{}, nil), do: %{}
 
-  def domain_violations_of(%Metadata{} = metadata, {key, min, attributes}) do
+  def domain_violations_of(%Metadata{} = metadata, %{min_domains: min} = domains) do
+    topics = metadata.segments |> Map.keys() |> MapSet.new(&topic_of_segment/1)
+    names = Map.new(topics, &{&1, Metadata.topic_policy_name(metadata, &1)})
+    # one read for each policy, however many topics are bound to it
+    opts =
+      names |> Map.values() |> Enum.uniq() |> Map.new(&{&1, Placement.segment_opts(domains.policy_fun.(&1), domains)})
+
     metadata
-    |> Placement.domain_violations(key, attributes, min)
+    |> Placement.domain_violations(min, &opts[names[topic_of_segment(&1)]])
     |> Enum.frequencies_by(&topic_of_segment/1)
   end
 

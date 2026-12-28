@@ -425,7 +425,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_LOG_RING_BOOT_TIMEOUT_MS` | 60000 | How long a clustered node waits at boot for the durable vnode ring before refusing to start |
 | `MALACHI_LOG_REPLICATION_FACTOR` | 3 | Segment replicas (clamped to node count) |
 | `MALACHI_LOG_SPREAD_BY` | _(unset)_ | Broker attribute to spread replicas over (e.g. `rack`), rack/DC-aware placement |
-| `MALACHI_LOG_MIN_DOMAINS` | _(unset)_ | Min distinct `spread_by` domains a segment's replicas must span |
+| `MALACHI_LOG_MIN_DOMAINS` | _(unset)_ | Min distinct failure domains a segment's replicas must span, by the `spread_by` of the topic's storage policy or else the cluster's; distinct brokers with neither |
 | `MALACHI_LOG_PLACEMENT_POLICY` | soft | `hard` fails a produce that cannot meet `min_domains`; `soft` places best-effort |
 | `MALACHI_AUTO_REBALANCE` | false | Auto-commit vnode rebalancing on membership change (else operator-driven) |
 | `MALACHI_AUTO_REBALANCE_INTERVAL_MS` | 30000 | Reconcile interval for auto-rebalancing |

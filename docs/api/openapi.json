@@ -10212,7 +10212,7 @@
             ],
             "format": "int64",
             "minimum": 0,
-            "description": "Segments spanning too few failure domains; null when nobody could count."
+            "description": "Segments covering fewer failure domains than required, by the attribute the topic's storage policy spreads over or else the cluster's; null when none is required or nobody could count."
           }
         },
         "required": [

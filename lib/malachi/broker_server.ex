@@ -479,7 +479,7 @@ defmodule Malachi.BrokerServer do
   The failure domain policy placements are held to (`Malachi.Broker.failure_domains/1`), a few fields read from
   the state, so a reader counts the violations over its own copy of the metadata instead of here.
   """
-  @spec failure_domains(GenServer.server(), timeout()) :: {term(), pos_integer(), map()} | nil
+  @spec failure_domains(GenServer.server(), timeout()) :: Broker.failure_domains() | nil
   def failure_domains(server, timeout \\ 5_000), do: GenServer.call(server, :failure_domains, timeout)
 
   @doc """
@@ -495,9 +495,21 @@ defmodule Malachi.BrokerServer do
 
   @doc """
   The per-topic overview (`Malachi.Metadata.overview/1`) annotated with each topic's failure-domain
-  violation count (`Malachi.Broker.domain_violations/2`), computed from a single merged-metadata view.
+  violation count (`Malachi.Broker.domain_violations/2`), computed from a single merged-metadata view. The count is
+  made by the caller: it reads the topics' storage policies, which the process that appends should not wait for.
   """
-  def topics_overview(server), do: GenServer.call(server, :topics_overview)
+  @spec topics_overview(GenServer.server()) :: [map()]
+  def topics_overview(server) do
+    {overview, counted_by} = GenServer.call(server, :topics_overview)
+
+    violations =
+      case counted_by do
+        nil -> %{}
+        {metadata, domains} -> Broker.domain_violations_of(metadata, domains)
+      end
+
+    Enum.map(overview, &Map.put(&1, :domain_violations, Map.get(violations, &1.name, 0)))
+  end
 
   @doc """
   Asks this broker to seal the given active segments (`Malachi.Cluster.SegmentRoll.due/5`, from the
@@ -1023,14 +1035,8 @@ defmodule Malachi.BrokerServer do
 
   def handle_call(:topics_overview, _from, state) do
     metadata = Broker.metadata(state.broker)
-    violations = Broker.domain_violations(state.broker, metadata)
-
-    overview =
-      metadata
-      |> Metadata.overview()
-      |> Enum.map(fn topic -> Map.put(topic, :domain_violations, Map.get(violations, topic.name, 0)) end)
-
-    {:reply, overview, state}
+    domains = Broker.failure_domains(state.broker)
+    {:reply, {Metadata.overview(metadata), domains && {metadata, domains}}, state}
   end
 
   def handle_call({:apply_heal, commands}, _from, state) do
