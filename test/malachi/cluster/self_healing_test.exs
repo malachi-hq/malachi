@@ -1460,7 +1460,7 @@ defmodule Malachi.Cluster.SelfHealingTest do
       assert healed_ids(result) == [one_live]
     end
 
-    test "the integrity repairs run before the backfills, so a budget the backfills would spend does not skip them" do
+    test "the integrity repairs run first, within half the budget, and the backfills keep the rest" do
       [a, b, c] = [start_broker(), start_broker(), start_broker()]
       # `whole` has its replica set live but c lost its copy; `short` is under-replicated.
       {metadata, [whole, short]} = paced_segments([{[a, c], [a]}, {[a, dead_broker()], [a]}])
@@ -1471,10 +1471,40 @@ defmodule Malachi.Cluster.SelfHealingTest do
         :counters.get(clock, 1)
       end
 
-      # Room for one step after the deadline and the integrity pass read the clock: the repair takes it.
-      result = SelfHealing.heal_sealed(metadata, [a, b, c], 2, pass_budget_ms: 25, now_ms: now_ms)
+      # Read at 10, so the integrity pass may start a step until 55 and the backfills until 100. The integrity pass
+      # reads the clock four times (its start, a probe call per replica, its repair): the repair starts at 50.
+      result = SelfHealing.heal_sealed(metadata, [a, b, c], 2, pass_budget_ms: 90, now_ms: now_ms)
       assert result.repaired == [{whole, c}]
-      refute short in healed_ids(result)
+      assert short in healed_ids(result)
+    end
+
+    test "a probe that takes long stops at half the budget, so the backfills still run" do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      {metadata, [whole, short]} = paced_segments([{[a, c], [a]}, {[a, dead_broker()], [a]}])
+      clock = :counters.new(1, [])
+      now_ms = fn -> :counters.get(clock, 1) end
+      test_pid = self()
+
+      # Each probe call takes 50 ms of the pass.
+      slow_probe = fn replica, segment_ids ->
+        send(test_pid, {:probed, replica})
+        :counters.add(clock, 1, 50)
+        ReplicationServer.stored_bytes_of(replica, segment_ids)
+      end
+
+      result =
+        SelfHealing.heal_sealed(metadata, [a, b, c], 2,
+          pass_budget_ms: 80,
+          now_ms: now_ms,
+          stored_bytes_of: slow_probe
+        )
+
+      # One call, then the integrity pass's 40 ms are spent: the other replica is not asked and nothing is repaired
+      # on what was not measured, and the backfill of `short` starts inside the pass's 80.
+      assert_received {:probed, _replica}
+      refute_received {:probed, _replica}
+      refute {whole, c} in result.repaired
+      assert short in healed_ids(result)
     end
 
     # Fresh brokers: the setup's already hold the segment ids a new metadata gives its first topics.

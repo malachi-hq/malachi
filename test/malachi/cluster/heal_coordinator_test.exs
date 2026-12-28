@@ -181,6 +181,33 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert Enum.sort(Enum.map(second.applied ++ third.applied, &elem(&1, 1))) == Enum.sort(ids)
   end
 
+  test "a segment held for a failed copy stays deferred while a pass does not reach it, though its set is whole" do
+    [a, b] = [start_broker(), start_broker()]
+    # Its set is live and whole, but its copy on b failed, and a holds no copy to repair it from.
+    {metadata, segment_id} = sealed_segment([a, b], b, ["x"])
+    {source, apply} = metadata_store(metadata)
+
+    coordinator =
+      start_coordinator(
+        live_brokers: fn -> [a, b] end,
+        metadata_source: source,
+        apply_command: apply,
+        replication_factor: 2,
+        failed_state: fn replica, segments -> if replica == b, do: MapSet.new(segments), else: MapSet.new() end
+      )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert [{^segment_id, _reason}] = HealCoordinator.heal_now(coordinator).failed
+    end)
+
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new([segment_id])
+
+    # A pass whose budget is spent before it reaches the segment: it still needs a heal, so it stays deferred.
+    :sys.replace_state(coordinator, &%{&1 | heal_opts: Keyword.put(&1.heal_opts, :pass_budget_ms, 0)})
+    ExUnit.CaptureLog.capture_log(fn -> assert HealCoordinator.heal_now(coordinator).failed == [] end)
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new([segment_id])
+  end
+
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
     a = start_broker()
     d = start_broker()

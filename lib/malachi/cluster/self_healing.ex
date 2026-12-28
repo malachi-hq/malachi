@@ -164,8 +164,8 @@ defmodule Malachi.Cluster.SelfHealing do
     * `:probe_chunk` - the most segments one probe call asks about (default 128).
     * `:max_segments_per_pass` - the most under-replicated segments one pass backfills (default `:infinity`).
       Segments with a failed copy are not counted against it. See "Pacing" below.
-    * `:pass_budget_ms` - past this many milliseconds from the pass's start no new backfill or integrity repair
-      starts (default `:infinity`). See "Pacing" below.
+    * `:pass_budget_ms` - past this many milliseconds from the pass's start no new backfill starts, and past half
+      of them no integrity probe call or repair starts (default `:infinity`). See "Pacing" below.
     * `:deferred` - a `MapSet` of the segment ids whose heal failed on the previous pass, taken after the others
       (default empty).
     * `:now_ms` - `(-> integer)`, the monotonic clock the budget is read from (default
@@ -177,8 +177,10 @@ defmodule Malachi.Cluster.SelfHealing do
   One pass backfills them one after the other, and the failover plan that runs after the heal in the same pass
   waits for it. So the segments are taken in order of risk, the fewest live copies first (ties by id), the ones
   whose heal failed on the previous pass after every other, at most `:max_segments_per_pass` of them, and none
-  starts once `:pass_budget_ms` is spent. The integrity repairs of the segments whose replica set is whole run
-  first, under the same budget, so a long backfill never holds them back from one pass to the next. What is left
+  starts once `:pass_budget_ms` is spent. The integrity probe and repairs of the segments whose replica set is whole
+  run first, within half of that budget, so a long backfill never holds them back from one pass to the next, and
+  a probe over many segments never spends what the backfills need: the copies it did not reach this pass are
+  unknown, never short, and probed on a later one. What is left
   is taken by the next pass, in the same order, so nothing is dropped: the factor is restored over several
   passes instead of one long one. Segments with a failed copy come first and are not counted against the cap,
   since one of their copies is known to be bad.
@@ -187,7 +189,8 @@ defmodule Malachi.Cluster.SelfHealing do
   def heal_sealed(%Metadata{} = metadata, live_brokers, replication_factor, opts \\ []) do
     failed = Keyword.get(opts, :failed, MapSet.new())
     now_ms = Keyword.get(opts, :now_ms, fn -> System.monotonic_time(:millisecond) end)
-    opts = Keyword.put(opts, :deadline, deadline(now_ms, Keyword.get(opts, :pass_budget_ms, :infinity)))
+    {pass_deadline, integrity_deadline} = deadlines(now_ms, Keyword.get(opts, :pass_budget_ms, :infinity))
+    opts = Keyword.put(opts, :deadline, pass_deadline)
     live_counts = Map.new(Placement.under_replicated_live(metadata, live_brokers, replication_factor))
     under_replicated = Map.keys(live_counts)
     # A segment whose latch state could not be read this tick is left out of the integrity pass, and its replicas
@@ -207,7 +210,7 @@ defmodule Malachi.Cluster.SelfHealing do
         MapSet.union(MapSet.new(under_replicated), unknown_failed),
         live_brokers,
         failed,
-        opts
+        Keyword.put(opts, :deadline, integrity_deadline)
       )
 
     sealed = paced(metadata, live_counts, with_failed_copy(metadata, failed), opts)
@@ -261,8 +264,14 @@ defmodule Malachi.Cluster.SelfHealing do
   defp capped(segments, :infinity), do: segments
   defp capped(segments, max) when is_integer(max) and max >= 0, do: Enum.take(segments, max)
 
-  defp deadline(_now_ms, :infinity), do: {:infinity, nil}
-  defp deadline(now_ms, budget_ms) when is_integer(budget_ms) and budget_ms >= 0, do: {now_ms.() + budget_ms, now_ms}
+  # The pass's deadline and the integrity pass's, at most half the budget in (see "Pacing" in `heal_sealed/4`), both
+  # from one read of the clock.
+  defp deadlines(_now_ms, :infinity), do: {{:infinity, nil}, {:infinity, nil}}
+
+  defp deadlines(now_ms, budget_ms) when is_integer(budget_ms) and budget_ms >= 0 do
+    start = now_ms.()
+    {{start + budget_ms, now_ms}, {start + div(budget_ms, 2), now_ms}}
+  end
 
   # Runs `step` on `acc` unless the pass's budget is spent, which leaves the rest to the next pass.
   defp within_budget(acc, opts, step), do: if(spent?(opts), do: acc, else: step.(acc))
@@ -514,7 +523,7 @@ defmodule Malachi.Cluster.SelfHealing do
       segment_ids
       |> Enum.shuffle()
       |> Enum.chunk_every(chunk)
-      |> probe_chunks(replica, ask, [])
+      |> probe_chunks(replica, ask, [], opts)
       |> Enum.reduce(answers, fn {segment_id, answer}, acc -> Map.put(acc, {segment_id, replica}, answer) end)
     end)
   end
@@ -526,10 +535,19 @@ defmodule Malachi.Cluster.SelfHealing do
   # the rest back unmeasured, and those are asked again at once, ahead of the next chunk. A replica too old to know
   # the batched call is asked one segment at a time, as before it existed. Any other failure, a timeout included,
   # marks every segment left for that replica unreachable without asking again, so a silent replica costs the pass
-  # one timeout.
-  defp probe_chunks([], _replica, _ask, acc), do: acc
+  # one timeout. No call starts once the integrity pass's budget is spent: what is left is unknown this pass, and
+  # asked on a later one (the shuffle above takes other segments first then).
+  defp probe_chunks([], _replica, _ask, acc, _opts), do: acc
 
-  defp probe_chunks([segment_ids | rest] = chunks, replica, ask, acc) do
+  defp probe_chunks([segment_ids | rest] = chunks, replica, ask, acc, opts) do
+    if spent?(opts),
+      do: for(segment_id <- Enum.concat(chunks), do: {segment_id, :unreachable}) ++ acc,
+      else: probe_chunk(segment_ids, rest, replica, ask, acc, opts)
+  end
+
+  defp probe_chunk(segment_ids, rest, replica, ask, acc, opts) do
+    chunks = [segment_ids | rest]
+
     case ask.(replica, segment_ids) do
       {:ok, bytes_by_id, unmeasured} when is_map(bytes_by_id) and is_list(unmeasured) ->
         left = MapSet.new(unmeasured)
@@ -542,8 +560,8 @@ defmodule Malachi.Cluster.SelfHealing do
           ) ++ acc
 
         cond do
-          unmeasured == [] -> probe_chunks(rest, replica, ask, acc)
-          length(unmeasured) < length(segment_ids) -> probe_chunks([unmeasured | rest], replica, ask, acc)
+          unmeasured == [] -> probe_chunks(rest, replica, ask, acc, opts)
+          length(unmeasured) < length(segment_ids) -> probe_chunks([unmeasured | rest], replica, ask, acc, opts)
           # Nothing of the chunk was measured, so asking again could go on forever. The server always measures at
           # least one, so only an answer from something else lands here: what is left is unknown this pass.
           true -> for(segment_id <- Enum.concat([unmeasured | rest]), do: {segment_id, :unreachable}) ++ acc

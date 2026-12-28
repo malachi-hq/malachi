@@ -380,7 +380,8 @@ defmodule Malachi.Cluster.HealCoordinator do
       |> Keyword.put(:deferred, state.heal_deferred)
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
-    state = %{state | heal_deferred: deferred(state.heal_deferred, healed, {metadata, live, state.replication_factor})}
+    still = {metadata, live, state.replication_factor, failed}
+    state = %{state | heal_deferred: deferred(state.heal_deferred, healed, still)}
     {rotted_reports, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
     rotted = Enum.map(rotted_reports, &elem(&1, 0))
     probe_started = System.monotonic_time(:millisecond)
@@ -1008,24 +1009,24 @@ defmodule Malachi.Cluster.HealCoordinator do
     end
   end
 
-  # Asks every live replica which of its segments have a copy that failed there, as the
-  # `{segment_id, replica}` pairs `Failover` and `SelfHealing` take. Read-only and batched per replica, like
-  # `probe_fences/3`.
-  # Returns `{failed, unknown}`: the latched copies that were seen, and the `{segment_id, replica}` pairs whose latch
-  # state could not be read this tick. Those segments are left out of the integrity pass, and those replicas are
-  # never backfill sources.
   # The segments the next pass takes last: those whose heal failed on this one, and those that failed before and
   # this one never reached (its cap or its budget ran out first), so a segment that keeps failing is not back at
-  # the head of the order every other pass. One that no longer needs a heal is forgotten. The under-replicated
-  # ones are counted again only while something is deferred, so a pass with nothing deferred pays nothing.
-  defp deferred(previous, healed, {metadata, live, replication_factor}) do
+  # the head of the order every other pass. One that no longer needs a heal, neither under-replicated nor holding
+  # a failed copy, is forgotten. The under-replicated ones are counted again only while something is deferred, so
+  # a pass with nothing deferred pays nothing.
+  defp deferred(previous, healed, {metadata, live, replication_factor, failed_copies}) do
     failed = MapSet.new(healed.failed, &elem(&1, 0))
 
     if MapSet.size(previous) == 0 do
       failed
     else
       healed_ids = MapSet.new(healed.applied, fn {:set_segment_replicas, id, _set} -> id end)
-      still = MapSet.new(Placement.under_replicated(metadata, live, replication_factor))
+
+      still =
+        metadata
+        |> Placement.under_replicated(live, replication_factor)
+        |> MapSet.new()
+        |> MapSet.union(MapSet.new(failed_copies, &elem(&1, 0)))
 
       previous
       |> MapSet.difference(healed_ids)
@@ -1034,6 +1035,12 @@ defmodule Malachi.Cluster.HealCoordinator do
     end
   end
 
+  # Asks every live replica which of its segments have a copy that failed there, as the
+  # `{segment_id, replica}` pairs `Failover` and `SelfHealing` take. Read-only and batched per replica, like
+  # `probe_fences/3`.
+  # Returns `{failed, unknown}`: the latched copies that were seen, and the `{segment_id, replica}` pairs whose latch
+  # state could not be read this tick. Those segments are left out of the integrity pass, and those replicas are
+  # never backfill sources.
   defp probe_failures(state, metadata, live) do
     metadata
     |> Failover.failure_probes(live)
