@@ -45,7 +45,8 @@ EVIDENCE_KEPT=""
 EVIDENCE_SEQ=0
 # The log of the checker window opened last (`start_checker`), which `close_window` reads.
 CHECKER_LOG="$WORK/checker-window.log"
-# Extra `docker compose run` arguments for the next checker_run (mounts, --no-deps). Callers set and reset it.
+# Extra `docker compose run` arguments for the next checker_run and start_traffic (mounts, --no-deps). Callers set
+# and reset it.
 CHECKER_RUN_ARGS=()
 # Images this run built for itself (the upgrade drill's OLD and NEW), removed by `finish` once no container
 # uses them. Images a compose build tagged for the project are not listed: every drill shares those.
@@ -402,9 +403,10 @@ start_checker() {
   CHECKER=$!
 }
 
-# Starts background multi-topic produce traffic for $1 seconds; sets TRAFFIC (pid).
+# Starts background multi-topic produce traffic for $1 seconds; sets TRAFFIC (pid). It takes CHECKER_RUN_ARGS too,
+# so a drill that keeps a run from starting the nodes keeps this one from it as well.
 start_traffic() {
-  $COMPOSE run --rm loadtest \
+  $COMPOSE run --rm ${CHECKER_RUN_ARGS[@]+"${CHECKER_RUN_ARGS[@]}"} loadtest \
     --host "$CHAOS_HOSTS" --scenario produce --connections 24 --batch 10 --topics 12 \
     --duration "$1" --warmup 5 --record-size 256 --json \
     >"$WORK/traffic.log" 2>&1 &

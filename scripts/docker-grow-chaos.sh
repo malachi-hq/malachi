@@ -3,14 +3,18 @@
 # real containers with their own volumes, and keeps every write it acknowledged.
 #
 # Phase 1, single node: malachi1 starts alone (its node list is itself), the storage flags are switched on, and the
-#   acked-durability checker produces to it for P1_WINDOW_S.
+#   acked-durability checker produces to it for P1_WINDOW_S, beside background traffic over twelve topics that seals
+#   segments the single node holds the only copy of. A run whose single node sealed nothing fails: it would prove
+#   nothing about the copies.
 # Phase 2, growth under load: the checker produces through malachi1 for P2_WINDOW_S while malachi2 and malachi3 start
 #   configured with all three (they wait, serving nothing, and are never formed over), malachi1 is recreated with the
 #   same list (its leaders add the two), and malachi2 is killed with SIGKILL mid-growth and started again. Every node
 #   must end healthy, none of them refused (exit 78), and every static control-plane store must count the three as
 #   voters.
 # Phase 3, the replication factor: every sealed segment must reach three copies, which the heal pass backfills over
-#   several passes (its pacing); the time it took is in the result.
+#   several passes, MALACHI_HEAL_MAX_SEGMENTS_PER_PASS at a time (8 here, below what phase 1 seals, so the pacing is
+#   what is measured). The seconds from the growth to the last copy, and the segments sealed at the growth, are in
+#   the result.
 # Phase 4, a broker lost and back: malachi3 is stopped while the checker produces through the other two, started
 #   again, and every sealed segment must reach three copies again; the time it took is in the result, so the heal
 #   pacing cannot slow ordinary recovery unseen.
@@ -20,7 +24,8 @@
 # Invariants: every write acknowledged in phases 1, 2 and 4 is readable through each of the three nodes; every Raft
 # group holds the same state on every member at the end; a clean produce passes at the end.
 #
-# Knobs: P1_WINDOW_S, P2_WINDOW_S, P4_WINDOW_S, COPIES_TIMEOUT_S, MALACHI_SEGMENT_MAX_BYTES.
+# Knobs: P1_WINDOW_S, P2_WINDOW_S, P4_WINDOW_S, COPIES_TIMEOUT_S, MALACHI_SEGMENT_MAX_BYTES,
+# MALACHI_HEAL_MAX_SEGMENTS_PER_PASS.
 #
 # Usage: scripts/docker-grow-chaos.sh
 set -uo pipefail
@@ -28,10 +33,11 @@ cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 export SRV_CPUSET="${SRV_CPUSET:-2,3,4,5,6,7}" LT_CPUSET="${LT_CPUSET:-0,1}"
 export RF=3
 export MALACHI_DATA_ROOT=/data
-# Preallocation at the production default, as in the other drills. Segments of 4 MB, so the traffic of phase 1 alone
-# seals segments a single node holds one copy of, which the growth then has to bring to three.
-export MALACHI_SEGMENT_PREALLOC_BYTES="${MALACHI_SEGMENT_PREALLOC_BYTES:-67108864}"
-export MALACHI_SEGMENT_MAX_BYTES="${MALACHI_SEGMENT_MAX_BYTES:-4194304}"
+# Segments of 1 MB, preallocated to their size, so the traffic of phase 1 alone seals segments a single node holds one
+# copy of, which the growth then has to bring to three, and a heal cap below their count.
+export MALACHI_SEGMENT_PREALLOC_BYTES="${MALACHI_SEGMENT_PREALLOC_BYTES:-1048576}"
+export MALACHI_SEGMENT_MAX_BYTES="${MALACHI_SEGMENT_MAX_BYTES:-1048576}"
+export MALACHI_HEAL_MAX_SEGMENTS_PER_PASS="${MALACHI_HEAL_MAX_SEGMENTS_PER_PASS:-8}"
 export MALACHI_LOG_VNODES=1
 P1_WINDOW_S="${P1_WINDOW_S:-90}"
 P2_WINDOW_S="${P2_WINDOW_S:-180}"
@@ -43,15 +49,17 @@ source "$(dirname "$0")/chaos_lib.sh"
 COMPOSE="$COMPOSE -f docker-compose.grow.yml"
 export GROW_NODES_1=malachi@malachi1 GROW_RESTART_1=on-failure
 
-GROWTH_S="" FIRST_COPIES_S="" RECOVERY_COPIES_S="" SEALED_AT_GROWTH=""
+GROWTH_S="" FIRST_COPIES_S="" RECOVERY_COPIES_S="" SEALED_AT_GROWTH="" SHORT_AT_GROWTH=""
 
 record_details() {
   CHAOS_DETAILS=$(jq -n -c \
     --argjson growth_s "${GROWTH_S:-null}" --argjson first_copies_s "${FIRST_COPIES_S:-null}" \
     --argjson recovery_copies_s "${RECOVERY_COPIES_S:-null}" --argjson sealed "${SEALED_AT_GROWTH:-null}" \
+    --argjson short "${SHORT_AT_GROWTH:-null}" --argjson cap "$MALACHI_HEAL_MAX_SEGMENTS_PER_PASS" \
     --argjson verbatim "${VERBATIM_MODE:-null}" --argjson batch "${BATCH_MODE:-null}" \
     '{seconds_to_every_store_grown: $growth_s, seconds_to_three_copies_after_growth: $first_copies_s,
       seconds_to_three_copies_after_a_broker_returned: $recovery_copies_s, sealed_segments_at_growth: $sealed,
+      short_segments_at_growth: $short, heal_max_segments_per_pass: $cap,
       verbatim_replication: $verbatim, batch_format: $batch}')
 }
 
@@ -97,9 +105,9 @@ sealed_copies() {
 }
 
 # Waits until every sealed segment has three copies, polling every 5 seconds for up to COPIES_TIMEOUT_S; prints
-# the seconds it took.
+# the seconds since $1 (a $SECONDS reading, now by default).
 await_three_copies() {
-  started=$SECONDS copies=""
+  started=${1:-$SECONDS} copies=""
   for _ in $(seq 1 $((COPIES_TIMEOUT_S / 5))); do
     copies=$(sealed_copies)
     case "$copies" in sealed=*" short=0") echo $((SECONDS - started)); return 0 ;; esac
@@ -142,7 +150,9 @@ $COMPOSE up -d --force-recreate --no-deps malachi1 >"$WORK/up.log" 2>&1 || abort
 wait_healthy_count 1 240 || { cat "$WORK/up.log"; abort_run "the single node never became healthy"; }
 CLUSTER_AWAIT_NODES=1 enable_storage_flags || abort_run "$FLAG_PROBLEM"
 CHAOS_HOSTS=malachi1 CHAOS_TOPIC=grow_p1 start_checker "$P1_WINDOW_S" p1
+CHAOS_HOSTS=malachi1 start_traffic "$P1_WINDOW_S"
 close_window
+TRAFFIC=""
 keep_phase_acks 1
 event "p1: the single node acknowledged $ACKED_WRITES writes"
 
@@ -153,6 +163,11 @@ event "p2: malachi2 and malachi3 started with the three-node list"
 $COMPOSE up -d --no-deps malachi2 malachi3 >/dev/null 2>&1 || fail "compose could not start malachi2 and malachi3"
 sleep 20
 [ "$(healthy_count)" = "1" ] || fail "a new node served before the single node was configured with it"
+# What the growth has to copy, read at the growth: every segment the single node sealed has its one copy.
+at_growth=$(sealed_copies)
+SEALED_AT_GROWTH=$(sed -nE 's/^sealed=([0-9]+) short=[0-9]+$/\1/p' <<<"$at_growth")
+SHORT_AT_GROWTH=$(sed -nE 's/^sealed=[0-9]+ short=([0-9]+)$/\1/p' <<<"$at_growth")
+[ "${SHORT_AT_GROWTH:-0}" -gt 0 ] || fail "no sealed segment to copy at the growth (${at_growth:-no answer}): the drill would prove nothing about the copies"
 grown_from=$SECONDS
 event "p2: malachi1 recreated with the three-node list"
 export GROW_NODES_1=$ALL_NODES
@@ -175,9 +190,8 @@ close_window
 keep_phase_acks 2
 
 say "phase 3: every sealed segment to three copies"
-SEALED_AT_GROWTH=$(sealed_copies | sed -E 's/^sealed=([0-9]+).*/\1/')
-if FIRST_COPIES_S=$(await_three_copies); then
-  echo "every sealed segment (${SEALED_AT_GROWTH} at the growth) has three copies, ${FIRST_COPIES_S}s after the growth"
+if FIRST_COPIES_S=$(await_three_copies "$grown_from"); then
+  echo "every sealed segment (${SHORT_AT_GROWTH} of ${SEALED_AT_GROWTH} short at the growth) has three copies, ${FIRST_COPIES_S}s after malachi1 was reconfigured"
 else
   fail "sealed segments short of three copies after ${COPIES_TIMEOUT_S}s: $FIRST_COPIES_S"
   FIRST_COPIES_S=""

@@ -77,17 +77,36 @@ defmodule GrowChaosTest do
 
       details = ctx.result |> File.read!() |> Jason.decode!() |> Map.fetch!("details")
       assert details["sealed_segments_at_growth"] == 12
+      assert details["short_segments_at_growth"] == 12
+      assert details["heal_max_segments_per_pass"] == 8
       assert is_integer(details["seconds_to_every_store_grown"])
       assert is_integer(details["seconds_to_three_copies_after_growth"])
       assert is_integer(details["seconds_to_three_copies_after_a_broker_returned"])
     end
 
-    test "never lets a checker run start or wait for a node: the drill starts them itself", ctx do
+    test "never lets a checker or traffic run start or wait for a node: the drill starts them itself", ctx do
       assert {_output, 0} = run_drill(ctx)
 
       runs = for call <- docker_calls(ctx), call =~ "chaos_checker.exs", do: call
       assert runs != []
       assert Enum.all?(runs, &String.starts_with?(&1, "run --rm --no-deps "))
+
+      # The first produce scenario is phase 1's traffic; the clean produce at the end comes once all three serve.
+      traffic = Enum.find(docker_calls(ctx), &(&1 =~ "--scenario produce"))
+      assert String.starts_with?(traffic, "run --rm --no-deps loadtest --host malachi1 ")
+    end
+
+    test "reads what the growth has to copy before node 1 is configured with the three", ctx do
+      assert {output, 0} = run_drill(ctx)
+      calls = docker_calls(ctx)
+
+      first_read = Enum.find_index(calls, &(&1 =~ "MetadataServer, :query"))
+
+      grown =
+        Enum.find_index(calls, &(&1 == "up -d --force-recreate --no-deps malachi1 | nodes=#{@all} restart=on-failure"))
+
+      assert first_read < grown
+      assert output =~ "every sealed segment (12 of 12 short at the growth) has three copies"
     end
 
     test "counts the voters only of the stores node 1 runs, so the lease store of a sharded node is not expected",
@@ -128,6 +147,11 @@ defmodule GrowChaosTest do
     test "when sealed segments never reach three copies", ctx do
       assert {output, 1} = run_drill(ctx, [{"STUB_SHORT", "3"}, {"COPIES_TIMEOUT_S", "20"}])
       assert output =~ "sealed segments short of three copies after 20s: never (sealed=12 short=3)"
+    end
+
+    test "when the single node sealed nothing, so the growth would have nothing to copy", ctx do
+      assert {output, 1} = run_drill(ctx, [{"STUB_SEALED", "0"}])
+      assert output =~ "no sealed segment to copy at the growth (sealed=0 short=0)"
     end
 
     test "when the single node configured alone is not refused as a shrink", ctx do
@@ -218,7 +242,9 @@ defmodule GrowChaosTest do
               echo "Malachi.$store=${STUB_VOTERS:-3}"
             done
             echo ":malachi_log=3" ;;
-          *"MetadataServer, :query"*) echo "sealed=12 short=${STUB_SHORT:-0}" ;;
+          *"MetadataServer, :query"*)
+            # Before node 1 is configured with the three, every segment it sealed has its one copy.
+            if grown; then echo "sealed=12 short=${STUB_SHORT:-0}"; else echo "sealed=${STUB_SEALED:-12} short=${STUB_SEALED:-12}"; fi ;;
         esac ;;
       run)
         case "$*" in

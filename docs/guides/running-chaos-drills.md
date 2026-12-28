@@ -216,12 +216,16 @@ scripts/docker-grow-chaos.sh
 What the [operations guide](operations.md#growing-a-single-node-into-a-cluster) tells an operator to do, done under
 load. Node 1 starts as a single node; the other two join it in place.
 
-- **single node**: node 1 starts alone, the storage flags are switched on, and the checker produces to it.
+- **single node**: node 1 starts alone, the storage flags are switched on, and the checker produces to it beside
+  background traffic over twelve topics, in segments of 1 MB. The run fails if node 1 sealed nothing, since the growth
+  would then have nothing to copy.
 - **growth under load**: with the checker producing through node 1, nodes 2 and 3 start with the three-node list. They
   must not serve while node 1 is still configured alone. Node 1 is recreated with the list, and node 2 is killed with
   SIGKILL mid-growth and started again. All three must end healthy with no refusal, and every static control-plane
   store must count the three as voters.
-- **the replication factor**: every sealed segment, written when node 1 held the only copy, must reach three copies.
+- **the replication factor**: every sealed segment, written when node 1 held the only copy, must reach three copies,
+  with the heal capped at 8 segments a pass so the pacing binds. The result records the segments sealed at the growth
+  and the seconds from node 1's reconfiguration to the last copy.
 - **a broker lost and back**: node 3 is stopped while the others take writes and started again; every sealed segment
   must reach three copies again. Both waits are recorded, so the heal pacing cannot slow ordinary recovery unseen.
 - **shrinking**: node 1 recreated alone must exit 78, and come back once its list names the three.
