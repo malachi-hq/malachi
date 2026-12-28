@@ -41,10 +41,8 @@ defmodule Malachi.BlockedRanges do
   alias Malachi.Cluster.BlockedRange
   alias Malachi.Cluster.BoundedFanout
   alias Malachi.Cluster.Failover
-  alias Malachi.Cluster.MachineVersion
-  alias Malachi.Cluster.MetadataServer
-  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.VnodeLeader
   alias Malachi.Metadata
   alias Malachi.Text
 
@@ -55,7 +53,7 @@ defmodule Malachi.BlockedRanges do
   @decide_ms 15_000
   @call_ms 50_000
 
-  # The bound on each question to the vnode, a replica or the leader election.
+  # The bound on each question to a replica.
   @step_ms 2_000
 
   @submit_attempts 3
@@ -211,39 +209,14 @@ defmodule Malachi.BlockedRanges do
 
   defp on_leader(%{topic: topic} = request, function, args, timeout, silence, opts) do
     seams = seams(opts)
-
-    with :ok <- AdminCall.check_topic(topic),
-         {:ok, {vnode, location}} <- locate(seams, topic),
-         {:ok, {_vnode, leader}} <- RaCluster.leader(location, @step_ms) do
-      call_leader(leader, function, [vnode, request] ++ args ++ [seams], timeout, silence)
-    else
-      {:error, :invalid_topic} = refused -> refused
-      {:error, reason} when is_atom(reason) -> {:error, {:control_plane_unavailable, reason}}
-      {:error, _reason} -> {:error, {:control_plane_unavailable, :no_topology}}
-    end
+    leader = [locate: seams[:locate], command: @command, timeout: timeout, silence: silence]
+    VnodeLeader.call(topic, {__MODULE__, function, [request] ++ args ++ [seams]}, leader)
   end
-
-  defp locate(seams, topic), do: seams[:locate].(topic)
 
   defp seams(opts) do
     @seams
     |> Keyword.merge(Application.get_env(:malachi, :blocked_ranges, []))
     |> Keyword.merge(Keyword.take(opts, Keyword.keys(@seams)))
-  end
-
-  defp call_leader(leader, function, args, timeout, silence) do
-    :erpc.call(leader, __MODULE__, function, args, timeout)
-  catch
-    # A leader of a release from before the seal. Its vnode cannot record one either.
-    :error, {:exception, :undef, [{__MODULE__, ^function, _args, _location} | _stack]} ->
-      {:error, {:unsupported_command, @command, @machine_version, nil}}
-
-    :error, {:erpc, _timeout_or_noconnection} ->
-      {:error, {:control_plane_unavailable, silence}}
-
-    # A broker or a membership that died under the call.
-    :exit, _reason ->
-      {:error, {:control_plane_unavailable, silence}}
   end
 
   # ---- on the leader -------------------------------------------------------------------------------------
@@ -253,10 +226,10 @@ defmodule Malachi.BlockedRanges do
   def inspect_here(vnode, %{topic: topic, range: range} = request, seams) do
     server_id = {vnode, node()}
 
-    with {:ok, metadata} <- read(server_id),
+    with {:ok, metadata} <- VnodeLeader.read(server_id),
          {:ok, segment} <- active_segment(metadata, topic, range),
          :ok <- check_hold(metadata, topic),
-         :ok <- check_version(MachineVersion.effective_version(server_id)),
+         :ok <- VnodeLeader.check_command(server_id, @command),
          live = MapSet.new(seams[:live_brokers].()),
          evidence = ask(segment, live),
          :ok <- check_blocked(segment, live, evidence),
@@ -277,13 +250,6 @@ defmodule Malachi.BlockedRanges do
       }
 
       {:ok, Map.put(view, :fingerprint, fingerprint(view))}
-    end
-  end
-
-  defp read(server_id) do
-    case MetadataServer.query(server_id, & &1, @step_ms) do
-      {:ok, metadata} -> {:ok, metadata}
-      {:error, _reason} -> {:error, {:control_plane_unavailable, :no_quorum}}
     end
   end
 
@@ -310,10 +276,6 @@ defmodule Malachi.BlockedRanges do
 
   # The vnode refuses a held topic as well. Refused here so that nothing is fenced for a seal it would not record.
   defp check_hold(metadata, topic), do: if(Metadata.legal_hold(metadata, topic), do: {:error, :legal_hold}, else: :ok)
-
-  defp check_version(nil), do: {:error, {:control_plane_unavailable, :no_quorum}}
-  defp check_version(effective) when effective >= @machine_version, do: :ok
-  defp check_version(effective), do: {:error, {:unsupported_command, @command, @machine_version, effective}}
 
   # A replica on a node that is neither counted alive nor connected is not dialled, which would hold the seal for as
   # long as the network takes to give up. One the view lost but that is still connected may answer.
