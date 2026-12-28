@@ -10,7 +10,8 @@ defmodule Malachi.AuditLog do
   - `:auth_success` - Successful authentication
   - `:auth_failure` - Failed authentication
   - `:auth_lockout` - Account locked due to excessive attempts
-  - `:session_created` - New session created
+  - `:session_created` - New session created. Every entry about a session names it by `session`, its digest
+    (`Malachi.Console.Access.session_digest/1`); those written before v0.30.0 carry `token_prefix` instead
   - `:session_revoked` - Session ended by its own logout, or by an administrator (`Malachi.Sessions`): then the
     username is the administrator's, and the metadata holds the account as `target`, the session's digest, never
     its token, and the node, or how many of the account's sessions ended. Written on the node that holds them,
@@ -53,7 +54,7 @@ defmodule Malachi.AuditLog do
   - `:topic_hold_set` - An administrator placed a legal hold on a topic (`Malachi.LegalHold`), recorded with
     its reason
   - `:topic_hold_released` - An administrator released a topic's legal hold
-  - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/2`); a topic under a legal
+  - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/4`); a topic under a legal
     hold is refused, and the refusal is recorded like any other
   - `:user_removed` - An administrator removed a user (`Malachi.Auth.remove_user/2`), the account as `target`
   - `:user_role_changed` - An administrator set or removed a user's console role (`Malachi.Auth.set_role/3`)
