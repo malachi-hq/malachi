@@ -114,7 +114,10 @@ function Nodes() {
             verdict: releases !== undefined && releases > 1 ? t("cluster.mixed_releases") : undefined,
             verdictState: "fenced",
           },
-          { label: t("cluster.control_plane"), value: query.data?.control_plane ?? "…" },
+          {
+            label: t("cluster.control_plane"),
+            value: query.data ? t(`cluster.control_plane_${query.data.control_plane}`) : "…",
+          },
         ]}
       />
       <ListPanel
