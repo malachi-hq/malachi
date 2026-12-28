@@ -52,6 +52,14 @@ defmodule Malachi.Cluster.PlacementTest do
       assert length(replicas) == 3
     end
 
+    test "under_replicated_live/3 answers each flagged segment's distinct live copies, by id" do
+      metadata =
+        with_segments([{"s2", [:a, :x, :y]}, {"s1", [:a, :a, :b]}, {"s3", [:x, :y, :z]}, {"s4", [:a, :b, :c]}], rf: 3)
+
+      assert Placement.under_replicated_live(metadata, [:a, :b, :c], 3) == [{"s1", 2}, {"s2", 1}, {"s3", 0}]
+      assert Placement.under_replicated(metadata, [:a, :b, :c], 3) == ["s1", "s2", "s3"]
+    end
+
     test "a fully-live segment is not flagged" do
       metadata = with_segments([{"s1", [:a, :b, :c]}], rf: 3)
       assert Placement.under_replicated(metadata, [:a, :b, :c, :d], 3) == []

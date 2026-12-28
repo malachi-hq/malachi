@@ -162,12 +162,33 @@ defmodule Malachi.Cluster.SelfHealing do
     * `:stored_bytes_of` - `((replica, [segment_id]) -> answer)`, the integrity probe's batched question
       (default `Malachi.Cluster.ReplicationServer.stored_bytes_of/4` with a 2 second timeout).
     * `:probe_chunk` - the most segments one probe call asks about (default 128).
+    * `:max_segments_per_pass` - the most under-replicated segments one pass backfills (default `:infinity`).
+      Segments with a failed copy are not counted against it. See "Pacing" below.
+    * `:pass_budget_ms` - past this many milliseconds from the pass's start no new backfill or integrity repair
+      starts (default `:infinity`). See "Pacing" below.
+    * `:deferred` - a `MapSet` of the segment ids whose heal failed on the previous pass, taken after the others
+      (default empty).
+    * `:now_ms` - `(-> integer)`, the monotonic clock the budget is read from (default
+      `System.monotonic_time(:millisecond)`).
+
+  ## Pacing
+
+  A cluster that grows from one broker, or that loses one, can have thousands of sealed segments to copy at once.
+  One pass backfills them one after the other, and the failover plan that runs after the heal in the same pass
+  waits for it. So the segments are taken in order of risk, the fewest live copies first (ties by id), the ones
+  whose heal failed on the previous pass after every other, at most `:max_segments_per_pass` of them, and none
+  starts once `:pass_budget_ms` is spent; the integrity repairs that follow stop at the same budget. What is left
+  is taken by the next pass, in the same order, so nothing is dropped: the factor is restored over several
+  passes instead of one long one. Segments with a failed copy come first and are not counted against the cap,
+  since one of their copies is known to be bad.
   """
   @spec heal_sealed(Metadata.t(), [Metadata.broker()], pos_integer(), keyword()) :: result()
   def heal_sealed(%Metadata{} = metadata, live_brokers, replication_factor, opts \\ []) do
     failed = Keyword.get(opts, :failed, MapSet.new())
-    under_replicated = Placement.under_replicated(metadata, live_brokers, replication_factor)
-    to_heal = Enum.sort(Enum.uniq(under_replicated ++ with_failed_copy(metadata, failed)))
+    now_ms = Keyword.get(opts, :now_ms, fn -> System.monotonic_time(:millisecond) end)
+    opts = Keyword.put(opts, :deadline, deadline(now_ms, Keyword.get(opts, :pass_budget_ms, :infinity)))
+    live_counts = Map.new(Placement.under_replicated_live(metadata, live_brokers, replication_factor))
+    under_replicated = Map.keys(live_counts)
     # A segment whose latch state could not be read this tick is left out of the integrity pass, and its replicas
     # with an unread latch are not backfill sources: the membership pass waits for a later tick rather than copy
     # from one.
@@ -175,24 +196,24 @@ defmodule Malachi.Cluster.SelfHealing do
 
     unknown_failed = MapSet.new(unknown_replicas, fn {segment_id, _replica} -> segment_id end)
 
-    sealed =
-      to_heal
-      |> Enum.map(&Metadata.get_segment(metadata, &1))
-      |> Enum.filter(&(&1.state == :sealed))
-
+    sealed = paced(metadata, live_counts, with_failed_copy(metadata, failed), opts)
     placement = placement_opts(sealed, metadata, opts)
 
     healed =
       Enum.reduce(sealed, %{applied: [], failed: [], below_min_domains: []}, fn segment, acc ->
-        heal_segment(
-          segment,
-          live_brokers,
-          replication_factor,
-          {Map.fetch!(placement, segment.id), Keyword.get(opts, :min_domains)},
+        within_budget(
+          acc,
           opts,
-          failed_copies(failed, segment),
-          unreadable_copies(unknown_replicas, segment),
-          acc
+          &heal_segment(
+            segment,
+            live_brokers,
+            replication_factor,
+            {Map.fetch!(placement, segment.id), Keyword.get(opts, :min_domains)},
+            opts,
+            failed_copies(failed, segment),
+            unreadable_copies(unknown_replicas, segment),
+            &1
+          )
         )
       end)
 
@@ -216,6 +237,40 @@ defmodule Malachi.Cluster.SelfHealing do
       repaired: integrity.repaired,
       unsettled: integrity.unsettled
     })
+  end
+
+  # The sealed segments one pass heals, in order (see "Pacing" in `heal_sealed/4`): those with a failed copy first,
+  # then the under-replicated ones by risk, capped.
+  defp paced(metadata, live_counts, failed_copy, opts) do
+    deferred = Keyword.get(opts, :deferred, MapSet.new())
+    order = fn segment -> {MapSet.member?(deferred, segment.id), Map.get(live_counts, segment.id, 0), segment.id} end
+
+    sealed =
+      (Map.keys(live_counts) ++ failed_copy)
+      |> Enum.uniq()
+      |> Enum.map(&Metadata.get_segment(metadata, &1))
+      |> Enum.filter(&(&1.state == :sealed))
+
+    {with_failed_copy, under_replicated} = Enum.split_with(sealed, &(&1.id in failed_copy))
+
+    Enum.sort_by(with_failed_copy, order) ++
+      (under_replicated |> Enum.sort_by(order) |> capped(Keyword.get(opts, :max_segments_per_pass, :infinity)))
+  end
+
+  defp capped(segments, :infinity), do: segments
+  defp capped(segments, max) when is_integer(max) and max >= 0, do: Enum.take(segments, max)
+
+  defp deadline(_now_ms, :infinity), do: {:infinity, nil}
+  defp deadline(now_ms, budget_ms) when is_integer(budget_ms) and budget_ms >= 0, do: {now_ms.() + budget_ms, now_ms}
+
+  # Runs `step` on `acc` unless the pass's budget is spent, which leaves the rest to the next pass.
+  defp within_budget(acc, opts, step), do: if(spent?(opts), do: acc, else: step.(acc))
+
+  defp spent?(opts) do
+    case Keyword.fetch!(opts, :deadline) do
+      {:infinity, _now_ms} -> false
+      {deadline, now_ms} -> now_ms.() >= deadline
+    end
   end
 
   # Sealed segments with a copy that failed on a broker still in their replica set.
@@ -417,6 +472,12 @@ defmodule Malachi.Cluster.SelfHealing do
   # short of the sealed byte_size. The replica set is unchanged, so no metadata command results;
   # repairs are reported for observability.
   defp repair_lost_copies(metadata, under_replicated, live_brokers, failed, opts) do
+    if spent?(opts),
+      do: %{repaired: [], failed: [], unsettled: []},
+      else: probe_lost_copies(metadata, under_replicated, live_brokers, failed, opts)
+  end
+
+  defp probe_lost_copies(metadata, under_replicated, live_brokers, failed, opts) do
     segments =
       metadata.segments
       |> Map.values()
@@ -427,7 +488,10 @@ defmodule Malachi.Cluster.SelfHealing do
       end)
 
     answers = probe_replicas(segments, failed, opts)
-    Enum.reduce(segments, %{repaired: [], failed: [], unsettled: []}, &probe_and_repair(&1, failed, answers, opts, &2))
+
+    Enum.reduce(segments, %{repaired: [], failed: [], unsettled: []}, fn segment, acc ->
+      within_budget(acc, opts, &probe_and_repair(segment, failed, answers, opts, &1))
+    end)
   end
 
   # Asks every replica about all the segments it is probed for, in calls of at most `:probe_chunk` ids, and

@@ -1509,7 +1509,11 @@ defmodule Malachi.Application do
       heal_opts: [
         spread_by: Application.get_env(:malachi, :log_spread_by),
         broker_attributes: &broker_attributes/0,
-        min_domains: Application.get_env(:malachi, :log_min_domains)
+        min_domains: Application.get_env(:malachi, :log_min_domains),
+        # How much one pass backfills, so a pass with thousands of segments to copy (a single node grown into a
+        # cluster, a broker lost) does not hold back the failover plan that runs after it.
+        max_segments_per_pass: Application.get_env(:malachi, :heal_max_segments_per_pass, :infinity),
+        pass_budget_ms: Application.get_env(:malachi, :heal_pass_budget_ms, :infinity)
       ]
     ]
   end

@@ -231,6 +231,9 @@ defmodule Malachi.Cluster.HealCoordinator do
         replica_floor: Keyword.get(opts, :replica_floor),
         leader?: Keyword.get(opts, :leader?, fn -> true end),
         heal_opts: Keyword.get(opts, :heal_opts, []),
+        # The segments whose heal failed on the last pass, taken after the others on the next one, so a segment
+        # that keeps failing at the head of the order does not hold back the rest (`SelfHealing.heal_sealed/4`).
+        heal_deferred: MapSet.new(),
         # The brokers the cluster is configured with, and the name its pass reports are logged under. A pass whose
         # live set lacks one of them is a pass during an outage, which is when what the pass did is worth a line:
         # see `report_pass/6`. No brokers configured (discovery, or a test) leaves only a pass with a failover
@@ -373,8 +376,10 @@ defmodule Malachi.Cluster.HealCoordinator do
       |> Keyword.put(:failed, failed)
       |> Keyword.put(:unknown_replicas, unknown_replicas)
       |> Keyword.put(:settled_confirmed, state.settled_confirmed)
+      |> Keyword.put(:deferred, state.heal_deferred)
 
     healed = SelfHealing.heal_sealed(metadata, live, state.replication_factor, heal_opts)
+    state = %{state | heal_deferred: MapSet.new(healed.failed, &elem(&1, 0))}
     {rotted_reports, state} = rotted_tail(state, metadata, {live, failed}, now_ms)
     rotted = Enum.map(rotted_reports, &elem(&1, 0))
     probe_started = System.monotonic_time(:millisecond)

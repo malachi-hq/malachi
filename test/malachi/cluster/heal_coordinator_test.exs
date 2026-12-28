@@ -83,6 +83,25 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
   end
 
+  test "a segment whose heal failed is taken after the others on the next pass, and forgotten once it heals" do
+    [a, d] = [start_broker(), start_broker()]
+    # No live replica holds it: its backfill has no source.
+    {metadata, segment_id} = sealed_segment([:b, :c], a, ["x"])
+    {source, apply} = metadata_store(metadata)
+    coordinator = start_coordinator(live_brokers: fn -> [a, d] end, metadata_source: source, apply_command: apply)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert [{^segment_id, _reason}] = HealCoordinator.heal_now(coordinator).failed
+    end)
+
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new([segment_id])
+
+    # Once the live set is its own replicas, it has nothing left to heal, and nothing is deferred any more.
+    :sys.replace_state(coordinator, &%{&1 | live_brokers: fn -> [:b, :c] end})
+    ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new()
+  end
+
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
     a = start_broker()
     d = start_broker()

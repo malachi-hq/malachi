@@ -223,12 +223,22 @@ defmodule Malachi.Cluster.Placement do
   @spec under_replicated(Metadata.t(), [Metadata.broker()], pos_integer()) ::
           [Metadata.segment_id()]
   def under_replicated(%Metadata{} = metadata, available_brokers, replication_factor) do
+    metadata |> under_replicated_live(available_brokers, replication_factor) |> Enum.map(&elem(&1, 0))
+  end
+
+  @doc """
+  `under_replicated/3` with the live replica count of each segment, `[{segment_id, live}]` sorted by id: what a
+  heal pass orders by (the fewest live copies first), counted once.
+  """
+  @spec under_replicated_live(Metadata.t(), [Metadata.broker()], pos_integer()) ::
+          [{Metadata.segment_id(), non_neg_integer()}]
+  def under_replicated_live(%Metadata{} = metadata, available_brokers, replication_factor) do
     live = MapSet.new(available_brokers)
     target = min(replication_factor, MapSet.size(live))
 
     metadata.segments
-    |> Enum.filter(fn {_id, segment} -> live_count(segment, live) < target end)
-    |> Enum.map(fn {id, _segment} -> id end)
+    |> Enum.map(fn {id, segment} -> {id, live_count(segment, live)} end)
+    |> Enum.filter(fn {_id, count} -> count < target end)
     |> Enum.sort()
   end
 
