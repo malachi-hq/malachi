@@ -1,25 +1,19 @@
 defmodule Malachi.Test.HttpContract do
   @moduledoc """
-  The transport guarantees every HTTP listener on the node keeps, written once and run against each.
+  The transport guarantees the HTTP endpoint (`Malachi.Console.Endpoint`) keeps, run against a fresh instance
+  over a fixture bundle, on a path anyone may read.
 
-  `use Malachi.Test.HttpContract, target: :dashboard` runs them against the legacy dashboard
-  (`Malachi.Dashboard`, the application's instance), and `target: :console` against the console
-  endpoint (`Malachi.Console.Endpoint`, a fresh instance over a fixture bundle). Where the two differ
-  by design, each side's case asserts its own behavior, so a difference cannot appear or disappear
-  unnoticed.
-
-  This suite is the parity gate for removing the dashboard: every route that moves to the console
-  adds its case here, and the dashboard goes when the console passes on its own.
+  `use Malachi.Test.HttpContract, path: "/health"`: written once so that the static application and the dynamic
+  routes, which take different ways through the pipeline, are held to the same guarantees.
   """
 
   import ExUnit.Assertions, only: [assert: 1, assert: 2, refute: 1]
 
-  alias Malachi.Dashboard
   alias Malachi.Test.ConsoleFixture
   alias Malachi.Test.HttpClient
 
   defmacro __using__(opts) do
-    target = Keyword.fetch!(opts, :target)
+    path = Keyword.fetch!(opts, :path)
 
     quote do
       # Not async: the slow request case lowers the read deadline in application env.
@@ -28,7 +22,7 @@ defmodule Malachi.Test.HttpContract do
       alias Malachi.Test.HttpClient
       alias Malachi.Test.HttpContract
 
-      @target unquote(target)
+      @path unquote(path)
 
       setup do
         original = Application.fetch_env(:malachi, :dashboard_recv_timeout_ms)
@@ -40,7 +34,7 @@ defmodule Malachi.Test.HttpContract do
           end
         end)
 
-        HttpContract.target(@target)
+        HttpContract.target(@path)
       end
 
       test "a request within every header limit is served", %{port: port, path: path} do
@@ -49,19 +43,10 @@ defmodule Malachi.Test.HttpContract do
 
       test "one header past the count is 431", %{port: port, path: path} do
         # 50 extra lines plus Host is 51.
+        # Bandit refuses while parsing, before any plug runs, and offers no hook for that answer.
         response = HttpClient.get(port, path, HttpContract.header_lines(50))
         assert response.status == 431
-
-        case @target do
-          # The dashboard counts the lines itself and answers with its problem body.
-          :dashboard ->
-            assert Jason.decode!(response.body) == %{"type" => "errors.http.header_fields_too_large", "status" => 431}
-
-          # On the console Bandit refuses while parsing, before any plug runs: a bare 431, no body
-          # and none of the security headers. Bandit offers no hook for that answer.
-          :console ->
-            HttpContract.assert_bare(response)
-        end
+        HttpContract.assert_bare(response)
       end
 
       test "headers past the total byte budget are 431 even when each line fits", %{port: port, path: path} do
@@ -102,7 +87,6 @@ defmodule Malachi.Test.HttpContract do
         socket = HttpContract.connect_with_deadline(ctx, 200)
         :ok = HttpClient.send_raw(socket, "GET #{ctx.path} HTTP/1.1\r\nHost: localhost\r\n")
 
-        # Both close without a word.
         HttpContract.assert_closed_unanswered(socket)
       end
 
@@ -120,7 +104,6 @@ defmodule Malachi.Test.HttpContract do
         socket = HttpContract.connect_with_deadline(ctx, 300)
         assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", ctx.path)
 
-        # The dashboard has already closed; the console must cut the second request's headers off.
         _ = HttpClient.send_raw(socket, "GET #{ctx.path} HTTP/1.1\r\nHost: localhost\r\nX-Slow: ")
 
         HttpContract.assert_trickle_cut_off(socket, "the second request's headers trickled for 3 s with no deadline")
@@ -144,32 +127,16 @@ defmodule Malachi.Test.HttpContract do
         {:ok, socket} = HttpClient.connect(port)
         :ok = HttpClient.send_raw(socket, "GET /#{String.duplicate("a", 10_001)} HTTP/1.1\r\nHost: localhost\r\n\r\n")
 
-        case @target do
-          # Bandit: 414, no body, none of the security headers.
-          :console ->
-            assert {:ok, %{status: 414} = response, _} = HttpClient.recv(socket)
-            HttpContract.assert_bare(response)
-
-          # The socket driver refuses the line and closes; nothing is sent.
-          :dashboard ->
-            HttpContract.assert_closed_unanswered(socket)
-        end
+        assert {:ok, %{status: 414} = response, _} = HttpClient.recv(socket)
+        HttpContract.assert_bare(response)
       end
 
       test "a header line past the line limit", %{port: port, path: path} do
         {:ok, socket} = HttpClient.connect(port)
         :ok = HttpClient.send_raw(socket, HttpClient.encode("GET", path, [{"x-long", String.duplicate("a", 10_001)}]))
 
-        case @target do
-          # Bandit: 431, no body, none of the security headers.
-          :console ->
-            assert {:ok, %{status: 431} = response, _} = HttpClient.recv(socket)
-            HttpContract.assert_bare(response)
-
-          # The socket driver refuses the line and closes; nothing is sent.
-          :dashboard ->
-            HttpContract.assert_closed_unanswered(socket)
-        end
+        assert {:ok, %{status: 431} = response, _} = HttpClient.recv(socket)
+        HttpContract.assert_bare(response)
       end
     end
   end
@@ -183,14 +150,14 @@ defmodule Malachi.Test.HttpContract do
   end
 
   @doc false
-  # The dashboard's answer to a line its socket driver refuses, or a deadline it enforces: none.
+  # The answer to a deadline that passed: none.
   def assert_closed_unanswered(socket) do
     assert(:gen_tcp.recv(socket, 0, 2_000) == {:error, :closed})
   end
 
   @doc false
   # RFC 9110 section 5.5: whitespace after a field value is not part of it. Bandit drops it before any
-  # plug runs, so the dashboard drops it too, or the two would answer the same request differently.
+  # plug runs, and the byte budget counts what is left.
   # Five values padded past the budget with spaces and tabs (each line under 10,000, the raw sum over
   # 32,768) are answered exactly as the same values unpadded.
   def assert_trailing_ows_not_counted(port, path) do
@@ -248,17 +215,13 @@ defmodule Malachi.Test.HttpContract do
   end
 
   @doc false
-  def target(:dashboard) do
-    %{port: Dashboard.port(), path: "/health", restart: &Dashboard.port/0}
-  end
-
-  def target(:console) do
+  def target(path) do
     dir = ConsoleFixture.bundle!()
 
     start = fn ->
       ConsoleFixture.start_endpoint!(:"contract_#{System.unique_integer([:positive])}", dir)
     end
 
-    %{port: start.(), path: "/", restart: start}
+    %{port: start.(), path: path, restart: start}
   end
 end

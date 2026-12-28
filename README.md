@@ -864,7 +864,7 @@ The default policy allows no inline script or style, no framing, no form posting
 plugins:
 
 ```
-default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
+default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
 ```
 
 The dashboard's script and stylesheet are files of their own (`/app.js`, `/login.js`, `/app.css`), public

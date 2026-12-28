@@ -17,7 +17,7 @@ defmodule Malachi.Console.ApiProducersTest do
     :ok
   end
 
-  defp producers(token), do: AccessHelper.call(:console, "GET", "/api/v1/producers", token, [])
+  defp producers(token), do: AccessHelper.call("GET", "/api/v1/producers", token, [])
 
   # A connection holding producer stream 1, answering listings with `streams`, or never (`:silent`).
   defp connection(streams) do
@@ -106,7 +106,7 @@ defmodule Malachi.Console.ApiProducersTest do
              producers(token)
   end
 
-  defp page(token, query), do: AccessHelper.call(:console, "GET", "/api/v1/producers?" <> query, token, [])
+  defp page(token, query), do: AccessHelper.call("GET", "/api/v1/producers?" <> query, token, [])
 
   test "pages walk the streams in order, each token resuming after the last stream it returned" do
     streams = for n <- 1..5, do: %{@stream | stream_id: n, topic: "api_paged_topic", opened_at: 1_791_720_000_000 + n}

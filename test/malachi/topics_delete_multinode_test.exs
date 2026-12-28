@@ -72,7 +72,7 @@ defmodule Malachi.TopicsDeleteMultinodeTest do
   defp holds_topic?(node), do: Metadata.get_topic(StreamCluster.metadata_on(node), "events") != nil
 
   defp post(path, token, body),
-    do: AccessHelper.call(:console, "POST", path, token, body: body, timeout: 30_000)
+    do: AccessHelper.call("POST", path, token, body: body, timeout: 30_000)
 
   defp state(ctx) do
     {:ok, state} = MetadataServer.query(ctx.location, & &1)

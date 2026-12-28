@@ -17,7 +17,7 @@ defmodule CiDockerSmokeTest do
   # A line that carries a secret: one that expands a variable holding a password or the session token
   # (`$NAME` or `${NAME}`), MALACHI_DEFAULT_USERS included since it holds all four passwords, or one that
   # gives MALACHI_DEFAULT_USERS a value. Passing it by name (`-e MALACHI_DEFAULT_USERS`) is neither.
-  @secret ~r/\$\{?(ADMIN_PASS|PRODUCER_PASS|CONSUMER_PASS|APP_PASS|TOKEN|MALACHI_DEFAULT_USERS)\b|MALACHI_DEFAULT_USERS=/
+  @secret ~r/\$\{?(ADMIN_PASS|PRODUCER_PASS|CONSUMER_PASS|APP_PASS|E2E_PASS|TOKEN|MALACHI_DEFAULT_USERS)\b|MALACHI_DEFAULT_USERS=/
 
   # Inside double quotes, text with no command substitution: plain characters and `$NAME` or `${NAME}`
   # expansions, never `$(...)` or a backquote, either of which would start a process with the secret in
@@ -29,13 +29,10 @@ defmodule CiDockerSmokeTest do
   # process as long as the text substitutes no command.
   defp allowed do
     [
-      ~r/^\s*(ADMIN|PRODUCER|CONSUMER|APP)_PASS="[a-z_]+\$\(openssl rand -hex \d+\)"$/,
+      ~r/^\s*(ADMIN|PRODUCER|CONSUMER|APP|E2E)_PASS="[a-z0-9_]+\$\(openssl rand -hex \d+\)"$/,
       Regex.compile!("^\\s*MALACHI_DEFAULT_USERS=" <> @quoted <> "$"),
       ~r/^\s*if ! TOKEN="\$\(ms_login admin "\$ADMIN_PASS"\)"; then$/,
       ~r/^\s*if ! METRICS_RESPONSE="\$\(ms_http_get \/metrics "\$TOKEN" '\*\/\*'\)"; then$/,
-      # The browser check (#38) takes the password in its environment: an assignment prefixed to the
-      # command, which puts it in the process's environment and never in its argv.
-      ~r/^\s*if ! \(cd site\/checks && DASHBOARD_USER=admin DASHBOARD_PASS="\$ADMIN_PASS" node dashboard\.mjs "\$DASHBOARD_URL" csp-check\); then$/,
       Regex.compile!("^\\s*echo " <> @quoted <> "$")
     ]
   end
@@ -66,7 +63,10 @@ defmodule CiDockerSmokeTest do
     assert step =~ "source scripts/lib/dashboard_curl.sh"
     assert step =~ ~s|TOKEN="$(ms_login admin "$ADMIN_PASS")"|
     assert step =~ ~s|ms_http_get /metrics "$TOKEN"|
-    assert step =~ ~s|DASHBOARD_PASS="$ADMIN_PASS" node dashboard.mjs "$DASHBOARD_URL" csp-check|
+    # the browser suite and the node read the password of its accounts from their environment
+    assert step =~ "export E2E_PASS\n"
+    assert step =~ ~r/^\s+-e E2E_PASS \\$/m
+    assert step =~ ~s|(cd assets && E2E_URL="$DASHBOARD_URL" npx playwright test)|
   end
 
   # The guard against the ways a secret could come back that the first version of this test let through,
@@ -89,10 +89,9 @@ defmodule CiDockerSmokeTest do
         {"the users passed by value with --env",
          ~S(            --env MALACHI_DEFAULT_USERS="${MALACHI_DEFAULT_USERS}" \\)},
         {"the users passed by value, unquoted", ~S(            -e MALACHI_DEFAULT_USERS=$MALACHI_DEFAULT_USERS \\)},
-        {"the browser check given the password as an argument",
-         ~S|          (cd site/checks && node dashboard.mjs "$DASHBOARD_URL" csp-check "$ADMIN_PASS")|},
-        {"the browser check with a command substituted in its environment",
-         ~S|          if ! (cd site/checks && DASHBOARD_PASS="$(echo $ADMIN_PASS)" node dashboard.mjs "$DASHBOARD_URL" csp-check); then|}
+        {"the browser suite given the password as an argument",
+         ~S|          (cd assets && npx playwright test --grep "$E2E_PASS")|},
+        {"the seed given the password by value", ~S(          docker exec -e E2E_PASS="$E2E_PASS" malachi-test true)}
       ] do
     test "catches #{name}" do
       ci = File.read!(WorkflowText.path("ci.yml"))

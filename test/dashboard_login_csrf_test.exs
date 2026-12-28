@@ -4,9 +4,9 @@ defmodule Malachi.DashboardLoginCsrfTest do
   alias Malachi.HTTP.SecurityHeaders
   alias Malachi.Test.DashboardHelper
 
-  # Login CSRF: another site must not be able to make a browser log in to the dashboard. POST /login takes
+  # Login CSRF: another site must not be able to make a browser log in to the console. POST /login takes
   # only JSON, refuses a browser that says the request came from another site, and wants the token of the
-  # login page in its body and in its cookie (Malachi.HTTP.LoginGuard). Scripts log in on POST /token,
+  # login form in its body and in its cookie (Malachi.HTTP.LoginGuard). Scripts log in on POST /token,
   # which answers with a Bearer token and sets no cookie. Every refusal here also checks that no session
   # cookie was set, which is the outcome the attack is after.
 
@@ -103,11 +103,11 @@ defmodule Malachi.DashboardLoginCsrfTest do
           DashboardHelper.browser_login(@admin, @password, headers: %{"Sec-Fetch-Site" => unquote(site)})
 
         assert response =~ "200 OK"
-        assert response =~ "Set-Cookie: malachi_token="
+        assert response =~ "set-cookie: malachi_token="
       end
     end
 
-    test "every login page carries a token of its own, in the form and in the cookie" do
+    test "every login form gets a token of its own, in the body and in the cookie" do
       forms = for _page <- 1..3, do: DashboardHelper.login_form()
 
       assert forms |> Enum.map(& &1.token) |> Enum.uniq() |> length() == 3
@@ -119,10 +119,10 @@ defmodule Malachi.DashboardLoginCsrfTest do
     end
 
     test "the cookie is HttpOnly and SameSite=Strict, and __Host- and Secure when cookies are Secure" do
-      assert set_cookie_of_login_page() =~ ~r/\Amalachi_csrf=[A-Za-z0-9_-]{43}; HttpOnly; Path=\/; SameSite=Strict\z/
+      assert set_cookie_of_login_form() =~ ~r/\Amalachi_csrf=[A-Za-z0-9_-]{43}; HttpOnly; Path=\/; SameSite=Strict\z/
 
       Application.put_env(:malachi, :dashboard_secure_cookie, true)
-      cookie = set_cookie_of_login_page()
+      cookie = set_cookie_of_login_form()
       assert cookie =~ ~r/\A__Host-malachi_csrf=[A-Za-z0-9_-]{43}; HttpOnly; Path=\/; SameSite=Strict; Secure\z/
     end
 
@@ -200,9 +200,9 @@ defmodule Malachi.DashboardLoginCsrfTest do
     assert header_values(response, "set-cookie") == []
   end
 
-  defp set_cookie_of_login_page do
+  defp set_cookie_of_login_form do
     {:ok, socket} = DashboardHelper.connect()
-    :ok = DashboardHelper.send_request(socket, :GET, "/login")
+    :ok = DashboardHelper.send_request(socket, :GET, "/csrf")
     {:ok, response} = DashboardHelper.recv_framed(socket)
     :gen_tcp.close(socket)
     [cookie] = header_values(response, "set-cookie")

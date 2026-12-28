@@ -24,7 +24,7 @@ defmodule Malachi.Console.ApiSignalsTest do
     %{token: AccessHelper.account!("signals_viewer", [], :viewer)}
   end
 
-  defp get(token), do: AccessHelper.call(:console, "GET", "/api/v1/signals", token, [])
+  defp get(token), do: AccessHelper.call("GET", "/api/v1/signals", token, [])
   defp signal(body, key), do: Enum.find(body["signals"], &(&1["key"] == key))
 
   test "a viewer reads every signal of this node", %{token: token} do

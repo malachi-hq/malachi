@@ -505,7 +505,6 @@ defmodule LoadtestCeilingTest do
       {"SERVER_ROOT", nil},
       {"SERVER_SEGMENT_FORMAT", nil},
       {"MALACHI_SEGMENT_FORMAT", nil},
-      {"MALACHI_CONSOLE_PORT", nil},
       {"PAYLOAD", nil},
       {"PAYLOAD_SEED", nil},
       {"MALACHI_USER", nil},

@@ -1,7 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { expect, session, test } from "./fixtures";
 
-test.use({ storageState: session("editor") });
+// A user has two searches at a time on a node, and one whose page went away keeps its place until the node next writes
+// to it. A search that finds both taken is refused, waits and asks again by itself, but the browser logs the refusal.
+test.use({
+  storageState: session("editor"),
+  allowed: [/^console: Failed to load resource: the server responded with a status of 429/],
+});
 
 const search = "Search";
 

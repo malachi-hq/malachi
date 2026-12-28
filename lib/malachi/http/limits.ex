@@ -1,11 +1,6 @@
 defmodule Malachi.HTTP.Limits do
   @moduledoc """
-  The request limits every HTTP listener on the node enforces, read from one set of configuration keys.
-
-  Two listeners parse HTTP today: the legacy dashboard (`Malachi.Dashboard`, by hand on `:gen_tcp`) and
-  the console endpoint (`Malachi.Console.Endpoint`, on Bandit). Both take their header bounds and their
-  read deadline from here, so an operator who tightens a limit tightens it on both, and the console
-  cannot drift away from the bounds the dashboard's security suite pins down.
+  The request limits the HTTP endpoint (`Malachi.Console.Endpoint`) enforces, read from its configuration keys.
 
   | Key | Default | Bounds |
   |---|---|---|
@@ -22,7 +17,7 @@ defmodule Malachi.HTTP.Limits do
 
   # Bandit's defaults for the count and the line. A line is bounded at the socket; the total is what
   # keeps fifty maximal lines, half a megabyte per connection, from being acceptable. Whitespace after a
-  # value is not part of it (RFC 9110 section 5.5) and both listeners drop it before counting, so padding
+  # value is not part of it (RFC 9110 section 5.5) and Bandit drops it before it is counted, so padding
   # a value with it does not reach the total; the line and count limits still bound those bytes.
   @default_max_header_count 50
   @default_max_header_line_size 10_000

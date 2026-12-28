@@ -123,7 +123,7 @@ defmodule Malachi.Consumer.LagReporterTest do
     assert behind.() == [%{topic: topic, reader: :group, group: "nightly", records: 60}]
 
     token = AccessHelper.account!("lag_gauge_admin", [:admin], :admin)
-    page = AccessHelper.call(:dashboard, "GET", "/metrics", token, headers: [{"Accept", "text/plain"}])
+    page = AccessHelper.call("GET", "/metrics", token, headers: [{"Accept", "text/plain"}])
     assert page.body =~ ~s(malachi_group_records_behind{topic="#{topic}",reader="group",group="nightly"} 60\n)
   end
 

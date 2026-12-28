@@ -1,10 +1,9 @@
 defmodule Malachi.Console.AccessMatrixTest do
   @moduledoc """
-  Both HTTP endpoints decide through `Malachi.Console.Access`, and nothing else: for every row of its route
-  table and every kind of caller, a real request to the endpoint that serves the row is refused exactly
-  when `Access.authorize/2` refuses it, and with the role it names. A row changed in the table changes the
-  expected and the observed outcome together, on whichever endpoint serves it; an endpoint that decided on
-  its own would drift from the table and fail here.
+  The HTTP endpoint decides through `Malachi.Console.Access`, and nothing else: for every row of its route
+  table and every kind of caller, a real request is refused exactly when `Access.authorize/2` refuses it, and
+  with the role it names. A row changed in the table changes the expected and the observed outcome together;
+  a route that decided on its own would drift from the table and fail here.
   """
 
   use ExUnit.Case, async: false
@@ -12,7 +11,6 @@ defmodule Malachi.Console.AccessMatrixTest do
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Console.Access
   alias Malachi.Console.Api
-  alias Malachi.Console.Root
   alias Malachi.Test.AccessHelper
 
   # The caller kinds: no credentials, a valid session with no role, each role, and a wire superuser.
@@ -36,18 +34,6 @@ defmodule Malachi.Console.AccessMatrixTest do
   defp concrete(pattern),
     do: "/" <> Enum.map_join(pattern, "/", fn segment -> if segment == :param, do: "matrix_absent", else: segment end)
 
-  # The endpoints that serve a row. The dashboard's own pages are its alone, and what the console adds is not on
-  # the dashboard; every other row outside `/api/v1` is on both.
-  defp endpoints(_method, ["api", "v1" | _rest]), do: [:console]
-  defp endpoints("GET", ["csrf"]), do: [:console]
-  defp endpoints("POST", ["logout"]), do: [:console]
-  defp endpoints(_method, :any), do: [:dashboard, :console]
-
-  defp endpoints(method, pattern),
-    do: if(List.keymember?(served_by_root(method), pattern, 1), do: [:dashboard, :console], else: [:dashboard])
-
-  defp served_by_root(method), do: Enum.filter(Root.routes(), &(elem(&1, 0) == method))
-
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
 
@@ -68,14 +54,13 @@ defmodule Malachi.Console.AccessMatrixTest do
     %{subjects: subjects}
   end
 
-  test "every route on both endpoints answers as the table decides, for every caller", %{subjects: subjects} do
+  test "every route answers as the table decides, for every caller", %{subjects: subjects} do
     for {method, pattern, level} <- Access.routes(),
-        endpoint <- endpoints(method, pattern),
         {kind, {token, subject}} <- subjects do
       path = concrete(pattern)
-      # A public row is the same for every caller, and GET /logout would end the caller's session.
-      response = AccessHelper.call(endpoint, method, path, if(level == :public, do: nil, else: token))
-      label = "#{endpoint} #{kind} #{method} #{path} (requires #{level})"
+      # A public row is the same for every caller, and POST /logout would end the caller's session.
+      response = AccessHelper.call(method, path, if(level == :public, do: nil, else: token))
+      label = "#{kind} #{method} #{path} (requires #{level})"
 
       case Access.authorize(subject, level) do
         :ok ->
@@ -84,14 +69,11 @@ defmodule Malachi.Console.AccessMatrixTest do
             assert %{status: 403, json: %{"type" => "errors.records.forbidden"}} = response, label
           else
             refute response.status in [401, 403], "#{label}: refused with #{response.status}"
-            if endpoint == :console, do: assert_served(pattern, response, label)
+            assert_served(pattern, response, label)
           end
 
         {:error, :authentication_required} ->
-          # The two page routes send a browser without a session to the login form.
-          if path in ["/", "/stream"],
-            do: assert(response.status == 302, label),
-            else: assert(%{status: 401, json: %{"type" => "errors.auth.unauthenticated"}} = response, label)
+          assert %{status: 401, json: %{"type" => "errors.auth.unauthenticated"}} = response, label
 
         {:error, {:missing_role, required, role}} ->
           assert response.status == 403, "#{label}: got #{response.status}"
@@ -125,8 +107,6 @@ defmodule Malachi.Console.AccessMatrixTest do
                   {"GET", "/api/v1/signals"},
                   {"GET", "/api/v1/policies"},
                   {"GET", "/api/v1/topics/matrix_absent/policy"},
-                  {"GET", "/"},
-                  {"GET", "/stream"},
                   {"GET", "/metrics"},
                   {"GET", "/topic"},
                   {"GET", "/rate_limits"},
@@ -141,10 +121,9 @@ defmodule Malachi.Console.AccessMatrixTest do
       reached =
         for {method, pattern, level} <- Access.routes(),
             level != :public,
-            endpoint <- endpoints(method, pattern),
             into: MapSet.new() do
           path = concrete(pattern)
-          response = AccessHelper.call(endpoint, method, path, token)
+          response = AccessHelper.call(method, path, token)
           refute response.status == 401, "#{kind} token #{method} #{path}: not authenticated"
 
           cond do
@@ -159,7 +138,7 @@ defmodule Malachi.Console.AccessMatrixTest do
               nil
 
             true ->
-              if endpoint == :console, do: assert_served(pattern, response, "#{kind} token #{method} #{path}")
+              assert_served(pattern, response, "#{kind} token #{method} #{path}")
               {method, path}
           end
         end
@@ -206,7 +185,7 @@ defmodule Malachi.Console.AccessMatrixTest do
     token = AccessHelper.api_token!("matrix_admin")
 
     for route <- @mutation_routes, path <- [route <> "/dry_run", route] do
-      response = AccessHelper.call(:console, "POST", path, token, body: %{})
+      response = AccessHelper.call("POST", path, token, body: %{})
       assert %{status: 403, json: %{"type" => "errors.auth.read_only_token"}} = response, path
     end
 
@@ -218,15 +197,7 @@ defmodule Malachi.Console.AccessMatrixTest do
            )
   end
 
-  test "an API token never had a write to reach: the old ones are gone" do
-    token = AccessHelper.api_token!("matrix_admin")
-
-    for {method, path} <- [{"PUT", "/policies/x"}, {"DELETE", "/policies/x"}, {"PUT", "/topics/x/policy"}] do
-      assert %{status: 403} = AccessHelper.call(:dashboard, method, path, token)
-    end
-  end
-
-  test "an admin session finds no policy write on the dashboard: they are the console's, with a dry run" do
+  test "policies are written through their mutations alone, with a dry run: no method on their reads writes" do
     admin = AccessHelper.account!("matrix_policy_admin", [], :admin)
     name = "matrix_gone_#{System.unique_integer([:positive])}"
     body = %{"fields" => %{"retention.max_age_ms" => 60_000}}
@@ -237,18 +208,11 @@ defmodule Malachi.Console.AccessMatrixTest do
           {"PUT", "/topics/#{name}/policy", %{"policy" => name}},
           {"DELETE", "/topics/#{name}/policy", nil}
         ] do
-      assert %{status: 404} = AccessHelper.call(:dashboard, method, path, admin, body: body)
+      assert %{status: 405} = AccessHelper.call(method, path, admin, body: body)
     end
 
     assert {:ok, policies} = PolicyStore.fetch_all()
     refute Map.has_key?(policies, name)
-  end
-
-  test "an API token is refused a path no route matches" do
-    token = AccessHelper.api_token!("matrix_admin")
-
-    for {endpoint, method, path} <- [{:dashboard, "POST", "/metrics"}, {:dashboard, "GET", "/nowhere"}],
-        do: assert(%{status: 403} = AccessHelper.call(endpoint, method, path, token))
   end
 
   defp records?(["api", "v1", "records" | _rest]), do: true
@@ -270,12 +234,5 @@ defmodule Malachi.Console.AccessMatrixTest do
   test "every /api/v1 row is served by the console API, which takes its routes from the table" do
     rows = for {method, ["api", "v1" | pattern], _level} <- Access.routes(), do: {method, pattern}
     assert Api.routes() == rows
-  end
-
-  test "the table covers both endpoints" do
-    endpoints =
-      Enum.flat_map(Access.routes(), fn {method, pattern, _level} -> endpoints(method, pattern) end) |> Enum.uniq()
-
-    assert Enum.sort(endpoints) == [:console, :dashboard]
   end
 end

@@ -25,8 +25,8 @@ defmodule Malachi.Console.ApiFlagsTest do
     %{seams: seams, admin: AccessHelper.account!("flags_admin", [], :admin)}
   end
 
-  defp post(path, token, body), do: AccessHelper.call(:console, "POST", path, token, body: body)
-  defp get(token), do: AccessHelper.call(:console, "GET", "/api/v1/flags", token)
+  defp post(path, token, body), do: AccessHelper.call("POST", path, token, body: body)
+  defp get(token), do: AccessHelper.call("GET", "/api/v1/flags", token)
   defp seam(seams, key, value), do: Application.put_env(:malachi, :flags, Keyword.put(seams, key, value))
 
   defp state(seams, flag \\ :batch_format) do

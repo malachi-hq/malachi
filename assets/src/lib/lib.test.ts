@@ -264,19 +264,22 @@ describe("the cluster's identity", () => {
     expect(clusterIcon("flask")).not.toBe(clusterIcon(null));
   });
 
+  // the colour an operator gave the cluster, which is no token of the design
+  const configured = (digits: string) => `#${digits}`;
+
   test("the text on the colour is the one that reads", () => {
-    expect(wantsDarkText("#ffffff")).toBe(true);
-    expect(wantsDarkText("#facc15")).toBe(true);
-    expect(wantsDarkText("#000000")).toBe(false);
-    expect(wantsDarkText("#1e3a8a")).toBe(false);
+    expect(wantsDarkText(configured("ffffff"))).toBe(true);
+    expect(wantsDarkText(configured("facc15"))).toBe(true);
+    expect(wantsDarkText(configured("000000"))).toBe(false);
+    expect(wantsDarkText(configured("1e3a8a"))).toBe(false);
   });
 
   test("the tab takes the colour, and only a colour", () => {
-    applyFavicon("#2563eb");
+    applyFavicon(configured("2563eb"));
     document.head.innerHTML = '<link rel="icon" href="/logo.svg">';
     const icon = () => document.querySelector("link")?.getAttribute("href");
-    applyFavicon("#2563eb");
-    expect(icon()).toContain(encodeURIComponent('fill="#2563eb"'));
+    applyFavicon(configured("2563eb"));
+    expect(icon()).toContain(encodeURIComponent(`fill="${configured("2563eb")}"`));
     applyFavicon('"><script>');
     expect(icon()).toBe("/logo.svg");
     document.head.innerHTML = "";

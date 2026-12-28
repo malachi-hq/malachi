@@ -29,7 +29,7 @@ defmodule Malachi.SessionsMultinodeTest do
   end
 
   defp fanout(opts), do: Application.put_env(:malachi, :console_fanout, [timeout_ms: 5_000] ++ opts)
-  defp post(path, token, body \\ %{}), do: AccessHelper.call(:console, "POST", "/api/v1" <> path, token, body: body)
+  defp post(path, token, body \\ %{}), do: AccessHelper.call("POST", "/api/v1" <> path, token, body: body)
   defp session_path(token), do: "/sessions/#{Access.session_digest(token)}/revoke"
 
   defp wire!(port) do
@@ -48,7 +48,7 @@ defmodule Malachi.SessionsMultinodeTest do
     there = Atom.to_string(ctx.peer.node)
 
     assert %{status: 200, json: %{"sessions" => sessions}} =
-             AccessHelper.call(:console, "GET", "/api/v1/sessions?limit=500", ctx.admin)
+             AccessHelper.call("GET", "/api/v1/sessions?limit=500", ctx.admin)
 
     assert %{"node" => ^there, "username" => "app"} = Enum.find(sessions, &(&1["session"] == digest))
 

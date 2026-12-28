@@ -1,46 +1,54 @@
 defmodule Malachi.Console.Router do
   @moduledoc """
-  The console endpoint's request pipeline, in the order a request meets it:
+  The HTTP endpoint's request pipeline, in the order a request meets it:
 
     1. **Header budget.** Bandit already bounds the header count and each header's length; the bytes of
-       names plus values across all headers are bounded here, from the same setting the dashboard
-       enforces (`Malachi.HTTP.Limits`), and past it the answer is the dashboard's 431 problem.
-    2. **Security headers.** The dashboard's set, from `Malachi.HTTP.SecurityHeaders.headers/3`,
-       including its configurable CSP. CORS is granted on `/metrics` alone, and only when configured.
-    3. **API.** A path under `/api/v1` goes to `Malachi.Console.Api`, which authorizes it through
+       names plus values across all headers are bounded here (`Malachi.HTTP.Limits`), and past it the
+       answer is a 431 problem.
+    2. **Security headers.** From `Malachi.HTTP.SecurityHeaders.headers/2`, including the configurable
+       CSP. CORS is granted on `/metrics` alone, and only when configured.
+    3. **Without the console.** On a node with `MALACHI_CONSOLE_ENABLED=false`, everything under `/api/v1`
+       and the browser login (`GET /csrf`, `POST /login`) is the not found problem. `POST /logout` stays, so
+       that a session opened by `POST /token` can still be ended.
+    4. **API.** A path under `/api/v1` goes to `Malachi.Console.Api`, which authorizes it through
        `Malachi.Console.Access` and answers every error as `application/problem+json`. It is matched
        before the static steps, because the single page application fallback answers any extensionless
        path with `index.html`.
-    4. **Routes outside `/api/v1`.** What `Malachi.Console.Root` matches: signing in, the probes, the
+    5. **Routes outside `/api/v1`.** What `Malachi.Console.Root` matches: signing in, the probes, the
        exposition, users and policies. Matched before the shell for the same reason.
-    5. **Preflight.** Any other `OPTIONS` is a 204 with the security headers, and the CORS ones where they
+    6. **Preflight.** Any other `OPTIONS` is a 204 with the security headers, and the CORS ones where they
        apply, from the same builder as the real response, so it never advertises what that would not get.
-    6. **Method.** `GET` and `HEAD` only; anything else is 405 with `Allow`.
-    7. **Bundle.** With no bundle built into the release, 503 saying so, never cached.
-    8. **Static.** `Malachi.Console.Static` answers everything else from the manifest.
+    7. **Method.** `GET` and `HEAD` only; anything else is 405 with `Allow`.
+    8. **Bundle.** Without the console, 404 saying it is switched off; with no bundle built into the
+       release, 503 saying so. Neither is cached.
+    9. **Static.** `Malachi.Console.Static` answers everything else from the manifest.
 
   Nothing in this module touches the filesystem.
   """
 
   import Plug.Conn
 
+  alias Malachi.Console.Admission
   alias Malachi.Console.Api
   alias Malachi.Console.Assets
   alias Malachi.Console.HeaderDeadline
+  alias Malachi.Console.Response
   alias Malachi.Console.Root
   alias Malachi.Console.Static
-  alias Malachi.HTTP.Problem
   alias Malachi.HTTP.SecurityHeaders
 
   @behaviour Plug
 
   @allowed_methods ["GET", "HEAD"]
 
-  @typedoc "What the endpoint hands the router at start: where the manifest is published and the header byte budget."
-  @type opts :: %{manifest: Assets.key(), max_header_bytes: pos_integer()}
+  @typedoc """
+  What the endpoint hands the router at start: where the manifest is published, the header byte budget and
+  whether this node serves the console.
+  """
+  @type opts :: %{manifest: Assets.key(), max_header_bytes: pos_integer(), console: boolean()}
 
   @impl true
-  def init(%{manifest: _, max_header_bytes: _} = opts), do: opts
+  def init(%{manifest: _, max_header_bytes: _, console: _} = opts), do: opts
 
   @impl true
   def call(conn, opts) do
@@ -55,18 +63,15 @@ defmodule Malachi.Console.Router do
     end
   end
 
-  defp route(conn, %{manifest: key, max_header_bytes: max_header_bytes}) do
+  defp route(conn, %{manifest: key, max_header_bytes: max_header_bytes, console: console}) do
     manifest = Assets.published(key)
 
     cond do
       header_bytes(conn) > max_header_bytes ->
-        {status, headers, body} = Problem.for_error(:header_fields_too_large)
+        conn |> security_headers() |> Response.problem(:header_fields_too_large)
 
-        conn
-        |> security_headers()
-        |> merge_resp_headers(Enum.map(headers, fn {name, value} -> {String.downcase(name), value} end))
-        |> send_resp(status, body)
-        |> halt()
+      not console and console_only?(conn) ->
+        conn |> security_headers() |> Response.problem(:not_found)
 
       Api.api_request?(conn) ->
         conn |> security_headers() |> Api.call()
@@ -84,6 +89,9 @@ defmodule Malachi.Console.Router do
         |> put_resp_header("allow", Enum.join(@allowed_methods, ", "))
         |> Static.plain(:method_not_allowed)
 
+      not console ->
+        conn |> security_headers() |> Static.plain(:switched_off)
+
       manifest == :absent ->
         conn |> security_headers() |> Static.plain(:not_built)
 
@@ -92,14 +100,18 @@ defmodule Malachi.Console.Router do
     end
   end
 
-  # The same count the dashboard keeps: bytes of every name and value, a repeated header counted each
-  # time. Bandit lowercases names; the dashboard counts them lowercased too.
+  @browser_login [{"GET", ["csrf"]}, {"POST", ["login"]}]
+
+  defp console_only?(conn),
+    do: Api.api_request?(conn) or {Admission.route_method(conn), conn.path_info} in @browser_login
+
+  # The bytes of every name and value, a repeated header counted each time.
   defp header_bytes(conn) do
     Enum.reduce(conn.req_headers, 0, fn {name, value}, acc -> acc + byte_size(name) + byte_size(value) end)
   end
 
   defp security_headers(conn) do
     origin = conn |> get_req_header("origin") |> List.first()
-    merge_resp_headers(conn, SecurityHeaders.headers(conn.request_path, origin, cors: conn.request_path == "/metrics"))
+    merge_resp_headers(conn, SecurityHeaders.headers(conn.request_path, origin))
   end
 end

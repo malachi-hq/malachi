@@ -530,7 +530,7 @@ large effect, not a small one. One run of the baseline in batches fell to half t
 ### `dashboard_security_benchmark.exs`
 
 Measures the overhead that authentication, security headers, and audit logging add
-to the dashboard HTTP endpoints (`/login`, `/metrics`, `/stream`). Acceptance
+to the HTTP endpoints (`/`, `/token`, `/metrics`, `/api/v1/stream`). Acceptance
 criterion: under 25% latency increase. Requires a running server.
 
 ```bash

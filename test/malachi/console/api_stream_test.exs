@@ -484,7 +484,7 @@ defmodule Malachi.Console.ApiStreamTest do
       :gen_tcp.close(stream.socket)
     end
 
-    test "with authentication disabled a stream on either endpoint has nothing that can end it", ctx do
+    test "with authentication disabled a stream has nothing that can end it", ctx do
       prior = Application.fetch_env(:malachi, :dashboard_auth_enabled)
 
       on_exit(fn ->
@@ -492,17 +492,9 @@ defmodule Malachi.Console.ApiStreamTest do
           {:ok, value} -> Application.put_env(:malachi, :dashboard_auth_enabled, value)
           :error -> Application.delete_env(:malachi, :dashboard_auth_enabled)
         end
-
-        Application.delete_env(:malachi, :dashboard_update_interval_ms)
       end)
 
       Application.put_env(:malachi, :dashboard_auth_enabled, false)
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
-
-      {:ok, dashboard} = DashboardHelper.connect()
-      :ok = :gen_tcp.send(dashboard, HttpClient.encode("GET", "/stream", []))
-      assert_open_for(dashboard, 500)
-      :gen_tcp.close(dashboard)
 
       console = open(nil)
       assert console.status == 200
@@ -515,43 +507,11 @@ defmodule Malachi.Console.ApiStreamTest do
       :gen_tcp.close(console.socket)
     end
 
-    test "the dashboard's /stream ends the same way, for a token and for a session", ctx do
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
-      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
-
-      [by_token, by_session] =
-        for credential <- [ctx.secret, ctx.token] do
-          dashboard_stream(credential)
-        end
-
-      # Past several checks it is still open.
-      assert_open_for(by_token, 300)
-
-      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
-      assert {:closed, _rest} = read_to_end(by_token, "")
-      assert_open_for(by_session, 300)
-
-      :ok = Auth.logout(ctx.token)
-      assert {:closed, _rest} = read_to_end(by_session, "")
-    end
-
-    test "the dashboard's /stream is checked when it is due, however long it waits between events", ctx do
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 60_000)
-      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
-
-      socket = dashboard_stream(ctx.token)
-      :ok = Auth.logout(ctx.token)
-      assert {:closed, _rest} = read_to_end(socket, "")
-    end
-
-    test "a session bound to its User-Agent keeps the dashboard's /stream it opened with it", _ctx do
+    test "a session bound to its User-Agent keeps the stream it opened with it", _ctx do
       binding = Application.fetch_env(:malachi, :session_ua_binding)
       Application.put_env(:malachi, :session_ua_binding, true)
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
 
       on_exit(fn ->
-        Application.delete_env(:malachi, :dashboard_update_interval_ms)
-
         case binding do
           {:ok, value} -> Application.put_env(:malachi, :session_ua_binding, value)
           :error -> Application.delete_env(:malachi, :session_ua_binding)
@@ -559,19 +519,12 @@ defmodule Malachi.Console.ApiStreamTest do
       end)
 
       {:ok, token} = SessionManager.create_session("stream_viewer", [], "127.0.0.1", "browser/1")
-      socket = dashboard_stream(token, [{"User-Agent", "browser/1"}])
-      assert_open_for(socket, 500)
+      stream = open(token, [{"User-Agent", "browser/1"}])
+      assert stream.status == 200
+      assert_open_for(stream.socket, 500)
       :ok = Auth.logout(token)
-      assert {:closed, _rest} = read_to_end(socket, "")
-    end
-
-    defp dashboard_stream(token, headers \\ []) do
-      {:ok, socket} = DashboardHelper.connect()
-      on_exit(fn -> :gen_tcp.close(socket) end)
-      auth = [{"Authorization", "Bearer #{token}"} | headers]
-      :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
-      assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
-      socket
+      assert ended?(stream)
+      :gen_tcp.close(stream.socket)
     end
   end
 end

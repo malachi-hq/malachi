@@ -40,7 +40,7 @@ defmodule Malachi.Console.RootTest do
     end)
   end
 
-  defp call(method, path, token \\ nil, opts \\ []), do: AccessHelper.call(:console, method, path, token, opts)
+  defp call(method, path, token \\ nil, opts \\ []), do: AccessHelper.call(method, path, token, opts)
   defp header(response, name), do: AccessHelper.header(response, name)
 
   # The form's token and the cookie that goes with it, as a browser holds them.
@@ -259,17 +259,31 @@ defmodule Malachi.Console.RootTest do
       assert %{status: 200, json: %{"system" => %{}, "topics" => topics}} = call("GET", "/metrics", token)
       assert is_list(topics)
 
+      # a topic just created: one active root range and no segments, there and in its own detail
+      name = "root_topic_#{System.unique_integer([:positive])}"
+      {:ok, _root} = Malachi.BrokerServer.create_topic(Malachi.LogBroker, name, 8)
+      %{json: %{"topics" => topics}} = call("GET", "/metrics", token)
+
+      assert %{"state" => "active", "range_count" => 1, "segment_count" => 0} =
+               Enum.find(topics, &(&1["name"] == name))
+
+      assert %{status: 200, json: %{"name" => ^name, "ranges" => [%{"state" => "active", "segments" => []}]}} =
+               call("GET", "/topic?name=#{name}", token)
+
       scrape = call("GET", "/metrics", token, headers: [{"Accept", "text/plain"}])
       assert scrape.status == 200
       assert header(scrape, "content-type") =~ "text/plain"
-      assert scrape.body =~ "# TYPE malachi_"
+      assert scrape.body =~ "# TYPE malachi_up gauge"
+      assert scrape.body =~ ~s(malachi_topic_ranges{topic="#{name}"} 1)
     end
 
     test "/topic is 404 for a topic that does not exist or is not named, and /rate_limits lists the limits" do
       token = AccessHelper.account!("root_topic", [], :viewer)
       assert %{status: 404} = call("GET", "/topic?name=root_absent", token)
       assert %{status: 404} = call("GET", "/topic", token)
-      assert %{status: 200, json: %{"config" => %{"dashboard_auth" => %{}}}} = call("GET", "/rate_limits", token)
+
+      assert %{status: 200, json: %{"config" => %{"dashboard_auth" => %{}, "dashboard_api" => %{}}}} =
+               call("GET", "/rate_limits", token)
     end
   end
 
@@ -366,9 +380,9 @@ defmodule Malachi.Console.RootTest do
     assert %{status: 400} = call("GET", "/topics/%FF/policy", token)
   end
 
-  test "no route here is a page of the console: the dashboard's own pages fall through to the shell" do
+  test "no route here is a page of the console: those fall through to the application" do
     paths = for {"GET", pattern, _level} <- Root.routes(), do: pattern
-    for page <- [[], ["login"], ["logout"], ["stream"], ["topics"], ["access"]], do: refute(page in paths)
+    for page <- [[], ["login"], ["topics"], ["access"]], do: refute(page in paths)
   end
 
   test "HEAD is answered on the reads and refused on the stream and the records" do

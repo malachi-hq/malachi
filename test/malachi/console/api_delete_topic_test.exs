@@ -79,7 +79,7 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
     topics
   end
 
-  defp post(path, token, body \\ %{}), do: AccessHelper.call(:console, "POST", path, token, body: body)
+  defp post(path, token, body \\ %{}), do: AccessHelper.call("POST", path, token, body: body)
   defp dry_run(ctx), do: post(@path <> "/dry_run", ctx.admin)
   defp delete(ctx, expected), do: post(@path, ctx.admin, %{"expected" => expected})
 
@@ -214,7 +214,7 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
 
       try do
         # longer than the read of the store waits
-        response = AccessHelper.call(:console, "POST", @path <> "/dry_run", ctx.admin, body: %{}, timeout: 15_000)
+        response = AccessHelper.call("POST", @path <> "/dry_run", ctx.admin, body: %{}, timeout: 15_000)
         assert %{status: 200, json: %{"plan" => %{"acls_kept" => nil}}} = response
       after
         :sys.resume(store)

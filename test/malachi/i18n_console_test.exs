@@ -33,7 +33,7 @@ defmodule Malachi.I18n.ConsoleTest do
   # An address of the interface is answered with the page, so a route of the API at the same address would hide it.
   test "no screen's address is a route of the API" do
     screens = "assets/src/paths.json" |> File.read!() |> JSON.decode!() |> Map.values()
-    routes = for {"GET", pattern, _level} <- Access.routes(), pattern not in [[], ["login"]], do: pattern
+    routes = for {"GET", pattern, _level} <- Access.routes(), do: pattern
     assert ["topics", :param, "policy"] in routes
 
     for screen <- screens, route <- routes do

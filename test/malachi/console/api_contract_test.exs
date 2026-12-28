@@ -18,16 +18,12 @@ defmodule Malachi.Console.ApiContractTest do
   alias Malachi.Test.ApiContract
   alias Malachi.Test.SamplerHelper
 
-  # Served beside the API and not part of it, or gone with the old page: no client is written against them.
-  @not_an_api [{"GET", ["login"]}, {"GET", ["logout"]}]
-
   defp schemas, do: ApiContract.document()["components"]["schemas"]
 
   describe "the document" do
     test "lists the API's routes and the login's, each with the role it takes, and no other" do
       served =
         for {method, path, level} <- Access.routes(),
-            {method, path} not in @not_an_api,
             match?(["api", "v1" | _rest], path) or path in [["login"], ["token"], ["logout"], ["csrf"]],
             do: {method, Enum.map(path, &if(&1 == :param, do: "{}", else: &1)), Atom.to_string(level)}
 
@@ -122,7 +118,7 @@ defmodule Malachi.Console.ApiContractTest do
           not String.contains?(path, "{cursor}") do
         target = Regex.replace(~r/{(\w+)}/, path, fn _all, name -> params[name] end)
         query = if String.contains?(path, "{group}"), do: "?topic=#{params["topic"]}", else: ""
-        {path, AccessHelper.call(:console, "GET", target <> query, token, timeout: 10_000).status}
+        {path, AccessHelper.call("GET", target <> query, token, timeout: 10_000).status}
       end
     end
 
@@ -152,7 +148,7 @@ defmodule Malachi.Console.ApiContractTest do
       Application.put_env(:malachi, :console_fanout, nodes: [node(), :"gone@127.0.0.1"])
       on_exit(fn -> Application.delete_env(:malachi, :console_fanout) end)
 
-      answer = AccessHelper.call(:console, "GET", "/api/v1/sessions", ctx.token)
+      answer = AccessHelper.call("GET", "/api/v1/sessions", ctx.token)
       assert answer.json["unanswered_nodes"] == ["gone@127.0.0.1"]
       assert answer.json["complete"] == false
 

@@ -197,7 +197,8 @@ defmodule Malachi.Console.Static do
   answer that is not a file goes through here, so they share one content type and one cache rule, and
   each body is a literal in its own clause: nothing from the request can reach a response body.
   """
-  @spec plain(Plug.Conn.t(), :bad_request | :not_found | :method_not_allowed | :not_built) :: Plug.Conn.t()
+  @spec plain(Plug.Conn.t(), :bad_request | :not_found | :method_not_allowed | :not_built | :switched_off) ::
+          Plug.Conn.t()
   def plain(conn, :bad_request), do: conn |> plain_headers() |> send_resp(400, "Bad request\n") |> halt()
   def plain(conn, :not_found), do: conn |> plain_headers() |> send_resp(404, "Not found\n") |> halt()
 
@@ -206,6 +207,9 @@ defmodule Malachi.Console.Static do
 
   def plain(conn, :not_built),
     do: conn |> plain_headers() |> send_resp(503, "The console was not built into this release.\n") |> halt()
+
+  def plain(conn, :switched_off),
+    do: conn |> plain_headers() |> send_resp(404, "The console is switched off on this node.\n") |> halt()
 
   defp plain_headers(conn) do
     conn

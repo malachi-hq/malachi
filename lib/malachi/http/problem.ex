@@ -1,15 +1,14 @@
 defmodule Malachi.HTTP.Problem do
   @moduledoc """
-  The one error shape of every HTTP surface, the legacy dashboard (`Malachi.Dashboard`) and the console
-  (`Malachi.Console.Router`): an RFC 9457 `application/problem+json` body whose `type` is a **translation
+  The one error shape of the HTTP endpoint (`Malachi.Console.Router`): an RFC 9457 `application/problem+json` body whose `type` is a **translation
   key** and whose data travel in extension members, as section 10.3 of
   `docs/design/operator-interfaces.md` sets. The body carries no `title` or `detail`: `Malachi.I18n.locale/0`
   is node global, so a phrase translated here would come out in the node's language rather than the
   operator's, and the client translates the key itself.
 
   `from_error/1` is the single map from an error a handler meets to its status, key and members, so two
-  endpoints meeting the same error answer it the same way. `build/2` and `for_error/1` are pure and
-  return the status, the headers and the encoded body, which each endpoint frames with its own transport.
+  routes meeting the same error answer it the same way. `build/2` and `for_error/1` are pure and
+  return the status, the headers and the encoded body, which `Malachi.Console.Response` sends.
 
   ## Example
 

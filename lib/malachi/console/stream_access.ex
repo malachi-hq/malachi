@@ -2,9 +2,8 @@ defmodule Malachi.Console.StreamAccess do
   @moduledoc """
   Keeps a Server-Sent Events stream honest about who opened it. A stream is admitted once, like any other
   request, and then stays open for as long as the client does, so a session or an API token revoked or
-  expired in the meantime, or a user who lost the role, would go on reading through it. Both streams
-  (`GET /stream` on the dashboard and `GET /api/v1/stream` on the console) therefore ask this module before
-  they write: at most every 10 seconds it checks the credential and the role again
+  expired in the meantime, or a user who lost the role, would go on reading through it. `GET /api/v1/stream` therefore asks this module before
+  it writes: at most every 10 seconds it checks the credential and the role again
   (`Malachi.Console.Access.recheck/3`), and the stream ends when they no longer admit it. The client's
   reconnection is then refused, counted and audited as a request.
 

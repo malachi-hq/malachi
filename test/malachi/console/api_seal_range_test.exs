@@ -55,7 +55,7 @@ defmodule Malachi.Console.ApiSealRangeTest do
     %{server_id: server_id, follower: follower, admin: AccessHelper.account!("seal_admin", [], :admin)}
   end
 
-  defp post(path, token, body), do: AccessHelper.call(:console, "POST", path, token, body: body)
+  defp post(path, token, body), do: AccessHelper.call("POST", path, token, body: body)
   defp dry_run(token, body), do: post(@path <> "/dry_run", token, body)
 
   defp segment(ctx) do

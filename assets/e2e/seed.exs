@@ -1,7 +1,8 @@
 # What the browser suite finds on the node: topics, a split range, groups part of the way through and one account of
-# each console role. Run inside the node, with the accounts' password in the environment:
+# each console role. It runs inside the node, which was started with the accounts' password in its environment
+# (`docker run -e E2E_PASS`):
 #
-#   docker exec -e E2E_PASS malachi bin/malachi rpc "$(cat assets/e2e/seed.exs)"
+#   docker exec malachi bin/malachi rpc "$(cat assets/e2e/seed.exs)"
 alias Malachi.Auth
 alias Malachi.BrokerServer
 alias Malachi.Consumer.GroupCoordinator

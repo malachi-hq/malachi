@@ -129,10 +129,6 @@ defmodule Malachi.I18n do
       "pt_BR" => "✅ Sistema de métricas iniciado",
       "en_US" => "✅ Metrics system started"
     },
-    dashboard_started: %{
-      "pt_BR" => "🌐 Malachi Dashboard rodando em http://localhost:%{port}",
-      "en_US" => "🌐 Malachi Dashboard running at http://localhost:%{port}"
-    },
     console_started: %{
       "pt_BR" => "Console do Malachi servindo em http://localhost:%{port}",
       "en_US" => "Malachi console serving at http://localhost:%{port}"
@@ -151,38 +147,38 @@ defmodule Malachi.I18n do
     },
     console_listen_failed: %{
       "pt_BR" =>
-        "Console não abriu a porta %{port} (%{reason}). O broker segue sem console; libere a porta ou " <>
-          "defina MALACHI_CONSOLE_PORT e reinicie",
+        "O endpoint HTTP não abriu a porta %{port} (%{reason}). Sem ele o nó não tem /health, /ready nem " <>
+          "/metrics, então o boot para aqui; libere a porta ou defina MALACHI_DASHBOARD_PORT e reinicie",
       "en_US" =>
-        "Console could not listen on port %{port} (%{reason}). The broker carries on without a console; " <>
-          "free the port or set MALACHI_CONSOLE_PORT and restart"
+        "The HTTP endpoint could not listen on port %{port} (%{reason}). Without it the node has no /health, " <>
+          "/ready or /metrics, so the boot stops here; free the port or set MALACHI_DASHBOARD_PORT and restart"
     },
     dashboard_cookie_plain: %{
       "pt_BR" =>
-        "Cookie de sessão do dashboard sem Secure. O listener serve HTTP puro; defina " <>
+        "Cookie de sessão do console sem Secure. O listener serve HTTP puro; defina " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true se um proxy terminar TLS na frente dele",
       "en_US" =>
-        "Dashboard session cookie is not marked Secure. This listener serves plain HTTP; set " <>
+        "Console session cookie is not marked Secure. This listener serves plain HTTP; set " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true when a TLS-terminating proxy sits in front of it"
     },
     dashboard_cookie_secure: %{
       "pt_BR" =>
-        "Cookie de sessão do dashboard marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
+        "Cookie de sessão do console marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
           "frente: alcançado direto por HTTP, o navegador descarta os cookies e todo login é recusado como " <>
           "se a página tivesse expirado",
       "en_US" =>
-        "Dashboard session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
+        "Console session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
           "reached directly over HTTP, the browser drops the cookies and every login is refused as if the " <>
           "page had expired"
     },
     dashboard_cookie_secure_over_plain: %{
       "pt_BR" =>
         "Cookie Secure emitido, mas a requisição chegou com X-Forwarded-Proto: %{proto}. Se o navegador " <>
-          "alcança o dashboard por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
+          "alcança o console por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
           "página tivesse expirado",
       "en_US" =>
         "Issued a Secure cookie, but the request arrived with X-Forwarded-Proto: %{proto}. If the browser " <>
-          "reaches the dashboard over plain HTTP it drops the cookies and every login is refused as if the " <>
+          "reaches the console over plain HTTP it drops the cookies and every login is refused as if the " <>
           "page had expired"
     },
     dashboard_cookie_plain_over_https: %{
@@ -195,11 +191,11 @@ defmodule Malachi.I18n do
     },
     dashboard_csp_weak_override: %{
       "pt_BR" =>
-        "MALACHI_DASHBOARD_CSP permite código inline ou eval (%{csp}). Isso reabre o dashboard a script " <>
+        "MALACHI_DASHBOARD_CSP permite código inline ou eval (%{csp}). Isso abre o console a script " <>
           "injetado; remova 'unsafe-inline', 'unsafe-eval' e 'unsafe-hashes' ou deixe a variável sem valor " <>
           "para usar a política padrão",
       "en_US" =>
-        "MALACHI_DASHBOARD_CSP allows inline code or eval (%{csp}). That reopens the dashboard to injected " <>
+        "MALACHI_DASHBOARD_CSP allows inline code or eval (%{csp}). That opens the console to injected " <>
           "script; drop 'unsafe-inline', 'unsafe-eval' and 'unsafe-hashes', or leave the variable unset for the " <>
           "default policy"
     },

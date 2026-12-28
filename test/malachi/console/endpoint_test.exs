@@ -21,7 +21,10 @@ defmodule Malachi.Console.EndpointTest do
     :dashboard_recv_timeout_ms,
     :console_num_acceptors,
     :console_max_connections,
-    :console_static_dir
+    :console_static_dir,
+    :console_enabled,
+    :dashboard_secure_cookie,
+    :dashboard_csp
   ]
 
   setup do
@@ -374,7 +377,10 @@ defmodule Malachi.Console.EndpointTest do
       assert opts[:thousand_island_options][:read_timeout] == 2_468
       assert opts[:thousand_island_options][:handler_module] == HeaderDeadline
       assert opts[:http_2_options] == [enabled: false]
-      assert {Malachi.Console.Router, %{manifest: {Assets, _ref} = key, max_header_bytes: 1_400}} = opts[:plug]
+
+      assert {Malachi.Console.Router, %{manifest: {Assets, _ref} = key, max_header_bytes: 1_400, console: true}} =
+               opts[:plug]
+
       assert Assets.published(key) == :absent
       assert opts[:scheme] == :http
       assert opts[:startup_log] == false
@@ -416,30 +422,58 @@ defmodule Malachi.Console.EndpointTest do
       assert log =~ "console serving at http://localhost:#{port}"
     end
 
-    test "a port that cannot be opened is :ignore, logged, and its supervisor carries on", %{dir: dir} do
+    test "a port that cannot be opened is logged and fails the start, which stops the boot", %{dir: dir} do
       {:ok, taken} = :gen_tcp.listen(0, [])
       {:ok, port} = :inet.port(taken)
       on_exit(fn -> :gen_tcp.close(taken) end)
       name = :"console_#{System.unique_integer([:positive])}"
 
-      # Under a supervisor, as in the application: the failed listener's exit reaches a process that
-      # traps exits, and the child is recorded as ignored instead of failing the supervisor's start.
       log =
         capture_log(fn ->
-          assert {:ok, :undefined} = start_supervised({Endpoint, {port, name: name, static_dir: dir}})
+          assert {:error, reason} = start_supervised({Endpoint, {port, name: name, static_dir: dir}})
+          assert inspect(reason) =~ "eaddrinuse"
         end)
 
-      assert log =~ "Console could not listen on port #{port}"
-      assert log =~ "eaddrinuse"
+      assert log =~ "could not listen on port #{port}"
+      assert log =~ "MALACHI_DASHBOARD_PORT"
       assert Endpoint.port(name) == nil
+    end
 
-      # The supervisor is still there and still starts children.
-      assert {:ok, _} = start_supervised({Agent, fn -> :ok end})
+    test "says at start what the cookie policy is and whether the content policy lets injected code run", %{dir: dir} do
+      start_log = fn -> capture_log(fn -> start!(dir) end) end
+
+      Application.put_env(:malachi, :dashboard_secure_cookie, false)
+      Application.delete_env(:malachi, :dashboard_csp)
+      log = start_log.()
+      assert log =~ "cookie is not marked Secure"
+      refute log =~ "MALACHI_DASHBOARD_CSP"
+
+      Application.put_env(:malachi, :dashboard_secure_cookie, true)
+      Application.put_env(:malachi, :dashboard_csp, "script-src 'self' 'unsafe-inline'")
+      log = start_log.()
+      assert log =~ "cookie is marked Secure"
+      assert log =~ "MALACHI_DASHBOARD_CSP allows inline code or eval (script-src 'self' 'unsafe-inline')"
+
+      for strict <- ["", "default-src 'none'"] do
+        Application.put_env(:malachi, :dashboard_csp, strict)
+        refute start_log.() =~ "MALACHI_DASHBOARD_CSP", strict
+      end
+    end
+
+    test "without the console it still starts, for the probes, and says nothing of a bundle it does not serve" do
+      Application.put_env(:malachi, :console_enabled, false)
+      log = capture_log(fn -> send(self(), {:port, start!("/nonexistent/bundle")}) end)
+      assert_received {:port, port}
+
+      refute log =~ "bundle"
+      assert %{status: 200} = HttpClient.get(port, "/health")
+      assert %{status: 404, body: "The console is switched off" <> _rest} = HttpClient.get(port, "/")
+      assert %{status: 404} = HttpClient.get(port, "/api/v1/me")
     end
 
     test "the application runs one endpoint on its own ephemeral port" do
       assert is_integer(Endpoint.port()) and Endpoint.port() > 0
-      refute Endpoint.port() == Malachi.Dashboard.port()
+      assert Application.get_env(:malachi, :dashboard_port) == 0
       assert %{status: 503} = HttpClient.get(Endpoint.port(), "/")
     end
 
@@ -459,13 +493,11 @@ defmodule Malachi.Console.EndpointTest do
       assert %{status: 404} = HttpClient.get(port, "/favicon.ico")
     end
 
-    test "the console switch decides whether there is a child at all" do
-      assert Malachi.Application.console_children(true, 4042) == [
+    test "the application starts it on every node, after the registry its deadlines live in" do
+      assert Malachi.Application.http_children(4041) == [
                {Registry, keys: :unique, name: HeaderDeadline.registry()},
-               {Endpoint, 4042}
+               {Endpoint, 4041}
              ]
-
-      assert Malachi.Application.console_children(false, 4042) == []
     end
 
     test "what answers the console's reads runs whether or not this node serves the console" do
@@ -492,9 +524,9 @@ defmodule Malachi.Console.EndpointTest do
     end
 
     test "child specs are distinct per name" do
-      assert Endpoint.child_spec(4042).id == {Endpoint, Endpoint}
+      assert Endpoint.child_spec(4041).id == {Endpoint, Endpoint}
       assert Endpoint.child_spec({0, name: :other}).id == {Endpoint, :other}
-      assert Endpoint.child_spec(4042).type == :supervisor
+      assert Endpoint.child_spec(4041).type == :supervisor
     end
   end
 

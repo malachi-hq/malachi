@@ -33,7 +33,7 @@ defmodule Malachi.Console.ApiGroupsTest do
     %{topic: topic, token: AccessHelper.account!("groups_viewer", [], :viewer)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   test "a group with a member is listed with its coordinator and generation", %{topic: topic, token: token} do
     assert %{status: 200, json: body} = get("/api/v1/groups?topic=#{topic}", token)

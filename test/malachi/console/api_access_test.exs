@@ -17,7 +17,7 @@ defmodule Malachi.Console.ApiAccessTest do
     %{token: AccessHelper.account!("sessions_admin", [], :admin)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   test "an admin sees each active session named by its digest, never by its token", %{token: token} do
     assert %{status: 200, json: body, body: raw} = get("/api/v1/sessions?page_size=1000", token)

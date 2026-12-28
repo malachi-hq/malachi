@@ -20,22 +20,9 @@ defmodule Malachi.Console.Root do
   alias Malachi.Console.Response
   alias Malachi.Console.Users
 
-  # Served by `Malachi.Dashboard` alone: its pages, their assets, and the two the console replaces.
-  @dashboard_only [
-    {"GET", []},
-    {"GET", ["login"]},
-    {"GET", ["logout"]},
-    {"GET", ["stream"]},
-    {"GET", ["logo.svg"]},
-    {"GET", ["app.css"]},
-    {"GET", ["app.js"]},
-    {"GET", ["login.js"]}
-  ]
-
   @routes for {method, pattern, level} <- Access.routes(),
               pattern != :any,
               not match?(["api", "v1" | _rest], pattern),
-              {method, pattern} not in @dashboard_only,
               do: {method, pattern, level}
 
   @doc "Every route served here, as `Malachi.Console.Access.routes/0` lists it."

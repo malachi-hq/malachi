@@ -50,7 +50,7 @@ make docker-regression-test
 |---|------|--------|
 | 1 | Dashboard HTTP endpoint | `GET /` returns 200 |
 | 2 | Metrics endpoint returns JSON | `GET /metrics` contains `topics` |
-| 3 | SSE stream endpoint | `GET /stream` streams |
+| 3 | SSE stream endpoint | `GET /api/v1/stream` streams |
 | 3.5 | Static assets shipped in the image | `scripts/docker-static-assets-check.sh` (see below) |
 | 4 | TCP server listening | port 4040 open |
 | 5 | Container process health | `bin/malachi pid` |

@@ -175,14 +175,10 @@ defmodule Malachi.Application do
         [
           # The consumer-group coordinator is wired inside `log_children/0`: node-wide when non-sharded,
           # or one per led vnode (on the leader) when the control plane is sharded.
-          {Malachi.TCPAcceptorPool, port},
-          {Malachi.Dashboard, dashboard_port}
+          {Malachi.TCPAcceptorPool, port}
         ] ++
         console_read_children() ++
-        console_children(
-          Application.get_env(:malachi, :console_enabled, true),
-          Application.get_env(:malachi, :console_port, 4042)
-        )
+        http_children(dashboard_port)
 
     opts = [strategy: :one_for_one, name: Malachi.Supervisor]
     Supervisor.start_link(children, opts)
@@ -211,20 +207,18 @@ defmodule Malachi.Application do
   end
 
   @doc """
-  The console endpoint on `port`, with the registry its header deadlines live in
-  (`Malachi.Console.HeaderDeadline`), or nothing when the console is switched off. It is the last child,
-  so it never delays one the broker needs, and a port it cannot open makes it `:ignore` rather than
-  failing the boot (see `Malachi.Console.Endpoint`).
+  The HTTP endpoint on `port` (`Malachi.Console.Endpoint`), with the registry its header deadlines live in
+  (`Malachi.Console.HeaderDeadline`). Started on every node, since the probes and the metrics are served there
+  whatever `MALACHI_CONSOLE_ENABLED` says. They are the last children, so a node answers its probes only once
+  everything they ask about is running.
   """
-  @spec console_children(boolean(), :inet.port_number()) :: [Supervisor.child_spec() | {module(), term()}]
-  def console_children(true, port) do
+  @spec http_children(:inet.port_number()) :: [Supervisor.child_spec() | {module(), term()}]
+  def http_children(port) do
     [
       {Registry, keys: :unique, name: HeaderDeadline.registry()},
       {Endpoint, port}
     ]
   end
-
-  def console_children(false, _port), do: []
 
   # libcluster node discovery (connectivity-only): starts a Cluster.Supervisor only when a strategy is
   # configured (MALACHI_CLUSTER_STRATEGY). Absent => [] (single-node default, no Erlang distribution

@@ -16,7 +16,12 @@ defmodule Malachi.Console.RouterTest do
   setup do
     dir = ConsoleFixture.bundle!()
     manifest = Assets.build(dir)
-    %{dir: dir, manifest: manifest, opts: Router.init(%{manifest: Assets.publish(manifest), max_header_bytes: 32_768})}
+
+    %{
+      dir: dir,
+      manifest: manifest,
+      opts: Router.init(%{manifest: Assets.publish(manifest), max_header_bytes: 32_768, console: true})
+    }
   end
 
   defp call(opts, path, headers \\ []), do: request(opts, "GET", path, headers)
@@ -236,7 +241,7 @@ defmodule Malachi.Console.RouterTest do
       link = TmpDir.path("console_root_link")
       File.ln_s!(ctx.dir, link)
       on_exit(fn -> File.rm(link) end)
-      opts = Router.init(%{manifest: Assets.publish(Assets.build(link)), max_header_bytes: 32_768})
+      opts = Router.init(%{manifest: Assets.publish(Assets.build(link)), max_header_bytes: 32_768, console: true})
 
       assert call(opts, @script).status == 200
       assert call(opts, "/").status == 200
@@ -311,7 +316,7 @@ defmodule Malachi.Console.RouterTest do
       opts =
         capture_log(fn -> send(self(), Assets.build(ConsoleFixture.headless_bundle!())) end)
         |> then(fn _ -> receive do: (manifest -> manifest) end)
-        |> then(&Router.init(%{manifest: Assets.publish(&1), max_header_bytes: 32_768}))
+        |> then(&Router.init(%{manifest: Assets.publish(&1), max_header_bytes: 32_768, console: true}))
 
       for path <- ["/", "/assets/app.js", "/index.html"] do
         conn = call(opts, path)
@@ -321,7 +326,42 @@ defmodule Malachi.Console.RouterTest do
       end
     end
 
-    test "headers past the byte budget are 431 with the dashboard's problem body", ctx do
+    test "without the console its application, its API and the browser login are gone, and nothing else is", ctx do
+      opts = %{ctx.opts | console: false}
+
+      for path <- ["/", "/topics", "/login", @script] do
+        conn = call(opts, path)
+        assert conn.status == 404, path
+        assert conn.resp_body =~ "switched off"
+        assert get_resp_header(conn, "cache-control") == ["no-store"]
+      end
+
+      for {method, path} <- [
+            {"GET", "/csrf"},
+            {"POST", "/login"},
+            {"GET", "/api/v1/me"},
+            {"GET", "/api/v1/topics"},
+            {"POST", "/api/v1/policies/p/define"}
+          ] do
+        conn = request(opts, method, path)
+        assert conn.status == 404, path
+        assert Jason.decode!(conn.resp_body) == %{"type" => "errors.http.not_found", "status" => 404}
+        assert get_resp_header(conn, "x-frame-options") == ["DENY"]
+      end
+
+      # a session opened by the scripts' login can still be ended, and what an operator scrapes is still there
+      for {method, path, status} <- [
+            {"GET", "/health", 200},
+            {"GET", "/metrics", 401},
+            {"GET", "/users", 401},
+            {"POST", "/token", 415},
+            {"POST", "/logout", 415},
+            {"OPTIONS", "/metrics", 204}
+          ],
+          do: assert(request(opts, method, path).status == status, path)
+    end
+
+    test "headers past the byte budget are 431 with a problem body", ctx do
       opts = %{ctx.opts | max_header_bytes: 100}
 
       assert call(opts, "/", [{"x-a", String.duplicate("a", 90)}]).status == 200

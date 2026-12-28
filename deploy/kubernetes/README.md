@@ -75,6 +75,10 @@ Segment replicas should span distinct failure domains (zones). Two pieces make t
    `malachi-distribution` NetworkPolicy lets only the Malachi pods reach those two ports; it takes effect only
    with a CNI that enforces NetworkPolicy.
 
+   The same policy keeps the HTTP port (4041) to named clients, because it carries the operator console and an API
+   that changes the cluster: the `monitoring` namespace, and pods labelled `malachi-console-client: "true"`. Put
+   the namespace of your own Prometheus there, and that of your ingress controller if it serves the console.
+
 4. Apply:
 
    ```sh
@@ -89,8 +93,10 @@ Segment replicas should span distinct failure domains (zones). Two pieces make t
 kubectl get pods -l app=malachi
 
 # the cluster's metrics, including the failure-domain gauge
-kubectl port-forward svc/malachi 4041:4041
+kubectl port-forward svc/malachi-console 4041:4041
 curl -H 'Accept: text/plain' -u app:<app-pass> localhost:4041/metrics | grep malachi_domain_violations
+
+# the console: http://localhost:4041, on the pod the port-forward picked
 
 # drive the log protocol from the reference client against the client Service
 kubectl port-forward svc/malachi 4040:4040

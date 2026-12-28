@@ -16,7 +16,7 @@ RUN mix deps.get
 
 COPY config config
 COPY lib lib
-# Malachi.Dashboard.Assets embeds priv/static/dashboard when it compiles, so the files must be here first.
+# No console here: the drills and the benchmarks never open it, and a node without the bundle answers 503 in its place.
 # Only priv/static, as in the release Dockerfile: a checkout's priv also holds gitignored keys and PLTs.
 COPY priv/static priv/static
 RUN mix compile

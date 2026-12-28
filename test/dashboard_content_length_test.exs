@@ -1,15 +1,13 @@
 defmodule Malachi.DashboardContentLengthTest do
   use ExUnit.Case, async: false
 
-  alias Malachi.Dashboard.Assets
   alias Malachi.Test.DashboardHelper
 
-  # Every response is read by its framing (DashboardHelper.recv_framed/2): exactly Content-Length bytes of
-  # body, and then nothing but the server closing the socket. A byte after the declared body is harmless
-  # while the socket closes after each response, and becomes the first byte of the next response the moment
-  # a connection is reused, so each route that answers with a body has its own row here. Two responses are
-  # framed otherwise and have tests of their own: the SSE stream, framed by its events, and the preflight
-  # 204, which has no body and must not declare a Content-Length.
+  # Every response is read by its framing (DashboardHelper.recv_framed/2), on a connection the request asks to
+  # be closed after it: exactly Content-Length bytes of body, and then nothing. A byte after the declared body
+  # would be read as the start of the next response on a connection kept alive, so each route that answers with
+  # a body has its own row here. Two responses are framed otherwise and have tests of their own: the event
+  # stream, in chunks, and the preflight 204, which has no body and must not declare a Content-Length.
 
   @admin "content_length_admin"
   @password "content_length_pass_123"
@@ -36,53 +34,34 @@ defmodule Malachi.DashboardContentLengthTest do
   end
 
   @json %{"content-type" => "application/json"}
-  @json_no_cache Map.put(@json, "cache-control", "no-cache")
-  @problem %{"content-type" => "application/problem+json"}
+  @json_no_store Map.put(@json, "cache-control", "no-store")
+  @problem %{"content-type" => "application/problem+json", "cache-control" => "no-store"}
   @problem_401 Map.put(@problem, "www-authenticate", ~s(Bearer realm="Malachi"))
-  @html %{"content-type" => "text/html; charset=utf-8", "cache-control" => "no-store, no-cache, must-revalidate"}
-  @to_login %{"location" => "/login", "cache-control" => "no-store"}
-  @asset_js %{
-    "content-type" => "text/javascript; charset=utf-8",
-    "cache-control" => "public, max-age=31536000, immutable"
-  }
-  @asset_css Map.put(@asset_js, "content-type", "text/css; charset=utf-8")
 
   # {label, method, path, credentials, extra request headers, request body, expected status, expected
-  # response headers}. The label names the sender under test, so a failure points at the function to look
-  # at. The expected headers are the ones each sender sets itself, which moved from a heredoc into a list
-  # when the framing moved into one helper: a header value is matched exactly, {:wraps, prefix, suffix}
-  # matches its start and end around a value that changes per request (the session token), and :integer
-  # asks for a non-negative integer. The cookies expect the Secure policy off, which setup pins.
+  # response headers}. A header value is matched exactly, {:wraps, prefix, suffix} matches its start and end
+  # around a value that changes per request (the session token), and :integer asks for a non-negative integer.
+  # The cookies expect the Secure policy off, which setup pins.
   @framed [
-    {"serve_login_page", :GET, "/login", :none, %{}, nil, 200, @html},
-    {"send_login_success, browser", :POST, "/login", :login_form, %{}, :valid_login, 200,
-     Map.put(@json, "set-cookie", {:wraps, "malachi_token=", "; HttpOnly; Path=/; SameSite=Strict"})},
-    {"send_login_success, token", :POST, "/token", :none, %{}, :valid_login, 200, @json},
-    {"send_problem, wrong password", :POST, "/login", :login_form, %{}, :wrong_login, 401, @problem_401},
-    {"send_problem, no login token", :POST, "/login", :none, %{}, :valid_login, 403, @problem},
-    {"send_problem, form-encoded login", :POST, "/token", :none, %{"Content-Type" => "text/plain"}, :valid_login, 415,
-     @problem},
-    {"send_problem, invalid token", :GET, "/metrics", :bogus_bearer, %{}, nil, 401, @problem_401},
-    {"send_problem, no credentials", :GET, "/metrics", :none, %{}, nil, 401, @problem_401},
-    {"serve_html", :GET, "/", :cookie, %{}, nil, 200, @html},
-    {"serve_json", :GET, "/metrics", :cookie, %{}, nil, 200, @json_no_cache},
-    {"serve_prometheus", :GET, "/metrics", :cookie, %{"Accept" => "text/plain"}, nil, 200,
-     %{"content-type" => Malachi.Metrics.Prometheus.content_type(), "cache-control" => "no-cache"}},
-    {"serve_status, liveness", :GET, "/health", :none, %{}, nil, 200, Map.put(@json, "cache-control", "no-store")},
-    {"serve_status, readiness", :GET, "/ready", :none, %{}, nil, 200, Map.put(@json, "cache-control", "no-store")},
-    {"serve_rate_limits", :GET, "/rate_limits", :cookie, %{}, nil, 200, @json_no_cache},
-    {"send_json", :GET, "/users", :cookie, %{}, nil, 200, @json},
-    {"serve_404", :GET, "/no-such-route", :cookie, %{}, nil, 404, @problem},
-    # The senders below were already framed correctly; they stay here so none of them regresses.
-    {"redirect to login", :GET, "/", :none, %{}, nil, 302, @to_login},
-    {"cookie clearing redirect", :GET, "/logout", :none, %{}, nil, 302,
-     Map.put(@to_login, "set-cookie", "malachi_token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0")},
-    {"serve_logo", :GET, "/logo.svg", :none, %{}, nil, 200,
-     %{"content-type" => "image/svg+xml; charset=utf-8", "cache-control" => "public, max-age=86400"}},
-    {"serve_asset, stylesheet", :GET, Assets.versioned_path("/app.css"), :none, %{}, nil, 200, @asset_css},
-    {"serve_asset, dashboard script", :GET, Assets.versioned_path("/app.js"), :none, %{}, nil, 200, @asset_js},
-    {"serve_asset, login script", :GET, Assets.versioned_path("/login.js"), :none, %{}, nil, 200, @asset_js},
-    {"serve_asset, unversioned", :GET, "/app.js", :none, %{}, nil, 200, Map.put(@asset_js, "cache-control", "no-store")}
+    {"login token", :GET, "/csrf", :none, %{}, nil, 200, @json_no_store},
+    {"browser login", :POST, "/login", :login_form, %{}, :valid_login, 200,
+     Map.put(@json_no_store, "set-cookie", {:wraps, "malachi_token=", "; HttpOnly; Path=/; SameSite=Strict"})},
+    {"script login", :POST, "/token", :none, %{}, :valid_login, 200, @json_no_store},
+    {"wrong password", :POST, "/login", :login_form, %{}, :wrong_login, 401, @problem_401},
+    {"no login token", :POST, "/login", :none, %{}, :valid_login, 403, @problem},
+    {"login not sent as JSON", :POST, "/token", :none, %{"Content-Type" => "text/plain"}, :valid_login, 415, @problem},
+    {"invalid token", :GET, "/metrics", :bogus_bearer, %{}, nil, 401, @problem_401},
+    {"no credentials", :GET, "/metrics", :none, %{}, nil, 401, @problem_401},
+    {"metrics", :GET, "/metrics", :cookie, %{}, nil, 200, @json_no_store},
+    {"exposition", :GET, "/metrics", :cookie, %{"Accept" => "text/plain"}, nil, 200,
+     %{"content-type" => Malachi.Metrics.Prometheus.content_type(), "cache-control" => "no-store"}},
+    {"liveness", :GET, "/health", :none, %{}, nil, 200, @json_no_store},
+    {"readiness", :GET, "/ready", :none, %{}, nil, 200, @json_no_store},
+    {"rate limits", :GET, "/rate_limits", :cookie, %{}, nil, 200, @json_no_store},
+    {"users", :GET, "/users", :cookie, %{}, nil, 200, @json_no_store},
+    {"unknown API path", :GET, "/api/v1/no-such-route", :cookie, %{}, nil, 404, @problem},
+    {"no bundle", :GET, "/", :none, %{}, nil, 503,
+     %{"content-type" => "text/plain; charset=utf-8", "cache-control" => "no-store"}}
   ]
 
   for {label, method, path, credentials, headers, body, status, expected_headers} <- @framed do
@@ -102,9 +81,9 @@ defmodule Malachi.DashboardContentLengthTest do
     end
   end
 
-  test "GET /stream declares no Content-Length, since the stream is framed by its events", %{token: token} do
+  test "the event stream declares no Content-Length, since it is sent in chunks", %{token: token} do
     {:ok, socket} = DashboardHelper.connect()
-    :ok = DashboardHelper.send_request(socket, :GET, "/stream", headers: %{"Cookie" => "malachi_token=#{token}"})
+    :ok = DashboardHelper.send_request(socket, :GET, "/api/v1/stream", headers: %{"Cookie" => "malachi_token=#{token}"})
     {:ok, response} = DashboardHelper.recv_framed(socket)
     :gen_tcp.close(socket)
 
@@ -141,7 +120,7 @@ defmodule Malachi.DashboardContentLengthTest do
     assert_headers(rate_limited, Map.put(@problem, "retry-after", :integer))
   end
 
-  # :login_form loads the login page first, as a browser does, and sends its token in the body and its cookie
+  # :login_form asks for the form's token first, as a browser does, and sends it in the body and its cookie
   # back, which is what POST /login asks of a browser (Malachi.HTTP.LoginGuard).
   defp request(method, path, :login_form, headers, body, _token) do
     form = DashboardHelper.login_form()

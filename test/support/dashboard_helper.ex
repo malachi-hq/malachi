@@ -1,19 +1,21 @@
 defmodule Malachi.Test.DashboardHelper do
   @moduledoc """
-  HTTP helper utilities for dashboard tests.
+  HTTP helper utilities for the tests of the node's HTTP endpoint (`Malachi.Console.Endpoint`).
 
-  Provides convenience functions for creating HTTP connections to the dashboard
+  Provides convenience functions for creating HTTP connections to it
   with cookie-based authentication, following the same pattern as `TCPHelper`
   for the MQ wire protocol.
   """
 
+  alias Malachi.Console.Endpoint
+
   @doc """
-  Connects to the Malachi dashboard HTTP server.
+  Connects to the HTTP endpoint.
 
   ## Options
 
   - `:timeout` - Connection timeout in ms (default: 1000)
-  - `:port` - Dashboard port (default: the one the application's dashboard bound, `Malachi.Dashboard.port/0`)
+  - `:port` - its port (default: the one the application's endpoint bound, `Malachi.Console.Endpoint.port/0`)
 
   ## Examples
 
@@ -22,13 +24,13 @@ defmodule Malachi.Test.DashboardHelper do
   """
   def connect(opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 1000)
-    port = Keyword.get_lazy(opts, :port, &Malachi.Dashboard.port/0)
+    port = Keyword.get_lazy(opts, :port, &Endpoint.port/0)
 
     :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], timeout)
   end
 
   @doc """
-  Sends an HTTP request and returns the response.
+  Sends an HTTP request, asking for the connection to be closed after it, and returns the response.
 
   ## Options
 
@@ -56,7 +58,7 @@ defmodule Malachi.Test.DashboardHelper do
     body = Keyword.get(opts, :body, nil)
 
     headers =
-      Map.merge(%{"Host" => "localhost"}, extra_headers)
+      Map.merge(%{"Host" => "localhost", "Connection" => "close"}, extra_headers)
 
     headers =
       if body do
@@ -80,7 +82,7 @@ defmodule Malachi.Test.DashboardHelper do
   Sends an authenticated HTTP request using a cookie.
 
   The token is sent as `Cookie: malachi_token=<token>`, matching the
-  HttpOnly cookie set by the dashboard on login.
+  HttpOnly cookie set on login.
 
   ## Options
 
@@ -101,17 +103,17 @@ defmodule Malachi.Test.DashboardHelper do
   end
 
   @doc """
-  Loads the login page the way a browser does and returns what its form carries against login CSRF
-  (`Malachi.HTTP.LoginGuard`): the `csrf_token` of the form and the `Cookie` header value that sends
-  the matching cookie back. Takes `:port`.
+  Asks for what the login form carries against login CSRF the way the console does (`GET /csrf`,
+  `Malachi.HTTP.LoginGuard`): the `csrf_token` of the body and the `Cookie` header value that sends the
+  matching cookie back. Takes `:port`.
   """
   def login_form(opts \\ []) do
     {:ok, socket} = connect(Keyword.take(opts, [:port]))
-    :ok = send_request(socket, :GET, "/login")
+    :ok = send_request(socket, :GET, "/csrf")
     {:ok, page} = recv_framed(socket)
     :gen_tcp.close(socket)
 
-    [_, token] = Regex.run(~r/name="csrf_token" value="([A-Za-z0-9_-]+)"/, page.body)
+    %{"csrf_token" => token} = Jason.decode!(page.body)
 
     [cookie] =
       for {"set-cookie", value} <- page.headers,
@@ -122,9 +124,9 @@ defmodule Malachi.Test.DashboardHelper do
   end
 
   @doc """
-  Logs in the way the dashboard's login page does: loads the page for its token and cookie (`login_form/1`),
+  Logs in the way the console's login form does: asks for its token and cookie (`login_form/1`),
   then sends POST /login with both, and returns the raw response. `:headers` adds request headers and
-  `:port` picks the dashboard.
+  `:port` picks the endpoint.
   """
   def browser_login(username, password, opts \\ []) do
     form = login_form(opts)

@@ -58,7 +58,7 @@ defmodule Malachi.Console.ApiTopicsTest do
     %{token: AccessHelper.account!("topics_viewer", [], :viewer)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   defp walk(path, token, size) do
     Stream.unfold({"page_size=#{size}", false}, fn

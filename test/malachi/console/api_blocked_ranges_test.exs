@@ -78,7 +78,7 @@ defmodule Malachi.Console.ApiBlockedRangesTest do
     %{token: AccessHelper.account!("blocked_admin", [], :admin)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
   defp id(topic), do: {{topic, 0}, 0}
 
   test "a range with one of three replicas left is listed with what each said", %{token: token} do

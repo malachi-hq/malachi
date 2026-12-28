@@ -25,7 +25,7 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
     %{admin: admin, token: AccessHelper.account!("sessions_target", [:consume], nil)}
   end
 
-  defp post(path, token, body \\ %{}), do: AccessHelper.call(:console, "POST", "/api/v1" <> path, token, body: body)
+  defp post(path, token, body \\ %{}), do: AccessHelper.call("POST", "/api/v1" <> path, token, body: body)
   defp session_path(token), do: "/sessions/#{Access.session_digest(token)}/revoke"
   defp valid?(token), do: Auth.session_valid?(token, @ip, "")
 
@@ -99,7 +99,7 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
       assert applied["result"] == %{"revoked" => true, "connections_closed" => 0, "own_session" => false}
 
       refute valid?(ctx.token)
-      assert %{status: 401} = AccessHelper.call(:console, "GET", "/api/v1/me", ctx.token)
+      assert %{status: 401} = AccessHelper.call("GET", "/api/v1/me", ctx.token)
 
       {%{event_type: :mutation_dry_run, status: :success} = asked, []} = entries(preview["audit_id"])
       {%{event_type: :mutation_requested, status: :success} = request, [outcome]} = entries(applied["audit_id"])
@@ -165,13 +165,13 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
       assert %{status: 200, json: %{"result" => %{"revoked" => true, "own_session" => true}}} =
                post(session_path(ctx.admin), ctx.admin, %{"expected" => expected})
 
-      assert %{status: 401} = AccessHelper.call(:console, "GET", "/api/v1/me", ctx.admin)
+      assert %{status: 401} = AccessHelper.call("GET", "/api/v1/me", ctx.admin)
     end
 
     test "a digest is no credential, and only a digest names a session", ctx do
       digest = Access.session_digest(ctx.token)
-      assert %{status: 401} = AccessHelper.call(:console, "GET", "/api/v1/me", digest)
-      assert %{status: 401} = AccessHelper.call(:dashboard, "GET", "/metrics", digest)
+      assert %{status: 401} = AccessHelper.call("GET", "/api/v1/me", digest)
+      assert %{status: 401} = AccessHelper.call("GET", "/metrics", digest)
 
       for bad <- [ctx.token, "short", digest <> "A", String.duplicate("%20", 22)] do
         assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} =

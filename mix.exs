@@ -307,7 +307,6 @@ defmodule Malachi.MixProject do
       Observability: [
         Malachi.Metrics,
         Malachi.Telemetry,
-        Malachi.Dashboard,
         ~r/^Malachi\.(Metrics|Telemetry|Dashboard)\./
       ],
       Operations: [
@@ -380,8 +379,7 @@ defmodule Malachi.MixProject do
       # Automatic node discovery + connection (Erlang distribution) for a multi-node deploy; opt-in via
       # MALACHI_CLUSTER_STRATEGY (gossip/kubernetes/epmd). Absent => single-node, no distribution.
       {:libcluster, "~> 3.6.1"},
-      # HTTP server for the operator console (Malachi.Console.Endpoint). The legacy dashboard parses
-      # HTTP by hand on :gen_tcp and closes the socket after every response; a bundled single page
+      # The node's one HTTP server (Malachi.Console.Endpoint). A bundled single page
       # application needs keep alive, conditional requests and content negotiation, which Bandit and
       # Plug provide with bounded, configurable parsing. Pinned to patch level because this is the
       # first dependency that parses bytes straight off an untrusted socket.

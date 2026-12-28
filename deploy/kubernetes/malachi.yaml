@@ -108,8 +108,11 @@ spec:
       port: 9100
 ---
 # Only the Malachi pods reach each other's epmd (4369) and distribution (9100) ports: binding them to the pod IP
-# (MALACHI_DIST_INTERFACE below) picks the interface, this picks who may connect. The client protocol (4040) and
-# the dashboard and metrics (4041) stay open to the cluster. Needs a CNI that enforces NetworkPolicy.
+# (MALACHI_DIST_INTERFACE below) picks the interface, this picks who may connect. The client protocol (4040) stays
+# open to the cluster. The HTTP port (4041) does not: it carries the operator console and an API that changes the
+# cluster, so only the namespace the monitoring runs in and the pods labelled as console clients reach it. Name your
+# ingress controller there too if it serves the console. The kubelet's probes and `kubectl port-forward` come from the
+# pod's own node, which a NetworkPolicy lets through. Needs a CNI that enforces NetworkPolicy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -130,14 +133,21 @@ spec:
           port: 4369
         - protocol: TCP
           port: 9100
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring # <-- the namespace your Prometheus runs in
+        - podSelector:
+            matchLabels:
+              malachi-console-client: "true"
+      ports:
+        - protocol: TCP
+          port: 4041
     - ports:
         - protocol: TCP
           port: 4040
-        - protocol: TCP
-          port: 4041
 ---
-# Client-facing service: round-robins the binary log protocol (4040) and the dashboard/metrics (4041)
-# across Ready pods.
+# Client-facing service: round-robins the binary log protocol (4040) across Ready pods.
 apiVersion: v1
 kind: Service
 metadata:
@@ -151,7 +161,22 @@ spec:
     - name: tcp
       port: 4040
       targetPort: 4040
-    - name: dashboard
+---
+# The operator console and its API (4041). A session lives on the pod that opened it, so one client keeps going to one
+# pod; spread over the pods, every other request would answer 401. Behind an ingress, which reaches the pods itself,
+# the affinity has to be the ingress's own (a cookie, say): here every browser would come from the ingress's address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: malachi-console
+  labels:
+    app: malachi
+spec:
+  selector:
+    app: malachi
+  sessionAffinity: ClientIP
+  ports:
+    - name: http
       port: 4041
       targetPort: 4041
 ---

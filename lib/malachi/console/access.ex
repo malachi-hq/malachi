@@ -1,15 +1,14 @@
 defmodule Malachi.Console.Access do
   @moduledoc """
-  Who may reach which HTTP route, decided in one place for both HTTP endpoints, the legacy dashboard
-  (`Malachi.Dashboard`) and the console (`Malachi.Console.Router`). A test that changes a rule here sees
-  both endpoints follow, and no route decides access on its own.
+  Who may reach which route of the HTTP endpoint (`Malachi.Console.Router`), decided in one place: no route
+  decides access on its own.
 
   ## Console roles, not wire permissions
 
   A route requires a **console role** (`Malachi.Auth.ConsoleRole`): `:viewer` reads, `:editor` adds the
   mutations that are not security (storage policies), `:admin` adds users, ACLs and diagnostics. The wire
   permissions `:produce` and `:consume` grant no console role: an account that publishes records cannot
-  read the cluster's operational state through either endpoint. The one bridge is the superuser
+  read the cluster's operational state over HTTP. The one bridge is the superuser
   (`Malachi.Auth.Authorization.superuser?/1`): a wire `:admin` is a console `:admin` as well, so an
   existing admin keeps everything (`effective_role/2`).
 
@@ -151,21 +150,14 @@ defmodule Malachi.Console.Access do
                        do: route
 
   @routes [
-            # Public: the login flow (the browser's /login and the scripts' /token), the probes, the logo and the
-            # dashboard's script and stylesheet (Malachi.Dashboard.Assets: fixed files, no data) send no credentials.
-            # The login page loads its assets before there is a session.
-            {"GET", ["login"], :public},
+            # Public: the login flow (the browser's /login and the scripts' /token) and the probes send no
+            # credentials. The application shell is not a row: it is static files with no data in them.
             {"POST", ["login"], :public},
             {"POST", ["token"], :public},
-            {"GET", ["logout"], :public},
             {"GET", ["csrf"], :public},
             {"POST", ["logout"], :public},
             {"GET", ["health"], :public},
             {"GET", ["ready"], :public},
-            {"GET", ["logo.svg"], :public},
-            {"GET", ["app.css"], :public},
-            {"GET", ["app.js"], :public},
-            {"GET", ["login.js"], :public},
             {"OPTIONS", :any, :public},
             # Any valid credential: the shell needs to know who it is talking to before it knows what it may show.
             {"GET", ["api", "v1", "me"], :authenticated},
@@ -195,8 +187,6 @@ defmodule Malachi.Console.Access do
             # What a manual seal would give up, for the people who may order one.
             {"GET", ["api", "v1", "ranges", "blocked"], :admin},
             # Reads of the cluster's operational state.
-            {"GET", [], :viewer},
-            {"GET", ["stream"], :viewer},
             {"GET", ["metrics"], :viewer},
             {"GET", ["topic"], :viewer},
             {"GET", ["rate_limits"], :viewer},

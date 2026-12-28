@@ -3,6 +3,9 @@ defmodule Malachi.HTTP.SecurityHeadersListTest do
   use ExUnit.Case, async: false
 
   alias Malachi.HTTP.SecurityHeaders
+  alias Malachi.Test.SecurityHeadersFixture
+
+  doctest SecurityHeaders
 
   @keys [:dashboard_cors_enabled, :dashboard_cors_origins, :dashboard_csp, :enable_tls, :hsts_enabled]
 
@@ -17,7 +20,7 @@ defmodule Malachi.HTTP.SecurityHeadersListTest do
     end)
   end
 
-  describe "headers/3" do
+  describe "headers/2" do
     test "carries the five base headers with lowercase names" do
       headers = SecurityHeaders.headers("/")
 
@@ -26,6 +29,13 @@ defmodule Malachi.HTTP.SecurityHeadersListTest do
       end
 
       assert Enum.all?(headers, fn {name, _} -> name == String.downcase(name) end)
+    end
+
+    # The value is spelled out in the fixture: a literal is what fails when a feature drops out by accident.
+    test "denies every browser feature, whatever the route" do
+      for path <- ["/", "/metrics"],
+          do:
+            assert({"permissions-policy", SecurityHeadersFixture.permissions_policy()} in SecurityHeaders.headers(path))
     end
 
     test "carries the configured CSP" do
@@ -68,33 +78,21 @@ defmodule Malachi.HTTP.SecurityHeadersListTest do
       assert List.keymember?(SecurityHeaders.headers("/"), "strict-transport-security", 0)
     end
 
-    test "carries CORS on a CORS route by default and drops it with cors: false" do
+    test "carries CORS on /metrics alone" do
       Application.put_env(:malachi, :dashboard_cors_enabled, true)
       Application.put_env(:malachi, :dashboard_cors_origins, ["*"])
 
       assert {"access-control-allow-origin", "*"} in SecurityHeaders.headers("/metrics")
-
-      refute List.keymember?(
-               SecurityHeaders.headers("/metrics", nil, cors: false),
-               "access-control-allow-origin",
-               0
-             )
-    end
-
-    test "add_security_headers/3 renders exactly the list headers/3 returns" do
-      Application.put_env(:malachi, :dashboard_cors_enabled, true)
-      Application.put_env(:malachi, :dashboard_cors_origins, ["*"])
-      response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>"
-
-      assert SecurityHeaders.add_security_headers(response, "/metrics") ==
-               SecurityHeaders.prepend_headers(response, SecurityHeaders.headers("/metrics"))
+      refute List.keymember?(SecurityHeaders.headers("/stream"), "access-control-allow-origin", 0)
     end
   end
 
   describe "default_csp/0 and weak_csp?/1" do
-    test "the default names 'self' for scripts and styles and nothing unsafe" do
+    test "the default loads nothing it does not name, 'self' for scripts, styles and fonts, and nothing unsafe" do
       csp = SecurityHeaders.default_csp()
 
+      assert String.starts_with?(csp, "default-src 'none';")
+      assert csp =~ "font-src 'self';"
       assert csp =~ "script-src 'self';"
       assert csp =~ "style-src 'self';"
       refute csp =~ "unsafe"

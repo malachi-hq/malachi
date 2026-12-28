@@ -1,6 +1,6 @@
 defmodule Malachi.HTTP.SecurityHeaders do
   @moduledoc """
-  Security headers for the responses of every HTTP listener on the node.
+  Security headers for every response of the HTTP endpoint (`Malachi.Console.Router`).
 
   Implements defense-in-depth security controls:
   - Content Security Policy (CSP)
@@ -13,9 +13,9 @@ defmodule Malachi.HTTP.SecurityHeaders do
   - CORS (Cross-Origin Resource Sharing)
   """
 
-  # The dashboard's own JavaScript only issues fetch and EventSource calls, so it needs none of these
+  # The console's own JavaScript only issues fetch calls, so it needs none of these
   # browser features. Denying every one of them keeps an injected script from reaching the camera, the
-  # credential API or geolocation on the dashboard's origin. Deprecated names (interest-cohort) are left
+  # credential API or geolocation on the console's origin. Deprecated names (interest-cohort) are left
   # out on purpose: browsers that dropped them answer with an unrecognized-feature console warning.
   @permissions_policy Enum.map_join(
                         ~w(accelerometer autoplay camera display-capture encrypted-media fullscreen
@@ -27,51 +27,21 @@ defmodule Malachi.HTTP.SecurityHeaders do
                       )
 
   @doc """
-  Adds security headers to an HTTP response string.
-
-  ## Parameters
-
-  - `response` - HTTP response string (must include status line and headers)
-  - `request_path` - Path being accessed (e.g., "/", "/metrics", "/stream")
-
-  ## Returns
-
-  Modified response string with security headers prepended.
-
-  ## Examples
-
-      iex> response = "HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n<html>"
-      iex> with_headers = Malachi.HTTP.SecurityHeaders.add_security_headers(response, "/")
-      iex> String.contains?(with_headers, "Permissions-Policy: accelerometer=(), autoplay=()")
-      true
-
-  The full response carries every header this module builds; the exact set depends on configuration
-  (the CSP is configurable, HSTS only appears under TLS), which is why the example asserts one line
-  instead of spelling the whole response out.
-  """
-  def add_security_headers(response, request_path, request_origin \\ nil) do
-    prepend_headers(response, headers(request_path, request_origin))
-  end
-
-  @doc """
   The security headers for a response to `request_path`, as `{name, value}` tuples with lowercase
-  names, which is the shape `Plug.Conn` takes. `add_security_headers/3` renders the same list into a
-  raw response, so the dashboard and the console endpoint send one set of headers from one place.
+  names, which is the shape `Plug.Conn` takes.
 
   The CSP comes from `build_csp_header/0`, HSTS from `build_hsts_header/0`, and CORS from
-  `build_cors_headers/2` unless `cors: false` is passed. The console passes it: CORS is a property of
-  the dashboard's `/metrics` and `/stream` routes, and the console serves a page at those paths, not
-  the API.
+  `build_cors_headers/2`.
 
   ## Examples
 
-      iex> headers = Malachi.HTTP.SecurityHeaders.headers("/", nil, cors: false)
+      iex> headers = Malachi.HTTP.SecurityHeaders.headers("/")
       iex> List.keyfind(headers, "x-frame-options", 0)
       {"x-frame-options", "DENY"}
 
   """
-  @spec headers(String.t(), String.t() | nil, keyword()) :: [{String.t(), String.t()}]
-  def headers(request_path, request_origin \\ nil, opts \\ []) do
+  @spec headers(String.t(), String.t() | nil) :: [{String.t(), String.t()}]
+  def headers(request_path, request_origin \\ nil) do
     base_headers = [
       {"x-content-type-options", "nosniff"},
       {"x-frame-options", "DENY"},
@@ -80,21 +50,16 @@ defmodule Malachi.HTTP.SecurityHeaders do
       {"permissions-policy", @permissions_policy}
     ]
 
-    cors_headers =
-      if Keyword.get(opts, :cors, true),
-        do: build_cors_headers(request_path, request_origin),
-        else: []
-
-    base_headers ++ build_csp_header() ++ build_hsts_header() ++ cors_headers
+    base_headers ++ build_csp_header() ++ build_hsts_header() ++ build_cors_headers(request_path, request_origin)
   end
 
-  # No 'unsafe-inline' and no 'unsafe-eval' (#38): the dashboard's script and stylesheet are files of their own
-  # (Malachi.Dashboard.Assets), and no page carries an inline block, an inline handler or a style attribute.
-  # The last four directives have no fallback to default-src, so each is spelled out: no page may be framed
-  # (frame-ancestors, the CSP form of X-Frame-Options: DENY), a form may only post back to the dashboard
-  # (form-action), an injected <base> cannot move relative URLs (base-uri), and no plugin content loads
-  # (object-src).
-  @default_csp "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " <>
+  # Nothing loads unless its kind is listed, and only from the node itself. No 'unsafe-inline' and no
+  # 'unsafe-eval': the console's script and stylesheet are files of their own, and it writes no inline block, no
+  # inline handler and no style attribute in markup. The last four directives have no fallback to default-src, so
+  # each is spelled out: no page may be framed (frame-ancestors, the CSP form of X-Frame-Options: DENY), a form may
+  # only post back to the node (form-action), an injected <base> cannot move relative URLs (base-uri), and no plugin
+  # content loads (object-src).
+  @default_csp "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; " <>
                  "connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'"
 
   # Source keywords that let injected markup run or style the page. Matched case-insensitively, as browsers do.
@@ -106,7 +71,7 @@ defmodule Malachi.HTTP.SecurityHeaders do
   ## Examples
 
       iex> Malachi.HTTP.SecurityHeaders.default_csp()
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'"
+      "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'"
 
   """
   @spec default_csp() :: String.t()
@@ -127,7 +92,7 @@ defmodule Malachi.HTTP.SecurityHeaders do
 
   @doc """
   Whether `csp` allows any of `'unsafe-inline'`, `'unsafe-eval'` or `'unsafe-hashes'`, in any letter case.
-  `Malachi.Dashboard` warns at boot when the operator's policy does.
+  `Malachi.Console.Endpoint` warns at boot when the operator's policy does.
 
   ## Examples
 
@@ -147,9 +112,6 @@ defmodule Malachi.HTTP.SecurityHeaders do
   @doc """
   Builds the Content-Security-Policy header: the operator's policy when `csp_override/0` has one, otherwise
   `default_csp/0`, which allows nothing inline.
-
-  The same policy covers the dashboard (both HTML pages and their assets) and the console endpoint, which takes
-  its headers from `headers/3`.
   """
   def build_csp_header do
     [{"content-security-policy", csp_override() || @default_csp}]
@@ -185,16 +147,15 @@ defmodule Malachi.HTTP.SecurityHeaders do
   @doc """
   Builds CORS headers for API endpoints.
 
-  CORS is only enabled for `/metrics` and `/stream` endpoints when explicitly configured. With the default
+  CORS is only enabled for `/metrics`, and only when explicitly configured. With the default
   wildcard whitelist every origin gets `*`; with an explicit whitelist the request's own `Origin` is echoed
   back, and only when it is listed, since `Access-Control-Allow-Origin` accepts a single origin. An origin
   outside the whitelist (or a request with no `Origin`) gets no allow header, which the browser reads as not
   allowed, but still gets `Vary: origin` so a cache cannot reuse that denial for a whitelisted origin.
 
-  Returns a list of `{name, value}` tuples, empty when CORS does not apply at all. `headers/3` calls it, and
-  `Malachi.Dashboard` sends both the real responses and the `OPTIONS` preflight through
-  `add_security_headers/3`, so a preflight can never advertise a permission the actual request would not
-  receive, and it carries the rest of the security headers like any other response.
+  Returns a list of `{name, value}` tuples, empty when CORS does not apply at all. The real responses and the
+  `OPTIONS` preflight both take their headers from `headers/2`, so a preflight can never advertise a permission
+  the actual request would not receive, and it carries the rest of the security headers like any other response.
 
   ## Configuration
 
@@ -202,9 +163,7 @@ defmodule Malachi.HTTP.SecurityHeaders do
       export MALACHI_DASHBOARD_CORS_ORIGINS="https://app.example.com,https://admin.example.com"
   """
   def build_cors_headers(request_path, request_origin \\ nil) do
-    # CORS only for API endpoints, and only when turned on
-    if request_path in ["/metrics", "/stream"] and
-         Application.get_env(:malachi, :dashboard_cors_enabled, false) do
+    if request_path == "/metrics" and Application.get_env(:malachi, :dashboard_cors_enabled, false) do
       origins = Application.get_env(:malachi, :dashboard_cors_origins, ["*"])
 
       cors_headers_for(origins, allowed_origin(origins, request_origin))
@@ -245,43 +204,6 @@ defmodule Malachi.HTTP.SecurityHeaders do
       "*" in origins -> "*"
       request_origin in origins -> request_origin
       true -> nil
-    end
-  end
-
-  @doc """
-  Prepends headers to an HTTP response string.
-
-  Inserts headers after the status line, before existing headers.
-
-  ## Examples
-
-      iex> response = "HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\nBody"
-      iex> headers = [{"x-frame-options", "DENY"}]
-      iex> Malachi.HTTP.SecurityHeaders.prepend_headers(response, headers)
-      "HTTP/1.1 200 OK\\r\\nX-Frame-Options: DENY\\r\\nContent-Type: text/html\\r\\n\\r\\nBody"
-  """
-  def prepend_headers(response, headers) do
-    # Split response into status line and rest
-    case String.split(response, "\r\n", parts: 2) do
-      [status_line, rest] ->
-        # Build header strings
-        header_strings =
-          Enum.map(headers, fn {key, value} ->
-            # Capitalize header names (X-Frame-Options, not x-frame-options)
-            formatted_key =
-              key
-              |> String.split("-")
-              |> Enum.map_join("-", &String.capitalize/1)
-
-            "#{formatted_key}: #{value}\r\n"
-          end)
-
-        # Reconstruct response with security headers first
-        status_line <> "\r\n" <> Enum.join(header_strings, "") <> rest
-
-      _ ->
-        # Malformed response, return as-is
-        response
     end
   end
 end

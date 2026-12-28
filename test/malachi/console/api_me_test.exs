@@ -8,7 +8,7 @@ defmodule Malachi.Console.ApiMeTest do
     :ok
   end
 
-  defp me(token, opts \\ []), do: AccessHelper.call(:console, "GET", "/api/v1/me", token, opts)
+  defp me(token, opts \\ []), do: AccessHelper.call("GET", "/api/v1/me", token, opts)
 
   describe "GET /api/v1/me" do
     test "a viewer, an editor and an admin are told their role and what it lets them do" do
@@ -128,11 +128,11 @@ defmodule Malachi.Console.ApiMeTest do
       assert %{status: 401} = me(nil)
 
       assert %{status: 404, json: %{"type" => "errors.http.not_found"}} =
-               AccessHelper.call(:console, "GET", "/api/v1/nope", nil)
+               AccessHelper.call("GET", "/api/v1/nope", nil)
     end
 
     test "another method on a route is a 405 problem with Allow, before any credential is read" do
-      response = AccessHelper.call(:console, "POST", "/api/v1/me", nil)
+      response = AccessHelper.call("POST", "/api/v1/me", nil)
 
       assert response.status == 405
       assert AccessHelper.header(response, "allow") == "GET, HEAD"

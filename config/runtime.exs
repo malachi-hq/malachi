@@ -395,8 +395,7 @@ if config_env() != :test do
   config :malachi,
     tcp_port: String.to_integer(System.get_env("MALACHI_TCP_PORT") || "4040"),
     dashboard_port: String.to_integer(System.get_env("MALACHI_DASHBOARD_PORT") || "4041"),
-    console_port: String.to_integer(System.get_env("MALACHI_CONSOLE_PORT") || "4042"),
-    # Off starts no console listener; the dashboard and the broker are unaffected either way.
+    # Off takes away the console, its API and the browser login; the probes, the metrics and the scripts' login stay.
     console_enabled: System.get_env("MALACHI_CONSOLE_ENABLED") != "false",
     # How old a sample of costly state the console reads may be before it is taken again
     # (`Malachi.Console.Sampler`): the most each such read costs is one per interval, however many look.
@@ -485,10 +484,10 @@ config :malachi,
   dashboard_api_rate_window_ms: parse_int.("MALACHI_DASHBOARD_API_RATE_WINDOW_MS", 60_000),
   api_token_rate_limit: parse_int.("MALACHI_API_TOKEN_RATE_LIMIT", 300),
   api_token_rate_window_ms: parse_int.("MALACHI_API_TOKEN_RATE_WINDOW_MS", 60_000),
-  # Whether the session cookie is marked Secure. Off by default because `Malachi.Dashboard` listens with
-  # `:gen_tcp.listen` and has no TLS path, so the transport it actually serves is plain HTTP, and a browser
+  # Whether the session cookie is marked Secure. Off by default because `Malachi.Console.Endpoint`
+  # has no TLS path, so the transport it actually serves is plain HTTP, and a browser
   # refuses to store a Secure cookie from a non-trustworthy origin. Turn it on when a TLS-terminating proxy
-  # sits in front, which is the only shape where the dashboard is reached over HTTPS. This deliberately does
+  # sits in front, which is the only shape where the console is reached over HTTPS. This deliberately does
   # not read `enable_tls`: that switch describes the broker listener on another port.
   dashboard_secure_cookie: System.get_env("MALACHI_DASHBOARD_SECURE_COOKIE") == "true",
   # CORS configuration

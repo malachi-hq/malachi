@@ -168,6 +168,6 @@ defmodule Malachi.Auth.SessionAuditTest do
 
   defp get(token, path, headers \\ []) do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
-    AccessHelper.call(:console, "GET", path, token, headers: headers)
+    AccessHelper.call("GET", path, token, headers: headers)
   end
 end
