@@ -436,7 +436,7 @@ defmodule Malachi.Console.Access do
 
   @doc """
   The whole decision for one request to a route that requires `level` (not `:public`): resolves `token`,
-  authorizes the subject, and records the outcome, so both endpoints audit and count alike. Returns
+  authorizes the subject, and records the outcome, so every route audits and counts alike. Returns
   `{:ok, subject}`, or the refusal `resolve/3` or `authorize/2` gave. With authentication disabled the
   subject is `anonymous/0` and nothing is spent or recorded.
 

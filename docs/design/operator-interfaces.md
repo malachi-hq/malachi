@@ -1,6 +1,8 @@
 # Operator interfaces: web console, terminal UI, and workspace
 
-Status: specification, not yet implemented. Written against `main` at `edbba90` (v0.13.1).
+Status: the read API, the mutations and the web console of sections 6 and 10 exist, except where a section says
+otherwise; the keyspace map, the workspace and the terminal UI do not. Section 14 records what the console decided
+differently. Written against `main` at `edbba90` (v0.13.1), and the passages about "today" describe that commit.
 
 This document specifies three operator interfaces for Malachi and the contract that keeps them one
 product: a **web console**, a **terminal UI**, and a **workspace layout** of the web console that
@@ -14,9 +16,9 @@ this document assumes data the server does not have or cannot cheaply produce.
 
 ## 1. Context and audience
 
-### 1.1 What exists today
+### 1.1 What existed
 
-Malachi serves one hand written HTML page from `lib/malachi/dashboard.ex`, a 1469 line module of
+This is the page the web console replaced. Malachi served one hand written HTML page from `lib/malachi/dashboard.ex`, a 1469 line module of
 which 420 lines are HTML, CSS and JavaScript inside Elixir string literals. There is no Phoenix, no
 Plug, no `package.json` and no asset pipeline. HTTP is parsed by hand on `:gen_tcp` with
 `packet: :http`.
@@ -48,7 +50,7 @@ enabled, and what retention is in force for a topic (#194).
 
 | Interface | Reached from | Serves | Wins at |
 |---|---|---|---|
-| Web console | A browser, on the dashboard port | The operator investigating, and the developer exploring | Charts, dense tables, record inspection, sharing a link |
+| Web console | A browser, on the HTTP port | The operator investigating, and the developer exploring | Charts, dense tables, record inspection, sharing a link |
 | Terminal UI | A shell on the host or a jump box | The operator on call, and anyone already in a terminal | No install, works over ssh, fast keyboard loop, no browser |
 | Workspace | The same browser, or a desktop window | The operator working a long incident across several clusters | Persistent tree, tabs per object, always visible health log |
 
@@ -441,9 +443,9 @@ way door and it is recorded here deliberately: Base UI uses `render={<Button/>}`
 
 | Need | Component |
 |---|---|
-| Shell | `Sidebar` with `variant="sidebar" collapsible="icon"` |
-| Tables | TanStack Table v9 through the DiceUI faceted data table registry item |
-| Charts | The shadcn chart primitive over Recharts |
+| Shell | A sidebar of its own that collapses to icons (section 14) |
+| Tables | TanStack Table v9, with a table of its own over it (section 14) |
+| Charts | Recharts, without the shadcn chart primitive, whose colors come in a `<style>` element the CSP refuses |
 | Key visualizer | **Canvas, not Recharts.** See 6.4 |
 | Any code editor | **CodeMirror, not Monaco.** Monaco needs `worker-src blob:`, which fights the CSP in section 11. Redpanda Console uses Monaco throughout and reached for CodeMirror on the one screen it added most recently |
 | Command palette | `Command` over cmdk, bound to Cmd+K or Ctrl+K |
@@ -451,10 +453,11 @@ way door and it is recorded here deliberately: Base UI uses `render={<Button/>}`
 | Ordinary create and edit | `Dialog` |
 | Anything irreversible | `AlertDialog`, which has no outside click dismiss |
 | Panels | `Resizable`, whose `autoSaveId` persists geometry |
-| Notifications | `sonner` |
+| Notifications | The Base UI `Toast`, since `sonner` injects a `<style>` element |
 
-`components/ui/*` is vendored code that is never edited, so `shadcn add --overwrite` stays safe.
-Every Malachi specific change lives in `components/malachi/*` or in `tokens.css`.
+`components/ui/*` is vendored code. It is edited only where the CSP, the contrast check of the tokens or the motion
+limit require it, and each edited file says what changed in its second line, to be made again after a
+`shadcn add --overwrite`. Every other Malachi specific change lives in `components/malachi/*` or in `tokens.css`.
 
 ---
 
@@ -500,6 +503,9 @@ The cluster gets a user chosen **color and icon**, propagated to the chip, the f
 workspace tab strip. Both Conduktor and KafkIO ship this, and KafkIO's release notes are explicit
 that a strip of tabs across prod, staging and sandbox becomes parseable by color alone. It is a
 two minute feature that prevents a whole class of incident.
+
+The console shows it once someone signed in, not on the login page, so that a visitor without an account does not
+learn which cluster the address belongs to.
 
 SOURCE for identity: `GET /api/v1/me` (#228), returning username, console role, the capabilities it
 implies, wire permissions, locale, and the cluster's display name, color and icon
@@ -689,7 +695,8 @@ the lifecycle timeline.
 
 ### 6.7 Records
 
-The screen every reference product is built around, and the one Malachi cannot do at all today.
+The screen every reference product is built around. The console has it with the five seek modes, the result strip, the
+seams and gaps, and a page for each record; live tail, decoders, saved views and Reproduce, below, do not exist yet.
 
 The form: topic or topics, a seek mode from the five option group in 6.5, a limit, a key or key
 prefix, and a filter. The result strip is always visible and always shows four numbers, following
@@ -946,7 +953,7 @@ default. Its console roles are exactly three, cluster wide, and strictly nested:
 Malachi adopts the same separation. The console gets its own three roles with the same nesting, the
 existing atoms stay what they are, and being able to produce to a topic stops implying being able to
 read the cluster's operational state. This landed with #228: `Malachi.Auth.ConsoleRole` holds the three
-roles, `Malachi.Console.Access` holds the one route table both endpoints read, and `GET /api/v1/me`
+roles, `Malachi.Console.Access` holds the one route table, and `GET /api/v1/me`
 reports the role and its capabilities.
 
 SOURCE: `GET /users` (with each user's console role), `PUT /users/:u/role`, `GET /users/:u/acls`, the
@@ -955,7 +962,7 @@ named by its digest and never by any part of its token) and `GET /api/v1/lockout
 accounts, each with when it ends and when it began, `locked_at`, which is `null` once the failed attempts behind it
 have been idle for an hour and are forgotten). Three mutations act on them at the same role, under the contract of
 10.4: revoking a session, revoking every session of a user, and clearing an account's lockouts. GAP:
-`AclStore.list_all/0` has no surface, a user's MFA state and last seen
+a user's MFA state and last seen
 time are not recorded, and a user's `created_at` and `updated_at` are never returned by any of the three
 existing surfaces.
 
@@ -1244,14 +1251,19 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 
 | Route | Auth | Shape |
 |---|---|---|
-| `POST /login` | Public, rate limited | The browser's login: JSON with the login page's `csrf_token`, refused cross-site (`Malachi.HTTP.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
+| `GET /csrf` | Public | The login's `csrf_token`, and the cookie it is checked against |
+| `POST /login` | Public, rate limited | The browser's login: JSON with that `csrf_token`, refused cross-site (`Malachi.HTTP.LoginGuard`); answers `{"s":"ok"}` and the `malachi_token` cookie |
 | `POST /token` | Public, rate limited | The scripts' login: JSON in, `{"s":"ok","token":"<43 chars>"}` out, no cookie. **The CI Docker smoke test parses this `token` key; it must not change** |
-| `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives the dashboard JSON |
-| `GET /stream` | Viewer | SSE, the identical JSON payload, once a second, **no `event:`, no `id:`, no `retry:`, no heartbeat** |
+| `POST /logout` | Public | Ends the session the request carries and clears the cookie |
+| `GET /metrics` | Viewer | Content negotiated: `Accept: text/plain` gives Prometheus 0.0.4, anything else gives JSON |
 | `GET /topic?name=` | Viewer | Ranges and segments, unpaged |
 | `GET /rate_limits` | Viewer | |
 | `GET /policies`, `GET /topics/:t/policy` | Viewer | |
 | `GET /users`, `/users/:u/acls`, `PUT /users/:u/role` | Admin | Full CRUD |
+| `GET /api/v1/users` | Admin | The accounts with their permissions, role and grants, paged (6.10) |
+| `GET /api/v1/policies`, `/topics/:t/policy` | Viewer | Storage policies and the one a topic is bound to |
+| `GET /api/v1/signals` | Viewer | What needs attention across the nodes, with next steps (6.9) |
+| `GET /api/v1/records`, `/topics/:t/records/:c`, `/topics/:t/records/:c/value` | Editor, with `consume` on the topic | The record search (SSE), one record, its value as a file (6.7) |
 | `GET /api/v1/me` | Any session | Role, capabilities, permissions, locale, cluster identity |
 | `GET /api/v1/producers` | Viewer | The cluster's open producer streams, paged (6.8.1) |
 | `GET /api/v1/cluster`, `/api/v1/ring/vnodes` | Viewer | Nodes, ring, lease, machine versions, format markers; the vnodes, paged (6.8) |
@@ -1270,9 +1282,9 @@ Auth is the console role each route requires (#228, `Malachi.Console.Access.rout
 Every Viewer route, and `GET /api/v1/me`, also takes an API token in `Authorization: Bearer`: a long lived, read
 only credential for a machine, never above `viewer` whatever its owner's role (`Malachi.Auth.ApiToken`).
 
-### 10.2 The rate limiter, which blocks everything else
+### 10.2 The rate limiter, which blocked everything else
 
-The `:dashboard_auth` token bucket is consumed by **every authenticated request**, not only by
+This is what the split below fixed. The `:dashboard_auth` token bucket was consumed by **every authenticated request**, not only by
 logins (`dashboard.ex:268-271`). Configured at 10 per 60 seconds with continuous refill, that is ten
 requests then one every six seconds, **per IP**. Today's page survives only because it makes one long
 lived SSE connection. Two operators behind one NAT already interfere.
@@ -1284,7 +1296,7 @@ The split is the first item of work in this whole document:
 | `POST /login`, `POST /token` | `:dashboard_auth`, unchanged, because brute force is real |
 | `/api/v1/*` | `:dashboard_api`, keyed by session rather than IP |
 | Any route, with an API token | `:api_token`, keyed by the token's digest |
-| `/stream` | No bucket. One long lived connection |
+| `/api/v1/stream` | One token when it opens. A user may have 8 open and a node 256; past that, 429 |
 
 ### 10.3 The API, and the gaps in priority order
 
@@ -1339,13 +1351,13 @@ Two more members recur, and the client renders both (#230):
 #### The design system's screens against the read API
 
 Every field the console prototype in the design system shows (page Malachi Console Prototype) was checked
-against the routes above for #230. The screens of other issues are left out: Records (#232), the mutation
-dialogs (#234), Settings and the shell's controls (#231), and Users, ACLs and Audit, which have their own
-routes. A field the client derives from what a route returns counts as served.
+against the routes above. Left out are Records, the mutation dialogs, Settings and
+the shell's controls, and Users, ACLs and Audit, which have their own routes. The console shows a GAP as
+not measured or not at all, never as a value it made up. A field the client derives from what a route returns counts as served.
 
 | Screen | Served | GAP |
 |---|---|---|
-| Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/stream`) | |
+| Shell | Cluster name, colour and icon, user, role, locale (`/me`); node count and release (`/cluster`); live state (`/api/v1/stream`) | |
 | Overview | Nodes alive of total; topics, ranges, segments and bytes; produce and consume rates (from the counters); flush p50, p99, p999 and count; disk by topic | Failure tolerance, health score, flush maximum |
 | Topics | Name, state, policy, ranges and segments active of total, bytes, groups, keyspace, domain violations | The activity sparkline, retention in force, its source and last sweep (#194) |
 | Ranges | Key slice, state, lineage; blocked ranges with where each copy ends, for an admin (`GET /api/v1/ranges/blocked`) | Split and merge history, the keyspace map (#29) |
@@ -1518,10 +1530,9 @@ ids. While no
 - A single sampler broadcasting through `:pg` or a `Registry`, replacing today's per connection
   `GenServer.call` into `Malachi.LogBroker` on every tick. **Delivered (#230)** as
   `Malachi.Console.StreamHub`, one per node, sending each event to its subscribers directly; a subscriber
-  that falls 100 events behind drops what is queued and resumes from the ring. The legacy dashboard
-  `/stream` keeps its per connection call until #231 retires the dashboard. That call is on the hot produce and
-  consume path, so today every open tab taxes the data plane once a second, and it does so hardest
-  during an incident, when the most people are watching.
+  that falls 100 events behind drops what is queued and resumes from the ring. The page before the
+  console made that call for each connection, on the hot produce and consume path, so every open tab taxed the
+  data plane once a second.
 
 **Gap events are reported by the server**, because the client cannot subtract cursors:
 `{type: "gap", from, to, dropped | null, reason}`, rendered as a full width seam in the record list.
@@ -1571,19 +1582,20 @@ and a 6.4 MB generated blob respectively, and in a repository that works through
 committed bundle guarantees a binary merge conflict on every front end branch.
 
 Malachi's equivalent: `priv/static/console/` exists in git holding only a `.gitignore` with `*`,
-`mix release` copies whatever is there, and CI builds and injects the bundle. `mix test`,
+`mix release` copies whatever is there, and the image build puts the bundle there in a stage of its own (`make
+console` does the same for a checkout). `mix test`,
 `mix release` and a source build all keep working with no Node on the machine.
 
 **A missing bundle is not fatal.** Redpanda has a `serveFrontend: false` switch so the same binary
 runs headless against a dev server, and it hard fails at boot when serving is on and `index.html` is
-absent. Malachi takes the switch and not the hard failure: with no bundle present the route answers
+absent. Malachi takes the switch (`MALACHI_CONSOLE_ENABLED`) and not the hard failure: with no bundle present the route answers
 honestly and says the console was not built, which is the same rule as P1 applied to the server.
+
+Redpanda also replaces markers in `index.html`, one of them so that a reverse proxy prefix works without a rebuild.
+Malachi serves the file as it was built, with one ETag on every node; the console lives at the root of a host name.
 
 Three smaller mechanisms are adopted with it:
 
-- **The SPA is bootstrapped by byte replacing markers in `index.html`**, not by a configuration fetch
-  before first render. Redpanda substitutes a features marker once at boot and a base path marker per
-  request, the latter so a reverse proxy prefix works without rebuilding.
 - **Every asset is hashed once at startup and the SHA-256 of its content is its ETag**, so a 304
   costs nothing and every node of a cluster answers with the same validator. Redpanda serves
   everything with `public, max-age=900, must-revalidate`; Malachi departs from that because a Vite
@@ -1615,16 +1627,16 @@ different ranges are not comparable.
 
 | Concern | Decision |
 |---|---|
-| CSP script | `script-src 'self'`, no `unsafe-inline`, no `unsafe-eval`. Achievable because a Vite build emits no inline script, provided `@vitejs/plugin-legacy` stays out. #38 made this the default for the dashboard and the console, which share one policy (`Malachi.HTTP.SecurityHeaders`) |
-| CSP style | `style-src 'self'`, the default since #38. Styles a component sets through the DOM (`element.style`, as React does) are not affected by the directive; a `<style>` element or a `style` attribute in markup is. If a bundle ever needs one, that is decided with evidence from the real bundle (the violations a browser reports), and the path is a per request nonce with an `index.html` placeholder, decided **before** components are written, because retrofitting means touching every use site |
-| Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self' data:`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
+| CSP script | `script-src 'self'`, no `unsafe-inline`, no `unsafe-eval`. Achievable because a Vite build emits no inline script, provided `@vitejs/plugin-legacy` stays out. The policy is one for the whole HTTP port (`Malachi.HTTP.SecurityHeaders`) |
+| CSP style | `style-src 'self'`, with no nonce. Styles a component sets through the DOM (`element.style`, as React does) are not affected by the directive; a `<style>` element or a `style` attribute in markup is. The components that need one were replaced (section 14), and the browser suite fails on any violation the browser reports |
+| Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self'`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
 | Transport | The console gets TLS. Today it is plain HTTP (#70), which also caps the browser at HTTP/1.1 and its six connections per origin |
 | Auth | `Authorization: Bearer` as the single primary mechanism for all three clients, with SSE consumed through `fetch` rather than the native `EventSource`, which cannot set a header. The cookie remains a browser login convenience |
 | CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.HTTP.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
 | Static serving | Only from the manifest built at startup, looked up by exact path, never a catch all over `priv/`. `Plug.Static` was measured against this contract and rejected: it serves brotli to `br;q=0`, matches `If-None-Match` only byte for byte, sets one `Cache-Control` for every file, and follows symlinks below its `:only` prefix |
 | Sobelow | Adding Plug wakes `Config.CSP`, `Config.HTTPS`, `XSS.SendResp` and `Traversal.SendDownload`, and `.sobelow-conf` sets `exit: "high"`. The first pull request will break CI for reasons unrelated to the feature unless this is handled first |
 
-Two pre existing defects must be fixed before the console lands, in their own commits:
+Two defects of the page before the console had to be fixed first, and both are gone with it:
 
 1. **The one byte `Content-Length` overrun** in 14 of 17 senders in `dashboard.ex`, caused by the
    heredoc's trailing newline after the interpolated body. It is latent only because the socket
@@ -1714,10 +1726,10 @@ Each phase ends with something an operator can use, and each is a separate pull 
 | Phase | Content | Ends when |
 |---|---|---|
 | **0. Preconditions** | Split the rate limit buckets; fix the `Content-Length` overrun; bound header parsing; `COPY priv priv` in the Dockerfile; pin CI Node to 22.12 or later | The existing dashboard still passes its 120 security tests |
-| **1. Transport** | `Malachi.Console.Endpoint` on Bandit with Plug, on a second port, leaving `dashboard.ex` untouched | Static assets, keep alive, ETag, precompressed `.br` and `.gz`, and the SPA fallback all serve correctly |
+| **1. Transport** | `Malachi.Console.Endpoint` on Bandit with Plug, on a second port, leaving `dashboard.ex` untouched. **Delivered** | Static assets, keep alive, ETag, precompressed `.br` and `.gz`, and the SPA fallback all serve correctly |
 | **2. Read API** | `/api/v1/me`, `/cluster`, `/topics` with its ranges and segments, `/groups`, `/metrics/history`, and the corrected stream. **Delivered by #228 and #230** | The terminal UI could be written against it |
-| **3. Web console** | Sections 6.1 to 6.3, 6.6, 6.8 to 6.11 | It replaces `/` and the legacy page is deleted |
-| **4. Records** | The read by cursor API and section 6.7 | An operator can find a record without writing a consumer |
+| **3. Web console** | Sections 6.1 to 6.3, 6.6, 6.8 to 6.11 | It replaces `/` and the legacy page is deleted. **Delivered**, except the keyspace map |
+| **4. Records** | The read by cursor API and section 6.7. **Delivered**, with what 6.7 leaves out | An operator can find a record without writing a consumer |
 | **5. Terminal UI** | `malachi-tui-core`, then the sections in number order | A single static musl binary ships in the release tarball |
 | **6. Mutations** | Dry run, apply with compare and set, audit, and #91, #30, #194 | A blocked range can be resolved from the interface |
 | **7. Keyspace map** | The per range load signal (#29), then section 6.4 | Split activity is visible |
@@ -1726,6 +1738,24 @@ Each phase ends with something an operator can use, and each is a separate pull 
 
 Phases 1 through 4 are the minimum that makes Malachi demonstrable to a paying customer, and they
 are what row 11 of #183 is actually asking for.
+
+---
+
+## 14. What the console decided
+
+What was open in this document, or was decided against it, when the web console was built.
+
+| Decision | Why |
+|---|---|
+| One HTTP port, 4041, for the console, its API, health and metrics | Two ports split one origin's cookie and one operator's firewall rule for nothing, and TLS has one listener to reach. The names of the settings stay `MALACHI_DASHBOARD_*`, which operators already set |
+| `style-src 'self'` with no nonce | A nonce makes `index.html` differ on every request, which costs its ETag. The price is the components that inject a `<style>`: `sonner` gave way to the Base UI toast, the shadcn chart primitive to Recharts alone, and `CSPProvider` tells Base UI to insert none |
+| A table and a sidebar of our own | The DiceUI item is written against TanStack Table 8, and the shadcn sidebar brings a cookie and a sheet for phones of its own. What the screens need of either is small, and writing it was shorter than taking the rest out |
+| Native selects in forms and filters | One control that every assistive technology and phone already knows. The command palette covers searching a long list |
+| Controls that change the cluster are shown disabled, with the reason | The role that is missing, or that the console does not do it yet. The control stays reachable by keyboard (`aria-disabled`), so the reason can be read |
+| The API described by hand in `docs/api/openapi.json`, checked against real answers | A test compares its routes and roles with `Malachi.Console.Access.routes/0` and validates what the API answers. The console's types come from it through a small script of the repository (`assets/scripts/generate-types.mjs`): the console needs the types and no generated client |
+| Signals are a query, not a state the cluster keeps | Every node says what it measured when somebody asks. What no node measured is "not measured", never well |
+| Initial load at most 250 KiB compressed, screens loaded when opened | The build fails past it |
+| Not served under a path prefix | See 10.6 |
 
 ---
 

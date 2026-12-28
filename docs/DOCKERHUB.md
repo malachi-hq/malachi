@@ -30,7 +30,7 @@ docker run -d --name malachi \
   hectorcardoso/malachi:latest
 ```
 
-Then open the dashboard at [http://localhost:4041](http://localhost:4041), and check
+Then open the web console at [http://localhost:4041](http://localhost:4041), and check
 `http://localhost:4041/health`, which should answer with an ok status.
 
 Three things in that command are load-bearing, so it is worth saying why rather than leaving you to
@@ -74,8 +74,7 @@ docker run -d --name malachi \
 | Port | What |
 |------|------|
 | `4040` | Binary wire protocol: produce, consume, stream |
-| `4041` | Dashboard, `/health`, `/ready` and Prometheus `/metrics` |
-| `4042` | Operator console (`MALACHI_CONSOLE_PORT`; `MALACHI_CONSOLE_ENABLED=false` turns it off) |
+| `4041` | Web console (`MALACHI_CONSOLE_ENABLED=false` turns it off), `/health`, `/ready` and Prometheus `/metrics` |
 
 ## Tags
 
@@ -130,7 +129,7 @@ worth knowing before the first run:
 | Variable | Default | What it does |
 |----------|---------|--------------|
 | `MALACHI_TCP_PORT` | `4040` | Wire protocol port |
-| `MALACHI_DASHBOARD_PORT` | `4041` | Dashboard, health and metrics port |
+| `MALACHI_DASHBOARD_PORT` | `4041` | HTTP port: web console, health and metrics |
 | `MALACHI_ADMIN_PASS` | none | Admin password. Required; weak and default values are refused |
 | `MALACHI_REQUIRE_TLS` | `true` in prod | Set `false` only for a local container |
 | `MALACHI_TLS_CERTFILE` / `MALACHI_TLS_KEYFILE` | none | Certificate and key, required when TLS is on |
@@ -186,8 +185,8 @@ when you need it, and use `MALACHI_TRACING_SAMPLE_RATIO` on anything busy.
 
 ## Metrics
 
-`GET /metrics` on the dashboard port content-negotiates: ask for `text/plain` and you get the
-Prometheus text exposition, ask for anything else and you get the dashboard's JSON. It requires a
+`GET /metrics` on port 4041 content-negotiates: ask for `text/plain` and you get the
+Prometheus text exposition, ask for anything else and you get JSON. It requires a
 credential. For a scraper that is a read-only API token, which every node of a cluster accepts and which lives
 until it expires or is revoked:
 

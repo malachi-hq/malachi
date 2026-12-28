@@ -8,11 +8,10 @@ left at their development values.
 | port | env | serves |
 |---|---|---|
 | 4040 | `MALACHI_TCP_PORT` | the binary log protocol, all client traffic |
-| 4041 | `MALACHI_DASHBOARD_PORT` | dashboard, health checks, metrics |
-| 4042 | `MALACHI_CONSOLE_PORT` | the operator console, while it replaces the dashboard |
+| 4041 | `MALACHI_DASHBOARD_PORT` | everything over HTTP: the web console and its API, health checks, metrics |
 
-Only 4040 needs to be reachable by clients. Treat 4041 and 4042 as internal ports: they expose
-operational detail and user management.
+Only 4040 needs to be reachable by clients. Treat 4041 as an internal port: it exposes
+operational detail and user management, and its API changes the cluster.
 
 Each node gossips the address clients reach it at, so any node can tell a client where every broker is:
 set `MALACHI_ADVERTISED_HOST` to a host clients can resolve (and `MALACHI_ADVERTISED_PORT` when it differs
@@ -20,27 +19,33 @@ from `MALACHI_TCP_PORT`). A node with peers in its control plane refuses to star
 when the host is unset, a loopback name or address, or the unspecified address a listener binds (`0.0.0.0`,
 `::`); a single node defaults to its node name's host.
 
-## The console endpoint
+## The HTTP endpoint
 
-The operator console is served from its own port, beside the dashboard, until it reaches parity with it
-(`docs/design/operator-interfaces.md`, sections 10.6 and 13). It serves the console bundle from
-`priv/static/console/`, which is never committed. The bundle is to be built and injected by CI once the
-web console itself lands (phase 3 of that document); until then no build produces one, and the endpoint
-answers `503` as described below.
+One listener serves everything the node has over HTTP, on `MALACHI_DASHBOARD_PORT` (the name is older than the
+console): the web console and its API under `/api/v1`, the logins, `/health` and `/ready`, `/metrics`, and the JSON
+routes scripts use (`/topic`, `/rate_limits`, `/users`, `/policies`).
 
-- **No bundle, no failure.** With no `index.html` in that directory, the node boots, logs a warning, and
-  every console request answers `503` saying the console was not built into the release.
-- **Switch it off** with `MALACHI_CONSOLE_ENABLED=false`, which starts no listener at all, for a node run
-  headless against a console served elsewhere.
+- **The console comes with the image.** Its pages are built from `assets/` into `priv/static/console/`, which is
+  never committed. The Docker image carries them. A release you build yourself carries them if `make console` ran
+  before `mix release` (it needs Node 22.18 or later); without them the node runs the same, and the console's pages answer
+  `503` saying they were not built into the release.
+- **Switch the console off** with `MALACHI_CONSOLE_ENABLED=false`: no pages, no `/api/v1` and no browser login
+  (`/csrf`, `/login`), each a `404`. Health, metrics, `/token`, `/logout` and the JSON routes above stay,
+  the `/users` writes included, so this is no replacement for closing the port.
 - **Reads of costly state are sampled.** The read API under `/api/v1` takes what it reads from processes
   that serve clients (the broker's metadata, the membership's gossip loop, the ring and lease leaders) at
   most once per `MALACHI_CONSOLE_SAMPLE_MS` (1000 by default) on each node, however many operators are
   looking, and nothing at all while nobody is. Each answer carries `sampled_at` and says when it is a stale
   sample, so a slow read shows as an old value rather than a hung page.
-- **A port it cannot open does not stop the broker.** The error is logged and the node runs without a
-  console until the port is freed and the node restarts.
-- **Plain HTTP only, for now.** TLS for the console is #70. Put it behind a TLS-terminating proxy, like
-  the dashboard, when it is reached from anywhere but the host.
+- **A port it cannot open stops the boot.** A node nobody can ask for its health would pass for a dead one.
+- **Plain HTTP only.** Put it behind a TLS-terminating proxy when it is reached from anywhere but the host, and set
+  `MALACHI_DASHBOARD_SECURE_COOKIE=true` there. The console works at the root of a host name, not under a path
+  prefix. Browsers open six connections to one origin over HTTP/1.1, and every visible tab holds one for its live
+  stream; a hidden tab gives its own back.
+- **Sessions live on the node that opened them**, so a load balancer in front of several nodes has to keep a browser
+  on one of them, by its address or by a cookie of its own; otherwise requests that land on another node answer `401`. An
+  [API token](authentication.md#api-tokens) works on every node. The Kubernetes example has a Service for the console
+  with `sessionAffinity: ClientIP`.
 - **Caching.** Every file is hashed at startup and served with that hash as its ETag. Files under
   `assets/` whose last name segment looks like a build hash (eight or more letters, digits or
   underscores with a digit, as Vite writes them) are cached for a year as immutable; `index.html` and
@@ -52,15 +57,16 @@ answers `503` as described below.
   modification time before sending it, so it does not see a rewrite that keeps the size and the
   modification time, nor a swap made between the check and the send. Replace a bundle by restarting the
   node, not by writing into it.
-- **Limits.** The header limits and read deadline are the dashboard's (`MALACHI_DASHBOARD_MAX_HEADER_*`),
+- **Limits.** `MALACHI_DASHBOARD_MAX_HEADER_*` bound the headers, which have 5 seconds to arrive,
   and an idle keep alive connection is closed after that deadline. One address may hold 128 connections
   (`MALACHI_CONSOLE_MAX_CONN_PER_IP`), and one past that is closed unanswered. Behind a proxy or a load balancer
   that hides the client's address, name its addresses in `MALACHI_CONSOLE_PROXY_ADDRESSES`, or all its clients
   share the bound of one. A user may have 8 live streams open (one per console tab) and a node 256
   (`MALACHI_CONSOLE_MAX_STREAMS_PER_USER`, `MALACHI_CONSOLE_MAX_STREAMS`).
-- **Sessions.** The application shell needs no login; the `/api/v1` routes do, with
-  `Authorization: Bearer` or the `malachi_token` cookie a login on the dashboard sets, which the browser
-  also sends to the console's port on the same host. Each route requires a console role
+  The whole port takes 1024 connections, so several addresses together can
+  still fill it: keep it internal.
+- **Who may read what.** The pages hold no data and need no login; the `/api/v1` routes do, with
+  `Authorization: Bearer` or the `malachi_token` cookie a login sets. Each route requires a console role
   ([console roles](authentication.md#console-roles)), and `GET /api/v1/me` says who the session is.
 - **Producers.** `GET /api/v1/producers`, at the `viewer` role, lists the producer streams open on the
   node that answers, oldest first: each stream's topic, range, segment and primary, the label the client
@@ -91,7 +97,7 @@ format**, every series namespaced `malachi_`:
 curl -H 'Accept: text/plain' http://localhost:4041/metrics
 ```
 
-Without that header the same endpoint returns the JSON payload the dashboard uses. Either way it needs a
+Without that header the same endpoint returns JSON. Either way it needs a
 credential that may read as a console `viewer`: for a scraper, a read-only
 [API token](authentication.md#api-tokens), which every node accepts and which does not end with a session. A
 session works too, for as long as it lasts, if its account holds the `viewer` role or above (or the `admin`
@@ -676,7 +682,7 @@ for the per-topic override and what each roll costs.
 
 These are the cluster's defaults. A topic bound to a storage policy takes the bounds the policy sets and
 inherits the rest; see [Per-topic retention](per-topic-retention.md) for `mix malachi.policy`, the wire
-keys and the dashboard routes, and `mix malachi.policy get <topic>` to see which value applies and why.
+keys and the HTTP routes, and `mix malachi.policy get <topic>` to see which value applies and why.
 
 A topic under a [legal hold](legal-hold.md) expires nothing whatever these bounds say, and cannot be deleted
 or purged, until the hold is released.
@@ -851,14 +857,14 @@ It takes two requests, both from a console session of an `admin` (an [API token]
 only and is refused). The dry run shows what would go and changes nothing in the control plane:
 
 ```bash
-curl -X POST http://localhost:4042/api/v1/topics/orders/delete/dry_run \
+curl -X POST http://localhost:4041/api/v1/topics/orders/delete/dry_run \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
 The apply sends back the `expected` member of that answer, unchanged:
 
 ```bash
-curl -X POST http://localhost:4042/api/v1/topics/orders/delete \
+curl -X POST http://localhost:4041/api/v1/topics/orders/delete \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"expected": {"root": 3, "ranges": 4, "segments": 9, "sealed": {"records": 1200, "bytes": 98304}, "groups": {"count": 2, "digest": "..."}}}'
 ```
@@ -1128,7 +1134,7 @@ a storage policy (`bind_topic_policy`), so `mix malachi.policy bind` is refused,
 finish the rolling upgrade, until every node runs a release with version 4 and the pin is lifted. Version
 **5** adds the console roles to the user store (`set_role`, creating a user with a role, and importing users
 with roles): until the cluster reaches 5, assigning a role is refused on every surface, as HTTP 409
-`errors.cluster.upgrade_pending` on the dashboard and the console and as the same "finish the rolling
+`errors.cluster.upgrade_pending` over HTTP and as the same "finish the rolling
 upgrade" message over the wire and in `mix malachi.user`. A default user that carries a role is not created,
 while creating a user without one keeps working. `node scripts/user.js create --role` creates the user and
 then sets the role in a second request, so on such a cluster it leaves the user created without a role. Finalizing it gives up rolling back below the release that
@@ -1371,7 +1377,7 @@ The checks that catch the common mistakes:
       `test.exs`.
 - [ ] **`MALACHI_REQUIRE_TLS` not set to `false`.** It defaults to true in production, so the check is
       that nobody disabled it while debugging certificates.
-- [ ] **Dashboard not publicly reachable**, and every operator account holding the least console role it
+- [ ] **Port 4041 not publicly reachable**, and every operator account holding the least console role it
       needs (`viewer` to read). See [console roles](authentication.md#console-roles).
 - [ ] **`MALACHI_LOG_REPLICATION_FACTOR` at least 3** if you want to survive a node loss. With 2, quorum
       is 2, so losing either replica stalls writes.

@@ -44,7 +44,7 @@ mix malachi.user delete alice
 
 The permissions are `admin`, `produce`, `consume`. `admin` is a superuser and bypasses every later check.
 They are **wire** permissions: what a client may do over the binary protocol. What an operator may do
-through the dashboard and the console is a separate thing, the console role below.
+over HTTP is a separate thing, the console role below.
 
 Repeated failures trigger a **progressive lockout**. After `MALACHI_MAX_AUTH_ATTEMPTS` failures the
 pair is locked for the base duration, and each further multiple of that attempt count escalates the
@@ -66,7 +66,7 @@ mix malachi.lockout clear alice --ip 10.0.0.7     # from one
 `POST /api/v1/lockouts/alice/clear` does the same for a console `admin`, after its `/dry_run`. Clearing also forgets
 the failed attempts, so the next lockout starts again from the base duration. A lockout applied while you clear is
 cleared with the rest. Two things it does not touch: the per-IP limit on login attempts below, which refills by
-itself, and the dashboard's login, which lockouts never applied to. The start of a lockout is shown while its failed
+itself, and the HTTP login, which lockouts never applied to. The start of a lockout is shown while its failed
 attempts are remembered, one hour after the last of them; after that it is `unknown` (`null` in the API).
 
 ```
@@ -144,12 +144,12 @@ credential" tells an attacker which usernames are real.
 
 ## Console roles
 
-The dashboard and the console decide by **console role**, not by wire permission. There are three, cluster
+HTTP decides by **console role**, not by wire permission. There are three, cluster
 wide and strictly nested, the model Redpanda Console uses:
 
 | role | adds | capabilities (`GET /api/v1/me`) |
 |---|---|---|
-| `viewer` | every read of the cluster's operational state: `/`, `/stream`, `/metrics`, `/topic`, `/rate_limits`, the storage policies | `read_cluster` |
+| `viewer` | every read of the cluster's operational state: the reads of `/api/v1`, `/metrics`, `/topic`, `/rate_limits`, the storage policies | `read_cluster` |
 | `editor` | the mutations that are not security: defining, deleting and binding storage policies | `manage_policies` |
 | `admin` | users, ACLs and diagnostics | `manage_users`, `manage_acls`, `diagnostics` |
 
@@ -166,7 +166,8 @@ mix malachi.user create ops s3cret --perms "" --role viewer   # a read only oper
 mix malachi.user role alice editor
 mix malachi.user role alice none                               # remove it
 node scripts/user.js role alice viewer
-curl -X PUT -H "Authorization: Bearer $TOKEN" -d '{"role":"viewer"}' http://localhost:4041/users/alice/role
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"role":"viewer"}' http://localhost:4041/users/alice/role
 MALACHI_DEFAULT_USERS="admin:pw:admin;ops:pw2::viewer"         # user:password:permissions[:role]
 ```
 
@@ -179,17 +180,23 @@ request from the replica on the node that received it. That read is eventually c
 behind the leader answers with the old role for the replication lag, and a node cut off from the leader by
 a partition keeps the old role, and still accepts logins under it, until it rejoins, unless a
 [cutoff](#a-node-cut-off-from-the-cluster) is set (off by default). An open stream
-(`/stream`, `/api/v1/stream`) is checked again every 10 seconds, whether a session or an
+(`/api/v1/stream`) is checked again every 10 seconds, whether a session or an
 [API token](#api-tokens) opened it, so a role taken away, or a session that expired or was
 [revoked](#revoking-sessions), ends it. If a node's replica is not running, that node answers 503 (`errors.auth.unavailable`)
 rather than falling back to the session.
 
-Which route needs which role is one table, `Malachi.Console.Access.routes/0`, read by both HTTP endpoints. A
+Which route needs which role is one table, `Malachi.Console.Access.routes/0`. A
 refusal is an `application/problem+json` body naming what is missing:
 
 ```json
 {"type": "errors.auth.missing_role", "status": 403, "required_role": "viewer", "role": null}
 ```
+
+### Writing over HTTP
+
+Every write takes `Content-Type: application/json`, a `DELETE` with no body included, and is refused with 415
+without it. A write a browser says comes from another site is refused with 403. `POST /logout` ends the session the
+request carries.
 
 With `MALACHI_DASHBOARD_AUTH_ENABLED=false` every request is an anonymous `admin`, as before roles existed;
 it is for local work only.
@@ -292,9 +299,9 @@ lasts: [revoke that user's sessions](#sessions) once the node is back if it matt
 
 ### With authentication disabled
 
-`MALACHI_DASHBOARD_AUTH_ENABLED=false` serves the dashboard and the console to anyone who reaches their
-port, as an `admin` recorded as `dashboard`. One rule still applies to the console's mutations (the routes
-that change something, `POST /api/v1/...`): they are served only to a request whose `Host` is `localhost`
+`MALACHI_DASHBOARD_AUTH_ENABLED=false` serves the whole HTTP port to anyone who reaches it,
+as an `admin` recorded as `dashboard`. One rule still applies to the mutations (`POST /api/v1/...` and the
+writes under `/users`): they are served only to a request whose `Host` is `localhost`
 or an IP address, and refused with 403 `errors.auth.host_rejected` otherwise. A web page a browser opened
 can make the browser send requests to a name that resolves to your node (DNS rebinding), and those carry
 the page's own name as their `Host`; this keeps such a page from changing anything. It is not access
@@ -304,7 +311,7 @@ turning authentication on.
 ## API tokens
 
 An API token is a read-only credential for a machine: a Prometheus scraper, a CI job, an agent. It is sent
-like a session's, as `Authorization: Bearer <token>`, on the dashboard and the console ports. Unlike a
+like a session's, as `Authorization: Bearer <token>`, over HTTP. Unlike a
 session it is known to every node, survives restarts, is bound to no address, and lives until it expires or is
 revoked.
 
@@ -371,7 +378,7 @@ token by the same digest, and a revocation by its owner and name; none of them h
 
 ### Send it over TLS
 
-Whoever holds a token is its reader, for as long as it lives. The dashboard and the console serve plain HTTP, so
+Whoever holds a token is its reader, for as long as it lives. The HTTP port serves plain HTTP, so
 outside a private network put a proxy that terminates TLS in front of them.
 
 ### Upgrading to API tokens

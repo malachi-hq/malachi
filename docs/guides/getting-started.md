@@ -11,7 +11,7 @@ Requires Elixir `~> 1.19` / OTP 28+.
 git clone https://github.com/malachi-hq/malachi.git
 cd malachi
 mix deps.get
-iex -S mix        # TCP on 4040, dashboard on 4041
+iex -S mix        # TCP on 4040, HTTP on 4041
 ```
 
 A single node runs its control plane as a one-member `ra` cluster, so its topics and consumer positions
@@ -91,10 +91,12 @@ and `MALACHI_USER` / `MALACHI_PASS` override them. Point them at another node wi
 > whenever the temp directory does not survive (a recreated container or a reboot). See the
 > *Authentication* section of the [README](../../README.md).
 
-## The dashboard
+## The web console
 
-Open <http://localhost:4041> for the built-in dashboard (metrics, topics, live stream). It requires an
-authenticated admin session: see the dashboard section of the README for the credentials it expects.
+Open <http://localhost:4041> for the web console: topics, ranges, segments, consumer groups, records and the state of the
+cluster. The Docker image carries it; from a checkout, build it once with `make console` (Node 22.18 or later). In
+development, sign in as `admin` with `admin123`. What an account sees is its
+[console role](authentication.md#console-roles).
 
 ## Next steps
 

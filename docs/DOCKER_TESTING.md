@@ -48,7 +48,7 @@ make docker-regression-test
 
 | # | Test | Checks |
 |---|------|--------|
-| 1 | Dashboard HTTP endpoint | `GET /` returns 200 |
+| 1 | Dashboard HTTP endpoint | `GET /` answers 200 with the console's page |
 | 2 | Metrics endpoint returns JSON | `GET /metrics` contains `topics` |
 | 3 | SSE stream endpoint | `GET /api/v1/stream` streams |
 | 3.5 | Static assets shipped in the image | `scripts/docker-static-assets-check.sh` (see below) |
@@ -87,7 +87,7 @@ Run against a started container, it asserts that the image ships `priv/static` a
 `priv`:
 
 - `GET /logo.svg` answers 200 with `Content-Type: image/svg+xml`, and its body is byte for byte the
-  repository's `priv/static/logo.svg`. An image built without `priv/static` answers 404 here.
+  repository's `priv/static/logo.svg`. An image built without the console answers 503 here.
 - The release's `priv` directory (`/app/lib/malachi-*/priv`) holds only `static`. A copy of `priv` as a
   whole would carry whatever the build context holds under `priv` into the image, which on a developer's
   checkout means gitignored development keys (`priv/dist_cert`, `priv/cert`) and dialyzer PLTs, and fails
@@ -183,7 +183,7 @@ Expected startup logs (locale `en_US`):
 ```
 🚀 Malachi TCP Server on port 4040 with 8 acceptors
 ✅ Metrics system started
-🌐 Malachi Dashboard running at http://localhost:4041
+Malachi console serving at http://localhost:4041
 ```
 
 ### Exercise the log broker
@@ -217,7 +217,7 @@ docker rmi hectorcardoso/malachi:latest
 make docker-build
 ```
 
-### Dashboard not responding
+### The console does not respond
 
 ```bash
 docker logs <container_name>

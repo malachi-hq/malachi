@@ -64,12 +64,12 @@ SESSION=...
 # what defining short would change, and the expected state it was computed from
 curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
   -d '{"fields": {"retention.max_age_ms": 3600000}}' \
-  http://localhost:4042/api/v1/policies/short/define/dry_run
+  http://localhost:4041/api/v1/policies/short/define/dry_run
 
 # the change, with the dry run's expected member sent back unchanged
 curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
   -d '{"fields": {"retention.max_age_ms": 3600000}, "expected": {...}}' \
-  http://localhost:4042/api/v1/policies/short/define
+  http://localhost:4041/api/v1/policies/short/define
 ```
 
 The routes are `POST /api/v1/policies/:name/define` (`{"fields": {...}}`), `POST /api/v1/policies/:name/delete`

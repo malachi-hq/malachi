@@ -9,9 +9,9 @@ All seven actions are enforced:
 | action | keyed by | applied at | default |
 |---|---|---|---|
 | `:auth` | client IP | the TCP auth handshake | 10 per 60s |
-| `:dashboard_auth` | client IP | dashboard `POST /login` and `POST /token`, and dashboard sessions and API tokens that do not validate | 10 per 60s |
-| `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated dashboard request, `/stream` once when it opens | 300 per 60s (`0` turns it off) |
-| `:api_token` | API token (its digest) | every dashboard and console request made with an [API token](guides/authentication.md#api-tokens), a stream once when it opens | 300 per 60s (`0` turns it off) |
+| `:dashboard_auth` | client IP | `POST /login` and `POST /token`, and sessions and API tokens over HTTP that do not validate | 10 per 60s |
+| `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated HTTP request, a stream once when it opens | 300 per 60s (`0` turns it off) |
+| `:api_token` | API token (its digest) | every HTTP request made with an [API token](guides/authentication.md#api-tokens), a stream once when it opens | 300 per 60s (`0` turns it off) |
 | `:publish` | authenticated username | the records of a stream `append` | **off** (limit `0`) |
 | `:publish_bytes` | authenticated username | the inflated bytes of a stream `append` | **off** (limit `0`) |
 | `:subscribe` | authenticated username | an `open_consume` and a `fetch_range` (one token each) | **off** (limit `0`) |
@@ -342,7 +342,7 @@ different things to a client:
 A connection cap answers `connection_limit_exceeded` (the per-IP cap) or `global_limit_exceeded` (the total
 cap), sent just before the socket is closed.
 
-**Dashboard HTTP.** The dashboard and the console reply with `HTTP/1.1 429 Too Many Requests`, a
+**HTTP.** The HTTP port replies with `HTTP/1.1 429 Too Many Requests`, a
 `Retry-After` header in whole seconds, rounded up, and an `application/problem+json` body:
 
 ```json
@@ -359,9 +359,7 @@ continuously, so at 300 a minute a limited console waits 200 ms, and a limited l
 Time short of a whole token carries over to the next request, so a client that never gets ahead of the
 rate is never refused, however unevenly it spaces its requests.
 
-The page served at `/` treats any failure of its `/stream` connection as a lost session and returns to the
-login form, so a session that has spent its API budget and then reopens the stream is sent to log in
-again.
+The web console waits as long as it is told and asks again; it does not take a 429 for a lost session.
 
 ### Flow
 
