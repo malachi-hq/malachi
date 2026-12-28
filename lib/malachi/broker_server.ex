@@ -726,7 +726,10 @@ defmodule Malachi.BrokerServer do
       unexpected_shapes: MapSet.new()
     }
 
-    # Refresh the placement inputs (live broker set and their attributes) from the given sources.
+    # Refresh the placement inputs (live broker set and their attributes) from the given sources: once now, before
+    # any produce can open a segment, and then periodically. Until the first refresh the broker places on every
+    # configured node, as a broker that serves, a joiner still waiting at the serving gate included.
+    state = refresh_placement(state)
     if live_brokers || broker_attributes, do: schedule_refresh(state)
 
     # A replicated control plane reconciles right after boot (bootstrap missing vnodes if leader; seed
@@ -1244,13 +1247,8 @@ defmodule Malachi.BrokerServer do
   end
 
   def handle_info(:refresh_brokers, state) do
-    broker =
-      state.broker
-      |> refresh_broker_set(state.live_brokers)
-      |> refresh_broker_attributes(state.broker_attributes)
-
     schedule_refresh(state)
-    {:noreply, %{state | broker: broker}}
+    {:noreply, refresh_placement(state)}
   end
 
   # Also where a roll whose fence went unanswered is sent again: a range that stops producing would
@@ -2273,6 +2271,16 @@ defmodule Malachi.BrokerServer do
   # alive, and letting that exit take this broker down would cost every client its connection over a
   # refresh that can simply wait for the next tick. A single node runs that server too (it is a
   # one-member cluster), so this is the path every deployment takes.
+  # The live broker set and their attributes, from their sources (a source that is nil is not refreshed).
+  defp refresh_placement(state) do
+    broker =
+      state.broker
+      |> refresh_broker_set(state.live_brokers)
+      |> refresh_broker_attributes(state.broker_attributes)
+
+    %{state | broker: broker}
+  end
+
   defp refresh_broker_set(broker, nil), do: broker
 
   defp refresh_broker_set(broker, live_brokers) do
@@ -2666,8 +2674,9 @@ defmodule Malachi.BrokerServer do
   defp with_metadata_authority(opts, nil, _nodes, _no_vnodes, _orchestrator?, _read_timeout), do: {opts, nil, nil}
 
   defp with_metadata_authority(opts, cluster_name, nodes, _no_vnodes, _orchestrator?, read_timeout) do
-    # Its membership is the configured nodes: a node that never ran it asks them before it forms it.
-    {:ok, server_id} = MetadataServer.start(cluster_name, nodes, :probe)
+    # Its membership is the configured nodes: a node that never ran it asks them before it forms it, and again
+    # while the member is awaited, as at a first formation whose nodes start together.
+    {:ok, server_id} = MetadataServer.start_awaited(cluster_name, nodes)
     # Consumer-group coordination follows this group's leader, so members connected to any node reach one
     # coordinator rather than each node's own.
     CoordinatorRouter.put_leader(server_id)

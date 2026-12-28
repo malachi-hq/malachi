@@ -76,6 +76,45 @@ defmodule Malachi.Cluster.RaCluster do
     end
   end
 
+  @doc """
+  `start/4` with `:probe`, asked again while it answers `{:awaiting, _}`, until it answers anything else or
+  `:timeout_ms` pass; then the last answer. For a caller that cannot go on without a local member: at a cluster's
+  first formation a node can probe while a peer's `:ra.start_cluster` has not yet started this node's member (the
+  peer registers the name, this one not yet), or while a configured node does not answer yet (silence never
+  forms). Either passes on its own: the member started by the peer is resumed on the next try, and a formation
+  that hears every node goes ahead.
+
+  Options: `:timeout_ms` (default the `:log_ring_boot_timeout_ms` the boot waits for the ring, 60 s), `:retry_ms`
+  (default 500), and, for tests, `:start` (`(-> answer)`), `:now_ms` and `:sleep`.
+  """
+  @spec start_awaited(module(), cluster_name(), [node()], keyword()) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start_awaited(machine, cluster_name, nodes, opts \\ []) do
+    start = Keyword.get(opts, :start, fn -> start(machine, cluster_name, nodes, :probe) end)
+    now_ms = Keyword.get(opts, :now_ms, fn -> System.monotonic_time(:millisecond) end)
+
+    timeout_ms =
+      Keyword.get_lazy(opts, :timeout_ms, fn -> Application.get_env(:malachi, :log_ring_boot_timeout_ms, 60_000) end)
+
+    retry = {Keyword.get(opts, :retry_ms, 500), Keyword.get(opts, :sleep, &Process.sleep/1)}
+    start_until(start, now_ms.() + timeout_ms, now_ms, retry)
+  end
+
+  defp start_until(start, deadline, now_ms, {retry_ms, sleep} = retry) do
+    case start.() do
+      {:awaiting, _member} = awaiting ->
+        if now_ms.() >= deadline do
+          awaiting
+        else
+          sleep.(retry_ms)
+          start_until(start, deadline, now_ms, retry)
+        end
+
+      answer ->
+        answer
+    end
+  end
+
   defp form_or_await(machine, cluster_name, nodes, nil), do: form(machine, cluster_name, nodes)
 
   defp form_or_await(machine, cluster_name, nodes, verdict) do

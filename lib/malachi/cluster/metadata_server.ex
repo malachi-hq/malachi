@@ -37,6 +37,15 @@ defmodule Malachi.Cluster.MetadataServer do
   end
 
   @doc """
+  `start/3` with `:probe`, asked again while the member is awaited (`Malachi.Cluster.RaCluster.start_awaited/4`):
+  for the broker, which reads and writes through the local member from its start on. `opts` as there.
+  """
+  @spec start_awaited(cluster_name(), [node()], keyword()) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start_awaited(cluster_name, nodes, opts \\ []),
+    do: RaCluster.start_awaited(MetadataMachine, cluster_name, nodes, opts)
+
+  @doc """
   Keeps this node in the unsharded metadata cluster `cluster_name` and the cluster at the configured `nodes`:
   its leader adds the configured nodes it lacks (`Malachi.Cluster.RaCluster.reconcile/3`). Called periodically.
   """

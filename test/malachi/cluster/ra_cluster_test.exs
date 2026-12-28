@@ -149,6 +149,51 @@ defmodule Malachi.Cluster.RaClusterTest do
     assert RaCluster.ready?({name, node()})
   end
 
+  describe "start_awaited/4" do
+    # Answers come off `answers` in order, one per try; the clock moves `step` ms per read.
+    defp scripted(answers, step) do
+      {:ok, script} = Agent.start_link(fn -> answers end)
+      clock = :counters.new(1, [])
+      test_pid = self()
+
+      [
+        start: fn -> Agent.get_and_update(script, fn [answer | rest] -> {answer, rest} end) end,
+        now_ms: fn ->
+          :counters.add(clock, 1, step)
+          :counters.get(clock, 1)
+        end,
+        sleep: &send(test_pid, {:slept, &1}),
+        retry_ms: 7
+      ]
+    end
+
+    test "asks again while the member is awaited, and answers once it is local" do
+      opts = scripted([{:awaiting, {:meta, :peer@h}}, {:awaiting, :silent}, {:ok, {:meta, node()}}], 1)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
+               {:ok, {:meta, node()}}
+
+      assert_received {:slept, 7}
+      assert_received {:slept, 7}
+      refute_received {:slept, _ms}
+    end
+
+    test "an answer other than awaited is returned at once" do
+      opts = scripted([{:error, :cluster_not_formed}], 1)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
+               {:error, :cluster_not_formed}
+
+      refute_received {:slept, _ms}
+    end
+
+    test "past the timeout the last awaited answer is returned" do
+      opts = scripted(List.duplicate({:awaiting, :silent}, 10), 40)
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 100] ++ opts) == {:awaiting, :silent}
+      assert_received {:slept, 7}
+    end
+  end
+
   describe "start/4 and reconcile/3 on a node with peers" do
     defp fresh_name, do: :"racluster_grow_#{System.unique_integer([:positive])}"
 
