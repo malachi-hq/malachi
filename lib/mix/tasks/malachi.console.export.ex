@@ -47,6 +47,7 @@ defmodule Mix.Tasks.Malachi.Console.Export do
     end
   end
 
+  @spec refuse([String.t()]) :: no_return()
   defp refuse(stale) do
     Mix.raise(
       "these files do not match the interface catalogue, run mix malachi.console.export:\n\n" <>

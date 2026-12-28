@@ -50,9 +50,10 @@ defmodule Malachi.MixProject do
       # `test/support`, which are compiled in the test environment and analysed there, and `:earmark_parser`
       # (a dev and test dependency, `runtime: false`) by the blog's Malachi.Site.Markdown (#373), and `:yamerl`
       # (reached through mix_audit's yaml_elixir) by the workflow reader in test/support/workflow_text.ex (#390),
-      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex.
+      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex,
+      # and `:jsv` (`runtime: false`) by the check of the API contract in test/support/api_contract.ex.
       # Without them every such call is reported as an unknown function.
-      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data]]
+      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data, :jsv]]
     ]
   end
 
