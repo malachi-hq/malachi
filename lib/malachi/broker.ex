@@ -62,9 +62,9 @@ defmodule Malachi.Broker do
   # How many registrations one produce may try for a range whose opening other frontends keep winning.
   @open_attempts 3
 
-  # How far one consume read goes once it meets an expired record (`read_consume_page/5`): over this many records, or
-  # ten times what was asked for when that is more, or over this many bytes; and the most records it asks a copy for
-  # at a time to get across.
+  # When one consume read stops once it meets an expired record (`read_consume_page/5`): after the read of a copy that
+  # takes it to this many records, or ten times what was asked for when that is more, or to this many bytes; and the
+  # most records it asks a copy for at a time to get across.
   @scan_records 10_000
   @scan_bytes 16 * 1024 * 1024
   @scan_chunk 1_000
@@ -2091,9 +2091,13 @@ defmodule Malachi.Broker do
 
   A record whose TTL has passed (`Malachi.Log.Expiry`, by the clock of the view) is left out and the page goes on past
   it. A sealed segment whose records have all expired is passed without being read, and one with no TTL in it is not
-  looked at. From the first expired record on, one call walks over at most ten times `max_records` records (at least
-  #{@scan_records}) or #{div(@scan_bytes, 1_048_576)} MiB, and it passes at most #{@scan_segments} whole segments, so a
-  long expired stretch costs several short pages, with `next` moved, rather than one long read.
+  looked at. From the first expired record on, a call stops once it has walked over ten times `max_records` records (at
+  least #{@scan_records}) or #{div(@scan_bytes, 1_048_576)} MiB, and it passes at most #{@scan_segments} whole segments,
+  so a long expired stretch costs several short pages, with `next` moved, rather than one long read.
+
+  Both limits are looked at between reads of a copy, so the last read can pass them. One read asks for up to
+  #{@scan_chunk} records (or `max_records`, when that is more), fewer when records of the size met so far would pass
+  the byte limit: large records right after small expired ones are read, and mostly dropped, past it.
   """
   @spec read_consume_page(ReadView.t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
           {:ok, consume_page()} | {:error, term()}
@@ -3404,7 +3408,8 @@ defmodule Malachi.Broker do
 
   # Nothing is measured until a page meets an expired record. From there on, a read that brought nothing to keep makes
   # the next one twice as large, up to `@scan_chunk` records and to what is left of the byte limit by the size of the
-  # records met so far: a page of one record must not cross an expired stretch one read at a time.
+  # records met so far (an estimate: the ones ahead can be larger): a page of one record must not cross an expired
+  # stretch one read at a time.
   defp walked(%{walked: nil} = read, _page, _records, _kept, []), do: read
 
   defp walked(read, page, records, kept, _expired) do
