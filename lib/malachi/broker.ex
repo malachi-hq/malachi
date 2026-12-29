@@ -68,6 +68,10 @@ defmodule Malachi.Broker do
   @scan_bytes 16 * 1024 * 1024
   @scan_chunk 1_000
 
+  # How many whole expired segments one consume page passes unread. Each costs a walk over the range's segments, so a
+  # range that kept thousands of them (a legal hold on a short TTL) would hold a reader for seconds.
+  @scan_segments 100
+
   @typedoc "The broker's view of the open (unsealed) segment of a range."
   @type active_segment :: %{
           id: Metadata.segment_id(),
@@ -2087,8 +2091,8 @@ defmodule Malachi.Broker do
   A record whose TTL has passed (`Malachi.Log.Expiry`, by the clock of the view) is left out and the page goes on past
   it. A sealed segment whose records have all expired is passed without being read, and one with no TTL in it is not
   looked at. From the first expired record on, one call walks over at most ten times `max_records` records (at least
-  #{@scan_records}) or #{div(@scan_bytes, 1_048_576)} MiB, so a long expired stretch costs several short pages, with
-  `next` moved, rather than one long read.
+  #{@scan_records}) or #{div(@scan_bytes, 1_048_576)} MiB, and it passes at most #{@scan_segments} whole segments, so a
+  long expired stretch costs several short pages, with `next` moved, rather than one long read.
   """
   @spec read_consume_page(ReadView.t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
           {:ok, consume_page()} | {:error, term()}
@@ -2116,7 +2120,8 @@ defmodule Malachi.Broker do
           now_ms: ReadView.now_ms(view)
         }
 
-        consume_page(page, index, offset, %{acc: [], count: 0, skips: [], dropped: [], chunk: max_records, walked: nil})
+        read = %{acc: [], count: 0, skips: [], dropped: [], chunk: max_records, walked: nil, passed: 0}
+        consume_page(page, index, offset, read)
     end
   end
 
@@ -3269,8 +3274,8 @@ defmodule Malachi.Broker do
   # `page` holds what is fixed for the whole call (the read view, sources, budget, read_fun, the clock's reading, and
   # the consumed range and the reader's origin, which label the skips). `read` is what the call gathered so far: the
   # records (`acc`), the skips and the expired records left out (`dropped`), all newest first, the `count` of the
-  # records, how many the next read asks for (`chunk`) and what was walked over since the first expired record
-  # (`walked`, nil before it).
+  # records, how many the next read asks for (`chunk`), what was walked over since the first expired record (`walked`,
+  # nil before it) and how many whole segments were passed unread (`passed`).
   defp consume_page(%{sources: sources}, index, offset, read) when index >= length(sources),
     do: consumed(read, {index, offset}, false)
 
@@ -3343,7 +3348,11 @@ defmodule Malachi.Broker do
     start = max(at.stored, segment.start_offset)
     past = sealed_end(segment)
     read = stepped(read, page, at, start)
-    consume_page(page, at.index, past, %{read | dropped: [{{at.index, start}, past - start} | read.dropped]})
+    read = %{read | dropped: [{{at.index, start}, past - start} | read.dropped], passed: read.passed + 1}
+
+    if read.passed >= @scan_segments,
+      do: consumed(read, {at.index, past}, true),
+      else: consume_page(page, at.index, past, read)
   end
 
   # Every read asks for a whole page, not for what is left of this one: on an ancestor most of what a
