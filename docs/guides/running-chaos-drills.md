@@ -225,7 +225,9 @@ load. Node 1 starts as a single node; the other two join it in place.
   store must count the three as voters.
 - **the replication factor**: every sealed segment, written when node 1 held the only copy, must reach three copies,
   with the heal capped at 8 segments a pass so the pacing binds. The result records the segments sealed at the growth
-  and the seconds from node 1's reconfiguration to the last copy.
+  and the seconds from node 1's reconfiguration to the last copy. The wait scales with the work: twice the heal passes
+  the segments short at the growth take at that cap, one pass every 5 seconds, and never less than 600 seconds
+  (`COPIES_TIMEOUT_S` fixes it instead, `COPIES_FLOOR_S` moves the floor).
 - **a broker lost and back**: node 3 is stopped while the others take writes and started again; every sealed segment
   must reach three copies again. Both waits are recorded, so the heal pacing cannot slow ordinary recovery unseen.
 - **shrinking**: node 1 recreated alone must exit 78, and come back once its list names the three.

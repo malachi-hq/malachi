@@ -14,7 +14,8 @@
 # Phase 3, the replication factor: every sealed segment must reach three copies, which the heal pass backfills over
 #   several passes, MALACHI_HEAL_MAX_SEGMENTS_PER_PASS at a time (8 here, below what phase 1 seals, so the pacing is
 #   what is measured). The seconds from the growth to the last copy, and the segments sealed at the growth, are in
-#   the result.
+#   the result. The wait scales with what there is to copy (`copies_timeout_s`): twice the passes the cap needs for
+#   the segments short at the growth, at one pass per heal interval, and never below COPIES_FLOOR_S.
 # Phase 4, a broker lost and back: malachi3 is stopped while the checker produces through the other two, started
 #   again, and every sealed segment must reach three copies again; the time it took is in the result, so the heal
 #   pacing cannot slow ordinary recovery unseen.
@@ -24,8 +25,8 @@
 # Invariants: every write acknowledged in phases 1, 2 and 4 is readable through each of the three nodes; every Raft
 # group holds the same state on every member at the end; a clean produce passes at the end.
 #
-# Knobs: P1_WINDOW_S, P2_WINDOW_S, P4_WINDOW_S, COPIES_TIMEOUT_S, MALACHI_SEGMENT_MAX_BYTES,
-# MALACHI_HEAL_MAX_SEGMENTS_PER_PASS.
+# Knobs: P1_WINDOW_S, P2_WINDOW_S, P4_WINDOW_S, COPIES_TIMEOUT_S (fixes the wait for the copies instead of scaling
+# it), COPIES_FLOOR_S, MALACHI_SEGMENT_MAX_BYTES, MALACHI_HEAL_MAX_SEGMENTS_PER_PASS.
 #
 # Usage: scripts/docker-grow-chaos.sh
 set -uo pipefail
@@ -42,7 +43,10 @@ export MALACHI_LOG_VNODES=1
 P1_WINDOW_S="${P1_WINDOW_S:-90}"
 P2_WINDOW_S="${P2_WINDOW_S:-180}"
 P4_WINDOW_S="${P4_WINDOW_S:-60}"
-COPIES_TIMEOUT_S="${COPIES_TIMEOUT_S:-600}"
+COPIES_TIMEOUT_S="${COPIES_TIMEOUT_S:-}"
+COPIES_FLOOR_S="${COPIES_FLOOR_S:-600}"
+# The heal pass period (`Malachi.Cluster.HealCoordinator`'s default interval, which no environment variable sets).
+HEAL_INTERVAL_S=5
 ALL_NODES="malachi@malachi1,malachi@malachi2,malachi@malachi3"
 CHAOS_CERTIFICATION="GROW IN PLACE CERTIFICATION"
 source "$(dirname "$0")/chaos_lib.sh"
@@ -56,10 +60,11 @@ record_details() {
     --argjson growth_s "${GROWTH_S:-null}" --argjson first_copies_s "${FIRST_COPIES_S:-null}" \
     --argjson recovery_copies_s "${RECOVERY_COPIES_S:-null}" --argjson sealed "${SEALED_AT_GROWTH:-null}" \
     --argjson short "${SHORT_AT_GROWTH:-null}" --argjson cap "$MALACHI_HEAL_MAX_SEGMENTS_PER_PASS" \
+    --argjson copies_timeout_s "${COPIES_TIMEOUT_S:-null}" \
     --argjson verbatim "${VERBATIM_MODE:-null}" --argjson batch "${BATCH_MODE:-null}" \
     '{seconds_to_every_store_grown: $growth_s, seconds_to_three_copies_after_growth: $first_copies_s,
       seconds_to_three_copies_after_a_broker_returned: $recovery_copies_s, sealed_segments_at_growth: $sealed,
-      short_segments_at_growth: $short, heal_max_segments_per_pass: $cap,
+      short_segments_at_growth: $short, heal_max_segments_per_pass: $cap, copies_timeout_s: $copies_timeout_s,
       verbatim_replication: $verbatim, batch_format: $batch}')
 }
 
@@ -102,6 +107,15 @@ sealed_copies() {
     sealed = for {_id, segment} <- metadata.segments, segment.state == :sealed, do: segment
     short = Enum.count(sealed, fn segment -> length(Enum.uniq(segment.replica_set)) < 3 end)
     IO.puts(\"sealed=#{length(sealed)} short=#{short}\")" | grep -E '^sealed=' | tail -1
+}
+
+# The seconds to wait for every sealed segment to have three copies, for $1 segments short of them: twice the heal
+# passes they take at MALACHI_HEAL_MAX_SEGMENTS_PER_PASS each, one pass per heal interval, and never below
+# COPIES_FLOOR_S. A fixed wait failed a healthy run whose copies took a little longer than the others did.
+copies_timeout_s() {
+  cap=$MALACHI_HEAL_MAX_SEGMENTS_PER_PASS
+  scaled=$(( 2 * ((${1:-0} + cap - 1) / cap) * HEAL_INTERVAL_S ))
+  echo $(( scaled > COPIES_FLOOR_S ? scaled : COPIES_FLOOR_S ))
 }
 
 # Waits until every sealed segment has three copies, polling every 5 seconds for up to COPIES_TIMEOUT_S; prints
@@ -168,6 +182,7 @@ at_growth=$(sealed_copies)
 SEALED_AT_GROWTH=$(sed -nE 's/^sealed=([0-9]+) short=[0-9]+$/\1/p' <<<"$at_growth")
 SHORT_AT_GROWTH=$(sed -nE 's/^sealed=[0-9]+ short=([0-9]+)$/\1/p' <<<"$at_growth")
 [ "${SHORT_AT_GROWTH:-0}" -gt 0 ] || fail "no sealed segment to copy at the growth (${at_growth:-no answer}): the drill would prove nothing about the copies"
+[ -n "$COPIES_TIMEOUT_S" ] || COPIES_TIMEOUT_S=$(copies_timeout_s "$SHORT_AT_GROWTH")
 grown_from=$SECONDS
 event "p2: malachi1 recreated with the three-node list"
 export GROW_NODES_1=$ALL_NODES
@@ -193,7 +208,7 @@ say "phase 3: every sealed segment to three copies"
 if FIRST_COPIES_S=$(await_three_copies "$grown_from"); then
   echo "every sealed segment (${SHORT_AT_GROWTH} of ${SEALED_AT_GROWTH} short at the growth) has three copies, ${FIRST_COPIES_S}s after malachi1 was reconfigured"
 else
-  fail "sealed segments short of three copies after ${COPIES_TIMEOUT_S}s: $FIRST_COPIES_S"
+  fail "sealed segments short of three copies after ${COPIES_TIMEOUT_S}s (${SHORT_AT_GROWTH} short at the growth): $FIRST_COPIES_S"
   FIRST_COPIES_S=""
 fi
 

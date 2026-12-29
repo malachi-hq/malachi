@@ -146,7 +146,31 @@ defmodule GrowChaosTest do
 
     test "when sealed segments never reach three copies", ctx do
       assert {output, 1} = run_drill(ctx, [{"STUB_SHORT", "3"}, {"COPIES_TIMEOUT_S", "20"}])
-      assert output =~ "sealed segments short of three copies after 20s: never (sealed=12 short=3)"
+
+      assert output =~
+               "sealed segments short of three copies after 20s (12 short at the growth): never (sealed=12 short=3)"
+    end
+
+    test "waits for the copies twice the heal passes the segments short at the growth take, no less than the floor",
+         ctx do
+      # 400 short at 8 a pass: 50 passes of 5 s, 250 s, doubled.
+      assert {_output, 0} = run_drill(ctx, [{"COPIES_TIMEOUT_S", ""}, {"STUB_SEALED", "400"}, {"COPIES_FLOOR_S", "60"}])
+      assert copies_timeout(ctx) == 500
+      File.rm!(ctx.log)
+
+      # 401 take one pass more.
+      assert {_output, 0} = run_drill(ctx, [{"COPIES_TIMEOUT_S", ""}, {"STUB_SEALED", "401"}, {"COPIES_FLOOR_S", "60"}])
+      assert copies_timeout(ctx) == 510
+      File.rm!(ctx.log)
+
+      # 12 short take 2 passes, 20 s: the floor holds.
+      assert {_output, 0} = run_drill(ctx, [{"COPIES_TIMEOUT_S", ""}, {"COPIES_FLOOR_S", "60"}])
+      assert copies_timeout(ctx) == 60
+    end
+
+    test "a fixed wait for the copies is kept as given", ctx do
+      assert {_output, 0} = run_drill(ctx, [{"STUB_SEALED", "400"}])
+      assert copies_timeout(ctx) == 60
     end
 
     test "when the single node sealed nothing, so the growth would have nothing to copy", ctx do
@@ -185,6 +209,9 @@ defmodule GrowChaosTest do
       stderr_to_stdout: true
     )
   end
+
+  defp copies_timeout(ctx),
+    do: ctx.result |> File.read!() |> Jason.decode!() |> get_in(["details", "copies_timeout_s"])
 
   defp docker_calls(ctx), do: ctx.log |> File.read!() |> String.split("\n", trim: true)
 
