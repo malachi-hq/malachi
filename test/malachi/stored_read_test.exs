@@ -128,6 +128,18 @@ defmodule Malachi.Broker.StoredReadTest do
     assert read(ref, @segment, 2, 9, @limits) == ReplicationServer.read(ref, @segment, 2, 9)
   end
 
+  test "a damaged record is never served, whichever frame of the read it is in" do
+    {ref, _server, path} = holding([~w(a b c)], :record)
+    assert {:ok, [_ | _]} = ReplicationServer.read(ref, @segment, 0, 1)
+    {:ok, _summary, first, _rest} = Frames.summarize_one(:record, File.read!(path))
+    {:ok, fd} = :file.open(path, [:read, :write, :raw, :binary])
+    :ok = :file.pwrite(fd, first + 30, <<0xFFFFFFFF::32>>)
+    :ok = :file.close(fd)
+
+    assert {:ok, [%{value: "a"}]} = read(ref, @segment, 0, 9, @limits)
+    assert read(ref, @segment, 1, 9, @limits) == ReplicationServer.read(ref, @segment, 1, 9)
+  end
+
   describe "for a page that holds nothing yet" do
     @slice %{key_start: 0, key_end: 16, keyspace_size: 16}
 

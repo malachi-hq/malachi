@@ -5,6 +5,7 @@ defmodule Malachi.Log.ReadFramesTest do
   use ExUnitProperties
 
   alias Malachi.BatchCodec
+  alias Malachi.Broker.StoredRead
   alias Malachi.Log
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
@@ -322,14 +323,50 @@ defmodule Malachi.Log.ReadFramesTest do
       end
     end
 
-    test "damage is reported when the read reaches it, after what comes before", %{tmp_dir: dir} do
+    test "a header that is damaged is reported when the read reaches it, after what comes before", %{tmp_dir: dir} do
       store = seed(dir, :batch, [~w(a b), ~w(c d), ~w(e)], index_interval: 1)
-      {2, position, size} = dir |> path() |> File.read!() |> then(&frames(:batch, &1)) |> Enum.at(1)
-      flip(path(dir), position + size - 1)
+      {2, position, _size} = dir |> path() |> File.read!() |> then(&frames(:batch, &1)) |> Enum.at(1)
+      flip(path(dir), position)
 
       assert {:ok, %{first: 0, last: 1}} = ElixirStore.read_batches(store, 0, 9, @limits)
-      assert ElixirStore.read_batches(store, 3, 9, @limits) == {:error, {:damaged, 2, :bad_crc}}
+      assert ElixirStore.read_batches(store, 3, 9, @limits) == {:error, {:damaged, 2, :bad_magic}}
       assert {:ok, %{first: 4}} = ElixirStore.read_batches(store, 4, 9, @limits)
+    end
+
+    test "damage only a CRC shows is left to the reader, who takes nothing from that frame on", %{tmp_dir: dir} do
+      for {format, id} <- [record: "r", batch: "b"] do
+        store = seed(Path.join(dir, id), format, [~w(a b), ~w(c), ~w(d)], index_interval: 1)
+        file = path(Path.join(dir, id))
+        {2, position, size} = file |> File.read!() |> then(&frames(format, &1)) |> Enum.find(&(elem(&1, 0) == 2))
+        flip(file, position + size - 1)
+
+        assert {:ok, %{first: 0, last: 3, bytes: bytes}} = ElixirStore.read_batches(store, 0, 9, @limits)
+        assert {:ok, read} = StoredRead.records(format, bytes, 0, 9, @big)
+        assert Enum.map(read, & &1.value) == ~w(a b)
+
+        assert {:ok, %{first: 2, bytes: bytes}} = ElixirStore.read_batches(store, 2, 9, @limits)
+        assert StoredRead.records(format, bytes, 2, 9, @big) in [{:ok, []}, {:error, :bad_crc}]
+      end
+    end
+
+    test "the walk to the frame and the run are one read, and the run is as long as asked for", %{tmp_dir: dir} do
+      values = for i <- 1..400, do: "#{i}" <> String.duplicate("x", 60)
+
+      for {format, id} <- [record: "r", batch: "b"] do
+        store = seed(Path.join(dir, id), format, Enum.map(values, &[&1]), [])
+        stored = File.read!(path(Path.join(dir, id)))
+        frames = frames(format, stored)
+
+        for offset <- [0, 1, 39, 200, 399], max_bytes <- [1, 500, 5_000, @big] do
+          {:ok, run} = ElixirStore.read_batches(store, offset, 1_000, %{@limits | max_bytes: max_bytes})
+          {^offset, position, size} = Enum.at(frames, offset)
+          assert run.first == offset
+          assert run.bytes == binary_part(stored, position, byte_size(run.bytes))
+          # no frame that would still have fit was left out
+          assert byte_size(run.bytes) + size > max_bytes or run.last == 399
+          assert byte_size(run.bytes) <= max(max_bytes, size)
+        end
+      end
     end
 
     test "a declared hole is stepped over, and never entered", %{tmp_dir: dir} do

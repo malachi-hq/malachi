@@ -3,6 +3,7 @@ defmodule Malachi.Log.SealedReaderTest do
   use ExUnitProperties
 
   alias Malachi.Broker.StoredRead
+  alias Malachi.Broker.StoredRead
   alias Malachi.Log
   alias Malachi.Log.Manifest
   alias Malachi.Log.Record
@@ -163,8 +164,11 @@ defmodule Malachi.Log.SealedReaderTest do
 
     test "a checksum", ctx do
       overwrite(file(ctx.directory, @start, :log), ctx.positions[102] + 40, <<0xFFFF::16>>)
-      assert {{:error, {:damaged, 102, :bad_crc}}, _reader} = SealedReader.read(ctx.reader, 103, 9, @limits)
-      assert {{:ok, %{first: 100, last: 101}}, _reader} = SealedReader.read(ctx.reader, 100, 9, @limits)
+      # is left to who reads the run, and takes nothing from that frame on
+      assert {{:ok, %{first: 102, bytes: bytes}}, _reader} = SealedReader.read(ctx.reader, 103, 9, @limits)
+      assert StoredRead.records(:batch, bytes, 103, 9, 1_048_576) == {:error, :bad_crc}
+      assert {{:ok, %{first: 100, bytes: bytes}}, _reader} = SealedReader.read(ctx.reader, 100, 9, @limits)
+      assert {:ok, [%{value: "a"}, %{value: "b"}]} = StoredRead.records(:batch, bytes, 100, 9, 1_048_576)
     end
 
     test "a base offset one off, which no checksum covers", ctx do

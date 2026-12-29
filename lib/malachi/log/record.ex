@@ -196,6 +196,24 @@ defmodule Malachi.Log.Record do
     end
   end
 
+  @doc "What `Malachi.Log.Frames.peek_one/2` answers of a record frame: read off its header, the CRC not checked."
+  @spec peek_one(binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: 1}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, atom()}
+  def peek_one(<<@magic::16, length::32, _crc::32, payload::binary-size(length), rest::binary>>)
+      when length >= @fixed_payload_size do
+    <<offset::64, _fields::binary>> = payload
+    {:ok, %{base_offset: offset, count: 1}, @frame_header_size + length, rest}
+  end
+
+  # Not a whole frame: what it is instead is told as for any other scan.
+  def peek_one(binary) do
+    with {:ok, summary, size, rest} <- summarize_one(binary, :skip),
+         do: {:ok, Map.take(summary, [:base_offset, :count]), size, rest}
+  end
+
   defp scan_expiry(:read, payload), do: payload_expiry(payload)
   defp scan_expiry(:unstamped, _payload), do: Expiry.empty()
   defp scan_expiry(:skip, _payload), do: :unknown

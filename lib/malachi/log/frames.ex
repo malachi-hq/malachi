@@ -83,6 +83,19 @@ defmodule Malachi.Log.Frames do
   end
 
   @doc """
+  Where the whole frame at the front of `binary` starts in the offsets and how many records it says it holds, read off
+  its header: its CRC is NOT checked, so this is for a caller that hands the frame to one that does. Anything but a
+  whole frame answers as `summarize_one/3` does.
+  """
+  @spec peek_one(format() | nil, binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: pos_integer()}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, term()}
+  def peek_one(:batch, binary), do: BatchFrame.peek_one(binary)
+  def peek_one(_record_or_none, binary), do: Record.peek_one(binary)
+
+  @doc """
   Every record of every complete, valid frame at the front of `binary`, with its offset, and how many bytes
   those frames take. Stops at the first frame that is incomplete, blank or wrong, like
   `Malachi.Log.Record.decode_all/1`. A batch whose entries cannot be read stops the run there too: its bytes

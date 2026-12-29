@@ -123,7 +123,8 @@ defmodule Malachi.Storage.SegmentStore do
   @doc """
   Reads committed frames as they are stored, for a consumer: whole frames, the first one HOLDING `offset`, so it can
   start below it, and the others while they end within `max_records` of `offset`. The first is answered whole however
-  many records it holds, and nothing is decoded: the reader takes from the run the records it asked for.
+  many records it holds, and nothing is decoded: the reader takes from the run the records it asked for. Nor is any
+  CRC checked: the frames were followed by their headers, and the reader checks each one it uses.
 
   Answers as `c:read_frames/4` does, without `{:inside, last}`, or `{:large_frame, bytes}` when a frame on the way
   claims more than `max_frame`, which is then not read. The claim comes from a header nothing has verified.

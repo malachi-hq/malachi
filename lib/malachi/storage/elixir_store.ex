@@ -2019,9 +2019,9 @@ defmodule Malachi.Storage.ElixirStore do
       {:error, {:offset_gap, offset, target}}
     else
       from_hint(store, offset, region_start, fn position, expected, window ->
-        case seek_frame(store, position, expected, offset, {window, :infinity}) do
-          {:ok, position} -> frames_at(store, position, offset, to_offset, max_bytes)
-          {:inside, _position, _first, last} -> {:inside, last}
+        case seek_frame(store, position, expected, offset, {window, :infinity, &next_frame/3}) do
+          {:ok, position, _chunk} -> frames_at(store, position, offset, to_offset, max_bytes)
+          {:inside, _position, _first, last, _chunk} -> {:inside, last}
           stopped -> stopped
         end
       end)
@@ -2086,15 +2086,20 @@ defmodule Malachi.Storage.ElixirStore do
   end
 
   # The run whose first frame holds `offset`, walking from `position`, where a frame starts at `expected`.
+  #
+  # Frames are followed by their headers, without their CRCs: whoever reads the run checks each frame it uses, and this
+  # may be the process that also takes the writes. A header that lies leads to bytes that are no frame, or to one that
+  # starts at another offset. The walk and the run are one read of the file: the frame looked for starts less than one
+  # window past `position`, so a read of the window and the bytes asked for holds both.
   defp holding_at(store, position, expected, window, offset, max_records, limits, stop \\ nil) do
     readable_end = stop || Segment.end_offset(store.segment)
 
-    case seek_frame(store, position, expected, offset, {window, limits.max_frame}) do
-      {:ok, position} ->
-        batches_at(store, position, offset, offset + max_records, readable_end, limits)
+    case seek_frame(store, position, expected, offset, {window + limits.max_bytes, limits.max_frame, &peek_frame/3}) do
+      {:ok, position, chunk} ->
+        batches_at(store, position, chunk, offset, offset + max_records, readable_end, limits)
 
-      {:inside, position, first, _last} ->
-        batches_at(store, position, first, offset + max_records, readable_end, limits)
+      {:inside, position, first, _last, chunk} ->
+        batches_at(store, position, chunk, first, offset + max_records, readable_end, limits)
 
       stopped ->
         stopped
@@ -2122,12 +2127,13 @@ defmodule Malachi.Storage.ElixirStore do
 
   # Walks frames from `position`, where one starts at `expected`, until the one that starts at `offset`, reading
   # `window` bytes at a time: what is read here is only walked over, so it is no more than the walk needs. An offset
-  # inside a frame answers `{:inside, position, first, last}`, that frame's place and its first and last offsets.
-  defp seek_frame(_store, position, offset, offset, _reading), do: {:ok, position}
+  # inside a frame answers `{:inside, position, first, last}`, that frame's place and its first and last offsets. Both
+  # answers end with what was read of the file from that frame on, `<<>>` when nothing was.
+  defp seek_frame(_store, position, offset, offset, _reading), do: {:ok, position, <<>>}
 
-  defp seek_frame(store, position, expected, offset, {window, max_frame} = reading) do
+  defp seek_frame(store, position, expected, offset, {window, max_frame, frame_at} = reading) do
     with {:ok, chunk} <- read_frames_at(store, position, window, expected, max_frame) do
-      case next_frame(store.format, chunk, expected) do
+      case frame_at.(store.format, chunk, expected) do
         {:ok, _summary, _size, _rest} -> seek_in(store, chunk, position, expected, offset, reading)
         stop -> stopped(stop, expected)
       end
@@ -2136,15 +2142,15 @@ defmodule Malachi.Storage.ElixirStore do
 
   # What stops the walk inside a chunk (its end, or a frame that is not one) is read again as the front of the
   # next chunk, where it is told apart.
-  defp seek_in(_store, _chunk, position, offset, offset, _reading), do: {:ok, position}
+  defp seek_in(_store, chunk, position, offset, offset, _reading), do: {:ok, position, chunk}
 
-  defp seek_in(store, chunk, position, expected, offset, reading) do
-    case next_frame(store.format, chunk, expected) do
+  defp seek_in(store, chunk, position, expected, offset, {_window, _max_frame, frame_at} = reading) do
+    case frame_at.(store.format, chunk, expected) do
       {:ok, %{count: count}, size, rest} when expected + count <= offset ->
         seek_in(store, rest, position + size, expected + count, offset, reading)
 
       {:ok, %{count: count}, _size, _rest} ->
-        {:inside, position, expected, expected + count - 1}
+        {:inside, position, expected, expected + count - 1, chunk}
 
       _stops_the_chunk ->
         seek_frame(store, position, expected, offset, reading)
@@ -2161,7 +2167,7 @@ defmodule Malachi.Storage.ElixirStore do
           cut_frame(store, chunk, offset, to_offset)
 
         {:ok, %{count: count}, size, rest} ->
-          {:ok, whole_run(store, chunk, offset, offset + count, to_offset, size, rest)}
+          {:ok, whole_run(store, chunk, offset, offset + count, to_offset, size, rest, &next_frame/3)}
 
         other ->
           stopped(other, offset)
@@ -2170,15 +2176,15 @@ defmodule Malachi.Storage.ElixirStore do
   end
 
   # The frames from `position` for a consumer: the first, which starts at `first`, whole, and the ones after it that end
-  # by `to_offset`.
-  defp batches_at(store, position, first, to_offset, readable_end, limits) do
-    with {:ok, chunk} <- read_frames_at(store, position, limits.max_bytes, first, limits.max_frame) do
-      case next_frame(store.format, chunk, first) do
+  # by `to_offset`. `read` is what the walk to it already read from there on.
+  defp batches_at(store, position, read, first, to_offset, readable_end, limits) do
+    with {:ok, chunk} <- frames_read(store, position, read, first, limits) do
+      case peek_frame(store.format, chunk, first) do
         {:ok, %{count: count}, _size, _rest} when first + count > readable_end ->
           {:error, {:damaged, first, :past_the_readable_end}}
 
         {:ok, %{count: count}, size, rest} ->
-          {:ok, whole_run(store, chunk, first, first + count, min(to_offset, readable_end), size, rest)}
+          {:ok, whole_run(store, chunk, first, first + count, min(to_offset, readable_end), size, rest, &peek_frame/3)}
 
         other ->
           stopped(other, first)
@@ -2186,16 +2192,25 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
+  # The bytes a read of `max_bytes` from `position` gives, out of `read` when it holds them.
+  defp frames_read(store, position, read, first, limits) do
+    wanted = min(max(limits.max_bytes, @min_frame_window_bytes), store.write_position - position)
+
+    if wanted > 0 and byte_size(read) >= wanted and Frames.claimed_size(read) <= wanted,
+      do: {:ok, binary_part(read, 0, wanted)},
+      else: read_frames_at(store, position, limits.max_bytes, first, limits.max_frame)
+  end
+
   # The first frame of `chunk`, which ends at `next_offset` and takes `size` bytes, with those of `rest` that follow.
-  defp whole_run(store, chunk, first, next_offset, to_offset, size, rest) do
-    {next_offset, size} = whole_frames(store.format, rest, next_offset, to_offset, size)
+  defp whole_run(store, chunk, first, next_offset, to_offset, size, rest, frame_at) do
+    {next_offset, size} = whole_frames(store.format, rest, next_offset, to_offset, size, frame_at)
     run(store, first, next_offset, binary_part(chunk, 0, size))
   end
 
-  defp whole_frames(format, binary, expected, to_offset, total) do
-    case next_frame(format, binary, expected) do
+  defp whole_frames(format, binary, expected, to_offset, total, frame_at) do
+    case frame_at.(format, binary, expected) do
       {:ok, %{count: count}, size, rest} when expected + count <= to_offset ->
-        whole_frames(format, rest, expected + count, to_offset, total + size)
+        whole_frames(format, rest, expected + count, to_offset, total + size, frame_at)
 
       _stops_the_run ->
         {expected, total}
@@ -2221,13 +2236,16 @@ defmodule Malachi.Storage.ElixirStore do
     )
   end
 
-  # The frame at the front of `binary`, which must start at `expected`.
-  defp next_frame(format, binary, expected) do
-    case Frames.summarize_one(format, binary, :skip) do
-      {:ok, %{base_offset: base}, _size, _rest} when base != expected -> {:error, {:offset_gap, expected, base}}
-      frame_or_stop -> frame_or_stop
-    end
-  end
+  # The frame at the front of `binary`, which must start at `expected`, checked against its CRC.
+  defp next_frame(format, binary, expected), do: format |> Frames.summarize_one(binary, :skip) |> starting_at(expected)
+
+  # The same by its header alone, for a reader that checks the CRC itself.
+  defp peek_frame(format, binary, expected), do: format |> Frames.peek_one(binary) |> starting_at(expected)
+
+  defp starting_at({:ok, %{base_offset: base}, _size, _rest}, expected) when base != expected,
+    do: {:error, {:offset_gap, expected, base}}
+
+  defp starting_at(frame_or_stop, _expected), do: frame_or_stop
 
   # Inside the committed bytes there is always a whole frame to find, so anything else is damage.
   defp stopped({:error, {:offset_gap, _expected, _found}} = gap, _offset), do: gap
