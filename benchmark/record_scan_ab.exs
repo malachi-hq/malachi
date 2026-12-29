@@ -15,8 +15,10 @@
 #                 unequal records and a 16 MiB batch, so the first reads scan cold         limit: p999 and
 #                 segments; this tree in every arm                                         the longest stall
 #   open          this tree alone: opening a search over a topic of 4000 sealed            recorded, no
-#                 segments (the metadata sample and the broker's view), and the two         limit
-#                 reads of a lag pass over it (the metadata, and the range ends)
+#                 segments (the metadata sample and the broker's view), the two reads       limit
+#                 of a lag pass over it (the metadata, and the range ends), and what
+#                 the console's mirror asks of the broker: all of the metadata, what
+#                 changed when nothing did and when a segment opened, against a copy
 #   group_lag     produce and consume while the consumer group lag is measured every        the 95% interval
 #                 second, 15 times as often as it ships (branch arm), or never (main       up to 5% slower
 #                 arms), with 50 groups on a topic of 4000 sealed segments and on the
@@ -31,6 +33,8 @@
 #   console_X     one part of what the tabs of console ask, alone, to tell which part a      the same, to
 #                 cost comes from: streams, lists (topics, segments, groups and            find a cost, not
 #                 signals), groups (the standing of those in view) or ready                to pass
+#
+# AB_SEGMENTS changes the 4000 segments of open, group_lag and console, for how a cost grows with them.
 #
 # The searches use a key prefix nothing matches, so they read every range from the start and hand out
 # nothing: the most a search reads for the least it shows. A produce sample is 32 closed-loop producers over
@@ -93,6 +97,7 @@ defmodule RecordScanAB do
       for _ <- 1..5, do: timed(fn -> {:ok, [_view]} = MetadataServer.query(control_plane(), &Metadata.lag_views/1) end)
 
     range_ends = for _ <- 1..5, do: timed(fn -> BrokerServer.range_ends(@broker) end)
+    mirrored = mirror_costs()
 
     ABRun.emit(%{
       p50: PairedStats.median(view),
@@ -102,7 +107,8 @@ defmodule RecordScanAB do
       view_bytes: :erlang.external_size(built),
       lag_views_us: PairedStats.median(lag_views),
       range_ends_us: PairedStats.median(range_ends),
-      segments: 4_000
+      mirror: mirrored,
+      segments: sealed_segments()
     })
   end
 
@@ -199,11 +205,44 @@ defmodule RecordScanAB do
 
   # --- the data the searches read ---
 
-  # One range with 4000 sealed segments that exist in the control plane only.
+  # What the broker takes to answer the console's mirror, against handing over all of its metadata. A second apart, as
+  # the console samples, so the metadata was read again from the control plane in between, as on every node.
+  defp mirror_costs do
+    ask = fn since ->
+      Process.sleep(1_100)
+      started = System.monotonic_time(:microsecond)
+      {version, _changes} = BrokerServer.metadata_changes(@broker, since, 30_000)
+      {System.monotonic_time(:microsecond) - started, version}
+    end
+
+    {first_us, version} = ask.(nil)
+
+    {unchanged, version} = Enum.map_reduce(1..5, version, fn _, since -> ask.(since) end)
+
+    {opened, _version} =
+      Enum.map_reduce(1..5, version, fn i, since ->
+        {:ok, _root} = BrokerServer.create_topic(@broker, "ab-mirror-#{i}", 4)
+        {:ok, _placements} = BrokerServer.produce(@broker, "ab-mirror-#{i}", [Record.new("v", key: "k")])
+        ask.(since)
+      end)
+
+    copy = for _ <- 1..5, do: timed(fn -> BrokerServer.metadata(@broker) end)
+
+    %{
+      first_us: first_us,
+      unchanged_us: PairedStats.median(unchanged),
+      segment_opened_us: PairedStats.median(opened),
+      copy_us: PairedStats.median(copy)
+    }
+  end
+
+  defp sealed_segments, do: env("AB_SEGMENTS", 4_000)
+
+  # One range with that many sealed segments that exist in the control plane only.
   defp preload_sealed do
     {:ok, root} = BrokerServer.create_topic(@broker, @scan_topic, 4)
 
-    for command <- seal_commands(root, 4_000) do
+    for command <- seal_commands(root, sealed_segments()) do
       {:ok, :ok} = MetadataServer.command(control_plane(), command, 30_000)
     end
   end

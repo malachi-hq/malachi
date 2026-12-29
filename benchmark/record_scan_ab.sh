@@ -10,6 +10,7 @@
 #   AB_REPS   repetitions per arm (default 7, a verdict needs at least 5)
 #   AB_CASES  the cases to run (default: routes scan_record scan_batch cold group_lag console open)
 #   AB_DUR    measured seconds of a produce sample (default 12)
+#   AB_SEGMENTS  sealed segments of open, group_lag and console (default 4000)
 set -eu
 
 BASELINE=$(cd "$1" && pwd)
