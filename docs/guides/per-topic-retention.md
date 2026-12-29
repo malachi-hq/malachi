@@ -258,6 +258,11 @@ old. An append is answered `policy_unavailable` only when the read fails and the
 for **a topic bound to any policy**, even one that sets no `default_ttl_ms`, since the node cannot tell before it
 has read it. A topic bound to no policy never waits.
 
+Which policy a topic is bound to is part of the metadata each node keeps a copy of and refreshes about once a
+second. So for about a second after a `bind`, a node can still write the topic's messages under the old binding,
+or with no TTL when there was none; and a node that cannot reach the nodes that hold that metadata goes on with the last
+binding it read until it can. Those messages keep the lifetime they were given.
+
 ## Waiting for consumer groups
 
 The rules above look at the data and never at who has read it: a group stopped for longer than
