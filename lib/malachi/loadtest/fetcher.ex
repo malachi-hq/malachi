@@ -13,6 +13,11 @@ defmodule Malachi.Loadtest.Fetcher do
   ranges it reads is the `:ranges` option: every active one (`nil`, the default), or only those a group
   member was handed (their sequence numbers). As the Node fetcher (`scripts/lib/fetcher.js`) does all three.
 
+  `:older` is for the chaos checker, which reads a cluster while it is upgraded: `{key, decode}`, the `fetch_range` key
+  of an older release and what turns the payload of its page into the one of this release's. A request a node answers
+  `unknown_api_key` is then made again on that key, on the same connection. Any other client of a node of an older
+  release is refused.
+
   The connections are passive (a request, then its answer); connections, routes and their backoffs go
   through `Malachi.Loadtest.Links`, and lanes and what a split hands its children through
   `Malachi.Loadtest.ReadLanes`. A fetch is answered as one of:
@@ -84,6 +89,7 @@ defmodule Malachi.Loadtest.Fetcher do
     at_tail: :restart,
     start_from: :earliest,
     ranges: nil,
+    older: nil,
     unroutable: %{},
     conns: %{},
     sockets: %{},
@@ -99,8 +105,8 @@ defmodule Malachi.Loadtest.Fetcher do
   @doc """
   A fetcher routing by `router` and connecting with `conn_opts`. Options: `:max`, records per page at most
   (100); `:at_tail`, `:restart` (the default) or `:wait`; `:start_from`, `:earliest` (the default) or
-  `{:committed, group}`; and `:ranges`, `nil` (the default) or the sequence numbers of the ranges to read
-  (see the moduledoc).
+  `{:committed, group}`; `:ranges`, `nil` (the default) or the sequence numbers of the ranges to read; and
+  `:older` (see the moduledoc).
   """
   @spec new(Router.t(), keyword(), keyword()) :: t()
   def new(%Router{} = router, conn_opts, opts \\ []) do
@@ -130,7 +136,8 @@ defmodule Malachi.Loadtest.Fetcher do
       max: Options.positive!(opts, :max, 100),
       at_tail: at_tail,
       start_from: start_from,
-      ranges: ranges
+      ranges: ranges,
+      older: Keyword.get(opts, :older)
     }
   end
 
@@ -244,7 +251,7 @@ defmodule Malachi.Loadtest.Fetcher do
 
       t0 = System.monotonic_time(:microsecond)
 
-      case Conn.request(conn, Wire.fetch_range_key(), corr, Wire.encode_fetch_range_req(req)) do
+      case request_page(conn, corr, Wire.encode_fetch_range_req(req), f.older) do
         {:ok, 0, payload, conn} ->
           latency_us = System.monotonic_time(:microsecond) - t0
           %{size: size, ranges: ranges} = Router.routes(f.router, topic)
@@ -266,6 +273,22 @@ defmodule Malachi.Loadtest.Fetcher do
       {:error, :unadvertised} ->
         {f |> bump(:redirects) |> hold_routes(topic, now), :redirected}
     end
+  end
+
+  defp request_page(conn, corr, req, older) do
+    case Conn.request(conn, Wire.fetch_range_key(), corr, req) do
+      {:ok, code, refusal, conn} when code != 0 and older != nil ->
+        if Wire.decode_error_reason(refusal) == "unknown_api_key",
+          do: request_older(conn, corr, req, older),
+          else: {:ok, code, refusal, conn}
+
+      answer ->
+        answer
+    end
+  end
+
+  defp request_older(conn, corr, req, {key, decode}) do
+    with {:ok, 0, payload, conn} <- Conn.request(conn, key, corr, req), do: {:ok, 0, decode.(payload), conn}
   end
 
   # Where a range's next fetch starts after a page: past it; or, when it brought nothing new, back at the

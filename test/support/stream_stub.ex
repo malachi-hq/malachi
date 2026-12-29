@@ -7,7 +7,7 @@ defmodule Malachi.Test.StreamStub do
   itself, `topic_routes` gives the routes set with `set_routes/3` (one range, 0, until then), an
   `open_stream` opens the next stream id, and every `append` is acknowledged unless `set_appends/2`
   says otherwise (left unanswered, or acknowledged late after the first few). `overrides`, given at start and changed with `set_override/3`, replace the answer to a
-  key: `:close` (the connection), `:silent` (no answer), `{:error, reason}`, or for `cluster_state`
+  key: `:close` (the connection), `:silent` (no answer), `{:error, reason}`, `{:payload, binary}` (a success with that payload), or for `cluster_state`
   `:streams_off` (the answer of a node of a release that served the stream keys only behind the
   `producer_streams` flag, with it off), or for an append
   `{:refuse_append, reason}` (an acknowledgement naming it as failed, counted by `refused/1`), or for an
@@ -192,6 +192,10 @@ defmodule Malachi.Test.StreamStub do
 
           {:error, reason} ->
             :gen_tcp.send(sock, error_body(corr, reason))
+            serve(stub, sock)
+
+          {:payload, payload} ->
+            :gen_tcp.send(sock, ok_body(corr, payload))
             serve(stub, sock)
 
           {:delay, ms, reply} ->
