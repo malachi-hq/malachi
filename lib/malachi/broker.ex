@@ -206,7 +206,7 @@ defmodule Malachi.Broker do
             # frontend does not know where their durable data ends. Until a recovery or a produce learns
             # it, a consume of one (`read_consume/5`, the path every consumer takes) refuses instead of
             # serving a page clamped at a guessed horizon: an empty page there is a successful wrong
-            # answer. The offset reads (`read/5`, `stream_history/5`) are not gated: no consumer reaches
+            # answer. The offset read (`read/5`) is not gated: no consumer reaches
             # them. See `seed_unrecovered_range/3`.
             unrecovered: %{},
             # Where each range's records are known to be durable: the offset after the last record of a
@@ -927,7 +927,7 @@ defmodule Malachi.Broker do
 
   This is a PHYSICAL read: it serves what is stored at `offset` and is not clamped by the range's
   logical start, so it returns records a purge (#198) removed from every consumer, and those whose TTL has
-  passed. No client request reaches it; consumers read through `read_consume/5` and `stream_history/5`, which are clamped.
+  passed. No client request reaches it; consumers read through `read_consume/5`, which is clamped.
   """
   @spec read(t(), Metadata.range_id(), non_neg_integer(), pos_integer(), read_fun()) ::
           {:ok, [Record.t()]} | :eof | {:error, term()}
@@ -2013,62 +2013,18 @@ defmodule Malachi.Broker do
   # applied it (`Malachi.Cluster.ReplicatedMetadata`); the next re-seed installs the replicated value.
   defp replay_apply(metadata, command), do: Metadata.apply(metadata, command, System.system_time(:millisecond))
 
-  @typedoc "Opaque cursor for `stream_history/5`: `:start`, an internal position, or `:done`."
-  @type history_cursor :: :start | {non_neg_integer(), non_neg_integer()} | :done
-
   @typedoc """
   Opaque per-range consume position for `read_consume/5`: `:start`, or an internal
-  `{source_index, source_offset}`. Unlike `history_cursor`, it has no `:done`: the active range is
-  tailed, so consumption never terminates.
+  `{source_index, source_offset}`. It has no end: the active range is tailed, so consumption never
+  terminates.
   """
   @type consume_cursor :: :start | {non_neg_integer(), non_neg_integer()}
 
   @doc """
-  Streams one bounded page of a range's **cross-epoch** history: records its sealed ancestors
-  hold for this range's keyspace slice (oldest first, in happens-before order), then the range's
-  own records. The lineage comes from the control plane (`Metadata` `parents`); ancestor records
-  are filtered to the range's slice via `Keyspace`, and segments are read through `read_fun`.
-
-  Returns `{:ok, records, next_cursor}`; call again with `next_cursor` until it is `:done`. A page
-  may be empty while `next_cursor` is not `:done`. `{:error, :no_such_range}` if the range is
-  unknown.
-  """
-  @spec stream_history(t(), Metadata.range_id(), history_cursor(), pos_integer(), read_fun()) ::
-          {:ok, [Record.t()], history_cursor()} | {:error, term()}
-  def stream_history(broker, range_id, cursor, max_records, read_fun)
-
-  def stream_history(%__MODULE__{}, _range_id, :done, _max_records, _read_fun), do: {:ok, [], :done}
-
-  def stream_history(%__MODULE__{} = broker, range_id, cursor, max_records, read_fun)
-      when is_integer(max_records) and max_records > 0 do
-    case DSRSM.get_range(broker.dsrsm, topic_of_range(range_id), range_id) do
-      nil ->
-        {:error, :no_such_range}
-
-      range ->
-        sources = history_sources(range_id, range)
-        {source_index, source_offset} = RangeHistory.normalize(cursor)
-        view = ReadView.new(broker, [range_id])
-        read_history_page(view, sources, source_index, source_offset, max_records, read_fun)
-    end
-  end
-
-  @doc """
-  Convenience that pages `stream_history/5` to the end and returns every record as one ordered
-  list. Loads the whole history into memory, for bounded/administrative use.
-  """
-  @spec read_history(t(), Metadata.range_id(), read_fun()) ::
-          {:ok, [Record.t()]} | {:error, term()}
-  def read_history(%__MODULE__{} = broker, range_id, read_fun) do
-    drain_history(broker, range_id, :start, [], read_fun)
-  end
-
-  @doc """
   Reads up to `max_records` of `range_id`'s **cross-epoch** stream for live consumption: first the
   records its sealed ancestors hold for this range's keyspace slice (oldest first, in
-  happens-before order), then the range's own records, and it **tails** the active range. Unlike
-  `stream_history/5`, the self source never terminates: when the range is caught up it returns an
-  empty page whose cursor stays on the self source, so records produced later are delivered on a
+  happens-before order), then the range's own records, and it **tails** the active range: the self
+  source never terminates, and when the range is caught up it returns an empty page whose cursor stays on the self source, so records produced later are delivered on a
   later call. This is what lets a consumer drain a range's full history across splits/merges (the
   pre-split records live in the now-sealed parent's segments) without ever seeing partition/offset.
 
@@ -3238,46 +3194,8 @@ defmodule Malachi.Broker do
 
   # Never read below the earliest offset a source still serves. Retention deletes the oldest segments and
   # a purge moves the logical start, so a position under that floor points at data that is gone or no
-  # longer served; both readers clamp through here, and the consume path reports the difference as
-  # skipped.
+  # longer served; the consume path reports the difference as skipped.
   defp clamp_to_stored(view, range_id, offset), do: max(offset, earliest_offset(view, range_id))
-
-  defp read_history_page(view, sources, source_index, source_offset, max_records, read_fun) do
-    case Enum.at(sources, source_index) do
-      nil ->
-        {:ok, [], :done}
-
-      {source_range_id, filter_range} ->
-        source_offset = clamp_to_stored(view, source_range_id, source_offset)
-        now_ms = ReadView.now_ms(view)
-
-        # The history read keeps its shape: it has no production caller that could act on a skip, so
-        # it steps over missing data exactly as the consume path does and says nothing about it.
-        case read_located(view, source_range_id, source_offset, max_records, read_fun) do
-          {:ok, [_ | _] = records, start} ->
-            # From the records' own offsets, not from the offset asked for, mirroring `consume_page/6`.
-            # The read can start ABOVE the request when `locate_segment/3` steps over a hole (a segment
-            # dropped by retention or by an operator), and counting from the request puts the cursor
-            # behind where the read ended, so records already returned are delivered again. A store that
-            # assigns no offsets is counted from `start`, where the read began, for the same reason.
-            next = {source_index, last_offset(records, start) + 1}
-            {:ok, Enum.filter(records, &(in_page?(&1, filter_range) and not Expiry.expired?(&1, now_ms))), next}
-
-          # Before the catch-all, or a read error is silently taken for the end of a source: a failed
-          # read is not an empty log, which is the mistake this whole area has already made once.
-          {:error, _reason} = error ->
-            error
-
-          # `:eof` and an empty page are the same thing here: this source has nothing more to give at
-          # this position. The empty case used to fall into the first clause, which returned the cursor
-          # unchanged, and `drain_history/5` then asked the identical question forever. The trade is
-          # explicit: an administrative history read now ends early on a transient empty page rather
-          # than hanging, which is the same choice `:eof` already made beside it.
-          _eof_or_empty ->
-            read_history_page(view, sources, source_index + 1, 0, max_records, read_fun)
-        end
-    end
-  end
 
   defp in_slice?(record, range), do: Keyspace.owns?(range, record.key)
 
@@ -3332,7 +3250,7 @@ defmodule Malachi.Broker do
   defp record_offset(%{offset: offset}, _start, _index) when is_integer(offset), do: offset
   defp record_offset(_record, start, index), do: start + index
 
-  # Like `read_history_page`, but accumulates across sources up to `max_records` and tails the self
+  # Accumulates across sources up to `max_records` and tails the self
   # source (the last one): when self yields :eof it pauses there (no `:done`), so a later produce is
   # picked up on the next call. Ancestors (filtered to the target slice) are drained then skipped.
   # A cursor's source_index past the end (e.g. a forged/stale client cursor) has nothing to read:
@@ -3595,14 +3513,6 @@ defmodule Malachi.Broker do
 
       :error ->
         0
-    end
-  end
-
-  defp drain_history(broker, range_id, cursor, pages, read_fun) do
-    case stream_history(broker, range_id, cursor, 1000, read_fun) do
-      {:ok, records, :done} -> {:ok, [records | pages] |> Enum.reverse() |> List.flatten()}
-      {:ok, records, next_cursor} -> drain_history(broker, range_id, next_cursor, [records | pages], read_fun)
-      {:error, _reason} = error -> error
     end
   end
 end

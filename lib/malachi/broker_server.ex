@@ -3,7 +3,7 @@ defmodule Malachi.BrokerServer do
   A `GenServer` that owns a `Malachi.Broker` (the control-plane router) and a local
   `Malachi.Cluster.ReplicationServer` (segment storage/replication), serializing concurrent
   access. It wires the broker's injected effect functions to the replication server:
-  `produce` replicates through it and `read`/`stream_history` read segments from it.
+  `produce` replicates through it and `read`/`read_consume` read segments from it.
 
   Writes are durable on return: by default each batch is fsynced on a quorum by the replication
   server before it commits, so there is no buffering. With group commit enabled (`:group_commit`,
@@ -432,12 +432,6 @@ defmodule Malachi.BrokerServer do
           {:ok, [Malachi.Log.Record.t()], Broker.consume_cursor(), [Skip.t()]} | {:error, term()}
   def read_consume(server, range_id, cursor, max_records),
     do: GenServer.call(server, {:read_consume, range_id, cursor, max_records})
-
-  @doc "Streams one bounded page of a range's cross-epoch history (see `Malachi.Broker.stream_history/5`)."
-  @spec stream_history(GenServer.server(), Malachi.Metadata.range_id(), Broker.history_cursor(), pos_integer()) ::
-          {:ok, [Malachi.Log.Record.t()], Broker.history_cursor()} | {:error, term()}
-  def stream_history(server, range_id, cursor \\ :start, max_records \\ 1000),
-    do: GenServer.call(server, {:stream_history, range_id, cursor, max_records})
 
   @doc """
   Whether this broker has read every metadata vnode at least once since boot. Until it has, a topic
@@ -987,11 +981,6 @@ defmodule Malachi.BrokerServer do
 
   def handle_call({:read_consume, range_id, cursor, max_records}, _from, state) do
     {:reply, Broker.read_consume(state.broker, range_id, cursor, max_records, &read_replica/4), state}
-  end
-
-  def handle_call({:stream_history, range_id, cursor, max_records}, _from, state) do
-    reply = Broker.stream_history(state.broker, range_id, cursor, max_records, &read_replica/4)
-    {:reply, reply, state}
   end
 
   def handle_call(:sync, _from, state) do

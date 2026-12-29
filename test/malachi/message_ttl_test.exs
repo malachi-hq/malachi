@@ -339,7 +339,6 @@ defmodule Malachi.MessageTtlTest do
       advance(ctx, 1)
       assert {:ok, left, {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)
       assert Enum.map(left, & &1.value) == ["c", "d"]
-      assert {:ok, [%{value: "c"}, %{value: "d"}], {0, 4}} = BrokerServer.stream_history(server, root)
 
       advance(ctx, 10_000_000)
       assert {:ok, [%{value: "c"}], {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)

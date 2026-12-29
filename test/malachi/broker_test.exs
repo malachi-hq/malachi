@@ -861,41 +861,13 @@ defmodule Malachi.BrokerTest do
 
   describe "cross-epoch history" do
     test "a hole is stepped over once, not re-delivered on every page", %{store: store} do
-      # The symmetry `consume_page/8` got and `read_history_page/6` did not. Since `read/5` steps over a
-      # hole, a read can start ABOVE the offset asked for, and a cursor advanced by "where I asked plus
-      # how many came back" lands back inside the hole, so the same page is served again and again. The
-      # consume path was fixed for this; the history path kept the old arithmetic and duplicated.
+      # A read steps over a hole, so it can start ABOVE the offset asked for, and a cursor advanced by
+      # "where I asked plus how many came back" lands back inside the hole, so the same page is served
+      # again and again.
       {broker, root_id} = range_with_hole(store)
 
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
+      {values, _cursor} = consume(broker, store, root_id, :start)
       assert Enum.map(values, & &1.value) == ["v0", "v2", "v3"]
-    end
-
-    test "an empty page ends the source instead of asking the same question forever", %{store: store} do
-      # A read that answers `{:ok, []}` used to match the records clause, which returned the cursor
-      # unchanged, so `read_history/3` looped on it with no way out: a hang rather than a wrong answer.
-      # `Malachi.Storage.ElixirStore.read/3` makes no non-empty guarantee and `read_fun` is caller
-      # supplied, so this is improbable rather than impossible, and a hang is the worst shape to debug.
-      {broker, root_id} = range_with_hole(store)
-      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
-
-      assert Broker.stream_history(broker, root_id, :start, 100, empty) == {:ok, [], :done}
-      assert Broker.read_history(broker, root_id, empty) == {:ok, []}
-    end
-
-    test "with a store that assigns no offsets, a history page past a hole moves on from where it began",
-         %{store: store} do
-      # The read asked for offset 1, inside the hole, and began at 2; counting the cursor from the request
-      # put it back at 2, and the next history page returned v2 a second time.
-      {broker, root_id} = range_with_hole(store)
-
-      unassigned = fn ref, segment, offset, max ->
-        with {:ok, records} <- FakeSegmentStore.read(store, ref, segment, offset, max),
-             do: {:ok, Enum.map(records, &%{&1 | offset: nil})}
-      end
-
-      assert {:ok, [%{value: "v2"}], cursor} = Broker.stream_history(broker, root_id, {0, 1}, 1, unassigned)
-      assert {:ok, [%{value: "v3"}], _cursor} = Broker.stream_history(broker, root_id, cursor, 1, unassigned)
     end
 
     test "a read error is surfaced, never taken for the end of a source", %{store: store} do
@@ -904,7 +876,7 @@ defmodule Malachi.BrokerTest do
       {broker, root_id} = range_with_hole(store)
       failing = fn _ref, _segment, _offset, _max -> {:error, :unreachable} end
 
-      assert Broker.stream_history(broker, root_id, :start, 100, failing) == {:error, :unreachable}
+      assert Broker.read_consume(broker, root_id, :start, 100, failing) == {:error, :unreachable}
     end
 
     test "a child's history is the parent's slice then the child's own records", %{store: store} do
@@ -918,8 +890,8 @@ defmodule Malachi.BrokerTest do
       child_records = for index <- 20..39, do: record("v#{index}", "k#{index}")
       {broker, {:ok, _placements}} = produce(broker, store, "events", child_records)
 
-      {:ok, left_history} = Broker.read_history(broker, left_id, read_fun(store))
-      {:ok, right_history} = Broker.read_history(broker, right_id, read_fun(store))
+      {left_history, _cursor} = consume(broker, store, left_id, :start)
+      {right_history, _cursor} = consume(broker, store, right_id, :start)
 
       # together the children histories reconstruct every record exactly once
       all_values = Enum.map(left_history ++ right_history, & &1.value)
@@ -933,11 +905,6 @@ defmodule Malachi.BrokerTest do
         {_parents, rest} = Enum.split_while(origins, &(&1 == :parent))
         assert Enum.all?(rest, &(&1 == :child)), "a child-epoch record appeared before a parent one"
       end
-    end
-
-    test "read_history of an unknown range fails", %{store: store} do
-      {broker, _root_id} = broker_with_topic()
-      assert Broker.read_history(broker, {"events", 999}, read_fun(store)) == {:error, :no_such_range}
     end
   end
 
@@ -1555,17 +1522,6 @@ defmodule Malachi.BrokerTest do
       assert {:ok, _records, {1, 0}, []} = Broker.read_consume(broker, left_id, :start, 100, read_fun(store))
     end
 
-    test "the history read keeps its shape and still steps over expired data", %{store: store} do
-      {broker, root_id} = one_record_segments(store, 3)
-      [s0 | _] = segments(broker, root_id)
-      broker = delete_segments(broker, [s0])
-
-      # One segment per page, and the first page starts at the earliest record still stored.
-      assert {:ok, [%{value: "v1"}], {0, 2}} = Broker.stream_history(broker, root_id, {0, 0}, 100, read_fun(store))
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
-      assert Enum.map(values, & &1.value) == ["v1", "v2"]
-    end
-
     property "every offset of a range is either delivered or reported as skipped, exactly once" do
       check all(
               count <- integer(2..10),
@@ -1684,14 +1640,6 @@ defmodule Malachi.BrokerTest do
 
       assert {:ok, [], {0, 3}, [%Skip{from: 1, offsets: 2, cause: :purged}]} =
                Broker.read_consume(broker, root_id, {0, 1}, 100, read_fun(store))
-    end
-
-    test "the history read is clamped too", %{store: store} do
-      {broker, root_id} = one_record_segments(store, 4)
-      broker = purge(broker, "events", %{root_id => 2})
-
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
-      assert Enum.map(values, & &1.value) == ["v2", "v3"]
     end
 
     test "a child's read of a purged ancestor is clamped there, and the skip is an upper bound",

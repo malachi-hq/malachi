@@ -924,10 +924,11 @@ defmodule Malachi.BrokerServerTest do
     end
   end
 
+  # Every record of the range's history, three at a time, until a page neither brings a record nor moves on.
   defp drain_history(server, range_id, cursor \\ :start, accumulated \\ []) do
-    case BrokerServer.stream_history(server, range_id, cursor, 3) do
-      {:ok, records, :done} -> [records | accumulated] |> Enum.reverse() |> List.flatten()
-      {:ok, records, next_cursor} -> drain_history(server, range_id, next_cursor, [records | accumulated])
+    case BrokerServer.read_consume(server, range_id, cursor, 3) do
+      {:ok, [], next, _skips} when next == cursor -> accumulated |> Enum.reverse() |> List.flatten()
+      {:ok, records, next, _skips} -> drain_history(server, range_id, next, [records | accumulated])
     end
   end
 
