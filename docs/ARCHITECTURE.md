@@ -396,7 +396,11 @@ whole, and whatever could not be measured is `:some`. A restart counts the segme
 to the first record without a stamp, so a topic without TTL does not pay for a search of its records; that
 segment then seals `:some` and not `:none`. Retention loses nothing by it, since one such record already keeps
 the segment from expiring whole; its reads keep going through the filter. The policy is read in a task beside
-the broker's loop, and an append waits for it only when the value held is missing or 30 seconds old. A topic
+the broker's loop, and an append waits for it only when the value held is missing or 30 seconds old. A policy
+the local replica does not hold is confirmed with the leader of the policy group, one Raft group for the whole
+cluster and not the topic's vnode: a replica that is behind would otherwise pass for a policy that sets no TTL,
+and a record stored without its lifetime never gets one. While that group has no leader, a broker that holds no
+value for such a policy refuses the appends of the topics bound to it, however healthy their vnode is. A topic
 without TTL pays a check of its records' headers. The TTL a producer asks for can so remove a segment before
 the topic's `max_age_ms`, and past the pin of consumer groups: no reader could be given its messages any more.
 A legal hold still keeps it. **Rule for a read path that serves stored

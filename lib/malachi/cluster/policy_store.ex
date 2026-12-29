@@ -22,8 +22,8 @@ defmodule Malachi.Cluster.PolicyStore do
 
   `fetch_confirmed/2` is what an append's default TTL is read through (`Malachi.BrokerServer`). A record
   stored without its lifetime never gets one, so neither an error nor a local replica that has not received
-  the definition yet may pass for a policy that sets none. A broker that never read the policy a topic is
-  bound to refuses the append, whatever that policy sets.
+  the definition yet may pass for a policy that sets none. An append to a topic bound to a policy this
+  broker never read waits for the read, and is refused when the read fails, whatever that policy sets.
 
   There is no wire key, mix task or dashboard route reaching these yet: #194 is what opens the door. This
   module is where it will knock.

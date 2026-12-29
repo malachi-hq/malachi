@@ -3,8 +3,9 @@ defmodule Malachi.BrokerServer.TtlDefaults do
   The `default_ttl_ms` of the storage policies the topics a `Malachi.BrokerServer` writes to are bound to, so a
   produce finds its topic's value without asking the policy store.
 
-  Reading the store costs a call to a local `ra` member, and the broker serves every produce of the node from one
-  loop, so the read runs beside it. What a produce gets depends on how long ago the store was last asked:
+  Reading the store costs a call to a local `ra` member, and one to the policy group's leader when that member holds
+  no such policy (`Malachi.Cluster.PolicyStore.fetch_confirmed/2`). The broker serves every produce of the node from
+  one loop, so the read runs beside it. What a produce gets depends on how long ago the store was last asked:
 
     * under `refresh_ms/0`, the value held;
     * under `stale_ms/0`, the value held, and a new read is started;
