@@ -5,8 +5,9 @@ defmodule Malachi.Console.MetadataMirror do
 
   The console samples the metadata once a second while somebody looks. Taken whole, every sample would make the
   process that appends copy every topic, range and segment, and appends would wait behind that copy, longer the more
-  segments the cluster has. A consumer group that commits, or a segment that is sealed, costs a copy of that entry
-  here, and a second in which nothing changed costs a comparison.
+  segments the cluster has. Here what is copied is what changed: a group's commit, a segment that was sealed. The broker
+  still finds out what that is by comparing (`Malachi.Cluster.DSRSM.changes/2`), a pass over the segments whenever one
+  changed or the control plane was read again, so what a sample costs the process that appends still grows with them.
 
   A broker that restarted, or this process, has nothing to compare with, and the first answer is then whole.
   """

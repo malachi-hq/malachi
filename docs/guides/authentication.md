@@ -209,7 +209,8 @@ This is a deliberate break, announced here and in the release notes:
 - An account with only `produce` and/or `consume` **loses** dashboard reads (`/metrics`, `/topic`,
   `/rate_limits`), which it only had as a side effect. Give it `viewer` if it needs them. A Prometheus
   scraper that logs in with such an account needs `viewer`, or, better, an [API token](#api-tokens).
-- `MALACHI_DASHBOARD_REQUIRE_ADMIN` is gone: `/` and `/stream` take `viewer`, like every other read.
+- `MALACHI_DASHBOARD_REQUIRE_ADMIN` is gone: every read takes `viewer`. The console's pages are public and hold no
+  data, and the event stream is `/api/v1/stream`.
 - Every HTTP error, on the dashboard as on the console, is now `application/problem+json` with `type` as a
   translation key; the old `{"s": "err", "reason": ...}` body is gone. A failed login and an invalid or
   expired session are a 401 rather than a 403.

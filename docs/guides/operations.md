@@ -35,8 +35,10 @@ routes scripts use (`/topic`, `/rate_limits`, `/users`, `/policies`).
 - **Reads of costly state are sampled.** The read API under `/api/v1` takes what it reads from processes
   that serve clients (the broker's metadata, the membership's gossip loop, the ring and lease leaders) at
   most once per `MALACHI_CONSOLE_SAMPLE_MS` (1000 by default) on each node, however many operators are
-  looking, and nothing at all while nobody is. Each answer carries `sampled_at` and says when it is a stale
-  sample, so a slow read shows as an old value rather than a hung page.
+  looking, and nothing at all while nobody is. An answer made of a sample carries `sampled_at` and says when it is a
+  stale one, so a slow read shows as an old value rather than a hung page. Two reads ask the broker each time instead:
+  the storage policy of one topic (`/api/v1/topics/<topic>/policy`), a lookup that waits up to 5 seconds for each
+  answer, and opening a record search.
 - **A port it cannot open stops the boot.** A node nobody can ask for its health would pass for a dead one.
 - **Plain HTTP only.** Put it behind a TLS-terminating proxy when it is reached from anywhere but the host, and set
   `MALACHI_DASHBOARD_SECURE_COOKIE=true` there. The console works at the root of a host name, not under a path
@@ -108,7 +110,8 @@ Worth alerting on:
 - **`malachi_domain_violations`**: segments that cover fewer failure domains than `MALACHI_LOG_MIN_DOMAINS`, by
   the attribute the topic's storage policy spreads over, or else the cluster's. Non-zero
   means replicas are concentrating where they should not be, which is a real availability risk that is
-  otherwise silent.
+  otherwise silent. It is absent while a node cannot count, as when it cannot read its storage policies, so
+  alert on its absence too: an alert on the value alone would clear then.
 - **`malachi_segments_refused_insufficient_replicas_total`**: new segments a node refused to open because
   its membership view held fewer brokers than the acknowledgement quorum of the effective replication
   factor (`min(replication factor, configured brokers)`, from 3 up: 2 of 3, 3 of 5). Placed on what such a

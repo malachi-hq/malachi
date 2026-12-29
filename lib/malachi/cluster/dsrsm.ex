@@ -288,8 +288,10 @@ defmodule Malachi.Cluster.DSRSM do
 
   @doc """
   What changed from the vnodes `old` to `new`, `nil` when nothing did. For a process that hands its metadata to another
-  over and over: sending this copies what changed, where sending the metadata copies every segment. What the two share
-  is recognized without being read, so the comparison costs little where little changed.
+  over and over: sending this copies what changed, where sending the metadata copies every segment. A field the two
+  share is recognized without being read. One that is another term is compared entry by entry, so a segment sealed costs
+  a pass over every segment of its vnode, and so does metadata read again from the control plane, which shares nothing
+  with the last one.
   """
   @spec changes(%{vnode_id() => Metadata.t()}, %{vnode_id() => Metadata.t()}) :: changes() | nil
   def changes(old, new) do

@@ -143,8 +143,7 @@ This section is the vocabulary. Every interface uses these nouns, in these words
 
 SOURCE: `GET /api/v1/topics` (#230), paged by name, carries per topic `name`, `state`, `keyspace_size`,
 `policy`, ranges and segments as active of total, `bytes` and `groups`, from the answering node's sampled
-metadata. The legacy `GET /metrics` (JSON) and `GET /stream` also carry `domain_violations`, which the
-read API does not yet.
+metadata, and `domain_violations`, `null` where nobody could count. `GET /metrics` (JSON) carries the same count.
 
 A topic is deleted by `POST /api/v1/topics/:t/delete` (10.4), which `Malachi.Topics.delete/4` audits. It is refused
 for a topic under a legal hold, and a topic created later under the same name is another topic that shares no range id
@@ -1333,7 +1332,8 @@ Two more members recur, and the client renders both (#230):
   server's failure latch, the group coordinators and the lockout store are read at most once per
   `MALACHI_CONSOLE_SAMPLE_MS` (1000 by default) per node, however many operators look, and not at all
   while nobody does. A response from a sample carries `sampled_at`, and `stale: true` when a newer read
-  failed and an older sample is all there is.
+  failed and an older sample is all there is. The storage policy of one topic and the view a record search
+  opens with are asked of the broker each time.
 
 | # | Endpoint | Unblocks | Note |
 |---|---|---|---|
