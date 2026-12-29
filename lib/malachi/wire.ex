@@ -1180,6 +1180,19 @@ defmodule Malachi.Wire do
     {%Record{key: key, value: value, timestamp: ts, headers: headers, offset: nil}, rest}
   end
 
+  @doc "What follows the record at the front of `binary`, which is walked over without being built."
+  @spec skip_record(binary()) :: binary()
+  def skip_record(binary) do
+    <<value_len::32, _value::binary-size(value_len), _ts::64, headers::32, rest::binary>> = skip_str(binary)
+    skip_headers(rest, headers)
+  end
+
+  defp skip_headers(rest, 0), do: rest
+  defp skip_headers(rest, n), do: rest |> skip_str() |> skip_str() |> skip_headers(n - 1)
+
+  defp skip_str(<<0::8, rest::binary>>), do: rest
+  defp skip_str(<<1::8, len::32, _s::binary-size(len), rest::binary>>), do: rest
+
   # ---- internals ----
 
   # length-prefixed byte string with a presence flag: 0 => nil, 1 => len+bytes

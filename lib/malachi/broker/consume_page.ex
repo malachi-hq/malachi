@@ -56,10 +56,21 @@ defmodule Malachi.Broker.ConsumePage do
   Both limits are looked at between reads of a copy, so the last read can pass them. One read asks for up to
   #{@scan_chunk} records (or `max_records`, when that is more), fewer when records of the size met so far would pass
   the byte limit: large records right after small expired ones are read, and mostly dropped, past it.
+
+  `max_bytes` stops the page from asking a copy for more once its records weigh that much. It does not cut what the last
+  read brought (`cut/4`). A read that answers `{:error, {:large_batch, bytes}}` (`Malachi.Broker.StoredRead`) ends a
+  page that already has records, which the next page takes up from there, and fails one that has none.
   """
-  @spec read(ReadView.t(), Metadata.range_id(), Broker.consume_cursor(), pos_integer(), Broker.read_fun()) ::
+  @spec read(
+          ReadView.t(),
+          Metadata.range_id(),
+          Broker.consume_cursor(),
+          pos_integer(),
+          Broker.read_fun(),
+          pos_integer() | :infinity
+        ) ::
           {:ok, t()} | {:error, term()}
-  def read(%ReadView{} = view, range_id, cursor, max_records, read_fun)
+  def read(%ReadView{} = view, range_id, cursor, max_records, read_fun, max_bytes \\ :infinity)
       when is_integer(max_records) and max_records > 0 do
     range = ReadView.range(view, range_id)
 
@@ -78,12 +89,13 @@ defmodule Malachi.Broker.ConsumePage do
           range_id: range_id,
           sources: history_sources(range_id, range),
           max_records: max_records,
+          max_bytes: max_bytes,
           read_fun: read_fun,
           origin: cursor_origin(cursor),
           now_ms: ReadView.now_ms(view)
         }
 
-        read = %{acc: [], count: 0, skips: [], dropped: [], chunk: max_records, walked: nil, passed: 0}
+        read = %{acc: [], count: 0, bytes: 0, skips: [], dropped: [], chunk: max_records, walked: nil, passed: 0}
         consume_page(page, index, offset, read)
     end
   end
@@ -173,8 +185,9 @@ defmodule Malachi.Broker.ConsumePage do
   # `page` holds what is fixed for the whole call (the read view, sources, budget, read_fun, the clock's reading, and
   # the consumed range and the reader's origin, which label the skips). `read` is what the call gathered so far: the
   # records (`acc`), the skips and the expired records left out (`dropped`), all newest first, the `count` of the
-  # records, how many the next read asks for (`chunk`), what was walked over since the first expired record (`walked`,
-  # nil before it) and how many whole segments were passed unread (`passed`).
+  # records and their `bytes` (measured only while the page may read on), how many the next read asks for (`chunk`),
+  # what was walked over since the first expired record (`walked`, nil before it) and how many whole segments were
+  # passed unread (`passed`).
   defp consume_page(%{sources: sources}, index, offset, read) when index >= length(sources),
     do: consumed(read, {index, offset}, false)
 
@@ -266,11 +279,16 @@ defmodule Malachi.Broker.ConsumePage do
         read = stepped(read, page, at, start)
         now_ms = if Metadata.expiry(segment) == :none, do: nil, else: page.now_ms
         {kept, expired, next_offset} = take_page(records, at.slice, now_ms, page.max_records - read.count, start)
-        read = read |> took(at.index, kept, expired) |> walked(page, records, length(kept), expired)
 
-        if read.count >= page.max_records or walked_enough?(read.walked, page),
+        read =
+          read |> took(at.index, kept, expired) |> walked(page, records, length(kept), expired) |> weighed(page, kept)
+
+        if read.count >= page.max_records or read.bytes >= page.max_bytes or walked_enough?(read.walked, page),
           do: consumed(read, {at.index, next_offset}, true),
           else: consume_page(page, at.index, next_offset, read)
+
+      {:error, {:large_batch, _bytes}} when read.count > 0 ->
+        consumed(read, {at.index, at.offset}, true)
 
       {:error, _reason} = error ->
         error
@@ -288,6 +306,13 @@ defmodule Malachi.Broker.ConsumePage do
         dropped: Enum.reduce(expired, read.dropped, fn {_record, offset}, all -> [{{index, offset}, 1} | all] end)
     }
   end
+
+  # A page with no byte limit, or already full of records, has no use for the measure.
+  defp weighed(read, %{max_bytes: :infinity}, _kept), do: read
+  defp weighed(%{count: count} = read, %{max_records: max}, _kept) when count >= max, do: read
+
+  defp weighed(read, _page, kept),
+    do: %{read | bytes: read.bytes + (kept |> Enum.map(&elem(&1, 0)) |> Record.encoded_size_all())}
 
   # Nothing is measured until a page meets an expired record. From there on, a read that brought nothing to keep makes
   # the next one twice as large, up to `@scan_chunk` records and to what is left of the byte limit by the size of the

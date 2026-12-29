@@ -118,6 +118,10 @@ defmodule Malachi.Broker.SegmentRead do
       {:ok, []} ->
         read_sealed(others, segment_id, start, budget, read_fun, %{seen | empty: true})
 
+      # Every copy holds that batch: the reader makes room for it and asks again.
+      {:error, {:large_batch, _bytes}} = large ->
+        large
+
       {:error, _reason} = refused ->
         read_sealed(others, segment_id, start, budget, read_fun, %{seen | refused: refused})
 

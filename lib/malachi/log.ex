@@ -402,6 +402,16 @@ defmodule Malachi.Log do
       when is_integer(offset) and is_integer(to_offset) and is_integer(max_bytes) and max_bytes > 0,
       do: read_file(log, offset, &log.store.read_frames(&1, offset, to_offset, max_bytes))
 
+  @doc """
+  Reads committed frames for a consumer, the first one holding `offset`: the answers of
+  `c:Malachi.Storage.SegmentStore.read_batches/4`, from one file as `read_frames/4`.
+  """
+  @spec read_batches(t(), non_neg_integer(), pos_integer(), Malachi.Storage.SegmentStore.read_limits()) ::
+          {:ok, FrameRun.run()} | :eof | {:large_frame, pos_integer()} | {:error, term()}
+  def read_batches(%__MODULE__{} = log, offset, max_records, %{max_bytes: _, max_frame: _} = limits)
+      when is_integer(offset) and is_integer(max_records) and max_records > 0,
+      do: read_file(log, offset, &log.store.read_batches(&1, offset, max_records, limits))
+
   # Runs `read` on the one file that holds `offset`, opened for it when it is not the active one.
   defp read_file(log, offset, read) do
     case Enum.find(segment_entries(log), fn {base_offset, end_offset} ->

@@ -141,6 +141,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   alias Malachi.Storage.Directory
   alias Malachi.Storage.FormatMarker
   alias Malachi.Storage.Layout
+  alias Malachi.Storage.SegmentStore
   alias Malachi.Telemetry
   alias Malachi.UnexpectedMessage
   alias OpenTelemetry.Ctx
@@ -369,6 +370,21 @@ defmodule Malachi.Cluster.ReplicationServer do
           {:ok, FrameRun.run()} | :eof | {:inside, non_neg_integer()} | {:error, term()}
   def read_frames(ref, segment_id, offset, to_offset, timeout \\ 5_000) do
     GenServer.call(ref, {:read_frames, segment_id, offset, to_offset}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
+  Reads committed frames of `segment_id` for a consumer, as this server stores them: the answers of
+  `c:Malachi.Storage.SegmentStore.read_batches/4`, at most #{div(@read_frames_bytes, 1024)} KiB at a time unless the
+  first frame is larger. The records are decoded by the caller (`Malachi.Broker.StoredRead`), not in this process,
+  which also serves the writes of every segment. As `read_frames/5`, damage is only reported. A server of a release
+  without this call answers `{:error, :unknown_call}`.
+  """
+  @spec read_batches(term(), term(), non_neg_integer(), pos_integer(), SegmentStore.read_limits(), timeout()) ::
+          {:ok, FrameRun.run()} | :eof | {:large_frame, pos_integer()} | {:error, term()}
+  def read_batches(ref, segment_id, offset, max_records, limits, timeout \\ 5_000) do
+    GenServer.call(ref, {:read_batches, segment_id, offset, max_records, limits}, timeout)
   catch
     :exit, _reason -> {:error, :unreachable}
   end
@@ -1108,6 +1124,16 @@ defmodule Malachi.Cluster.ReplicationServer do
   def handle_call({:read_frames, segment_id, offset, to_offset}, _from, state)
       when is_integer(offset) and is_integer(to_offset),
       do: read_segment(state, segment_id, &Log.read_frames(&1, offset, to_offset, @read_frames_bytes))
+
+  def handle_call(
+        {:read_batches, segment_id, offset, max_records, %{max_bytes: _, max_frame: _} = limits},
+        _from,
+        state
+      )
+      when is_integer(offset) and is_integer(max_records) and max_records > 0 do
+    limits = %{limits | max_bytes: min(limits.max_bytes, @read_frames_bytes)}
+    read_segment(state, segment_id, &Log.read_batches(&1, offset, max_records, limits))
+  end
 
   def handle_call({:fail_copy, segment_id, reason}, _from, state) do
     {:reply, :ok, fail_segment(state, segment_id, reason)}

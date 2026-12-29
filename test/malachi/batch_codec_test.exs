@@ -98,4 +98,36 @@ defmodule Malachi.BatchCodecTest do
     assert {:ok, ^built, ^entries} = Batch.validate(wire, @cap)
     assert Batch.validate(binary_part(wire, 0, byte_size(wire) - 1), @cap) == {:error, :malformed_batch}
   end
+
+  describe "slice/4" do
+    defp stored(count, codec) do
+      entries =
+        for i <- 0..(count - 1) do
+          headers = if rem(i, 3) == 0, do: [{"h", "v#{i}"}, {"empty", ""}], else: []
+          key = if rem(i, 2) == 0, do: "k#{i}"
+          {Malachi.Log.Record.new("value-#{i}", key: key, headers: headers, timestamp: i), rem(i, 5) == 0}
+        end
+
+      {entries, BatchCodec.build(entries, codec)}
+    end
+
+    test "is the part of the batch it was asked for, in both codecs" do
+      for codec <- [:none, :zstd], {entries, batch} = stored(12, codec), skip <- 0..13, take <- [1, 5, 40] do
+        assert {:ok, part} = BatchCodec.slice(batch, 100_000, skip, take)
+        assert part == entries |> Enum.drop(skip) |> Enum.take(take)
+      end
+    end
+
+    test "refuses what decode refuses, and entries that do not hash to what was stored" do
+      {_entries, batch} = stored(3, :zstd)
+      assert BatchCodec.slice(batch, batch.inflated_size - 1, 0, 1) == {:error, :batch_too_large}
+      assert BatchCodec.slice(%{batch | entries_crc: 0}, 100_000, 0, 1) == {:error, :malformed_batch}
+      {_entries, plain} = stored(3, :none)
+      assert BatchCodec.slice(%{plain | payload: <<>>}, 100_000, 0, 1) == {:error, :batch_size_mismatch}
+
+      cut = binary_part(plain.payload, 0, plain.inflated_size - 1)
+      cut = %{plain | payload: cut, inflated_size: byte_size(cut)}
+      for skip <- 0..3, do: assert(BatchCodec.slice(cut, 100_000, skip, 3) == {:error, :malformed_batch})
+    end
+  end
 end

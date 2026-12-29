@@ -263,6 +263,17 @@ defmodule Malachi.Log.BatchFrame do
   end
 
   @doc """
+  The records of a checked frame from position `skip` on, at most `take` of them, with their offsets
+  (`Malachi.BatchCodec.slice/4`). For a reader that starts, or stops, inside the batch.
+  """
+  @spec slice(header(), non_neg_integer(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error()}
+  def slice(header, skip, take) do
+    with {:ok, entries} <- BatchCodec.slice(header, @max_stored_inflated, skip, take) do
+      {:ok, entries |> Enum.with_index(header.base_offset + skip) |> Enum.map(&(&1 |> with_offset() |> elem(0)))}
+    end
+  end
+
+  @doc """
   What the records of a checked frame say about expiry (`Malachi.BatchCodec.stored_expiry/5`). A payload that does
   not read is `:unknown`: its CRC passed, so this is for the readers of its records to report.
   """

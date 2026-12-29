@@ -37,6 +37,10 @@ defmodule Malachi.TCPProtocol do
   alias Malachi.StreamWindow
   alias Malachi.Wire
 
+  # How often, and how many times, a `fetch_range` looks for memory for a large batch: a second in all.
+  @fetch_room_ms 200
+  @fetch_room_tries 6
+
   @coordinator_name Malachi.LogGroupCoordinator
 
   @doc """
@@ -452,8 +456,7 @@ defmodule Malachi.TCPProtocol do
   # handed over, or the refusal.
   defp fetch_answer(correlation_id, fetch, reply) do
     with {:ok, position, view, reporter} <- reply,
-         {:ok, page, _count} <-
-           ConsumeStreams.read_page(view, fetch.range_id, position, fetch.max, fetch.max_bytes, reporter) do
+         {:ok, page, _count} <- fetch_page(fetch, position, view, reporter, @fetch_room_tries) do
       Wire.encode_ok(
         correlation_id,
         IO.iodata_to_binary(Wire.encode_page(ConsumeStreams.wire_page(page, fetch.range_id)))
@@ -461,6 +464,19 @@ defmodule Malachi.TCPProtocol do
     else
       {:moved, _reason, _targets} -> Wire.encode_error(correlation_id, :moved)
       {:error, reason} -> Wire.encode_error(correlation_id, normalize(reason))
+    end
+  end
+
+  # A page whose batch finds no memory on the node (`Malachi.ConsumeLimits`) is tried again for up to a second, whatever
+  # the request's wait: that one is for records to come, and these are here.
+  defp fetch_page(fetch, position, view, reporter, tries) do
+    case ConsumeStreams.read_page(view, fetch.range_id, position, fetch.max, fetch.max_bytes, reporter) do
+      {:error, :overloaded} when tries > 1 ->
+        Process.sleep(@fetch_room_ms)
+        fetch_page(fetch, position, view, reporter, tries - 1)
+
+      answer ->
+        answer
     end
   end
 

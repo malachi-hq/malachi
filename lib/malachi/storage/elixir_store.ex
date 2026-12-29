@@ -1646,6 +1646,15 @@ defmodule Malachi.Storage.ElixirStore do
   end
 
   @impl true
+  def read_batches(%__MODULE__{segment: segment} = store, offset, max_records, limits) do
+    cond do
+      offset < segment.base_offset -> {:error, :out_of_range}
+      offset >= Segment.end_offset(segment) -> :eof
+      true -> do_read_batches(store, offset, max_records, limits)
+    end
+  end
+
+  @impl true
   def seal(%__MODULE__{segment: %Segment{state: :sealed}} = store), do: {:ok, store}
 
   # A handle whose tail was preserved refuses to be sealed as well as to be appended to, and for a
@@ -2006,39 +2015,72 @@ defmodule Malachi.Storage.ElixirStore do
     {target, region_start, stop} = readable_region(store.holes, store.segment.base_offset, offset)
     to_offset = if stop, do: min(to_offset, stop), else: to_offset
 
-    from = fn position, expected, window ->
-      with {:ok, position} <- seek_frame(store, position, expected, offset, window),
-           do: frames_at(store, position, offset, to_offset, max_bytes)
-    end
-
-    from_region = fn -> from.(region_start.position, region_start.offset, @read_window_bytes) end
-
     if target != offset do
       {:error, {:offset_gap, offset, target}}
     else
-      case floor_entry(store.index, offset) do
-        # A frame with no entry of its own starts less than one interval after the entry before it. An entry before
-        # the stretch would lead into the hole, so the stretch is walked from its start instead.
-        {indexed_offset, position} when indexed_offset >= region_start.offset and position != region_start.position ->
-          case from.(position, indexed_offset, store.index_interval) do
-            {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from_region.()
-            answer -> answer
-          end
+      from_hint(store, offset, region_start, fn position, expected, window ->
+        case seek_frame(store, position, expected, offset, {window, :infinity}) do
+          {:ok, position} -> frames_at(store, position, offset, to_offset, max_bytes)
+          {:inside, _position, _first, last} -> {:inside, last}
+          stopped -> stopped
+        end
+      end)
+    end
+  end
 
-        _stretch_start ->
-          from_region.()
-      end
+  # A consumer's offset inside a hole starts past it, as `do_read/3` starts it. The frame that holds the offset is
+  # answered whole even past `max_records`, but nothing past the readable stretch is: a frame that says it ends there
+  # is not one this store wrote.
+  defp do_read_batches(store, offset, max_records, %{max_bytes: max_bytes, max_frame: max_frame}) do
+    {target, region_start, stop} = readable_region(store.holes, store.segment.base_offset, offset)
+    readable_end = stop || Segment.end_offset(store.segment)
+
+    if target >= readable_end do
+      {:error, {:offset_gap, offset, target}}
+    else
+      from_hint(store, target, region_start, fn position, expected, window ->
+        case seek_frame(store, position, expected, target, {window, max_frame}) do
+          {:ok, position} ->
+            batches_at(store, position, target, target + max_records, readable_end, max_bytes, max_frame)
+
+          {:inside, position, first, _last} ->
+            batches_at(store, position, first, target + max_records, readable_end, max_bytes, max_frame)
+
+          stopped ->
+            stopped
+        end
+      end)
+    end
+  end
+
+  # Runs `from` where the index says the frame holding `offset` is near, and again from the start of its readable
+  # stretch when what it found there is damage or a gap.
+  defp from_hint(store, offset, region_start, from) do
+    from_region = fn -> from.(region_start.position, region_start.offset, @read_window_bytes) end
+
+    case floor_entry(store.index, offset) do
+      # A frame with no entry of its own starts less than one interval after the entry before it. An entry before
+      # the stretch would lead into the hole, so the stretch is walked from its start instead.
+      {indexed_offset, position} when indexed_offset >= region_start.offset and position != region_start.position ->
+        case from.(position, indexed_offset, store.index_interval) do
+          {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] -> from_region.()
+          answer -> answer
+        end
+
+      _stretch_start ->
+        from_region.()
     end
   end
 
   # Walks frames from `position`, where one starts at `expected`, until the one that starts at `offset`, reading
-  # `window` bytes at a time: what is read here is only walked over, so it is no more than the walk needs.
-  defp seek_frame(_store, position, offset, offset, _window), do: {:ok, position}
+  # `window` bytes at a time: what is read here is only walked over, so it is no more than the walk needs. An offset
+  # inside a frame answers `{:inside, position, first, last}`, that frame's place and its first and last offsets.
+  defp seek_frame(_store, position, offset, offset, _reading), do: {:ok, position}
 
-  defp seek_frame(store, position, expected, offset, window) do
-    with {:ok, chunk} <- read_frames_at(store, position, window, expected) do
+  defp seek_frame(store, position, expected, offset, {window, max_frame} = reading) do
+    with {:ok, chunk} <- read_frames_at(store, position, window, expected, max_frame) do
       case next_frame(store.format, chunk, expected) do
-        {:ok, _summary, _size, _rest} -> seek_in(store, chunk, position, expected, offset, window)
+        {:ok, _summary, _size, _rest} -> seek_in(store, chunk, position, expected, offset, reading)
         stop -> stopped(stop, expected)
       end
     end
@@ -2046,18 +2088,18 @@ defmodule Malachi.Storage.ElixirStore do
 
   # What stops the walk inside a chunk (its end, or a frame that is not one) is read again as the front of the
   # next chunk, where it is told apart.
-  defp seek_in(_store, _chunk, position, offset, offset, _window), do: {:ok, position}
+  defp seek_in(_store, _chunk, position, offset, offset, _reading), do: {:ok, position}
 
-  defp seek_in(store, chunk, position, expected, offset, window) do
+  defp seek_in(store, chunk, position, expected, offset, reading) do
     case next_frame(store.format, chunk, expected) do
       {:ok, %{count: count}, size, rest} when expected + count <= offset ->
-        seek_in(store, rest, position + size, expected + count, offset, window)
+        seek_in(store, rest, position + size, expected + count, offset, reading)
 
       {:ok, %{count: count}, _size, _rest} ->
-        {:inside, expected + count - 1}
+        {:inside, position, expected, expected + count - 1}
 
       _stops_the_chunk ->
-        seek_frame(store, position, expected, offset, window)
+        seek_frame(store, position, expected, offset, reading)
     end
   end
 
@@ -2071,13 +2113,35 @@ defmodule Malachi.Storage.ElixirStore do
           cut_frame(store, chunk, offset, to_offset)
 
         {:ok, %{count: count}, size, rest} ->
-          {next_offset, size} = whole_frames(store.format, rest, offset + count, to_offset, size)
-          {:ok, run(store, offset, next_offset, binary_part(chunk, 0, size))}
+          {:ok, whole_run(store, chunk, offset, offset + count, to_offset, size, rest)}
 
         other ->
           stopped(other, offset)
       end
     end
+  end
+
+  # The frames from `position` for a consumer: the first, which starts at `first`, whole, and the ones after it that end
+  # by `to_offset`.
+  defp batches_at(store, position, first, to_offset, readable_end, max_bytes, max_frame) do
+    with {:ok, chunk} <- read_frames_at(store, position, max_bytes, first, max_frame) do
+      case next_frame(store.format, chunk, first) do
+        {:ok, %{count: count}, _size, _rest} when first + count > readable_end ->
+          {:error, {:damaged, first, :past_the_readable_end}}
+
+        {:ok, %{count: count}, size, rest} ->
+          {:ok, whole_run(store, chunk, first, first + count, min(to_offset, readable_end), size, rest)}
+
+        other ->
+          stopped(other, first)
+      end
+    end
+  end
+
+  # The first frame of `chunk`, which ends at `next_offset` and takes `size` bytes, with those of `rest` that follow.
+  defp whole_run(store, chunk, first, next_offset, to_offset, size, rest) do
+    {next_offset, size} = whole_frames(store.format, rest, next_offset, to_offset, size)
+    run(store, first, next_offset, binary_part(chunk, 0, size))
   end
 
   defp whole_frames(format, binary, expected, to_offset, total) do
@@ -2122,11 +2186,12 @@ defmodule Malachi.Storage.ElixirStore do
   defp stopped({:error, reason}, offset), do: {:error, {:damaged, offset, reason}}
   defp stopped(incomplete_or_blank, offset), do: {:error, {:damaged, offset, incomplete_or_blank}}
 
-  defp read_frames_at(store, position, max_bytes, offset) do
+  defp read_frames_at(store, position, max_bytes, offset, max_frame \\ :infinity) do
     window = max(max_bytes, @min_frame_window_bytes)
 
-    case read_frame_at(store.file_descriptor, position, store.write_position, window) do
+    case read_frame_at(store.file_descriptor, position, store.write_position, window, max_frame) do
       {:ok, _chunk} = ok -> ok
+      {:large_frame, _bytes} = large -> large
       # The committed bytes end before the records they should hold.
       :eof -> {:error, {:damaged, offset, :incomplete}}
       {:error, _reason} = error -> error
@@ -2207,14 +2272,22 @@ defmodule Malachi.Storage.ElixirStore do
 
   # The whole frame that starts at `position`: one window, or as much as its header claims when that is
   # more, never past the valid end and never past the largest frame (`Malachi.Log.Frames.claimed_size/1`
-  # answers 0 for a claim beyond it).
-  defp read_frame_at(file_descriptor, position, valid_bytes, window \\ @read_window_bytes) do
+  # answers 0 for a claim beyond it). One that claims more than `max_frame` is answered with its claim and not read.
+  defp read_frame_at(
+         file_descriptor,
+         position,
+         valid_bytes,
+         window \\ @read_window_bytes,
+         max_frame \\ :infinity
+       ) do
     with {:ok, head} <- read_chunk(file_descriptor, position, min(window, valid_bytes - position)) do
       claimed = Frames.claimed_size(head)
 
-      if claimed > byte_size(head) and position + claimed <= valid_bytes,
-        do: read_chunk(file_descriptor, position, claimed),
-        else: {:ok, head}
+      cond do
+        claimed <= byte_size(head) or position + claimed > valid_bytes -> {:ok, head}
+        max_frame != :infinity and claimed > max_frame -> {:large_frame, claimed}
+        true -> read_chunk(file_descriptor, position, claimed)
+      end
     end
   end
 

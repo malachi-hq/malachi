@@ -51,8 +51,9 @@ defmodule Malachi.ConsumeStreams do
   alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
+  alias Malachi.Broker.StoredRead
   alias Malachi.BrokerServer
-  alias Malachi.Cluster.ReplicationServer
+  alias Malachi.ConsumeLimits
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Position
@@ -85,6 +86,7 @@ defmodule Malachi.ConsumeStreams do
           max: pos_integer(),
           max_bytes: pos_integer(),
           in_flight: non_neg_integer(),
+          waits_room: boolean(),
           pages: :queue.queue({position(), pos_integer()}),
           view: ReadView.t() | nil,
           base: ReadView.t() | nil,
@@ -127,7 +129,7 @@ defmodule Malachi.ConsumeStreams do
         :max_bytes,
         :allowed
       ])
-      |> Map.merge(%{in_flight: 0, pages: :queue.new(), view: nil, base: nil, reporter: nil})
+      |> Map.merge(%{in_flight: 0, pages: :queue.new(), view: nil, base: nil, reporter: nil, waits_room: false})
 
     %{
       state
@@ -221,6 +223,13 @@ defmodule Malachi.ConsumeStreams do
     end
   end
 
+  def handle_message(%__MODULE__{} = state, {:consume_room, id}) do
+    case Map.fetch(state.streams, id) do
+      {:ok, stream} -> read(state, %{stream | waits_room: false})
+      :error -> {state, []}
+    end
+  end
+
   def handle_message(%__MODULE__{}, _other), do: :no
 
   # A wake hands the stream either a view of its range, which it keeps (`base`), or only where the range's
@@ -258,7 +267,8 @@ defmodule Malachi.ConsumeStreams do
   answer carry, see `Malachi.Wire.encode_page/1`, and `records_end`, the position right after its last
   record): at most `max` records and about `max_bytes` bytes, always one record when the range holds one.
   `{:ok, page, count}` with `count` records, the skips are reported to `reporter`
-  (`Malachi.Retention.SkipReporter`), or `{:error, reason}` for a read that failed. Traced and counted as
+  (`Malachi.Retention.SkipReporter`), or `{:error, reason}` for a read that failed, `:overloaded` when the node has no
+  memory left for the large batch it needs (`Malachi.ConsumeLimits`), which a later try may find. Traced and counted as
   the moduledoc says.
   """
   @spec read_page(ReadView.t(), Metadata.range_id(), position(), pos_integer(), pos_integer(), term()) ::
@@ -278,31 +288,68 @@ defmodule Malachi.ConsumeStreams do
     end
   end
 
-  defp read_page_untraced(view, {topic, _seq} = range_id, position, max, max_bytes, reporter) do
-    with {:ok, read} <- ConsumePage.read(view, range_id, position, max, &ReplicationServer.read/4) do
-      %{records: kept, next: next, skips: skips} = read = within_bytes(view, range_id, read, max_bytes)
-      SkipReporter.report(reporter, topic, nil, skips)
-      Telemetry.ttl_filtered(topic, read.dropped |> Enum.map(&elem(&1, 1)) |> Enum.sum())
-      entries = Enum.map(kept, fn {record_position, record} -> {record_position, record, false} end)
-      {expired, exact?} = expired(skips)
+  # A page takes memory from the node's quota (`Malachi.ConsumeLimits`) only when it needs a batch larger than an
+  # ordinary one. The page is then read again, with room for that batch reserved, and ends once it has records.
+  defp read_page_untraced(view, range_id, position, max, max_bytes, reporter) do
+    read = fn max_frame, stop_at ->
+      read_fun = &StoredRead.read(&1, &2, &3, &4, %{max_bytes: max_bytes, max_frame: max_frame})
 
-      page = %{
-        next: next,
-        skip: 0,
-        backlog: Broker.consume_backlog(view, range_id, next),
-        expired: expired,
-        expired_exact: exact?,
-        # whether the read moved the reader past any data (expired, removed or purged)
-        skipped: skips != [],
-        # whether the reader has moved past records it is not given, and whether the view may still hold others
-        moved: skips != [] or read.dropped != [],
-        more?: read.more?,
-        batch: Batch.encode(entries, :none, :positioned),
-        records_end: records_end(kept)
-      }
-
-      {:ok, page, length(kept)}
+      with {:ok, page} <- ConsumePage.read(view, range_id, position, max, read_fun, stop_at),
+           do: encoded_page(view, range_id, page, max_bytes, reporter)
     end
+
+    case read.(ConsumeLimits.large_frame_bytes(), max_bytes) do
+      {:error, {:large_batch, bytes}} -> read_large(read, bytes)
+      answer -> answer
+    end
+  end
+
+  # What the batch was read into is garbage once the page is encoded, and is collected before the room is given back:
+  # the page is written to the socket after, holding none of it. A batch that turns out larger than it claimed
+  # (its records inflate past its stored size) is asked for again with the room it needs.
+  defp read_large(read, bytes) do
+    case ConsumeLimits.reserve(bytes) do
+      {:ok, hold} ->
+        case holding(hold, fn -> read.(bytes, 1) end) do
+          {:error, {:large_batch, larger}} when larger > bytes -> read_large(read, larger)
+          answer -> answer
+        end
+
+      :refused ->
+        {:error, :overloaded}
+    end
+  end
+
+  defp holding(hold, read) do
+    read.()
+  after
+    :erlang.garbage_collect()
+    ConsumeLimits.give_back(hold)
+  end
+
+  defp encoded_page(view, {topic, _seq} = range_id, read, max_bytes, reporter) do
+    %{records: kept, next: next, skips: skips} = read = within_bytes(view, range_id, read, max_bytes)
+    SkipReporter.report(reporter, topic, nil, skips)
+    Telemetry.ttl_filtered(topic, read.dropped |> Enum.map(&elem(&1, 1)) |> Enum.sum())
+    entries = Enum.map(kept, fn {record_position, record} -> {record_position, record, false} end)
+    {expired, exact?} = expired(skips)
+
+    page = %{
+      next: next,
+      skip: 0,
+      backlog: Broker.consume_backlog(view, range_id, next),
+      expired: expired,
+      expired_exact: exact?,
+      # whether the read moved the reader past any data (expired, removed or purged)
+      skipped: skips != [],
+      # whether the reader has moved past records it is not given, and whether the view may still hold others
+      moved: skips != [] or read.dropped != [],
+      more?: read.more?,
+      batch: Batch.encode(entries, :none, :positioned),
+      records_end: records_end(kept)
+    }
+
+    {:ok, page, length(kept)}
   end
 
   # The page up to `max_bytes` encoded, and always its first record. One cut short ends right after its last record and
@@ -343,6 +390,9 @@ defmodule Malachi.ConsumeStreams do
   # refusal and closed.
   defp read(state, %{view: nil} = stream), do: {put(state, stream), []}
 
+  # The node had no memory for the stream's next batch: a wake or an ack before the next attempt changes nothing.
+  defp read(state, %{waits_room: true} = stream), do: {put(state, stream), []}
+
   defp read(state, stream) do
     budget = min(stream.max, stream.window - stream.in_flight)
 
@@ -374,6 +424,11 @@ defmodule Malachi.ConsumeStreams do
         }
 
         {put(state, stream), [records_frame(stream, page)]}
+
+      # Nothing is wrong with the view: the same page is tried again.
+      {:error, :overloaded} ->
+        Process.send_after(self(), {:consume_room, stream.id}, @retry_ms)
+        {put(state, %{stream | waits_room: true}), []}
 
       {:error, _reason} ->
         # the retry is handed the broker's view again (`refresh_consume/2`), not only an end for this one

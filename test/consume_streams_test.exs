@@ -12,6 +12,7 @@ defmodule Malachi.ConsumeStreamsTest do
   import Malachi.Test.StreamTCP
 
   alias Malachi.BrokerServer
+  alias Malachi.ConsumeLimits
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
   alias Malachi.Test.RouterTopology
@@ -330,6 +331,22 @@ defmodule Malachi.ConsumeStreamsTest do
     test "after its wait without records, answers an empty page at its start", ctx do
       {:ok, page} = fetch_range(ctx.consumer, ctx.topic, start: :latest, wait_ms: 200)
       assert page_records(page) == [] and page.ack == {0, 0}
+    end
+
+    test "a large batch with no memory left for it on the node is waited for, and then overloaded", ctx do
+      value = String.duplicate("x", 1_500_000)
+      # past what a producer stream may send at once, so it goes to the broker directly
+      shard = DataPlaneRouter.shard_for(ctx.topic)
+      {:ok, _} = BrokerServer.produce(shard, ctx.topic, [Record.new(value, key: "k")])
+      {:ok, hold} = ConsumeLimits.reserve(1_000_000_000_000)
+      on_exit(fn -> ConsumeLimits.give_back(hold) end)
+      assert fetch_range(ctx.consumer, ctx.topic) == {:error, "overloaded"}
+
+      fetching = Task.async(fn -> fetch_range(ctx.consumer, ctx.topic) end)
+      Process.sleep(300)
+      ConsumeLimits.give_back(hold)
+      assert {:ok, page} = Task.await(fetching)
+      assert [{{0, 0}, ^value}] = page_records(page)
     end
   end
 
