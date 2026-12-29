@@ -43,11 +43,17 @@ defmodule Malachi.Broker.Skip do
           source_range_id: Malachi.Metadata.range_id(),
           from: non_neg_integer(),
           offsets: pos_integer() | :unknown,
-          origin: :start | :cursor,
-          source: :self | :ancestor,
+          origin: origin(),
+          source: source(),
           cause: cause(),
           bound: Malachi.Log.Holes.bound()
         }
+
+  @typedoc "Whether the reader began without a position or resumed from one it held."
+  @type origin :: :start | :cursor
+
+  @typedoc "Whether the stretch was the range's own or one of its ancestors'."
+  @type source :: :self | :ancestor
 
   @typedoc "Why the stretch was no longer served."
   @type cause :: :expired | :purged | :lost | :ttl

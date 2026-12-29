@@ -48,6 +48,7 @@ defmodule Malachi.ConsumeStreams do
   require OpenTelemetry.Tracer, as: Tracer
 
   alias Malachi.Broker
+  alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.BrokerServer
@@ -278,7 +279,7 @@ defmodule Malachi.ConsumeStreams do
   end
 
   defp read_page_untraced(view, {topic, _seq} = range_id, position, max, max_bytes, reporter) do
-    with {:ok, read} <- Broker.read_consume_page(view, range_id, position, max, &ReplicationServer.read/4) do
+    with {:ok, read} <- ConsumePage.read(view, range_id, position, max, &ReplicationServer.read/4) do
       %{records: kept, next: next, skips: skips} = read = within_bytes(view, range_id, read, max_bytes)
       SkipReporter.report(reporter, topic, nil, skips)
       Telemetry.ttl_filtered(topic, read.dropped |> Enum.map(&elem(&1, 1)) |> Enum.sum())
@@ -315,7 +316,7 @@ defmodule Malachi.ConsumeStreams do
       end)
       |> elem(0)
 
-    if kept == length(records), do: page, else: Broker.cut_consume_page(view, range_id, page, kept)
+    if kept == length(records), do: page, else: ConsumePage.cut(view, range_id, page, kept)
   end
 
   # The records before a page that can no longer be read, and whether that count is exact: those retention

@@ -111,6 +111,10 @@ defmodule Malachi.Log.Record do
     @frame_header_size + @fixed_payload_size + key_size + byte_size(record.value) + headers_size
   end
 
+  @doc "What `records` occupy on disk together, in bytes (`encoded_size/1`)."
+  @spec encoded_size_all([t()]) :: non_neg_integer()
+  def encoded_size_all(records), do: Enum.reduce(records, 0, fn record, acc -> acc + encoded_size(record) end)
+
   @doc """
   Decodes a single frame from the front of `binary`.
 

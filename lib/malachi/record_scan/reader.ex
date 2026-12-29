@@ -33,6 +33,7 @@ defmodule Malachi.RecordScan.Reader do
 
   alias Malachi.Broker
   alias Malachi.Broker.ReadView
+  alias Malachi.Broker.SegmentRead
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Expiry
@@ -309,7 +310,7 @@ defmodule Malachi.RecordScan.Reader do
 
     case result do
       {:ok, source} ->
-        bytes = Enum.reduce(source.records, 0, &(Record.encoded_size(&1) + &2))
+        bytes = Record.encoded_size_all(source.records)
         state = remember_average(state, seq, bytes, length(source.records))
         {{:ok, page(state, range_id, position, source)}, %{bytes: bytes, sealed?: sealed?}, state}
 
@@ -404,7 +405,7 @@ defmodule Malachi.RecordScan.Reader do
   defp wait_ms(segments, segment_id, copy) do
     segment = Map.fetch!(segments, segment_id)
 
-    if is_integer(segment.length) and List.last(Broker.readable_copies(segment.replica_set)) != copy,
+    if is_integer(segment.length) and List.last(SegmentRead.readable_copies(segment.replica_set)) != copy,
       do: @first_wait_ms,
       else: @last_wait_ms
   end
