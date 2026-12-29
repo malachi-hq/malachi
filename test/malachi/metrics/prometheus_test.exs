@@ -515,6 +515,15 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert out =~ ~s(malachi_ttl_offsets_filtered_total{topic="orders"} 60\n)
     end
 
+    test "how sealed segments were read for consumers is a counter per path" do
+      counts = %{{:sealed_read, :local} => 7, {:sealed_read, :server} => 0}
+      system = MetricsFixtures.system()
+      groups = %{records: [], unmeasured: 0}
+      out = system |> Prometheus.export([], flush(), retention(), [], groups, nil, counts) |> IO.iodata_to_binary()
+      assert out =~ ~s(malachi_consume_sealed_reads_total{path="local"} 7\n)
+      assert out =~ ~s(malachi_consume_sealed_reads_total{path="server"} 0\n)
+    end
+
     test "what a legal hold kept is a gauge per held topic" do
       out = render_retention(retention())
 

@@ -375,6 +375,22 @@ defmodule Malachi.Cluster.ReplicationServer do
   end
 
   @doc """
+  The data directory of the server `ref`, as a replica set names it, when it runs on this node: for a reader of its
+  sealed files (`Malachi.Log.SealedReader`). Answered from what the server published as it started, without asking it.
+  """
+  @spec directory(term()) :: {:ok, Path.t()} | :error
+  def directory({name, server_node}) when is_atom(name) and server_node == node(), do: published_directory(name)
+  def directory(ref) when is_atom(ref) or is_pid(ref), do: published_directory(ref)
+  def directory(_on_another_node), do: :error
+
+  defp published_directory(key) do
+    case :persistent_term.get({__MODULE__, :directory, key}, nil) do
+      nil -> :error
+      directory -> {:ok, directory}
+    end
+  end
+
+  @doc """
   Reads committed frames of `segment_id` for a consumer, as this server stores them: the answers of
   `c:Malachi.Storage.SegmentStore.read_batches/4`, at most #{div(@read_frames_bytes, 1024)} KiB at a time unless the
   first frame is larger. The records are decoded by the caller (`Malachi.Broker.StoredRead`), not in this process,
@@ -889,6 +905,7 @@ defmodule Malachi.Cluster.ReplicationServer do
 
     directory = Keyword.fetch!(opts, :directory)
     File.mkdir_p!(directory)
+    :persistent_term.put({__MODULE__, :directory, Keyword.get(opts, :name) || self()}, directory)
 
     state = %{
       ref: ref,

@@ -881,6 +881,12 @@ defmodule Malachi.I18n do
       "pt_BR" => "⚠️ scrub pulou a passada: o plano de controle não respondeu (%{reason}); a próxima tenta de novo",
       "en_US" => "⚠️ the scrub skipped the pass: the control plane did not answer (%{reason}); the next one tries again"
     },
+    sealed_read_failed: %{
+      "pt_BR" =>
+        "a leitura direta do segmento selado %{segment_id} para um consumidor falhou (%{reason}); ele segue pelo servidor de replicação",
+      "en_US" =>
+        "the direct read of sealed segment %{segment_id} for a consumer failed (%{reason}); it goes on through the replication server"
+    },
     scrub_segment_damaged: %{
       "pt_BR" => "scrub encontrou %{segment_id} danificado (%{reason} no byte %{position})%{outcome}",
       "en_US" => "scrub found %{segment_id} damaged (%{reason} at byte %{position})%{outcome}"

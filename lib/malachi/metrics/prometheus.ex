@@ -8,6 +8,7 @@ defmodule Malachi.Metrics.Prometheus do
 
   alias Malachi.Histogram
   alias Malachi.Metadata
+  alias Malachi.Metrics.ConsumeCounters
 
   @content_type "text/plain; version=0.0.4; charset=utf-8"
 
@@ -21,9 +22,10 @@ defmodule Malachi.Metrics.Prometheus do
   (`Malachi.Metrics.retention_snapshot/0`; a node with none when omitted), the machine versions of
   the replicated state machine members this node hosts (`Malachi.Console.Reads.machine_versions/0`), the
   consumer group lag (`Malachi.Metrics.group_lag_snapshot/0`), and the blocked ranges
-  (`Malachi.Metrics.blocked_ranges/0`, `nil` when no healer here has counted them).
+  (`Malachi.Metrics.blocked_ranges/0`, `nil` when no healer here has counted them), and how consumers were served
+  (`Malachi.Metrics.ConsumeCounters.snapshot/0`).
   """
-  @spec export(map(), [map()], map(), map(), [map()], map(), non_neg_integer() | nil) :: iodata()
+  @spec export(map(), [map()], map(), map(), [map()], map(), non_neg_integer() | nil, map()) :: iodata()
   def export(
         system,
         topics,
@@ -31,7 +33,8 @@ defmodule Malachi.Metrics.Prometheus do
         retention \\ empty_retention(),
         machine_versions \\ [],
         group_lag \\ %{records: [], unmeasured: 0},
-        blocked_ranges \\ nil
+        blocked_ranges \\ nil,
+        consume \\ ConsumeCounters.snapshot()
       ) do
     mem = system.memory
     ops = system.operations
@@ -264,8 +267,19 @@ defmodule Malachi.Metrics.Prometheus do
       retention_metrics(retention),
       group_lag_metrics(group_lag),
       blocked_ranges_metric(blocked_ranges),
-      machine_version_metrics(machine_versions)
+      machine_version_metrics(machine_versions),
+      consume_metrics(consume)
     ]
+  end
+
+  defp consume_metrics(consume) do
+    metric(
+      "malachi_consume_sealed_reads_total",
+      :counter,
+      "Reads of sealed segments for consumers, by path: local read this node's copy in the consumer's own process, " <>
+        "server asked a replication server, here or on another node",
+      for(path <- [:local, :server], do: {[path: to_string(path)], Map.fetch!(consume, {:sealed_read, path})})
+    )
   end
 
   @doc "What `Malachi.Metrics.retention_snapshot/0` answers on a node that never swept nor skipped."

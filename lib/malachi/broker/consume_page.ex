@@ -57,6 +57,9 @@ defmodule Malachi.Broker.ConsumePage do
   #{@scan_chunk} records (or `max_records`, when that is more), fewer when records of the size met so far would pass
   the byte limit: large records right after small expired ones are read, and mostly dropped, past it.
 
+  `read_fun` is a `t:Malachi.Broker.read_fun/0`, or a function that answers one given the segment to read, for a
+  reader that treats a sealed segment on its own.
+
   `max_bytes` stops the page from asking a copy for more once its records weigh that much. It does not cut what the last
   read brought (`cut/4`). A read that answers `{:error, {:large_batch, bytes}}` (`Malachi.Broker.StoredRead`) ends a
   page that already has records, which the next page takes up from there, and fails one that has none.
@@ -66,7 +69,7 @@ defmodule Malachi.Broker.ConsumePage do
           Metadata.range_id(),
           Broker.consume_cursor(),
           pos_integer(),
-          Broker.read_fun(),
+          Broker.read_fun() | (Metadata.segment_meta() -> Broker.read_fun()),
           pos_integer() | :infinity
         ) ::
           {:ok, t()} | {:error, term()}
@@ -90,7 +93,7 @@ defmodule Malachi.Broker.ConsumePage do
           sources: history_sources(range_id, range),
           max_records: max_records,
           max_bytes: max_bytes,
-          read_fun: read_fun,
+          read_fun: if(is_function(read_fun, 1), do: read_fun, else: fn _segment -> read_fun end),
           origin: cursor_origin(cursor),
           now_ms: ReadView.now_ms(view)
         }
@@ -272,7 +275,7 @@ defmodule Malachi.Broker.ConsumePage do
   # as the page filled, down to one record per call (a call that can go to a remote primary, and runs
   # in the broker loop for a fetch). What the page takes is cut to what is left of it below.
   defp consume_segment(page, at, read, segment) do
-    case SegmentRead.read_in(page.view, at.id, segment, at.stored, read.chunk, page.read_fun) do
+    case SegmentRead.read_in(page.view, at.id, segment, at.stored, read.chunk, page.read_fun.(segment)) do
       {:ok, [_ | _] = records, start} ->
         # `start` is where the read really began: above `offset` by the clamp and by any hole
         # `locate_segment/3` stepped over, both of them missing segments.

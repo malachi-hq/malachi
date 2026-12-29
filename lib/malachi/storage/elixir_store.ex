@@ -2028,28 +2028,76 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
+  @doc """
+  A read-only handle on the sealed file `segment_id` that `file` describes (its `base_offset` and its manifest), over a
+  descriptor the caller opened and closes. It has no index: it is for `read_batches_from/5`.
+  """
+  @spec sealed_handle(Path.t(), String.t(), :file.fd(), %{
+          :base_offset => non_neg_integer(),
+          :manifest => Manifest.t(),
+          optional(atom()) => term()
+        }) :: t()
+  def sealed_handle(directory, segment_id, file_descriptor, %{base_offset: base_offset, manifest: manifest}) do
+    segment = Segment.new(segment_id, directory, base_offset: base_offset)
+
+    %__MODULE__{
+      segment: %Segment{
+        segment
+        | state: :sealed,
+          byte_size: manifest.stored_bytes,
+          record_count: manifest.record_count
+      },
+      file_descriptor: file_descriptor,
+      format: manifest.format,
+      write_position: manifest.stored_bytes,
+      next_offset: base_offset + manifest.record_count,
+      index: empty_index(),
+      expiry: manifest.expiry
+    }
+  end
+
+  @doc """
+  `read_batches/4` from the index entry `{indexed_offset, position}`, at or before `offset`, for a file with no holes. An
+  entry that leads to no frame, or to one that starts at another offset, is an error: nothing is searched again.
+  """
+  @spec read_batches_from(
+          t(),
+          {non_neg_integer(), non_neg_integer()},
+          non_neg_integer(),
+          pos_integer(),
+          Malachi.Storage.SegmentStore.read_limits()
+        ) :: {:ok, FrameRun.run()} | {:large_frame, pos_integer()} | {:error, term()}
+  def read_batches_from(%__MODULE__{} = store, {indexed_offset, position}, offset, max_records, limits),
+    do: holding_at(store, position, indexed_offset, store.index_interval, offset, max_records, limits)
+
   # A consumer's offset inside a hole starts past it, as `do_read/3` starts it. The frame that holds the offset is
   # answered whole even past `max_records`, but nothing past the readable stretch is: a frame that says it ends there
   # is not one this store wrote.
-  defp do_read_batches(store, offset, max_records, %{max_bytes: max_bytes, max_frame: max_frame}) do
+  defp do_read_batches(store, offset, max_records, limits) do
     {target, region_start, stop} = readable_region(store.holes, store.segment.base_offset, offset)
-    readable_end = stop || Segment.end_offset(store.segment)
 
-    if target >= readable_end do
+    if target >= (stop || Segment.end_offset(store.segment)) do
       {:error, {:offset_gap, offset, target}}
     else
       from_hint(store, target, region_start, fn position, expected, window ->
-        case seek_frame(store, position, expected, target, {window, max_frame}) do
-          {:ok, position} ->
-            batches_at(store, position, target, target + max_records, readable_end, max_bytes, max_frame)
-
-          {:inside, position, first, _last} ->
-            batches_at(store, position, first, target + max_records, readable_end, max_bytes, max_frame)
-
-          stopped ->
-            stopped
-        end
+        holding_at(store, position, expected, window, target, max_records, limits, stop)
       end)
+    end
+  end
+
+  # The run whose first frame holds `offset`, walking from `position`, where a frame starts at `expected`.
+  defp holding_at(store, position, expected, window, offset, max_records, limits, stop \\ nil) do
+    readable_end = stop || Segment.end_offset(store.segment)
+
+    case seek_frame(store, position, expected, offset, {window, limits.max_frame}) do
+      {:ok, position} ->
+        batches_at(store, position, offset, offset + max_records, readable_end, limits)
+
+      {:inside, position, first, _last} ->
+        batches_at(store, position, first, offset + max_records, readable_end, limits)
+
+      stopped ->
+        stopped
     end
   end
 
@@ -2123,8 +2171,8 @@ defmodule Malachi.Storage.ElixirStore do
 
   # The frames from `position` for a consumer: the first, which starts at `first`, whole, and the ones after it that end
   # by `to_offset`.
-  defp batches_at(store, position, first, to_offset, readable_end, max_bytes, max_frame) do
-    with {:ok, chunk} <- read_frames_at(store, position, max_bytes, first, max_frame) do
+  defp batches_at(store, position, first, to_offset, readable_end, limits) do
+    with {:ok, chunk} <- read_frames_at(store, position, limits.max_bytes, first, limits.max_frame) do
       case next_frame(store.format, chunk, first) do
         {:ok, %{count: count}, _size, _rest} when first + count > readable_end ->
           {:error, {:damaged, first, :past_the_readable_end}}

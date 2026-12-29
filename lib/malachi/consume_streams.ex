@@ -50,6 +50,7 @@ defmodule Malachi.ConsumeStreams do
   alias Malachi.Broker
   alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
+  alias Malachi.Broker.SealedReads
   alias Malachi.Broker.Skip
   alias Malachi.Broker.StoredRead
   alias Malachi.BrokerServer
@@ -230,6 +231,11 @@ defmodule Malachi.ConsumeStreams do
     end
   end
 
+  def handle_message(%__MODULE__{} = state, {:sealed_read_due, key, due}) do
+    SealedReads.expire(key, due)
+    {state, []}
+  end
+
   def handle_message(%__MODULE__{}, _other), do: :no
 
   # A wake hands the stream either a view of its range, which it keeps (`base`), or only where the range's
@@ -269,13 +275,24 @@ defmodule Malachi.ConsumeStreams do
   `{:ok, page, count}` with `count` records, the skips are reported to `reporter`
   (`Malachi.Retention.SkipReporter`), or `{:error, reason}` for a read that failed, `:overloaded` when the node has no
   memory left for the large batch it needs (`Malachi.ConsumeLimits`), which a later try may find. Traced and counted as
-  the moduledoc says.
+  the moduledoc says. A sealed segment read on the way is closed before this answers.
   """
   @spec read_page(ReadView.t(), Metadata.range_id(), position(), pos_integer(), pos_integer(), term()) ::
           {:ok, map(), non_neg_integer()} | {:error, term()}
-  def read_page(view, {topic, _seq} = range_id, position, max, max_bytes, reporter) do
+  def read_page(view, range_id, position, max, max_bytes, reporter) do
+    key = make_ref()
+
+    try do
+      read_page(view, range_id, position, max, max_bytes, reporter, key)
+    after
+      SealedReads.close(key)
+    end
+  end
+
+  # As `read_page/6`, leaving the sealed segment it read open under `key` for the next page.
+  defp read_page(view, {topic, _seq} = range_id, position, max, max_bytes, reporter, key) do
     Tracer.with_span "malachi.consume", %{attributes: %{"malachi.topic" => topic}} do
-      case read_page_untraced(view, range_id, position, max, max_bytes, reporter) do
+      case read_page_untraced(view, range_id, position, max, max_bytes, reporter, key) do
         {:ok, _page, count} = read ->
           Tracer.set_attributes(%{"malachi.records" => count})
           Telemetry.consume(topic, count)
@@ -290,9 +307,13 @@ defmodule Malachi.ConsumeStreams do
 
   # A page takes memory from the node's quota (`Malachi.ConsumeLimits`) only when it needs a batch larger than an
   # ordinary one. The page is then read again, with room for that batch reserved, and ends once it has records.
-  defp read_page_untraced(view, range_id, position, max, max_bytes, reporter) do
+  defp read_page_untraced(view, range_id, position, max, max_bytes, reporter, key) do
     read = fn max_frame, stop_at ->
-      read_fun = &StoredRead.read(&1, &2, &3, &4, %{max_bytes: max_bytes, max_frame: max_frame})
+      limits = %{max_bytes: max_bytes, max_frame: max_frame}
+
+      read_fun = fn segment ->
+        fn copy, _id, offset, count -> StoredRead.read_segment(key, segment, copy, offset, count, limits) end
+      end
 
       with {:ok, page} <- ConsumePage.read(view, range_id, position, max, read_fun, stop_at),
            do: encoded_page(view, range_id, page, max_bytes, reporter)
@@ -404,7 +425,9 @@ defmodule Malachi.ConsumeStreams do
   end
 
   defp read_once(state, stream, budget) do
-    case read_page(stream.view, stream.range_id, stream.position, budget, stream.max_bytes, stream.reporter) do
+    %{view: view, range_id: range_id, position: position, max_bytes: max_bytes, reporter: reporter} = stream
+
+    case read_page(view, range_id, position, budget, max_bytes, reporter, stream.id) do
       {:ok, page, 0} ->
         # A page with no records still goes out when it moved the reader past data: expired data, so the consumer
         # learns what it lost, or a purged stretch (#198) or messages past their TTL, which `expired`
@@ -485,6 +508,8 @@ defmodule Malachi.ConsumeStreams do
 
   defp put(state, stream), do: %{state | streams: Map.put(state.streams, stream.id, stream)}
 
-  defp drop(state, stream),
-    do: %{state | streams: Map.delete(state.streams, stream.id), by_token: Map.delete(state.by_token, stream.token)}
+  defp drop(state, stream) do
+    SealedReads.close(stream.id)
+    %{state | streams: Map.delete(state.streams, stream.id), by_token: Map.delete(state.by_token, stream.token)}
+  end
 end

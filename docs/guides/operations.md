@@ -733,6 +733,17 @@ Messages with a [TTL](per-topic-retention.md#message-ttl):
   was the reader's. A steady rate means consumers spend reads on expired data: they run behind the TTL, or
   start over a history that is mostly expired.
 
+How consumers read sealed segments:
+
+- **`malachi_consume_sealed_reads_total{path}`**: `local` is a read of this node's own copy, made by the
+  consumer's connection from the files; `server` is one a replication server answered, on this node or another,
+  in the process that also takes the writes. A share of `server` that stays high means the node serving the
+  consumers often holds no copy of what they read, or holds copies not sealed on its own disk yet.
+
+A connection keeps at most one sealed segment open, for up to 30 seconds, so a segment that retention removed
+can hold its disk space, and still be read by a consumer already inside it, for that long. A purge takes effect
+at once.
+
 The consumer groups a policy lists ([Per-topic retention](per-topic-retention.md#waiting-for-consumer-groups)),
 from the latest completed sweep of the same node:
 
