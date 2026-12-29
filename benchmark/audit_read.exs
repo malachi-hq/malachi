@@ -79,19 +79,20 @@ defmodule AuditReadBench do
     every = div(@events, @requests)
 
     for i <- 1..@events do
-      if rem(i, every) == 0, do: request(i), else: other(i)
+      if rem(i, every) == 0, do: request(div(i, every)), else: other(i)
       if rem(i, 10_000) == 0, do: AuditLog.flush()
     end
 
     AuditLog.flush()
   end
 
-  defp request(i) do
-    mutation = Enum.at(@mutations, rem(i, length(@mutations)))
-    context = %{username: "op-#{rem(i, 7)}", ip: "192.0.2.#{rem(i, 250)}"}
-    status = if rem(i, 100) < 10, do: :failure, else: :success
+  # The `n`th request: dry runs and applies alternate, a tenth are refused, and each applied one has an outcome.
+  defp request(n) do
+    mutation = Enum.at(@mutations, rem(div(n, 2), length(@mutations)))
+    context = %{username: "op-#{rem(n, 7)}", ip: "192.0.2.#{rem(n, 250)}"}
+    status = if rem(div(n, 2), 10) == 3, do: :failure, else: :success
 
-    if rem(i, 2) == 0 do
+    if rem(n, 2) == 0 do
       AuditLog.log_event(:mutation_dry_run, context, "#{mutation}.dry_run", status, %{mutation: mutation})
     else
       {:ok, audit_id} =
