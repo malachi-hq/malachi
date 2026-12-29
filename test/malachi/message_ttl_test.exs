@@ -10,6 +10,7 @@ defmodule Malachi.MessageTtlTest do
   alias Malachi.Broker
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
+  alias Malachi.BrokerServer.TtlDefaults
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicationServer
@@ -18,6 +19,7 @@ defmodule Malachi.MessageTtlTest do
   alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.Metadata
+  alias Malachi.Test.UnfenceablePrimary
   alias Malachi.Wire
   alias Malachi.Wire.Batch
 
@@ -146,6 +148,29 @@ defmodule Malachi.MessageTtlTest do
       assert Enum.map(stored(server, root), &Expiry.expires_at(&1.headers)) == [@start + 60_000]
     end
 
+    test "a policy that changed reaches the produces after the next read, which none of them waits for", ctx do
+      define(ctx, %{default_ttl_ms: 500})
+      {server, root} = start(ctx)
+      bind(server)
+      {:ok, _} = BrokerServer.produce(server, "events", [record("a")])
+      assert_received {:policy_read, "p"}
+
+      # the value held is as old as it may get before the store is asked again
+      define(ctx, %{default_ttl_ms: 50})
+
+      :sys.replace_state(server, fn state ->
+        update_in(state.ttl_defaults.known["p"], fn {ttl, asked_at} -> {ttl, asked_at - TtlDefaults.refresh_ms()} end)
+      end)
+
+      {:ok, _} = BrokerServer.produce(server, "events", [record("b")])
+      assert_receive {:policy_read, "p"}, 5_000
+      wait_until!(fn -> :sys.get_state(server).ttl_defaults.reading == %{} end)
+      {:ok, _} = BrokerServer.produce(server, "events", [record("c")])
+
+      assert Enum.map(stored(server, root), &Expiry.expires_at(&1.headers)) == [@start + 500, @start + 500, @start + 50]
+      refute_received {:policy_read, "p"}
+    end
+
     test "a name nothing defines sets no lifetime", ctx do
       {server, root} = start(ctx)
       bind(server)
@@ -222,6 +247,24 @@ defmodule Malachi.MessageTtlTest do
         wait_until!(fn -> length(sealed(server, root)) >= 3 end)
         assert [{0, {:all, at}}, {2, :some}, {4, :none} | _] = Enum.sort(sealed(server, root))
         assert at == @start + 3000
+      end
+    end
+
+    for flag <- [false, true] do
+      test "a produce that waits for it keeps the expiry it got as it came (group_commit: #{flag})", ctx do
+        directory = Path.join(ctx.tmp_dir, "primary")
+        primary = start_supervised!({UnfenceablePrimary, directory: directory, fence: :hold})
+        {server, root} = start(ctx, brokers: [primary], segment_max_bytes: 1, group_commit: unquote(flag))
+        {:ok, _} = BrokerServer.produce(server, "events", [record("a")])
+
+        held = Task.async(fn -> BrokerServer.produce(server, "events", [record("b", [{@ttl, "1000"}])]) end)
+        wait_until!(fn -> Map.has_key?(:sys.get_state(server).fence_parked, root) end)
+        advance(ctx, 500)
+        :ok = UnfenceablePrimary.release_fences(primary)
+
+        assert {:ok, %{^root => {1, 1}}} = Task.await(held)
+        assert {:ok, [%Record{value: "b"} = stored]} = BrokerServer.read(server, root, 1, 100)
+        assert Expiry.expires_at(stored.headers) == @start + 1000
       end
     end
 
