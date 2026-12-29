@@ -53,6 +53,10 @@ defmodule Malachi.Console.ApiSignalsTest do
   end
 
   test "a failure another node reports shows on the node that is asked", %{token: token} do
+    # this node finds none: its scrubber may have reached a file another test damaged on purpose
+    Application.put_env(:malachi, :console_sample_ms, 600_000)
+    on_exit(fn -> Application.delete_env(:malachi, :console_sample_ms) end)
+    SamplerHelper.seed!(:damaged, [])
     report = %{Reads.signals() | damaged: [{{"orders", 0}, 3}]}
 
     rpc = fn
