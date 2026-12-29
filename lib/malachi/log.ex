@@ -252,7 +252,7 @@ defmodule Malachi.Log do
   Seals the whole log: flushes and fsyncs, seals and closes whatever segment file is still open, and
   records the seal on disk so a reopened log comes back sealed. Idempotent. An open file that holds no record is
   closed without a seal marker of its own (see `roll/1`), and a file a repair writes after the seal carries none
-  until it rolls: the log's marker is the fence, not the marker of any one file.
+  until it rolls or the log is sealed again: the log's marker is the fence, not the marker of any one file.
 
   The flag is the durable RECORD of the seal, not its enforcement. `Malachi.Cluster.ReplicationServer`
   is what refuses a write to a sealed segment, because repair must still be able to write into one:
@@ -267,17 +267,57 @@ defmodule Malachi.Log do
     if damaged?(log), do: {:error, :damaged_tail}, else: seal_undamaged(log)
   end
 
+  # A copy fenced early and completed by a repair after it has a file open whose records nothing sealed.
   defp seal_undamaged(%__MODULE__{sealed?: true} = log) do
-    with :ok <- Directory.sync(log.directory), do: {:ok, log}
+    with {:ok, log} <- if(open_records?(log), do: seal_open_file(log), else: {:ok, log}),
+         :ok <- Directory.sync(log.directory),
+         do: {:ok, log}
   end
 
   defp seal_undamaged(%__MODULE__{} = log) do
-    with {:ok, log} <- sync(log),
-         {:ok, log} <- roll(log),
+    with {:ok, log} <- seal_open_file(log),
          :ok <- write_seal_marker(log.directory) do
       {:ok, %{log | sealed?: true}}
     end
   end
+
+  defp seal_open_file(log) do
+    with {:ok, log} <- sync(log), do: roll(log)
+  end
+
+  @doc """
+  Whether the log has a file open that `seal/1` would close: any file in a log not sealed, and in a sealed one a file
+  that holds records.
+  """
+  @spec sealable?(t()) :: boolean()
+  def sealable?(%__MODULE__{sealed?: true} = log), do: open_records?(log)
+  def sealable?(%__MODULE__{active: active}), do: active != nil
+
+  defp open_records?(%__MODULE__{active: nil}), do: false
+  defp open_records?(%__MODULE__{} = log), do: log.next_offset > log.active_base_offset
+
+  @doc """
+  What a copy whose records are all there still misses on disk to be read without its server
+  (`Malachi.Log.SealedReader`): `:unsealed` when the log, or a file with records, has no seal marker, which `seal/1`
+  writes; `:undescribed` when only an index or a manifest is missing, which `rebuild_index/2` writes; `:complete`
+  otherwise.
+  """
+  @spec seal_state(Path.t()) :: {:ok, :unsealed | :undescribed | :complete} | {:error, term()}
+  def seal_state(directory) do
+    with {:ok, marked?} <- seal_marker_visible(directory),
+         {:ok, base_offsets} <- segment_offsets(directory) do
+      ids = for base <- base_offsets, id = segment_id_for(base), has_bytes?(directory, id), do: id
+      has? = fn id, kind -> File.exists?(SegmentFiles.path(directory, id, kind)) end
+
+      cond do
+        not marked? or not Enum.all?(ids, &has?.(&1, :seal_marker)) -> {:ok, :unsealed}
+        Enum.all?(ids, &(has?.(&1, :index) and has?.(&1, :manifest))) -> {:ok, :complete}
+        true -> {:ok, :undescribed}
+      end
+    end
+  end
+
+  defp has_bytes?(directory, id), do: not match?({:ok, %{size: 0}}, File.stat(SegmentFiles.path(directory, id, :log)))
 
   defp write_seal_marker(directory) do
     # Written after the fsync above, so a marker on disk always means the records it closes over are

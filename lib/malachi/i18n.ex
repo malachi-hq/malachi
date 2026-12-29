@@ -887,6 +887,12 @@ defmodule Malachi.I18n do
       "en_US" =>
         "the direct read of sealed segment %{segment_id} for a consumer failed (%{reason}); it goes on through the replication server"
     },
+    scrub_copy_not_sealed: %{
+      "pt_BR" =>
+        "scrub não conseguiu selar em disco a cópia íntegra de %{segment_id} (%{reason}); ela segue servida pelo servidor de replicação",
+      "en_US" =>
+        "the scrub could not seal the intact copy of %{segment_id} on disk (%{reason}); the replication server goes on serving it"
+    },
     scrub_segment_damaged: %{
       "pt_BR" => "scrub encontrou %{segment_id} danificado (%{reason} no byte %{position})%{outcome}",
       "en_US" => "scrub found %{segment_id} damaged (%{reason} at byte %{position})%{outcome}"

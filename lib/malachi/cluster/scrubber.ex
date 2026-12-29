@@ -68,6 +68,23 @@ defmodule Malachi.Cluster.Scrubber do
   of that set, so they move to an intact replica immediately instead of hitting the hole (or the
   gap left while the copy is being refetched).
 
+  ## Sealing the copies nobody sealed
+
+  A segment is sealed on its primary, and nothing tells a follower: its copy keeps its last file open and unsealed,
+  with the room it preallocated, and a consumer on that node cannot read it from the files
+  (`Malachi.Log.SealedReader`). Two passes put that right, both only for segments the control plane sealed with no
+  offset declared lost, and both through `ReplicationServer.seal_if/5` at exactly the segment's end: it never cuts a
+  record nor creates a copy retention removed, and a copy that ends anywhere else is left for the scrub to repair.
+
+    * The copies the replication server has **open** are sealed by a light pass of their own, every minute, at most two
+      a second. It reads no segment: the server knows where an open copy ends, and whoever reads the file afterwards
+      verifies each frame.
+    * The others are sealed as the rotation gets to them, after their verification, at most one per tick: to seal a copy
+      that is not open the server has to scan its last file first. A copy that misses only an index or a manifest gets
+      it here, without the server.
+
+  With the scrub turned off neither runs, and consumers of those copies go on being served by the replication server.
+
   Every pass returns its outcome; logging is only the default `:on_result` callback, so tests
   assert on data rather than on log lines.
 
@@ -88,6 +105,8 @@ defmodule Malachi.Cluster.Scrubber do
     * `:interval` - ms between ticks (default 60s). A value that is not a positive integer is
       refused with a warning and the default used instead, since it arrives from the environment
       (`Malachi.Cluster.PeriodicWorker`);
+    * `:seal_interval` - ms between the light passes over the open copies (default 60s);
+    * `:seal_pace_ms` - ms between two seals of a light pass (default 500);
     * `:segments_per_tick` - segments verified per tick (default 1). With the default 64MB segment
       size a full cycle takes `segments * interval / segments_per_tick`, so a node holding 10k
       sealed segments revisits each one about weekly;
@@ -124,6 +143,8 @@ defmodule Malachi.Cluster.Scrubber do
 
   @default_interval 60_000
   @default_segments_per_tick 1
+  @default_seal_interval 60_000
+  @default_seal_pace_ms 500
   # How long one segment's source confirmation may run on the scrub loop before it is deferred to a later tick.
   @default_confirm_deadline_ms 10_000
 
@@ -176,6 +197,10 @@ defmodule Malachi.Cluster.Scrubber do
     GenServer.call(server, {:verify_segment, segment_id}, timeout)
   end
 
+  @doc "Runs the light pass over the open copies synchronously and answers the segments it sealed, for tests."
+  @spec seal_open_now(GenServer.server()) :: [Metadata.segment_id()]
+  def seal_open_now(server), do: GenServer.call(server, :seal_open_now, :infinity)
+
   @doc "The segments this node currently knows to be damaged (a gauge for operators)."
   @spec damaged(GenServer.server()) :: [Metadata.segment_id()]
   def damaged(server), do: GenServer.call(server, :damaged)
@@ -225,6 +250,12 @@ defmodule Malachi.Cluster.Scrubber do
         fail_copy: Keyword.get(opts, :fail_copy, &ReplicationServer.fail_copy/3),
         # The delete that takes a rebuilt copy away when its latch does not answer (see `latch_rebuilt/3`).
         delete: Keyword.get(opts, :delete, &ReplicationServer.delete/2),
+        # The light pass over the open copies: its period, the pace of its seals, and the segments it has left.
+        seal_interval: Keyword.get(opts, :seal_interval, @default_seal_interval),
+        seal_pace_ms: Keyword.get(opts, :seal_pace_ms, @default_seal_pace_ms),
+        to_seal: [],
+        # Whether the pass currently running has sealed a copy that was not open, which it does once.
+        sealed_cold?: false,
         # The reference resolved for the pass currently running (see `:local_ref`).
         resolved_ref: nil,
         # Whether the pass currently running could not learn which of its copies are latched (see `repair/4`).
@@ -232,6 +263,7 @@ defmodule Malachi.Cluster.Scrubber do
       })
 
     PeriodicWorker.schedule(state)
+    Process.send_after(self(), :seal_open, state.seal_interval)
     {:ok, state}
   end
 
@@ -239,6 +271,11 @@ defmodule Malachi.Cluster.Scrubber do
   def handle_call(:scrub_now, _from, state) do
     {result, state} = run(state)
     {:reply, result, state}
+  end
+
+  def handle_call(:seal_open_now, _from, state) do
+    ref = resolve_ref(state.local_ref)
+    {:reply, for(segment <- open_copies(state, ref), seal_copy(ref, segment) == :ok, do: segment.id), state}
   end
 
   def handle_call({:verify_segment, segment_id}, _from, state) do
@@ -266,6 +303,15 @@ defmodule Malachi.Cluster.Scrubber do
   @impl true
   def handle_info(:tick, state), do: PeriodicWorker.tick(state, fn state -> state |> run() |> elem(1) end)
 
+  # The next light pass is scheduled when this one has no copy left to seal, so two never run at once.
+  def handle_info(:seal_open, state),
+    do: {:noreply, pace_seals(%{state | to_seal: open_copies(state, resolve_ref(state.local_ref))})}
+
+  def handle_info(:seal_next, %{to_seal: [segment | rest]} = state) do
+    _sealed_or_left = seal_copy(resolve_ref(state.local_ref), segment)
+    {:noreply, pace_seals(%{state | to_seal: rest})}
+  end
+
   # A worker meant to run for the lifetime of the node must not die on a message it did not plan for:
   # the crash costs the cycle position and the damaged set, so the restarted walk begins again at the
   # first segment and the tail of the rotation is never reached on a busy node. Nothing here is known
@@ -278,8 +324,44 @@ defmodule Malachi.Cluster.Scrubber do
   defp resolve_ref(local_ref) when is_function(local_ref, 0), do: local_ref.()
   defp resolve_ref(local_ref), do: local_ref
 
+  defp pace_seals(%{to_seal: []} = state) do
+    Process.send_after(self(), :seal_open, state.seal_interval)
+    state
+  end
+
+  defp pace_seals(state) do
+    Process.send_after(self(), :seal_next, state.seal_pace_ms)
+    state
+  end
+
+  # The segments whose copy the server `ref` still has open though the control plane sealed them. The metadata is asked
+  # for only when it has any copy open. Whatever cannot be read now is looked at again by the next pass.
+  defp open_copies(state, ref) do
+    with {:ok, [_ | _] = open} <- ReplicationServer.unsealed_segments(ref),
+         {:ok, metadata} <- PeriodicWorker.ask(state.metadata_source) do
+      metadata.segments |> Map.take(open) |> Map.values() |> Enum.filter(&sealable?(&1, ref)) |> Enum.sort_by(& &1.id)
+    else
+      _none_or_unanswered -> []
+    end
+  end
+
+  defp sealable?(segment, ref) do
+    segment.state == :sealed and is_integer(segment.length) and segment.length > 0 and Metadata.lost(segment) == [] and
+      ref in segment.replica_set
+  end
+
+  # A copy that ends elsewhere, is gone or latched is another worker's to settle, and is refused without being touched.
+  defp seal_copy(ref, segment) do
+    sealed_end = segment.start_offset + segment.length
+
+    case ReplicationServer.seal_if(ref, segment.id, segment.start_offset, {:exactly, sealed_end}) do
+      {:ok, ^sealed_end, _sizes, _dropped} -> :ok
+      refused -> refused
+    end
+  end
+
   defp run(state) do
-    state = %{state | resolved_ref: resolve_ref(state.local_ref)}
+    state = %{state | resolved_ref: resolve_ref(state.local_ref), sealed_cold?: false}
 
     case take_segments(state) do
       {:error, reason} -> {skipped_result(reason), retry_unlatched(state)}
@@ -368,9 +450,44 @@ defmodule Malachi.Cluster.Scrubber do
       verdict = %{reason: :short_copy, position: counts.bytes, unreadable_bytes: 0, sealed?: true}
       report_damage(segment, verdict, acc, state)
     else
-      {%{acc | verified: [segment.id | acc.verified]}, forget_damage(state, segment.id)}
+      {%{acc | verified: [segment.id | acc.verified]}, segment |> settle(counts, state) |> forget_damage(segment.id)}
     end
   end
+
+  # Leaves a verified copy as a seal would have (see the moduledoc), when it holds exactly what the control plane
+  # recorded. Nothing here is damage: a copy it cannot settle is served as before, and tried again next cycle.
+  defp settle(segment, counts, state) do
+    whole? = counts.records == segment.length and counts.logical_bytes == segment.byte_size
+    directory = Layout.segment_directory(state.directory, segment.id)
+
+    if whole? and sealable?(segment, state.resolved_ref) and not state.latches_unknown?,
+      do: settle_copy(Log.seal_state(directory), directory, segment, state),
+      else: state
+  end
+
+  defp settle_copy({:ok, :unsealed}, _directory, _segment, %{sealed_cold?: true} = state), do: state
+
+  defp settle_copy({:ok, :unsealed}, _directory, segment, state) do
+    log_unsettled(seal_copy(state.resolved_ref, segment), segment)
+    %{state | sealed_cold?: true}
+  end
+
+  defp settle_copy({:ok, :undescribed}, directory, segment, state) do
+    log_unsettled(Log.rebuild_index(directory), segment)
+    state
+  end
+
+  defp settle_copy({:ok, :complete}, _directory, _segment, state), do: state
+
+  defp settle_copy(unreadable, _directory, segment, state) do
+    log_unsettled(unreadable, segment)
+    state
+  end
+
+  defp log_unsettled(:ok, _segment), do: :ok
+
+  defp log_unsettled({:error, reason}, segment),
+    do: Logger.warning(I18n.t(:scrub_copy_not_sealed, segment_id: inspect(segment.id), reason: inspect(reason)))
 
   # Applied to this node's copy to classify it, and to a peer's copy to decide whether it can be a
   # repair source. One predicate for both on purpose: a peer we would call damaged if it were ours is

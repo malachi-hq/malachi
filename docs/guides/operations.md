@@ -398,6 +398,13 @@ active segment after a crash. Those bytes were never acknowledged, so recovering
 routine, and counting it would make an ordinary restart look like corruption at rest. It is still
 logged. Rot in an active segment, and anything at all in a sealed one, is counted.
 
+The scrub also seals on disk the copies nobody sealed. A segment is sealed on its primary, and the followers' copies
+stay open until something closes them, so consumers connected to those nodes cannot read them from the files. Every
+minute a light pass, which reads no segment, seals the copies the node still has open, two a second at most; the
+others are sealed as the scrub verifies them, one per pass at most. With `MALACHI_SCRUB_ENABLED=false` neither
+happens, and those consumers go on being served by the replication servers
+(`malachi_consume_sealed_reads_total{path="server"}`).
+
 A single-node deployment scrubs too, and there the distinction matters more: with no replica there
 is nothing to repair from, so every finding lands in the unrepairable path with a loud log. That is
 still the difference between knowing and not knowing that data at rest went bad, and because

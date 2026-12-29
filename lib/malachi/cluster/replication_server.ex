@@ -750,10 +750,23 @@ defmodule Malachi.Cluster.ReplicationServer do
   @type seal_condition :: {:exactly, non_neg_integer()} | {:down_to, non_neg_integer()}
 
   @doc """
+  The segments whose copy this server has open with a file `Malachi.Log.seal/1` has not closed: the ones being written,
+  and the followers' copies of segments sealed since, which no message tells a follower about
+  (`Malachi.Cluster.Scrubber`).
+  """
+  @spec unsealed_segments(term(), timeout()) :: {:ok, [term()]} | {:error, term()}
+  def unsealed_segments(ref, timeout \\ 5_000) do
+    GenServer.call(ref, :unsealed_segments, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
   Fences this server's copy of `segment_id` only while it still holds what `condition` says, comparing and closing in
   one call so no append can land in between: `{:ok, end_offset, sizes, dropped}`, or a refusal that fenced and cut
   nothing. For the seal an operator orders (`Malachi.Cluster.BlockedRange`), where a fence nobody can undo must not
-  close a copy that is no longer the one the operator was shown.
+  close a copy that is no longer the one the operator was shown, and for the copies the scrub seals once the control
+  plane has sealed their segment (`Malachi.Cluster.Scrubber`), which it must not cut, nor create when they are gone.
 
     * `{:exactly, end_offset}` closes a copy that ends there;
     * `{:down_to, end_offset}` also takes a copy that ends past it, provided nothing at or past it was acknowledged
@@ -1244,6 +1257,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     {reply, state} = seal_segment(state, segment_id, base_offset, end_offset, node(caller), :seal_at)
     {:reply, reply, state}
   end
+
+  def handle_call(:unsealed_segments, _from, state),
+    do: {:reply, {:ok, for({segment_id, log} <- state.logs, Log.sealable?(log), do: segment_id)}, state}
 
   def handle_call({:seal_if, segment_id, base_offset, condition}, {caller, _tag}, state) do
     with :ok <- copy_present(state, segment_id),
@@ -2167,7 +2183,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   # fence logs: a fence that never reaches the control plane leaves the range refusing writes until a heal
   # pass reconciles it, and this line is what says who closed it. The requests have one caller kind
   # each but one: `:seal_async` is a produce roll, `:seal_at` a copy trimmed to its segment's length, `:seal_if` an
-  # operator's seal of a blocked segment, and
+  # operator's seal of a blocked segment or the scrub's of a copy of one already sealed, and
   # `:seal` a failover, a split or merge, or a scrubbed copy, which those callers name in their own lines.
   # A fence of a segment already fenced logs nothing.
   defp seal_segment(state, segment_id, base_offset, target, requester, via) do
