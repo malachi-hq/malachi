@@ -264,7 +264,9 @@ always goes as frames. For a record segment the cluster flag `verbatim_replicati
   This is the shape every release knows.
 - **Flag on: frames.** The push carries a *run* (`Malachi.Log.FrameRun`): one or more whole, contiguous frames
   of the segment's format, as one binary, with their first and last offsets and record count. A follower
-  encodes nothing and decompresses nothing. It checks the run and writes the bytes it was sent.
+  encodes nothing. It checks the run and writes the bytes it was sent. The one
+  case that decompresses is counting the expiry stamps of a compressed batch, when the primary did not say the run
+  has none; batches are stored uncompressed today.
 
 Catch-up, healing's backfill and the scrub's repair follow the same rule through `Malachi.Cluster.Catchup`: for
 frames they read the source's committed frames (`Malachi.Cluster.ReplicationServer.read_frames/5`, at most 256 KiB and always at
@@ -393,11 +395,14 @@ they write, the fence reports them, and the seal records the segment's expiry in
 whole, and whatever could not be measured is `:some`. A restart counts the segment it goes on writing only up
 to the first record without a stamp, so a topic without TTL does not pay for a search of its records; that
 segment then seals `:some` and not `:none`. Retention loses nothing by it, since one such record already keeps
-the segment from expiring whole; its reads keep going through the filter. The policy is read off the append
-path, and a topic without TTL pays a check of its records' headers. **Rule for a read path that serves stored
+the segment from expiring whole; its reads keep going through the filter. The policy is read in a task beside
+the broker's loop, and an append waits for it only when the value held is missing or 30 seconds old. A topic
+without TTL pays a check of its records' headers. The TTL a producer asks for can so remove a segment before
+the topic's `max_age_ms`, and past the pin of consumer groups: no reader could be given its messages any more.
+A legal hold still keeps it. **Rule for a read path that serves stored
 bytes as they are**: it may do so only for a segment whose seal says `:none`; no seal, no expiry in it,
 `:some` and `{:all, _}` all go through the filter. The public NorthGuard material describes retention by
-policy over whole segments and says nothing of a TTL, so the headers and the filter are Malachi's own.
+policy over whole segments and says nothing of a TTL, so the headers, the filter and this removal are Malachi's own.
 
 Placement is **deterministic** (raft-safe: every replica computes the same result, with no randomized
 tie-break). It honors a maximum skew across domains, a minimum number of distinct domains, and a hard

@@ -251,9 +251,12 @@ means data it should have read ([Operations](operations.md#retention-metrics)).
 This does not erase a message on request, and it is not a guarantee that its bytes are gone at the deadline: see
 [Data subject requests](data-subject-requests.md) for that.
 
-A node reads the policy apart from the append path and keeps the last value it read, so a change reaches a
-topic's producers within seconds. Until a node has read a bound topic's policy once, an append there waits for
-the read, and is answered `policy_unavailable` when the read fails.
+A node keeps the last value it read of a policy and reads it again beside the appends, so a change normally
+reaches a topic's producers within 30 seconds. An append waits for that read when the node has not asked for 30
+seconds or more, or never has. While the policy store does not answer, the last value read stays in use, however
+old. An append is answered `policy_unavailable` only when the read fails and the node holds no value: this is so
+for **a topic bound to any policy**, even one that sets no `default_ttl_ms`, since the node cannot tell before it
+has read it. A topic bound to no policy never waits.
 
 ## Waiting for consumer groups
 
