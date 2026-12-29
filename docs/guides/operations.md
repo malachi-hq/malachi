@@ -1172,6 +1172,13 @@ before rolling a release back.
 Every node with peers needs `MALACHI_ADVERTISED_HOST` set before it starts: without it the node exits 78,
 so set it on every node before rolling any of them.
 
+**Consumers of 0.30.0 are not consumers of the releases before it.** `open_consume` and `fetch_range` changed their page
+and their keys (39 and 40; 29 and 31 are retired). A client of an older release is answered `unknown_api_key` by a node of
+0.30.0, and a client of 0.30.0 by an older node, so while an upgrade rolls each consumer reads only from the nodes of its
+own release. Producers and groups are not affected, and no position changes meaning: update the consumers with the
+cluster, and they go on from their checkpoints. Plan for consumption to pause, and size
+[retention](#retention) so that what waits is not deleted meanwhile.
+
 ### The on-disk format
 
 The root of the log data directory (`MALACHI_LOG_DATA_DIR`) holds a small text file, `malachi.format`:
@@ -1426,6 +1433,9 @@ record segments itself, and tries again on its next pass. That covers only the s
 adopted the flag can place a batch segment on it, and it refuses to write one until its marker rises. Where it is a
 follower, the segment has one acknowledging replica fewer. Where it is the primary, the produce fails, and so does every
 later one to that segment until the heal pass seals it. Fix the volume when the log line appears.
+
+**Consumers gain the most from it.** Only batch segments can be sent to consumers as they are stored
+([serving consumers](../ARCHITECTURE.md#serving-consumers)); a record segment is decoded and encoded again for each one.
 
 **To stop writing batches**, `mix malachi.flag pause batch_format`. New segments are record segments again within about
 30 seconds; the batch segments stay, and are read as before. The floor stays too. `enable`, with the same acceptance,

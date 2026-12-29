@@ -218,6 +218,10 @@ expires. `consumer.js --follow` reads that way, so it avoids a busy loop:
 node consumer.js orders --follow
 ```
 
+**A page can hold more records than `max`.** On a topic stored in the
+[batch format](operations.md#the-batch-storage-format), a page is made of whole stored batches where it can be, and its
+first one comes whole however many records it holds. `max` is where the page stops taking further batches.
+
 **An empty page is not always the end.** A page can come back with no records and a `next` past the position you
 asked from: the broker passed over messages whose [TTL](#messages-that-expire) is over, and looks at a bounded
 number of them per request. Continue from `next`, and commit it, as with any other page. Compare it with

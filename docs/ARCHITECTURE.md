@@ -270,7 +270,8 @@ always goes as frames. For a record segment the cluster flag `verbatim_replicati
 
 Catch-up, healing's backfill and the scrub's repair follow the same rule through `Malachi.Cluster.Catchup`: for
 frames they read the source's committed frames (`Malachi.Cluster.ReplicationServer.read_frames/5`, at most 256 KiB and always at
-least one frame) and write those bytes on the target. Consumers read records either way.
+least one frame) and write those bytes on the target. What a consumer is sent does not depend on the flag
+([serving consumers](#serving-consumers)).
 
 What makes it safe to write bytes another node encoded:
 
@@ -350,11 +351,48 @@ flowchart LR
 - **Data operations are streaming** (produce, consume, replication) with pipelining and windowing for flow
   control: a producer stream per range with a window in appends and inflated bytes that the broker
   grants and adjusts on every ack, a consume stream per range with a credit window in records, and group
-  membership on unary keys beside them (`join_group`, `group_heartbeat`, `commit_offsets`). A zero-copy consume via `:file.sendfile` is a **future optimization, not implemented**:
-  today the wire ships records in a compact offset-less encoding distinct from the on-disk frame (see
-  `Malachi.Wire`), so consumes read, decode, and re-encode through the BEAM, and sendfile would first
-  require aligning the fetch encoding with the on-disk frame. Every published throughput number
-  reflects the current path; produce is unaffected, read-side numbers have headroom.
+  membership on unary keys beside them (`join_group`, `group_heartbeat`, `commit_offsets`).
+
+### Serving consumers
+
+The connection process of a consumer builds its pages; the server that takes a node's writes
+(`Malachi.Cluster.ReplicationServer`) only hands it stored bytes, and for sealed history often not even that. How a
+page is served is this project's own design, with what it guarantees, and not something taken from a description of
+NorthGuard.
+
+**What goes out.** Where every record of a stored batch is the reader's to read, the page carries the batch as it is on
+disk, unopened, with the offset of its first record beside it and, for a reader that starts inside the first batch, how
+many of its records to skip. Nothing is decoded per record, so the cost of a page does not grow with the records in
+it. A batch never leaves whole when part of it must not be read. `Malachi.Broker.ServePath` decides, and answers "build
+it" for anything it does not know:
+
+| What it looks at | Leaves as stored |
+|---|---|
+| the history the batch is from | the range itself, or an ancestor whose keys are all the range's (a merge's halves, never a split's parent) |
+| the segment's format | `batch`: a record segment has an offset in each frame |
+| lost offsets | none declared in the segment |
+| expiry | the segment holds no record with a TTL, by its seal or by the count its primary keeps |
+| a purge, the durable end, the sealed end | none of them falls inside the batch |
+| the batch's codec | one the reader accepts |
+| its size | within the bytes the reader asked for |
+
+Otherwise the connection opens the batches it needs, leaves out what is not the reader's, and sends one batch in which
+every record carries its position. `malachi_consume_pages_total` counts pages by which of the two they were and why.
+
+**Where it is read.** A sealed segment never changes, so the connection reads it from this node's own files when they
+can be vouched for: the copy is in the segment's replica set, it carries the seal marker, and its manifests add up to
+exactly the records and bytes the control plane recorded at the seal (`Malachi.Log.SealedReader`). Offsets are looked up
+in the index at every read and no place in a file is kept between two pages. Anything that does not add up sends that
+stream back to the server for that segment, which asks each copy in turn; a failure is never taken for the end of the
+data. An active segment is always read through its primary's server.
+
+The frames are followed by their headers when they are read, and their CRCs are checked once, by the connection, before
+anything of them is used or sent.
+
+**What bounds it.** A node keeps a limited number of files open for consumers and reserves memory for batches above
+1 MiB (`Malachi.ConsumeLimits`); past the first limit reads go through the server, past the second they wait. A stream
+keeps one file open, for up to 30 seconds. The bytes still pass through the BEAM: sending a file's pages straight to a
+socket (`:file.sendfile`) is not implemented.
 
 ## Placement and policies
 
@@ -653,8 +691,8 @@ Four choices shape everything above. Each is stated with its reason and the code
    is `{source_index, offset}` inside the server, and an opaque token to a client, as NorthGuard hands its
    applications: a page's `next`, the start of a read and a group's checkpoint (`commit_offsets`, one per
    range) carry a token, which a client compares and hands back but never computes (`Malachi.Position`).
-   The raw pair travels beside every record a consume stream or `fetch_range` serves, and in
-   `consume_ack` (`Malachi.Wire`).
+   The raw pair names every record a consume stream or `fetch_range` serves, beside the record or as its place in a
+   stored batch whose first offset the page gives, and travels in `consume_ack` (`Malachi.Wire`).
    What keeps resharding safe is the order of a range's
    history, oldest source first, which a split only extends: a child's history starts with its parent's,
    so a position read before the split means the same record after it. A merge lists both buddies, so it

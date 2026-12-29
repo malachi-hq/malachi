@@ -958,13 +958,15 @@ operation:
 | 26      | `open_stream`           | a producer stream on one range, with a window the broker grants             |
 | 27      | `append`                | one sequenced batch on a producer stream; answered by `append_ack` pushes   |
 | 28      | `close_stream`          | ends a producer or consume stream                                           |
-| 29      | `open_consume`          | a consume stream on one range, with a credit window in records              |
+| 29      | retired                 | the former `open_consume`, answered `unknown_api_key`; never reused         |
 | 30      | `consume_ack`           | the raw position a consume stream read up to; returns credit                |
-| 31      | `fetch_range`           | one page of one range, waiting up to `wait_ms` for records                  |
+| 31      | retired                 | the former `fetch_range`, answered `unknown_api_key`; never reused          |
 | 32      | `join_group`            | a member's ranges, generation and session                                   |
 | 33      | `group_heartbeat`       | keeps a member alive within its session, reports a rebalance                |
 | 34      | `commit_offsets`        | checkpoints a member's position token in each of its ranges                 |
 | 35      | `purge_topic`           | admin, moves a topic's logical start up to a time, position or group commit |
+| 39      | `open_consume`          | a consume stream on one range, with a credit window in records              |
+| 40      | `fetch_range`           | one page of one range, waiting up to `wait_ms` for records                  |
 
 The server pushes three kinds of frame on an open stream, in the response envelope with the correlation id
 of the request that opened it: `append_ack`, `moved` and `records`.
@@ -974,13 +976,14 @@ and 23, the manual purge 35, the legal hold 36 to 38) require the `:admin` permi
 [per-topic ACLs](docs/guides/per-topic-acls.md), [per-topic retention](docs/guides/per-topic-retention.md),
 [purging a topic](docs/guides/purging-a-topic.md) and [legal hold](docs/guides/legal-hold.md) guides.
 
-Keys 24 to 34 are the NorthGuard data path, the only keys that write and read records: routing (`cluster_state`, `topic_routes`),
+Keys 24 to 34, 39 and 40 are the NorthGuard data path, the only keys that write and read records: routing (`cluster_state`, `topic_routes`),
 producer streams with a broker-defined window (`open_stream`, `append`, `close_stream`), per-range consume
 streams that carry each record's offset (`open_consume`, `consume_ack`, `fetch_range`), and group
 membership beside the data path (`join_group`, `group_heartbeat`, `commit_offsets`), with records in
 batches (`Malachi.Wire`, `Malachi.Wire.Batch`, `scripts/lib/wire.js`). An append's batch is zstd compressed
 or not (codec `none`), and the server refuses one whose records inflate past
-`MALACHI_MAX_INFLATED_BATCH_BYTES` (16 MiB by default); the pages it serves go out with codec `none`. Any
+`MALACHI_MAX_INFLATED_BATCH_BYTES` (16 MiB by default). A page carries stored batches as they are on disk where it can,
+in a codec the reader said it accepts, and otherwise a batch the server built, with codec `none`. Any
 authenticated session gets `cluster_state`: every broker with its status and the address it advertises
 (`MALACHI_ADVERTISED_HOST`), the vnodes, and that the stream keys are served (always, on this release; a node of a release before
 it says whether its `producer_streams` cluster flag is on). `topic_routes` answers anyone holding `:produce` or
@@ -1014,8 +1017,9 @@ on their next heartbeat. A connection's commits land in the order it sent them. 
 plane at machine version 8 and answer `unsupported` below it. `leave_group` (7) takes a member out;
 closing a consume stream does not.
 
-Every record on the stream keys travels with its raw position, `{source_index, offset}` in its range's
-history, and every page with an opaque token for where the next one starts: `consume_ack` takes the raw
+Every record on the stream keys has a raw position, `{source_index, offset}` in its range's history: in a page of
+stored batches it is the batch's first offset plus the record's place in it, and in a page the server built it travels
+with the record. Every page has an opaque token for where the next one starts: `consume_ack` takes the raw
 position, while the start of a read and `commit_offsets` take a token, which a broker refuses
 `invalid_position` when it is not one it minted for that range or for an ancestor whose keys hold the
 range's (see `Malachi.Wire` and `Malachi.Position`). Permissions (`:produce`/`:consume`) are enforced per operation against the
