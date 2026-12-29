@@ -8,7 +8,8 @@
 # - the bytes of a page as JSON, what the node sends back per poll;
 # - the bytes of the two new indexes per entry, from `:ets.info(table, :memory)`.
 #
-# Malachi runs on Linux only: the numbers that count come from the runner of `.github/workflows/audit-bench.yml`.
+# Malachi runs on Linux only: the numbers that count come from the `audit-read` job of `.github/workflows/benchmark.yml`, dispatched with
+# `record_scan_ab: audit_read`.
 #
 #   AUDIT_BENCH_OUT=/tmp/audit-read.json mix run --no-start benchmark/audit_read.exs
 
