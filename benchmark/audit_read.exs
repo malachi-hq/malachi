@@ -24,6 +24,9 @@ defmodule AuditReadBench do
 
   def run do
     {:ok, _apps} = Application.ensure_all_started(:logger)
+    # Indexes only: dev also prints every event, which would measure the console instead, and info lines.
+    Application.put_env(:malachi, :audit_log_output, :ets_only)
+    Logger.configure(level: :warning)
     {:ok, _pid} = AuditLog.start_link([])
     stamp_in_order()
     fill()
@@ -77,7 +80,7 @@ defmodule AuditReadBench do
 
     for i <- 1..@events do
       if rem(i, every) == 0, do: request(i), else: other(i)
-      if rem(i, 50_000) == 0, do: AuditLog.flush()
+      if rem(i, 10_000) == 0, do: AuditLog.flush()
     end
 
     AuditLog.flush()
