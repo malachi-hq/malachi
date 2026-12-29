@@ -8,6 +8,7 @@ defmodule Malachi.StoredBatchesTest do
   import Malachi.Test.TeardownHelper
 
   alias Malachi.BatchCodec
+  alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.ConsumeStreams
@@ -232,6 +233,46 @@ defmodule Malachi.StoredBatchesTest do
 
       stop_quietly(server)
     end
+  end
+
+  property "a segment that is gone costs its own records and no other, wherever the reader starts", ctx do
+    check all(
+            sizes <- list_of(integer(1..6), min_length: 4, max_length: 8),
+            gone <- integer(0..100),
+            max <- integer(1..15),
+            max_bytes <- member_of([1, 600, @mib]),
+            max_runs: 20
+          ) do
+      %{server: server, root: root} = start(ctx, segment_max_bytes: 1)
+      total = Enum.sum(sizes)
+      {batches, []} = Enum.map_reduce(sizes, Enum.map(0..(total - 1), &"v#{&1}"), &Enum.split(&2, &1))
+      Enum.each(batches, &produce(server, &1))
+      whole = view(server)
+
+      sealed = for %{length: length} = segment when is_integer(length) <- ReadView.segments(whole, root), do: segment
+      %{id: id, start_offset: first, length: length} = Enum.at(sealed, rem(gone, length(sealed)))
+
+      view = %{
+        whole
+        | segments: Map.update!(whole.segments, root, &Enum.reject(&1, fn segment -> segment.id == id end))
+      }
+
+      for from <- Enum.uniq([0, first, first + length - 1, total - 1]) do
+        read = drain_view(view, root, {0, from}, max, max_bytes, [])
+        kept = Enum.reject(from..(total - 1)//1, &(&1 in first..(first + length - 1)))
+        assert read == for(offset <- kept, do: {{0, offset}, "v#{offset}"})
+      end
+
+      stop_quietly(server)
+    end
+  end
+
+  defp drain_view(view, range, position, max, max_bytes, records) do
+    {:ok, page, _count} = ConsumeStreams.read_page(view, range, position, max, max_bytes, nil)
+
+    if page.next == position,
+      do: records,
+      else: drain_view(view, range, page.next, max, max_bytes, records ++ Pages.values(page))
   end
 
   describe "the window of a stream" do
