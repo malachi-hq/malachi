@@ -37,9 +37,6 @@ const { MalachiError } = require('./client');
 const readLanes = require('./read_lanes');
 
 const MAX_BYTES = 1048576;
-// What a page's batch may inflate to: the broker sends at least one whole batch per page, so a page can pass
-// MAX_BYTES; the cap is the broker's own for a batch (MALACHI_MAX_INFLATED_BATCH_BYTES).
-const MAX_INFLATED_BYTES = 16777216;
 // The least a broker is asked to hold a fetch, whatever the share of `waitMs` a range gets: below it a
 // follower with many idle ranges asks more often than it learns anything.
 const MIN_WAIT_MS = 200;
@@ -107,7 +104,8 @@ class Fetcher {
       const answer = this._kept(await this._next(topic, now ?? monoMs()));
       if (answer.kind !== 'fetched') return answer;
       const { key, lane, shape, page } = answer;
-      const entries = wire.decodeBatch(page.batch, { maxInflatedBytes: MAX_INFLATED_BYTES, layout: 'positioned' });
+      // the broker sends at least one whole batch per page, so a page can pass MAX_BYTES
+      const entries = wire.decodeBatch(page.batch, { maxInflatedBytes: wire.MAX_FRAME_BYTES, layout: 'positioned' });
       const records = entries.slice(page.skip).map((e) => e.record);
       const values = records.map((r) => r.value);
       const [, range] = readLanes.splitKey(key);

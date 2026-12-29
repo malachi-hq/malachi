@@ -72,8 +72,9 @@ defmodule Malachi.Loadtest.Fetcher do
 
   @max_bytes 1_048_576
   # What a page's batch may inflate to: the broker sends at least one whole batch per page, so a page can
-  # pass `@max_bytes`; the cap is the broker's own for a batch (`MALACHI_MAX_INFLATED_BATCH_BYTES`).
-  @max_inflated_bytes 16_777_216
+  # pass `@max_bytes`; the cap is the broker's own for an appended batch (`MALACHI_MAX_INFLATED_BATCH_BYTES`)
+  # and room for what it adds to a record since: the expiry it stamps and the position it is served with.
+  @max_inflated_bytes 16_777_216 + 1_024
 
   @enforce_keys [:router, :conn_opts]
   defstruct [

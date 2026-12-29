@@ -9,6 +9,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
   # for each test and put back.
   use ExUnit.Case, async: false
 
+  alias Malachi.BatchCodec
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
   alias Malachi.Keyspace
@@ -267,6 +268,17 @@ defmodule Malachi.Loadtest.ConsumerTest do
       # nothing new: the next page is asked from where the last one ended, and stays there
       {f, {:page, %{values: [], from: {:position, ^at_end}}}} = Fetcher.fetch_page(f, ctx.topic, now())
       {_f, {:page, %{values: [], from: {:position, ^at_end}}}} = Fetcher.fetch_page(f, ctx.topic, now())
+    end
+
+    test "reads a message as large as an append may be, with the expiry the broker added to it", ctx do
+      headers = [{"malachi-ttl-ms", "600000"}]
+      around = BatchCodec.build([{Record.new("", key: "k", headers: headers), false}], :none).inflated_size
+      record = Record.new(String.duplicate("v", 16_777_216 - around), key: "k", headers: headers)
+      assert BatchCodec.build([{record, false}], :none).inflated_size == 16_777_216
+      {:ok, _} = BrokerServer.produce(DataPlaneRouter.shard_for(ctx.topic), ctx.topic, [record])
+
+      {_f, {:page, %{values: [value]}}} = Fetcher.fetch_page(fetcher(ctx), ctx.topic, now())
+      assert value == record.value
     end
 
     test "goes on past a stretch of messages whose TTL is over, whatever at_tail says", ctx do

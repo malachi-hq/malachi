@@ -194,7 +194,8 @@ defmodule Malachi.Log.FrameRun do
         [validated]
 
       match?([_], entries) ->
-        # One record past the bound can never be stored as a batch; the wire refuses one before it gets here.
+        # One record cannot be cut. The wire refuses one past the bound, and the expiry the broker stamps after
+        # that (`Malachi.Log.Expiry`) can still take it over by a header: it is stored alone.
         [validated]
 
       true ->
