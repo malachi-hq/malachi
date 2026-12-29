@@ -270,6 +270,7 @@
   "overview.node_missing": "a node is not alive",
   "overview.nodes": "Nodes now",
   "overview.nodes_alive": "Nodes alive",
+  "overview.nodes_left_out": "some nodes left out",
   "overview.produced": "Produced",
   "overview.throughput": "Throughput",
   "overview.window": "last %{window}",

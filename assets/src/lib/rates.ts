@@ -4,8 +4,9 @@ export type RatePoint = { at: number; value: number | null };
 
 /**
  * What the cluster did per second, from the counter each node keeps: the growth of each node's own counter, added
- * up over steps of `step` seconds. A step some node says nothing about is unknown, never the sum of the others,
- * and a counter that went back is a node that restarted, whose step starts again from there.
+ * up over steps of `step` seconds. A step some node of the answer says nothing about is unknown, never the sum of the
+ * others, and a counter that went back is a node that restarted, whose step starts again from there. A node that did
+ * not answer is not in it at all: what the answer lacks is for the screen to say.
  */
 export function rates({ nodes }: MetricsHistory, series: HistorySeries, step: number): RatePoint[] {
   const perNode = nodes.map(({ timestamps, series: values }) => {

@@ -48,6 +48,21 @@ test("a snapshot, then what changed", () => {
   expect(applyEvent(next, { event: "of the future", id: "e.4", data: {} }, 4)).toBe(next);
 });
 
+test("a node that could not read its topics has not said there are none", () => {
+  const unread = { system: {}, topics: [], available: false };
+  const none = applyEvent(live.get(), { event: "snapshot", id: "e.1", data: unread }, 1);
+  expect(none).toMatchObject({ loaded: false, available: false });
+  // what it last knew still stands, and what it says once it can read is all there is
+  const last = { ...unread, topics: [topic("a")] };
+  expect(applyEvent(live.get(), { event: "snapshot", id: "e.1", data: last }, 1).loaded).toBe(true);
+  const found = { system: {}, topics: { changed: [], removed: [] } };
+  expect(applyEvent(none, { event: "overview", id: "e.2", data: found }, 2)).toMatchObject({
+    loaded: true,
+    available: true,
+    topics: [],
+  });
+});
+
 test("a stream that ends is taken up again from the last event, and a gap is kept in sight", async () => {
   const gap = { type: "gap", from: "e.7", to: "f.1", dropped: null, reason: "unknown" };
   const { resumed } = serve(

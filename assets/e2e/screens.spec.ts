@@ -42,8 +42,10 @@ const screens: Screen[] = [
   },
 ];
 
-async function check(page: Page, picture: string) {
-  await page.screenshot({ path: `test-results/screens/${picture}.png` });
+async function check(page: Page, theme: "light" | "dark", screen: string) {
+  // the page takes the browser's theme by itself: without it, the dark run would be a second light one
+  await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+  await page.screenshot({ path: `test-results/screens/${theme}-${screen}.png` });
   const { violations } = await new AxeBuilder({ page }).analyze();
   const serious = violations.filter(({ impact }) => impact === "serious" || impact === "critical");
   expect(serious.map(({ id, nodes }) => `${id}: ${nodes.map(({ html }) => html).join(" ")}`)).toEqual([]);
@@ -56,7 +58,7 @@ for (const theme of ["light", "dark"] as const) {
       test(name, async ({ page }) => {
         await page.goto(path);
         await ready(page);
-        await check(page, `${theme}-${name}`);
+        await check(page, theme, name);
       });
     }
 
@@ -64,7 +66,7 @@ for (const theme of ["light", "dark"] as const) {
       await page.goto("/settings");
       await page.getByRole("button", { name: /^Search/ }).click();
       await expect(page.getByRole("option", { name: "orders", exact: true })).toBeVisible();
-      await check(page, `${theme}-search`);
+      await check(page, theme, "search");
     });
   });
 
@@ -73,7 +75,7 @@ for (const theme of ["light", "dark"] as const) {
     test("login", async ({ page }) => {
       await page.goto("/login");
       await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
-      await check(page, `${theme}-login`);
+      await check(page, theme, "login");
     });
   });
 }

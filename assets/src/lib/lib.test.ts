@@ -319,6 +319,8 @@ describe("sections", () => {
     ["javascript:alert(1)", "/"],
     ["topics", "/"],
     ["/login?next=/login", "/"],
+    ["//[", "/"],
+    ["//a:b", "/"],
   ])("a login returns only inside the console: %s", (target, expected) => {
     expect(safeReturn(target)).toBe(expected);
   });

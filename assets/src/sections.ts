@@ -59,9 +59,10 @@ export function to(name: keyof typeof paths, params: Record<string, string> = {}
 
 /** Where to go after a login: a path of this console, or the first screen for anything else. */
 export function safeReturn(target: string | null): string {
-  if (!target) return paths.overview;
+  const base = "http://console.invalid";
+  if (!target || !URL.canParse(target, base)) return paths.overview;
   // resolved as the browser would, so `//host`, `/\host` and a scheme all show as another origin
-  const url = new URL(target, "http://console.invalid");
-  const inside = url.origin === "http://console.invalid" && target.startsWith("/") && url.pathname !== paths.login;
+  const url = new URL(target, base);
+  const inside = url.origin === base && target.startsWith("/") && url.pathname !== paths.login;
   return inside ? url.pathname + url.search : paths.overview;
 }

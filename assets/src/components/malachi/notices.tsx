@@ -87,6 +87,10 @@ function Notice({ children, action }: { children: ReactNode; action?: ReactNode 
   );
 }
 
+/** Whether some node's part is missing from an answer, so a figure over all of them is of fewer. */
+export const lacksNodes = ({ unanswered_nodes, unsupported_nodes, membership }: Coverage) =>
+  Boolean(unanswered_nodes?.length || unsupported_nodes?.length || membership?.state === "unavailable");
+
 /** What an answer leaves out, when it leaves something out: silent nodes, an old sample, a walk with holes. */
 export function CoverageNotice({
   coverage,

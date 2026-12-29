@@ -10,7 +10,7 @@ export type Live = {
   /** What the connected node measures about itself. */
   system: SystemSeries;
   topics: Topic[];
-  /** Whether a snapshot has arrived at all, so an empty cluster is told from an unread one. */
+  /** Whether the node has told what topics there are, so an empty cluster is told from an unread one. */
   loaded: boolean;
   /** False while the node cannot read its own overview: what is shown is the last it could. */
   available: boolean;
@@ -36,7 +36,9 @@ export function applyEvent(state: Live, { event, data }: ServerEvent, now: numbe
   switch (event) {
     case "snapshot": {
       const { system, topics, available } = data as StreamSnapshot;
-      return { ...state, system, topics: sorted(topics), available, loaded: true, updatedAt: now };
+      // a node that cannot read its overview and names no topic has not said there are none
+      const loaded = available || topics.length > 0;
+      return { ...state, system, topics: sorted(topics), available, loaded, updatedAt: now };
     }
     case "overview": {
       const { system, topics } = data as StreamOverview;
@@ -47,6 +49,7 @@ export function applyEvent(state: Live, { event, data }: ServerEvent, now: numbe
         system: { ...state.system, ...system },
         topics: sorted([...kept, ...topics.changed]),
         available: true,
+        loaded: true,
         updatedAt: now,
       };
     }

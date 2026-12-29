@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useI18n } from "../../lib/i18n";
 import { live } from "../../lib/live";
@@ -15,7 +15,11 @@ export function useTopicChoice() {
   const known = loaded ? topics : listing.data?.topics;
   const names = (known ?? []).map(({ name }) => name);
   const asked = search.get("topic");
-  const topic = asked ?? names[0] ?? null;
+  // Kept while it exists: a topic created meanwhile, whose name sorts before it, must not take its place.
+  const [first, setFirst] = useState<string | null>(null);
+  const standing = first !== null && names.includes(first) ? first : (names[0] ?? null);
+  if (known !== undefined && standing !== first) setFirst(standing);
+  const topic = asked ?? standing;
   const choose = (name: string) => setSearch({ topic: name });
   return {
     topic,

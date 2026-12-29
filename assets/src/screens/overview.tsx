@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { Answer } from "../components/malachi/answer";
 import { type Column, DataTable } from "../components/malachi/data-table";
 import type { LinePoint } from "../components/malachi/line-chart";
-import { EmptyState } from "../components/malachi/notices";
+import { EmptyState, lacksNodes } from "../components/malachi/notices";
 import { Page } from "../components/malachi/page";
 import { MetricStrip, Panel } from "../components/malachi/panel";
 import { StateBadge } from "../components/malachi/state";
@@ -85,6 +85,7 @@ function Figures({ history }: { history: MetricsHistory | undefined }) {
     topics.reduce((total, topic) => total + BigInt(part(topic)), 0n);
   const figure = (value: string) => (loaded ? value : "…");
   const rate = (name: HistorySeries) => (history ? rateText(lastRate(rates(history, name, stepSeconds))) : "…");
+  const partial = history && lacksNodes(history) ? t("overview.nodes_left_out") : undefined;
   return (
     <MetricStrip
       items={[
@@ -102,8 +103,20 @@ function Figures({ history }: { history: MetricsHistory | undefined }) {
           of: loaded ? formatInt(sum(({ ranges }) => ranges.total)) : undefined,
         },
         { label: t("common.sealed_bytes"), value: figure(formatBytes(sum(({ bytes }) => bytes))) },
-        { label: t("overview.produced"), value: rate("operations.records_produced"), unit: t("unit.records_s") },
-        { label: t("overview.consumed"), value: rate("operations.records_consumed"), unit: t("unit.records_s") },
+        {
+          label: t("overview.produced"),
+          value: rate("operations.records_produced"),
+          unit: t("unit.records_s"),
+          verdict: partial,
+          verdictState: "unknown",
+        },
+        {
+          label: t("overview.consumed"),
+          value: rate("operations.records_consumed"),
+          unit: t("unit.records_s"),
+          verdict: partial,
+          verdictState: "unknown",
+        },
       ]}
     />
   );
@@ -147,7 +160,7 @@ const shownTopics = 8;
 
 function DiskByTopic() {
   const { t } = useI18n();
-  const { topics, loaded } = useStore(live);
+  const { topics, loaded, available } = useStore(live);
   const largest = [...topics].sort((a, b) => Number(b.bytes) - Number(a.bytes)).slice(0, shownTopics);
   const most = Math.max(1, Number(largest[0]?.bytes ?? 0));
   return (
@@ -159,7 +172,9 @@ function DiskByTopic() {
         </Link>
       }
     >
-      {!loaded ? (
+      {!loaded && !available ? (
+        <EmptyState title={t("live.unavailable")} />
+      ) : !loaded ? (
         <Skeleton className="h-40" />
       ) : largest.length === 0 ? (
         <EmptyState title={t("topics.empty")} description={t("topics.empty_hint")} />

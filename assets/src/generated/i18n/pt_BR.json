@@ -270,6 +270,7 @@
   "overview.node_missing": "há um nó que não está ativo",
   "overview.nodes": "Nós agora",
   "overview.nodes_alive": "Nós ativos",
+  "overview.nodes_left_out": "faltam nós na soma",
   "overview.produced": "Produzidos",
   "overview.throughput": "Vazão",
   "overview.window": "últimos %{window}",

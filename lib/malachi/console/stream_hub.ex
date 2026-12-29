@@ -45,6 +45,9 @@ defmodule Malachi.Console.StreamHub do
 
   @default_ring_size 300
 
+  # What stands for the overview while no read of it has worked.
+  @unread %{"system" => %{}, "topics" => %{}}
+
   @typedoc "An event: its id, its kind (`snapshot`, `overview`, `gap` or `error`) and its JSON data."
   @type event :: %{id: String.t(), event: String.t(), data: map()}
 
@@ -134,7 +137,7 @@ defmodule Malachi.Console.StreamHub do
 
     case state.read.() do
       {:ok, overview} ->
-        delta = if state.overview, do: delta(state.overview, overview), else: :unchanged
+        delta = changed_since(state, overview)
         state = %{state | overview: overview, failing: false}
         if delta == :unchanged, do: state, else: publish(state, "overview", delta)
 
@@ -143,6 +146,18 @@ defmodule Malachi.Console.StreamHub do
 
       {:error, _reason} ->
         publish(%{state | failing: true}, "error", %{"type" => "errors.http.unavailable"})
+    end
+  end
+
+  # What the subscribers were not told of `overview`. The first sample is what a snapshot starts from, unless reads
+  # failed before it: whoever subscribed meanwhile was told of nothing at all. And a read that works after one that
+  # failed is always said, since the last thing they heard is that there was none.
+  defp changed_since(%{overview: nil, failing: false}, _overview), do: :unchanged
+
+  defp changed_since(state, overview) do
+    case delta(state.overview || @unread, overview) do
+      :unchanged when state.failing -> %{"system" => %{}, "topics" => %{"changed" => [], "removed" => []}}
+      delta -> delta
     end
   end
 
@@ -244,7 +259,7 @@ defmodule Malachi.Console.StreamHub do
   end
 
   defp snapshot(state) do
-    overview = state.overview || %{"system" => %{}, "topics" => %{}}
+    overview = state.overview || @unread
 
     data = %{
       "system" => overview["system"],

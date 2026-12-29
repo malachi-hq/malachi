@@ -2,10 +2,11 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import type { GroupPosition, MetricsHistory, Range } from "../generated/api";
+import type { GroupPosition, MetricsHistory, Range, Topic } from "../generated/api";
 import { limiter } from "../lib/limit";
+import { live } from "../lib/live";
 import { lastRate, lastValue, rates } from "../lib/rates";
-import { account, answers, example, open, refuses, server, streams } from "../test/api";
+import { account, answers, eventText, example, open, refuses, server, streams } from "../test/api";
 import { formatText, machinesOf } from "./cluster";
 import { keyText, lineage, policyText } from "./columns";
 import { standing } from "./consumers";
@@ -49,6 +50,44 @@ beforeEach(() => {
   vi.stubGlobal("IntersectionObserver", Observer);
 });
 
+test("a topic created meanwhile does not take the place of the one on the screen", async () => {
+  const named = (name: string) => ({ ...(topics[0] as (typeof topics)[number]), name });
+  let send = (_text: string) => {};
+  streams("/api/v1/stream", () => {
+    const body = new ReadableStream({
+      start(controller) {
+        send = (text) => controller.enqueue(new TextEncoder().encode(text));
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  });
+  open("/records");
+  await waitFor(() => expect(live.get().status).toBe("live"));
+  act(() => send(eventText([snapshot([named("orders"), named("payments")])])));
+  const picker = await screen.findByRole("combobox", { name: "Topic" });
+  await waitFor(() => expect(picker).toHaveValue("orders"));
+
+  const later = (changed: Topic[], removed: string[]) =>
+    act(() => send(eventText([{ event: "overview", data: { system: {}, topics: { changed, removed } } }])));
+  await later([named("audit")], []);
+  expect(await screen.findByRole("option", { name: "audit" })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Topic" })).toHaveValue("orders");
+
+  // one that is gone cannot be kept
+  await later([], ["orders"]);
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Topic" })).toHaveValue("audit"));
+});
+
+// The example's signals with the blocked range at the end and the only error that fires: the console puts it first.
+const mildestFirst = () => {
+  const all = example("/api/v1/signals");
+  const worst = all.signals.filter(({ key }) => key === "range_blocked");
+  const milder = all.signals
+    .filter(({ key }) => key !== "range_blocked")
+    .map((signal) => (signal.state === "firing" ? { ...signal, severity: "warning" as const } : signal));
+  return { ...all, signals: [...milder, ...worst] };
+};
+
 describe("Overview", () => {
   const history = (seconds = 30): MetricsHistory => {
     const timestamps = Array.from({ length: seconds }, (_, index) => 1_798_459_200 + index);
@@ -84,6 +123,7 @@ describe("Overview", () => {
   });
 
   test("the largest topics lead to themselves, and the signals that fire come worst first", async () => {
+    server.use(answers("/api/v1/signals", mildestFirst()));
     open("/");
     const disk = await screen.findByRole("region", { name: "Sealed bytes by topic" });
     await waitFor(() =>
@@ -95,8 +135,28 @@ describe("Overview", () => {
     );
     expect(within(disk).getByRole("link", { name: /orders/ })).toHaveAttribute("href", "/topics/orders");
     const signals = screen.getByRole("region", { name: "Signals" });
-    expect(await within(signals).findByText("A range does not accept records")).toBeInTheDocument();
+    await within(signals).findByText("A range does not accept records");
+    const shown = within(signals).getAllByRole("listitem");
+    expect(shown[0]).toHaveTextContent("A range does not accept records");
+    expect(shown.length).toBeGreaterThan(1);
     expect(within(signals).getByText(/Not measured/)).toBeInTheDocument();
+  });
+
+  test("a rate that lacks a node says so", async () => {
+    const all = history();
+    server.use(answers("/api/v1/metrics/history", { ...all, unanswered_nodes: ["malachi@node-3"] }));
+    open("/");
+    const produced = (await screen.findByText("110")).closest("div") as HTMLElement;
+    const consumed = screen.getByText("220").closest("div") as HTMLElement;
+    for (const figure of [produced, consumed]) expect(figure).toHaveTextContent("some nodes left out");
+  });
+
+  test("a node that cannot read its topics is not a cluster with none", async () => {
+    streams("/api/v1/stream", [{ event: "snapshot", id: "e.1", data: { system: {}, topics: [], available: false } }]);
+    open("/");
+    const disk = await screen.findByRole("region", { name: "Sealed bytes by topic" });
+    expect(await within(disk).findByText("The node cannot read its own overview right now.")).toBeInTheDocument();
+    expect(screen.queryByText("No topics yet")).not.toBeInTheDocument();
   });
 
   test("a cluster with nothing yet says so", async () => {
@@ -620,6 +680,7 @@ describe("Cluster", () => {
 
 describe("Signals", () => {
   test("what fires comes first, with what to do about it", async () => {
+    server.use(answers("/api/v1/signals", mildestFirst()));
     open("/signals");
     const signals = await table("Signals");
     const rows = within(signals).getAllByRole("row");

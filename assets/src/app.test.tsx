@@ -26,6 +26,13 @@ describe("the login", () => {
     expect(await screen.findByText("staging", { selector: "a" })).toBeInTheDocument();
   });
 
+  test("a right one with nowhere it can go back to goes to the first screen", async () => {
+    server.use(http.post("*/login", () => HttpResponse.json({ s: "ok" })));
+    const { router } = open("/login?next=//[");
+    await signIn();
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  });
+
   test("a wrong one says so and stays", async () => {
     server.use(refuses("/login", "errors.auth.invalid_credentials", 401, {}, "post"));
     const { router } = open("/login");
@@ -93,10 +100,26 @@ describe("the shell", () => {
   });
 
   test("the cluster's name, colour and icon come from the account", async () => {
+    document.head.innerHTML = '<link rel="icon" href="/logo.svg">';
+    const favicon = () => document.querySelector("link")?.getAttribute("href");
+    const { cluster } = account();
+    const { unmount } = open("/settings");
+    const sidebar = (await nav()).closest("aside") as HTMLElement;
+    const tile = within(sidebar).getByText(String(cluster.name)).previousElementSibling as HTMLElement;
+    expect(tile).toHaveStyle({ backgroundColor: String(cluster.color) });
+    expect(tile.querySelector("svg")).toHaveClass("lucide-flask-conical");
+    expect(favicon()).toContain(encodeURIComponent(`fill="${cluster.color}"`));
+    unmount();
+    expect(favicon()).toBe("/logo.svg");
+    document.head.innerHTML = "";
+  });
+
+  test("a cluster nobody named has the console's own", async () => {
     server.use(answers("/api/v1/me", account({ cluster: { name: null, color: null, icon: null } })));
     open("/settings");
-    await nav();
-    expect(screen.getAllByText("cluster").length).toBeGreaterThan(0);
+    const tile = within((await nav()).closest("aside") as HTMLElement).getByText("cluster").previousElementSibling;
+    expect(tile).not.toHaveAttribute("style");
+    expect(tile?.querySelector("svg")).toHaveClass("lucide-box");
   });
 
   test("an address of no screen says so and leads back", async () => {
@@ -107,7 +130,6 @@ describe("the shell", () => {
   test("the live view shows its state, and pauses and resumes", async () => {
     streams("/api/v1/stream", [{ event: "snapshot", id: "e.1", data: { system: {}, topics: [], available: false } }]);
     open("/settings");
-    await waitFor(() => expect(live.get().loaded).toBe(true));
     expect(await screen.findByTitle("The node cannot read its own overview right now.")).toHaveTextContent("Live");
     await userEvent.click(screen.getByRole("button", { name: "Pause the live view" }));
     expect(screen.getByText("Paused")).toBeInTheDocument();
@@ -181,6 +203,34 @@ describe("signing out", () => {
     await userEvent.type(await screen.findByLabelText("Username"), "bia");
     await userEvent.type(screen.getByLabelText("Password"), "x");
     await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("button", { name: "Account of bia" })).toBeInTheDocument();
+  });
+
+  test("a session that expired leaves nothing of its account to the next one", async () => {
+    server.use(http.post("*/login", () => HttpResponse.json({ s: "ok" })));
+    const { router } = open("/settings");
+    await screen.findByRole("button", { name: "Account of ana" });
+    server.use(refuses("/api/v1/me", "errors.auth.session_expired", 401));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+
+    // the answer about who came next is still on its way: a console that remembered ana would show ana's meanwhile
+    let tell = () => {};
+    const told = new Promise<void>((resolve) => {
+      tell = resolve;
+    });
+    server.use(
+      http.get("*/api/v1/me", async () => {
+        await told;
+        return HttpResponse.json(account({ username: "bia" }));
+      }),
+    );
+    await userEvent.type(await screen.findByLabelText("Username"), "bia");
+    await userEvent.type(screen.getByLabelText("Password"), "x");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("status", { name: /console/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Account of ana" })).not.toBeInTheDocument();
+    tell();
     expect(await screen.findByRole("button", { name: "Account of bia" })).toBeInTheDocument();
   });
 

@@ -230,6 +230,7 @@ defmodule Malachi.I18n.Console do
     {"overview.node_missing", "a node is not alive", "há um nó que não está ativo"},
     {"overview.nodes", "Nodes now", "Nós agora"},
     {"overview.nodes_alive", "Nodes alive", "Nós ativos"},
+    {"overview.nodes_left_out", "some nodes left out", "faltam nós na soma"},
     {"overview.produced", "Produced", "Produzidos"},
     {"overview.throughput", "Throughput", "Vazão"},
     {"overview.window", "last %{window}", "últimos %{window}"},

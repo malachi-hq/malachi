@@ -362,8 +362,12 @@ describe("parts", () => {
   test("a time follows the chosen timezone", () => {
     show(<Time value="2026-12-28T10:00:00Z" />);
     expect(screen.getByText("2026-12-28T10:00:00Z")).toBeInTheDocument();
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(180);
     act(() => setPreference("timezone", "browser"));
-    expect(document.querySelector("time")).toHaveAttribute("datetime", "2026-12-28T10:00:00Z");
+    const time = screen.getByText("2026-12-28T07:00:00-03:00");
+    offset.mockRestore();
+    // what a machine reads stays in UTC
+    expect(time).toHaveAttribute("datetime", "2026-12-28T10:00:00Z");
   });
 
   test("a control out of reach can be reached by keyboard, and says why", async () => {

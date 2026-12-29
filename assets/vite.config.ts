@@ -31,6 +31,8 @@ export default defineConfig({
           name: "console",
           environment: "jsdom",
           setupFiles: ["src/test/setup.ts"],
+          // over the wait of one query (src/test/setup.ts), so an element that never comes is named, not the test's end
+          testTimeout: 15_000,
           include: ["src/**/*.test.{ts,tsx}"],
         },
       },
