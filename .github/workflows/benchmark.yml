@@ -108,7 +108,7 @@ on:
         type: string
         default: '7'
       record_scan_ab:
-        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes, as console_parts, which part of those tabs costs it, and as console_50k, those tabs over 50,000 segments; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15; or, as ttl, what per-message TTL costs produce, consume and recovery against a baseline_ref from before it (one choice for them all: a dispatch takes 25 inputs).'
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes, as console_parts, which part of those tabs costs it, and as console_50k, those tabs over 50,000 segments; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15; or, as ttl, what per-message TTL costs produce, consume and recovery against a baseline_ref from before it; or, as serve_batches, what serving consumers costs a broker against baseline_ref, a runner per case, about 40 minutes (one choice for them all: a dispatch takes 25 inputs).'
         type: choice
         options:
           - 'no'
@@ -121,6 +121,7 @@ on:
           - batch_format
           - batch_format_15_reps
           - ttl
+          - serve_batches
         default: 'no'
       verbatim_replication_ab:
         description: 'Verbatim replication against baseline_ref: RF 3 produce in four arms, and a timed backfill. Two to three hours.'
@@ -776,6 +777,81 @@ jobs:
           path: |
             ${{ runner.temp }}/ttl-ab
             ${{ runner.temp }}/ttl-ab.txt
+          if-no-files-found: warn
+
+  # What serving consumers costs a broker, against the baseline: sealed history and the live edge, in both segment
+  # formats. A runner for each case, whose three arms share it, and two CPUs each for the broker and the client.
+  serve-batches-ab:
+    name: Consume path cost (${{ matrix.case }}), branch against baseline
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'serve_batches' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+          - hist_batch_c5
+          - hist_batch_c1
+          - hist_record_c5
+          - hist_record_c1
+          - hist_batch_c5_b1
+          - hist_batch_c5_b1000
+          - live_batch_c5
+          - live_batch_c1
+          - live_record_c5
+          - live_record_c1
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the A/B baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: serve-batches-baseline
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      - name: Run the consume path A/B
+        env:
+          AB_CASES: ${{ matrix.case }}
+          AB_REPS: '15'
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          mv serve-batches-baseline "$RUNNER_TEMP/baseline"
+          set -o pipefail
+          benchmark/serve_batches_ab.sh "$RUNNER_TEMP/baseline" . "$RUNNER_TEMP/serve-batches-ab" 2>&1 |
+            tee "$RUNNER_TEMP/serve-batches-ab.txt"
+
+      - name: Summarize
+        if: always()
+        run: |
+          output="$RUNNER_TEMP/serve-batches-ab.txt"
+          if [ -s "$output" ]; then sed -n '/analyzing/,$p' "$output" | tail -n +2; else echo "Nothing was run."; fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the consume path A/B
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: serve-batches-ab-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/serve-batches-ab
+            ${{ runner.temp }}/serve-batches-ab.txt
           if-no-files-found: warn
 
   # The batch_format cluster flag against a baseline from before it: nothing changes while it is off, and what the format
