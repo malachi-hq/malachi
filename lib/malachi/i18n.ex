@@ -1875,8 +1875,8 @@ defmodule Malachi.I18n do
       "en_US" => "No record was written at that position."
     },
     "errors.records.gone" => %{
-      "pt_BR" => "Esse registro não está mais guardado (%{reason}).",
-      "en_US" => "That record is no longer stored (%{reason})."
+      "pt_BR" => "Esse registro não pode mais ser lido (%{reason}).",
+      "en_US" => "That record can no longer be read (%{reason})."
     },
     "errors.records.busy" => %{
       "pt_BR" => "Buscas demais em andamento (%{reason}). Tente de novo em instantes.",

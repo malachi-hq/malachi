@@ -61,7 +61,7 @@ defmodule Malachi.RecordScan.ReaderTest do
 
     {:ok, reader} = start_reader(ctx, topic)
     assert {:ok, page} = page(reader, 0, %{at: 0, seeking: false})
-    assert %{at: 5, status: :caught_up, seeking: false, skips: [], scanned: 5} = page
+    assert %{at: 5, status: :caught_up, seeking: false, skips: [], expired: nil, scanned: 5} = page
     assert values(page) == ["v0", "v1", "v2", "v3", "v4"]
     assert page.charged >= 512 * 1024
     assert [%Item{offset: 0, key: "even-0", headers: [], value_size: 2} | _] = page.items
@@ -95,6 +95,7 @@ defmodule Malachi.RecordScan.ReaderTest do
 
     {:ok, forward} = start_reader(ctx, topic)
     assert {:ok, %{at: 3, status: :caught_up, scanned: 3} = page} = page(forward, 0, %{at: 0, seeking: false})
+    assert %{expired: 1} = page
     assert values(page) == ["a"]
     Reader.stop(forward)
 

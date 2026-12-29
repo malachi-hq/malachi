@@ -14,7 +14,7 @@ defmodule Malachi.RecordScan.Lookup do
   otherwise hand back the next record under the cursor of the one asked for:
 
     * `{:error, {:gone, cause}}`, the record can no longer be read (`cause` as the skip that covered it
-      says: `:expired`, `:purged`, `:lost` or `:ttl`);
+      says: `:expired`, `:purged`, `:lost` or `:ttl`), and `:ttl` too for one that is still stored past its TTL;
     * `{:error, :not_found}`, no record was ever written at the offset: it is at or past the end, or an
       offset a failed produce burned.
   """
@@ -112,6 +112,9 @@ defmodule Malachi.RecordScan.Lookup do
   end
 
   defp found({:ok, %{items: [%Item{offset: offset} = item | _rest]}}, offset), do: {:ok, item}
+
+  # the record is there, and its TTL has passed
+  defp found({:ok, %{expired: offset}}, offset), do: {:error, {:gone, :ttl}}
 
   defp found({:ok, %{skips: skips}}, offset) do
     case Enum.find(skips, &covers?(&1, offset)) do

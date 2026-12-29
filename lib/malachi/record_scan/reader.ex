@@ -53,8 +53,9 @@ defmodule Malachi.RecordScan.Reader do
 
   @typedoc """
   A page as the search gets it: the items kept, where the range now stands (`at`), whether it still looks
-  for a timestamp seek's start, what the read said of the range's end, the stretches it stepped over, how
-  many records it read before the filter, and what it was charged.
+  for a timestamp seek's start, what the read said of the range's end, the stretches it stepped over, the
+  offset of the first record it left out because its TTL has passed (nil for none), how many records it read
+  before the filter, and what it was charged. A reader on a release before `expired` existed leaves it out.
   """
   @type page :: %{
           items: [Malachi.RecordScan.Item.t()],
@@ -62,6 +63,7 @@ defmodule Malachi.RecordScan.Reader do
           seeking: boolean(),
           status: :more | :caught_up | :end,
           skips: [Malachi.Broker.Skip.t()],
+          expired: non_neg_integer() | nil,
           scanned: non_neg_integer(),
           charged: non_neg_integer()
         }
@@ -325,9 +327,10 @@ defmodule Malachi.RecordScan.Reader do
     {records, seeking} = seek(state, range_id, position, source)
     now_ms = ReadView.now_ms(state.view)
 
+    {expired, live} = Enum.split_with(records, &Expiry.expired?(&1, now_ms))
+
     items =
-      for record <- records,
-          not Expiry.expired?(record, now_ms),
+      for record <- live,
           Page.in_slice?(record, state.slice),
           Page.keep?(record, state.key),
           do: Page.item(record, state.max_inline_bytes)
@@ -340,6 +343,7 @@ defmodule Malachi.RecordScan.Reader do
       seeking: seeking,
       status: if(cut_at, do: :more, else: source.status),
       skips: source.skips,
+      expired: List.first(Enum.map(expired, & &1.offset)),
       scanned: length(source.records),
       charged: 0
     }
