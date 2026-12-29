@@ -9,6 +9,8 @@ defmodule Malachi.Console.ApiSignalsTest do
   alias Malachi.Metadata
   alias Malachi.Metrics
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.AppChildren
+  alias Malachi.Test.RingFixtures
   alias Malachi.Test.SamplerHelper
 
   setup do
@@ -50,6 +52,42 @@ defmodule Malachi.Console.ApiSignalsTest do
     assert states.() == "ok"
     SamplerHelper.seed!(:ready, false)
     assert states.() == "not_measured"
+  end
+
+  test "what a vnode with no leader would hide is ok only where the control plane is not sharded", %{token: token} do
+    Application.put_env(:malachi, :console_sample_ms, 600_000)
+    on_exit(fn -> Application.delete_env(:malachi, :console_sample_ms) end)
+    AppChildren.borrow_ring()
+
+    # nothing blocked, and swept: what is left to say is whether every vnode was heard
+    grown = for counter <- ~w(retention_sweeps scrub_verified scrub_unrepairable storage_failures orphaned_fences
+                 consumer_records_expired unexpected_messages)a, into: %{}, do: {counter, 1}
+
+    report = %{Reads.signals() | blocked: [], window_seconds: 300, growth: grown}
+    rpc = fn _node, _module, :signals, [], _timeout -> report end
+
+    states = fn ->
+      Sampler.clear()
+      Application.put_env(:malachi, :console_fanout, nodes: [:far@nowhere], rpc: rpc)
+      body = get(token).json
+      for key <- ["range_blocked", "retention_not_running"], do: signal(body, key)["state"]
+    end
+
+    assert states.() == ["ok", "ok"]
+    AppChildren.start_ring!(RingFixtures.topology([{:vn_a, 100, [node()]}], formed: [:vn_a]))
+    assert states.() == ["not_measured", "not_measured"]
+  end
+
+  test "with the nodes alive unknown, nobody can say which copies are missing", %{token: token} do
+    Application.delete_env(:malachi, :console_fanout)
+    Application.put_env(:malachi, :console_sample_ms, 600_000)
+    on_exit(fn -> Application.delete_env(:malachi, :console_sample_ms) end)
+    SamplerHelper.seed!(:metadata, Metadata.new())
+    SamplerHelper.seed!(:ready, true)
+    assert Sampler.fetch(:membership, fn -> {:error, :down} end, interval_ms: 0) == {:error, :unavailable}
+
+    assert %{status: 200, json: %{"membership" => %{"state" => "unavailable"}} = body} = get(token)
+    assert signal(body, "segment_under_replicated")["state"] == "not_measured"
   end
 
   test "a failure another node reports shows on the node that is asked", %{token: token} do
