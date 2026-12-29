@@ -19,7 +19,7 @@ defmodule Malachi.Cluster.SealedReadsMultinodeTest do
 
   @replication :sealed_reads_mn_repl
   @id {{"events", 0}, 0}
-  @limits %{max_bytes: 262_144, max_frame: 1_048_576}
+  @limits %{max_bytes: 262_144, max_frame: 1_048_576, accept: [:none]}
 
   setup_all do
     RaPeers.ensure_distribution()
@@ -55,6 +55,8 @@ defmodule Malachi.Cluster.SealedReadsMultinodeTest do
       id: @id,
       range_id: {"events", 0},
       state: :sealed,
+      format: :batch,
+      expiry: :none,
       start_offset: 0,
       length: 20,
       byte_size: ReplicationServer.stored_bytes(primary, @id),
@@ -69,10 +71,17 @@ defmodule Malachi.Cluster.SealedReadsMultinodeTest do
   # What a connection on the follower's node reads, and how many reads its node counted as local and as a server's.
   defp read_there(%{primary: primary, follower: {_name, node}, segment: segment}) do
     before = :erpc.call(node, ConsumeCounters, :snapshot, [])
-    answer = :erpc.call(node, StoredRead, :read_segment, [:consumer, segment, primary, 5, 100, @limits])
+    answer = :erpc.call(node, StoredRead, :read_segment, [:consumer, offer(segment), primary, 5, 100, @limits])
     now = :erpc.call(node, ConsumeCounters, :snapshot, [])
 
     {answer, for(path <- [:local, :server], do: now[{:sealed_read, path}] - before[{:sealed_read, path}])}
+  end
+
+  # The whole segment, to a reader of its own range whose page holds nothing yet.
+  defp offer(segment) do
+    slice = %{key_start: 0, key_end: 1_024, keyspace_size: 1_024}
+    reader = Map.merge(slice, %{id: segment.range_id, state: :active, parents: [], children: []})
+    %{segment: segment, reader: reader, source: slice, floor: 0, ceiling: 20, take: :any, bytes: 0}
   end
 
   defp seal_open_copies(%{follower: {_name, node} = follower, segment: segment}) do
@@ -91,21 +100,21 @@ defmodule Malachi.Cluster.SealedReadsMultinodeTest do
   end
 
   test "the light pass makes the follower's copy the one its own consumers read", ctx do
-    assert {{:ok, from_primary}, [0, 1]} = read_there(ctx)
-    assert Enum.map(from_primary, & &1.offset) == Enum.to_list(5..19)
+    assert {{:stored, from_primary}, [0, 1]} = read_there(ctx)
+    assert Enum.map(from_primary, &{&1.base_offset, &1.count}) == [{0, 10}, {10, 10}]
 
     assert seal_open_copies(ctx) == [@id]
-    assert read_there(ctx) == {{:ok, from_primary}, [1, 0]}
+    assert read_there(ctx) == {{:stored, from_primary}, [1, 0]}
   end
 
   test "a follower's copy cut short is left for the primary's, and nothing is missing", ctx do
     assert seal_open_copies(ctx) == [@id]
-    assert {{:ok, whole}, [1, 0]} = read_there(ctx)
+    assert {{:stored, whole}, [1, 0]} = read_there(ctx)
 
     {_name, node} = ctx.follower
     [file] = node |> directory() |> Layout.segment_directory(@id) |> SegmentFilesHelper.log_files()
     File.write!(file, binary_part(File.read!(file), 0, div(File.stat!(file).size, 2)))
 
-    assert read_there(ctx) == {{:ok, whole}, [0, 1]}
+    assert read_there(ctx) == {{:stored, whole}, [0, 1]}
   end
 end
