@@ -11,6 +11,7 @@ defmodule Malachi.MessageTtlTest do
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.RetentionCoordinator
   alias Malachi.ConsumeStreams
@@ -128,6 +129,19 @@ defmodule Malachi.MessageTtlTest do
       for _ <- 1..5, do: {:ok, _} = BrokerServer.produce(server, "events", [record("a")])
       assert_received {:policy_read, "p"}
       refute_received {:policy_read, "p"}
+    end
+
+    test "is read from the cluster's policy store when no reader is given", ctx do
+      name = "ttl_default_#{System.unique_integer([:positive])}"
+      on_exit(fn -> PolicyStore.delete(name) end)
+      :ok = PolicyStore.define(name, %{default_ttl_ms: 60_000})
+      {:ok, server} = BrokerServer.start_link(ctx.tmp_dir, clock: fn -> @start end)
+      on_exit(fn -> stop_quietly(server) end)
+      {:ok, root} = BrokerServer.create_topic(server, "events", 4)
+      :ok = BrokerServer.bind_topic_policy(server, "events", name)
+
+      {:ok, _} = BrokerServer.produce(server, "events", [record("a")])
+      assert Enum.map(stored(server, root), &Expiry.expires_at(&1.headers)) == [@start + 60_000]
     end
 
     test "a name nothing defines sets no lifetime", ctx do
@@ -319,6 +333,20 @@ defmodule Malachi.MessageTtlTest do
       assert page_values(page) == ["c", "d"]
       assert Enum.sort(page.dropped) == [{{0, 0}, 1}, {{0, 1}, 1}]
       assert Enum.all?(copy_reads(), fn {offset, _count} -> offset >= 2 end)
+    end
+
+    test "a page passes a bounded number of whole expired segments, and the next one goes on from there", ctx do
+      {server, root} = start(ctx, segment_max_bytes: 1)
+      for _ <- 1..105, do: {:ok, _} = BrokerServer.produce(server, "events", [record("gone", [{@ttl, "1"}])])
+      {:ok, _} = BrokerServer.produce(server, "events", [record("alive")])
+      wait_until!(fn -> length(sealed(server, root)) >= 105 end)
+      advance(ctx, 1)
+
+      {page, _view} = page(server, root, :start, 10)
+      assert %{records: [], more?: true, next: {0, 100}} = page
+      assert length(page.dropped) == 100
+      assert copy_reads() == []
+      assert drain(server, root, 10) == {["alive"], {0, 106}}
     end
 
     test "a long expired stretch takes few reads, even one message at a time, and a page says there is more", ctx do

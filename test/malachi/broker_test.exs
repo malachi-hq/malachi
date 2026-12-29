@@ -2447,6 +2447,22 @@ defmodule Malachi.BrokerTest do
       assert segments(broker, root_id) == []
     end
 
+    test "a heal's seal that a control plane cannot take yet lands without the expiry", %{store: store} do
+      older = fn dsrsm, topic, command ->
+        if tuple_size(command) == 8 and elem(command, 0) == :seal_segment,
+          do: {dsrsm, {:error, {:unsupported_command, {:seal_segment, 8}, 21, 20}}},
+          else: DSRSM.command(dsrsm, topic, command)
+      end
+
+      {broker, root_id} = broker_with_topic("events", 4, command_fun: older)
+      {broker, {:ok, _placements}} = produce_only(broker, store, "events", [record("v0", "k0")])
+
+      seal = {:seal_segment, {root_id, 0}, 1, 3, 3, 500, [], {:all, 9}}
+      assert {broker, :ok} = Broker.apply_heal_reply(broker, [seal])
+      assert [%{state: :sealed, length: 1, sealed_at: 500} = segment] = segments(broker, root_id)
+      assert Metadata.expiry(segment) == :some
+    end
+
     test "record_seal/5 leaves the broker untouched when the command fails, and a retry succeeds", %{store: store} do
       failing =
         fn dsrsm, topic, command ->
