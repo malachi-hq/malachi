@@ -31,7 +31,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
       skips the sweep.
 
   Each sweep asks `Retention.plan/5` which sealed segments to drop, resolves each to its metadata
-  (for its replica set), and calls `expire_segment` on it; then it asks `SegmentRoll.due/5` which
+  (for its replica set), and calls `expire_segment` on it. When that fails for a segment whose messages all have a
+  TTL, the rest of its range waits for the next sweep. Then it asks `SegmentRoll.due/5` which
   active segments are old enough to roll, from the same metadata and policies, and hands them to
   `roll_segments`. `run_now/1` runs one sweep synchronously,
   ignoring `:leader?` (it is a manual trigger).
@@ -196,19 +197,18 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     {Enum.reject(expired_ids, &(&1 in left)), PeriodicWorker.resume(state)}
   end
 
-  # Expires `segments` in order. Once a removal for the TTL failed, the rest of its range waits for the next sweep:
-  # the range remembers what the TTL removed as if nothing past it had gone for another reason before it
-  # (`Malachi.Metadata`), and a removal that overtakes it would hide that loss from a reader. `:last_segment` holds
-  # nothing back, since nothing sealed follows that segment.
+  # Expires `segments` in order. Once a removal failed on a segment the TTL can remove, now or in a later sweep, the
+  # rest of its range waits for the next sweep: the range remembers what the TTL removed as if nothing past it had
+  # gone for another reason before it (`Malachi.Metadata`), and a removal that overtakes it would hide that loss from
+  # a reader. `:last_segment` holds nothing back, since nothing sealed follows that segment.
   defp expire_all(state, segments, cause) do
     {replies, _stopped} =
       Enum.reduce(segments, {[], MapSet.new()}, fn segment, {replies, stopped} ->
         if segment.range_id in stopped do
           {replies, stopped}
         else
-          cause = cause.(segment.id)
-          label = expire(state, segment, cause)
-          stop? = cause == :ttl and label != :last_segment and failed?(label)
+          label = expire(state, segment, cause.(segment.id))
+          stop? = match?({:all, _latest}, Metadata.expiry(segment)) and label != :last_segment and failed?(label)
           {[{segment.id, label} | replies], if(stop?, do: MapSet.put(stopped, segment.range_id), else: stopped)}
         end
       end)

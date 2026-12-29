@@ -77,7 +77,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
       end
     end
 
-    defp sweep_answering(reply) do
+    defp sweep_answering(reply, now_ms \\ 100_000) do
       test_pid = self()
 
       expire = fn segment, cause ->
@@ -85,7 +85,7 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
         if segment.id == {{"t", 0}, 0}, do: reply, else: :ok
       end
 
-      [metadata_source: &by_ttl_and_age/0, expire_segment: expire, clock: fn -> 100_000 end]
+      [metadata_source: &by_ttl_and_age/0, expire_segment: expire, clock: fn -> now_ms end]
       |> start()
       |> RetentionCoordinator.run_now()
       |> Enum.sort()
@@ -98,6 +98,13 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
         refute_received {:tried, {{"t", 0}, 1}, _cause}
         assert_received {:tried, {{"u", 0}, 1}, :retention}
       end
+    end
+
+    # The next sweep would remove it for the TTL, past a neighbour already gone for its age.
+    test "is any that failed on a segment the TTL can remove later, though it went for its age this time" do
+      assert sweep_answering({:error, :call_failed}, 10_000) == [{{"t", 0}, 0}, {{"u", 0}, 0}, {{"u", 0}, 1}]
+      assert_received {:tried, {{"t", 0}, 0}, :retention}
+      refute_received {:tried, {{"t", 0}, 1}, _cause}
     end
 
     test "holds nothing back when the segment was gone already, or is the last its range sealed" do
