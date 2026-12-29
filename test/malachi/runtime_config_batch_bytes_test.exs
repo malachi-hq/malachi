@@ -33,4 +33,18 @@ defmodule Malachi.RuntimeConfigBatchBytesTest do
   test "a lower setting is accepted, since lowering it later never makes stored batches unreadable" do
     assert read_with("1024")[:malachi][:max_inflated_batch_bytes] == 1024
   end
+
+  test "the memory quota of large frames is judged against it, and only when somebody set one" do
+    quota = "MALACHI_CONSUME_LARGE_FRAME_BYTES"
+    on_exit(fn -> System.delete_env(quota) end)
+    largest = Integer.to_string(BatchFrame.max_stored_inflated())
+    assert read_with(largest)[:malachi][:consume_limits] == []
+
+    System.put_env(quota, "1048576")
+    assert read_with("262144")[:malachi][:consume_limits] == [large_frame_bytes: 1_048_576]
+
+    assert_raise ArgumentError, ~r/MALACHI_CONSUME_LARGE_FRAME_BYTES 1048576 is below 1048580/, fn ->
+      read_with("262145")
+    end
+  end
 end

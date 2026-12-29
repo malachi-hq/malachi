@@ -4,6 +4,18 @@ import Config
 # that is not the whole value of a number stops the node at boot. See `Malachi.Config.integer/3` for why
 # a lenient parse is worse than either, and why this is not the rule `Malachi.Config.checked/4` follows.
 parse_int = fn var, default -> Malachi.Config.integer(var, System.get_env(var), default) end
+
+# At most 256 MiB, the ceiling a stored batch frame is judged by (Malachi.Log.BatchFrame.max_stored_inflated/0):
+# a larger setting would accept batches the disk would then read as damage. Lowering it later is safe.
+max_inflated_batch_bytes =
+  case parse_int.("MALACHI_MAX_INFLATED_BATCH_BYTES", 16_777_216) do
+    bytes when bytes <= 268_435_456 ->
+      bytes
+
+    bytes ->
+      raise "MALACHI_MAX_INFLATED_BATCH_BYTES #{bytes} is above 268435456 (256 MiB), the most a stored batch may hold"
+  end
+
 parse_float = fn var, default -> Malachi.Config.float(var, System.get_env(var), default) end
 
 # Helper function to parse TLS versions from comma-separated string
@@ -266,16 +278,10 @@ config :malachi,
   stream_max_window_bytes: parse_int.("MALACHI_STREAM_MAX_WINDOW_BYTES", 16_777_216),
   stream_inflight_soft: parse_int.("MALACHI_STREAM_INFLIGHT_SOFT", 50_000),
   stream_inflight_hard: parse_int.("MALACHI_STREAM_INFLIGHT_HARD", 200_000),
-  # At most 256 MiB, the ceiling a stored batch frame is judged by (Malachi.Log.BatchFrame.max_stored_inflated/0):
-  # a larger setting would accept batches the disk would then read as damage. Lowering it later is safe.
-  max_inflated_batch_bytes:
-    (case parse_int.("MALACHI_MAX_INFLATED_BATCH_BYTES", 16_777_216) do
-       bytes when bytes <= 268_435_456 ->
-         bytes
-
-       bytes ->
-         raise "MALACHI_MAX_INFLATED_BATCH_BYTES #{bytes} is above 268435456 (256 MiB), the most a stored batch may hold"
-     end),
+  max_inflated_batch_bytes: max_inflated_batch_bytes,
+  # What the consumers of the node may hold at once (Malachi.ConsumeLimits): MALACHI_CONSUME_SEALED_FILES, the sealed
+  # segment files kept open, and MALACHI_CONSUME_LARGE_FRAME_BYTES, the memory of the frames above 1 MiB being read.
+  consume_limits: Malachi.ConsumeLimits.from_env(&System.get_env/1, max_inflated_batch_bytes),
   # Consumer groups (Malachi.Consumer.GroupCoordinator): how long a member may go without a heartbeat or a
   # commit before it is evicted and its ranges are handed to the others (the eviction runs on a tick of a
   # third of it, at most 10 s). A positive count below 2^32: a whole number outside that is the default,

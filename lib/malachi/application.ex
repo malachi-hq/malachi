@@ -243,6 +243,8 @@ defmodule Malachi.Application do
     ] ++
       log_children(ring_identity, early?) ++
       [
+        # what the consumers of the acceptor's connections may hold, so before it
+        Malachi.ConsumeLimits,
         # The consumer-group coordinator is wired inside `log_children/2`: node-wide when non-sharded,
         # or one per led vnode (on the leader) when the control plane is sharded.
         {Malachi.TCPAcceptorPool, Application.get_env(:malachi, :tcp_port, 4040)}
