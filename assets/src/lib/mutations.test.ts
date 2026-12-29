@@ -222,7 +222,7 @@ describe("the bytes of a change", () => {
   });
 
   test("an apply on its way is not stopped by the session's end", async () => {
-    let release = () => {};
+    let release: (() => void) | undefined;
     server.use(
       http.post("*/api/v1/flags/f/pause", async () => {
         await new Promise<void>((resolve) => {
@@ -232,10 +232,10 @@ describe("the bytes of a change", () => {
       }),
     );
     const sending = apply("/api/v1/flags/{flag}/pause", { flag: "f" }, {}, { state: "on" });
-    await vi.waitFor(() => expect(release).not.toBe(undefined));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The request has reached the server when its handler holds it.
+    await vi.waitFor(() => expect(release).toBeDefined());
     endSession();
-    release();
+    release?.();
     await expect(sending).resolves.toMatchObject({ audit_id: auditId });
     startSession();
   });

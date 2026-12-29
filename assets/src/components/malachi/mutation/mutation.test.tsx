@@ -82,6 +82,31 @@ describe("a change, from preview to apply", () => {
     expect(screen.getByRole("button", { name: "Open in Audit" })).toBeInTheDocument();
   });
 
+  test("once the window ends the notice no longer offers an undo while the change is sent", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { applies } = mutation("/api/v1/flags/batch_segments/pause", pauseDry);
+    const { user, dialog } = await openPause(userEvent.setup({ advanceTimers: vi.advanceTimersByTime }));
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    await user.click(await within(dialog).findByRole("button", { name: "Apply" }));
+    await screen.findByText("Pause batch_segments: applying in a few seconds");
+    let answer: (() => void) | undefined;
+    server.use(
+      http.get("*/api/v1/me", async () => {
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        return json(example("/api/v1/me"));
+      }),
+    );
+    vi.advanceTimersByTime(5_000);
+    expect(await screen.findByText("Pause batch_segments: sending")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+    await waitFor(() => expect(answer).toBeDefined());
+    answer?.();
+    expect(await screen.findByText("Pause batch_segments: applied")).toBeInTheDocument();
+    expect(applies).toHaveLength(1);
+  });
+
   test("a deferred change is not sent once another account has signed in", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { applies } = mutation("/api/v1/flags/batch_segments/pause", pauseDry);
@@ -498,6 +523,30 @@ describe("an audit entry", () => {
     expect(within(sheet).getByText("Preview")).toBeInTheDocument();
     await userEvent.setup().click(within(sheet).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: entry.audit_id })).not.toBeInTheDocument());
+  });
+
+  test("a name the node would refuse is said beside the field and never sent, from the field or the address", async () => {
+    const asked: URLSearchParams[] = [];
+    server.use(
+      answers("/api/v1/audit", (url) => {
+        asked.push(url.searchParams);
+        return listing;
+      }),
+    );
+    const user = userEvent.setup();
+    open("/access?tab=audit&actor=%E2%80%AEana");
+    await screen.findByRole("table", { name: "Audit" });
+    expect(asked[0]?.has("actor")).toBe(false);
+    const who = screen.getByLabelText("Who");
+    await user.type(who, "a".repeat(256));
+    await user.tab();
+    expect(screen.getByText("Not a user name: at most 255 bytes, no control characters.")).toBeInTheDocument();
+    expect(who).toHaveAttribute("aria-invalid", "true");
+    expect(asked.every((query) => !query.has("actor"))).toBe(true);
+    await user.clear(who);
+    await user.type(who, "é".repeat(127));
+    await user.tab();
+    await waitFor(() => expect(asked.at(-1)?.get("actor")).toBe("é".repeat(127)));
   });
 
   test("the actor filter is applied when the field is left", async () => {

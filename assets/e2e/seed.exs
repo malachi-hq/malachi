@@ -93,6 +93,11 @@ end
 
 :ok = wait.(wait, 100)
 
+# The one flag a node can pause, on, for the pause, undo and enable round trip. Its rollback floor, if it has one,
+# is accepted: the container is thrown away after the suite.
+{:ok, flag} = Malachi.Flags.plan(:enable, "batch_format", [])
+{:ok, _changed} = Malachi.Flags.change(flag, flag.floor, "seed")
+
 # An API token of the admin account, so it is the credential, not the role, that the console offers nothing for.
 # It lives an hour, longer than the suite, and is written to a file the job reads: never printed.
 {:ok, %{secret: secret}} = Auth.create_api_token("e2e-admin", "e2e-suite", 3_600_000, "seed")

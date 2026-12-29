@@ -225,6 +225,8 @@ export function useMutationFlow<P extends MutationPath>(i18n: Translator, userna
         const id = defer({
           label: change.label,
           send: async () => {
+            // The window is over: the notice stops offering an undo that can no longer stop it.
+            notify({ id: notice, title: i18n.t("mutation.sending", { what: change.label }), timeout: 0 });
             await commit(change, dry.expected, { client, i18n, notice, username });
           },
           dropped: (why) => notify({ id: notice, title: i18n.t(`mutation.not_sent.${why}`, { what: change.label }) }),

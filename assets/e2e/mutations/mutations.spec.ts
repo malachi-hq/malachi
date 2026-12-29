@@ -98,9 +98,9 @@ test("a topic is deleted only on its exact name, and its entry is found from the
 
   const sheet = page.getByRole("dialog", { name: auditId });
   await expect(sheet.getByText("topics.delete")).toBeVisible();
-  // outcomes are written after the answer: they show up shortly
+  // Outcomes are written after the answer; the sheet reads them again every 15 seconds while it is open.
   await expect
-    .poll(async () => sheet.getByText("Recorded by the change").count(), { timeout: 10_000 })
+    .poll(async () => sheet.getByText("Recorded by the change").count(), { timeout: 20_000 })
     .toBeGreaterThan(0);
   const topics = await page.request.get("/api/v1/topics?page_size=1000");
   expect((await topics.json()).topics.map(({ name }: { name: string }) => name)).not.toContain("e2e-doomed");
@@ -157,43 +157,42 @@ test("the audit lists the previews, the applies and the failed apply, by mutatio
   await expect(list.getByRole("row", { name: /Succeeded/ })).toHaveCount(0);
 });
 
+// The seed turns batch_format on, the one flag a node can pause.
 test("a pause undone is never applied, and a pause then an enable round trip", async ({ page }) => {
-  type Flag = { name: string; state: string; pausable: boolean };
-  const flag = async () => {
-    const flags = (await (await page.request.get("/api/v1/flags")).json()).flags as Flag[];
-    return flags.find(({ name }) => name === "batch_segments");
+  const flagState = async () => {
+    const flags = (await (await page.request.get("/api/v1/flags")).json()).flags as { name: string; state: string }[];
+    return flags.find(({ name }) => name === "batch_format")?.state;
   };
-  const flagState = async () => (await flag())?.state;
-  const seeded = await flag();
-  test.skip(seeded?.state !== "on" || !seeded.pausable, "the node has no flag on that can be paused");
+  expect(await flagState()).toBe("on");
 
   await page.goto("/cluster?tab=compatibility");
-  const row = page.getByRole("row", { name: /batch_segments/ });
+  const row = page.getByRole("row", { name: /batch_format/ });
   await row.getByRole("button", { name: "Pause" }).click();
-  let dialog = page.getByRole("dialog", { name: "Pause batch_segments" });
+  let dialog = page.getByRole("dialog", { name: "Pause batch_format" });
   await preview(dialog);
   await dialog.getByRole("button", { name: "Apply" }).click();
   await page.getByRole("button", { name: "Undo" }).click();
-  await expect(page.getByText("Pause batch_segments: undone, nothing was applied")).toBeVisible();
+  await expect(page.getByText("Pause batch_format: undone, nothing was applied")).toBeVisible();
   await page.waitForTimeout(6_000);
   expect(await flagState()).toBe("on");
 
   await row.getByRole("button", { name: "Pause" }).click();
-  dialog = page.getByRole("dialog", { name: "Pause batch_segments" });
+  dialog = page.getByRole("dialog", { name: "Pause batch_format" });
   await preview(dialog);
   await dialog.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Pause batch_segments: applied")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Pause batch_format: applied")).toBeVisible({ timeout: 15_000 });
   await expect.poll(flagState).toBe("paused");
 
   await row.getByRole("button", { name: "Enable" }).click();
+  // With a rollback floor the enable is irreversible: an alert dialog that asks for the flag's name.
   const enable = page
-    .getByRole("dialog", { name: "Enable batch_segments" })
-    .or(page.getByRole("alertdialog", { name: "Enable batch_segments" }));
+    .getByRole("dialog", { name: "Enable batch_format" })
+    .or(page.getByRole("alertdialog", { name: "Enable batch_format" }));
   await preview(enable);
-  const gate = enable.getByLabel("Type batch_segments to confirm");
-  if (await gate.isVisible()) await gate.fill("batch_segments");
+  const gate = enable.getByLabel("Type batch_format to confirm");
+  if (await gate.isVisible()) await gate.fill("batch_format");
   await enable.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Enable batch_segments: applied")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Enable batch_format: applied")).toBeVisible({ timeout: 15_000 });
   await expect.poll(flagState).toBe("on");
 });
 

@@ -39,6 +39,10 @@ export const mutationNames = mutationPaths.map(mutationName).sort();
 const kinds = ["dry_run", "apply"] as const;
 const outcomes = ["success", "failure"] as const;
 
+/** A name the node takes as a user's: 1 to 255 bytes, with no control, format or separator character. */
+export const actorName = (name: string) =>
+  new TextEncoder().encode(name).length <= 255 && name.length > 0 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name);
+
 /** The filters the address holds, those the node accepts only: a hand-written address cannot ask for a 400. */
 export function auditFilters(search: URLSearchParams): Filters {
   const filters: Filters = { page_size: 50 };
@@ -51,7 +55,7 @@ export function auditFilters(search: URLSearchParams): Filters {
     filters.outcome = outcome as (typeof outcomes)[number];
   }
   if (mutation && mutationNames.includes(mutation)) filters.mutation = mutation;
-  if (actor) filters.actor = actor;
+  if (actor && actorName(actor)) filters.actor = actor;
   return filters;
 }
 
@@ -164,6 +168,12 @@ function AuditFilters({ filters }: { filters: Filters }) {
       },
       { replace: true },
     );
+  const trimmed = actor.trim();
+  // A name the node would refuse filters nothing: it is said here, not sent.
+  const invalid = trimmed !== "" && !actorName(trimmed);
+  const apply = () => {
+    if (!invalid) set("actor", trimmed);
+  };
   return (
     <>
       <NativeSelect
@@ -202,17 +212,24 @@ function AuditFilters({ filters }: { filters: Filters }) {
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          set("actor", actor.trim());
+          apply();
         }}
       >
         <Input
           aria-label={t("audit.actor")}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? "audit-actor-invalid" : undefined}
           placeholder={t("audit.actor")}
           value={actor}
           className="h-8 w-36 font-mono"
           onChange={(event) => setActor(event.target.value)}
-          onBlur={() => set("actor", actor.trim())}
+          onBlur={apply}
         />
+        {invalid && (
+          <p id="audit-actor-invalid" className="text-destructive text-xs">
+            {t("audit.actor_invalid")}
+          </p>
+        )}
       </form>
     </>
   );
@@ -235,7 +252,8 @@ function AuditSheet({ auditId }: { auditId: string }) {
   const { t, tServer } = i18n;
   const navigate = useNavigate();
   const { search } = useLocation();
-  const query = useRead("/api/v1/audit/{audit_id}", { params: { audit_id: auditId } });
+  // Outcomes are written after the answer, and on other nodes: the sheet reads them again while it is open.
+  const query = useRead("/api/v1/audit/{audit_id}", { params: { audit_id: auditId }, every: 15_000 });
   const columns = useColumns(outcomeColumns);
   const close = () => {
     const kept = new URLSearchParams(search);
