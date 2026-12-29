@@ -737,7 +737,7 @@ defmodule ChaosLibTest do
     test "prints the nodes' logs as the postmortem of a failed run only when the run started the cluster", ctx do
       own = "OWN_CLUSTER=1; fail 'something broke'; finish 'LIB TEST'"
       assert {output, 1} = drive(ctx, own)
-      assert output =~ "postmortem: node logs"
+      assert output =~ "postmortem: node state and logs"
       assert "logs --tail 200 malachi-cluster-1" in docker_calls(ctx)
 
       File.rm!(ctx.log)
@@ -994,16 +994,26 @@ defmodule ChaosLibTest do
       assert "down" in docker_calls(ctx)
     end
 
-    test "a run that has to abort without a name just stops, as the drills always have", ctx do
+    test "a run that has to abort without a name prints its nodes' postmortem and stops", ctx do
       # A cluster and an image this run owns, so a `finish` reached by mistake would leave a trace: it would
-      # take the cluster down, remove the image, print the postmortem and the FAILED line.
+      # take the cluster down, remove the image and print the FAILED line. The postmortem is printed: a cluster
+      # that never converged says why only in its nodes' state and logs.
       script = "OWN_CLUSTER=1; OWN_IMAGES=(img:x); abort_run 'cluster never converged'; echo not-reached"
       assert {output, 1} = drive(ctx, script)
       assert output =~ "FAIL: cluster never converged"
       refute output =~ "not-reached"
-      refute output =~ "postmortem"
+      assert output =~ "postmortem: node state and logs"
+      assert Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "inspect malachi-cluster-1"))
+      assert "logs --tail 200 malachi-cluster-1" in docker_calls(ctx)
       refute output =~ "FAILED (see FAIL lines above)"
       refute Enum.any?(docker_calls(ctx), &(&1 == "down" or String.starts_with?(&1, "image rm")))
+
+      File.rm!(ctx.log)
+
+      # Before it started a cluster, the nodes, if any, are another run's.
+      assert {output, 1} = drive(ctx, "abort_run 'the image did not build'")
+      refute output =~ "postmortem"
+      refute Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "logs "))
     end
 
     test "finish removes no image when the run built none", ctx do

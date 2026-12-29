@@ -30,6 +30,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.ClusterFlagsMachine
   alias Malachi.Cluster.ClusterFlagsServer
+  alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.DistGuard
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.HealCoordinator
@@ -60,6 +61,8 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.RingServer
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.Scrubber
+  alias Malachi.Cluster.ServingGate
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Cluster.SplitCoordinator
   alias Malachi.Cluster.Topology
   alias Malachi.Cluster.TopologyPublisher
@@ -124,9 +127,6 @@ defmodule Malachi.Application do
     # its peers, is refused (rel/env.sh.eex refuses the same in a release, before its VM listens).
     :ok = ensure_distribution_safe()
 
-    port = Application.get_env(:malachi, :tcp_port, 4040)
-    dashboard_port = Application.get_env(:malachi, :dashboard_port, 4041)
-
     available_schedulers = System.schedulers_online()
     configured_schedulers = Application.get_env(:malachi, :schedulers, available_schedulers)
     schedulers_to_use = min(configured_schedulers, available_schedulers)
@@ -137,9 +137,29 @@ defmodule Malachi.Application do
     # any child that forms an ra cluster: always, including single-node (a 1-member cluster is cheap).
     start_ra!()
 
-    # Replicated user store: forms the ra user cluster (so Auth can seed into it) + a reconciler for
-    # staggered boot. Must precede Auth (which seeds default users on init).
-    children =
+    nodes = configured_nodes()
+    cluster = Application.get_env(:malachi, :log_cluster)
+
+    # Before the boot touches any store, and so before this node may wait at the serving gate for peers that are
+    # down: a refusal here leaves nothing registered, so the next attempt is refused too. Whether this node ever
+    # started a control plane is read before the ring store is started and so registered
+    # (`Malachi.Storage.DataDirGuard`).
+    ring_identity = if cluster, do: ensure_ring_identity(cluster, log_data_dir(), DataDirGuard.ring_known?()), else: :ok
+
+    # Before any store starts: a node with peers that never started a store asks every configured node whether one
+    # registers it, once for all of them, so it joins a running cluster rather than forming one over it.
+    verdicts = ServingGate.boot_verdicts(cluster, nodes)
+
+    # A node joining a running cluster gossips and holds replicas while it waits at the gate, so it runs its
+    # membership and its replication server from the start, advertised as neither serving nor a replica target
+    # until the gate moves it on (`Malachi.Cluster.ServingRole`). Any other node starts them with the log stack.
+    early? = not is_nil(cluster) and ServingGate.joiner?(cluster, nodes)
+    if early?, do: ServingRole.put(:waiting)
+
+    # What a node needs before it serves, and to be added to a running cluster: the replicated stores, each with a
+    # reconciler for a staggered boot (on a store's leader, the same reconciler adds the configured nodes the
+    # store lacks). They must precede Auth (which seeds default users on init).
+    always =
       cluster_children() ++
         [
           # Increase max_children for Task.Supervisor to allow large parallel broadcasts
@@ -154,34 +174,105 @@ defmodule Malachi.Application do
           Malachi.AtomMonitor,
           Malachi.MemoryMonitor,
           Malachi.RateLimiter,
-          Malachi.ConnectionLimiter
+          Malachi.ConnectionLimiter,
+          # what the control plane's admissions share, before the reconcilers that admit
+          ControlPlaneGrowth
         ] ++
-        lockout_store_children(configured_nodes()) ++
-        acl_store_children(configured_nodes()) ++
-        policy_store_children(configured_nodes()) ++
-        user_store_children(configured_nodes()) ++
-        cluster_flags_children(configured_nodes()) ++
-        [
-          Malachi.Auth,
-          Malachi.ConnectionRegistry,
-          # after what it reads and ends: the user store, the sessions and the connections
-          Malachi.Auth.RemovedUsers,
-          Malachi.Auth.Isolation
-          # NorthGuard log stack (reachable by clients via the log protocol actions). Single-node/
-          # in-memory by default; with :log_cluster configured the control plane is replicated over `ra`
-          # (HA metadata) and the data plane is replicated across nodes (see `log_children/0`).
-        ] ++
-        log_children() ++
-        [
-          # The consumer-group coordinator is wired inside `log_children/0`: node-wide when non-sharded,
-          # or one per led vnode (on the leader) when the control plane is sharded.
-          {Malachi.TCPAcceptorPool, port}
-        ] ++
-        console_read_children() ++
-        http_children(dashboard_port)
+        lockout_store_children(nodes, verdicts) ++
+        acl_store_children(nodes, verdicts) ++
+        policy_store_children(nodes, verdicts) ++
+        user_store_children(nodes, verdicts) ++
+        cluster_flags_children(nodes, verdicts) ++
+        early_log_children(early?, nodes)
 
     opts = [strategy: :one_for_one, name: Malachi.Supervisor]
-    Supervisor.start_link(children, opts)
+
+    with {:ok, supervisor} <- Supervisor.start_link(always, opts) do
+      # A node joining a running cluster waits here until it is a member of every store; any other passes at once.
+      :ok = ServingGate.await(cluster, nodes, on_target: fn -> advertise(:target) end)
+      serve(supervisor, serving_children(ring_identity, early?))
+    end
+  end
+
+  @doc """
+  Starts what serves under `supervisor` (`start_serving/2`), then, on a node that waited at the serving gate,
+  advertises it as serving (`Malachi.Cluster.ServingRole`): only once its listener is up, so no client is routed to
+  it, and no new segment led by it, before it can answer.
+
+  Whether the node waited is whether it moved off the default stage, which `Malachi.Cluster.ServingGate.await/3`
+  may do on a node the boot did not take for a joiner: one whose stores were not running yet when the boot asked.
+
+  Options, for tests: `:waited?` (default: `Malachi.Cluster.ServingRole.current/0` is not `%{}`) and
+  `:advertise` (`(stage -> any)`).
+  """
+  @spec serve(Supervisor.supervisor(), [Supervisor.child_spec() | {module(), term()} | module()], keyword()) ::
+          {:ok, Supervisor.supervisor()} | {:error, term()}
+  def serve(supervisor, children, opts \\ []) do
+    waited? = Keyword.get_lazy(opts, :waited?, fn -> ServingRole.current() != %{} end)
+    advertise = Keyword.get(opts, :advertise, &advertise/1)
+
+    with {:ok, _supervisor} = started <- start_serving(supervisor, children) do
+      if waited?, do: advertise.(:serving)
+      started
+    end
+  end
+
+  # The membership and the replication server of a joiner (see `start/2`), in the order the log stack starts them:
+  # the replication server announces itself to the membership. No ring is read yet: the membership adopts the one
+  # its peers gossip, and the boot sets the one it reads once it serves (`log_children/2`).
+  defp early_log_children(false = _early?, _nodes), do: []
+  defp early_log_children(true, nodes), do: [membership_child(nodes, nil), replication_child()]
+
+  defp advertise(stage) do
+    Logger.info(I18n.t(:control_plane_stage, stage: stage))
+    ServingRole.advertise(stage)
+  end
+
+  # What serves, started once the node may serve (`Malachi.Cluster.ServingGate`), in this order after what came
+  # before, so the tree is the same one a node that never waited starts.
+  defp serving_children(ring_identity, early?) do
+    [
+      Malachi.Auth,
+      Malachi.ConnectionRegistry,
+      # after what it reads and ends: the user store, the sessions and the connections
+      Malachi.Auth.RemovedUsers,
+      Malachi.Auth.Isolation
+      # NorthGuard log stack (reachable by clients via the log protocol actions). Single-node/
+      # in-memory by default; with :log_cluster configured the control plane is replicated over `ra`
+      # (HA metadata) and the data plane is replicated across nodes (see `log_children/1`).
+    ] ++
+      log_children(ring_identity, early?) ++
+      [
+        # The consumer-group coordinator is wired inside `log_children/2`: node-wide when non-sharded,
+        # or one per led vnode (on the leader) when the control plane is sharded.
+        {Malachi.TCPAcceptorPool, Application.get_env(:malachi, :tcp_port, 4040)}
+      ] ++
+      console_read_children() ++
+      http_children(Application.get_env(:malachi, :dashboard_port, 4041))
+  end
+
+  @doc """
+  Starts each of `children` under `supervisor`, in order, as `Supervisor.start_link/2` would have started them:
+  `{:ok, supervisor}`, or the first child that fails stops the supervisor and is the error.
+  """
+  @spec start_serving(pid(), [Supervisor.child_spec() | {module(), term()} | module()]) ::
+          {:ok, pid()} | {:error, term()}
+  def start_serving(supervisor, children) do
+    Enum.reduce_while(children, {:ok, supervisor}, fn child, ok ->
+      spec = Supervisor.child_spec(child, [])
+
+      case Supervisor.start_child(supervisor, spec) do
+        {:ok, _pid} ->
+          {:cont, ok}
+
+        {:ok, _pid, _info} ->
+          {:cont, ok}
+
+        {:error, reason} ->
+          Supervisor.stop(supervisor, :shutdown)
+          {:halt, {:error, {:shutdown, {:failed_to_start_child, spec.id, reason}}}}
+      end
+    end)
   end
 
   @doc """
@@ -294,8 +385,8 @@ defmodule Malachi.Application do
   # Runs in every mode: single-node forms a cheap 1-member cluster. Its reconciler child
   # (`store_reconciler_child/5`) self-joins this node on a staggered boot when clustered, and watches the
   # store's machine version in every mode, single node included.
-  defp user_store_children(nodes) do
-    _ = UserServer.start(@log_users, nodes)
+  defp user_store_children(nodes, verdicts) do
+    _ = UserServer.start(@log_users, nodes, Map.get(verdicts, @log_users))
 
     [
       store_reconciler_child(Malachi.LogUserReconciler, UserMachine, @log_users, nodes, fn ->
@@ -309,8 +400,8 @@ defmodule Malachi.Application do
   # when clustered and watches the machine version in every mode. Mirrors `user_store_children/1`. The
   # cluster is formed here (imperatively) before the facade starts, so its first read/write addresses a
   # live member. Must precede Auth (the auth path uses lockouts).
-  defp lockout_store_children(nodes) do
-    _ = LockoutServer.start(@log_lockouts, nodes)
+  defp lockout_store_children(nodes, verdicts) do
+    _ = LockoutServer.start(@log_lockouts, nodes, Map.get(verdicts, @log_lockouts))
 
     reconciler =
       store_reconciler_child(Malachi.LogLockoutReconciler, LockoutMachine, @log_lockouts, nodes, fn ->
@@ -324,8 +415,8 @@ defmodule Malachi.Application do
   # cluster-wide and every node enforces the same ACLs), plus the reconciler that self-joins this node when
   # clustered and watches the machine version in every mode. Mirrors `user_store_children/1`. Must precede Auth (whose
   # remove_user revokes a user's grants) and the acceptor (which authorizes produce/consume against it).
-  defp acl_store_children(nodes) do
-    _ = AclServer.start(@log_acls, nodes)
+  defp acl_store_children(nodes, verdicts) do
+    _ = AclServer.start(@log_acls, nodes, Map.get(verdicts, @log_acls))
 
     [
       store_reconciler_child(Malachi.LogAclReconciler, AclMachine, @log_acls, nodes, fn ->
@@ -340,8 +431,8 @@ defmodule Malachi.Application do
   # which topic points at which policy stays in that topic's metadata, so it travels with the topic
   # across a vnode split while the definition stays put. Must precede the log stack, whose placement path
   # resolves a topic's spread attribute against it on every segment creation.
-  defp policy_store_children(nodes) do
-    _ = PolicyServer.start(@log_policies, nodes)
+  defp policy_store_children(nodes, verdicts) do
+    _ = PolicyServer.start(@log_policies, nodes, Map.get(verdicts, @log_policies))
 
     [
       store_reconciler_child(Malachi.LogPolicyReconciler, PolicyMachine, @log_policies, nodes, fn ->
@@ -360,8 +451,8 @@ defmodule Malachi.Application do
   # quorum until enough nodes run a build that has its machine module, so the first node of a rolling
   # upgrade would be waiting for a cluster that is waiting for it, and a rolling update that waits for
   # readiness would never start the second node.
-  defp cluster_flags_children(nodes) do
-    _ = ClusterFlagsServer.start(@log_flags, nodes)
+  defp cluster_flags_children(nodes, verdicts) do
+    _ = ClusterFlagsServer.start(@log_flags, nodes, Map.get(verdicts, @log_flags))
     [cluster_flags_child(nodes)]
   end
 
@@ -478,7 +569,7 @@ defmodule Malachi.Application do
   # factor. The ReplicationServer must precede the BrokerServer (the latter references it). Only the
   # data-plane sharding measurement mode (MALACHI_DATA_SHARDS > 1, no cluster) runs N independent
   # in-memory brokers, whose metadata does not survive a restart (see Malachi.DataPlaneRouter).
-  defp log_children do
+  defp log_children(ring_identity, early?) do
     cluster = Application.get_env(:malachi, :log_cluster)
     nodes = configured_nodes()
 
@@ -490,13 +581,6 @@ defmodule Malachi.Application do
     # Resolving once matters now that this reads `ra`: the placement used to be a pure function of the
     # environment and was recomputed wherever it was needed, but two reads of a live store can disagree,
     # which would leave the broker routing by one ring and the coordinators by another.
-    # Whether this node ever started a control plane, read before `boot_topology/2` starts the ring store
-    # and so registers it (`Malachi.Storage.DataDirGuard`).
-    ring_known? = not is_nil(cluster) and DataDirGuard.ring_known?()
-
-    # Before the boot touches the ring store: a refusal here leaves nothing registered, so the next
-    # attempt is refused too (`Malachi.Storage.DataDirGuard`).
-    ring_identity = if cluster, do: ensure_ring_identity(cluster, log_data_dir(), ring_known?), else: :ok
     ring_adopted? = match?({:adopt, _dirs}, ring_identity)
 
     # Before a sharded seed is written: it outranks the environment for good and forms every vnode now,
@@ -517,6 +601,7 @@ defmodule Malachi.Application do
         end
 
         _ = warn_group_commit_needs_rf1(Application.get_env(:malachi, :group_commit, false), replication_factor())
+        _ = warn_single_replica_cluster(replication_factor(), length(Enum.uniq(nodes)))
 
         # Before the broker starts the metadata members: a control plane formed now over segment
         # directories it does not know would let the orphan sweep delete them (#273), sharded or not.
@@ -526,16 +611,18 @@ defmodule Malachi.Application do
           adopted?: ring_adopted? or match?({:adopt, _dirs}, seed_identity)
         )
 
-        [
-          ring_reconciler_child(nodes),
-          membership_child(nodes, topology),
-          # Counts the processes a full distribution buffer suspended, and says what held the membership server up,
-          # from the VM's own system monitor.
-          Malachi.Cluster.StallMonitor,
-          replication_child(),
-          skip_reporter_child(Malachi.LogBroker),
-          log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)
-        ] ++
+        [ring_reconciler_child(nodes)] ++
+          membership_children(early?, nodes, topology) ++
+          [
+            # Counts the processes a full distribution buffer suspended, and says what held the membership server
+            # up, from the VM's own system monitor.
+            Malachi.Cluster.StallMonitor
+          ] ++
+          replication_children(early?) ++
+          [
+            skip_reporter_child(Malachi.LogBroker),
+            log_broker_child(cluster, nodes, Malachi.LogBroker, log_data_dir(), vnodes, topology)
+          ] ++
           metadata_version_watcher_children(cluster, vnodes) ++
           scrubber_children() ++ orphan_sweeper_children(cluster, nodes, vnodes)
       else
@@ -564,6 +651,22 @@ defmodule Malachi.Application do
   end
 
   def warn_group_commit_needs_rf1(_group_commit?, _rf), do: :ok
+
+  @doc """
+  Warns, once at boot, when the replication factor is 1 on more than one configured node, and answers
+  `:warned`; answers `:ok` otherwise.
+
+  A single node that grows into a cluster keeps the factor it ran with, and with 1 every segment, old and new,
+  keeps one replica on one node: the cluster then loses records with any node. The line says how to raise it,
+  with the group commit that a factor of 1 allowed.
+  """
+  @spec warn_single_replica_cluster(pos_integer(), pos_integer()) :: :warned | :ok
+  def warn_single_replica_cluster(1, node_count) when node_count > 1 do
+    Logger.warning(I18n.t(:single_replica_cluster, count: node_count))
+    :warned
+  end
+
+  def warn_single_replica_cluster(_rf, _node_count), do: :ok
 
   @doc """
   The children of the data-plane sharding measurement mode (`MALACHI_DATA_SHARDS` > 1 with no control
@@ -615,8 +718,7 @@ defmodule Malachi.Application do
   def boot_topology(nil, _nodes, _before_seed), do: {nil, :ok}
 
   def boot_topology(cluster, nodes, before_seed) do
-    _ = RingServer.start(@log_ring, nodes)
-    server_id = {@log_ring, RaCluster.member_node(nodes)}
+    server_id = ring_member(RingServer.start(@log_ring, nodes), nodes)
     timeout_ms = Application.get_env(:malachi, :log_ring_boot_timeout_ms, 60_000)
     read = RingBoot.read_until(fn -> RingServer.topology(server_id) end, timeout_ms: timeout_ms)
 
@@ -635,6 +737,12 @@ defmodule Malachi.Application do
         raise RingBoot.unreadable_message(reason, timeout_ms)
     end
   end
+
+  # The ring member the boot reads through: the one its start answered, which on a node not yet added to the ring
+  # store is a member that has it.
+  defp ring_member({:ok, server_id}, _nodes), do: server_id
+  defp ring_member({:awaiting, {_name, _node} = server_id}, _nodes), do: server_id
+  defp ring_member(_not_started, nodes), do: {@log_ring, RaCluster.member_node(nodes)}
 
   # Writes the first-boot seed through, adopting the winner if another node planted one concurrently. A
   # seed that did not land at all is fatal for the same reason an unreadable store is: this node would
@@ -688,6 +796,18 @@ defmodule Malachi.Application do
   # Keeps this node joined to the ring cluster, so a staggered boot converges to a fully-replicated ring.
   # Runs for every clustered node, including an unsharded one whose ring store is still empty: the point
   # is that when a reshard eventually happens, every node is already a member of the store recording it.
+  # The membership of the log stack: started here, or, on a joiner that started it before the gate, given the ring
+  # this boot read, which outranks none it gossiped (the higher version wins).
+  defp membership_children(false = _early?, nodes, topology), do: [membership_child(nodes, topology)]
+
+  defp membership_children(true, _nodes, topology) do
+    if topology, do: :ok = MembershipServer.set_topology(Malachi.LogMembership, topology)
+    []
+  end
+
+  defp replication_children(false = _early?), do: [replication_child()]
+  defp replication_children(true), do: []
+
   defp ring_reconciler_child(nodes) do
     opts = [
       name: Malachi.LogRingReconciler,
@@ -1442,7 +1562,11 @@ defmodule Malachi.Application do
       heal_opts: [
         spread_by: Application.get_env(:malachi, :log_spread_by),
         broker_attributes: &broker_attributes/0,
-        min_domains: Application.get_env(:malachi, :log_min_domains)
+        min_domains: Application.get_env(:malachi, :log_min_domains),
+        # How much one pass backfills, so a pass with thousands of segments to copy (a single node grown into a
+        # cluster, a broker lost) does not hold back the failover plan that runs after it.
+        max_segments_per_pass: Application.get_env(:malachi, :heal_max_segments_per_pass, :infinity),
+        pass_budget_ms: Application.get_env(:malachi, :heal_pass_budget_ms, :infinity)
       ]
     ]
   end
@@ -1581,7 +1705,8 @@ defmodule Malachi.Application do
 
   @doc """
   This node's gossiped membership attributes: the operator's `MALACHI_LOG_ATTRIBUTES` with the capability
-  set this build advertises and the identity of its replication server (`Malachi.Cluster.ReplicaIdentity`) merged in.
+  set this build advertises, the identity of its replication server (`Malachi.Cluster.ReplicaIdentity`) and, on a
+  node that waited at the serving gate, its stage there (`Malachi.Cluster.ServingRole`) merged in.
 
   The seed the membership server starts with. `Malachi.Cluster.Membership.set_attributes/2` replaces the
   whole map, so attributes set without the capabilities would erase them and every cluster flag would
@@ -1596,6 +1721,7 @@ defmodule Malachi.Application do
       |> parse_attributes()
       |> Capabilities.attributes()
       |> Map.merge(ReplicaIdentity.announced(Malachi.LogReplication))
+      |> Map.merge(ServingRole.current())
 
     case advertised_address() do
       {:ok, address} -> Advertised.put(attributes, address)
@@ -2205,7 +2331,7 @@ defmodule Malachi.Application do
   # its own ra cluster placed on a subset of nodes, routed by topic; a single deterministic seed node
   # bootstraps them and the rest only route.
   #
-  # `vnodes` is resolved once in `log_children/0` and passed in, rather than recomputed here: it now
+  # `vnodes` is resolved once in `log_children/1` and passed in, rather than recomputed here: it now
   # comes from a live `ra` read, and two reads can disagree.
   @doc false
   @spec metadata_opts(term(), [node()], list() | nil, RingTopology.t() | nil, atom()) :: keyword()
@@ -2287,8 +2413,8 @@ defmodule Malachi.Application do
 
   @doc """
   The bootstrap-orchestrator policy used at runtime: a `(-> boolean())` true only on the
-  lowest-sorted **live** member (per SWIM membership on `membership_server`), so the role **fails over**
-  when the current leader dies: unlike `static_seed/1`, which is fixed to the lowest configured node.
+  lowest-sorted **live** member that serves (`live_leader/1`, per SWIM membership on `membership_server`), so
+  the role **fails over** when the current leader dies: unlike `static_seed/1`, which is fixed to the lowest configured node.
   Conservative: if membership is unavailable it returns false (never risking two orchestrators); a
   transient double-leader is still fenced by the ra cluster name at bootstrap.
   """
@@ -2297,17 +2423,33 @@ defmodule Malachi.Application do
     fn -> node() == live_leader(membership_server) end
   end
 
-  # The lowest-sorted live member's node, or nil when membership is unavailable/empty (→ not leader).
-  # alive_members/1 returns the members sorted, so the head is the lowest node.
-  defp live_leader(membership_server) do
-    case safe_alive_members(membership_server) do
-      [{_name, leader_node} | _] -> leader_node
-      _empty_or_unavailable -> nil
-    end
+  @doc """
+  The node of the lowest-sorted live member of `membership_server` that serves, or nil when membership is
+  unavailable or no live member serves (then no node is the leader). A node waiting at the serving gate is alive
+  but runs none of what the leader runs (the healer, retention, the bootstrap orchestrator), so it never leads:
+  otherwise a joiner whose name sorts first would stop that work on every node for as long as it waits.
+  """
+  @spec live_leader(GenServer.server()) :: node() | nil
+  def live_leader(membership_server), do: membership_server |> safe_alive_member_attributes() |> serving_leader()
+
+  @doc """
+  The node of the first of `members` (`{member, attributes}`, sorted) that serves (`Malachi.Cluster.ServingRole`).
+
+  ## Examples
+
+      iex> waiting = Malachi.Cluster.ServingRole.attributes(:waiting)
+      iex> Malachi.Application.serving_leader([{{:m, :a@h}, waiting}, {{:m, :b@h}, %{}}])
+      :b@h
+      iex> Malachi.Application.serving_leader([{{:m, :a@h}, waiting}])
+      nil
+  """
+  @spec serving_leader([{{term(), node()}, map()}]) :: node() | nil
+  def serving_leader(members) do
+    Enum.find_value(members, fn {{_name, node}, attributes} -> if ServingRole.serving?(attributes), do: node end)
   end
 
-  defp safe_alive_members(membership_server) do
-    MembershipServer.alive_members(membership_server)
+  defp safe_alive_member_attributes(membership_server) do
+    MembershipServer.alive_member_attributes(membership_server)
   catch
     _kind, _reason -> []
   end
@@ -2315,7 +2457,7 @@ defmodule Malachi.Application do
   @doc """
   The metadata options passed to `Malachi.BrokerServer` for the given control-plane `cluster` and
   `nodes`: none (single-node in-memory) when `cluster` is `nil`, otherwise the `ra`-backed cluster.
-  Pure: the `ra` runtime is started separately (see `log_children/0`).
+  Pure: the `ra` runtime is started separately (see `log_children/1`).
   """
   @spec metadata_cluster_opts(atom() | nil, [node()]) :: keyword()
   def metadata_cluster_opts(nil, _nodes), do: []
@@ -2643,15 +2785,23 @@ defmodule Malachi.Application do
 
   The single metadata group is started by `Malachi.BrokerServer`, not by a reconciler of this
   application's own, so without this child nothing would call `Malachi.Cluster.MachineVersion.check/3`
-  for it. A sharded control plane needs none: the vnode coordinator manager watches every local vnode
+  for it. On a node with peers it is also the group's reconciler (`Malachi.Cluster.MetadataServer.reconcile/2`),
+  whose pass on the leader adds the configured nodes the group lacks. A sharded control plane needs none: the vnode coordinator manager watches every local vnode
   member (`local_vnode_servers/2`).
   """
   @spec metadata_version_watcher_children(atom() | nil, [{atom(), non_neg_integer(), [node()]}] | nil) ::
           [Supervisor.child_spec()]
   def metadata_version_watcher_children(nil, _vnodes), do: []
 
-  def metadata_version_watcher_children(cluster, nil),
-    do: [store_reconciler_child(Malachi.LogMetadataVersionWatcher, MetadataMachine, cluster, [node()], fn -> :ok end)]
+  def metadata_version_watcher_children(cluster, nil) do
+    nodes = configured_nodes()
+
+    [
+      store_reconciler_child(Malachi.LogMetadataVersionWatcher, MetadataMachine, cluster, nodes, fn ->
+        MetadataServer.reconcile(cluster, nodes)
+      end)
+    ]
+  end
 
   def metadata_version_watcher_children(_cluster, _vnodes), do: []
 
@@ -2770,24 +2920,35 @@ defmodule Malachi.Application do
 
   @doc """
   The currently alive broker set, derived from SWIM membership: what the broker places on, the healer judges by and
-  `Malachi.BlockedRanges` checks before it seals. Exits when the membership does not answer.
+  `Malachi.BlockedRanges` checks before it seals. A node joining the cluster is in it once it is a replica target
+  (`replica_targets/1`). Exits when the membership does not answer.
   """
   @spec live_brokers() :: [{module(), node()}]
   def live_brokers do
-    Malachi.LogMembership |> MembershipServer.alive_members() |> live_replication_refs()
+    Malachi.LogMembership |> MembershipServer.alive_member_attributes() |> replica_targets()
   end
 
-  # Each alive member's ReplicationServer ref mapped to that member's attributes (both keyed by node),
-  # so placement can spread replicas over an attribute (e.g. rack). Absent attrs => an empty map.
-  defp broker_attributes do
-    members = MembershipServer.alive_members(Malachi.LogMembership)
-    broker_attributes_for(members, &MembershipServer.attributes(Malachi.LogMembership, &1))
+  @doc """
+  The ReplicationServer refs of the alive `members` (`{member, attributes}`) that take replicas: every one, but a node
+  still waiting at the serving gate to register the stores that own segments (`Malachi.Cluster.ServingRole`).
+  """
+  @spec replica_targets([{{term(), node()}, map()}]) :: [{module(), node()}]
+  def replica_targets(members) do
+    for {{_name, node}, attributes} <- members,
+        ServingRole.replica_target?(attributes),
+        do: {Malachi.LogReplication, node}
   end
 
-  @doc "Maps membership `members` to `%{ReplicationServer ref => attributes}`, keyed by node."
-  @spec broker_attributes_for([{term(), node()}], (term() -> map())) :: %{{module(), node()} => map()}
-  def broker_attributes_for(members, attributes_of) do
-    Map.new(members, fn {_name, node} = member -> {{Malachi.LogReplication, node}, attributes_of.(member)} end)
+  # Each alive member's ReplicationServer ref mapped to that member's attributes (both keyed by node), so placement can
+  # spread replicas over an attribute (e.g. rack) and lead a new segment with a broker that serves. Absent attrs => an
+  # empty map.
+  defp broker_attributes,
+    do: Malachi.LogMembership |> MembershipServer.alive_member_attributes() |> broker_attributes_for()
+
+  @doc "Maps membership `members` (`{member, attributes}`) to `%{ReplicationServer ref => attributes}`, keyed by node."
+  @spec broker_attributes_for([{{term(), node()}, map()}]) :: %{{module(), node()} => map()}
+  def broker_attributes_for(members) do
+    Map.new(members, fn {{_name, node}, attributes} -> {{Malachi.LogReplication, node}, attributes} end)
   end
 
   @doc """

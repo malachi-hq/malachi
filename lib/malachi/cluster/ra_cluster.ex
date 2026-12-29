@@ -16,6 +16,7 @@ defmodule Malachi.Cluster.RaCluster do
   (`:ra.start_in/1`); this module owns a cluster, never ra's lifecycle.
   """
 
+  alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.RaResume
 
   @system :default
@@ -32,6 +33,9 @@ defmodule Malachi.Cluster.RaCluster do
   @type cluster_name :: atom()
   @type server_id :: {cluster_name(), node()}
 
+  @typedoc "The registration probe's verdict on a store this node never started (`start/4`)."
+  @type verdict :: ControlPlaneGrowth.verdict()
+
   @typedoc """
   How a cluster is reached: one member, or its members in the order to try them. A member that is gone
   answers nothing for the others, however healthy they are, so a caller that does not need one member in
@@ -45,13 +49,111 @@ defmodule Malachi.Cluster.RaCluster do
 
   Resume-first (see `Malachi.Cluster.RaResume`): forming over a member this node has ever started
   would register a fresh empty uid and resurrect an amnesiac member, orphaning the persisted log.
+
+  `verdict` is what the registration probe said of `cluster_name` (`Malachi.Cluster.ControlPlaneGrowth`), for
+  a store whose membership is the configured nodes and that this node never started: `nil` forms as before (a
+  node alone, or a caller that already decided, as a vnode's bootstrap does), and `:probe` asks the configured
+  nodes now, as a store whose membership is the configured nodes must when no probe decided it before (the
+  ring, the unsharded metadata and the lease): `nil` for a node alone or one that ran it, the probe's verdict
+  otherwise. It forms only on `:none`, after probing once more right before forming; a store another node
+  registers answers `{:awaiting, {cluster_name, member}}`, the member to read through until this node is added
+  (or, when its group still counts this node, repaired: `Malachi.Cluster.ControlPlaneGrowth.request_repair/4`);
+  silence answers `{:awaiting, :silent}`.
+
+  `opts`: `repair: false` never asks for a repair, and only awaits the member; `:members_of` and
+  `:request_repair` (`(machine, cluster_name, members) -> node | nil`) are seams for tests.
   """
-  @spec start(module(), cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(machine, cluster_name, nodes \\ [node()]) do
-    case RaResume.resume_or(@system, {cluster_name, node()}, fn -> form(machine, cluster_name, nodes) end) do
+  @spec start(module(), cluster_name(), [node()], verdict() | :probe | nil, keyword()) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(machine, cluster_name, nodes \\ [node()], verdict \\ nil, opts \\ [])
+
+  def start(machine, cluster_name, nodes, :probe, opts),
+    do: start(machine, cluster_name, nodes, local_verdict(cluster_name, nodes), opts)
+
+  def start(machine, cluster_name, nodes, verdict, opts) do
+    case RaResume.resume_or(@system, {cluster_name, node()}, fn ->
+           form_or_await(machine, cluster_name, nodes, verdict, opts)
+         end) do
       :ok -> {:ok, {cluster_name, member_node(nodes)}}
       other -> other
     end
+  end
+
+  @doc """
+  `start/4` with `:probe`, asked again while it answers `{:awaiting, _}`, until it answers anything else or
+  `:timeout_ms` pass; then the last answer. For a caller that cannot go on without a local member: at a cluster's
+  first formation a node can probe while a peer's `:ra.start_cluster` has not yet started this node's member (the
+  peer registers the name, this one not yet), or while a configured node does not answer yet (silence never
+  forms). Either passes on its own: the member started by the peer is resumed on the next try, and a formation
+  that hears every node goes ahead. It never asks for a repair (`start/5` with `repair: false`): at a first
+  formation the member the group counts here may be the one the peer's `start_cluster` is creating, and a repair
+  would work on it meanwhile; a member truly lost here is repaired by the store's reconciler.
+
+  Options: `:timeout_ms` (default the `:log_ring_boot_timeout_ms` the boot waits for the ring, 60 s), `:retry_ms`
+  (default 500), and, for tests, `:start` (`(-> answer)`), `:now_ms` and `:sleep`.
+  """
+  @spec start_awaited(module(), cluster_name(), [node()], keyword()) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start_awaited(machine, cluster_name, nodes, opts \\ []) do
+    start = Keyword.get(opts, :start, fn -> start(machine, cluster_name, nodes, :probe, repair: false) end)
+    now_ms = Keyword.get(opts, :now_ms, fn -> System.monotonic_time(:millisecond) end)
+
+    timeout_ms =
+      Keyword.get_lazy(opts, :timeout_ms, fn -> Application.get_env(:malachi, :log_ring_boot_timeout_ms, 60_000) end)
+
+    retry = {Keyword.get(opts, :retry_ms, 500), Keyword.get(opts, :sleep, &Process.sleep/1)}
+    start_until(start, now_ms.() + timeout_ms, now_ms, retry)
+  end
+
+  defp start_until(start, deadline, now_ms, {retry_ms, sleep} = retry) do
+    case start.() do
+      {:awaiting, _member} = awaiting ->
+        if now_ms.() >= deadline do
+          awaiting
+        else
+          sleep.(retry_ms)
+          start_until(start, deadline, now_ms, retry)
+        end
+
+      answer ->
+        answer
+    end
+  end
+
+  defp form_or_await(machine, cluster_name, nodes, nil, _opts), do: form(machine, cluster_name, nodes)
+
+  defp form_or_await(machine, cluster_name, nodes, verdict, opts) do
+    case verdict |> ControlPlaneGrowth.formation() |> confirm_form(cluster_name, nodes) do
+      :form -> form(machine, cluster_name, nodes)
+      awaiting -> join_or_await(machine, cluster_name, awaiting, opts)
+    end
+  end
+
+  # A formation decided on an earlier probe is probed once more right before it forms: the window between
+  # the boot's probe and this start is when another node may have formed it.
+  defp confirm_form(:form, cluster_name, nodes) do
+    peers = List.delete(nodes, node())
+    {verdicts, _failed} = ControlPlaneGrowth.probe([cluster_name], peers, ControlPlaneGrowth.ask_timeout_ms())
+    ControlPlaneGrowth.formation(Map.fetch!(verdicts, cluster_name))
+  end
+
+  defp confirm_form(formation, _cluster_name, _nodes), do: formation
+
+  defp join_or_await(machine, cluster_name, formation, opts) do
+    case ControlPlaneGrowth.join_target(cluster_name, formation, Keyword.take(opts, [:members_of])) do
+      {:repair, members} -> repair(machine, cluster_name, members, opts)
+      {:await, member} -> {:awaiting, {cluster_name, member}}
+      :silent -> {:awaiting, :silent}
+    end
+  end
+
+  # A member the group still counts whose server was lost here: never started again empty here (it would be a
+  # voter with no log, whose leader never sends it one), but repaired by a member, and awaited meanwhile. With
+  # `repair: false` it is only awaited.
+  defp repair(machine, cluster_name, members, opts) do
+    request_repair = Keyword.get(opts, :request_repair, &ControlPlaneGrowth.request_repair/3)
+    member = if Keyword.get(opts, :repair, true), do: request_repair.(machine, cluster_name, members)
+    {:awaiting, {cluster_name, member || hd(List.delete(members, node()) ++ members)}}
   end
 
   defp form(machine, cluster_name, nodes) do
@@ -64,37 +166,61 @@ defmodule Malachi.Cluster.RaCluster do
   end
 
   @doc """
-  Ensures this node participates in `cluster_name` (self-join), so a **staggered boot** converges to a
-  fully-replicated cluster. Idempotent and best-effort: it forms the cluster if it is not yet formed
-  (auto-fenced, every node may call) and starts the local server if it is not running. A no-op once
-  the local server is up, so a periodic caller stops paying after the node has joined.
+  Keeps this node in `cluster_name` and the cluster at the configured `nodes`. Idempotent and best-effort,
+  meant to be called periodically (`Malachi.Cluster.LeaseReconciler`):
+
+    * the local server runs and leads: the configured nodes its group lacks are added
+      (`Malachi.Cluster.ControlPlaneGrowth.admit/5`), in a task, so the pass answers at once;
+    * it runs and does not lead: nothing (the common case, at the cost of one `:ra.members/1`);
+    * it was started here before: it is resumed;
+    * it never was: a lone node forms it; a node with peers asks every configured node first, in a task
+      (`Malachi.Cluster.ControlPlaneGrowth.in_task/3`), and forms
+      only when every one answered and none registers it, asks to be repaired when the group still counts it, and
+      otherwise waits to be added. It never creates a server over a cluster another node runs.
+
+  `opts` reach the admission and the task (`Malachi.Cluster.ControlPlaneGrowth.admit/5`, its seams).
   """
-  @spec reconcile(module(), cluster_name(), [node()]) :: :ok
-  def reconcile(machine, cluster_name, nodes) do
-    # Skip when the local server already runs (the common case): re-issuing start_cluster on a formed
-    # cluster makes ra log a harmless but noisy "failed to form" and churns the shared ra system.
+  @spec reconcile(module(), cluster_name(), [node()], keyword()) :: :ok
+  def reconcile(machine, cluster_name, nodes, opts \\ []) do
     case :ra.members({cluster_name, node()}) do
+      {:ok, members, {_name, leader_node}} when leader_node == node() ->
+        _ = ControlPlaneGrowth.admit(machine, cluster_name, Enum.map(members, &elem(&1, 1)), nodes, opts)
+        :ok
+
       {:ok, _members, _leader} ->
         :ok
 
       _not_running ->
-        _ = start(machine, cluster_name, nodes)
-        ensure_local_server(machine, cluster_name, nodes)
+        # A probe asks the peers, so it runs in a task, as an admission does: the reconciler keeps its tick.
+        _ =
+          case probe_peers(cluster_name, nodes) do
+            [] ->
+              start(machine, cluster_name, nodes)
+
+            _peers ->
+              ControlPlaneGrowth.in_task(cluster_name, opts, fn -> start(machine, cluster_name, nodes, :probe) end)
+          end
+
+        :ok
     end
   end
 
-  # Best-effort self-join. Resume-first here too: :ra.start_server registers a fresh empty uid just
-  # like start_cluster, so a self-join over a member this node once hosted must restart it, never
-  # re-create it. Any error (already started, cluster not yet formed) is ignored; reconcile retries.
-  defp ensure_local_server(machine, cluster_name, nodes) do
-    server_ids = Enum.map(nodes, &{cluster_name, &1})
+  defp local_verdict(cluster_name, nodes) do
+    case probe_peers(cluster_name, nodes) do
+      [] ->
+        nil
 
-    _ =
-      RaResume.resume_or(@system, {cluster_name, node()}, fn ->
-        :ra.start_server(@system, cluster_name, {cluster_name, node()}, {:module, machine, %{}}, server_ids)
-      end)
+      peers ->
+        {verdicts, _failed} = ControlPlaneGrowth.probe([cluster_name], peers, ControlPlaneGrowth.ask_timeout_ms())
+        Map.fetch!(verdicts, cluster_name)
+    end
+  end
 
-    :ok
+  # The peers to ask before starting `cluster_name` here: none for a node alone, or for one that already registers
+  # the store (it is resumed).
+  defp probe_peers(cluster_name, nodes) do
+    peers = nodes |> Enum.uniq() |> List.delete(node())
+    if peers == [] or RaResume.registered?(@system, {cluster_name, node()}), do: [], else: peers
   end
 
   @doc "A node that actually hosts a replica: the local node when it is a member, else the first."

@@ -102,25 +102,46 @@ defmodule Malachi.Storage.DataDirGuardTest do
     end
   end
 
-  describe "decide/1, a single node told it has peers" do
-    test "a one-member cluster configured with peers refuses, and adoption does not apply" do
-      grown = facts(ring_members: [@self], configured_nodes: [:c@host, @self, :b@host, @self])
+  describe "decide/1, a membership that changes in place" do
+    test "a one-member cluster configured with peers grows, whatever is on disk or adopted" do
+      grown = facts(ring_members: [@self], configured_nodes: [:c@host, @self, :b@host, @self], foreign_peers: [])
 
-      assert DataDirGuard.decide(grown) == {:refuse, {:grow_unsupported, [:b@host, :c@host]}}
-      assert DataDirGuard.decide(%{grown | adopt?: true}) == {:refuse, {:grow_unsupported, [:b@host, :c@host]}}
-
-      assert DataDirGuard.decide(%{grown | segment_dirs: ["a-r0-s0"]}) ==
-               {:refuse, {:grow_unsupported, [:b@host, :c@host]}}
+      assert DataDirGuard.decide(grown) == :ok
+      assert DataDirGuard.decide(%{grown | adopt?: true}) == :ok
+      assert DataDirGuard.decide(%{grown | segment_dirs: ["a-r0-s0"]}) == :ok
+      assert DataDirGuard.decide(Map.delete(grown, :foreign_peers)) == :ok
     end
 
-    test "a member that did not report its membership refuses rather than passes" do
-      assert DataDirGuard.decide(facts(ring_members: :unknown, configured_nodes: [@self, :b@host])) ==
-               {:refuse, :membership_unknown}
+    test "peers running a control plane formed apart refuse, named sorted, and adoption does not apply" do
+      apart =
+        facts(ring_members: [@self], configured_nodes: [@self, :b@host, :c@host], foreign_peers: [:c@host, :b@host])
+
+      assert DataDirGuard.decide(apart) == {:refuse, {:foreign_cluster, [:b@host, :c@host]}}
+      assert DataDirGuard.decide(%{apart | adopt?: true}) == {:refuse, {:foreign_cluster, [:b@host, :c@host]}}
     end
 
-    test "a member that already has its peers starts" do
+    test "a member that did not report its membership refuses rather than passes, alone or not" do
+      for configured <- [[@self, :b@host], [@self]] do
+        assert DataDirGuard.decide(facts(ring_members: :unknown, configured_nodes: configured)) ==
+                 {:refuse, :membership_unknown}
+      end
+    end
+
+    test "a member that already has its peers starts, and so does a joiner not asked" do
       peers = [@self, :b@host, :c@host]
       assert DataDirGuard.decide(facts(ring_members: peers, configured_nodes: peers)) == :ok
+      assert DataDirGuard.decide(facts(ring_members: [@self, :b@host], configured_nodes: peers)) == :ok
+      assert DataDirGuard.decide(facts(ring_members: nil, member_known?: false, configured_nodes: peers)) == :ok
+    end
+
+    test "a node configured alone whose ring records other members refuses to shrink, named sorted" do
+      shrunk = facts(ring_members: [:c@host, @self, :b@host], configured_nodes: [@self])
+
+      assert DataDirGuard.decide(shrunk) == {:refuse, {:shrink_unsupported, [:b@host, :c@host]}}
+      assert DataDirGuard.decide(%{shrunk | adopt?: true}) == {:refuse, {:shrink_unsupported, [:b@host, :c@host]}}
+
+      assert DataDirGuard.decide(facts(ring_members: [:b@host], configured_nodes: [@self])) ==
+               {:refuse, {:shrink_unsupported, [:b@host]}}
     end
 
     test "a node listed twice is still a node alone" do
@@ -133,9 +154,12 @@ defmodule Malachi.Storage.DataDirGuardTest do
     end
 
     # The ring store is a one-member cluster on a sharded single node too, and so are its vnodes.
-    test "a sharded single node told it has peers refuses too" do
+    test "a sharded single node told it has peers grows too" do
       sharded = facts(sharded?: true, member_known?: false, ring_members: [@self], configured_nodes: [@self, :b@host])
-      assert DataDirGuard.decide(sharded) == {:refuse, {:grow_unsupported, [:b@host]}}
+      assert DataDirGuard.decide(sharded) == :ok
+
+      assert DataDirGuard.decide(Map.put(sharded, :foreign_peers, [:b@host])) ==
+               {:refuse, {:foreign_cluster, [:b@host]}}
     end
   end
 
@@ -461,8 +485,30 @@ defmodule Malachi.Storage.DataDirGuardTest do
     end
 
     # The suite's own node runs a one-member ring store, as every single node does.
-    test "a one-member ring store told it has a peer refuses to start", %{tmp_dir: dir} do
-      opts = [halt_fun: halt_to_self()]
+    test "a one-member ring store told it has a peer that runs nothing grows", %{tmp_dir: dir} do
+      test_pid = self()
+
+      foreign_peers = fn names, peers ->
+        send(test_pid, {:asked, names, peers})
+        []
+      end
+
+      opts = [halt_fun: halt_to_self(), foreign_peers_fun: foreign_peers]
+      cluster = unique_cluster()
+
+      assert DataDirGuard.check(cluster, [node(), :peer@nowhere], dir, opts) == :ok
+      refute_received {:halted, _}
+      assert_received {:asked, names, [:peer@nowhere]}
+      assert cluster in names and Malachi.LogUsers in names and Malachi.LogRing in names
+    end
+
+    test "a peer that does not answer the foreign check refuses nothing", %{tmp_dir: dir} do
+      assert DataDirGuard.check(unique_cluster(), [node(), :peer@nowhere], dir, halt_fun: halt_to_self()) == :ok
+      refute_received {:halted, _}
+    end
+
+    test "a one-member ring store whose peers run a control plane formed apart refuses", %{tmp_dir: dir} do
+      opts = [halt_fun: halt_to_self(), foreign_peers_fun: fn _names, peers -> peers end]
 
       {log, _stderr} =
         refusal_output(fn -> DataDirGuard.check(unique_cluster(), [node(), :peer@nowhere], dir, opts) end)
@@ -470,6 +516,34 @@ defmodule Malachi.Storage.DataDirGuardTest do
       exit_status = StartupRefusal.exit_status()
       assert_received {:halted, ^exit_status}
       assert log =~ "peer@nowhere"
+      assert log =~ "MALACHI_RA_DATA_DIR"
+    end
+
+    test "a node configured alone whose ring records other members refuses to shrink", %{tmp_dir: dir} do
+      members_fun = fn _server_id, _timeout ->
+        {:ok, [{Malachi.LogRing, node()}, {Malachi.LogRing, :peer@nowhere}], {Malachi.LogRing, node()}}
+      end
+
+      opts = [members_fun: members_fun, halt_fun: halt_to_self()]
+
+      {log, _stderr} = refusal_output(fn -> DataDirGuard.check(unique_cluster(), [node()], dir, opts) end)
+
+      exit_status = StartupRefusal.exit_status()
+      assert_received {:halted, ^exit_status}
+      assert log =~ "peer@nowhere"
+      assert log =~ "MALACHI_LOG_NODES"
+    end
+
+    test "a joiner whose ring store was never started here is not asked for a membership", %{tmp_dir: dir} do
+      opts = [
+        ring_registered?: false,
+        members_fun: fn _server_id, _timeout -> flunk("asked for a membership") end,
+        foreign_peers_fun: fn _names, _peers -> flunk("asked the peers") end,
+        halt_fun: halt_to_self()
+      ]
+
+      assert DataDirGuard.check(unique_cluster(), [node(), :peer@nowhere], dir, opts) == :ok
+      refute_received {:halted, _}
     end
 
     # A member still replaying its log answers late: the check asks again until the deadline rather than

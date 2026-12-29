@@ -13,8 +13,10 @@
 #                          single node kept its metadata in memory: the read came back empty and the sweep
 #                          deleted the directories.
 #   2. recreate:           the container removed and created again with the same hostname: the same.
-#   3. peers configured:   created again with MALACHI_LOG_NODES naming a second node: refuses to start
-#                          (exit 78), since growing a one-member cluster in place is not supported.
+#   3. peers configured:   created again with MALACHI_LOG_NODES naming a second node that never comes up:
+#                          starts and serves what it held, every store still its own alone, since growing in
+#                          place adds the new node only once it answers (the control plane is never formed
+#                          over, nor waits on, a node that does not exist yet).
 #   4. another hostname:   created again under another hostname, so another node name and an empty control
 #                          plane over the same segments: refuses to start (exit 78), segments untouched.
 #   5. adopted:            the same with MALACHI_ADOPT_ORPHANED_LOG_DIR=true: starts, and logs what it adopted.
@@ -190,15 +192,18 @@ expect_records "after recreating the container"
 [ "$(committed)" = "$COMMITTED" ] || fail "the group's position changed across the recreate"
 echo "ok"
 
-echo "== 3. a second node configured"
-# With an address to advertise, so the refusal is the data directory's and not the missing host's. A node with
-# peers is clustered, and a clustered node also refuses a missing cookie and plaintext distribution before its VM
-# starts (#385): a random cookie and the explicit plaintext opt-out let it reach the data directory's check, which is
-# the one this step is about.
+echo "== 3. a second node configured, never up"
+# With an address to advertise, since a node with peers refuses to start without one. A node with peers is
+# clustered, and a clustered node also refuses a missing cookie and plaintext distribution before its VM starts: a
+# random cookie and the explicit plaintext opt-out let it start, which is what this step is about.
 run_node "$HOST" -e MALACHI_LOG_NODES="malachi@$HOST,malachi@peer273" -e MALACHI_ADVERTISED_HOST="$HOST" \
   -e RELEASE_COOKIE="$(openssl rand -hex 32)" -e MALACHI_DIST_TLS=false
-expect_refusal "peers configured" "REFUSING TO START"
-docker logs "$NAME" 2>&1 | grep -cF -- "peer273" >/dev/null || fail "peers configured: the refusal does not name the new node"
+wait_up
+expect_records "with a peer configured that never comes up"
+[ "$(committed)" = "$COMMITTED" ] || fail "peers configured: the group's position changed"
+MEMBERS=$(rpc "{:ok, members, _} = :ra.members({Malachi.LogUsers, node()}); IO.puts(length(members))")
+[ "$MEMBERS" = "1" ] || fail "peers configured: the users store counts $MEMBERS members, expected 1"
+[ "$(segments)" = "$SEGMENTS" ] || fail "peers configured: segment directories changed"
 echo "ok"
 
 echo "== 4. another hostname"

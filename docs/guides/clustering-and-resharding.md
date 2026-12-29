@@ -245,6 +245,12 @@ There is no bootstrap circularity here, though it looks like there could be: the
 `MALACHI_LOG_NODES`. The layering is `MALACHI_LOG_NODES` → the ring store → the metadata vnodes, and
 only the first boot of a brand-new cluster seeds from `MALACHI_LOG_VNODES`.
 
+## Growing a single node
+
+A single node grows into a cluster in place: start the new nodes with the full `MALACHI_LOG_NODES`, restart
+the single node with the same list, and its control plane adds them. The steps, what each store does, and
+what to watch are in [Growing a single node into a cluster](operations.md#growing-a-single-node-into-a-cluster).
+
 ## Rebalancing
 
 On a sharded control plane (`MALACHI_LOG_VNODES` above 1), placement is rendezvous (HRW) hashing, so
