@@ -319,10 +319,12 @@ defmodule Malachi.Cluster.RaCluster do
   Reads the **local** replica's state through `query_fun` (no consensus round-trip). Eventually
   consistent: a just-written value propagates within replication lag. For hot paths that tolerate
   that; use `query/2` when the read must be linearizable.
+
+  `timeout` bounds the wait for a replica that does not answer, and defaults to ra's own 5s.
   """
-  @spec local_query(server_id(), (term() -> result)) :: {:ok, result} | {:error, term()} when result: term()
-  def local_query(server_id, query_fun) do
-    case :ra.local_query(server_id, query_fun) do
+  @spec local_query(server_id(), (term() -> result), timeout()) :: {:ok, result} | {:error, term()} when result: term()
+  def local_query(server_id, query_fun, timeout \\ @default_timeout) do
+    case :ra.local_query(server_id, query_fun, timeout) do
       {:ok, {_idx_term, result}, _leader} -> {:ok, result}
       {:error, reason} -> {:error, reason}
       {:timeout, _server} -> {:error, :timeout}

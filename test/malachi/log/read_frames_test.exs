@@ -75,7 +75,8 @@ defmodule Malachi.Log.ReadFramesTest do
         store = seed(dir, unquote(format), [~w(a b c), ~w(d), ~w(e f)], base_offset: 10)
 
         assert ElixirStore.read_frames(store, 10, 16, @big) ==
-                 {:ok, %{format: unquote(format), first: 10, last: 15, count: 6, bytes: File.read!(path(dir))}}
+                 {:ok,
+                  %{format: unquote(format), first: 10, last: 15, count: 6, bytes: File.read!(path(dir)), stamped: 0}}
 
         # Past the committed end is the committed end.
         assert {:ok, %{last: 15}} = ElixirStore.read_frames(store, 10, 900, @big)
@@ -194,7 +195,14 @@ defmodule Malachi.Log.ReadFramesTest do
 
       expected =
         {:ok,
-         %{format: :record, first: 5, last: 9, count: 5, bytes: binary_part(bytes, fifth, byte_size(bytes) - fifth)}}
+         %{
+           format: :record,
+           first: 5,
+           last: 9,
+           count: 5,
+           bytes: binary_part(bytes, fifth, byte_size(bytes) - fifth),
+           stamped: 0
+         }}
 
       assert ElixirStore.read_frames(store, 5, 10, @big) == expected
 

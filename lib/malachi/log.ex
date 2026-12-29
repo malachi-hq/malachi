@@ -41,6 +41,7 @@ defmodule Malachi.Log do
   handle (no GenServer). Time-based flushing and concurrency belong in a layer on top.
   """
 
+  alias Malachi.Log.Expiry
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Holes
@@ -492,7 +493,48 @@ defmodule Malachi.Log do
     end
   end
 
-  defp sum_files(directory, skip_base_offset, initial, measure) do
+  @doc """
+  What this log's committed records say about expiry (`t:Malachi.Log.Expiry.tally/0`): the active segment's count,
+  and each other file's from its manifest. `:unknown` as soon as one file cannot say, since a tally that left a
+  file out would claim something about records nobody looked at.
+  """
+  @spec expiry(t()) :: Expiry.tally()
+  def expiry(%__MODULE__{} = log) do
+    active = if log.active, do: log.store.expiry(log.active), else: Expiry.empty()
+    files_expiry(log.directory, log.active_base_offset, active)
+  end
+
+  @doc "`expiry/1` for a log nobody has open. `:unknown` for a directory with no file."
+  @spec directory_expiry(Path.t()) :: Expiry.tally()
+  def directory_expiry(directory) do
+    case SegmentFiles.list(directory) do
+      {:ok, [_ | _]} -> files_expiry(directory, nil, Expiry.empty())
+      _none_or_unreadable -> :unknown
+    end
+  end
+
+  defp files_expiry(directory, skip_base_offset, initial) do
+    case fold_files(directory, skip_base_offset, initial, &file_expiry(directory, &1), &Expiry.merge/2) do
+      {:ok, tally} -> tally
+      {:error, _reason} -> :unknown
+    end
+  end
+
+  # Only from a manifest: measuring the file's logical length has already scanned a batch file without one and
+  # left it (`cache_manifest/4`), and a record file without one is sized without being read.
+  defp file_expiry(directory, base_offset) do
+    id = segment_id_for(base_offset)
+
+    case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log)) do
+      {:ok, manifest} -> {:ok, manifest.expiry}
+      :untrusted -> {:ok, :unknown}
+    end
+  end
+
+  defp sum_files(directory, skip_base_offset, initial, measure),
+    do: fold_files(directory, skip_base_offset, initial, measure, &Kernel.+/2)
+
+  defp fold_files(directory, skip_base_offset, initial, measure, combine) do
     case SegmentFiles.list(directory) do
       {:error, reason} ->
         {:error, reason}
@@ -502,7 +544,7 @@ defmodule Malachi.Log do
         |> Enum.reject(&(&1 == skip_base_offset))
         |> Enum.reduce_while({:ok, initial}, fn base_offset, {:ok, sum} ->
           case measure.(base_offset) do
-            {:ok, bytes} -> {:cont, {:ok, sum + bytes}}
+            {:ok, measured} -> {:cont, {:ok, combine.(sum, measured)}}
             {:error, reason} -> {:halt, {:error, reason}}
           end
         end)
@@ -577,6 +619,7 @@ defmodule Malachi.Log do
         logical_hash: counts.logical_hash,
         stored_bytes: size,
         holes: Map.get(counts, :holes, []),
+        expiry: counts.expiry,
         segment: Path.basename(directory),
         base_offset: base_offset
       }

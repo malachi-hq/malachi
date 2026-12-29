@@ -128,7 +128,13 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
              )
   end
 
-  test "an operator's seal follows the log, never what a lagging cache would decide" do
+  for {shape, expiry} <- [{"without an expiry", []}, {"with one", [:some]}] do
+    test "an operator's seal #{shape} follows the log, never what a lagging cache would decide" do
+      assert_seal_follows_the_log(unquote(expiry))
+    end
+  end
+
+  defp assert_seal_follows_the_log(expiry) do
     replicated = start()
     {{:ok, root}, replicated} = ReplicatedMetadata.command(replicated, {:create_topic, "events", 4})
     id = {root, 0}
@@ -137,7 +143,7 @@ defmodule Malachi.Cluster.ReplicatedMetadataTest do
     {:ok, replicated} = command_ok(replicated, {:set_segment_replicas, id, [:c, :a, :b]})
 
     # refused by the log for the set it holds, though the cache holds the set the seal names
-    seal = &{:seal_blocked_segment, id, &1, :b, 5, 90, 50, 77}
+    seal = &List.to_tuple([:seal_blocked_segment, id, &1, :b, 5, 90, 50, 77] ++ expiry)
     apply = &ReplicatedMetadata.apply_command(replicated.server_id, lagging, seal.(&1))
     assert {^lagging, {:error, :replica_set_changed}} = apply.([:a, :b, :c])
 

@@ -44,7 +44,7 @@ defmodule Malachi.Metrics do
   @lag_groups_table :malachi_lag_groups
   @default_max_groups 1000
   # Every refusal a delete can get, so each has a series at zero from boot (`Retention.reply_label/1`).
-  @retention_failure_replies [:migrating, :segment_active, :legal_hold, :other]
+  @retention_failure_replies [:migrating, :segment_active, :legal_hold, :last_segment, :other]
 
   @doc "Starts the metrics server (owns the ETS counter table)."
   def start_link(_) do
@@ -195,7 +195,7 @@ defmodule Malachi.Metrics do
   @doc """
   Records one skip (from the retention skip telemetry event): a reader of `group` on `topic` was moved
   past `offsets` offsets no longer served. Counted as one event and as the offsets, under the reader's
-  `origin`, the skip's `span` and its `cause` (`:expired`, `:purged` or `:lost`, see `Malachi.Broker.Skip`), so a
+  `origin`, the skip's `span` and its `cause` (`:expired`, `:purged`, `:lost` or `:ttl`, see `Malachi.Broker.Skip`), so a
   loss to retention is never counted together with an operator's purge or with damage.
 
   The series carry WHICH KIND of reader they count (`reader`) beside the name (`group`): `:group` with
@@ -254,21 +254,30 @@ defmodule Malachi.Metrics do
 
   @doc """
   Records what one expire answered (from the retention expire telemetry event): an expired segment
-  (`:ok`) counts itself and its `bytes` under `topic`; a segment already gone (`:no_such_segment`)
+  (`:ok`) counts itself and its `bytes` under `topic`, apart from the others when its `cause` is `:ttl`, since
+  nothing a reader could still have been given went with it; a segment already gone (`:no_such_segment`)
   counts nowhere, since an earlier sweep expired it; anything else is a refusal counted under its reply.
   """
-  @spec record_retention_expire(String.t(), non_neg_integer(), atom()) :: :ok
-  def record_retention_expire(topic, bytes, :ok) do
-    key = {:retention_expired, topic}
+  @spec record_retention_expire(String.t(), non_neg_integer(), atom(), atom()) :: :ok
+  def record_retention_expire(topic, bytes, :ok, cause) do
+    key = {if(cause == :ttl, do: :ttl_reclaimed, else: :retention_expired), topic}
     :ets.update_counter(@metrics_table, key, [{2, 1}, {3, bytes}], {key, 0, 0})
     :ok
   end
 
-  def record_retention_expire(_topic, _bytes, :no_such_segment), do: :ok
+  def record_retention_expire(_topic, _bytes, :no_such_segment, _cause), do: :ok
 
-  def record_retention_expire(_topic, _bytes, reply) do
+  def record_retention_expire(_topic, _bytes, reply, _cause) do
     key = {:retention_expire_failure, if(reply in @retention_failure_replies, do: reply, else: :other)}
     :ets.update_counter(@metrics_table, key, {2, 1}, {key, 0})
+    :ok
+  end
+
+  @doc "Records `offsets` offsets of `topic` a page left out because their messages are past their TTL."
+  @spec record_ttl_filtered(String.t(), non_neg_integer()) :: :ok
+  def record_ttl_filtered(topic, offsets) do
+    key = {:ttl_filtered, topic}
+    :ets.update_counter(@metrics_table, key, {2, offsets}, {key, 0})
     :ok
   end
 
@@ -504,7 +513,8 @@ defmodule Malachi.Metrics do
 
   @doc """
   The retention counters as the Prometheus exporter needs them: every skip series (`topic`, `reader`,
-  `group`, `origin`, `span`, `cause`, with its `events` and `offsets`), the expired `segments` and `bytes` per topic, the
+  `group`, `origin`, `span`, `cause`, with its `events` and `offsets`), the expired `segments` and `bytes` per topic, those
+  that went for their messages' TTL (`ttl_reclaimed`) and the `offsets` pages left out for it (`ttl_filtered`), the
   refusals per reply (every known reply, zero included), the replica directories expiries left behind per
   topic, the ones the sweeper reclaimed, and the sweep duration histogram in the shape
   of `storage_flush_histogram/0` (its `count` is the number of sweeps). Read only at scrape time.
@@ -512,6 +522,8 @@ defmodule Malachi.Metrics do
   @spec retention_snapshot() :: %{
           skips: [map()],
           expired: [map()],
+          ttl_reclaimed: [map()],
+          ttl_filtered: [map()],
           orphans_left: [map()],
           orphans_removed: non_neg_integer(),
           unresolved_policies: [map()],
@@ -543,10 +555,14 @@ defmodule Malachi.Metrics do
         }
       end
 
-    expired =
-      for [topic, segments, bytes] <- :ets.match(@metrics_table, {{:retention_expired, :"$1"}, :"$2", :"$3"}) do
-        %{topic: topic, segments: segments, bytes: bytes}
-      end
+    removed = fn kind ->
+      for [topic, segments, bytes] <- :ets.match(@metrics_table, {{kind, :"$1"}, :"$2", :"$3"}),
+          do: %{topic: topic, segments: segments, bytes: bytes}
+    end
+
+    ttl_filtered =
+      for [topic, offsets] <- :ets.match(@metrics_table, {{:ttl_filtered, :"$1"}, :"$2"}),
+          do: %{topic: topic, offsets: offsets}
 
     orphans_left =
       for [topic, directories] <- :ets.match(@metrics_table, {{:retention_orphan_left, :"$1"}, :"$2"}) do
@@ -580,7 +596,9 @@ defmodule Malachi.Metrics do
 
     %{
       skips: Enum.sort(skips),
-      expired: Enum.sort(expired),
+      expired: Enum.sort(removed.(:retention_expired)),
+      ttl_reclaimed: Enum.sort(removed.(:ttl_reclaimed)),
+      ttl_filtered: Enum.sort(ttl_filtered),
       orphans_left: Enum.sort(orphans_left),
       orphans_removed: get_counter(:retention_orphan_removed),
       unresolved_policies: Enum.sort(unresolved_policies),

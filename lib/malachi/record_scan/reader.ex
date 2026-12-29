@@ -12,7 +12,8 @@ defmodule Malachi.RecordScan.Reader do
   when it is read. Pages are read one at a time, in the order asked, each in a read turn of the governor,
   and each is charged when it ends. A page is a `Malachi.Broker.read_source/5` (forwards) or
   `Malachi.Broker.read_source_before/5` (backwards) of one range, then the seek of a timestamp search, the
-  key filter and the cut to the target size (`Malachi.RecordScan.Page`).
+  key filter and the cut to the target size (`Malachi.RecordScan.Page`). A record whose TTL has passed is read,
+  and charged, but not answered.
 
   ## Copies
 
@@ -34,6 +35,7 @@ defmodule Malachi.RecordScan.Reader do
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.RecordScan.Governor
   alias Malachi.RecordScan.Nodes
@@ -51,8 +53,9 @@ defmodule Malachi.RecordScan.Reader do
 
   @typedoc """
   A page as the search gets it: the items kept, where the range now stands (`at`), whether it still looks
-  for a timestamp seek's start, what the read said of the range's end, the stretches it stepped over, how
-  many records it read before the filter, and what it was charged.
+  for a timestamp seek's start, what the read said of the range's end, the stretches it stepped over, the
+  offset of the first record it left out because its TTL has passed (nil for none), how many records it read
+  before the filter, and what it was charged. A reader on a release before `expired` existed leaves it out.
   """
   @type page :: %{
           items: [Malachi.RecordScan.Item.t()],
@@ -60,6 +63,7 @@ defmodule Malachi.RecordScan.Reader do
           seeking: boolean(),
           status: :more | :caught_up | :end,
           skips: [Malachi.Broker.Skip.t()],
+          expired: non_neg_integer() | nil,
           scanned: non_neg_integer(),
           charged: non_neg_integer()
         }
@@ -321,9 +325,12 @@ defmodule Malachi.RecordScan.Reader do
 
   defp page(state, range_id, position, source) do
     {records, seeking} = seek(state, range_id, position, source)
+    now_ms = ReadView.now_ms(state.view)
+
+    {expired, live} = Enum.split_with(records, &Expiry.expired?(&1, now_ms))
 
     items =
-      for record <- records,
+      for record <- live,
           Page.in_slice?(record, state.slice),
           Page.keep?(record, state.key),
           do: Page.item(record, state.max_inline_bytes)
@@ -336,6 +343,7 @@ defmodule Malachi.RecordScan.Reader do
       seeking: seeking,
       status: if(cut_at, do: :more, else: source.status),
       skips: source.skips,
+      expired: List.first(Enum.map(expired, & &1.offset)),
       scanned: length(source.records),
       charged: 0
     }

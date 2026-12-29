@@ -604,6 +604,19 @@ Only a Linux run counts; in CI it is the `heal_pass` choice of the benchmark wor
 AB_REPS=7 benchmark/heal_pass_ab.sh /path/to/baseline-checkout . /tmp/heal-pass-ab
 ```
 
+### `ttl_ab.sh` / `ttl_ab.exs`
+
+A paired A/B of what per-message TTL costs, the branch tree against a baseline from before it, with an A-A control
+and arms interleaved by run, in both segment formats: appends, consume reads (a split range's share of its ancestor
+included) and the recovery of a log, on records without TTL, where no regression is allowed, and on records with it,
+where up to 100% is, fixed before any run. Point `AB_DIR` at memory, so an fsync does not hide what the code costs.
+Only a Linux run counts; in CI it is the `ttl` choice of the benchmark workflow's `record_scan_ab` input, which also runs
+`read_consume_ab.sh` and `restart_recovery_ab.sh` against the same baseline.
+
+```bash
+AB_REPS=10 AB_DIR=/dev/shm/ttl-ab benchmark/ttl_ab.sh /path/to/baseline-checkout . /tmp/ttl-ab
+```
+
 ### `restart_recovery_ab.sh` / `restart_recovery_ab.exs`
 
 A paired A/B of what learning where the active ranges end costs a node (issue #283), the branch tree

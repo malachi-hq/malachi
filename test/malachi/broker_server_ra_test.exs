@@ -14,6 +14,7 @@ defmodule Malachi.BrokerServerRaTest do
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Cluster.Retention
   alias Malachi.Cluster.RingTopology
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.ConsumeStreams
@@ -108,6 +109,49 @@ defmodule Malachi.BrokerServerRaTest do
     assert length(all) == 6
 
     :ok = BrokerServer.stop(second)
+  end
+
+  test "a range whose messages all expired goes on from its own offset after two sweeps and a restart" do
+    cluster = :"bs_meta_#{System.unique_integer([:positive])}"
+    on_exit(fn -> MetadataServer.delete(cluster) end)
+    later = System.system_time(:millisecond) + 3_600_000
+
+    opts = [
+      brokers: [start_replication()],
+      metadata_cluster: cluster,
+      segment_max_bytes: 1
+    ]
+
+    {:ok, first} = BrokerServer.start_link("unused", opts)
+    {:ok, root} = BrokerServer.create_topic(first, "events", 4)
+    expiring = &Record.new(&1, key: "k", headers: [{"malachi-ttl-ms", "1"}])
+    for value <- ["a", "b", "c"], do: {:ok, _} = BrokerServer.produce(first, "events", [expiring.(value)])
+
+    segments = fn server -> server |> BrokerServer.metadata() |> Metadata.segments_of_range(root) end
+    BrokerServer.request_rolls(first, Enum.filter(segments.(first), &(&1.state == :active)))
+    wait_until!(fn -> Enum.all?(segments.(first), &(&1.state == :sealed)) end)
+
+    for _ <- 1..2 do
+      %{ttl: ttl} = Retention.plan(BrokerServer.metadata(first), later, %{})
+      for id <- ttl, do: assert(BrokerServer.delete_segment(first, id, :ttl) == :ok)
+    end
+
+    # the last one stays, and a sweep that is sure of itself is refused by the replicated state
+    assert [%{id: last, start_offset: 2}] = segments.(first)
+    assert BrokerServer.delete_segment(first, last, :ttl) == {:error, :last_segment}
+    :ok = BrokerServer.stop(first)
+
+    {:ok, second} = BrokerServer.start_link("unused", opts)
+    on_exit(fn -> stop_quietly(second) end)
+    assert {:ok, %{^root => {3, 3}}} = BrokerServer.produce(second, "events", [Record.new("d", key: "k")])
+
+    # a consumer that had read all three gets the new one, and one that had read none is told of no loss
+    assert {:ok, [%{value: "d"}], {0, 4}, []} = BrokerServer.read_consume(second, root, {0, 3}, 10)
+
+    assert {:ok, [%{value: "d"}], {0, 4}, [%{cause: :ttl, offsets: 2}]} =
+             BrokerServer.read_consume(second, root, :start, 10)
+
+    assert {:ok, %{ranges: %{^root => %{ttl_span: {0, 2}}}}} = MetadataServer.query({cluster, node()}, & &1)
   end
 
   test "creating a topic under a long name is answered by the Raft log, whatever this node's cache holds" do
@@ -1301,7 +1345,7 @@ defmodule Malachi.BrokerServerRaTest do
       assert {:ok, 1, _bytes} = ReplicationServer.seal(replica, segment.id, segment.start_offset)
     end
 
-    assert :ok = BrokerServer.apply_heal(broker, [{:seal_segment, segment.id, 1, bytes, 0}])
+    assert :ok = BrokerServer.apply_heal(broker, [Metadata.seal_command(segment, 1, bytes, 0)])
 
     # The head is alive in the metadata but answers no read: only the one-second bound can end its call.
     :ok = :sys.suspend(head_name)
@@ -2161,7 +2205,7 @@ defmodule Malachi.BrokerServerRaTest do
 
     # Put the data plane in exactly that state: fence the store, leave the metadata alone. Then drop
     # this frontend's cache, which is what a restart (or any other node) would face.
-    assert {:ok, 1, sealed_bytes} = ReplicationServer.seal(primary, segment.id, segment.start_offset)
+    assert {:ok, 1, %{logical: sealed_bytes}} = ReplicationServer.seal(primary, segment.id, segment.start_offset)
     reconcile!(broker)
     assert Metadata.get_segment(BrokerServer.metadata(broker), segment.id).state == :active
 
@@ -2188,7 +2232,9 @@ defmodule Malachi.BrokerServerRaTest do
         id: {:heal121, System.unique_integer([:positive])}
       )
 
-    assert [{:seal_segment, segment_id, 1, ^sealed_bytes, _at}] = HealCoordinator.heal_now(coordinator).applied
+    assert [{:seal_segment, segment_id, 1, ^sealed_bytes, _stored, _at, [], :none}] =
+             HealCoordinator.heal_now(coordinator).applied
+
     assert segment_id == segment.id
 
     # Convergence, which is what the issue asks for in place of the three refusals: the parent is

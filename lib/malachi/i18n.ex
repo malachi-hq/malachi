@@ -1716,6 +1716,16 @@ defmodule Malachi.I18n do
           "(range %{range}, source range %{source_range}, origin %{origin}, span %{span}); " <>
           "%{held} more skips of this reader were counted without a line since the last one"
     },
+    ttl_consumer_skipped: %{
+      "pt_BR" =>
+        "⌛ O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets cujas mensagens passaram do " <>
+          "TTL e foram removidas (range %{range}, range de origem %{source_range}, origem %{origin}, extensão " <>
+          "%{span}); %{held} outros pulos deste leitor foram contados sem linha desde a última",
+      "en_US" =>
+        "⌛ Group %{group} on topic %{topic} was moved past %{offsets} offsets whose messages were past their TTL " <>
+          "and were removed (range %{range}, source range %{source_range}, origin %{origin}, span %{span}); " <>
+          "%{held} more skips of this reader were counted without a line since the last one"
+    },
     lost_consumer_skipped: %{
       "pt_BR" =>
         "🩹 O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets declarados perdidos " <>
@@ -1924,8 +1934,8 @@ defmodule Malachi.I18n do
       "en_US" => "No record was written at that position."
     },
     "errors.records.gone" => %{
-      "pt_BR" => "Esse registro não está mais guardado (%{reason}).",
-      "en_US" => "That record is no longer stored (%{reason})."
+      "pt_BR" => "Esse registro não pode mais ser lido (%{reason}).",
+      "en_US" => "That record can no longer be read (%{reason})."
     },
     "errors.records.busy" => %{
       "pt_BR" => "Buscas demais em andamento (%{reason}). Tente de novo em instantes.",

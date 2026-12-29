@@ -81,6 +81,18 @@ defmodule Malachi.Retention.SkipReporterTest do
     assert_receive {:skip_event, %{count: 1, offsets: 2}, %{cause: :lost, span: :upper_bound}}
   end
 
+  test "a skip over messages past their TTL is told as information, not as a warning", %{reporter: reporter} do
+    log =
+      capture_log(fn ->
+        SkipReporter.report(reporter, "orders", "billing", [skip(cause: :ttl)])
+        flush(reporter)
+      end)
+
+    assert log =~ "past their TTL"
+    assert log =~ "[info]"
+    assert_receive {:skip_event, %{count: 1, offsets: 2}, %{cause: :ttl, span: :exact}}
+  end
+
   test "a purge line does not hold back the warning for a retention loss on the same reader",
        %{reporter: reporter} do
     # The two skips one step across the logical start produces, in the same window.

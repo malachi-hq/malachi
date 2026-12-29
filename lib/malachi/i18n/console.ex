@@ -323,6 +323,7 @@ defmodule Malachi.I18n.Console do
     {"records.gap_lost", "declared lost when the segment was sealed",
      "declarados perdidos quando o segmento foi selado"},
     {"records.gap_purged", "removed by a purge", "removidos por um expurgo"},
+    {"records.gap_ttl", "past their time to live", "além do tempo de vida deles"},
     {"records.gap_unknown", "how many is unknown", "quantidade desconhecida"},
     {"records.idle", "Search to see records", "Busque para ver registros"},
     {"records.idle_hint", "Looking at records never moves a consumer group. Each search is written to the audit log.",

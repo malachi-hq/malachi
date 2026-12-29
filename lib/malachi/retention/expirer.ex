@@ -55,13 +55,15 @@ defmodule Malachi.Retention.Expirer do
   ## Options
 
     * `:delete_command` - `(segment_id -> reply)`, how the segment is dropped from the control plane
-      (default `Malachi.BrokerServer.delete_segment/2` against `broker`);
+      (default `Malachi.BrokerServer.delete_segment/3` against `broker`, with `:cause`);
+    * `:cause` - why the segment goes (`t:Malachi.Cluster.Retention.cause/0`, default `:retention`);
     * `:delete_replica` - `(replica, segment_id -> :ok | {:error, term()})`, how one replica's stored
       bytes are removed (default `Malachi.Cluster.ReplicationServer.delete/2`).
   """
   @spec expire(Metadata.segment_meta(), GenServer.server(), keyword()) :: term()
   def expire(segment, broker \\ Malachi.LogBroker, opts \\ []) do
-    delete_command = Keyword.get(opts, :delete_command, &BrokerServer.delete_segment(broker, &1))
+    cause = Keyword.get(opts, :cause, :retention)
+    delete_command = Keyword.get(opts, :delete_command, &BrokerServer.delete_segment(broker, &1, cause))
     delete_replica = Keyword.get(opts, :delete_replica, &ReplicationServer.delete/2)
 
     reply = drop(delete_command, segment)
@@ -71,7 +73,7 @@ defmodule Malachi.Retention.Expirer do
     reply
   end
 
-  # `BrokerServer.delete_segment/2` is a plain `GenServer.call/2`, so a broker that is restarting or
+  # `BrokerServer.delete_segment/3` is a plain `GenServer.call/2`, so a broker that is restarting or
   # wedged exits the caller after the default timeout instead of answering. The caller is the retention
   # coordinator mid-sweep: letting the exit through costs the rest of that sweep, and the answer this
   # module branches on never arrives. Caught here into an answer that reads as "no", which is the side

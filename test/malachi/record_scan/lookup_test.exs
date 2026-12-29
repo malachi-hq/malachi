@@ -98,6 +98,13 @@ defmodule Malachi.RecordScan.LookupTest do
     assert read(fn _ -> [page([item(6)], [skip(0, 5, :purged)])] end, 5) == {:error, :not_found}
   end
 
+  test "a record still stored past its TTL is gone, and one expired further on says nothing of the offset" do
+    expired = fn at -> fn _ -> [{:ok, Map.put(elem(page([]), 1), :expired, at)}] end end
+    assert read(expired.(5), 5) == {:error, {:gone, :ttl}}
+    assert read(expired.(6), 5) == {:error, :not_found}
+    assert read(expired.(nil), 5) == {:error, :not_found}
+  end
+
   test "a reader that dies, does not answer, or names a copy that did not answer is node_unavailable" do
     assert read(fn _ -> :die end, 5) == {:error, :node_unavailable}
     assert read(fn _ -> [] end, 5) == {:error, :node_unavailable}

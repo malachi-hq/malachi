@@ -61,7 +61,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
 
   # An operator's seal of a blocked segment is decided by the log alone: a cache that still holds the segment active
   # would take, from the same command, the seal the log refused.
-  defp cas_refused?({:seal_blocked_segment, _id, _set, _head, _accept, _next, _sizes, _at}, {:error, _reason}), do: true
+  defp cas_refused?(command, {:error, _reason}) when elem(command, 0) == :seal_blocked_segment, do: true
 
   defp cas_refused?(_command, _reply), do: false
 
@@ -119,13 +119,9 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
     do: Metadata.follow_retire(metadata, topic, root_seq)
 
   # Likewise a seal the log accepted for the replica set it holds, which this cache may lag.
-  defp follow(
-         metadata,
-         {:seal_blocked_segment, id, expected, _head, _accept, _next, _sizes, _at} = command,
-         :ok,
-         now_ms
-       ) do
-    {metadata, _reply} = Metadata.apply(metadata, {:set_segment_replicas, id, expected}, now_ms)
+  defp follow(metadata, command, :ok, now_ms) when elem(command, 0) == :seal_blocked_segment do
+    replicas = {:set_segment_replicas, elem(command, 1), elem(command, 2)}
+    {metadata, _reply} = Metadata.apply(metadata, replicas, now_ms)
     elem(Metadata.apply(metadata, command, now_ms), 0)
   end
 
@@ -175,9 +171,7 @@ defmodule Malachi.Cluster.ReplicatedMetadata do
   defp deadline({:set_topic_hold, _topic, _request}), do: @admin_command_deadline_ms
   defp deadline({:retire_topic, _topic, _root_seq}), do: @admin_command_deadline_ms
 
-  defp deadline({:seal_blocked_segment, _id, _set, _head, _accept, _next, _sizes, _at}),
-    do: @admin_command_deadline_ms
-
+  defp deadline(command) when elem(command, 0) == :seal_blocked_segment, do: @admin_command_deadline_ms
   defp deadline({:open_group, _group, _topic}), do: @group_command_deadline_ms
   defp deadline({:commit_offset, _group, _topic, _offsets, _generation}), do: @group_command_deadline_ms
   defp deadline(_data_path), do: nil

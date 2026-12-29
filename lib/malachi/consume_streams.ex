@@ -21,6 +21,9 @@ defmodule Malachi.ConsumeStreams do
   the byte limit is a soft one; both are capped by the server. One page is read per message, so each goes
   out before the next is read.
 
+  A message whose TTL has passed is not pushed (`Malachi.Log.Expiry`). A page that found only such messages goes out
+  empty, with the position past them, so that the consumer can acknowledge it.
+
   The window is credit in records: the stream holds at most `window` records pushed and not yet acked.
   A `consume_ack` names the position the consumer read up to, which frees every page whose last record ends
   at or before it (the position after that record, or the page's end, which can lie further on), and may
@@ -275,9 +278,10 @@ defmodule Malachi.ConsumeStreams do
   end
 
   defp read_page_untraced(view, {topic, _seq} = range_id, position, max, max_bytes, reporter) do
-    with {:ok, positioned, next, skips} <- read_positioned(view, range_id, position, max),
-         {:ok, kept, next, skips} <- within_bytes(view, range_id, position, {positioned, next, skips}, max_bytes) do
+    with {:ok, read} <- Broker.read_consume_page(view, range_id, position, max, &ReplicationServer.read/4) do
+      %{records: kept, next: next, skips: skips} = read = within_bytes(view, range_id, read, max_bytes)
       SkipReporter.report(reporter, topic, nil, skips)
+      Telemetry.ttl_filtered(topic, read.dropped |> Enum.map(&elem(&1, 1)) |> Enum.sum())
       entries = Enum.map(kept, fn {record_position, record} -> {record_position, record, false} end)
       {expired, exact?} = expired(skips)
 
@@ -289,6 +293,9 @@ defmodule Malachi.ConsumeStreams do
         expired_exact: exact?,
         # whether the read moved the reader past any data (expired, removed or purged)
         skipped: skips != [],
+        # whether the reader has moved past records it is not given, and whether the view may still hold others
+        moved: skips != [] or read.dropped != [],
+        more?: read.more?,
         batch: Batch.encode(entries, :none, :positioned),
         records_end: records_end(kept)
       }
@@ -297,24 +304,18 @@ defmodule Malachi.ConsumeStreams do
     end
   end
 
-  defp read_positioned(view, range_id, position, max),
-    do: Broker.read_consume_positioned(view, range_id, position, max, &ReplicationServer.read/4)
-
-  # The records of a page up to `max_bytes` encoded, and always the first one. A page cut short is read
-  # again for just the records it keeps, so it ends right after its last record and reports only the data
-  # it moved past on the way to them: the rest is the next page's to report.
-  defp within_bytes(view, range_id, position, {positioned, next, skips}, max_bytes) do
+  # The page up to `max_bytes` encoded, and always its first record. One cut short ends right after its last record and
+  # reports only what it moved past on the way there: the rest is the next page's to report.
+  defp within_bytes(view, range_id, %{records: records} = page, max_bytes) do
     kept =
-      positioned
+      records
       |> Enum.reduce_while({0, 0}, fn {_position, record}, {count, bytes} ->
         bytes = bytes + Record.encoded_size(record)
         if count == 0 or bytes <= max_bytes, do: {:cont, {count + 1, bytes}}, else: {:halt, {count, bytes}}
       end)
       |> elem(0)
 
-    if kept == length(positioned),
-      do: {:ok, positioned, next, skips},
-      else: read_positioned(view, range_id, position, kept)
+    if kept == length(records), do: page, else: Broker.cut_consume_page(view, range_id, page, kept)
   end
 
   # The records before a page that can no longer be read, and whether that count is exact: those retention
@@ -354,13 +355,12 @@ defmodule Malachi.ConsumeStreams do
   defp read_once(state, stream, budget) do
     case read_page(stream.view, stream.range_id, stream.position, budget, stream.max_bytes, stream.reporter) do
       {:ok, page, 0} ->
-        # caught up on this view; a page with no records still goes out when it moved the reader past data:
-        # expired data, so the consumer learns what it lost, or a purged stretch (#198), which `expired`
+        # A page with no records still goes out when it moved the reader past data: expired data, so the consumer
+        # learns what it lost, or a purged stretch (#198) or messages past their TTL, which `expired`
         # leaves out, so the consumer learns its new position and backlog instead of holding the old ones
         # until new records arrive. Moving on from a drained ancestor skips nothing and sends nothing.
-        BrokerServer.arm_consume(stream.broker, stream.token, view_end(stream))
-        frames = if page.expired > 0 or page.skipped, do: [records_frame(stream, page)], else: []
-        {put(state, %{stream | position: page.next, view: nil}), frames}
+        frames = if page.moved, do: [records_frame(stream, page)], else: []
+        {put(state, after_empty(%{stream | position: page.next}, page)), frames}
 
       {:ok, page, count} ->
         send(self(), {:consume_continue, stream.id})
@@ -379,6 +379,18 @@ defmodule Malachi.ConsumeStreams do
         Process.send_after(self(), {:consume_retry, stream.id}, @retry_ms)
         {put(state, %{stream | view: nil}), []}
     end
+  end
+
+  # A page that stopped inside a long stretch of expired messages goes on from there: no produce would wake a stream
+  # whose view already holds the records past them. Otherwise the stream has caught up on its view.
+  defp after_empty(stream, %{more?: true}) do
+    send(self(), {:consume_continue, stream.id})
+    stream
+  end
+
+  defp after_empty(stream, _page) do
+    BrokerServer.arm_consume(stream.broker, stream.token, view_end(stream))
+    %{stream | view: nil}
   end
 
   defp refuse(state, stream, {:error, reason}) do

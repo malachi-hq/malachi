@@ -48,8 +48,8 @@ defmodule Malachi.DashboardRetentionMetricsTest do
     }
 
     Telemetry.retention_skip(topic, "billing", skip)
-    Telemetry.retention_expire(topic, "segment-0", 4096, :ok)
-    Telemetry.retention_expire(topic, "segment-1", 10, :migrating)
+    Telemetry.retention_expire(topic, "segment-0", 4096, :ok, :retention)
+    Telemetry.retention_expire(topic, "segment-1", 10, :migrating, :retention)
     Telemetry.retention_sweep(1_200, 1, 1)
 
     now = scrape(token)

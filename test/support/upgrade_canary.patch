@@ -23,7 +23,7 @@ index 6077a7f..974e68f 100644
  
 +  @doc """
 +  UPGRADE CANARY (test/support/upgrade_canary.patch): writes `note` into `topic`'s metadata through the
-+  control plane, a command introduced at machine version 20.
++  control plane, a command introduced at machine version 22.
 +  """
 +  @spec canary_note(t(), Metadata.topic_name(), term()) :: {t(), term()}
 +  def canary_note(%__MODULE__{} = broker, topic, note), do: apply_metadata(broker, {:canary_note, topic, note})
@@ -68,14 +68,14 @@ index c285fab..6538545 100644
 --- a/lib/malachi/cluster/machine_version.ex
 +++ b/lib/malachi/cluster/machine_version.ex
 @@ -146,7 +146,10 @@ defmodule Malachi.Cluster.MachineVersion do
-   # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
-   # 20 introduces the delete of the topic an operator saw in `Malachi.Metadata`: `{:retire_topic, topic, root_seq}`,
-   # refused when the topic of that name has another root range.
--  @code_version 20
+   # `Malachi.Metadata` `{:seal_segment, id, length, byte_size, stored_bytes, at, lost, expiry}`,
+   # `{:seal_blocked_segment, id, expected_set, head, accept_offset, next_offset, sizes, at, expiry}`,
+   # `{:delete_segment, id, :ttl}` and the topic export format that carries what they record.
+-  @code_version 21
 +  # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
-+  # scripts/docker-upgrade-chaos.sh, never into a release. Version 21 introduces
++  # scripts/docker-upgrade-chaos.sh, never into a release. Version 22 introduces
 +  # `{:canary_note, topic, note}` in `Malachi.Metadata`.
-+  @code_version 21
++  @code_version 22
  
    # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
    # A new version is added with the release it is planned for.
@@ -133,7 +133,7 @@ index d3c1c68..aa31156 100644
 +      {:reclaim_arc, 2} => 13,
 +      # UPGRADE CANARY (test/support/upgrade_canary.patch): built only into the drill image of
 +      # scripts/docker-upgrade-chaos.sh, never into a release.
-+      {:canary_note, 3} => 21
++      {:canary_note, 3} => 22
      }
    end
  

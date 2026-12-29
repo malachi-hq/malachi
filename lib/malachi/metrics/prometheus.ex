@@ -274,6 +274,8 @@ defmodule Malachi.Metrics.Prometheus do
     %{
       skips: [],
       expired: [],
+      ttl_reclaimed: [],
+      ttl_filtered: [],
       orphans_left: [],
       orphans_removed: 0,
       unresolved_policies: [],
@@ -344,7 +346,7 @@ defmodule Malachi.Metrics.Prometheus do
         :counter,
         "Times a consumer was moved past data no longer served, counted once per distinct skip; " <>
           "cause=expired is data retention or an operator removed, cause=purged a stretch below the range's " <>
-          "logical start (an operator's purge), cause=lost a stretch a seal declared lost; origin=cursor is a reader that fell behind, origin=start one " <>
+          "logical start (an operator's purge), cause=lost a stretch a seal declared lost, cause=ttl messages removed after their TTL; origin=cursor is a reader that fell behind, origin=start one " <>
           "that had no position; " <>
           "reader=group names the group, reader=none is a fetch outside a group and reader=other a group " <>
           "folded by the label cap (both with an empty group)",
@@ -361,7 +363,7 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_retention_segments_expired_total",
         :counter,
-        "Sealed segments the retention sweep expired, per topic",
+        "Sealed segments the retention sweep expired, per topic, those that went for their messages' TTL apart",
         Enum.map(retention.expired, &{[topic: &1.topic], &1.segments})
       ),
       metric(
@@ -369,6 +371,25 @@ defmodule Malachi.Metrics.Prometheus do
         :counter,
         "Bytes the retention sweep expired, per topic",
         Enum.map(retention.expired, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_ttl_segments_reclaimed_total",
+        :counter,
+        "Sealed segments the retention sweep removed because every message in them was past its TTL, per topic",
+        Enum.map(retention.ttl_reclaimed, &{[topic: &1.topic], &1.segments})
+      ),
+      metric(
+        "malachi_ttl_bytes_reclaimed_total",
+        :counter,
+        "Bytes of those segments, per topic",
+        Enum.map(retention.ttl_reclaimed, &{[topic: &1.topic], &1.bytes})
+      ),
+      metric(
+        "malachi_ttl_offsets_filtered_total",
+        :counter,
+        "Offsets consumer reads passed because their messages were past their TTL and still stored, per topic; " <>
+          "counted again each time they are read, and an upper bound where a range reads the history of the one it split from",
+        Enum.map(retention.ttl_filtered, &{[topic: &1.topic], &1.offsets})
       ),
       metric(
         "malachi_retention_orphan_directories_left_total",

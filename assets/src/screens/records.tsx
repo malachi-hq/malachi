@@ -385,6 +385,7 @@ function Seam({ row }: { row: Exclude<ScanRow, { kind: "record" }> }) {
     expired: t("records.gap_expired"),
     purged: t("records.gap_purged"),
     lost: t("records.gap_lost"),
+    ttl: t("records.gap_ttl"),
   }[reason];
   return (
     <span className="flex flex-wrap items-center gap-x-3">

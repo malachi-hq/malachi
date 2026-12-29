@@ -80,11 +80,13 @@ second by default. A consume stream already holding a read view serves at most t
 
 A reader moved past purged data reports it as a skip with cause `purged`, logged apart from the skips
 retention causes. The cause is decided by position: everything below the logical start is `purged`, even
-where retention had already deleted it, since the purge removed it from every reader anyway; anything a
-reader loses at or above the start is `expired`. So a consumer that lost data to retention above the start
-can still be told from one an operator purged. The retention skip metrics carry the cause as a label
-(`cause="purged"` or `cause="expired"`), and the `expired` count a consume stream carries on the wire
-leaves purged stretches out, so a client alerting on it does not page on a purge.
+where retention had already deleted it, since the purge removed it from every reader anyway. At or above
+the start the cause is `ttl` where every message had passed its [TTL](per-topic-retention.md#message-ttl)
+before its segment went, `lost` where a seal declared the data lost, and `expired` for what retention deleted.
+So a consumer that lost data to retention above the start can still be told from one an operator purged. The
+retention skip metrics carry the cause as a label ([Operations](operations.md#retention-metrics)), and the
+`expired` count a consume stream carries on the wire leaves purged stretches out, so a client alerting on it
+does not page on a purge.
 
 ## Refusals
 

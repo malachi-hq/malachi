@@ -39,6 +39,8 @@ defmodule Malachi.Log.Record do
 
   import Bitwise
 
+  alias Malachi.Log.Expiry
+
   @magic 0x4D51
   @frame_header_size 10
   # Fixed payload fields: offset(8) + timestamp(8) + flags(1) + key_length(4) + value_length(4)
@@ -152,23 +154,26 @@ defmodule Malachi.Log.Record do
   @doc """
   Checks the frame at the front of `binary` like `check_one/1` and answers what a scan needs to know about
   it without building the record: its offset, that it holds one record, what it weighs (the frame size,
-  which is the logical size of a record), and its CRC with the payload length it covers, which chain into a
-  segment's logical hash (`:erlang.crc32_combine/3`). The same shape `Malachi.Log.BatchFrame` frames are
-  summarized to, so a scan walks either format the same way.
+  which is the logical size of a record), its CRC with the payload length it covers, which chain into a
+  segment's logical hash (`:erlang.crc32_combine/3`), and what it says about expiry
+  (`t:Malachi.Log.Expiry.tally/0`). The same shape `Malachi.Log.BatchFrame` frames are
+  summarized to, so a scan walks either format the same way. `expiry` says whether to look at the headers, as
+  `t:Malachi.Log.Frames.expiry_scan/0` does.
   """
-  @spec summarize_one(binary()) ::
+  @spec summarize_one(binary(), Malachi.Log.Frames.expiry_scan()) ::
           {:ok,
            %{
              base_offset: non_neg_integer(),
              count: 1,
              logical_bytes: pos_integer(),
              crc: non_neg_integer(),
-             crc_size: non_neg_integer()
+             crc_size: non_neg_integer(),
+             expiry: Expiry.tally()
            }, pos_integer(), binary()}
           | :incomplete
           | :blank
           | {:error, atom()}
-  def summarize_one(binary) do
+  def summarize_one(binary, expiry \\ :read) do
     case split_frame(binary) do
       {:ok, <<offset::64, _rest::binary>> = payload, checksum, frame_size, rest} ->
         summary = %{
@@ -176,7 +181,8 @@ defmodule Malachi.Log.Record do
           count: 1,
           logical_bytes: frame_size,
           crc: checksum,
-          crc_size: byte_size(payload)
+          crc_size: byte_size(payload),
+          expiry: scan_expiry(expiry, payload)
         }
 
         {:ok, summary, frame_size, rest}
@@ -185,6 +191,25 @@ defmodule Malachi.Log.Record do
         incomplete_or_error
     end
   end
+
+  defp scan_expiry(:read, payload), do: payload_expiry(payload)
+  defp scan_expiry(:unstamped, _payload), do: Expiry.empty()
+  defp scan_expiry(:skip, _payload), do: :unknown
+
+  # Read off the lengths, without building the record: most records have no header, and one that has is walked
+  # only when the stamp's name is in there. A payload that passed its CRC and does not read is not vouched for.
+  defp payload_expiry(
+         <<_offset::64, _timestamp::64, _flags::8, key_length::32, _key::binary-size(key_length), value_length::32,
+           _value::binary-size(value_length), count::32, headers::binary>>
+       ) do
+    if count > 0 and Expiry.maybe_stamped?(headers),
+      do: headers |> decode_headers(count, []) |> Expiry.expires_at() |> Expiry.tally(),
+      else: Expiry.empty()
+  rescue
+    _malformed in FunctionClauseError -> :unknown
+  end
+
+  defp payload_expiry(_malformed), do: :unknown
 
   @doc """
   How many bytes the frame starting at `bytes` claims, from its header alone, or `0` when `bytes` does not

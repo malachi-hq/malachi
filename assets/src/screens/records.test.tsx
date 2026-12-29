@@ -95,8 +95,9 @@ describe("Records", () => {
       { event: "gap", id: "a.2", data: gap },
       { event: "gap", id: "a.3", data: { ...gap, from: "g3", dropped: null, reason: "purged" } },
       { event: "gap", id: "a.4", data: { ...gap, from: "g4", exact: false, reason: "lost" } },
-      { event: "gap", id: "a.5", data: { ...gap, from: "g5", reason: "other" } },
-      { event: "seam", id: "a.6", data: { range: 0, opened: [1, 2] } },
+      { event: "gap", id: "a.5", data: { ...gap, from: "g5", reason: "ttl" } },
+      { event: "gap", id: "a.6", data: { ...gap, from: "g6", reason: "other" } },
+      { event: "seam", id: "a.7", data: { range: 0, opened: [1, 2] } },
       data(
         record("c3", {
           range: 2,
@@ -116,6 +117,7 @@ describe("Records", () => {
       expect.stringMatching(/range 0.*removed by retention.*40 records/),
       expect.stringMatching(/removed by a purge.*unknown/),
       expect.stringMatching(/declared lost.*at most 40/),
+      expect.stringMatching(/past their time to live.*40 records/),
       expect.stringContaining("other"),
       "Range 0 ends here and goes on in 1, 2",
       expect.stringMatching(/empty.*empty/),
@@ -246,7 +248,7 @@ describe("the page of one record", () => {
   test("a record that is gone says why", async () => {
     server.use(refuses("/api/v1/topics/{topic}/records/{cursor}", "errors.records.gone", 410, { reason: "expired" }));
     open("/records/orders/AAAA");
-    expect(await screen.findByText("That record is no longer stored (expired).")).toBeInTheDocument();
+    expect(await screen.findByText("That record can no longer be read (expired).")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Download the value" })).not.toBeInTheDocument();
   });
 });

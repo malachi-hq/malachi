@@ -60,8 +60,11 @@ defmodule Malachi.Cluster.MachineVersion do
   names the primary's process (`:register_segment` with an `:opened_by`), and version 19 is where
   `Malachi.Cluster.ClusterFlags` introduced the pause of a flag (`{:pause_flag, flag, expected}`) and the
   compare-and-set form of its enable command, and version 20 is where `Malachi.Metadata` introduced the delete
-  that names the topic's root range (`{:retire_topic, topic, root_seq}`), so each time the others moved with
-  nothing but that no-op.
+  that names the topic's root range (`{:retire_topic, topic, root_seq}`), and version 21 is where
+  `Malachi.Cluster.Policy` introduced the `default_ttl_ms` field and `Malachi.Metadata` the seals that record
+  when a segment's messages expire (`{:seal_segment, id, length, logical, stored, at, lost, expiry}` and
+  `:seal_blocked_segment` with an expiry) and the delete of a segment whose messages all have
+  (`{:delete_segment, id, :ttl}`), so each time the others moved with nothing but that no-op.
 
   ## State that a command fills from the log entry
 
@@ -150,7 +153,11 @@ defmodule Malachi.Cluster.MachineVersion do
   # and `{:enable_flag, flag, expected}`, the compare-and-set form that switches a flag on or resumes it.
   # 20 introduces the delete of the topic an operator saw in `Malachi.Metadata`: `{:retire_topic, topic, root_seq}`,
   # refused when the topic of that name has another root range.
-  @code_version 20
+  # 21 introduces the per-message TTL: the `default_ttl_ms` policy field in `Malachi.Cluster.Policy`, and in
+  # `Malachi.Metadata` `{:seal_segment, id, length, byte_size, stored_bytes, at, lost, expiry}`,
+  # `{:seal_blocked_segment, id, expected_set, head, accept_offset, next_offset, sizes, at, expiry}`,
+  # `{:delete_segment, id, :ttl}` and the topic export format that carries what they record.
+  @code_version 21
 
   # The first release that supports each version, which is the oldest one a cluster finalized on it can go back to.
   # A new version is added with the release it is planned for.
@@ -174,7 +181,8 @@ defmodule Malachi.Cluster.MachineVersion do
     17 => "0.30.0",
     18 => "0.30.0",
     19 => "0.30.0",
-    20 => "0.30.0"
+    20 => "0.30.0",
+    21 => "0.30.0"
   }
 
   @typedoc "A command's shape: its leading atom and the size of the tuple that carries it."

@@ -8,10 +8,14 @@ defmodule CliJsTest do
   # split its ranges.
   use ExUnit.Case, async: false
 
+  alias Malachi.BatchCodec
   alias Malachi.BrokerServer
   alias Malachi.Consumer.Assignment
   alias Malachi.DataPlaneRouter
+  alias Malachi.Log.Record
+  alias Malachi.Metadata
   alias Malachi.TCPAcceptorPool
+  alias Malachi.Test.PollingHelper
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
@@ -132,6 +136,75 @@ defmodule CliJsTest do
     assert {out, 0} = interrupt(sub)
     assert out =~ "Stopped. received=25"
     assert Enum.sort(ids(out)) == Enum.to_list(1..25)
+  end
+
+  # More messages past their TTL than one page walks over, then ten that are still good.
+  defp expired_then_live(ctx) do
+    {_, 0} = run(ctx, "producer.js", [ctx.topic, "3", "--create", "--ttl", "1"])
+    gone = List.duplicate(Record.new("gone", key: "k", headers: [{"malachi-ttl-ms", "1"}]), 1_000)
+    for _ <- 1..11, do: {:ok, _} = BrokerServer.produce(DataPlaneRouter.shard_for(ctx.topic), ctx.topic, gone)
+    Process.sleep(10)
+    {_, 0} = run(ctx, "producer.js", [ctx.topic, "10", "--ttl", "600000"])
+  end
+
+  test "messages past their TTL are passed, and the reader goes on to the ones after them", ctx do
+    expired_then_live(ctx)
+
+    assert {out, 0} = run(ctx, "consumer.js", [ctx.topic, "--max", "1"])
+    assert out =~ "Done. consumed=10"
+    assert Enum.sort(ids(out)) == Enum.to_list(1..10)
+    refute out =~ "gone"
+
+    sub = ctx |> start("subscriber.js", [ctx.topic, "--group", "s", "--max", "1"]) |> until_output(~r/\[10\]/)
+    assert {out, 0} = interrupt(sub)
+    assert Enum.sort(ids(out)) == Enum.to_list(1..10)
+    assert {out, 0} = run(ctx, "consumer.js", [ctx.topic, "--group", "s"])
+    assert out =~ "Done. consumed=0"
+  end
+
+  test "a message as large as an append may be is read with the expiry the broker added to it", ctx do
+    {_, 0} = run(ctx, "producer.js", [ctx.topic, "0", "--create"])
+    headers = [{"malachi-ttl-ms", "600000"}]
+    around = BatchCodec.build([{Record.new("", key: "k", headers: headers), false}], :none).inflated_size
+    record = Record.new(String.duplicate("v", 16_777_216 - around - 3) <> "END", key: "k", headers: headers)
+    assert BatchCodec.build([{record, false}], :none).inflated_size == 16_777_216
+    {:ok, _} = BrokerServer.produce(DataPlaneRouter.shard_for(ctx.topic), ctx.topic, [record])
+
+    # by the end of the output, so that a failure does not print the whole message
+    {out, status} = run(ctx, "consumer.js", [ctx.topic])
+    assert {String.slice(out, -40, 40) =~ "Done. consumed=1", status} == {true, 0}
+
+    sub = ctx |> start("subscriber.js", [ctx.topic]) |> until_output(~r/END/)
+    {out, status} = interrupt(sub)
+    assert {String.slice(out, -40, 40) =~ "Stopped. received=1", status} == {true, 0}
+  end
+
+  test "a group commits the position past messages that all expired", ctx do
+    {_, 0} = run(ctx, "producer.js", [ctx.topic, "5", "--create", "--ttl", "1"])
+    Process.sleep(10)
+    assert {out, 0} = run(ctx, "consumer.js", [ctx.topic, "--group", "g"])
+    assert out =~ "Done. consumed=0"
+
+    metadata = BrokerServer.metadata(DataPlaneRouter.shard_for(ctx.topic))
+    assert Metadata.last_positions(metadata, "g", ctx.topic) == %{{ctx.topic, 0} => {0, 5}}
+  end
+
+  test "a subscriber in a group commits the position past messages that all expired", ctx do
+    {_, 0} = run(ctx, "producer.js", [ctx.topic, "5", "--create", "--ttl", "1"])
+    Process.sleep(10)
+    # it prints nothing for them, so the group's position is what tells it went past
+    sub = ctx |> start("subscriber.js", [ctx.topic, "--group", "s"]) |> until_output(~r/streaming/)
+
+    PollingHelper.wait_until!(
+      fn ->
+        metadata = BrokerServer.metadata(DataPlaneRouter.shard_for(ctx.topic))
+        Metadata.last_positions(metadata, "s", ctx.topic) == %{{ctx.topic, 0} => {0, 5}}
+      end,
+      timeout: 15_000
+    )
+
+    assert {out, 0} = interrupt(sub)
+    assert out =~ "Stopped. received=0"
   end
 
   test "a group member commits as it reads: the next member of the group resumes past it", ctx do

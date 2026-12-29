@@ -4,6 +4,7 @@ defmodule Malachi.Log.FrameRunTest do
   use ExUnitProperties
 
   alias Malachi.BatchCodec
+  alias Malachi.Log.Expiry
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Record
@@ -77,6 +78,31 @@ defmodule Malachi.Log.FrameRunTest do
         assert run.bytes == bytes(framed)
         assert FrameRun.check(run) == {:ok, framed}
       end
+    end
+
+    test "says so when no record is stamped, and only then" do
+      stamped = Record.new("v", timestamp: 1, headers: [{Expiry.stamp_header(), "900"}])
+
+      for format <- [:record, :batch] do
+        assert %{stamped: 0} = FrameRun.new(format, FrameRun.build(format, [rec("a")], 0))
+
+        framed = FrameRun.build(format, [rec("a"), stamped], 0)
+        run = FrameRun.new(format, framed)
+        refute Map.has_key?(run, :stamped)
+        assert FrameRun.check(run) == {:ok, framed}
+        assert framed |> Enum.map(&elem(&1, 3).expiry) |> Enum.reduce(&Expiry.merge/2) == {1, 900}
+      end
+    end
+
+    test "a receiver looks for itself unless it was told there is no stamp" do
+      stamped = Record.new("v", timestamp: 1, headers: [{Expiry.stamp_header(), "900"}])
+      run = FrameRun.new(:batch, FrameRun.build(:batch, [stamped], 0))
+
+      for claim <- [%{}, %{stamped: 1}, %{stamped: nil}] do
+        assert {:ok, [{0, _, _, %{expiry: {1, 900}}}]} = FrameRun.check(Map.merge(run, claim))
+      end
+
+      assert {:ok, [{0, _, _, %{expiry: {0, nil}}}]} = FrameRun.check(Map.put(run, :stamped, 0))
     end
 
     test "every claim that does not hold is refused" do

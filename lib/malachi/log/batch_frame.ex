@@ -55,6 +55,7 @@ defmodule Malachi.Log.BatchFrame do
 
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
 
   @magic 0x4D42
@@ -259,6 +260,20 @@ defmodule Malachi.Log.BatchFrame do
   @spec records(header(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error() | :bad_entries}
   def records(header, max_inflated \\ @max_stored_inflated) do
     with {:ok, entries} <- entries(header, max_inflated), do: {:ok, Enum.map(entries, &elem(&1, 0))}
+  end
+
+  @doc """
+  What the records of a checked frame say about expiry (`Malachi.BatchCodec.stored_expiry/5`). A payload that does
+  not read is `:unknown`: its CRC passed, so this is for the readers of its records to report.
+  """
+  @spec expiry(header()) :: Expiry.tally()
+  def expiry(header) do
+    code = BatchCodec.codec_code(header.codec)
+
+    case BatchCodec.stored_expiry(code, header.count, header.inflated_size, header.payload, @max_stored_inflated) do
+      {:ok, tally} -> tally
+      {:error, _reason} -> :unknown
+    end
   end
 
   @doc "The end offset (exclusive) of a checked frame."

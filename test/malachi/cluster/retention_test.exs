@@ -72,6 +72,91 @@ defmodule Malachi.Cluster.RetentionTest do
     assert result == ["s0", "s1"]
   end
 
+  describe "past the messages' TTL" do
+    # Consecutive sealed segments `{id, expiry}` of ten offsets and 100 bytes, sealed at 0, then an active one unless
+    # `:idle`.
+    defp stamped(specs, tail \\ :active) do
+      base = elem(Metadata.apply(Metadata.new(), {:create_topic, "t", 4}), 0)
+
+      metadata =
+        for {{id, expiry}, i} <- Enum.with_index(specs), reduce: base do
+          metadata ->
+            {metadata, :ok} = Metadata.apply(metadata, {:register_segment, @range, id, [:b1], i * 10})
+            {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, id, 10, 100, 100, 0, [], expiry})
+            metadata
+        end
+
+      if tail == :idle do
+        metadata
+      else
+        open = {:register_segment, @range, "head", [:b1], length(specs) * 10}
+        elem(Metadata.apply(metadata, open), 0)
+      end
+    end
+
+    test "a segment goes a minute after its last message expired, whatever the bounds" do
+      metadata = stamped([{"a", {:all, 1_000}}, {"b", {:all, 2_000}}, {"c", :some}, {"d", :none}])
+      keep = %{max_age_ms: 10_000_000, max_bytes: 10_000}
+      assert expired(metadata, 60_999, keep) == []
+      assert expired(metadata, 61_000, keep) == ["a"]
+      assert expired(metadata, 62_000, %{}) == ["a", "b"]
+      assert Enum.sort(Retention.plan(metadata, 9_000_000, %{}).ttl) == ["a", "b"]
+    end
+
+    test "says which rule took a segment: the TTL when both would" do
+      metadata = stamped([{"a", {:all, 1_000}}, {"b", :none}])
+      plan = Retention.plan(metadata, 100_000, %{max_age_ms: 5})
+      assert %{ttl: ["a"]} = plan
+      assert Enum.sort(plan.expired) == ["a", "b"]
+    end
+
+    test "the segment an active range ends with stays, and the other rules can still take it" do
+      idle = stamped([{"a", {:all, 1_000}}, {"b", {:all, 1_000}}], :idle)
+      assert expired(idle, 100_000, %{}) == ["a"]
+      assert %{ttl: ["a"], expired: ["a", "b"]} = Retention.plan(idle, 100_000, %{max_age_ms: 5})
+
+      {split, {:ok, _left, _right}} = Metadata.apply(idle, {:split_range, @range})
+      assert expired(split, 100_000, %{}) == ["a", "b"]
+    end
+
+    test "is taken before the size bound, so expired messages push no live one out" do
+      metadata = stamped([{"live", :none}, {"gone", {:all, 1_000}}, {"new", :none}])
+      assert expired(metadata, 100_000, %{max_bytes: 200}) == ["gone"]
+      assert expired(metadata, 100_000, %{max_bytes: 100}) == ["gone", "live"]
+    end
+
+    test "does not count toward the records the count bound keeps" do
+      metadata = stamped([{"live", :none}, {"gone", {:all, 1_000}}, {"new", :none}])
+      {metadata, :ok} = Metadata.apply(metadata, {:bind_topic_policy, "t", "p"})
+      policies = &%{"p" => %{retention: %{max_records: &1}}}
+      assert expired(metadata, 100_000, %{}, policies.(20)) == ["gone"]
+      assert expired(metadata, 100_000, %{}, policies.(10)) == ["gone", "live"]
+    end
+
+    test "no group holds it back, and a legal hold does" do
+      metadata = stamped([{"a", {:all, 1_000}}, {"b", :none}])
+      {metadata, :ok} = Metadata.apply(metadata, {:bind_topic_policy, "t", "p"})
+      {metadata, {:ok, _epoch}} = Metadata.apply(metadata, {:open_group, "g", "t"}, 90_000)
+      retention = %{max_age_ms: 0, max_pin_age_ms: 1_000_000, max_pin_bytes: 1_000_000}
+      policies = %{"p" => %{consumer_groups: ["g"], retention: retention}}
+
+      plan = Retention.plan(metadata, 100_000, %{}, policies)
+      assert %{expired: ["a"], ttl: ["a"], pinned: %{{"g", "t"} => %{segments: 1}}} = plan
+      assert Retention.fates(metadata, "t", 100_000, %{}, policies, nil) == %{"a" => :expires, "b" => :pinned}
+
+      {held, :ok} = Metadata.apply(metadata, {:set_topic_hold, "t", %{reason: "case", actor: "ana"}}, 1)
+      plan = Retention.plan(held, 100_000, %{}, policies)
+      assert %{expired: [], ttl: [], held: %{"t" => %{segments: 2, bytes: 200}}} = plan
+      assert Retention.fates(held, "t", 100_000, %{}, policies, nil) == %{"a" => :held, "b" => :held}
+      assert %{held: %{"t" => %{segments: 1}}} = Retention.plan(held, 100_000, %{})
+    end
+
+    test "a refusal of the last segment has a label of its own" do
+      assert Retention.reply_label({:error, :last_segment}) == :last_segment
+      refute Retention.delete_replicas?({:error, :last_segment})
+    end
+  end
+
   describe "below the logical start (the manual purge, #198)" do
     defp purged(metadata, start) do
       {metadata, {:ok, _moves}} = Metadata.apply(metadata, {:set_range_starts, "t", %{@range => start}})
@@ -495,7 +580,14 @@ defmodule Malachi.Cluster.RetentionTest do
       metadata = [{"s0", 10}, {"s1", 10}] |> counted() |> held()
 
       assert Retention.plan(metadata, 10_000, %{}, count_policy(10)) ==
-               %{expired: [], held: %{"t" => %{segments: 1, bytes: 100}}, pinned: %{}, overridden: %{}, lags: %{}}
+               %{
+                 expired: [],
+                 ttl: [],
+                 held: %{"t" => %{segments: 1, bytes: 100}},
+                 pinned: %{},
+                 overridden: %{},
+                 lags: %{}
+               }
     end
 
     test "a retired range expires whole once every live range descending from it holds the bound" do
@@ -613,7 +705,14 @@ defmodule Malachi.Cluster.RetentionTest do
       metadata = metadata |> seal_in(left, [{"l0", 20}]) |> seal_in(right, [{"r0", 20}]) |> held()
 
       assert Retention.plan(metadata, 10_000, %{}, count_policy(15)) ==
-               %{expired: [], held: %{"t" => %{segments: 1, bytes: 100}}, pinned: %{}, overridden: %{}, lags: %{}}
+               %{
+                 expired: [],
+                 ttl: [],
+                 held: %{"t" => %{segments: 1, bytes: 100}},
+                 pinned: %{},
+                 overridden: %{},
+                 lags: %{}
+               }
     end
 
     test "a segment of a range the metadata does not hold is judged as a range with no history" do
@@ -935,6 +1034,7 @@ defmodule Malachi.Cluster.RetentionTest do
 
       assert Retention.plan(metadata, 10_000, %{max_age_ms: 5_000}) == %{
                expired: [],
+               ttl: [],
                held: %{},
                pinned: %{},
                overridden: %{},

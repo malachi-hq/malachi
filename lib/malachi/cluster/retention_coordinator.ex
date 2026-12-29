@@ -5,8 +5,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   in-process and wired to the real broker/replication later without change:
 
     * `:metadata_source` - `(-> Malachi.Metadata.t())`, the current control-plane metadata;
-    * `:expire_segment` - `(Malachi.Metadata.segment_meta() -> :ok | {:error, term()})`, removes one
-      expired segment from the control plane **and** deletes its stored data on the replicas, and
+    * `:expire_segment` - `(Malachi.Metadata.segment_meta(), Malachi.Cluster.Retention.cause() ->
+      :ok | {:error, term()})`, removes one expired segment from the control plane **and** deletes its stored data on the replicas, and
       answers what the control plane answered (labeled by `Malachi.Cluster.Retention.reply_label/1`);
     * `:policy` - a `Malachi.Cluster.Retention.policy()` (`:max_age_ms` / `:max_bytes`; `nil` = off); a
       record count comes only from a topic's policy, never from here;
@@ -31,7 +31,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
       skips the sweep.
 
   Each sweep asks `Retention.plan/5` which sealed segments to drop, resolves each to its metadata
-  (for its replica set), and calls `expire_segment` on it; then it asks `SegmentRoll.due/5` which
+  (for its replica set), and calls `expire_segment` on it. When that fails for a segment whose messages all have a
+  TTL, the rest of its range waits for the next sweep. Then it asks `SegmentRoll.due/5` which
   active segments are old enough to roll, from the same metadata and policies, and hands them to
   `roll_segments`. `run_now/1` runs one sweep synchronously,
   ignoring `:leader?` (it is a manual trigger).
@@ -76,7 +77,7 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     GenServer.start_link(__MODULE__, opts, gen_server_opts)
   end
 
-  @doc "Runs one retention sweep synchronously; returns the list of expired segment ids."
+  @doc "Runs one retention sweep synchronously; returns the ids of the segments it tried to expire."
   @spec run_now(GenServer.server()) :: [Metadata.segment_id()]
   def run_now(server), do: GenServer.call(server, :run_now)
 
@@ -172,7 +173,11 @@ defmodule Malachi.Cluster.RetentionCoordinator do
 
     for topic <- Retention.unresolved_policies(metadata, policies), do: Telemetry.retention_unresolved_policy(topic)
 
-    replies = for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: {id, expire(state, segment)}
+    ttl = MapSet.new(plan.ttl)
+    cause = fn id -> if id in ttl, do: :ttl, else: :retention end
+
+    segments = for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: segment
+    replies = expire_all(state, segments, cause)
     labels = Enum.map(replies, &elem(&1, 1))
 
     overridden = deleted(plan.overridden, replies)
@@ -188,7 +193,27 @@ defmodule Malachi.Cluster.RetentionCoordinator do
 
     duration_us = System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
     Telemetry.retention_sweep(duration_us, Enum.count(labels, &(&1 == :ok)), Enum.count(labels, &failed?/1))
-    {expired_ids, PeriodicWorker.resume(state)}
+    left = MapSet.new(segments, & &1.id) |> MapSet.difference(MapSet.new(replies, &elem(&1, 0)))
+    {Enum.reject(expired_ids, &(&1 in left)), PeriodicWorker.resume(state)}
+  end
+
+  # Expires `segments` in order. Once a removal failed on a segment the TTL can remove, now or in a later sweep, the
+  # rest of its range waits for the next sweep: the range remembers what the TTL removed as if nothing past it had
+  # gone for another reason before it (`Malachi.Metadata`), and a removal that overtakes it would hide that loss from
+  # a reader. `:last_segment` holds nothing back, since nothing sealed follows that segment.
+  defp expire_all(state, segments, cause) do
+    {replies, _stopped} =
+      Enum.reduce(segments, {[], MapSet.new()}, fn segment, {replies, stopped} ->
+        if segment.range_id in stopped do
+          {replies, stopped}
+        else
+          label = expire(state, segment, cause.(segment.id))
+          stop? = match?({:all, _latest}, Metadata.expiry(segment)) and label != :last_segment and failed?(label)
+          {[{segment.id, label} | replies], if(stop?, do: MapSet.put(stopped, segment.range_id), else: stopped)}
+        end
+      end)
+
+    Enum.reverse(replies)
   end
 
   # How many of the segments each cap released this sweep deleted. A refused one is released again by the next
@@ -232,9 +257,9 @@ defmodule Malachi.Cluster.RetentionCoordinator do
   defp cap_field(:age), do: "retention.max_pin_age_ms"
   defp cap_field(:bytes), do: "retention.max_pin_bytes"
 
-  defp expire(state, segment) do
-    label = segment |> state.expire_segment.() |> Retention.reply_label()
-    Telemetry.retention_expire(elem(segment.range_id, 0), segment.id, segment.byte_size || 0, label)
+  defp expire(state, segment, cause) do
+    label = segment |> state.expire_segment.(cause) |> Retention.reply_label()
+    Telemetry.retention_expire(elem(segment.range_id, 0), segment.id, segment.byte_size || 0, label, cause)
     label
   end
 

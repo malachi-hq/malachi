@@ -59,12 +59,41 @@ defmodule Malachi.Log.ManifestTest do
 
   test "an unknown version or format is refused even with a valid CRC" do
     <<"MLMF", _version::8, rest::binary-size(29), _crc::32>> = Manifest.encode(manifest())
-    body = <<"MLMF", 3::8, rest::binary>>
+    body = <<"MLMF", 4::8, rest::binary>>
     assert Manifest.decode(<<body::binary, :erlang.crc32(body)::32>>) == {:error, :bad_manifest}
 
     <<"MLMF", 1::8, _format::8, rest::binary-size(28), _crc::32>> = Manifest.encode(manifest())
     body = <<"MLMF", 1::8, 7::8, rest::binary>>
     assert Manifest.decode(<<body::binary, :erlang.crc32(body)::32>>) == {:error, :bad_manifest}
+  end
+
+  describe "version 3, with what the records say about expiry" do
+    test "goes there and back, stamped or not" do
+      for expiry <- [{0, nil}, {5, 1_800_000_000_000}, {12, 0}] do
+        m = manifest(expiry: expiry)
+        assert <<"MLMF", 3::8, _rest::binary>> = binary = Manifest.encode(m)
+        assert Manifest.decode(binary) == {:ok, m}
+      end
+    end
+
+    test "versions 1 and 2 say nothing about expiry, never that there is none" do
+      assert <<"MLMF", 1::8, _rest::binary>> = one = Manifest.encode(manifest())
+      assert {:ok, %Manifest{expiry: :unknown}} = Manifest.decode(one)
+
+      holes = [holes: [{3, 1, :exact, 120}], segment: "events-0-0", base_offset: 2, expiry: {5, 9}]
+      assert <<"MLMF", 2::8, _rest::binary>> = two = Manifest.encode(manifest(holes))
+      assert {:ok, %Manifest{expiry: :unknown}} = Manifest.decode(two)
+    end
+
+    test "a count its records cannot have is refused even with a valid CRC" do
+      size = byte_size(Manifest.encode(manifest(expiry: {5, 9}))) - 20
+      <<head::binary-size(size), _tail::binary>> = Manifest.encode(manifest(expiry: {5, 9}))
+
+      for {stamped, at} <- [{13, 9}, {0, 9}] do
+        body = <<head::binary, stamped::64, at::64>>
+        assert Manifest.decode(<<body::binary, :erlang.crc32(body)::32>>) == {:error, :bad_manifest}
+      end
+    end
   end
 
   describe "version 2, for a file with lost stretches" do

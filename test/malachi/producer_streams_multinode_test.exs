@@ -15,7 +15,6 @@ defmodule Malachi.ProducerStreamsMultinodeTest do
   @moduletag timeout: 240_000
 
   alias Malachi.BrokerServer
-  alias Malachi.Cluster.HealCoordinator
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Test.PollingHelper
@@ -86,30 +85,6 @@ defmodule Malachi.ProducerStreamsMultinodeTest do
 
   defp value(index), do: "r" <> String.pad_leading(Integer.to_string(index), 2, "0")
 
-  # Kills the replication server leading the range's active segment and heals the cluster around it.
-  defp fail_primary(ctx) do
-    {@repl, primary_node} = hd(active_segment(ctx).replica_set)
-    survivors = Enum.reject(ctx.refs, &(&1 == {@repl, primary_node}))
-
-    :erpc.call(primary_node, Process, :exit, [:erpc.call(primary_node, Process, :whereis, [@repl]), :kill])
-    for node <- ctx.nodes, do: :ok = :erpc.call(node, StreamCluster, :put_live, [survivors])
-
-    {@repl, healer} = hd(survivors)
-
-    coordinator_opts = [
-      live_brokers: &StreamCluster.live_brokers/0,
-      metadata_source: &StreamCluster.metadata/0,
-      apply_command: &StreamCluster.apply_heal/1,
-      replication_factor: 2,
-      interval: 60_000,
-      probe_timeout: 2_000
-    ]
-
-    {:ok, coordinator} = :erpc.call(healer, GenServer, :start, [HealCoordinator, coordinator_opts])
-    _report = HealCoordinator.heal_now(coordinator)
-    {primary_node, healer}
-  end
-
   # The range's one active segment, as the first node sees it. A roll whose seal has landed leaves the range
   # with none until an append or an open places the successor (`Malachi.Broker.stream_segment/2`), and no
   # append comes while the failover is being set up, so a stream is opened (and closed) to place it, as the
@@ -157,7 +132,7 @@ defmodule Malachi.ProducerStreamsMultinodeTest do
 
     {acked, _stream, failover, moves, opened_after} =
       Enum.reduce(0..(@appends - 1), {[], nil, nil, [], []}, fn index, {acked, stream, failover, moves, opened_after} ->
-        failover = if index == failover_at, do: fail_primary(ctx), else: failover
+        failover = if index == failover_at, do: StreamCluster.fail_primary(ctx, active_segment(ctx)), else: failover
         excluded = if failover, do: [elem(failover, 0)], else: []
         {stream, opened_after} = reopen(stream, ctx, excluded, failover, opened_after)
         {outcome, stream, moved} = append(stream, ctx.root, index)

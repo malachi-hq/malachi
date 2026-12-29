@@ -113,7 +113,7 @@ defmodule Malachi.Console.GroupsView do
   def standings(%{topic: topic} = group, %Metadata{} = metadata, fates, lag),
     do: standings(group, segments_view(metadata, topic), fates, lag)
 
-  def standings(%{positions: positions}, %{ranges: ranges, view: view, firsts: firsts}, fates, lag) do
+  def standings(%{positions: positions}, %{ranges: ranges, view: view} = segments, fates, lag) do
     for range <- ranges, is_map_key(positions, range.id), into: %{} do
       marks = ConsumerMarks.marks(%{view | readers: [range]}, positions, :lineage)
       unread = ConsumerMarks.unread(view, marks)
@@ -123,7 +123,8 @@ defmodule Malachi.Console.GroupsView do
          records: Map.get(lag.records, range.id, :unknown),
          sealed_bytes: ConsumerMarks.total_bytes(unread),
          first_unread_at: Map.get(lag.times, range.id),
-         headroom: fates && (lost(range, marks, view.starts, firsts) || headroom(unread, fates))
+         headroom:
+           fates && (lost(range, marks, view.starts, segments.firsts, segments.ttl_spans) || headroom(unread, fates))
        }}
     end
   end
@@ -132,7 +133,8 @@ defmodule Malachi.Console.GroupsView do
   @type segments_view :: %{
           ranges: [Metadata.range_meta()],
           view: ConsumerMarks.view(),
-          firsts: %{Metadata.range_id() => non_neg_integer()}
+          firsts: %{Metadata.range_id() => non_neg_integer()},
+          ttl_spans: %{Metadata.range_id() => Metadata.ttl_span()}
         }
 
   @doc "The `t:segments_view/0` of `topic`, to work out several of its groups from one pass over its segments."
@@ -145,23 +147,31 @@ defmodule Malachi.Console.GroupsView do
     # Once per range: after many splits every reader shares the same long ancestors.
     firsts = for {id, [_ | _] = all} <- segments, into: %{}, do: {id, all |> Enum.map(& &1.start_offset) |> Enum.min()}
 
-    %{ranges: ranges, view: ConsumerMarks.view(ranges, sealed), firsts: firsts}
+    ttl_spans = for range <- ranges, span = Metadata.ttl_span(range), into: %{}, do: {range.id, span}
+
+    %{ranges: ranges, view: ConsumerMarks.view(ranges, sealed), firsts: firsts, ttl_spans: ttl_spans}
   end
 
   # Whether records the reader still needs of some source are gone: below the range's logical start, or below
-  # the first offset the range has left (`firsts`, without an entry for a range with no segment).
-  defp lost(range, marks, starts, firsts) do
+  # the first offset the range has left (`firsts`, without an entry for a range with no segment), unless they went
+  # because of their TTL (`ttl_spans`).
+  defp lost(range, marks, starts, firsts, ttl_spans) do
     Enum.find_value(RangeHistory.sources(range), fn source_id ->
       mark = Map.get(marks, source_id)
 
       cond do
         mark == nil -> nil
         mark < Map.get(starts, source_id, 0) -> %{state: :lost, reason: :purged}
+        ttl_covers?(Map.get(ttl_spans, source_id), mark, Map.get(firsts, source_id, 0)) -> nil
         mark < Map.get(firsts, source_id, 0) -> %{state: :lost, reason: :expired}
         true -> nil
       end
     end)
   end
+
+  # Messages removed after their TTL are not data the reader lost: it would not have been given them.
+  defp ttl_covers?({from, to}, mark, first), do: from <= mark and first <= to
+  defp ttl_covers?(nil, _mark, _first), do: false
 
   defp headroom(unread, fates) do
     met = for {_range_id, segments} <- unread, {segment, _bytes} <- segments, uniq: true, do: Map.get(fates, segment.id)

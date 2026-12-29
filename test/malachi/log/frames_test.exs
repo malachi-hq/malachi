@@ -55,7 +55,8 @@ defmodule Malachi.Log.FramesTest do
       first_timestamp: header.first_timestamp,
       max_timestamp: header.max_timestamp,
       logical_bytes: header.logical_bytes + 1,
-      entries_crc: header.entries_crc
+      entries_crc: header.entries_crc,
+      expiry: {0, nil}
     }
 
     frame = BatchFrame.encode(bad, 0)
