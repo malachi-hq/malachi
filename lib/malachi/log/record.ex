@@ -333,6 +333,36 @@ defmodule Malachi.Log.Record do
     end
   end
 
+  @doc """
+  The records of the valid frames at the front of `binary` from `offset` on, at most `max_records`. Stops where
+  `decode_all/1` does. For a consumer's connection, which decodes on a small heap: nothing but the records is built,
+  since what a decoder throws away there is collected several times a page.
+  """
+  @spec decode_from(binary(), non_neg_integer(), non_neg_integer()) :: [t()]
+  def decode_from(_binary, _offset, 0), do: []
+
+  def decode_from(
+        <<@magic::16, length::32, crc::32, payload::binary-size(length), rest::binary>>,
+        offset,
+        max_records
+      )
+      when length >= @fixed_payload_size do
+    <<record_offset::64, _fields::binary>> = payload
+
+    cond do
+      :erlang.crc32(payload) != crc -> []
+      record_offset < offset -> decode_from(rest, offset, max_records)
+      true -> decoded_from(decode_payload(payload), rest, offset, max_records)
+    end
+  end
+
+  def decode_from(_no_whole_frame, _offset, _max_records), do: []
+
+  defp decoded_from({:ok, record}, rest, offset, max_records),
+    do: [record | decode_from(rest, offset, max_records - 1)]
+
+  defp decoded_from(:error, _rest, _offset, _max_records), do: []
+
   # --- private encoding helpers ---
 
   defp all_zero?(binary), do: binary == :binary.copy(<<0>>, byte_size(binary))

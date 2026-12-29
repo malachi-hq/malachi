@@ -1255,9 +1255,14 @@ defmodule Malachi.Wire do
   (`Malachi.Wire.Batch`).
   """
   @spec encode_record(Record.t()) :: binary()
-  def encode_record(%Record{key: key, value: value, timestamp: ts, headers: headers}) do
-    <<put_str(key)::binary, byte_size(value)::32, value::binary, ts::64, encode_headers(headers)::binary>>
-  end
+  def encode_record(%Record{} = record), do: record |> record_iodata() |> IO.iodata_to_binary()
+
+  @doc """
+  The bytes of `encode_record/1`, for a caller that joins many records: the value is not copied until it does.
+  """
+  @spec record_iodata(Record.t()) :: iodata()
+  def record_iodata(%Record{key: key, value: value, timestamp: ts, headers: headers}),
+    do: [<<put_str(key)::binary, byte_size(value)::32>>, value, <<ts::64, encode_headers(headers)::binary>>]
 
   @spec decode_record(binary()) :: {Record.t(), binary()}
   def decode_record(binary) do

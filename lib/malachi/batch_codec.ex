@@ -348,8 +348,9 @@ defmodule Malachi.BatchCodec do
   defp encode_entry({%Record{} = record, tombstone}, :plain), do: flagged(record, tombstone)
 
   defp encode_entry({{source, offset}, %Record{} = record, tombstone}, :positioned),
-    do: <<source::16, offset::64, flagged(record, tombstone)::binary>>
+    do: [<<source::16, offset::64>> | flagged(record, tombstone)]
 
+  # Not joined here: a page is built for every consumer, and each record joined on its own is a copy more of its value.
   defp flagged(record, tombstone) when is_boolean(tombstone),
-    do: <<if(tombstone, do: 1, else: 0)::8, Wire.encode_record(record)::binary>>
+    do: [if(tombstone, do: 1, else: 0) | Wire.record_iodata(record)]
 end

@@ -196,10 +196,8 @@ defmodule Malachi.Broker.StoredRead do
   """
   @spec records(Frames.format(), binary(), non_neg_integer(), pos_integer(), pos_integer()) ::
           {:ok, [Record.t()]} | {:error, term()}
-  def records(:record, bytes, offset, max_records, _max_frame) do
-    {records, _consumed} = Frames.decode_all(:record, bytes)
-    {:ok, records |> Enum.drop_while(&(&1.offset < offset)) |> Enum.take(max_records)}
-  end
+  def records(:record, bytes, offset, max_records, _max_frame),
+    do: {:ok, Record.decode_from(bytes, offset, max_records)}
 
   def records(:batch, bytes, offset, max_records, max_frame), do: batches(bytes, offset, max_records, max_frame, [])
 
