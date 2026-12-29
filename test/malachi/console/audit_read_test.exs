@@ -71,6 +71,8 @@ defmodule Malachi.Console.AuditReadTest do
 
       for fields <- [
             ["-1", "n", id],
+            ["+5", "n", id],
+            ["-0", "n", id],
             ["1e3", "n", id],
             [" 1", "n", id],
             [String.duplicate("9", 16), "n", id],
@@ -279,6 +281,20 @@ defmodule Malachi.Console.AuditReadTest do
              "next_page_token" => "",
              "complete" => true
            }
+  end
+
+  test "every node at its end, with more rows between them than the page holds, is a floor and goes on" do
+    cluster =
+      for {node, n} <- [malachi@a: 1, malachi@b: 2, malachi@c: 3],
+          into: %{},
+          do: {node, [%{key: {-n, audit_id(n)}, match: true}]}
+
+    {:ok, query} = AuditRead.request(%{"page_size" => "2"})
+    page = AuditRead.page(fanout(cluster, query), query, false)
+
+    assert length(page["entries"]) == 2
+    assert page["total"] == %{"count" => 2, "relation" => "gte"}
+    assert page["next_page_token"] != ""
   end
 
   test "a node that did not answer makes the walk incomplete, and the count a floor, from then on" do

@@ -81,7 +81,7 @@ defmodule Malachi.AuditLog do
 
   ## Mutation indexes
 
-  Two ordered indexes serve the console's audit read (`mutation_page/4`, `linked/1`), and nothing else reads them:
+  Two ordered indexes serve the console's audit read (`mutation_page/4`, `linked/2`), and nothing else reads them:
 
   - every console mutation request, `:mutation_dry_run` and `:mutation_requested` entries that name a
     `mutation`, as `{{-timestamp, event_id}, event_type, mutation, actor, status}`: newest first in key order,
@@ -92,7 +92,8 @@ defmodule Malachi.AuditLog do
     `{{audit_id, event_id}, timestamp, status, event_type}`, so a request's outcomes and whether any failed
     are one range read.
 
-  Both expire with the entries, in the same hourly pass. Every other event costs one clause match more.
+  Both expire with the entries, in the same hourly pass. Every other event goes through the catch-all clause of
+  each of the two index writers and nothing more; no measurement of that write side has been taken.
   """
   use GenServer
   require Logger
@@ -294,7 +295,7 @@ defmodule Malachi.AuditLog do
 
   @typedoc """
   What `mutation_page/4` keeps: `kind` (`:dry_run` or `:apply`), `mutation` (a name), `actor` (a username) and
-  `outcome` (`:success` or `:failure`, as `outcome/2` derives it), each optional.
+  `outcome` (`:success` or `:failure`, as `outcome/3` derives it), each optional.
   """
   @type mutation_filter :: %{
           optional(:kind) => :dry_run | :apply,
@@ -306,7 +307,7 @@ defmodule Malachi.AuditLog do
   @doc """
   Console mutation requests newest first, after `after_key` (`:start` for the newest), at most `limit` of them
   that match `filter`, scanning at most `scan_cap` index entries. Answers `{entries, frontier}`: each entry as
-  `get_event/1` formats it, with its derived `outcome` (`outcome/2`); `frontier` is the last key scanned, from
+  `get_event/1` formats it, with its derived `outcome` (`outcome/3`); `frontier` is the last key scanned, from
   which the next page resumes, or `:end` when the index has nothing older. A page can be empty and still have a
   frontier: it scanned `scan_cap` entries and none matched.
 
@@ -321,7 +322,7 @@ defmodule Malachi.AuditLog do
           pos_integer()
         ) :: {[map()], frontier()}
   def mutation_page(after_key, limit, filter, scan_cap) do
-    walk(@table_mutations, start_key(after_key), limit, filter, scan_cap, [])
+    walk(@table_mutations, start_key(after_key), limit, filter, scan_cap, {[], 0})
   rescue
     ArgumentError -> {[], :end}
   end
@@ -331,34 +332,39 @@ defmodule Malachi.AuditLog do
   defp start_key({:after, neg_ts}), do: {neg_ts + 1, -1}
   defp start_key({_neg_ts, _event_id} = key), do: key
 
-  defp walk(_table, key, _limit, _filter, 0, acc), do: {Enum.reverse(acc), key}
+  # `found` carries the matches and how many there are, so a page never measures its list on each entry it reads.
+  defp walk(_table, key, _limit, _filter, 0, {acc, _count}), do: {Enum.reverse(acc), key}
 
-  defp walk(table, key, limit, filter, scan_cap, acc) do
+  defp walk(table, key, limit, filter, scan_cap, {acc, count} = found) do
     case next_key(table, key) do
       :"$end_of_table" ->
         {Enum.reverse(acc), :end}
 
       next ->
-        acc = collect(table, next, filter, acc)
+        found =
+          case collect(table, next, filter) do
+            {:ok, entry} -> {[entry | acc], count + 1}
+            :skip -> found
+          end
 
-        if length(acc) >= limit,
-          do: {Enum.reverse(acc), next},
-          else: walk(table, next, limit, filter, scan_cap - 1, acc)
+        if elem(found, 1) >= limit,
+          do: {Enum.reverse(elem(found, 0)), next},
+          else: walk(table, next, limit, filter, scan_cap - 1, found)
     end
   end
 
   defp next_key(table, :start), do: :ets.first(table)
   defp next_key(table, key), do: :ets.next(table, key)
 
-  defp collect(table, {_neg_ts, event_id} = key, filter, acc) do
+  defp collect(table, {_neg_ts, event_id} = key, filter) do
     with [{^key, type, mutation, actor, status}] <- :ets.lookup(table, key),
          true <- object_matches?(filter, type, mutation, actor),
          outcome = outcome(type, event_id, status),
          true <- outcome_matches?(filter, outcome),
          [event] <- :ets.lookup(@table_main, event_id) do
-      [Map.put(format_event(event), :outcome, outcome) | acc]
+      {:ok, Map.put(format_event(event), :outcome, outcome)}
     else
-      _ -> acc
+      _ -> :skip
     end
   end
 

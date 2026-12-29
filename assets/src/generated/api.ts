@@ -45,7 +45,7 @@ actor: string;
 ip: string | null;
 /** `failure` when the request was refused or an outcome linked to it on its node failed. */
 outcome: "success" | "failure";
-/** The problem type the client was answered with, a translation key; `null` when it was not refused. */
+/** Why the row is a failure, as a problem type (a translation key): the problem the request was answered with when it was refused; for an apply answered `200` whose outcome on some node failed (revoking a user's sessions when a node went away), the problem that failure maps to. `null` for a success. */
 reason: string | null;
 /** The change may have been applied all the same: look at the object again. */
 outcome_unknown: boolean;
@@ -103,7 +103,7 @@ actor: string;
 ip: string | null;
 /** `failure` when the request was refused or an outcome linked to it on its node failed. */
 outcome: "success" | "failure";
-/** The problem type the client was answered with, a translation key; `null` when it was not refused. */
+/** Why the row is a failure, as a problem type (a translation key): the problem the request was answered with when it was refused; for an apply answered `200` whose outcome on some node failed (revoking a user's sessions when a node went away), the problem that failure maps to. `null` for a success. */
 reason: string | null;
 /** The change may have been applied all the same: look at the object again. */
 outcome_unknown: boolean;
