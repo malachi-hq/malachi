@@ -28,6 +28,7 @@ import {
   topicColumns,
   useColumns,
 } from "./columns";
+import { BindPolicy, DefinePolicy, DeletePolicy } from "./policy-forms";
 
 const everyMs = 10_000;
 
@@ -94,7 +95,8 @@ function TopicList({ query, open }: { query: ListingQuery<TopicListing>; open: s
 
 function Policies() {
   const { t } = useI18n();
-  const query = useRows(useRead("/api/v1/policies", { every: 30_000 }), policiesOf);
+  const read = useRead("/api/v1/policies", { every: 30_000 });
+  const query = useRows(read, policiesOf);
   const columns = useColumns(policyColumnsWithActions);
   return (
     <ListPanel
@@ -102,7 +104,7 @@ function Policies() {
       query={query}
       columns={columns}
       rowId={({ name }) => name}
-      actions={<MutationButton needs="editor">{t("policy.define")}</MutationButton>}
+      actions={read.data ? <DefinePolicy fields={read.data.fields} /> : null}
       empty={<EmptyState title={t("policies.empty")} description={t("policies.empty_hint")} />}
     />
   );
@@ -116,11 +118,7 @@ const policyColumnsWithActions = (i18n: Translator) => [
     id: "actions",
     header: i18n.t("common.actions"),
     value: () => null,
-    cell: () => (
-      <MutationButton size="xs" needs="editor">
-        {i18n.t("policy.delete")}
-      </MutationButton>
-    ),
+    cell: ({ name }: { name: string }) => <DeletePolicy policy={name} />,
   },
 ];
 
@@ -151,8 +149,24 @@ function TopicSheet({ name, query }: { name: string; query: ListingQuery<TopicLi
               {t("nav.records")}
             </Link>
           ) : null}
-          <MutationButton needs="editor">{t("policy.bind")}</MutationButton>
-          <MutationButton needs="admin">{t("topic.delete")}</MutationButton>
+          <BindPolicy topic={name} current={found(query.data?.rows ?? [])?.policy ?? null} />
+          <MutationButton
+            needs="admin"
+            variant="destructive"
+            title={t("topic.delete_what", { topic: name })}
+            change={{
+              path: "/api/v1/topics/{topic}/delete",
+              params: { topic: name },
+              body: {},
+              label: t("topic.delete_what", { topic: name }),
+              invalidates: [
+                ["listing", "/api/v1/topics"],
+                ["listing", "/api/v1/groups"],
+              ],
+            }}
+          >
+            {t("topic.delete")}
+          </MutationButton>
         </>
       }
     >

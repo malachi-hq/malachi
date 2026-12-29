@@ -1611,3 +1611,17 @@ export type Reads = {
 "/api/v1/audit": { query: { page_size?: number; page_token?: string; mutation?: string; kind?: "dry_run" | "apply"; outcome?: "success" | "failure"; actor?: string; }; answer: AuditPage };
 "/api/v1/audit/{audit_id}": { query: { [name: string]: never }; answer: AuditDetail };
 };
+
+/** Every mutation, by its apply's path: its path parameters, the body of its dry run, the plan and the result. */
+export type Mutations = {
+"/api/v1/policies/{policy}/define": { params: "policy"; body: DefinePolicyDryRunRequest; plan: DefinePolicyPlan; result: DefinePolicyResult };
+"/api/v1/policies/{policy}/delete": { params: "policy"; body: DeletePolicyDryRunRequest; plan: DeletePolicyPlan; result: DeletePolicyResult };
+"/api/v1/topics/{topic}/policy/bind": { params: "topic"; body: BindTopicPolicyDryRunRequest; plan: BindTopicPolicyPlan; result: BindTopicPolicyResult };
+"/api/v1/topics/{topic}/ranges/{range}/seal": { params: "topic" | "range"; body: SealRangeDryRunRequest; plan: SealRangePlan; result: SealRangeResult };
+"/api/v1/topics/{topic}/delete": { params: "topic"; body: DeleteTopicDryRunRequest; plan: DeleteTopicPlan; result: DeleteTopicResult };
+"/api/v1/flags/{flag}/enable": { params: "flag"; body: EnableFlagDryRunRequest; plan: EnableFlagPlan; result: EnableFlagResult };
+"/api/v1/flags/{flag}/pause": { params: "flag"; body: PauseFlagDryRunRequest; plan: PauseFlagPlan; result: PauseFlagResult };
+"/api/v1/sessions/{session}/revoke": { params: "session"; body: RevokeSessionDryRunRequest; plan: RevokeSessionPlan; result: RevokeSessionResult };
+"/api/v1/users/{username}/sessions/revoke": { params: "username"; body: RevokeUserSessionsDryRunRequest; plan: RevokeUserSessionsPlan; result: RevokeUserSessionsResult };
+"/api/v1/lockouts/{username}/clear": { params: "username"; body: ClearLockoutDryRunRequest; plan: ClearLockoutPlan; result: ClearLockoutResult };
+};

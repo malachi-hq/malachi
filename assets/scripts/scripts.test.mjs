@@ -43,4 +43,25 @@ describe("types", () => {
     };
     expect(generate(document)).toContain('"/s": { query: { [name: string]: never }; answer: { gap: Gap; } };');
   });
+
+  test("a mutation is its apply's path, with the dry run's body and both answers", () => {
+    const answer = (name) => ({
+      200: { content: { "application/json": { schema: { $ref: `#/components/schemas/${name}` } } } },
+    });
+    const body = { content: { "application/json": { schema: { $ref: "#/components/schemas/Body" } } } };
+    const document = {
+      components: {
+        schemas: { Body: { type: "object" }, Plan: { type: "object" }, Result: { type: "object" } },
+        parameters: {},
+      },
+      paths: {
+        "/m/{a}/x": { post: { responses: answer("Result") } },
+        "/m/{a}/x/dry_run": { post: { requestBody: body, responses: answer("Plan") } },
+        "/login": { post: { responses: answer("Result") } },
+      },
+    };
+    const text = generate(document);
+    expect(text).toContain('"/m/{a}/x": { params: "a"; body: Body; plan: Plan; result: Result };');
+    expect(text).not.toContain('"/login": { params');
+  });
 });
