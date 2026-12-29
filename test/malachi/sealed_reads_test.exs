@@ -261,6 +261,87 @@ defmodule Malachi.Broker.SealedReadsTest do
     end
   end
 
+  # A second server on this node, whose copy of everything is damaged where only a checksum shows it: the last byte of
+  # each batch. `segment` as this node finds that copy first.
+  defp damaged_here(ctx, segment) do
+    directory = ctx.tmp_dir <> "_damaged"
+    File.cp_r!(ctx.tmp_dir, directory)
+    on_exit(fn -> File.rm_rf!(directory) end)
+    path = file(%{ctx | tmp_dir: directory}, segment, :log)
+    good = File.read!(path)
+    kept = byte_size(good) - 1
+    <<before::binary-size(kept), last>> = good
+    File.write!(path, <<before::binary, Bitwise.bxor(last, 1)>>)
+
+    start_supervised!({ReplicationServer, name: :damaged_copy, directory: directory})
+    %{segment | replica_set: [{:damaged_copy, node()} | segment.replica_set]}
+  end
+
+  # What a page that may take whole batches offers.
+  defp whole_offer(segment, take, bytes \\ 0) do
+    slice = %{key_start: 0, key_end: 1_024, keyspace_size: 1_024}
+    reader = Map.merge(slice, %{id: segment.range_id, state: :active, parents: [], children: []})
+    ceiling = segment.start_offset + segment.length
+    %{segment: segment, reader: reader, source: slice, floor: 0, ceiling: ceiling, take: take, bytes: bytes}
+  end
+
+  describe "damage only a checksum shows, in the copy read here" do
+    for take <- [:any, :records] do
+      test "is never served to a page of #{take}: the good copy's server is asked, from then on", ctx do
+        [segment | _] = ctx.sealed
+        [good] = segment.replica_set
+        damaged = damaged_here(ctx, segment)
+        limits = Map.put(@limits, :accept, [:none])
+        offer = whole_offer(damaged, unquote(take))
+        read = fn -> StoredRead.read_segment(:k, offer, good, 0, 10, limits) end
+        intact = StoredRead.read_segment(:intact, whole_offer(segment, unquote(take)), good, 0, 10, limits)
+        SealedReads.close(:intact)
+
+        log = capture_log(fn -> assert read.() == intact end)
+        assert log =~ inspect(segment.id)
+        assert ConsumeLimits.in_use().sealed_files == 0
+        refute capture_log(fn -> assert counted(fn -> assert read.() == intact end) == {0, 1} end) =~ "events"
+      end
+    end
+  end
+
+  test "a batch there is no memory for is answered with its size, and its file stays open", ctx do
+    [segment | _] = ctx.sealed
+    limits = %{max_bytes: 10, max_frame: 10, accept: [:none]}
+    offer = whole_offer(segment, :any)
+
+    assert counted(fn ->
+             assert {:error, {:large_batch, size}} = StoredRead.read_segment(:k, offer, nil, 0, 10, limits)
+
+             assert {:stored, [%{count: 2}]} =
+                      StoredRead.read_segment(:k, offer, nil, 0, 10, %{limits | max_frame: size, max_bytes: 100})
+           end) == {1, 0}
+
+    SealedReads.close(:k)
+  end
+
+  test "a page of whole batches with no room for the next leaves the file open for the page that has", ctx do
+    [segment | _] = ctx.sealed
+    limits = Map.put(@limits, :accept, [:none])
+    offer = whole_offer(segment, :stored, 100)
+    assert StoredRead.read_segment(:k, offer, nil, 0, 1, limits) == {:stored, []}
+    assert ConsumeLimits.in_use().sealed_files == 1
+    # Its deadline came and was answered to: there is no message left to take back.
+    Process.cancel_timer(Process.get({SealedReads, :k}).timer)
+    assert SealedReads.close(:k) == :ok
+  end
+
+  test "a copy whose files cannot be looked at is given up on, with a line in the log", ctx do
+    [segment | _] = ctx.sealed
+    path = log_file(ctx, segment)
+    File.rm!(path)
+    File.ln_s!(path <> ".gone", path)
+    log = capture_log(fn -> assert SealedReads.read(:k, segment, 0, 1, @limits) == :server end)
+    assert log =~ "enoent"
+    assert ConsumeLimits.in_use().sealed_files == 0
+    refute capture_log(fn -> assert SealedReads.read(:k, segment, 0, 1, @limits) == :server end) =~ "enoent"
+  end
+
   test "a segment retention deleted while it was open is read until the file closes, and then no more", ctx do
     [segment | _] = ctx.sealed
     assert {:ok, [%{value: "a0"}]} = read(:k, segment, 0, 1)

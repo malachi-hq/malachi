@@ -220,6 +220,12 @@ defmodule Malachi.Broker.StoredReadTest do
     end
   end
 
+  test "records/5 leaves the batches past the count alone, whatever is in them" do
+    {_ref, _pid, path} = holding([~w(a b), ~w(c)], :batch)
+    bytes = File.read!(path) <> "not a frame"
+    assert {:ok, [%{value: "a"}, %{value: "b"}]} = StoredRead.records(:batch, bytes, 0, 2, 1_048_576)
+  end
+
   test "records/5 stops before a frame it cannot read, and fails when that is the first" do
     [{0, first, _, _}] = [FrameRun.frame(batch(~w(a b), :none), 0)]
     assert {:ok, [%{value: "b"}]} = StoredRead.records(:batch, first <> <<1, 2, 3>>, 1, 9, 1_000)

@@ -3,7 +3,6 @@ defmodule Malachi.Log.SealedReaderTest do
   use ExUnitProperties
 
   alias Malachi.Broker.StoredRead
-  alias Malachi.Broker.StoredRead
   alias Malachi.Log
   alias Malachi.Log.Manifest
   alias Malachi.Log.Record
@@ -190,6 +189,14 @@ defmodule Malachi.Log.SealedReaderTest do
       File.write!(file(ctx.directory, @start, :index), "")
       assert {{:error, :index_cut_short}, _reader} = SealedReader.read(reader, 100, 1, @limits)
     end
+  end
+
+  test "an index with no entry is no help and no harm: the read walks from the start", %{tmp_dir: base} do
+    {directory, segment} = sealed(base, [~w(a b), ~w(c)])
+    {:ok, reader} = SealedReader.open(base, segment)
+    File.write!(file(directory, @start, :index), "")
+    assert {{:ok, %{first: 102, last: 102}}, reader} = SealedReader.read(reader, 102, 10, @limits)
+    SealedReader.close(reader)
   end
 
   test "an index too large for one block is searched on disk", %{tmp_dir: base} do
