@@ -187,4 +187,10 @@ defmodule Malachi.Console.Mutations.DeleteTopic do
 
   @impl true
   def stale?(reason), do: reason in [:topic_changed, :no_such_topic]
+
+  # A topic gone after the refusal is what the delete asked for: the refusal may be its own command, sent again to
+  # another member after the first committed it.
+  @impl true
+  def reached?(%{topic: topic}, _plan, {:error, {:topic_not_found, topic}}), do: true
+  def reached?(_request, _plan, _replan), do: false
 end

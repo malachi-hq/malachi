@@ -19,6 +19,31 @@ defmodule Malachi.Console.MutationTest do
 
   @subject %{authenticated: true, username: "seal_tester", role: :editor, api_token: nil}
 
+  defmodule Reached do
+    # `Malachi.Test.SealMutation`, whose stale refusals always find the state the request asked for.
+    @behaviour Mutation
+    alias Malachi.Test.SealMutation
+
+    @impl true
+    defdelegate name, to: SealMutation
+    @impl true
+    defdelegate parse(params, body), to: SealMutation
+    @impl true
+    defdelegate plan(request), to: SealMutation
+    @impl true
+    defdelegate apply(request, plan, actor, audit_id), to: SealMutation
+    @impl true
+    defdelegate stale?(reason), to: SealMutation
+
+    @impl true
+    def reached?(request, plan, replan) do
+      Process.put({__MODULE__, :asked}, {request, plan, replan})
+      true
+    end
+
+    def asked, do: Process.get({__MODULE__, :asked})
+  end
+
   setup do
     SealMutation.put_state(%{accepted: 120, reachable: false})
     :ok
@@ -320,16 +345,26 @@ defmodule Malachi.Console.MutationTest do
       end
     end
 
-    test "a refusal that may have committed says so" do
-      assert {503, %{"type" => "errors.policies.timeout", "audit_id" => id}, _response} =
+    test "a refusal that may have committed says so, to the client too, and keeps its own type" do
+      assert {503, %{"type" => "errors.policies.timeout", "reason" => "outcome_unknown", "audit_id" => id}, _response} =
                apply_previewed(fn state -> {{:error, :timeout}, state} end)
 
       assert [%{metadata: %{reason: "errors.policies.timeout", outcome_unknown: true}}] = answered(id)
 
-      assert {503, %{"audit_id" => id}, _response} =
-               apply_previewed(fn state -> {{:error, {:broker_unavailable, :noproc}}, state} end)
+      # A leader that took the command and then went down, shut down or timed out, directly or behind a vnode.
+      for reason <- [
+            {:broker_unavailable, :noproc},
+            :nodedown,
+            :shutdown,
+            {:raft, :timeout},
+            {:raft, :nodedown},
+            {:raft, :shutdown}
+          ] do
+        assert {503, %{"reason" => "outcome_unknown", "audit_id" => id}, _response} =
+                 apply_previewed(fn state -> {{:error, reason}, state} end)
 
-      assert [%{metadata: %{outcome_unknown: true}}] = answered(id)
+        assert [%{metadata: %{outcome_unknown: true}}] = answered(id), inspect(reason)
+      end
 
       assert {503, %{"reason" => "outcome_unknown", "audit_id" => id}, _response} =
                apply_previewed(fn state -> {{:error, {:control_plane_unavailable, :outcome_unknown}}, state} end)
@@ -338,10 +373,39 @@ defmodule Malachi.Console.MutationTest do
     end
 
     test "a refusal that proves nothing committed does not say it may have" do
-      assert {409, %{"type" => "errors.ranges.no_survivor", "audit_id" => id}, _response} =
+      assert {409, %{"type" => "errors.ranges.no_survivor", "audit_id" => id} = problem, _response} =
                apply_previewed(fn state -> {{:error, :no_survivor}, state} end)
 
+      refute Map.has_key?(problem, "reason")
       assert [%{metadata: %{reason: "errors.ranges.no_survivor", outcome_unknown: false}}] = answered(id)
+
+      # A member that was not running took nothing.
+      for reason <- [:noproc, :system_not_started, {:raft, :noproc}] do
+        assert {_status, %{"audit_id" => id} = problem, _response} =
+                 apply_previewed(fn state -> {{:error, reason}, state} end)
+
+        refute Map.has_key?(problem, "reason"), inspect(reason)
+        assert [%{metadata: %{outcome_unknown: false}}] = answered(id)
+      end
+    end
+
+    test "a stale refusal that finds what the request asked for may be its own command sent again" do
+      SealMutation.put_state(%{accepted: 120, reachable: false})
+      %{"expected" => expected} = preview()
+      SealMutation.on_apply(fn state -> {{:error, :range_changed}, %{state | accepted: 150}} end)
+
+      response =
+        Mutation.run(request(encode(%{"offset" => 100, "expected" => expected})), Reached, ["r1"], @subject, :apply)
+
+      assert %{
+               "type" => "errors.cluster.control_plane_unavailable",
+               "reason" => "outcome_unknown",
+               "audit_id" => id
+             } = Jason.decode!(response.resp_body)
+
+      assert response.status == 503
+      assert [%{metadata: %{reason: "errors.cluster.control_plane_unavailable", outcome_unknown: true}}] = answered(id)
+      assert {%{range: "r1", offset: 100}, %{expected: _}, {:ok, %{command: 150}}} = Reached.asked()
     end
 
     test "an apply that raises, exits or throws may have committed: answered so, logged with its trace" do

@@ -1422,7 +1422,14 @@ linearizably from the state machine that owns each object, never from a cache:
 * the same: the change is submitted with the server's own expectation, which the owning state machine
   checks in the same command that changes it (machine version 17). A refusal there means the state moved
   between the check and the commit, answered with the same `409`, or with `changes: []` and
-  `reason: "changed_and_restored"` when it has moved back since.
+  `reason: "changed_and_restored"` when it has moved back since. It may also be the request's own command:
+  `ra` sends it again to the next member of a vnode when the one it asked goes down, and the first may have
+  committed it. So when the state found is the one the request asked for (a deleted topic that is gone, a topic
+  bound to the policy asked for under the same root), the answer is `503 errors.cluster.control_plane_unavailable`
+  with `reason: "outcome_unknown"` instead;
+* a refusal that may follow a commit (a timeout, a broker or a leader lost mid-call, its node down or shut down,
+  directly or behind a vnode) keeps its own problem type and carries `reason: "outcome_unknown"` beside it; a member
+  that was not running (`noproc`) took nothing and says nothing more;
 * a crash of the apply itself (a raise, an exit or a throw) is `503 errors.cluster.control_plane_unavailable`
   with `reason: "outcome_unknown"` and the `audit_id`, since the change may have been made before it; the crash is
   logged with its trace;
@@ -1497,8 +1504,9 @@ entry records is the server's: names checked as audit text, the server's values,
 sent only sizes and counts.
 
 Every error answer after the request entry also writes a `:mutation_failed` outcome on the node that served
-it, with the problem the client got and `outcome_unknown` when the change may have been applied (a crash, a
-timeout, `reason: "outcome_unknown"`), never after a stale refusal, which proves nothing was committed. Most
+it, with the problem the client got and `outcome_unknown` exactly when that answer carries
+`reason: "outcome_unknown"`: a crash, a refusal that may follow a commit, or a stale refusal that finds what the
+request asked for. Any other stale refusal proves nothing of the request was committed. Most
 changes write their own failure outcome as well; the two are told apart, the answer the client got and what the
 change recorded. A stale refusal found before the apply (`409` at the check) writes none: its request entry is
 already the failure.

@@ -17,6 +17,7 @@ defmodule Malachi.Console.Reads do
   alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
   alias Malachi.Console.AuditView
+  alias Malachi.Console.LowPriority
   alias Malachi.Console.Samples
   alias Malachi.Consumer.FirstUnread
   alias Malachi.Flags
@@ -449,7 +450,7 @@ defmodule Malachi.Console.Reads do
   @spec audit(%{after: term(), limit: pos_integer(), scan_cap: pos_integer(), filter: map()}) ::
           %{rows: [AuditView.row()], frontier: AuditLog.frontier()}
   def audit(%{after: after_key, limit: limit, scan_cap: scan_cap, filter: filter}) do
-    at_low_priority(fn ->
+    LowPriority.run(fn ->
       {entries, frontier} = AuditLog.mutation_page(after_key, limit, filter, scan_cap)
       %{rows: Enum.map(entries, &row/1), frontier: frontier}
     end)
@@ -470,19 +471,9 @@ defmodule Malachi.Console.Reads do
   """
   @spec audit_linked(String.t()) :: %{request: map() | nil, outcomes: [map()], truncated: boolean()}
   def audit_linked(audit_id) when is_binary(audit_id) do
-    at_low_priority(fn ->
+    LowPriority.run(fn ->
       {request, outcomes, truncated} = AuditLog.linked(audit_id, @max_linked_outcomes)
       %{request: request, outcomes: outcomes, truncated: truncated}
     end)
-  end
-
-  defp at_low_priority(read) do
-    previous = Process.flag(:priority, :low)
-
-    try do
-      read.()
-    after
-      Process.flag(:priority, previous)
-    end
   end
 end

@@ -284,7 +284,8 @@ defmodule Malachi.Console.ApiAuditTest do
   end
 
   describe "the reads behind them" do
-    test "answer at low priority, and an audit log that is not running answers nothing rather than not at all", ctx do
+    test "put the caller's priority back, and an audit log that is not running answers nothing rather than not at all",
+         ctx do
       id = request!(ctx.actor, :mutation_dry_run, "flags.pause")
       query = %{after: :start, limit: 10, scan_cap: 100, filter: %{actor: ctx.actor}}
       priority = Process.info(self(), :priority)
