@@ -131,11 +131,31 @@ start_cluster() {
 
 # Ends a run that cannot go on, recording $1 as its failure. A drill that named its certification in
 # CHAOS_CERTIFICATION goes through `finish`, so its result is still written (a nightly job then publishes that
-# the run failed rather than nothing) and the images it built are removed; any other drill just stops.
+# the run failed rather than nothing) and the images it built are removed; any other drill prints the node
+# postmortem `finish` would have printed, and stops: a cluster that never converged says why in its logs.
 abort_run() {
   fail "$1"
   [ -n "${CHAOS_CERTIFICATION:-}" ] && finish "$CHAOS_CERTIFICATION"
+  node_postmortem
   exit 1
+}
+
+# Each node's state (a node that restarts in a loop is up but never healthy) and the lines of its log that say
+# what went wrong. Only for a cluster this run started: a run that stopped before (a refused preflight, an image
+# that did not build) would print another cluster's logs as its own.
+node_postmortem() {
+  [ "$OWN_CLUSTER" = "1" ] || return 0
+  say "postmortem: node state and logs (matching lines with their following context)"
+  for c in malachi-cluster-1 malachi-cluster-2 malachi-cluster-3; do
+    echo "--- $c: $(docker inspect "$c" --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}} exit={{.State.ExitCode}}' 2>&1) ---"
+    # -A 20, and it is the whole point of this line. An Erlang crash report puts the reason and
+    # the stack trace on the lines AFTER the one that matches, and not one of those lines contains
+    # error, warn, crash or terminating. Filtering line by line printed the first two lines of a
+    # MatchError and swallowed the trace that says where it came from, which cost a diagnosis
+    # round on a failure that then did not reproduce. The wider --tail is so a trace near the end
+    # of the window is not cut off before grep ever sees it.
+    docker logs --tail 200 "$c" 2>&1 | grep -iE -A 20 "error|warn|crash|terminat" | tail -80
+  done
 }
 
 # Runs the checker/topology script inside the compose network (the cluster publishes no host
@@ -681,24 +701,7 @@ keep_evidence() {
 # failure, dumps each node's recent logs first: `down` removes the containers, and losing the
 # postmortem to the teardown cost a diagnosis round once.
 finish() {
-  if [ "$FAILED" != "0" ]; then
-    # The nodes of the compose project are this run's only once it started them: a run that stopped before (a
-    # refused preflight, an image that did not build) would print another cluster's logs as its own.
-    if [ "$OWN_CLUSTER" = "1" ]; then
-      say "postmortem: node logs (matching lines with their following context)"
-      for c in malachi-cluster-1 malachi-cluster-2 malachi-cluster-3; do
-        echo "--- $c ---"
-        # -A 20, and it is the whole point of this line. An Erlang crash report puts the reason and
-        # the stack trace on the lines AFTER the one that matches, and not one of those lines contains
-        # error, warn, crash or terminating. Filtering line by line printed the first two lines of a
-        # MatchError and swallowed the trace that says where it came from, which cost a diagnosis
-        # round on a failure that then did not reproduce. The wider --tail is so a trace near the end
-        # of the window is not cut off before grep ever sees it.
-        docker logs --tail 200 "$c" 2>&1 | grep -iE -A 20 "error|warn|crash|terminat" | tail -80
-      done
-    fi
-
-  fi
+  if [ "$FAILED" != "0" ]; then node_postmortem; fi
   if [ "$FAILED" != "0" ] || [ "${CHAOS_KEEP_EVIDENCE:-}" = always ]; then
     keep_evidence
   fi
