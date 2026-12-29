@@ -1,9 +1,11 @@
-# What the browser suite finds on the node: topics, a split range, groups part of the way through and one account of
-# each console role. It runs inside the node, which was started with the accounts' password in its environment
+# What the browser suite finds on the node: topics, a split range, groups part of the way through, one account of
+# each console role, and what the mutation suite changes: a topic and a policy to delete, an account whose sessions
+# are revoked, a lockout to clear and an API token of the admin account. It runs inside the node, which was started with the accounts' password in its environment
 # (`docker run -e E2E_PASS`):
 #
 #   docker exec malachi bin/malachi rpc "$(cat assets/e2e/seed.exs)"
 alias Malachi.Auth
+alias Malachi.Auth.LockoutManager
 alias Malachi.BrokerServer
 alias Malachi.Consumer.GroupCoordinator
 alias Malachi.Log.Record
@@ -62,4 +64,40 @@ for {user, permissions, role} <- [
 end
 
 Auth.grant_acl("e2e-editor", :consume, "orders")
+
+# What the mutation suite deletes, revokes and clears, apart from what every other test reads.
+BrokerServer.create_topic(log, "e2e-doomed", 8)
+
+{:ok, _placements} =
+  BrokerServer.produce(log, "e2e-doomed", for(i <- 1..25, do: Record.new("doomed #{i}", key: "doomed-#{i}")))
+
+:ok = Malachi.Policies.define("e2e-scratch", [{"retention.max_age_ms", 3_600_000}], "seed")
+Auth.add_user("e2e-revokee", password, [], :viewer)
+Auth.add_user("e2e-locked", password, [], :viewer)
+
+max_attempts = Application.get_env(:malachi, :max_auth_attempts, 5)
+for _attempt <- 1..max_attempts, do: LockoutManager.record_failed_attempt("e2e-locked", "192.0.2.77")
+
+# The attempts are written in the background: the suite starts once the lockout is in force.
+locked? = fn ->
+  match?({:ok, %{locked: [_ | _]}}, LockoutManager.account_lockouts("e2e-locked", "192.0.2.77"))
+end
+
+wait = fn wait, tries ->
+  cond do
+    locked?.() -> :ok
+    tries == 0 -> raise "the lockout of e2e-locked never came into force"
+    true -> Process.sleep(100) && wait.(wait, tries - 1)
+  end
+end
+
+:ok = wait.(wait, 100)
+
+# An API token of the admin account, so it is the credential, not the role, that the console offers nothing for.
+# It lives an hour, longer than the suite, and is written to a file the job reads: never printed.
+{:ok, %{secret: secret}} = Auth.create_api_token("e2e-admin", "e2e-suite", 3_600_000, "seed")
+token = Path.join(System.tmp_dir!(), "e2e-token")
+File.write!(token, secret)
+File.chmod!(token, 0o600)
+
 IO.puts("e2e-seeded")
