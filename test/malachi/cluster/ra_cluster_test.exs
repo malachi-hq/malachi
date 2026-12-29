@@ -187,6 +187,26 @@ defmodule Malachi.Cluster.RaClusterTest do
       refute_received {:slept, _ms}
     end
 
+    # At a first formation, the member a peer's group counts here may be the one its `start_cluster` is creating:
+    # the broker's boot only awaits it, and leaves a repair to the store's reconciler.
+    test "start/5 with repair: false awaits a member the group counts here, and asks no member to repair it" do
+      name = :"racluster_norepair_#{System.unique_integer([:positive])}"
+      test_pid = self()
+      members_of = fn {^name, :peer@h}, _timeout -> {:ok, [{name, :peer@h}, {name, node()}], {name, :peer@h}} end
+      request_repair = fn _machine, ^name, members -> send(test_pid, {:repair, members}) && :peer@h end
+      seams = [members_of: members_of, request_repair: request_repair]
+      verdict = {:registered, [:peer@h]}
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@h], verdict, [repair: false] ++ seams) ==
+               {:awaiting, {name, :peer@h}}
+
+      refute_received {:repair, _members}
+
+      assert RaCluster.start(RingMachine, name, [node(), :peer@h], verdict, seams) == {:awaiting, {name, :peer@h}}
+      assert_received {:repair, _members}
+      refute :ra_directory.uid_of(:default, name) != :undefined
+    end
+
     test "past the timeout the last awaited answer is returned" do
       opts = scripted(List.duplicate({:awaiting, :silent}, 10), 40)
       assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 100] ++ opts) == {:awaiting, :silent}

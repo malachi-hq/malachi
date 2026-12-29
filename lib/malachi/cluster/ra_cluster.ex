@@ -59,17 +59,20 @@ defmodule Malachi.Cluster.RaCluster do
   registers answers `{:awaiting, {cluster_name, member}}`, the member to read through until this node is added
   (or, when its group still counts this node, repaired: `Malachi.Cluster.ControlPlaneGrowth.request_repair/4`);
   silence answers `{:awaiting, :silent}`.
+
+  `opts`: `repair: false` never asks for a repair, and only awaits the member; `:members_of` and
+  `:request_repair` (`(machine, cluster_name, members) -> node | nil`) are seams for tests.
   """
-  @spec start(module(), cluster_name(), [node()], verdict() | :probe | nil) ::
+  @spec start(module(), cluster_name(), [node()], verdict() | :probe | nil, keyword()) ::
           {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
-  def start(machine, cluster_name, nodes \\ [node()], verdict \\ nil)
+  def start(machine, cluster_name, nodes \\ [node()], verdict \\ nil, opts \\ [])
 
-  def start(machine, cluster_name, nodes, :probe),
-    do: start(machine, cluster_name, nodes, local_verdict(cluster_name, nodes))
+  def start(machine, cluster_name, nodes, :probe, opts),
+    do: start(machine, cluster_name, nodes, local_verdict(cluster_name, nodes), opts)
 
-  def start(machine, cluster_name, nodes, verdict) do
+  def start(machine, cluster_name, nodes, verdict, opts) do
     case RaResume.resume_or(@system, {cluster_name, node()}, fn ->
-           form_or_await(machine, cluster_name, nodes, verdict)
+           form_or_await(machine, cluster_name, nodes, verdict, opts)
          end) do
       :ok -> {:ok, {cluster_name, member_node(nodes)}}
       other -> other
@@ -82,7 +85,9 @@ defmodule Malachi.Cluster.RaCluster do
   first formation a node can probe while a peer's `:ra.start_cluster` has not yet started this node's member (the
   peer registers the name, this one not yet), or while a configured node does not answer yet (silence never
   forms). Either passes on its own: the member started by the peer is resumed on the next try, and a formation
-  that hears every node goes ahead.
+  that hears every node goes ahead. It never asks for a repair (`start/5` with `repair: false`): at a first
+  formation the member the group counts here may be the one the peer's `start_cluster` is creating, and a repair
+  would work on it meanwhile; a member truly lost here is repaired by the store's reconciler.
 
   Options: `:timeout_ms` (default the `:log_ring_boot_timeout_ms` the boot waits for the ring, 60 s), `:retry_ms`
   (default 500), and, for tests, `:start` (`(-> answer)`), `:now_ms` and `:sleep`.
@@ -90,7 +95,7 @@ defmodule Malachi.Cluster.RaCluster do
   @spec start_awaited(module(), cluster_name(), [node()], keyword()) ::
           {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
   def start_awaited(machine, cluster_name, nodes, opts \\ []) do
-    start = Keyword.get(opts, :start, fn -> start(machine, cluster_name, nodes, :probe) end)
+    start = Keyword.get(opts, :start, fn -> start(machine, cluster_name, nodes, :probe, repair: false) end)
     now_ms = Keyword.get(opts, :now_ms, fn -> System.monotonic_time(:millisecond) end)
 
     timeout_ms =
@@ -115,12 +120,12 @@ defmodule Malachi.Cluster.RaCluster do
     end
   end
 
-  defp form_or_await(machine, cluster_name, nodes, nil), do: form(machine, cluster_name, nodes)
+  defp form_or_await(machine, cluster_name, nodes, nil, _opts), do: form(machine, cluster_name, nodes)
 
-  defp form_or_await(machine, cluster_name, nodes, verdict) do
+  defp form_or_await(machine, cluster_name, nodes, verdict, opts) do
     case verdict |> ControlPlaneGrowth.formation() |> confirm_form(cluster_name, nodes) do
       :form -> form(machine, cluster_name, nodes)
-      awaiting -> join_or_await(machine, cluster_name, awaiting)
+      awaiting -> join_or_await(machine, cluster_name, awaiting, opts)
     end
   end
 
@@ -134,18 +139,20 @@ defmodule Malachi.Cluster.RaCluster do
 
   defp confirm_form(formation, _cluster_name, _nodes), do: formation
 
-  defp join_or_await(machine, cluster_name, formation) do
-    case ControlPlaneGrowth.join_target(cluster_name, formation) do
-      {:repair, members} -> repair(machine, cluster_name, members)
+  defp join_or_await(machine, cluster_name, formation, opts) do
+    case ControlPlaneGrowth.join_target(cluster_name, formation, Keyword.take(opts, [:members_of])) do
+      {:repair, members} -> repair(machine, cluster_name, members, opts)
       {:await, member} -> {:awaiting, {cluster_name, member}}
       :silent -> {:awaiting, :silent}
     end
   end
 
   # A member the group still counts whose server was lost here: never started again empty here (it would be a
-  # voter with no log, whose leader never sends it one), but repaired by a member, and awaited meanwhile.
-  defp repair(machine, cluster_name, members) do
-    member = ControlPlaneGrowth.request_repair(machine, cluster_name, members)
+  # voter with no log, whose leader never sends it one), but repaired by a member, and awaited meanwhile. With
+  # `repair: false` it is only awaited.
+  defp repair(machine, cluster_name, members, opts) do
+    request_repair = Keyword.get(opts, :request_repair, &ControlPlaneGrowth.request_repair/3)
+    member = if Keyword.get(opts, :repair, true), do: request_repair.(machine, cluster_name, members)
     {:awaiting, {cluster_name, member || hd(List.delete(members, node()) ++ members)}}
   end
 
