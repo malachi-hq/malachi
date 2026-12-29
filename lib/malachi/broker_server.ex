@@ -67,7 +67,8 @@ defmodule Malachi.BrokerServer do
   # instead: see `fence_and_seal/2` for why a waited-on network call belongs on one and not the other.
   @default_fence_timeout 1_000
   # Produce call timeout: must exceed every server-side completion path (replication no_quorum ~5s,
-  # the async-produce safety timer at 6s), so callers get a real error reply, never a call exit.
+  # the async-produce safety timer at 6s, and before it up to 3s for the topic's policy, see
+  # `Malachi.Cluster.PolicyStore.fetch_confirmed/2`), so callers get a real error reply, never a call exit.
   @produce_call_timeout 10_000
   # Safety net for an async produce whose replication result never arrives (e.g. the cast to a dead
   # primary was silently dropped): reply an error instead of leaving the caller to time out.

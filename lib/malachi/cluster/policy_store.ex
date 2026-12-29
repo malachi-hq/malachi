@@ -35,6 +35,11 @@ defmodule Malachi.Cluster.PolicyStore do
   # The dedicated ra cluster's name (see `Malachi.Application`). Reads and writes address the local member.
   @cluster Malachi.LogPolicies
 
+  # What `fetch_confirmed/2` waits for the local replica, and then for the leader. An append waits for both before the
+  # broker's own bound on it starts, so together they stay inside the `Malachi.BrokerServer` produce call's timeout.
+  @confirm_local_timeout 1_000
+  @confirm_leader_timeout 2_000
+
   @doc "The policy store's ra cluster name."
   @spec cluster_name() :: atom()
   def cluster_name, do: @cluster
@@ -87,13 +92,14 @@ defmodule Malachi.Cluster.PolicyStore do
 
   The local replica answers `nil` both for a name nothing defines and for a definition it has not received
   yet, so that answer is asked again of the leader (`fetch_all_linearizable/1`), whose failure is the error
-  answered. A name the local replica holds costs no more than `fetch/1`. Options, for a test: `:local` and
-  `:linearizable`, the two reads.
+  answered. A name the local replica holds costs no more than `fetch/1`. An append can be waiting for this, so
+  neither read may take long: the local replica has #{@confirm_local_timeout} ms, the leader
+  #{@confirm_leader_timeout}. Options, for a test: `:local` and `:linearizable`, the two reads.
   """
   @spec fetch_confirmed(Policy.name(), keyword()) :: {:ok, Policy.t() | nil} | {:error, term()}
   def fetch_confirmed(name, opts \\ []) do
-    local = Keyword.get(opts, :local, &fetch/1)
-    linearizable = Keyword.get(opts, :linearizable, &fetch_all_linearizable/0)
+    local = Keyword.get(opts, :local, &PolicyServer.get(server_id(), &1, @confirm_local_timeout))
+    linearizable = Keyword.get(opts, :linearizable, fn -> fetch_all_linearizable(@confirm_leader_timeout) end)
 
     with {:ok, nil} <- local.(name),
          {:ok, policies} <- linearizable.(),

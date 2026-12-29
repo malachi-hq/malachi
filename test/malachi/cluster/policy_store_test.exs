@@ -56,6 +56,18 @@ defmodule Malachi.Cluster.PolicyStoreTest do
       :ok = PolicyStore.define(name, %{default_ttl_ms: 5})
       assert PolicyStore.fetch_confirmed(name) == {:ok, %{default_ttl_ms: 5}}
     end
+
+    test "gives a local replica that does not answer a second, which an append may be waiting for", %{name: name} do
+      member = PolicyStore.cluster_name()
+      :ok = :sys.suspend(member)
+
+      try do
+        assert {elapsed_us, {:error, :timeout}} = :timer.tc(fn -> PolicyStore.fetch_confirmed(name) end)
+        assert elapsed_us in 900_000..3_000_000
+      after
+        :ok = :sys.resume(member)
+      end
+    end
   end
 
   test "a definition the cluster could not act on is refused", %{name: name} do
