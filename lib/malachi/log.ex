@@ -48,6 +48,7 @@ defmodule Malachi.Log do
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Directory
   alias Malachi.Storage.ElixirStore
+  alias Malachi.Storage.FileFormat
 
   @default_store ElixirStore
 
@@ -471,7 +472,8 @@ defmodule Malachi.Log do
   def directory_stored_bytes(directory), do: sum_files(directory, nil, 0, &file_size(directory, &1))
 
   @doc """
-  The format of the segment files in `directory`, from the magic of the first one that has a frame, or `nil`
+  The format of the segment files in `directory`, from the first one that has a frame
+  (`Malachi.Storage.FileFormat`), or `nil`
   when none does (no file, or files that hold nothing yet). Formats never mix inside a log.
   """
   @spec directory_format(Path.t()) :: Frames.format() | nil
@@ -479,8 +481,8 @@ defmodule Malachi.Log do
     case SegmentFiles.log_paths(directory) do
       {:ok, paths} ->
         Enum.find_value(paths, fn path ->
-          case head_of(path) do
-            {:ok, head} -> Frames.detect(head)
+          case FileFormat.of_path(path) do
+            {:ok, format} -> format
             {:error, _reason} -> nil
           end
         end)
@@ -530,8 +532,8 @@ defmodule Malachi.Log do
   # been measured. A batch file is scanned; one the scan reports damaged counts for nothing, so the copy reads
   # as short and is repaired rather than vouched for.
   defp scanned_logical_bytes(directory, base_offset, log, log_path) do
-    with {:ok, head} <- head_of(log_path) do
-      case Frames.detect(head) do
+    with {:ok, format} <- FileFormat.of_path(log_path) do
+      case format do
         :batch ->
           opts = [base_offset: base_offset] ++ Keyword.delete(log.segment_opts, :format)
 
@@ -584,16 +586,6 @@ defmodule Malachi.Log do
       with :ok <- File.write(temporary, Manifest.encode(manifest)) do
         File.rename(temporary, SegmentFiles.path(directory, id, :manifest))
       end
-    end
-  end
-
-  defp head_of(path) do
-    case File.open(path, [:read, :binary], &IO.binread(&1, 2)) do
-      {:ok, :eof} -> {:ok, <<>>}
-      {:ok, bytes} when is_binary(bytes) -> {:ok, bytes}
-      {:ok, {:error, reason}} -> {:error, reason}
-      {:error, :enoent} -> {:ok, <<>>}
-      {:error, _reason} = error -> error
     end
   end
 

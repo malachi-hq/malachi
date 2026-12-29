@@ -76,6 +76,7 @@ defmodule Malachi.Storage.ElixirStore do
   alias Malachi.Log.Segment
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Directory
+  alias Malachi.Storage.FileFormat
   alias Malachi.Storage.Preallocation
   alias Malachi.Storage.TailProof
   alias Malachi.Telemetry
@@ -251,9 +252,9 @@ defmodule Malachi.Storage.ElixirStore do
     if format in Frames.formats(), do: {:ok, format}, else: {:error, {:unknown_format, format}}
   end
 
-  # The format a file holds, from the magic of its first frame, checked against the one the caller expects.
-  # A file that opens with neither magic (empty, blank, or damaged right at the start) holds whatever the
-  # caller says, and its scan will report the damage if there is any. A file that holds the OTHER format is
+  # The format a file holds (`Malachi.Storage.FileFormat`), checked against the one the caller expects.
+  # A file that shows none (empty, blank, or damaged right at the start) holds whatever the caller says, and its
+  # scan will report the damage if there is any. A file that holds the OTHER format is
   # refused: the control plane registered the segment as one format, and writing or trusting the other
   # would make this copy differ from its peers.
   #
@@ -265,22 +266,14 @@ defmodule Malachi.Storage.ElixirStore do
     expected = Keyword.get(opts, :format)
 
     with {:ok, requested} <- requested_format(opts),
-         {:ok, head} <- head_bytes(file_descriptor) do
-      case {Frames.detect(head), expected} do
+         {:ok, found} <- FileFormat.of(file_descriptor, expected) do
+      case {found, expected} do
         {nil, nil} -> {:ok, nil}
         {nil, _expected} -> {:ok, requested}
         {^requested, _expected} -> {:ok, requested}
         {found, nil} -> {:ok, found}
         {found, _expected} -> {:error, {:format_mismatch, found, requested}}
       end
-    end
-  end
-
-  defp head_bytes(file_descriptor) do
-    case :file.pread(file_descriptor, 0, 2) do
-      {:ok, bytes} -> {:ok, bytes}
-      :eof -> {:ok, <<>>}
-      {:error, _reason} = error -> error
     end
   end
 
@@ -351,7 +344,15 @@ defmodule Malachi.Storage.ElixirStore do
          {:ok, shape} <- tail_shape(file_descriptor, valid_bytes, file_size),
          expected = segment.base_offset + record_count,
          {classification, key} =
-           proven(classify_tail(halt, shape), sealed?, file_descriptor, valid_bytes, expected, file_size, halt),
+           proven(
+             classify_tail(halt, shape),
+             sealed?,
+             {file_descriptor, format},
+             valid_bytes,
+             expected,
+             file_size,
+             halt
+           ),
          action = action_for(classification, sealed?),
          :ok <- apply_tail_action(action, file_descriptor, valid_bytes, shape, prealloc_bytes),
          {:ok, preallocated_to} <- recovered_preallocation(action, sealed?, prealloc_bytes) do
@@ -435,14 +436,14 @@ defmodule Malachi.Storage.ElixirStore do
   # acknowledged. So an active segment's torn tail is first checked for proof that its frame was written
   # whole (`Malachi.Storage.TailProof`), and kept as rot when there is any. A sealed segment skips it: its
   # tail is preserved whatever it is called. Answers the classification and the verdict key together.
-  defp proven(:torn, false, file_descriptor, valid_bytes, expected, file_size, halt) do
-    case TailProof.prove(file_descriptor, valid_bytes, expected, file_size, halt) do
+  defp proven(:torn, false, {file_descriptor, format}, valid_bytes, expected, file_size, halt) do
+    case TailProof.prove(file_descriptor, format || :record, valid_bytes, expected, file_size, halt) do
       {:rot, reason} -> {:rot, {:rot, reason}}
       :torn -> {:torn, :torn}
     end
   end
 
-  defp proven(classification, _sealed?, _file_descriptor, _valid_bytes, _expected, _file_size, halt),
+  defp proven(classification, _sealed?, _file, _valid_bytes, _expected, _file_size, halt),
     do: {classification, verdict_key(classification, halt)}
 
   defp readable({:read_error, reason}), do: {:error, reason}
