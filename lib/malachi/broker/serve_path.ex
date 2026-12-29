@@ -86,16 +86,20 @@ defmodule Malachi.Broker.ServePath do
   """
   @spec batch(map(), of_batch()) :: answer()
   def batch(
-        %{base_offset: base, count: count, codec: codec, inflated_size: inflated, payload: payload},
+        %{base_offset: base, count: count, codec: codec, inflated_size: _, payload: _} = header,
         %{floor: floor, ceiling: ceiling, accept: accept, max_bytes: max_bytes}
       ) do
     cond do
       base < floor or base + count > ceiling -> {:inflate, :boundary}
       codec not in accept -> {:inflate, :codec}
-      max(byte_size(payload), inflated) > max_bytes -> {:inflate, :budget}
+      weight(header) > max_bytes -> {:inflate, :budget}
       true -> :stored
     end
   end
 
   def batch(_unknown, _limits), do: {:inflate, :unknown}
+
+  @doc "What a batch counts for against the bytes a consumer asked for: its size stored or inflated, the larger."
+  @spec weight(map()) :: non_neg_integer()
+  def weight(%{inflated_size: inflated, payload: payload}), do: max(byte_size(payload), inflated)
 end

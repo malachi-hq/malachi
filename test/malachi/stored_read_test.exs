@@ -16,7 +16,7 @@ defmodule Malachi.Broker.StoredReadTest do
   alias Malachi.Test.TmpDir
 
   @segment {{"events", 0}, 0}
-  @limits %{max_bytes: 262_144, max_frame: 1_048_576}
+  @limits %{max_bytes: 262_144, max_frame: 1_048_576, accept: [:none, :zstd]}
 
   defp records(values), do: Enum.map(values, &Record.new(&1, key: "k", timestamp: 1))
   defp batch(values, codec), do: values |> records() |> Enum.map(&{&1, false}) |> BatchCodec.build(codec)
@@ -44,6 +44,12 @@ defmodule Malachi.Broker.StoredReadTest do
     {{name, node()}, pid, Path.join(Layout.segment_directory(directory, @segment), SegmentFiles.id(0) <> ".log")}
   end
 
+  # The records of the segment from `offset`, for a page that already holds some.
+  defp read(ref, segment_id, offset, max, limits) do
+    offer = %{segment: %{id: segment_id, length: nil}, take: :records}
+    StoredRead.read_segment(make_ref(), offer, ref, offset, max, limits)
+  end
+
   # A server of a release before `read_batches`.
   defp older(reply) do
     spawn_link(fn -> answer_as_older(reply) end)
@@ -64,7 +70,7 @@ defmodule Malachi.Broker.StoredReadTest do
 
     seen = fn traced ->
       calls =
-        CallTrace.calls(decoders, [pids: traced], fn -> send(self(), StoredRead.read(ref, @segment, 1, 9, @limits)) end)
+        CallTrace.calls(decoders, [pids: traced], fn -> send(self(), read(ref, @segment, 1, 9, @limits)) end)
 
       assert_received {:ok, [%Record{value: "b", offset: 1}, %Record{value: "c", offset: 2}]}
       calls
@@ -90,23 +96,23 @@ defmodule Malachi.Broker.StoredReadTest do
       {ref, _server, _path} = holding(values, format, codec)
 
       for offset <- 0..(total - 1) do
-        assert {:ok, [_ | _] = read} = StoredRead.read(ref, @segment, offset, max, %{@limits | max_bytes: max_bytes})
+        assert {:ok, [_ | _] = read} = read(ref, @segment, offset, max, %{@limits | max_bytes: max_bytes})
         assert {:ok, expected} = ReplicationServer.read(ref, @segment, offset, max)
         assert read == Enum.take(expected, length(read))
       end
 
-      assert StoredRead.read(ref, @segment, total, max, @limits) == :eof
+      assert read(ref, @segment, total, max, @limits) == :eof
     end
   end
 
   test "a server that does not know the call is read as before" do
     [record] = records(["old"])
-    assert StoredRead.read(older({:ok, [record]}), @segment, 0, 5, @limits) == {:ok, [record]}
-    assert StoredRead.read(older(:eof), @segment, 0, 5, @limits) == :eof
+    assert read(older({:ok, [record]}), @segment, 0, 5, @limits) == {:ok, [record]}
+    assert read(older(:eof), @segment, 0, 5, @limits) == :eof
   end
 
   test "a server that is gone fails the read" do
-    assert StoredRead.read({:no_such_server, node()}, @segment, 0, 5, @limits) == {:error, :unreachable}
+    assert read({:no_such_server, node()}, @segment, 0, 5, @limits) == {:error, :unreachable}
   end
 
   test "damage is answered as the server's own read answers it" do
@@ -118,29 +124,87 @@ defmodule Malachi.Broker.StoredReadTest do
     :ok = :file.pwrite(fd, first + 30, <<0xFFFFFFFF::32>>)
     :ok = :file.close(fd)
 
-    assert {:ok, [%{value: "b"}]} = StoredRead.read(ref, @segment, 1, 9, @limits)
-    assert StoredRead.read(ref, @segment, 2, 9, @limits) == ReplicationServer.read(ref, @segment, 2, 9)
+    assert {:ok, [%{value: "b"}]} = read(ref, @segment, 1, 9, @limits)
+    assert read(ref, @segment, 2, 9, @limits) == ReplicationServer.read(ref, @segment, 2, 9)
+  end
+
+  describe "for a page that holds nothing yet" do
+    @slice %{key_start: 0, key_end: 16, keyspace_size: 16}
+
+    defp offered(ref, offset, max, changes \\ %{}, limits \\ %{}) do
+      offer = %{
+        segment: %{id: @segment, state: :sealed, format: :batch, length: nil, expiry: :none},
+        reader: @slice,
+        source: @slice,
+        floor: 0,
+        ceiling: 1_000,
+        take: :any,
+        bytes: 0
+      }
+
+      StoredRead.read_segment(make_ref(), Map.merge(offer, changes), ref, offset, max, Map.merge(@limits, limits))
+    end
+
+    defp places({:stored, batches}), do: Enum.map(batches, &{&1.base_offset, &1.count})
+
+    test "whole batches are answered from the one holding the offset" do
+      {ref, _server, _path} = holding([~w(a b), ~w(c), ~w(d e)], :batch)
+      assert places(offered(ref, 1, 9)) == [{0, 2}, {2, 1}, {3, 2}]
+      assert places(offered(ref, 1, 2)) == [{0, 2}, {2, 1}]
+      assert places(offered(ref, 0, 9, %{ceiling: 4})) == [{0, 2}, {2, 1}]
+      assert offered(ref, 5, 9) == :eof
+    end
+
+    test "a page that holds batches takes only what still fits whole" do
+      {ref, _server, _path} = holding([~w(a b), ~w(c)], :batch)
+      held = %{take: :stored, bytes: 100}
+      assert places(offered(ref, 0, 2, held)) == [{0, 2}]
+      assert offered(ref, 0, 1, held) == {:stored, []}
+      assert offered(ref, 0, 9, held, %{max_bytes: 110}) == {:stored, []}
+      assert offered(ref, 0, 9, Map.put(held, :source, nil)) == {:stored, []}
+      assert offered(older({:ok, records(["old"])}), 0, 9, held) == {:stored, []}
+    end
+
+    test "records are answered with what kept their batches from being served" do
+      {ref, _server, _path} = holding([~w(a b), ~w(c)], :batch, :zstd)
+      assert places(offered(ref, 0, 9)) == [{0, 2}, {2, 1}]
+      assert {:inflated, :codec, [_, _, _]} = offered(ref, 0, 9, %{}, %{accept: [:none]})
+      assert {:inflated, :boundary, [%{value: "b"}, _]} = offered(ref, 1, 9, %{floor: 1})
+      assert {:inflated, :budget, [_ | _]} = offered(ref, 0, 9, %{}, %{max_bytes: 10})
+      assert {:inflated, :foreign_keys, [_ | _]} = offered(ref, 0, 9, %{source: nil})
+
+      {ref, _server, _path} = holding([~w(a b)], :record)
+      # The copy says how its frames are written, not the metadata.
+      assert {:inflated, :record_format, [_, _]} = offered(ref, 0, 9)
+      assert {:inflated, :unknown, [%{value: "old"}]} = offered(older({:ok, records(["old"])}), 0, 9)
+    end
+
+    test "a compressed batch served whole needs room for its stored size only" do
+      {ref, _server, _path} = holding([[String.duplicate("x", 1_100_000)]], :batch, :zstd)
+      assert places(offered(ref, 0, 9, %{}, %{max_bytes: 2_000_000})) == [{0, 1}]
+      assert {:error, {:large_batch, _bytes}} = offered(ref, 0, 9, %{}, %{max_bytes: 2_000_000, accept: [:none]})
+    end
   end
 
   describe "a large batch" do
     test "is answered with its stored size until the caller allows it" do
       {ref, _server, _path} = holding([["a"], [String.duplicate("x", 1_100_000)]], :batch)
-      assert {:ok, [%{value: "a"}]} = StoredRead.read(ref, @segment, 0, 9, @limits)
-      assert {:error, {:large_batch, bytes}} = StoredRead.read(ref, @segment, 1, 9, @limits)
+      assert {:ok, [%{value: "a"}]} = read(ref, @segment, 0, 9, @limits)
+      assert {:error, {:large_batch, bytes}} = read(ref, @segment, 1, 9, @limits)
       assert bytes > 1_100_000
-      assert {:ok, [%{offset: 1}]} = StoredRead.read(ref, @segment, 1, 9, %{@limits | max_frame: bytes})
+      assert {:ok, [%{offset: 1}]} = read(ref, @segment, 1, 9, %{@limits | max_frame: bytes})
     end
 
     test "counts what it inflates to" do
       {ref, _server, _path} = holding([[String.duplicate("x", 1_100_000)]], :batch, :zstd)
-      assert {:error, {:large_batch, bytes}} = StoredRead.read(ref, @segment, 0, 9, @limits)
+      assert {:error, {:large_batch, bytes}} = read(ref, @segment, 0, 9, @limits)
       assert bytes > 1_100_000
-      assert {:ok, [_record]} = StoredRead.read(ref, @segment, 0, 9, %{@limits | max_frame: bytes})
+      assert {:ok, [_record]} = read(ref, @segment, 0, 9, %{@limits | max_frame: bytes})
     end
 
     test "batches that compress to little stop the read once they inflate to the limit together" do
       {ref, _server, _path} = holding(List.duplicate([String.duplicate("x", 400_000)], 5), :batch, :zstd)
-      assert {:ok, [%{offset: 0}, %{offset: 1}]} = StoredRead.read(ref, @segment, 0, 9, @limits)
+      assert {:ok, [%{offset: 0}, %{offset: 1}]} = read(ref, @segment, 0, 9, @limits)
     end
   end
 

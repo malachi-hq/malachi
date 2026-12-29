@@ -9,7 +9,10 @@ defmodule Malachi.Broker.SegmentRead do
 
   alias Malachi.Broker
   alias Malachi.Broker.ReadView
+  alias Malachi.Broker.ServePath
   alias Malachi.Broker.Skip
+  alias Malachi.Broker.StoredRead
+  alias Malachi.Log.BatchFrame
   alias Malachi.Log.Holes
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -38,7 +41,8 @@ defmodule Malachi.Broker.SegmentRead do
   end
 
   @doc """
-  `read_located/5` in the segment it located.
+  `read_located/5` in the segment it located. A `read_fun` that may answer whole batches
+  (`Malachi.Broker.StoredRead.read_segment/6`) has them handed on as they are, with where the read started.
   """
   @spec read_in(
           ReadView.t(),
@@ -48,7 +52,11 @@ defmodule Malachi.Broker.SegmentRead do
           pos_integer(),
           Broker.read_fun()
         ) ::
-          {:ok, [Record.t()], non_neg_integer()} | :eof | {:error, term()}
+          {:ok, [Record.t()], non_neg_integer()}
+          | {:inflated, ServePath.reason(), [Record.t()], non_neg_integer()}
+          | {:stored, [BatchFrame.header()], non_neg_integer()}
+          | :eof
+          | {:error, term()}
   def read_in(view, range_id, segment, offset, max_records, read_fun) do
     # Never below the segment's base: `locate_segment/3` steps up when the requested offset falls
     # in a hole, and asking a segment for an offset it never held is not a question it can answer.
@@ -86,7 +94,7 @@ defmodule Malachi.Broker.SegmentRead do
   for a copy that cannot answer. The head is asked whatever its node, as it always was.
   """
   @spec read_segment(Metadata.segment_meta(), non_neg_integer(), pos_integer(), Broker.read_fun()) ::
-          {:ok, [Record.t()]} | :eof | {:error, term()}
+          StoredRead.answer() | :eof | {:error, term()}
   def read_segment(%{length: length} = segment, start, budget, read_fun) when is_integer(length) do
     copies = readable_copies(segment.replica_set)
     read_sealed(copies, segment.id, start, budget, read_fun, %{empty: false, refused: nil})
@@ -118,6 +126,12 @@ defmodule Malachi.Broker.SegmentRead do
       {:ok, []} ->
         read_sealed(others, segment_id, start, budget, read_fun, %{seen | empty: true})
 
+      {:stored, _batches} = stored ->
+        stored
+
+      {:inflated, _reason, [_ | _]} = inflated ->
+        inflated
+
       # Every copy holds that batch: the reader makes room for it and asks again.
       {:error, {:large_batch, _bytes}} = large ->
         large
@@ -131,6 +145,8 @@ defmodule Malachi.Broker.SegmentRead do
   end
 
   defp with_start({:ok, records}, start), do: {:ok, records, start}
+  defp with_start({:inflated, reason, records}, start), do: {:inflated, reason, records, start}
+  defp with_start({:stored, batches}, start), do: {:stored, batches, start}
   defp with_start(other, _start), do: other
 
   @doc """
@@ -148,8 +164,8 @@ defmodule Malachi.Broker.SegmentRead do
   """
   @spec read_budget(ReadView.t(), Metadata.range_id(), Metadata.segment_meta(), non_neg_integer(), pos_integer()) ::
           pos_integer() | :eof
-  def read_budget(_view, _range_id, %{length: length} = segment, start, max_records) when is_integer(length) do
-    remaining = sealed_end(segment) - start
+  def read_budget(view, range_id, %{length: length} = segment, start, max_records) when is_integer(length) do
+    remaining = readable_end(view, range_id, segment) - start
 
     # A non-positive remainder means the read starts at or above the sealed edge, which for a segment
     # `locate_segment/3` handed back can only be a zero-length seal reached through
@@ -164,10 +180,15 @@ defmodule Malachi.Broker.SegmentRead do
   # taken are read by the next push (a produce wakes it), so the cap loses nothing; what it rules out is
   # reading through a view taken before a seal reached it, which still shows the segment as active and
   # would otherwise read past the sealed edge into the surplus described above.
-  def read_budget(view, range_id, _active_segment, start, max_records) do
-    remaining = view_end(view, range_id) - start
+  def read_budget(view, range_id, active_segment, start, max_records) do
+    remaining = readable_end(view, range_id, active_segment) - start
     if remaining > 0, do: min(max_records, remaining), else: :eof
   end
+
+  @doc "Where what may be read of `segment` ends: its sealed edge, or the end of the range in the view while it is active."
+  @spec readable_end(ReadView.t(), Metadata.range_id(), Metadata.segment_meta()) :: non_neg_integer()
+  def readable_end(_view, _range_id, %{length: length} = segment) when is_integer(length), do: sealed_end(segment)
+  def readable_end(view, range_id, _active_segment), do: view_end(view, range_id)
 
   @doc """
   Where `range_id` ends as the view saw it, 0 when the frontend never learned an end.

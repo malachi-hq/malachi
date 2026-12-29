@@ -7,11 +7,14 @@ defmodule Malachi.Wire.Batch do
 
   `payload` is the entries, one after the other, compressed with `codec` or not; `inflated_size` is their
   size once inflated, and `count` how many there are. Every entry is a record (`Malachi.Wire.encode_record/1`)
-  behind a flags byte. A produce batch holds plain entries; a consume batch holds positioned ones, each
-  also behind the position its record has in its range:
+  behind a flags byte. A produce batch holds plain entries; one the broker built for a consumer holds positioned
+  ones, each also behind the position its record has in its range:
 
       plain:       <<flags::8, record>>
       positioned:  <<source_index::16, offset::64, flags::8, record>>
+
+  A consume page carries plain batches too, the ones it sends as they are stored, each behind the offset of its first
+  record (`Malachi.Wire.encode_page/1`).
 
   A record's position is raw, `{source_index, offset}`, not the opaque token a page's `next` is
   (`Malachi.Position`): it is transport, what a reader acks with and counts by, and a client must not hand
@@ -31,6 +34,7 @@ defmodule Malachi.Wire.Batch do
   """
 
   alias Malachi.BatchCodec
+  alias Malachi.Log.BatchFrame
 
   @typedoc "How a batch's payload is encoded: as is, or compressed with zstd."
   @type codec :: BatchCodec.codec()
@@ -71,6 +75,11 @@ defmodule Malachi.Wire.Batch do
 
     <<codec_code(codec)::8, length(entries)::32, inflated_size::32, byte_size(payload)::32, payload::binary>>
   end
+
+  @doc "The batch a stored frame holds (`t:Malachi.Log.BatchFrame.header/0`), its payload as it is."
+  @spec stored(BatchFrame.header()) :: iodata()
+  def stored(%{codec: codec, count: count, inflated_size: inflated_size, payload: payload}),
+    do: [<<codec_code(codec)::8, count::32, inflated_size::32, byte_size(payload)::32>>, payload]
 
   @doc """
   Splits one batch off the front of `binary`: its header and what follows it. Raises on a batch whose

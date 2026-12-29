@@ -57,7 +57,15 @@ defmodule Malachi.Broker.SealedReadsTest do
   end
 
   defp read(key, segment, offset, max \\ 10),
-    do: StoredRead.read_segment(key, segment, hd(segment.replica_set), offset, max, @limits)
+    do:
+      StoredRead.read_segment(
+        key,
+        %{segment: segment, take: :records},
+        hd(segment.replica_set),
+        offset,
+        max,
+        Map.put(@limits, :accept, [:none])
+      )
 
   # How many of each path `fun` counted.
   defp counted(fun) do
@@ -88,6 +96,7 @@ defmodule Malachi.Broker.SealedReadsTest do
             window: 1,
             max: 1,
             max_bytes: 1_048_576,
+            accept: [:none],
             allowed: fn -> :ok end
           },
           Map.new(opts)
@@ -103,7 +112,11 @@ defmodule Malachi.Broker.SealedReadsTest do
 
     calls =
       CallTrace.calls(@loop_reads, fn ->
-        assert {:ok, %{next: {0, 6}}, 6} = ConsumeStreams.read_page(view, ctx.root, {0, 0}, 6, 1_048_576, nil)
+        # a page of whole batches ends where the segment does
+        for start <- [0, 2, 4] do
+          next = {0, start + 2}
+          assert {:ok, %{next: ^next}, 2} = ConsumeStreams.read_page(view, ctx.root, {0, start}, 6, 1_048_576, nil)
+        end
       end)
 
     assert calls == []
@@ -113,10 +126,10 @@ defmodule Malachi.Broker.SealedReadsTest do
 
     calls =
       CallTrace.calls(@loop_reads, fn ->
-        assert {:ok, _page, 6} = ConsumeStreams.read_page(view, ctx.root, {0, 0}, 6, 1_048_576, nil)
+        assert {:ok, _page, 2} = ConsumeStreams.read_page(view, ctx.root, {0, 0}, 6, 1_048_576, nil)
       end)
 
-    assert length(calls) == 3
+    assert [_one_read] = calls
   end
 
   test "each path is counted, and a segment still being written is neither", ctx do
@@ -176,14 +189,15 @@ defmodule Malachi.Broker.SealedReadsTest do
   end
 
   test "a stream closes its file when it is closed, and when it loses its permission", ctx do
-    {streams, wake} = open_stream(ctx, [])
+    # pages of one record, which leave the batch, and so the segment, unfinished
+    {streams, wake} = open_stream(ctx, max_bytes: 1)
     assert {streams, [_pushed]} = ConsumeStreams.handle_message(streams, wake)
     assert ConsumeLimits.in_use().sealed_files == 1
     assert {:ok, _streams} = ConsumeStreams.close(streams, 1)
     assert ConsumeLimits.in_use().sealed_files == 0
 
     {:ok, allowed} = Agent.start_link(fn -> :ok end)
-    {streams, wake} = open_stream(ctx, window: 5, allowed: fn -> Agent.get(allowed, & &1) end)
+    {streams, wake} = open_stream(ctx, window: 5, max_bytes: 1, allowed: fn -> Agent.get(allowed, & &1) end)
     assert {streams, [_pushed]} = ConsumeStreams.handle_message(streams, wake)
     assert ConsumeLimits.in_use().sealed_files == 1
     Agent.update(allowed, fn _ok -> {:error, :permission_denied} end)
@@ -252,7 +266,7 @@ defmodule Malachi.Broker.SealedReadsTest do
     assert {:ok, [%{value: "a0"}]} = read(:k, segment, 0, 1)
     :ok = BrokerServer.delete_segment(ctx.server, segment.id)
     assert {:ok, [%{value: "b0"}]} = read(:k, segment, 1, 1)
-    assert {:ok, %{next: {0, 6}, expired: 2}, 4} = page(ctx, 0)
+    assert {:ok, %{next: {0, 4}, expired: 2}, 2} = page(ctx, 0)
   end
 
   test "a node out of descriptors fails the read without asking the server, and without giving up", ctx do

@@ -50,12 +50,13 @@ const API = {
   openStream: 26,
   append: 27,
   closeStream: 28,
-  openConsume: 29,
   consumeAck: 30,
-  fetchRange: 31,
   joinGroup: 32,
   groupHeartbeat: 33,
   commitOffsets: 34,
+  // 29 and 31 were these two before a page carried batches as they are stored
+  openConsume: 39,
+  fetchRange: 40,
 };
 
 const OK = 0;
@@ -490,6 +491,8 @@ const zlib = require('zlib');
 const BROKER_STATUSES = ['alive', 'suspect', 'dead'];
 const RANGE_STATES = ['active', 'sealed'];
 const CODECS = ['none', 'zstd'];
+// how the batches of a consume page are framed, by code
+const PAGE_LAYOUTS = ['stored', 'positioned'];
 const PUSH_KINDS = ['append_ack', 'moved', 'records'];
 
 function u8(n) {
@@ -687,8 +690,11 @@ function encodeFetchRangeReq(req) {
 }
 
 // A page (fetch_range's answer, and the body of a records push): where the next page starts, as the token to
-// resume from and commit (`next`) and as the raw position to ack with (`ack`); the batch stays encoded, for
-// decodeBatch.
+// resume from and commit (`next`) and as the raw position to ack with (`ack`), how many records at the front of the
+// first batch the reader already had (`skip`), and its batches, still encoded: { base_offset, batch }. In layout
+// 'stored' they are plain batches as the broker keeps them, the record at place i having the raw position
+// [source, base_offset + i]; in 'positioned' each record has its own and base_offset is null. pageCount and pageEntries
+// read either.
 function readPage(r) {
   const page = {
     next: readToken(r),
@@ -698,8 +704,31 @@ function readPage(r) {
     expired: r.num64(),
     expired_exact: r.u8() === 1,
   };
-  page.batch = readBatch(r);
+  page.source = r.u16();
+  page.layout = codeOf(PAGE_LAYOUTS, r.u8());
+  const count = r.u16();
+  page.batches = [];
+  for (let i = 0; i < count; i++) {
+    const baseOffset = page.layout === 'stored' ? r.num64() : null;
+    page.batches.push({ base_offset: baseOffset, batch: readBatch(r) });
+  }
   return page;
+}
+
+// How many records a page brings its reader, from the batch headers: nothing is inflated.
+function pageCount(page) {
+  const total = page.batches.reduce((sum, { batch }) => sum + batchHeader(batch).count, 0);
+  return Math.max(0, total - page.skip);
+}
+
+// The records a page brings its reader, { position, record, tombstone } each, without the `skip` it already had. No
+// batch may inflate past `maxInflatedBytes`.
+function pageEntries(page, { maxInflatedBytes }) {
+  const entries = page.batches.flatMap(({ base_offset: base, batch }) => {
+    if (page.layout === 'positioned') return decodeBatch(batch, { maxInflatedBytes, layout: 'positioned' });
+    return decodeBatch(batch, { maxInflatedBytes }).map((e, i) => ({ position: [page.source, base + i], ...e }));
+  });
+  return entries.slice(page.skip);
 }
 
 function decodePage(payload) {
@@ -907,6 +936,8 @@ module.exports = {
   encodeConsumeAckReq,
   encodeFetchRangeReq,
   decodePage,
+  pageCount,
+  pageEntries,
   decodePush,
   encodeJoinGroupReq,
   encodeGroupHeartbeatReq,

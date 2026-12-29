@@ -386,8 +386,7 @@ defmodule Malachi.TCPProtocol do
   # A consume stream on one range (`Malachi.ConsumeStreams`), opened where the range is served, against
   # the routes the client read, as a producer stream is. It spends one token of the subscribe quota (the
   # `:subscribe` rate-limit action; `read_allowed/2` says when): the credit window, not a quota, bounds what
-  # it reads. The
-  # pages go out with codec `none`, so a client that does not accept it is refused.
+  # it reads. A page the broker builds goes out with codec `none`, so a client that does not accept it is refused.
   defp open_consume(correlation_id, payload, session) do
     req = Wire.decode_open_consume_req(payload)
 
@@ -409,6 +408,7 @@ defmodule Malachi.TCPProtocol do
          window: stream_window(req.window),
          max: fetch_max(req.max),
          max_bytes: page_bytes(req.max_bytes),
+         accept: req.accept,
          # checked again before every page, as an append is: an operator can revoke either while it is open
          allowed: fn -> consume_allowed(session, req.topic) end
        }}
@@ -447,7 +447,8 @@ defmodule Malachi.TCPProtocol do
          start: start,
          wait_ms: fetch_wait(req.wait_ms),
          max: fetch_max(req.max),
-         max_bytes: page_bytes(req.max_bytes)
+         max_bytes: page_bytes(req.max_bytes),
+         accept: req.accept
        }}
     end
   end
@@ -470,7 +471,9 @@ defmodule Malachi.TCPProtocol do
   # A page whose batch finds no memory on the node (`Malachi.ConsumeLimits`) is tried again for up to a second, whatever
   # the request's wait: that one is for records to come, and these are here.
   defp fetch_page(fetch, position, view, reporter, tries) do
-    case ConsumeStreams.read_page(view, fetch.range_id, position, fetch.max, fetch.max_bytes, reporter) do
+    %{range_id: range_id, max: max, max_bytes: max_bytes, accept: accept} = fetch
+
+    case ConsumeStreams.read_page(view, range_id, position, max, max_bytes, reporter, accept) do
       {:error, :overloaded} when tries > 1 ->
         Process.sleep(@fetch_room_ms)
         fetch_page(fetch, position, view, reporter, tries - 1)

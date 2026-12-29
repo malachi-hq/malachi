@@ -71,7 +71,7 @@ defmodule Malachi.ConsumeLargeBatchesTest do
     end
 
     assert {:ok, %{records: [_, _, _], next: {0, 3}, more?: true}} =
-             ConsumePage.read(view, ctx.root, {0, 0}, 100, read, 500_000)
+             ConsumePage.read(view, ctx.root, {0, 0}, 100, read, max_bytes: 500_000)
 
     for offset <- 0..2, do: assert_received({:read, ^offset})
     refute_received {:read, _offset}
@@ -95,6 +95,7 @@ defmodule Malachi.ConsumeLargeBatchesTest do
         window: 10,
         max: 10,
         max_bytes: 1_048_576,
+        accept: [:none],
         allowed: fn -> :ok end
       })
 

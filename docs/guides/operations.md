@@ -740,8 +740,15 @@ Messages with a [TTL](per-topic-retention.md#message-ttl):
   was the reader's. A steady rate means consumers spend reads on expired data: they run behind the TTL, or
   start over a history that is mostly expired.
 
-How consumers read sealed segments:
+How consumers are served:
 
+- **`malachi_consume_pages_total{mode,reason}`**: pages with records. `stored` ones carry batches as they are on
+  disk, which costs the node no work per record. `inflated` ones were opened and built record by record, and
+  `reason` says why: `record_format` (the segment was written with the batch format off), `ttl` (some record of it
+  expires, or the copy cannot tell), `foreign_keys` (history of the range before a split), `boundary` (a purge or the
+  end of what is durable falls inside a batch), `lost`, `codec` (the client does not accept the batch's), `budget` (a
+  batch larger than the client's `max_bytes`), `rewrite` or `unknown` (the copy's server is of an older release, or
+  the batch did not read).
 - **`malachi_consume_sealed_reads_total{path}`**: `local` is a read of this node's own copy, made by the
   consumer's connection from the files; `server` is one a replication server answered, on this node or another,
   in the process that also takes the writes. A share of `server` that stays high means the node serving the

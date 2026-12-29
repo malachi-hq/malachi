@@ -252,7 +252,7 @@ class MalachiClient {
     return wire.decodeTopicRoutesResp(await this._request(wire.API.topicRoutes, wire.encodeTopicRoutesReq(topic)));
   }
 
-  // One page of one range (`fetch_range`, key 31): `req` as encodeFetchRangeReq takes it. Resolves with the
+  // One page of one range (`fetch_range`, key 40): `req` as encodeFetchRangeReq takes it. Resolves with the
   // decoded page (its batch still encoded), or rejects with the refusal.
   async fetchRange(req) {
     return wire.decodePage(await this._request(wire.API.fetchRange, wire.encodeFetchRangeReq(req)));

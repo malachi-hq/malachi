@@ -355,7 +355,7 @@ defmodule Malachi.BrokerServer do
   def scan_view(server, topic, timeout \\ 5_000), do: GenServer.call(server, {:scan_view, topic}, timeout)
 
   @doc """
-  The read of one page of `range_id` from `start` (`fetch_range`, wire key 31), served where the range is
+  The read of one page of `range_id` from `start` (`fetch_range`, wire key 40), served where the range is
   read, as `open_consume/4` is: `{:ok, position, view, skip_reporter}` once the range holds records past
   `position`, or after `wait_ms` without any (the read then finds none), for the caller to read through
   `view`. `{:moved, reason, targets}` or `{:error, reason}` as `open_consume/4` answers.

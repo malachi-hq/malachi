@@ -22,7 +22,6 @@ defmodule Malachi.MessageTtlTest do
   alias Malachi.Metadata
   alias Malachi.Test.UnfenceablePrimary
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @moduletag :tmp_dir
 
@@ -466,6 +465,7 @@ defmodule Malachi.MessageTtlTest do
           window: 1,
           max: 1,
           max_bytes: 1_048_576,
+          accept: [:none],
           allowed: fn -> :ok end
         })
 
@@ -495,8 +495,7 @@ defmodule Malachi.MessageTtlTest do
       {:ok, body, <<>>} = Wire.decode_frame(frame)
       {20, 0, payload} = Wire.decode_response(body)
       {:records, page} = Wire.decode_push(payload)
-      {%{count: count}, _rest} = Batch.split(page.batch)
-      seen = seen ++ [%{records: count, ack: page.ack}]
+      seen = seen ++ [%{records: Wire.page_count(page), ack: page.ack}]
 
       if page.ack == last do
         seen

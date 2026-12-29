@@ -1,10 +1,11 @@
 defmodule Malachi.Broker.StoredRead do
   @moduledoc """
-  Reads records of a segment from one of its copies as the frames the copy stores, and decodes them in the caller:
-  the `t:Malachi.Broker.read_fun/0` of a consumer's connection. The `Malachi.Cluster.ReplicationServer` that holds the
-  copy only moves bytes, so decoding for many consumers does not hold back the writes it also serves.
+  Reads a segment from one of its copies as the frames the copy stores, for a consumer's connection, which hands them on
+  as they are when `Malachi.Broker.ServePath` says it may, and decodes them itself otherwise. The
+  `Malachi.Cluster.ReplicationServer` that holds the copy only moves bytes, so serving many consumers does not hold back
+  the writes it also serves.
 
-  A batch is decoded from the record asked for to the last one asked for, never whole for the sake of a part.
+  A batch that is decoded is from the record asked for to the last one asked for, never whole for the sake of a part.
 
   ## Large batches
 
@@ -15,86 +16,176 @@ defmodule Malachi.Broker.StoredRead do
 
   ## When the frames cannot be read
 
-  Damage, a gap in the offsets, or a server of a release without `read_batches` is answered by
+  Damage, a gap in the offsets, or a server of a release without `read_batches` is answered, in records, by
   `Malachi.Cluster.ReplicationServer.read/4`, which serves every record it can vouch for around the damage.
   """
 
   alias Malachi.Broker.SealedReads
+  alias Malachi.Broker.ServePath
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Log.BatchFrame
   alias Malachi.Log.Frames
   alias Malachi.Log.Record
   alias Malachi.Metadata
-  alias Malachi.Storage.SegmentStore
 
   # What one read of a file here takes at most, unless one batch is larger, as the server takes for one it answers.
   @read_bytes 262_144
 
-  @doc """
-  `read/5` of `segment`, from the files of this node's own copy when it is sealed and they can be read here
-  (`Malachi.Broker.SealedReads`, under `key`), and from the server `copy` otherwise.
+  @typedoc """
+  The segment to read and what decides whether its batches may be served as stored (`Malachi.Broker.ServePath`): the
+  range read (`reader`), the one of its history the segment is of (`source`), the first offset a purge left (`floor`)
+  and where the segment may be read up to (`ceiling`).
+
+  `take` is what the page can still hold: `:any` for one that holds no record yet, `:stored` for one that holds `bytes`
+  of whole batches, and `:records` for one that holds records.
   """
-  @spec read_segment(
-          SealedReads.key(),
-          Metadata.segment_meta(),
-          term(),
-          non_neg_integer(),
-          pos_integer(),
-          SegmentStore.read_limits()
-        ) :: {:ok, [Record.t()]} | :eof | {:error, term()}
-  def read_segment(key, segment, copy, offset, max_records, limits) do
-    limits = %{limits | max_bytes: min(limits.max_bytes, @read_bytes)}
+  @type offer :: %{
+          segment: Metadata.segment_meta(),
+          reader: Metadata.range_meta(),
+          source: Malachi.Keyspace.slice() | nil,
+          floor: non_neg_integer(),
+          ceiling: non_neg_integer(),
+          take: :any | :stored | :records,
+          bytes: non_neg_integer()
+        }
 
-    case SealedReads.read(key, segment, offset, max_records, limits) do
-      {:ok, run} -> decoded_here(run, key, segment, copy, offset, max_records, limits)
-      {:large_frame, bytes} -> {:error, {:large_batch, bytes}}
-      {:error, _reason} = error -> error
-      :server -> read(copy, segment.id, offset, max_records, limits)
-    end
-  end
+  @typedoc "The bytes the consumer asked for, the largest batch there is memory for, and the codecs it accepts."
+  @type limits :: %{max_bytes: non_neg_integer(), max_frame: pos_integer(), accept: [atom()]}
 
-  defp decoded_here(run, key, segment, copy, offset, max_records, limits) do
-    case records(run.format, run.bytes, offset, max_records, limits.max_frame) do
-      {:ok, [_ | _] = records} = read ->
-        SealedReads.served(key, List.last(records).offset)
-        read
+  @typedoc """
+  What a read brought: records, whole batches as they are stored, or records of batches that could not be served so,
+  and why. A page that holds whole batches is answered `{:stored, []}` when the next one is not for it.
+  """
+  @type answer ::
+          {:ok, [Record.t()]}
+          | {:stored, [BatchFrame.header()]}
+          | {:inflated, ServePath.reason(), [Record.t()]}
 
-      {:error, {:large_batch, _bytes}} = large ->
-        large
+  @doc """
+  Reads the segment of `offer` from `offset`, about `max_records` records, from the files of this node's own copy when
+  it is sealed and they can be read here (`Malachi.Broker.SealedReads`, under `key`), and from the server `copy`
+  otherwise.
 
-      unreadable ->
-        SealedReads.fail(key, unreadable)
-        read(copy, segment.id, offset, max_records, limits)
-    end
-  end
+  Whole batches come from the one that holds `offset` on. The first of a page comes whatever `max_records` says; the
+  others only when they fit in it.
+  """
+  @spec read_segment(SealedReads.key(), offer(), term(), non_neg_integer(), pos_integer(), limits()) ::
+          answer() | :eof | {:error, term()}
+  def read_segment(key, %{segment: segment} = offer, copy, offset, max_records, limits) do
+    read_limits = %{max_bytes: min(limits.max_bytes, @read_bytes), max_frame: limits.max_frame}
 
-  @doc "Reads up to `max_records` records of `segment_id` from `offset`, held by the server `copy`."
-  @spec read(term(), term(), non_neg_integer(), pos_integer(), SegmentStore.read_limits()) ::
-          {:ok, [Record.t()]} | :eof | {:error, term()}
-  def read(copy, segment_id, offset, max_records, limits) do
-    case ReplicationServer.read_batches(copy, segment_id, offset, max_records, limits) do
+    case SealedReads.read(key, segment, offset, max_records, read_limits) do
       {:ok, run} ->
-        decoded(run, copy, segment_id, offset, max_records, limits.max_frame)
+        case served(run, offer, offset, max_records, limits) do
+          {:unreadable, reason} ->
+            SealedReads.fail(key, reason)
+            read_server(offer, copy, offset, max_records, limits, read_limits)
+
+          answer ->
+            tell_served(key, answer)
+            answer
+        end
+
+      {:large_frame, bytes} ->
+        {:error, {:large_batch, bytes}}
+
+      {:error, _reason} = error ->
+        error
+
+      :server ->
+        read_server(offer, copy, offset, max_records, limits, read_limits)
+    end
+  end
+
+  defp tell_served(key, {:stored, [_ | _] = batches}),
+    do: SealedReads.served(key, BatchFrame.end_offset(List.last(batches)) - 1)
+
+  defp tell_served(key, {:inflated, _reason, records}), do: SealedReads.served(key, List.last(records).offset)
+  defp tell_served(key, {:ok, records}), do: SealedReads.served(key, List.last(records).offset)
+  defp tell_served(_key, _nothing_served), do: :ok
+
+  defp read_server(%{segment: %{id: segment_id}} = offer, copy, offset, max_records, limits, read_limits) do
+    vouched = fn -> copy |> ReplicationServer.read(segment_id, offset, max_records) |> as_records(offer) end
+
+    case ReplicationServer.read_batches(copy, segment_id, offset, max_records, read_limits) do
+      {:ok, run} ->
+        case served(run, offer, offset, max_records, limits) do
+          {:unreadable, _reason} -> vouched.()
+          answer -> answer
+        end
 
       {:large_frame, bytes} ->
         {:error, {:large_batch, bytes}}
 
       {:error, :unknown_call} ->
-        ReplicationServer.read(copy, segment_id, offset, max_records)
+        vouched.()
 
       {:error, {reason, _at, _what}} when reason in [:damaged, :offset_gap] ->
-        ReplicationServer.read(copy, segment_id, offset, max_records)
+        vouched.()
 
       eof_or_error ->
         eof_or_error
     end
   end
 
-  defp decoded(run, copy, segment_id, offset, max_records, max_frame) do
-    case records(run.format, run.bytes, offset, max_records, max_frame) do
+  # Records the server decoded itself.
+  defp as_records({:ok, [_ | _] = records}, %{take: :any}), do: {:inflated, :unknown, records}
+  defp as_records({:ok, [_ | _]}, %{take: :stored}), do: {:stored, []}
+  defp as_records(answer, _offer), do: answer
+
+  defp served(run, %{take: :records}, offset, max_records, limits), do: inflated(run, offset, max_records, limits)
+
+  defp served(run, offer, offset, max_records, limits) do
+    with :stored <- segment_answer(run, offer),
+         {:ok, header, _size, rest} <- BatchFrame.split(run.bytes),
+         :stored <- ServePath.batch(header, room(offer, limits, offer.bytes)) do
+      wanted = max_records - (BatchFrame.end_offset(header) - offset)
+
+      if offer.take == :stored and wanted < 0,
+        do: {:stored, []},
+        else: {:stored, [header | following(rest, offer, limits, wanted, offer.bytes + ServePath.weight(header))]}
+    else
+      {:inflate, _reason} when offer.take == :stored ->
+        {:stored, []}
+
+      {:inflate, reason} ->
+        with {:ok, records} <- inflated(run, offset, max_records, limits), do: {:inflated, reason, records}
+
+      unreadable ->
+        {:unreadable, unreadable}
+    end
+  end
+
+  # The format of the frames is what the copy says it is, whatever the metadata thinks.
+  defp segment_answer(%{format: :batch} = run, offer) do
+    ServePath.segment(%{
+      reader: offer.reader,
+      source: offer.source,
+      segment: offer.segment,
+      unstamped?: Map.get(run, :stamped) == 0,
+      rewrite: :none
+    })
+  end
+
+  defp segment_answer(_run, _offer), do: {:inflate, :record_format}
+
+  defp room(offer, limits, bytes),
+    do: %{floor: offer.floor, ceiling: offer.ceiling, accept: limits.accept, max_bytes: limits.max_bytes - bytes}
+
+  defp following(bytes, offer, limits, wanted, taken) do
+    with {:ok, %{count: count} = header, _size, rest} when count <= wanted <- BatchFrame.split(bytes),
+         :stored <- ServePath.batch(header, room(offer, limits, taken)) do
+      [header | following(rest, offer, limits, wanted - count, taken + ServePath.weight(header))]
+    else
+      _the_next_page_starts_there -> []
+    end
+  end
+
+  defp inflated(run, offset, max_records, limits) do
+    case records(run.format, run.bytes, offset, max_records, limits.max_frame) do
       {:ok, [_ | _]} = read -> read
       {:error, {:large_batch, _bytes}} = large -> large
-      _nothing_readable -> ReplicationServer.read(copy, segment_id, offset, max_records)
+      nothing_readable -> {:unreadable, nothing_readable}
     end
   end
 

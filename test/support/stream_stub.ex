@@ -181,7 +181,7 @@ defmodule Malachi.Test.StreamStub do
   defp serve(stub, sock) do
     case :gen_tcp.recv(sock, 0) do
       {:ok, <<api_key::16, corr::32, payload::binary>>} ->
-        if api_key == 29, do: took_consume(stub, corr, payload)
+        if api_key == Wire.open_consume_key(), do: took_consume(stub, corr, payload)
 
         case override(stub, api_key) do
           :close ->
@@ -286,9 +286,9 @@ defmodule Malachi.Test.StreamStub do
   end
 
   # An open_consume: the next stream id, read from where it asks; with `{:push_on_open, values}` given for
-  # key 29 (`values` at offsets 0, 1, ... of source 0), a page of those at or past that position follows the
+  # key 39 (`values` at offsets 0, 1, ... of source 0), a page of those at or past that position follows the
   # answer at once, as a broker with records to read pushes it, and none when it asks past them all.
-  defp answer(stub, sock, 29, corr, payload, reply) do
+  defp answer(stub, sock, 39, corr, payload, reply) do
     %{start: start, topic: topic, range: range} = Wire.decode_open_consume_req(payload)
 
     id =
@@ -309,16 +309,16 @@ defmodule Malachi.Test.StreamStub do
           :positioned
         )
 
-      page = page({topic, range}, length(values), batch)
+      page = page({topic, range}, length(values), [{nil, batch}])
       :gen_tcp.send(sock, ok_body(corr, IO.iodata_to_binary(Wire.encode_push(:records, Map.put(page, :stream_id, id)))))
     end
   end
 
   # A fetch_range: an empty page, ending where it asked from.
-  defp answer(stub, sock, 31, corr, payload, _reply) do
+  defp answer(stub, sock, 40, corr, payload, _reply) do
     %{start: start, topic: topic, range: range} = Wire.decode_fetch_range_req(payload)
     Agent.update(stub.state, &%{&1 | fetched: &1.fetched + 1})
-    page = page({topic, range}, from_offset(start), Batch.encode([], :none, :positioned))
+    page = page({topic, range}, from_offset(start), [])
     :gen_tcp.send(sock, ok_body(corr, IO.iodata_to_binary(Wire.encode_page(page))))
   end
 
@@ -383,7 +383,7 @@ defmodule Malachi.Test.StreamStub do
   defp from_offset(_earliest_or_latest), do: 0
 
   # A page ending at `offset` of source 0 of `range_id`.
-  defp page(range_id, offset, batch) do
+  defp page(range_id, offset, batches) do
     %{
       next: Position.encode(range_id, {0, offset}),
       ack: {0, offset},
@@ -391,7 +391,9 @@ defmodule Malachi.Test.StreamStub do
       backlog: 0,
       expired: 0,
       expired_exact: true,
-      batch: batch
+      source: 0,
+      layout: :positioned,
+      batches: batches
     }
   end
 

@@ -1,5 +1,5 @@
 defmodule Malachi.ConsumeStreamsTest do
-  # Consume streams and `fetch_range` end to end over the real TCP server (`Malachi.Wire` keys 29 to 31):
+  # Consume streams and `fetch_range` end to end over the real TCP server (`Malachi.Wire` keys 30, 39 and 40):
   # pushes of records with their positions, credit returned by read acks, the wake on new records, where a
   # stream starts, the unary read and its wait, the refusals, the move a split sends, and a connection that
   # produces and consumes at once.

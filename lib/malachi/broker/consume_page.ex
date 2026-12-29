@@ -5,13 +5,19 @@ defmodule Malachi.Broker.ConsumePage do
 
   Pure over the view and the injected `t:Malachi.Broker.read_fun/0`, so whoever holds the view reads the page in its
   own process: the connection of a consume stream (`Malachi.ConsumeStreams`), or the broker for its own reads.
+
+  A page holds either records or whole batches as they are stored, never both. One of batches is of a single segment, so
+  it ends where the segment does, or before the first batch that may not be served so: the next page starts there.
   """
 
   alias Malachi.Broker
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.SegmentRead
+  alias Malachi.Broker.ServePath
   alias Malachi.Broker.Skip
+  alias Malachi.Broker.StoredRead
   alias Malachi.Keyspace
+  alias Malachi.Log.BatchFrame
   alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.Metadata
@@ -35,14 +41,29 @@ defmodule Malachi.Broker.ConsumePage do
     * `more?` - whether the view may still hold records past `next`. A page with none can have stopped only because it
       had walked over enough expired ones; the reader goes on from `next` instead of waiting for a produce.
     * `dropped` - the expired records it left out, newest first, as `{position, how_many}` from that position on.
+    * `batches` - the whole batches of a page that holds no `records`, all of the source `next` is in; `skip` is how many
+      records at the front of the first the reader is already past.
+    * `count` - the records it brings the reader, whichever way it holds them.
+    * `inflated` - why its records do not travel in the batches they are stored in, `nil` when nobody asked.
   """
   @type t :: %{
           records: [{Metadata.position(), Record.t()}],
           next: Broker.consume_cursor(),
           skips: [Skip.t()],
           more?: boolean(),
-          dropped: [{Metadata.position(), pos_integer()}]
+          dropped: [{Metadata.position(), pos_integer()}],
+          batches: [BatchFrame.header()],
+          skip: non_neg_integer(),
+          count: non_neg_integer(),
+          inflated: ServePath.reason() | nil
         }
+
+  @typedoc """
+  How much a page may bring. `max_bytes` stops it from asking a copy for more once its records weigh that much, and does
+  not cut what the last read brought (`cut/4`). `credit` is for a reader that can wait: a page that would start with a
+  whole batch of more records than that is not read, and answers `{:error, {:credit, records}}` with what it takes.
+  """
+  @type limit :: {:max_bytes, pos_integer()} | {:credit, pos_integer()}
 
   @doc """
   Reads one page of `range_id`'s history from `cursor`, up to `max_records` records.
@@ -57,11 +78,11 @@ defmodule Malachi.Broker.ConsumePage do
   #{@scan_chunk} records (or `max_records`, when that is more), fewer when records of the size met so far would pass
   the byte limit: large records right after small expired ones are read, and mostly dropped, past it.
 
-  `read_fun` is a `t:Malachi.Broker.read_fun/0`, or a function that answers one given the segment to read, for a
-  reader that treats a sealed segment on its own.
+  `read_fun` is a `t:Malachi.Broker.read_fun/0`, or a function that answers one given what there is to read
+  (`t:Malachi.Broker.StoredRead.offer/0`), for a reader that takes whole batches. The first batch of a page comes whole
+  even past `max_records`.
 
-  `max_bytes` stops the page from asking a copy for more once its records weigh that much. It does not cut what the last
-  read brought (`cut/4`). A read that answers `{:error, {:large_batch, bytes}}` (`Malachi.Broker.StoredRead`) ends a
+  The options are the page's limits (`t:limit/0`). A read that answers `{:error, {:large_batch, bytes}}` (`Malachi.Broker.StoredRead`) ends a
   page that already has records, which the next page takes up from there, and fails one that has none.
   """
   @spec read(
@@ -69,11 +90,11 @@ defmodule Malachi.Broker.ConsumePage do
           Metadata.range_id(),
           Broker.consume_cursor(),
           pos_integer(),
-          Broker.read_fun() | (Metadata.segment_meta() -> Broker.read_fun()),
-          pos_integer() | :infinity
+          Broker.read_fun() | (StoredRead.offer() -> Broker.read_fun()),
+          [limit()]
         ) ::
           {:ok, t()} | {:error, term()}
-  def read(%ReadView{} = view, range_id, cursor, max_records, read_fun, max_bytes \\ :infinity)
+  def read(%ReadView{} = view, range_id, cursor, max_records, read_fun, limits \\ [])
       when is_integer(max_records) and max_records > 0 do
     range = ReadView.range(view, range_id)
 
@@ -92,13 +113,28 @@ defmodule Malachi.Broker.ConsumePage do
           range_id: range_id,
           sources: history_sources(range_id, range),
           max_records: max_records,
-          max_bytes: max_bytes,
-          read_fun: if(is_function(read_fun, 1), do: read_fun, else: fn _segment -> read_fun end),
+          max_bytes: Keyword.get(limits, :max_bytes, :infinity),
+          credit: Keyword.get(limits, :credit, :infinity),
+          range: range,
+          read_fun: if(is_function(read_fun, 1), do: read_fun, else: fn _offer -> read_fun end),
           origin: cursor_origin(cursor),
           now_ms: ReadView.now_ms(view)
         }
 
-        read = %{acc: [], count: 0, bytes: 0, skips: [], dropped: [], chunk: max_records, walked: nil, passed: 0}
+        read = %{
+          acc: [],
+          batches: [],
+          skip: 0,
+          count: 0,
+          bytes: 0,
+          inflated: nil,
+          skips: [],
+          dropped: [],
+          chunk: max_records,
+          walked: nil,
+          passed: 0
+        }
+
         consume_page(page, index, offset, read)
     end
   end
@@ -115,11 +151,13 @@ defmodule Malachi.Broker.ConsumePage do
     source_index = fn skip -> Enum.find_index(sources, &(&1 == skip.source_range_id)) end
 
     %{
-      records: records,
-      next: {index, offset + 1},
-      skips: Enum.filter(page.skips, &({source_index.(&1), &1.from} < last)),
-      more?: true,
-      dropped: Enum.filter(page.dropped, fn {position, _count} -> position < last end)
+      page
+      | records: records,
+        count: keep,
+        next: {index, offset + 1},
+        skips: Enum.filter(page.skips, &({source_index.(&1), &1.from} < last)),
+        more?: true,
+        dropped: Enum.filter(page.dropped, fn {position, _count} -> position < last end)
     }
   end
 
@@ -190,7 +228,8 @@ defmodule Malachi.Broker.ConsumePage do
   # records (`acc`), the skips and the expired records left out (`dropped`), all newest first, the `count` of the
   # records and their `bytes` (measured only while the page may read on), how many the next read asks for (`chunk`),
   # what was walked over since the first expired record (`walked`, nil before it) and how many whole segments were
-  # passed unread (`passed`).
+  # passed unread (`passed`). A page of whole batches gathers them instead (`batches`, newest first, and the `skip` of
+  # the first), and one of records why they are not (`inflated`, from its first read).
   defp consume_page(%{sources: sources}, index, offset, read) when index >= length(sources),
     do: consumed(read, {index, offset}, false)
 
@@ -231,7 +270,11 @@ defmodule Malachi.Broker.ConsumePage do
        next: next,
        skips: Enum.reverse(read.skips),
        more?: more?,
-       dropped: read.dropped
+       dropped: read.dropped,
+       batches: Enum.reverse(read.batches),
+       skip: read.skip,
+       count: read.count,
+       inflated: read.inflated
      }}
   end
 
@@ -275,20 +318,22 @@ defmodule Malachi.Broker.ConsumePage do
   # as the page filled, down to one record per call (a call that can go to a remote primary, and runs
   # in the broker loop for a fetch). What the page takes is cut to what is left of it below.
   defp consume_segment(page, at, read, segment) do
-    case SegmentRead.read_in(page.view, at.id, segment, at.stored, read.chunk, page.read_fun.(segment)) do
+    read_fun = page.read_fun.(offer(page, at, read, segment))
+
+    # `start` is where the read really began: above `offset` by the clamp and by any hole `locate_segment/3` stepped
+    # over, both of them missing segments.
+    case SegmentRead.read_in(page.view, at.id, segment, at.stored, read.chunk, read_fun) do
       {:ok, [_ | _] = records, start} ->
-        # `start` is where the read really began: above `offset` by the clamp and by any hole
-        # `locate_segment/3` stepped over, both of them missing segments.
-        read = stepped(read, page, at, start)
-        now_ms = if Metadata.expiry(segment) == :none, do: nil, else: page.now_ms
-        {kept, expired, next_offset} = take_page(records, at.slice, now_ms, page.max_records - read.count, start)
+        consume_records(page, at, read, segment, records, start)
 
-        read =
-          read |> took(at.index, kept, expired) |> walked(page, records, length(kept), expired) |> weighed(page, kept)
+      {:inflated, reason, records, start} ->
+        consume_records(page, at, %{read | inflated: read.inflated || reason}, segment, records, start)
 
-        if read.count >= page.max_records or read.bytes >= page.max_bytes or walked_enough?(read.walked, page),
-          do: consumed(read, {at.index, next_offset}, true),
-          else: consume_page(page, at.index, next_offset, read)
+      {:stored, [], _start} ->
+        consumed(read, {at.index, at.offset}, true)
+
+      {:stored, batches, start} ->
+        consume_batches(page, at, read, segment, batches, start)
 
       {:error, {:large_batch, _bytes}} when read.count > 0 ->
         consumed(read, {at.index, at.offset}, true)
@@ -300,6 +345,69 @@ defmodule Malachi.Broker.ConsumePage do
         consume_drained(page, at, read)
     end
   end
+
+  defp offer(page, at, read, segment) do
+    %{
+      segment: segment,
+      reader: page.range,
+      source: ReadView.slice(page.view, at.id),
+      floor: ReadView.logical_start(page.view, at.id),
+      ceiling: SegmentRead.readable_end(page.view, at.id, segment),
+      take: take(read),
+      bytes: read.bytes
+    }
+  end
+
+  defp take(%{count: 0}), do: :any
+  defp take(%{batches: [_ | _]}), do: :stored
+  defp take(_holds_records), do: :records
+
+  defp consume_records(page, at, read, segment, records, start) do
+    read = stepped(read, page, at, start)
+    now_ms = if Metadata.expiry(segment) == :none, do: nil, else: page.now_ms
+    {kept, expired, next_offset} = take_page(records, at.slice, now_ms, page.max_records - read.count, start)
+
+    read =
+      read |> took(at.index, kept, expired) |> walked(page, records, length(kept), expired) |> weighed(page, kept)
+
+    if read.count >= page.max_records or read.bytes >= page.max_bytes or walked_enough?(read.walked, page),
+      do: consumed(read, {at.index, next_offset}, true),
+      else: consume_page(page, at.index, next_offset, read)
+  end
+
+  # The batches of a read are the page's as they are: the reader that offered to take them had them judged one by one.
+  defp consume_batches(page, at, read, segment, [first | _] = batches, start) do
+    skip = max(0, start - first.base_offset)
+
+    if read.count == 0 and first.count - skip > page.credit do
+      {:error, {:credit, first.count - skip}}
+    else
+      last = List.last(batches)
+      next_offset = BatchFrame.end_offset(last)
+      read = stepped(read, page, at, start)
+
+      read = %{
+        read
+        | batches: Enum.reverse(batches, read.batches),
+          skip: if(read.count == 0, do: skip, else: read.skip),
+          count: read.count - skip + (batches |> Enum.map(& &1.count) |> Enum.sum()),
+          bytes: read.bytes + (batches |> Enum.map(&ServePath.weight/1) |> Enum.sum())
+      }
+
+      segment_end = SegmentRead.readable_end(page.view, at.id, segment)
+
+      if next_offset < segment_end and room_for_another?(page, read, last),
+        do: consume_segment(page, %{at | offset: next_offset, stored: next_offset}, wanting_rest(read, page), segment),
+        else: consumed(read, {at.index, next_offset}, true)
+    end
+  end
+
+  # Batches of one producer tend to be alike: a page with no room for another like its last one ends without reading the
+  # next only to leave it out.
+  defp room_for_another?(page, read, last),
+    do: page.max_records - read.count >= last.count and page.max_bytes - read.bytes >= ServePath.weight(last)
+
+  defp wanting_rest(read, page), do: %{read | chunk: page.max_records - read.count}
 
   defp took(read, index, kept, expired) do
     %{

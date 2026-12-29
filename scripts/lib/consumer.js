@@ -2,7 +2,7 @@
 
 /**
  * A consuming client as NorthGuard's (meetup transcript, 562 to 569), and as the Elixir load generator's
- * Malachi.Loadtest.Consumer is: one consume stream per range (keys 29 and 30), opened where the range is
+ * Malachi.Loadtest.Consumer is: one consume stream per range (keys 39 and 30), opened where the range is
  * read, pushing `records` pages with the position of every record, and a read ack after each page that
  * names the position read and returns the credit, so the broker keeps at most `window` records pushed and
  * unread. The ack carries the page's raw `ack` position, as NorthGuard's read ack carries an offset; where
@@ -374,7 +374,7 @@ class Consumer {
     if (kind === 'records') {
       // counted, its end acked at once with the raw position (the credit it took comes back, the window as it
       // is), and the range's position moved past it, as the token to resume from
-      const count = Math.max(0, wire.batchHeader(push.batch).count - push.skip);
+      const count = wire.pageCount(push);
       try {
         stream.client.sendOnStream(wire.API.consumeAck, stream.correlationId, wire.encodeConsumeAckReq({ stream_id: stream.id, position: push.ack, window: 0 }));
       } catch (_gone) {
@@ -383,8 +383,7 @@ class Consumer {
       lane.start = { position: push.next };
       const event = { kind: 'records', key: stream.key, count, next: push.next };
       if (this.decode) {
-        const entries = wire.decodeBatch(push.batch, { maxInflatedBytes: wire.MAX_FRAME_BYTES, layout: 'positioned' });
-        event.records = entries.slice(push.skip).map((e) => e.record);
+        event.records = wire.pageEntries(push, { maxInflatedBytes: wire.MAX_FRAME_BYTES }).map((e) => e.record);
       }
       this._emit([event]);
       return;

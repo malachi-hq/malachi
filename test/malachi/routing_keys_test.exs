@@ -148,11 +148,14 @@ defmodule Malachi.RoutingKeysTest do
   end
 
   describe "with producer_streams off" do
-    test "every key from topic_routes to commit_offsets is served: an empty payload is answered, never unsupported" do
+    test "every routing, stream and group key is served: an empty payload is answered, never unsupported" do
       # a key that names a stream answers that this connection holds none; every other one decodes its payload
       stream_keys = [Wire.append_key(), Wire.consume_ack_key(), Wire.close_stream_key()]
 
-      for key <- Wire.topic_routes_key()..Wire.commit_offsets_key() do
+      retired = [29, 31]
+      keys = Enum.to_list(Wire.topic_routes_key()..Wire.commit_offsets_key()) -- retired
+
+      for key <- keys ++ [Wire.open_consume_key(), Wire.fetch_range_key()] do
         expected = if key in stream_keys, do: "unknown_stream", else: "malformed_request"
         assert process(key, <<>>) == {:error, expected}, "key #{key}"
       end

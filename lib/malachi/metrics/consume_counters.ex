@@ -1,13 +1,18 @@
 defmodule Malachi.Metrics.ConsumeCounters do
   @moduledoc """
-  How this node served its consumers, counted once per read: by which path the frames of a sealed segment came.
+  How this node served its consumers: by which path the frames of a sealed segment came, counted once per read, and
+  whether a page went out in the batches it is stored in or why not (`Malachi.Broker.ServePath`), once per page with
+  records.
 
   Every page of every consumer adds here, from its own connection process, so the counts live in `:counters` with
   `:write_concurrency` and not under one key of a table all of them would write. The set of counters is fixed.
   """
 
+  alias Malachi.Broker.ServePath
+
   @key __MODULE__
-  @counters [{:sealed_read, :local}, {:sealed_read, :server}]
+  @counters [{:sealed_read, :local}, {:sealed_read, :server}, {:page, :stored}] ++
+              for(reason <- ServePath.reasons(), do: {:inflated, reason})
   @slots @counters |> Enum.with_index(1) |> Map.new()
 
   @type counter :: {atom(), atom()}

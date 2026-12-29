@@ -273,6 +273,23 @@ defmodule Malachi.Metrics.Prometheus do
   end
 
   defp consume_metrics(consume) do
+    inflated = for {{:inflated, reason}, pages} <- Enum.sort(consume), do: {"inflated", to_string(reason), pages}
+
+    [
+      metric(
+        "malachi_consume_pages_total",
+        :counter,
+        "Pages of records sent to consumers: stored in the batches they are stored in, inflated record by record " <>
+          "for the reason given",
+        for {mode, reason, pages} <- [{"stored", "none", Map.fetch!(consume, {:page, :stored})} | inflated] do
+          {[mode: mode, reason: reason], pages}
+        end
+      ),
+      sealed_reads_metric(consume)
+    ]
+  end
+
+  defp sealed_reads_metric(consume) do
     metric(
       "malachi_consume_sealed_reads_total",
       :counter,

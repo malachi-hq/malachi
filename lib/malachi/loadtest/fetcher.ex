@@ -1,6 +1,6 @@
 defmodule Malachi.Loadtest.Fetcher do
   @moduledoc """
-  A fetching client: one `fetch_range` (`Malachi.Wire` key 31) at a time, a closed loop, over every active
+  A fetching client: one `fetch_range` (`Malachi.Wire` key 40) at a time, a closed loop, over every active
   range of a topic in turn, each request to the broker the routes say serves the range. Where a range's
   next fetch starts moves past each page it reads. What a page that brings nothing new does is the
   `:at_tail` option: `:restart` (the default, the load generator's) sends that range back to the start of
@@ -41,7 +41,6 @@ defmodule Malachi.Loadtest.Fetcher do
   alias Malachi.Loadtest.ReadLanes
   alias Malachi.Loadtest.Router
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @typedoc """
   A page as `fetch_page/3` gives it: the range it came from (`range`, its number, and `block`, its keyspace
@@ -150,8 +149,7 @@ defmodule Malachi.Loadtest.Fetcher do
     case next(f, topic, now) do
       # counted, not decoded: a load generator measures the broker, not its own parsing of what came back
       {f, {:fetched, key, lane, _shape, page, latency_us}} ->
-        {%{count: count}, _rest} = Batch.split(page.batch)
-        new = max(0, count - page.skip)
+        new = Wire.page_count(page)
         {advance(f, key, lane, page, new > 0), {:ok, new, latency_us}}
 
       answered ->
@@ -164,8 +162,8 @@ defmodule Malachi.Loadtest.Fetcher do
   def fetch_page(%__MODULE__{} = f, topic, now) do
     case next(f, topic, now) do
       {f, {:fetched, {_topic, range} = key, lane, shape, page, _latency_us}} ->
-        {:ok, entries} = Batch.decode(page.batch, max_inflated_bytes: @max_inflated_bytes, layout: :positioned)
-        values = entries |> Enum.drop(page.skip) |> Enum.map(fn {_position, record, _tombstone} -> record.value end)
+        {:ok, entries} = Wire.page_entries(page, @max_inflated_bytes)
+        values = Enum.map(entries, fn {_position, record, _tombstone} -> record.value end)
 
         fetched = %{
           range: range,
