@@ -34,6 +34,7 @@ defmodule Malachi.BatchCodec do
   entries that were actually read, never from a header the sender wrote.
   """
 
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.Wire
 
@@ -76,7 +77,8 @@ defmodule Malachi.BatchCodec do
       * `first_timestamp`, `max_timestamp`: of the first entry, and the largest of all;
       * `logical_bytes`: what the records weigh in the record frame (`Malachi.Log.Record.encoded_size/1`),
         the measure every replica comparison uses whatever the format;
-      * `entries_crc`: `:erlang.crc32/1` of the inflated entries, which chains into a segment's logical hash.
+      * `entries_crc`: `:erlang.crc32/1` of the inflated entries, which chains into a segment's logical hash;
+      * `expiry`: how many records carry an expiry stamp, and the latest one (`t:Malachi.Log.Expiry.tally/0`).
 
     Build one with `Malachi.BatchCodec.validate/5` or `Malachi.BatchCodec.build/2`, never by hand.
     """
@@ -89,7 +91,8 @@ defmodule Malachi.BatchCodec do
       :first_timestamp,
       :max_timestamp,
       :logical_bytes,
-      :entries_crc
+      :entries_crc,
+      :expiry
     ]
     defstruct @enforce_keys
 
@@ -101,7 +104,8 @@ defmodule Malachi.BatchCodec do
             first_timestamp: non_neg_integer(),
             max_timestamp: non_neg_integer(),
             logical_bytes: non_neg_integer(),
-            entries_crc: non_neg_integer()
+            entries_crc: non_neg_integer(),
+            expiry: Malachi.Log.Expiry.tally()
           }
   end
 
@@ -194,8 +198,35 @@ defmodule Malachi.BatchCodec do
       first_timestamp: first,
       max_timestamp: max,
       logical_bytes: logical,
-      entries_crc: :erlang.crc32(inflated)
+      entries_crc: :erlang.crc32(inflated),
+      expiry: expiry(entries)
     }
+  end
+
+  @doc """
+  What the records of a stored payload say about expiry (`t:Malachi.Log.Expiry.tally/0`), with the arguments and the
+  refusals of `decode/6`. The payload is inflated, and its records are read only when it can hold a stamp
+  (`Malachi.Log.Expiry.maybe_stamped?/1`).
+  """
+  @spec stored_expiry(non_neg_integer(), pos_integer(), non_neg_integer(), binary(), pos_integer()) ::
+          {:ok, Expiry.tally()} | {:error, error()}
+  def stored_expiry(code, count, inflated_size, payload, cap) do
+    with {:ok, codec} <- codec(code),
+         :ok <- within(inflated_size, cap),
+         {:ok, inflated} <- inflate(codec, payload, inflated_size) do
+      if Expiry.maybe_stamped?(inflated),
+        do: with({:ok, entries} <- entries(inflated, count, :plain), do: {:ok, expiry(entries)}),
+        else: {:ok, Expiry.empty()}
+    end
+  end
+
+  @doc "What plain `entries` say about expiry (`t:Malachi.Log.Expiry.tally/0`)."
+  @spec expiry([plain()]) :: Expiry.tally()
+  def expiry(entries) do
+    Enum.reduce(entries, Expiry.empty(), fn
+      {%Record{headers: []}, _tombstone}, tally -> tally
+      {%Record{headers: headers}, _tombstone}, tally -> Expiry.merge(tally, Expiry.tally(Expiry.expires_at(headers)))
+    end)
   end
 
   defp nonempty(0), do: {:error, :malformed_batch}

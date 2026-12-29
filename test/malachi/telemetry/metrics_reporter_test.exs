@@ -342,10 +342,10 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       topic = unique_topic()
       before = Metrics.retention_snapshot().failures
 
-      Telemetry.retention_expire(topic, "s0", 100, :ok)
-      Telemetry.retention_expire(topic, "s1", 50, :ok)
-      Telemetry.retention_expire(topic, "s2", 999, :migrating)
-      Telemetry.retention_expire(topic, "s3", 999, :no_such_segment)
+      Telemetry.retention_expire(topic, "s0", 100, :ok, :retention)
+      Telemetry.retention_expire(topic, "s1", 50, :ok, :retention)
+      Telemetry.retention_expire(topic, "s2", 999, :migrating, :retention)
+      Telemetry.retention_expire(topic, "s3", 999, :no_such_segment, :retention)
 
       snapshot = Metrics.retention_snapshot()
       assert Enum.filter(snapshot.expired, &(&1.topic == topic)) == [%{topic: topic, segments: 2, bytes: 150}]
@@ -353,9 +353,27 @@ defmodule Malachi.Telemetry.MetricsReporterTest do
       assert snapshot.failures.other == before.other
     end
 
+    test "a segment gone for its messages' TTL counts apart, and so do the offsets a page left out" do
+      topic = unique_topic()
+      of = fn rows -> Enum.filter(rows, &(&1.topic == topic)) end
+
+      Telemetry.retention_expire(topic, "s0", 100, :ok, :ttl)
+      Telemetry.retention_expire(topic, "s1", 50, :ok, :ttl)
+      Telemetry.retention_expire(topic, "s2", 50, :no_such_segment, :ttl)
+      before = Metrics.retention_snapshot().failures.last_segment
+      Telemetry.retention_expire(topic, "s3", 50, :last_segment, :ttl)
+      for offsets <- [3, 0, 4], do: Telemetry.ttl_filtered(topic, offsets)
+
+      snapshot = Metrics.retention_snapshot()
+      assert of.(snapshot.expired) == []
+      assert of.(snapshot.ttl_reclaimed) == [%{topic: topic, segments: 2, bytes: 150}]
+      assert of.(snapshot.ttl_filtered) == [%{topic: topic, offsets: 7}]
+      assert snapshot.failures.last_segment == before + 1
+    end
+
     test "a refusal for a legal hold counts under its own reply" do
       before = Metrics.retention_snapshot().failures
-      Telemetry.retention_expire(unique_topic(), "s0", 10, :legal_hold)
+      Telemetry.retention_expire(unique_topic(), "s0", 10, :legal_hold, :retention)
       assert Metrics.retention_snapshot().failures.legal_hold == before.legal_hold + 1
     end
 

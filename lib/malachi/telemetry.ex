@@ -92,13 +92,18 @@ defmodule Malachi.Telemetry do
       skip (a re-read before the commit is not counted again). `cause` is `:expired` for data that
       retention expired or an operator removed, and `:purged` for a stretch below the range's logical
       start, set by an operator's purge (#198), whose records may still be on disk, and `:lost` for a
-      stretch a segment's seal declared lost to a damaged tail. `group` is `nil` for
+      stretch a segment's seal declared lost to a damaged tail, and `:ttl` for messages retention removed after
+      their TTL. `group` is `nil` for
       a fetch outside a group. `origin` is `:start` for a reader that had
       no position (a new group, or a child range after a split) and `:cursor` for one that resumed from
       a position, which is the reader that fell behind retention. `span` says how far `offsets` can be
       trusted: `:exact`, `:upper_bound` (the data was an ancestor's, of which this range would only have
       received its key slice) or `:unknown` (the ancestor's end was not recovered after a restart;
       `offsets` is then 0). See `Malachi.Broker.Skip`.
+
+    * `[:malachi, :ttl, :filtered]`. `%{offsets}` / `%{topic}` - a page read for a consumer left out that many
+      offsets whose messages were past their TTL and still stored. A stretch read again counts again, and one of an
+      ancestor segment passed unread counts whole, whatever share of it was the reader's.
 
     * `[:malachi, :purge, :done]`. `%{count: 1, ranges, offsets}` / `%{topic, kind, result, reason,
       request}` - a manual purge (`Malachi.Purge`, #198, #308) answered. `result` is `:applied` (a logical
@@ -107,11 +112,12 @@ defmodule Malachi.Telemetry do
       `request` whether a data subject request came with it; its id and reason are in the audit trail, not
       here. `topic` is recorded by its size when the name was refused.
 
-    * `[:malachi, :retention, :expire]`. `%{count: 1, bytes}` / `%{topic, segment, result}` - the
+    * `[:malachi, :retention, :expire]`. `%{count: 1, bytes}` / `%{topic, segment, result, cause}` - the
       retention sweep tried to expire one sealed segment of `topic` (`bytes` is its size). `result` is
       `Malachi.Cluster.Retention.reply_label/1` of what the control plane answered: `:ok` (expired),
-      `:no_such_segment` (already gone), `:migrating`, `:segment_active` or `:other`. Only `:ok` freed
-      the bytes. The segment is metadata for a handler, not a label of the exported metric.
+      `:no_such_segment` (already gone), `:migrating`, `:segment_active`, `:legal_hold`, `:last_segment` or
+      `:other`. Only `:ok` freed the bytes. `cause` is `:ttl` for a segment whose messages were all past their TTL
+      and `:retention` for any other rule. The segment is metadata for a handler, not a label of the exported metric.
     * `[:malachi, :retention, :sweep]`. `%{duration_us, expired, failed}` / `%{}` - one retention sweep
       ran on this node (only the leader sweeps), with how many segments it expired and how many deletes
       were refused. No events at all means no sweep is running.
@@ -182,6 +188,13 @@ defmodule Malachi.Telemetry do
   def consume(topic, count) do
     :telemetry.execute([:malachi, :consume], %{count: count}, %{topic: topic})
   end
+
+  @doc "A page read on `topic` left out `offsets` offsets whose messages are past their TTL. Silent for none."
+  @spec ttl_filtered(String.t(), non_neg_integer()) :: :ok
+  def ttl_filtered(_topic, 0), do: :ok
+
+  def ttl_filtered(topic, offsets),
+    do: :telemetry.execute([:malachi, :ttl, :filtered], %{offsets: offsets}, %{topic: topic})
 
   @doc "A producer stream on `topic` that `event` happened to: `:opened`, `:closed` or `:moved`."
   @spec producer_stream(:opened | :closed | :moved, String.t()) :: :ok
@@ -338,14 +351,15 @@ defmodule Malachi.Telemetry do
 
   @doc """
   The retention sweep tried to expire `segment_id` of `topic`, `bytes` long, and the control plane's answer
-  was labeled `result`.
+  was labeled `result`. `cause` is why it went (`t:Malachi.Cluster.Retention.cause/0`).
   """
-  @spec retention_expire(String.t(), term(), non_neg_integer(), atom()) :: :ok
-  def retention_expire(topic, segment_id, bytes, result) do
+  @spec retention_expire(String.t(), term(), non_neg_integer(), atom(), atom()) :: :ok
+  def retention_expire(topic, segment_id, bytes, result, cause) do
     :telemetry.execute([:malachi, :retention, :expire], %{count: 1, bytes: bytes}, %{
       topic: topic,
       segment: segment_id,
-      result: result
+      result: result,
+      cause: cause
     })
   end
 

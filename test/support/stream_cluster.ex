@@ -9,6 +9,7 @@ defmodule Malachi.Test.StreamCluster do
 
   alias Malachi.BrokerServer
   alias Malachi.Cluster.HashRing
+  alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.LeaseReconciler
   alias Malachi.Cluster.PeriodicWorker
   alias Malachi.Cluster.ReplicatedDSRSM
@@ -81,6 +82,7 @@ defmodule Malachi.Test.StreamCluster do
         metadata_nodes: nodes,
         live_brokers: &__MODULE__.live_brokers/0,
         policy_fun: &__MODULE__.no_policy/1,
+        policy_reader: &__MODULE__.read_no_policy/1,
         segment_max_bytes: Keyword.get(opts, :segment_max_bytes, 3 * Record.encoded_size(Record.new("r00", key: "k")))
       ]
 
@@ -182,9 +184,41 @@ defmodule Malachi.Test.StreamCluster do
   @spec no_policy(term()) :: nil
   def no_policy(_name), do: nil
 
+  @doc "The same, as the broker reads a topic's default TTL: these nodes run no policy store to ask."
+  @spec read_no_policy(term()) :: {:ok, nil}
+  def read_no_policy(_name), do: {:ok, nil}
+
   @doc "Applies a heal command through the broker on this node, as the application wires it."
   @spec apply_heal(term()) :: :ok
   def apply_heal(command), do: BrokerServer.apply_heal(broker_here(), [command])
+
+  @doc """
+  Kills the replication server leading `segment` of the cluster `start/1` returned, takes it out of what every node
+  counts as live, and runs one heal pass on a survivor: `{failed_node, healer}`.
+  """
+  @spec fail_primary(%{nodes: [node()], refs: [{atom(), node()}]}, Malachi.Metadata.segment_meta()) :: {node(), node()}
+  def fail_primary(%{nodes: nodes, refs: refs}, segment) do
+    {@repl, primary_node} = hd(segment.replica_set)
+    survivors = Enum.reject(refs, &(&1 == {@repl, primary_node}))
+
+    :erpc.call(primary_node, Process, :exit, [:erpc.call(primary_node, Process, :whereis, [@repl]), :kill])
+    for node <- nodes, do: :ok = :erpc.call(node, __MODULE__, :put_live, [survivors])
+
+    {@repl, healer} = hd(survivors)
+
+    coordinator_opts = [
+      live_brokers: &__MODULE__.live_brokers/0,
+      metadata_source: &__MODULE__.metadata/0,
+      apply_command: &__MODULE__.apply_heal/1,
+      replication_factor: 2,
+      interval: 60_000,
+      probe_timeout: 2_000
+    ]
+
+    {:ok, coordinator} = :erpc.call(healer, GenServer, :start, [HealCoordinator, coordinator_opts])
+    _report = HealCoordinator.heal_now(coordinator)
+    {primary_node, healer}
+  end
 
   # The name the cluster was started with (`:broker`).
   defp broker_here, do: :persistent_term.get(@broker_key, @broker)

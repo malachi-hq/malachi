@@ -26,8 +26,7 @@ defmodule Malachi.Log.Manifest do
   ## Versions
 
   Version 1 is the layout above. Version 2 describes a file that holds damaged frames a seal declared lost
-  (`Malachi.Log.Holes`), and only such a file: a file with nothing lost is written as version 1, byte for byte,
-  so a release that knows only version 1 reads every manifest it could read before.
+  (`Malachi.Log.Holes`), and only such a file.
 
       <<"MLMF", 2::8, format::8, record_count::64, logical_bytes::64, logical_hash::32, stored_bytes::64,
         base_offset::64, segment_length::16, segment::binary, hole_count::16, holes::binary, crc32::32>>
@@ -41,10 +40,24 @@ defmodule Malachi.Log.Manifest do
       file's size when nothing readable follows). A stretch that runs across two files of one log is split
       between their manifests.
 
+  Version 3 is version 1 with what the records say about expiry (`t:Malachi.Log.Expiry.tally/0`), and it is what
+  a file with nothing lost is written as:
+
+      <<"MLMF", 3::8, format::8, record_count::64, logical_bytes::64, logical_hash::32, stored_bytes::64,
+        stamped::64, max_expiry::64, crc32::32>>
+
+    * `stamped` - how many records carry an expiry stamp;
+    * `max_expiry` - the latest of those stamps, `0` when there is none.
+
+  Versions 1 and 2 say nothing about expiry, which reads as `:unknown` and never as "no stamp": an older release
+  writes version 1 over stamped records it knows nothing of. A release that knows only versions 1 and 2 takes a
+  version 3 manifest for a damaged one and scans the file, and its scrub writes version 1 in its place.
+
   Each version is its own layout, read beside the others, and the next one takes the next number (re-blocking
   would add a generation). An unknown version is refused as `:bad_manifest` rather than guessed at.
   """
 
+  alias Malachi.Log.Expiry
   alias Malachi.Storage.Directory
 
   @magic "MLMF"
@@ -52,7 +65,7 @@ defmodule Malachi.Log.Manifest do
   @bound_codes [exact: 0, upper_bound: 1]
 
   @enforce_keys [:format, :record_count, :logical_bytes, :logical_hash, :stored_bytes]
-  defstruct @enforce_keys ++ [holes: [], segment: nil, base_offset: nil]
+  defstruct @enforce_keys ++ [holes: [], segment: nil, base_offset: nil, expiry: :unknown]
 
   @typedoc "A lost stretch of this file, and the byte position reading resumes at past it."
   @type hole :: {non_neg_integer(), pos_integer(), Malachi.Log.Holes.bound(), non_neg_integer()}
@@ -65,15 +78,19 @@ defmodule Malachi.Log.Manifest do
           stored_bytes: non_neg_integer(),
           holes: [hole()],
           segment: String.t() | nil,
-          base_offset: non_neg_integer() | nil
+          base_offset: non_neg_integer() | nil,
+          expiry: Expiry.tally()
         }
 
   @doc """
-  The manifest's bytes: version 1 when it declares no hole, version 2 otherwise, which needs `segment` and
-  `base_offset`.
+  The manifest's bytes: version 2 when it declares a hole, which needs `segment` and `base_offset` and carries no
+  expiry; otherwise version 3, or version 1 when the expiry is not known.
   """
   @spec encode(t()) :: binary()
-  def encode(%__MODULE__{holes: []} = manifest), do: sealed(<<common(manifest, 1)::binary>>)
+  def encode(%__MODULE__{holes: [], expiry: :unknown} = manifest), do: sealed(<<common(manifest, 1)::binary>>)
+
+  def encode(%__MODULE__{holes: [], expiry: {stamped, max_expiry}} = manifest),
+    do: sealed(<<common(manifest, 3)::binary, stamped::64, max_expiry || 0::64>>)
 
   def encode(%__MODULE__{segment: segment, base_offset: base_offset, holes: holes} = manifest)
       when is_binary(segment) and is_integer(base_offset) do
@@ -97,7 +114,7 @@ defmodule Malachi.Log.Manifest do
 
   defp bound_code(bound), do: Keyword.fetch!(@bound_codes, bound)
 
-  @doc "A manifest read back from its bytes, of either version, or `{:error, :bad_manifest}` for anything else."
+  @doc "A manifest read back from its bytes, of any version, or `{:error, :bad_manifest}` for anything else."
   @spec decode(binary()) :: {:ok, t()} | {:error, :bad_manifest}
   def decode(binary) when byte_size(binary) > 4 do
     body = binary_part(binary, 0, byte_size(binary) - 4)
@@ -131,6 +148,16 @@ defmodule Malachi.Log.Manifest do
     end
   end
 
+  defp decode_body(
+         <<@magic, 3::8, code::8, records::64, logical::64, hash::32, stored::64, stamped::64, max_expiry::64>>
+       ) do
+    expiry = if stamped == 0 and max_expiry == 0, do: Expiry.empty(), else: {stamped, max_expiry}
+
+    if Expiry.tally?(expiry, records),
+      do: with_format(code, %{base(records, logical, hash, stored) | expiry: expiry}),
+      else: :error
+  end
+
   defp decode_body(_body), do: :error
 
   defp base(records, logical, hash, stored) do
@@ -160,8 +187,8 @@ defmodule Malachi.Log.Manifest do
   end
 
   @doc """
-  Whether `manifest` is the one of the file at `base_offset` in the segment directory named `segment`. A
-  version 1 manifest names neither, and describes any file whose size it matches (`trusted/2`); a version 2
+  Whether `manifest` is the one of the file at `base_offset` in the segment directory named `segment`. One
+  with no hole names neither, and describes any file whose size it matches (`trusted/2`); a version 2
   one describes only the file it names, so one that strayed beside another segment's file never declares that
   file's holes.
   """

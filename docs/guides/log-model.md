@@ -85,7 +85,11 @@ flowchart TD
   size threshold, then it is **sealed** and a new one rolls. Sealing is a fence, not a label: the store is
   closed first and reports where it ended, and that answer becomes the segment's recorded length, so a
   sealed segment's extent can never disagree with what its replicas hold. Sealed segments are immutable,
-  which is what makes re-replicating them safe.
+  which is what makes re-replicating them safe. A segment is also the unit of deletion: retention removes whole
+  sealed segments, never a record out of one. A record past its [TTL](per-topic-retention.md#message-ttl) stops
+  being delivered at once and leaves the disk when its whole segment can. Its offset stays taken, so positions
+  mean the same with and without it. The seal records the latest expiry of the segment's records when all of
+  them have one, so retention decides without opening the segment.
 - **Replica set.** Each segment is replicated across nodes chosen by rendezvous (HRW) hashing. A write is
   acknowledged when a **majority** of the segment's replicas has it durably (fsync before counting), so
   the system tolerates ⌊(N-1)/2⌋ slow or failed replicas (see

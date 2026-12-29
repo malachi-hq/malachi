@@ -10,7 +10,9 @@ defmodule Malachi.Cluster.Retention do
       until the range is back under the limit: the range keeps **at most** that many bytes;
     * **record count**. Per range, the oldest sealed segment expires only while the sealed segments newer
       than it still hold `:max_records` offsets: the range keeps **at least** that many (see below);
-    * **purge**. A sealed segment wholly below its range's logical start expires (see `expired/5`).
+    * **purge**. A sealed segment wholly below its range's logical start expires (see `expired/5`);
+    * **message TTL**. A sealed segment whose messages are all past their TTL goes, whatever the bounds say (see
+      below).
 
   Size and count are scoped **per range** (the natural unit; a range's segments have contiguous offsets),
   age is per segment. The **active** segment is never returned: it is still being written, and its length
@@ -60,6 +62,19 @@ defmodule Malachi.Cluster.Retention do
   are passed in already resolved, which keeps this module pure. A name the caller could not resolve
   expires nothing rather than falling back to the global limits: see `expired/5`.
 
+  ## Message TTL
+
+  A segment's seal says when the last of its messages expires, when all of them do (`Malachi.Metadata.expiry/1`).
+  A minute after that the segment goes: no reader is given any of it by then, and the minute covers a sweep whose
+  clock is ahead of the clocks the readers are judged by, since a removal cannot be taken back. One message with no TTL
+  keeps the whole segment under the other rules.
+
+  These segments are taken out first and the other rules judge what is left, so expired messages never push live
+  ones over `max_bytes` nor count toward `max_records`. No consumer group holds them back; a legal hold does.
+
+  An active range keeps the sealed segment it ends with while nothing follows it
+  (`Malachi.Metadata.range_end_holder?/2`): it is what says where the range goes on from.
+
   ## Consumer groups
 
   A policy that lists `consumer_groups` and sets both `max_pin_age_ms` and `max_pin_bytes` keeps the sealed
@@ -93,6 +108,9 @@ defmodule Malachi.Cluster.Retention do
   alias Malachi.RangeHistory
   alias Malachi.Retention.ConsumerMarks
 
+  # How long after its last message expired a segment goes.
+  @ttl_grace_ms 60_000
+
   @typedoc "A retention policy. A `nil` (or absent) bound disables that rule."
   @type policy :: %{
           optional(:max_age_ms) => non_neg_integer() | nil,
@@ -121,7 +139,10 @@ defmodule Malachi.Cluster.Retention do
   What an expire answered, as a closed set so it can label a metric: the control plane's own replies to a
   delete, and `:other` for anything else (a Raft timeout, an unexpected term).
   """
-  @type reply_label :: :ok | :no_such_segment | :migrating | :segment_active | :legal_hold | :other
+  @type reply_label :: :ok | :no_such_segment | :migrating | :segment_active | :legal_hold | :last_segment | :other
+
+  @typedoc "Why a segment goes: its messages' TTL, or any other rule."
+  @type cause :: :retention | :ttl
 
   @typedoc "What a legal hold keeps of one topic in a sweep: the segments the rules would have expired."
   @type held :: %{segments: pos_integer(), bytes: non_neg_integer()}
@@ -144,12 +165,13 @@ defmodule Malachi.Cluster.Retention do
   @type pin_cap :: :age | :bytes
 
   @typedoc """
-  One sweep's decision (`plan/5`): the segments to expire, what each held topic keeps, what each listed group
+  One sweep's decision (`plan/5`): the segments to expire, which of them for their messages' TTL (`ttl`), what each held topic keeps, what each listed group
   keeps (`pinned`), which of the expired segments a cap released although a listed group has not read them
   (`overridden`), and how far behind each listed group is (`lags`).
   """
   @type plan :: %{
           expired: [Metadata.segment_id()],
+          ttl: [Metadata.segment_id()],
           held: %{Metadata.topic_name() => held()},
           pinned: %{Metadata.group_topic() => pin()},
           overridden: %{{Metadata.topic_name(), pin_cap()} => [Metadata.segment_id(), ...]},
@@ -159,8 +181,9 @@ defmodule Malachi.Cluster.Retention do
   @doc """
   The `reply_label` of an expire's answer. `:ok` deleted the segment; `:no_such_segment` means it was
   already gone (a retried sweep), which is neither an expiry nor a failure; `:migrating` (the topic is
-  moving between vnodes), `:segment_active` (the segment is still the write head) and `:legal_hold` (a
-  hold landed after the sweep read the metadata) are refusals.
+  moving between vnodes), `:segment_active` (the segment is still the write head), `:legal_hold` (a
+  hold landed after the sweep read the metadata) and `:last_segment` (its range now ends with it, see "Message TTL" in
+  the module doc) are refusals.
   """
   @spec reply_label(term()) :: reply_label()
   def reply_label(:ok), do: :ok
@@ -168,6 +191,7 @@ defmodule Malachi.Cluster.Retention do
   def reply_label({:error, :migrating}), do: :migrating
   def reply_label({:error, :segment_active}), do: :segment_active
   def reply_label({:error, :legal_hold}), do: :legal_hold
+  def reply_label({:error, :last_segment}), do: :last_segment
   def reply_label(_other), do: :other
 
   @doc """
@@ -179,7 +203,7 @@ defmodule Malachi.Cluster.Retention do
   the only retry the files ever get, since a segment gone from the control plane never comes back from
   `expired/3`.
 
-  Every other answer keeps the files. A refusal (`:migrating`, `:segment_active`, `:legal_hold`) leaves the segment
+  Every other answer keeps the files. A refusal (`:migrating`, `:segment_active`, `:legal_hold`, `:last_segment`) leaves the segment
   listed with its replica set intact, and deleting the bytes under it would leave every replica short
   of its recorded `byte_size`: `Malachi.Cluster.SelfHealing` then finds no intact copy to repair from,
   and a consumer positioned in that segment reads `:eof` until some later sweep finally gets `:ok`.
@@ -238,8 +262,12 @@ defmodule Malachi.Cluster.Retention do
     %{by_range: by_range, listed: listed, pins: pins} =
       judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms)
 
+    ttl = for {_range_id, false, _ids, ttl} <- by_range, id <- ttl, do: id
+    ruled = Enum.uniq(for({_range_id, false, ids, _ttl} <- by_range, id <- unpinned(ids, pins.kept), do: id))
+
     %{
-      expired: Enum.uniq(for({_range_id, false, ids} <- by_range, id <- unpinned(ids, pins.kept), do: id)),
+      expired: ttl ++ ruled,
+      ttl: ttl,
       held: held(metadata, by_range),
       pinned: pins.pinned,
       overridden: pins.overridden,
@@ -274,7 +302,7 @@ defmodule Malachi.Cluster.Retention do
     metadata = restrict(metadata, [topic])
     %{by_range: by_range, pins: pins} = judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms)
 
-    for {_range_id, held?, ids} <- by_range, id <- ids, into: %{} do
+    for {_range_id, held?, ids, ttl} <- by_range, id <- ttl ++ ids, into: %{} do
       cond do
         held? -> {id, :held}
         MapSet.member?(pins.kept, id) -> {id, :pinned}
@@ -313,8 +341,8 @@ defmodule Malachi.Cluster.Retention do
     }
   end
 
-  # What the rules pick in each range (`by_range`, with whether its topic is under a legal hold), the topics
-  # whose policy lists groups, and what those groups keep of it.
+  # What the rules pick in each range (`by_range`, with whether its topic is under a legal hold, and apart from the
+  # rest what goes for its messages' TTL), the topics whose policy lists groups, and what those groups keep of it.
   defp judge(metadata, now_ms, global_policy, policies, unresolved_max_age_ms) do
     # One pass over the ranges for the rules that judge a range alone, as the sweep always made. The count
     # rule reads a topic's ranges together and runs after, only for the topics whose policy sets it, so a
@@ -331,15 +359,17 @@ defmodule Malachi.Cluster.Retention do
           bounds(effective(Metadata.topic_policy_name(metadata, topic), policies, global_policy, unresolved_max_age_ms))
 
         oldest_first = Enum.sort_by(sealed, & &1.start_offset)
-        {range_id, retention, oldest_first, range_expired(metadata, range_id, oldest_first, now_ms, retention)}
+        ttl = expired_by_ttl(metadata, oldest_first, now_ms)
+        ids = range_expired(metadata, range_id, surviving(oldest_first, ttl), now_ms, retention)
+        {range_id, retention, oldest_first, ids, ttl}
       end)
 
     by_count = expired_by_count(metadata, judged)
 
     by_range =
-      for {range_id, _retention, _oldest_first, ids} <- judged do
+      for {range_id, _retention, _oldest_first, ids, ttl} <- judged do
         topic = elem(range_id, 0)
-        {range_id, Metadata.legal_hold(metadata, topic) != nil, ids ++ Map.get(by_count, range_id, [])}
+        {range_id, Metadata.legal_hold(metadata, topic) != nil, ids ++ Map.get(by_count, range_id, []), ttl}
       end
 
     listed = listed_topics(metadata, judged, policies)
@@ -357,7 +387,7 @@ defmodule Malachi.Cluster.Retention do
       []
     else
       judged =
-        Map.new(judged, fn {range_id, retention, oldest_first, _ids} -> {range_id, {retention, oldest_first}} end)
+        Map.new(judged, fn {range_id, retention, oldest_first, _ids, _ttl} -> {range_id, {retention, oldest_first}} end)
 
       for {topic, _meta} <- metadata.topics, groups = Map.get(listing, Metadata.topic_policy_name(metadata, topic)) do
         listed_topic(metadata, topic, groups, judged)
@@ -400,7 +430,7 @@ defmodule Malachi.Cluster.Retention do
   defp pins([], _by_range, _now_ms), do: no_pins()
 
   defp pins(listed, by_range, now_ms) do
-    picked = Map.new(by_range, fn {range_id, _held?, ids} -> {range_id, ids} end)
+    picked = Map.new(by_range, fn {range_id, _held?, ids, _ttl} -> {range_id, ids} end)
 
     for %{bounds: %{max_pin_age_ms: age, max_pin_bytes: bytes}} = topic when is_integer(age) and is_integer(bytes) <-
           listed,
@@ -546,9 +576,9 @@ defmodule Malachi.Cluster.Retention do
   end
 
   defp held(metadata, by_range) do
-    for {{topic, _seq}, true, [_ | _] = ids} <- by_range, reduce: %{} do
+    for {{topic, _seq}, true, ids, ttl} <- by_range, ids != [] or ttl != [], reduce: %{} do
       held ->
-        ids = Enum.uniq(ids)
+        ids = ttl ++ Enum.uniq(ids)
         bytes = Enum.reduce(ids, 0, &(bytes(Map.fetch!(metadata.segments, &1)) + &2))
 
         Map.update(held, topic, %{segments: length(ids), bytes: bytes}, fn so_far ->
@@ -687,6 +717,22 @@ defmodule Malachi.Cluster.Retention do
   # A segment always names a range the metadata holds; an absent one reads as never purged.
   defp logical_start(metadata, range_id), do: metadata.ranges |> Map.get(range_id, %{}) |> Metadata.logical_start()
 
+  # The segments whose messages were all past their TTL a minute ago, less the one an active range ends with.
+  defp expired_by_ttl(metadata, oldest_first, now_ms) do
+    expired =
+      for segment <- oldest_first,
+          {:all, latest} <- [Metadata.expiry(segment)],
+          latest + @ttl_grace_ms <= now_ms,
+          do: segment
+
+    # Only one that ends as far as any can be the one the range ends with, so no other is asked about.
+    last = if expired == [], do: 0, else: oldest_first |> Enum.map(&(&1.start_offset + &1.length)) |> Enum.max()
+
+    for segment <- expired,
+        segment.start_offset + segment.length < last or not Metadata.range_end_holder?(metadata, segment),
+        do: segment.id
+  end
+
   defp expired_by_size(_segments, nil), do: []
   defp expired_by_size(segments, max_bytes), do: expire_oldest(segments, &bytes/1, max_bytes, :at_most)
 
@@ -694,7 +740,7 @@ defmodule Malachi.Cluster.Retention do
   # or walked for a topic that does not set it, so a cluster that never uses the field pays nothing here.
   defp expired_by_count(metadata, judged) do
     counted =
-      for {{topic, _seq}, %{max_records: max_records}, _oldest_first, _ids} when is_integer(max_records) <- judged,
+      for {{topic, _seq}, %{max_records: max_records}, _sealed, _ids, _ttl} when is_integer(max_records) <- judged,
           into: %{},
           do: {topic, max_records}
 
@@ -705,10 +751,11 @@ defmodule Malachi.Cluster.Retention do
         metadata.ranges |> Map.values() |> Enum.filter(&Map.has_key?(counted, &1.topic)) |> Enum.group_by(& &1.topic)
 
       sealed_by_range =
-        for {{topic, _seq} = range_id, _retention, oldest_first, ids} <- judged,
+        for {{topic, _seq} = range_id, _retention, oldest_first, ids, ttl} <- judged,
             Map.has_key?(counted, topic),
+            left = surviving(oldest_first, ttl),
             into: %{},
-            do: {range_id, {oldest_first, surviving(oldest_first, ids)}}
+            do: {range_id, {left, surviving(left, ids)}}
 
       sealed_ids_by_topic = sealed_by_range |> Map.keys() |> Enum.group_by(&elem(&1, 0))
 

@@ -166,6 +166,12 @@ defmodule Malachi.Storage.SegmentStore do
   """
   @callback logical_hash(handle()) :: non_neg_integer()
 
+  @doc """
+  What the committed records say about expiry (`t:Malachi.Log.Expiry.tally/0`): how many carry a stamp and the
+  latest one, or `:unknown` for a handle that did not count them, or whose file lost some.
+  """
+  @callback expiry(handle()) :: Malachi.Log.Expiry.tally()
+
   @doc "How many bytes of committed frames the segment's file holds: what retention counts against the disk."
   @callback stored_bytes(handle()) :: non_neg_integer()
 

@@ -383,7 +383,7 @@ class Consumer {
       lane.start = { position: push.next };
       const event = { kind: 'records', key: stream.key, count, next: push.next };
       if (this.decode) {
-        const entries = wire.decodeBatch(push.batch, { maxInflatedBytes: 16777216, layout: 'positioned' });
+        const entries = wire.decodeBatch(push.batch, { maxInflatedBytes: wire.MAX_FRAME_BYTES, layout: 'positioned' });
         event.records = entries.slice(push.skip).map((e) => e.record);
       }
       this._emit([event]);

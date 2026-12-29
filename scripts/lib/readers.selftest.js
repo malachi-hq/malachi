@@ -150,7 +150,7 @@ check('fetchPage gives the values with the range, its block, the active ranges a
     const { values, records: read, ...shape } = first.page;
     assert.deepStrictEqual(values.map(String), ['x']);
     assert.deepStrictEqual(read.map((r) => String(r.value)), ['x'], 'the records whole, for a reader that prints keys');
-    assert.deepStrictEqual(shape, { range: 0, active: [0], block: [0, 16], size: 16, from: 'earliest', to: token(0, [0, 1]) });
+    assert.deepStrictEqual(shape, { range: 0, active: [0], block: [0, 16], size: 16, from: 'earliest', to: token(0, [0, 1]), backlog: 1 });
     const second = await f.fetchPage('t');
     assert.deepStrictEqual(second.page.from, { position: token(0, [0, 1]) });
   }),
@@ -308,6 +308,19 @@ check('a range taken while its broker is connected to is not fetched', () =>
       [2, 8, 16, 'self'],
     ],
   ),
+);
+
+check('an empty page with a backlog is read on from, not started over', () =>
+  withBroker(async (broker, make) => {
+    broker.write('t', 0, ['a', 'b', 'c']);
+    const f = make((router) => new Fetcher(router, conn, { max: 10 }));
+    // a page that passed two messages whose TTL is over, and stopped before the third
+    broker.fetchPolicy = () => ({ expired: 2 });
+    assert.strictEqual((await f.fetch('t')).count, 0);
+    broker.fetchPolicy = () => 'ok';
+    assert.strictEqual((await f.fetch('t')).count, 1);
+    assert.deepStrictEqual(broker.fetches[1].start, { position: token(0, [0, 2]) });
+  }),
 );
 
 check('a follower moves on to where an empty page says the next one starts', () =>

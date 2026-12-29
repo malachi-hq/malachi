@@ -60,7 +60,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorTest do
     {:ok, coordinator} =
       RetentionCoordinator.start_link(
         metadata_source: App.vnode_metadata_source(name),
-        expire_segment: fn segment -> send(test_pid, {:expired, segment.id}) end,
+        expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end,
         policy: %{max_age_ms: 5_000},
         clock: fn -> 10_000 end,
         interval: 60_000
@@ -91,7 +91,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorTest do
       spec =
         {RetentionCoordinator,
          metadata_source: App.vnode_metadata_source(vnode_id),
-         expire_segment: fn segment -> send(test_pid, {:expired, vnode_id, segment.id}) end,
+         expire_segment: fn segment, _cause -> send(test_pid, {:expired, vnode_id, segment.id}) end,
          policy: %{max_age_ms: 5_000},
          clock: fn -> 10_000 end,
          interval: 20}

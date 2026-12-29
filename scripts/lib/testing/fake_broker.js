@@ -499,6 +499,8 @@ FakeBroker.prototype._fetchRange = function (payload, reply) {
   if (policy.refuse) return reply(wire.ERROR, str(policy.refuse));
   if (policy === 'drop') return reply.socket.destroy();
   if (policy === 'silent') return;
+  // a page that passed `expired` records whose TTL is over and holds none
+  if (policy.expired) return reply(wire.OK, page(topic, range, values, policy.expired, 0));
   // a page whose first `skip` records the reader already had, or naming another position next, as one read
   // from an ancestor's history names the range's own records
   const body = page(topic, range, values, Math.min(offsetOf(start, values), values.length), max, { skip: policy.skip, next: policy.next });

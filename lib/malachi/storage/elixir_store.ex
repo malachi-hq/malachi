@@ -69,6 +69,7 @@ defmodule Malachi.Storage.ElixirStore do
   alias Malachi.BatchCodec
   alias Malachi.BatchCodec.Validated
   alias Malachi.Log.BatchFrame
+  alias Malachi.Log.Expiry
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
   alias Malachi.Log.Manifest
@@ -130,6 +131,7 @@ defmodule Malachi.Storage.ElixirStore do
           format: Frames.format() | nil,
           logical_bytes: non_neg_integer(),
           logical_hash: non_neg_integer(),
+          expiry: Expiry.tally(),
           file_descriptor: :file.fd(),
           write_position: non_neg_integer(),
           next_offset: non_neg_integer(),
@@ -171,6 +173,8 @@ defmodule Malachi.Storage.ElixirStore do
     # numbers every replica comparison uses, whatever the format (`Malachi.Log.Frames`).
     logical_bytes: 0,
     logical_hash: 0,
+    # What the committed records say about expiry. Unknown until a scan or an empty file says otherwise.
+    expiry: :unknown,
     write_position: 0,
     next_offset: 0,
     pending: [],
@@ -225,6 +229,7 @@ defmodule Malachi.Storage.ElixirStore do
          file_descriptor: file_descriptor,
          format: format,
          logical_hash: Frames.empty_hash(),
+         expiry: Expiry.empty(),
          next_offset: segment.base_offset,
          index: empty_index(),
          index_interval: index_interval,
@@ -335,9 +340,11 @@ defmodule Malachi.Storage.ElixirStore do
 
     # Scan the file in bounded chunks (never loading it whole), counting records and
     # building the sparse index. `valid_bytes` is where valid frames end. A file with declared holes is
-    # walked across them, so its records past a hole are as much the segment's as those before it.
+    # walked across them, so its records past a hole are as much the segment's as those before it. The stamps are
+    # counted only while every record has one: a restart must not cost a topic with no TTL a search of its records,
+    # and one record without a stamp is enough to keep a segment from ever expiring whole.
     {scanned, valid_bytes, index_entries, halt, end_offset} =
-      scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes)
+      scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes, :while_stamped)
 
     # The offsets the file spans, lost ones included: what its end is counted from.
     record_count = end_offset - segment.base_offset
@@ -374,6 +381,7 @@ defmodule Malachi.Storage.ElixirStore do
          format: format,
          logical_bytes: scanned.logical_bytes,
          logical_hash: scanned.logical_hash,
+         expiry: across(scanned.expiry, holes),
          write_position: valid_bytes,
          next_offset: segment.base_offset + record_count,
          index: index,
@@ -926,7 +934,11 @@ defmodule Malachi.Storage.ElixirStore do
 
     case Manifest.read(manifest_path) do
       {:ok, manifest} ->
-        if manifest == manifest_of(segment, counts),
+        # A manifest from before the expiry was recorded says nothing about it, which is not a disagreement.
+        found = manifest_of(segment, counts)
+        found = if manifest.expiry == :unknown, do: %{found | expiry: :unknown}, else: found
+
+        if manifest == found,
           do: {:ok, counts},
           else: {:error, manifest_damage(manifest_path, counts, :mismatch)}
 
@@ -938,7 +950,11 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
-  # The manifest a scan's `counts` describe: version 1 for a file that declares no hole, and version 2, naming the
+  # What the readable records of a file say about expiry, once the ones it lost are counted in: nobody knows.
+  defp across(expiry, []), do: expiry
+  defp across(_expiry, _holes), do: :unknown
+
+  # The manifest a scan's `counts` describe: version 3 for a file that declares no hole, and version 2, naming the
   # file and recording its whole size, for one that does (`Malachi.Log.Manifest`).
   defp manifest_of(segment, %{holes: [_ | _] = holes} = counts) do
     %Manifest{} = without_holes = manifest_of(segment, %{counts | holes: []})
@@ -947,6 +963,7 @@ defmodule Malachi.Storage.ElixirStore do
       without_holes
       | stored_bytes: counts.file_size,
         holes: holes,
+        expiry: across(counts.expiry, holes),
         segment: Path.basename(segment.directory),
         base_offset: segment.base_offset
     }
@@ -958,7 +975,8 @@ defmodule Malachi.Storage.ElixirStore do
       record_count: counts.records,
       logical_bytes: counts.logical_bytes,
       logical_hash: counts.logical_hash,
-      stored_bytes: counts.bytes
+      stored_bytes: counts.bytes,
+      expiry: counts.expiry
     }
   end
 
@@ -979,7 +997,8 @@ defmodule Malachi.Storage.ElixirStore do
       record_count: store.segment.record_count,
       logical_bytes: store.logical_bytes,
       logical_hash: store.logical_hash,
-      stored_bytes: store.write_position
+      stored_bytes: store.write_position,
+      expiry: store.expiry
     })
   end
 
@@ -1003,12 +1022,17 @@ defmodule Malachi.Storage.ElixirStore do
       true
     else
       case read_frame_at(file_descriptor, position, valid_bytes) do
-        {:ok, chunk} -> not match?({:ok, %{base_offset: ^offset}, _size, _rest}, Frames.summarize_one(format, chunk))
-        :eof -> true
+        {:ok, chunk} ->
+          not match?({:ok, %{base_offset: ^offset}, _size, _rest}, Frames.summarize_one(format, chunk, :skip))
+
+        :eof ->
+          true
+
         # An entry whose frame cannot be read is not an entry a read can trust, whatever the reason.
         # Reporting it as a bad entry is also the safe verdict: the repair for a bad index is a local
         # rebuild, which re-reads the segment and fails loudly if the device is the real problem.
-        {:error, _reason} -> true
+        {:error, _reason} ->
+          true
       end
     end
   end
@@ -1036,7 +1060,8 @@ defmodule Malachi.Storage.ElixirStore do
        records: scanned.records,
        bytes: valid_bytes,
        logical_bytes: scanned.logical_bytes,
-       logical_hash: scanned.logical_hash
+       logical_hash: scanned.logical_hash,
+       expiry: scanned.expiry
      }}
   end
 
@@ -1067,13 +1092,14 @@ defmodule Malachi.Storage.ElixirStore do
   defp as_damage({:read_error, reason}), do: {:error, reason}
   defp as_damage(halt), do: halt
 
-  defp empty_totals, do: %{records: 0, logical_bytes: 0, logical_hash: Frames.empty_hash()}
+  defp empty_totals, do: %{records: 0, logical_bytes: 0, logical_hash: Frames.empty_hash(), expiry: Expiry.empty()}
 
   defp total(totals, summary) do
     %{
       records: totals.records + summary.count,
       logical_bytes: totals.logical_bytes + summary.logical_bytes,
-      logical_hash: Frames.chain(totals.logical_hash, summary)
+      logical_hash: Frames.chain(totals.logical_hash, summary),
+      expiry: Expiry.merge(totals.expiry, summary.expiry)
     }
   end
 
@@ -1090,7 +1116,7 @@ defmodule Malachi.Storage.ElixirStore do
           with {:ok, format} <- file_format(file_descriptor, opts),
                {:ok, holes} <- file_holes(segment, path, file_descriptor, format, opts) do
             {scanned, valid_bytes, entries, halt, _end_offset} =
-              scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes)
+              scan_segment(file_descriptor, format, segment.base_offset, index_interval, holes, :read)
 
             # A scan cut short by a read error only indexed what it reached, and writing that would replace
             # the sidecar with a partial one while reporting success. A file that holds damage nothing declares
@@ -1281,13 +1307,14 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
+  # Skips the count of stamps: neither caller answers with it, and reading it can inflate every batch.
   defp measure_from(scan, expected, position, totals, holes) do
     on_frame = fn summary, _position, {totals, _next} ->
       {total(totals, summary), summary.base_offset + summary.count}
     end
 
     {valid_bytes, {totals, next}, halt} =
-      do_walk(scan.file_descriptor, {scan.format, on_frame}, expected, position, <<>>, {totals, expected})
+      do_walk(scan.file_descriptor, {scan.format, on_frame}, expected, position, <<>>, {totals, expected}, :skip)
 
     case halt do
       {:read_error, reason} -> {:error, reason}
@@ -1523,7 +1550,7 @@ defmodule Malachi.Storage.ElixirStore do
       Enum.reduce(
         frames_in_order,
         {[], [], store.write_position, store.last_indexed_position,
-         %{records: 0, logical_bytes: store.logical_bytes, logical_hash: store.logical_hash}},
+         %{records: 0, logical_bytes: store.logical_bytes, logical_hash: store.logical_hash, expiry: store.expiry}},
         fn {offset, frame, frame_size, summary}, {iodata, index_entries, position, last_indexed_position, totals} ->
           {index_entries, last_indexed_position} =
             if position - last_indexed_position >= store.index_interval do
@@ -1573,6 +1600,7 @@ defmodule Malachi.Storage.ElixirStore do
          | segment: segment,
            logical_bytes: totals.logical_bytes,
            logical_hash: totals.logical_hash,
+           expiry: totals.expiry,
            write_position: end_position,
            pending: [],
            pending_bytes: 0,
@@ -1760,6 +1788,7 @@ defmodule Malachi.Storage.ElixirStore do
         file_descriptor: file_descriptor,
         logical_bytes: totals.logical_bytes,
         logical_hash: totals.logical_hash,
+        expiry: totals.expiry,
         write_position: cut_position,
         next_offset: segment.base_offset + keep,
         index: index,
@@ -1828,6 +1857,9 @@ defmodule Malachi.Storage.ElixirStore do
 
   @impl true
   def logical_hash(%__MODULE__{logical_hash: logical_hash}), do: logical_hash
+
+  @impl true
+  def expiry(%__MODULE__{expiry: expiry}), do: expiry
 
   @impl true
   def stored_bytes(%__MODULE__{segment: segment}), do: segment.byte_size
@@ -2033,11 +2065,11 @@ defmodule Malachi.Storage.ElixirStore do
     with {:ok, chunk} <- read_frames_at(store, position, max_bytes, offset) do
       case next_frame(store.format, chunk, offset) do
         {:ok, %{count: count}, _size, _rest} when offset + count > to_offset ->
-          cut_frame(chunk, offset, to_offset)
+          cut_frame(store, chunk, offset, to_offset)
 
         {:ok, %{count: count}, size, rest} ->
           {next_offset, size} = whole_frames(store.format, rest, offset + count, to_offset, size)
-          {:ok, run(store.format, offset, next_offset, binary_part(chunk, 0, size))}
+          {:ok, run(store, offset, next_offset, binary_part(chunk, 0, size))}
 
         other ->
           stopped(other, offset)
@@ -2057,19 +2089,26 @@ defmodule Malachi.Storage.ElixirStore do
 
   # `to_offset` falls inside the batch, which is how a segment sealed below what this copy holds is copied: the
   # batch is cut as `truncate_to/2` would cut it here.
-  defp cut_frame(chunk, offset, to_offset) do
+  defp cut_frame(store, chunk, offset, to_offset) do
     case FrameRun.cut(chunk, to_offset - offset) do
-      {:ok, {_offset, frame, _size, _summary}} -> {:ok, run(:batch, offset, to_offset, frame)}
+      {:ok, {_offset, frame, _size, _summary}} -> {:ok, run(store, offset, to_offset, frame)}
       {:error, reason} -> {:error, {:damaged, offset, reason}}
     end
   end
 
-  defp run(format, offset, next_offset, bytes),
-    do: %{format: format, first: offset, last: next_offset - 1, count: next_offset - offset, bytes: bytes}
+  # The copy counted its own records as it stored them, so it can tell the one it feeds that none is stamped.
+  defp run(store, offset, next_offset, bytes) do
+    count = next_offset - offset
+
+    FrameRun.declare(
+      %{format: store.format, first: offset, last: next_offset - 1, count: count, bytes: bytes},
+      store.expiry
+    )
+  end
 
   # The frame at the front of `binary`, which must start at `expected`.
   defp next_frame(format, binary, expected) do
-    case Frames.summarize_one(format, binary) do
+    case Frames.summarize_one(format, binary, :skip) do
       {:ok, %{base_offset: base}, _size, _rest} when base != expected -> {:error, {:offset_gap, expected, base}}
       frame_or_stop -> frame_or_stop
     end
@@ -2221,7 +2260,8 @@ defmodule Malachi.Storage.ElixirStore do
   # last two are kept apart because they mean different things: a bad frame is a finding about the bytes,
   # which recovery classifies, while a failed read says nothing about them and recovery answers it as a
   # storage failure. Never loads the whole file.
-  defp scan_segment(file_descriptor, format, base_offset, index_interval, holes) do
+  # `expiry` is how the walk counts stamps (`do_walk/7`).
+  defp scan_segment(file_descriptor, format, base_offset, index_interval, holes, expiry) do
     on_frame = fn summary, position, {totals, entries, last_indexed_position} ->
       if position - last_indexed_position >= index_interval do
         {total(totals, summary), [{summary.base_offset, position} | entries], position}
@@ -2232,38 +2272,46 @@ defmodule Malachi.Storage.ElixirStore do
 
     # Start "behind" by one interval so the segment's first frame is always indexed.
     {valid_bytes, {totals, entries, _last_indexed_position}, halt, end_offset} =
-      walk_over(file_descriptor, {format, on_frame}, base_offset, 0, {empty_totals(), [], -index_interval}, holes)
+      walk_over(
+        file_descriptor,
+        {format, on_frame},
+        base_offset,
+        0,
+        {empty_totals(), [], -index_interval},
+        holes,
+        expiry
+      )
 
     {totals, valid_bytes, Enum.reverse(entries), halt, end_offset}
   end
 
-  # `do_walk/6` across the holes a sealed file declares (`declared_holes/2`), answering where it stopped as
-  # `do_walk/6` does and the offset it stopped at. Where the walk stops at exactly the offset a hole starts at, it
+  # `do_walk/7` across the holes a sealed file declares (`declared_holes/2`), answering where it stopped as
+  # `do_walk/7` does and the offset it stopped at. Where the walk stops at exactly the offset a hole starts at, it
   # goes on from the byte position the hole names, at the offset past it; a hole that resumes at the end of the
   # file ends the walk there, cleanly. Damage anywhere else stops it as it stops any walk, and so does a device
   # that cannot be read, wherever.
-  defp walk_over(file_descriptor, {format, on_frame}, expected, position, accumulator, holes) do
+  defp walk_over(file_descriptor, {format, on_frame}, expected, position, accumulator, holes, expiry \\ :read) do
     tracked = fn summary, at, {inner, _next} -> {on_frame.(summary, at, inner), summary.base_offset + summary.count} end
 
     {valid_bytes, {accumulator, next}, halt} =
-      do_walk(file_descriptor, {format, tracked}, expected, position, <<>>, {accumulator, expected})
+      do_walk(file_descriptor, {format, tracked}, expected, position, <<>>, {accumulator, expected}, expiry)
 
     case {halt, holes} do
       {{:read_error, _reason}, _holes} ->
         {valid_bytes, accumulator, halt, next}
 
       {_halt, [{^next, count, _bound, resume} | rest]} ->
-        resume_after_hole(file_descriptor, {format, on_frame}, next + count, resume, accumulator, rest)
+        resume_after_hole(file_descriptor, {format, on_frame}, next + count, resume, accumulator, rest, expiry)
 
       _no_hole_here ->
         {valid_bytes, accumulator, halt, next}
     end
   end
 
-  defp resume_after_hole(file_descriptor, scan, next, resume, accumulator, holes) do
+  defp resume_after_hole(file_descriptor, scan, next, resume, accumulator, holes, expiry) do
     case :file.position(file_descriptor, :eof) do
       {:ok, ^resume} -> {resume, accumulator, :eof, next}
-      {:ok, _size} -> walk_over(file_descriptor, scan, next, resume, accumulator, holes)
+      {:ok, _size} -> walk_over(file_descriptor, scan, next, resume, accumulator, holes, expiry)
       {:error, reason} -> {resume, accumulator, {:read_error, reason}, next}
     end
   end
@@ -2286,11 +2334,16 @@ defmodule Malachi.Storage.ElixirStore do
     do_walk(file_descriptor, {format, on_frame}, base_offset, 0, <<>>, accumulator)
   end
 
-  defp do_walk(file_descriptor, {format, on_frame} = scan, expected, valid_bytes, carry, accumulator) do
-    case Frames.summarize_one(format, carry) do
+  # `expiry` is how the frames of `carry` are asked for their stamps. `:read` counts every one: once a read ends the
+  # frame `carry` starts with, what is held is searched for the stamp's name, and without it the frames are walked as
+  # `:unstamped`, so those of a topic with no TTL are not looked at one by one. `:while_stamped` looks at each frame
+  # up to the first that holds a record without a stamp, and goes on as `:skip`, which leaves the count unknown.
+  defp do_walk(file_descriptor, {format, on_frame} = scan, expected, valid_bytes, carry, accumulator, expiry \\ :read) do
+    case Frames.summarize_one(format, carry, frame_scan(expiry)) do
       {:ok, %{base_offset: ^expected} = summary, frame_size, rest} ->
         accumulator = on_frame.(summary, valid_bytes, accumulator)
-        do_walk(file_descriptor, scan, expected + summary.count, valid_bytes + frame_size, rest, accumulator)
+        expiry = after_frame(expiry, summary)
+        do_walk(file_descriptor, scan, expected + summary.count, valid_bytes + frame_size, rest, accumulator, expiry)
 
       {:ok, _out_of_place, _frame_size, _rest} ->
         {valid_bytes, accumulator, {:error, :bad_offset}}
@@ -2298,7 +2351,7 @@ defmodule Malachi.Storage.ElixirStore do
       :incomplete ->
         if beyond_the_file?(file_descriptor, valid_bytes, carry),
           do: {valid_bytes, accumulator, :eof},
-          else: read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator)
+          else: read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator, expiry)
 
       # Unwritten preallocated space, but only if it stays unwritten. A zero frame header with data
       # behind it is damage wearing the shape of empty room, and believing it would end the scan
@@ -2326,11 +2379,34 @@ defmodule Malachi.Storage.ElixirStore do
       :file.pread(file_descriptor, valid_bytes + claimed - 1, 1) == :eof
   end
 
-  defp read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator) do
+  defp frame_scan(:while_stamped), do: :read
+  defp frame_scan(expiry), do: expiry
+
+  defp after_frame(:while_stamped, %{expiry: {count, _at}, count: count}), do: :while_stamped
+  defp after_frame(:while_stamped, _summary), do: :skip
+  defp after_frame(expiry, _summary), do: expiry
+
+  defp window_scan(expiry, _window) when expiry in [:while_stamped, :skip], do: expiry
+
+  # A window that ends inside its first frame has no frame to ask yet. Searching it at every read of a large frame
+  # would go over the same bytes each time.
+  defp window_scan(_counting, window) do
+    if Frames.claimed_size(window) <= byte_size(window) and not Expiry.maybe_stamped?(window),
+      do: :unstamped,
+      else: :read
+  end
+
+  defp read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator, expiry) do
     case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
-      {:ok, chunk} -> do_walk(file_descriptor, scan, expected, valid_bytes, carry <> chunk, accumulator)
-      :eof -> {valid_bytes, accumulator, :eof}
-      {:error, reason} -> {valid_bytes, accumulator, {:read_error, reason}}
+      {:ok, chunk} ->
+        window = carry <> chunk
+        do_walk(file_descriptor, scan, expected, valid_bytes, window, accumulator, window_scan(expiry, window))
+
+      :eof ->
+        {valid_bytes, accumulator, :eof}
+
+      {:error, reason} ->
+        {valid_bytes, accumulator, {:read_error, reason}}
     end
   end
 

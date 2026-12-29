@@ -1330,6 +1330,9 @@ hostile length prefix cannot exhaust memory.
 
 **Records**: a record's value is arbitrary bytes (non-UTF-8 survives the round trip); headers are
 key/value byte-string pairs. Both are bounded by the frame cap, and records carry no client-visible offset.
+Two header names are reserved: `malachi-ttl-ms`, how long the message is worth delivering, and
+`malachi-expires-at-ms`, the expiry the broker stamps from it (see
+[Messages that expire](docs/guides/produce-and-consume.md#messages-that-expire)).
 
 The underlying security infra: authentication (Argon2), rate limiting, connection limits, account
 lockout, audit logging, is covered above and in [SECURITY.md](SECURITY.md).

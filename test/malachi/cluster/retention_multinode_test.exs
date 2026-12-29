@@ -113,7 +113,7 @@ defmodule Malachi.Cluster.RetentionMultinodeTest do
         metadata_source: fn -> BrokerServer.metadata(name) end,
         # Marks the sweeping process as this test's, which is what the handler above filters on. Set here
         # because this is the one function the coordinator calls from inside its own sweep.
-        expire_segment: fn segment ->
+        expire_segment: fn segment, _cause ->
           Process.put(:retention_multinode_marker, marker)
           Malachi.Application.expire_segment(segment, name)
         end,
@@ -198,7 +198,7 @@ defmodule Malachi.Cluster.RetentionMultinodeTest do
     {:ok, coordinator} =
       RetentionCoordinator.start_link(
         metadata_source: fn -> BrokerServer.metadata(name) end,
-        expire_segment: &Malachi.Application.expire_segment(&1, name),
+        expire_segment: &Malachi.Application.expire_segment(&1, name, &2),
         policy: %{max_age_ms: 0},
         clock: fn -> System.system_time(:millisecond) + 60_000 end,
         interval: 3_600_000
@@ -242,7 +242,7 @@ defmodule Malachi.Cluster.RetentionMultinodeTest do
     {:ok, coordinator} =
       RetentionCoordinator.start_link(
         metadata_source: fn -> MetadataServer.query({cluster, node()}, & &1) |> elem(1) end,
-        expire_segment: fn _segment -> :ok end,
+        expire_segment: fn _segment, _cause -> :ok end,
         roll_segments: &BrokerServer.request_rolls(leader, &1),
         policy: %{segment_max_age_ms: 60_000},
         policies: fn -> {:ok, %{}} end,

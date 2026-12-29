@@ -12,6 +12,7 @@
  *   node producer.js orders 100 --key user  # all records share key "user" (same range, ordered)
  *   node producer.js orders --create        # create the topic first, then append
  *   node producer.js orders --continuous    # append 1 record/second until Ctrl-C
+ *   node producer.js orders --ttl 60000     # each record stops being delivered a minute after the broker took it
  *
  * Environment: MALACHI_HOST, MALACHI_PORT, MALACHI_TOPIC, MALACHI_USER, MALACHI_PASS.
  * Default credentials: producer / producer123 (produce permission; also allows create-topic).
@@ -26,11 +27,11 @@ const cfg = config({ username: 'producer', password: 'producer123' });
 // How long the appends handed over may take to be answered before the run gives up on them.
 const ANSWER_TIMEOUT_MS = 30000;
 
-function record(i, key) {
+function record(i, { key, ttl }) {
   return {
     key: key || `key-${i}`,
     value: JSON.stringify({ id: i, message: `record #${i}`, timestamp: new Date().toISOString() }),
-    headers: { 'x-source': 'nodejs-producer', 'x-seq': String(i) },
+    headers: { 'x-source': 'nodejs-producer', 'x-seq': String(i), ...(ttl ? { 'malachi-ttl-ms': ttl } : {}) },
   };
 }
 
@@ -59,7 +60,7 @@ function failures(events) {
   return reasons;
 }
 
-async function produceBatch(topic, count, key, create) {
+async function produceBatch(topic, count, { key, ttl, create }) {
   console.log(colors.cyan('\nMalachi Producer'));
   console.log(colors.gray(`   host:  ${cfg.host}:${cfg.port}`));
   console.log(colors.gray(`   user:  ${cfg.username}`));
@@ -76,7 +77,7 @@ async function produceBatch(topic, count, key, create) {
   try {
     await producer.produce(
       topic,
-      Array.from({ length: count }, (_, i) => ({ tag: i + 1, record: record(i + 1, key) })),
+      Array.from({ length: count }, (_, i) => ({ tag: i + 1, record: record(i + 1, { key, ttl }) })),
     );
     const outcome = await producer.wait(ANSWER_TIMEOUT_MS);
     const events = producer.takeEvents();
@@ -94,7 +95,7 @@ async function produceBatch(topic, count, key, create) {
   }
 }
 
-async function produceContinuous(topic, key, create) {
+async function produceContinuous(topic, { key, ttl, create }) {
   console.log(colors.cyan('\nMalachi Producer (continuous)'));
   console.log(colors.gray(`   topic: ${topic}   user: ${cfg.username}`));
   console.log(colors.yellow('   Press Ctrl-C to stop\n'));
@@ -124,7 +125,7 @@ async function produceContinuous(topic, key, create) {
   let i = 0;
   const interval = setInterval(() => {
     i += 1;
-    producer.produce(topic, [{ tag: i, record: record(i, key) }]).catch((err) => console.log(colors.red(`✗ [${i}] ${err.message}`)));
+    producer.produce(topic, [{ tag: i, record: record(i, { key, ttl }) }]).catch((err) => console.log(colors.red(`✗ [${i}] ${err.message}`)));
   }, 1000);
 
   process.on('SIGINT', async () => {
@@ -145,6 +146,7 @@ ${colors.yellow('Usage')}
 
 ${colors.yellow('Options')}
   --key <k>       Use a fixed key for every record (default: key-<n>)
+  --ttl <ms>      Stop delivering each record this long after the broker took it (default: the topic's policy)
   --create        Create the topic before appending
   --continuous    Append 1 record/second until Ctrl-C
   -h, --help      Show this help
@@ -155,7 +157,7 @@ ${colors.yellow('Environment')}
 }
 
 async function main() {
-  const { positional, flags } = parseArgs(process.argv.slice(2), ['key']);
+  const { positional, flags } = parseArgs(process.argv.slice(2), ['key', 'ttl']);
   if (flags.help) return help();
 
   const topic = positional[0] || cfg.topic;
@@ -163,9 +165,9 @@ async function main() {
 
   try {
     if (flags.continuous) {
-      await produceContinuous(topic, flags.key, flags.create);
+      await produceContinuous(topic, flags);
     } else {
-      await produceBatch(topic, count, flags.key, flags.create);
+      await produceBatch(topic, count, flags);
     }
   } catch (err) {
     fail(err, cfg);

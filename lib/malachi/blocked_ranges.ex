@@ -46,6 +46,8 @@ defmodule Malachi.BlockedRanges do
   alias Malachi.Metadata
   alias Malachi.Text
 
+  # The shape every control plane that can take this seal applies. The broker submits the wider one that also says when
+  # the messages expire, and goes back to this one where it is refused.
   @command {:seal_blocked_segment, 8}
   @machine_version 18
 
@@ -465,10 +467,8 @@ defmodule Malachi.BlockedRanges do
   defp record(%{segment: segment} = view, answers, apply_command) do
     {head, {_end_offset, sizes}} = Failover.head_holder(answers, view.live)
 
-    command =
-      {:seal_blocked_segment, segment.id, segment.replica_set, head, view.offset, view.assessment.lost_end, sizes,
-       System.system_time(:millisecond)}
-
+    now_ms = System.system_time(:millisecond)
+    command = Metadata.seal_blocked_command(segment, head, view.offset, view.assessment.lost_end, sizes, now_ms)
     submit(command, apply_command, @submit_attempts)
   end
 

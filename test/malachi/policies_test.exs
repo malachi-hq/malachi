@@ -327,6 +327,7 @@ defmodule Malachi.PoliciesTest do
                spread_by: {"rack", :global},
                consumer_groups: {nil, :global},
                backlog_max_bytes: {nil, :global},
+               default_ttl_ms: {nil, :global},
                unknown_groups: [],
                legal_hold: nil
              }
@@ -357,6 +358,7 @@ defmodule Malachi.PoliciesTest do
                {"retention.max_pin_age_ms", nil, :global},
                {"retention.max_pin_bytes", nil, :global},
                {"backlog_max_bytes", nil, :global},
+               {"default_ttl_ms", nil, :global},
                {"spread_by", nil, :policy}
              ]
     end
@@ -366,7 +368,8 @@ defmodule Malachi.PoliciesTest do
         {"consumer_groups", ["typo", "billing"]},
         {"retention.max_pin_age_ms", 60_000},
         {"retention.max_pin_bytes", 5},
-        {"backlog_max_bytes", 9}
+        {"backlog_max_bytes", 9},
+        {"default_ttl_ms", 7}
       ]
 
       :ok = Policies.define(ctx.policy, pairs, ctx.actor)
@@ -375,6 +378,7 @@ defmodule Malachi.PoliciesTest do
       assert {:ok, bound} = Policies.topic_policy(ctx.topic)
       assert bound.consumer_groups == {["billing", "typo"], :policy}
       assert bound.backlog_max_bytes == {9, :policy}
+      assert bound.default_ttl_ms == {7, :policy}
       assert bound.unknown_groups == ["billing", "typo"]
       assert {"consumer_groups", ["billing", "typo"], :policy} in Policies.effective_pairs(bound)
 

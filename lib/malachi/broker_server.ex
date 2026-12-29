@@ -37,11 +37,14 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Broker.ReadView
   alias Malachi.Broker.Skip
   alias Malachi.BrokerServer.ConsumeIndex
+  alias Malachi.BrokerServer.TtlDefaults
   alias Malachi.Cluster.BoundedFanout
   alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.Policy
+  alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.ReplicatedDSRSM
   alias Malachi.Cluster.ReplicatedMetadata
   alias Malachi.Cluster.ReplicationServer
@@ -50,6 +53,7 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.I18n
+  alias Malachi.Log.Expiry
   alias Malachi.Metadata
   alias Malachi.Retention.SkipReporter
   alias Malachi.StreamWindow
@@ -63,7 +67,8 @@ defmodule Malachi.BrokerServer do
   # instead: see `fence_and_seal/2` for why a waited-on network call belongs on one and not the other.
   @default_fence_timeout 1_000
   # Produce call timeout: must exceed every server-side completion path (replication no_quorum ~5s,
-  # the async-produce safety timer at 6s), so callers get a real error reply, never a call exit.
+  # the async-produce safety timer at 6s, and before it up to 3s for the topic's policy, see
+  # `Malachi.Cluster.PolicyStore.fetch_confirmed/2`), so callers get a real error reply, never a call exit.
   @produce_call_timeout 10_000
   # Safety net for an async produce whose replication result never arrives (e.g. the cast to a dead
   # primary was silently dropped): reply an error instead of leaving the caller to time out.
@@ -154,6 +159,11 @@ defmodule Malachi.BrokerServer do
     * `:skip_reporter` - the `Malachi.Retention.SkipReporter` that consume streams and `fetch_range`
       report skipped data to. Defaults to `Malachi.Retention.SkipReporter.name_for/1` of `:name` (nil, so no reporting,
       for an unnamed server).
+    * `:policy_reader` - `(policy_name -> {:ok, policy | nil} | {:error, reason})`, how the default TTL of a
+      topic's storage policy is read (default `&Malachi.Cluster.PolicyStore.fetch_confirmed/1`). Runs in a
+      task. `nil` must mean that nothing defines the name, not that this node has not heard of it.
+    * `:clock` - the wall clock in epoch ms that stamps and judges message expiry (default
+      `&Malachi.Log.Expiry.now_ms/0`).
     * remaining options are forwarded to a started `Malachi.Cluster.ReplicationServer` (segment log
       options such as `:max_bytes`, `:flush_bytes`, `:index_interval`); ignored with `:brokers`.
     * standard `GenServer` options (`:name`, etc.) are honored.
@@ -394,6 +404,11 @@ defmodule Malachi.BrokerServer do
   Nothing outside this node reaches it, and it does not ask for the topic's backlog quota
   (`Malachi.Retention.BacklogQuota`), which `Malachi.ProducerStreams` asks before every append: a caller that
   puts a client's records in here must ask it too.
+
+  A record with a lifetime, its own or its topic's, is stored with the expiry this broker gives it
+  (`Malachi.Log.Expiry`). `{:error, :invalid_ttl}` refuses records whose `malachi-ttl-ms` is not a lifetime, and
+  `{:error, :policy_unavailable}`, which a caller retries, a produce to a topic whose policy this node has never
+  managed to read.
   """
   @spec produce(GenServer.server(), Malachi.Metadata.topic_name(), [Malachi.Log.Record.t()]) ::
           {:ok, %{Malachi.Metadata.range_id() => {non_neg_integer(), non_neg_integer()}}}
@@ -468,8 +483,9 @@ defmodule Malachi.BrokerServer do
   def active_range_ids(server, topic), do: GenServer.call(server, {:active_range_ids, topic})
 
   @doc "Removes a sealed segment from the control plane (retention); returns the control-plane reply."
-  @spec delete_segment(GenServer.server(), Malachi.Metadata.segment_id()) :: term()
-  def delete_segment(server, segment_id), do: GenServer.call(server, {:delete_segment, segment_id})
+  @spec delete_segment(GenServer.server(), Malachi.Metadata.segment_id(), Malachi.Cluster.Retention.cause()) :: term()
+  def delete_segment(server, segment_id, cause \\ :retention),
+    do: GenServer.call(server, {:delete_segment, segment_id, cause})
 
   @doc "The current control-plane metadata (e.g. for a healing coordinator to inspect)."
   @spec metadata(GenServer.server()) :: Malachi.Metadata.t()
@@ -598,6 +614,8 @@ defmodule Malachi.BrokerServer do
     {bootstrap_orchestrator, opts} = Keyword.pop(opts, :bootstrap_orchestrator, fn -> true end)
     {bootstrap_gate, opts} = pop_bootstrap_gate(opts)
     {skip_reporter, opts} = Keyword.pop(opts, :skip_reporter)
+    {policy_reader, opts} = Keyword.pop(opts, :policy_reader, &PolicyStore.fetch_confirmed/1)
+    {clock, opts} = Keyword.pop(opts, :clock, &Expiry.now_ms/0)
     {external_brokers, log_opts} = Keyword.pop(opts, :brokers)
 
     # With an external broker set we use it as-is; otherwise we own a single local store.
@@ -612,7 +630,7 @@ defmodule Malachi.BrokerServer do
       end
 
     {broker_opts, metadata_refresh, bootstrap} =
-      [brokers: brokers, replication_factor: replication_factor]
+      [brokers: brokers, replication_factor: replication_factor, clock: clock]
       |> maybe_put(:segment_max_bytes, segment_max_bytes)
       |> maybe_put(:spread_by, spread_by)
       |> maybe_put(:min_domains, min_domains)
@@ -698,6 +716,9 @@ defmodule Malachi.BrokerServer do
       # Where a consume stream or a `fetch_range` reports the data it moved its reader past (handed to it
       # with each view, see `wake_ranges/2`); nil = nowhere.
       skip_reporter: skip_reporter,
+      # Reads one policy by name, off the loop, for its default TTL, and what those reads learned.
+      policy_reader: policy_reader,
+      ttl_defaults: TtlDefaults.new(),
       # Group commit (NorthGuard fps-store style): when on, produce buffers the batch and defers the
       # client reply until the next flush (~`gc_interval` ms), so many concurrent producers coalesce into
       # one fsync. Gated on rf=1 (the append path does no follower fan-out). `pending_produce` holds the
@@ -903,12 +924,11 @@ defmodule Malachi.BrokerServer do
   # An append on a producer stream: the produce of one range, refused whole when a key falls outside it or
   # when a segment it would be planned into is led by another node (`lead_append/3`), answered with the
   # produce's own reply and how much of its window the range's load leaves.
-  def handle_call({:stream_produce, range_id, records, ctx}, from, state) do
-    {topic, _seq} = range_id
-
-    with {:keys, true} <- {:keys, Broker.keys_in_range?(state.broker, range_id, records)},
+  def handle_call({:stream_produce, {topic, _seq} = range_id, records, ctx} = request, from, state) do
+    with {:ok, records, state} <- stamp(state, topic, records, {request, from}),
+         {:keys, true} <- {:keys, Broker.keys_in_range?(state.broker, range_id, records)},
          {:ok, state} <- lead_append(state, topic, records) do
-      case handle_call({:produce, topic, records, ctx}, {:stream, from, range_id}, state) do
+      case do_produce({:stream, from, range_id}, topic, records, ctx, state) do
         {:reply, reply, state} ->
           reply_produce({:stream, from, range_id}, reply, state)
           {:noreply, state}
@@ -917,29 +937,17 @@ defmodule Malachi.BrokerServer do
           noreply
       end
     else
+      {:wait, state} -> {:noreply, state}
       {:keys, false} -> {:reply, {{:error, :key_outside_range}, stream_load(state, range_id)}, state}
       {:error, reason, state} -> {:reply, {{:error, reason}, stream_load(state, range_id)}, state}
     end
   end
 
-  def handle_call({:produce, topic, records, ctx}, from, state) do
-    # Attach the caller's context so the broker span is a child of the caller's (for a stream append, the
-    # `malachi.produce` span `Malachi.ProducerStreams` opened), and the downstream replication span
-    # (started inside Broker.produce) is a grandchild. Detach after.
-    token = Ctx.attach(ctx)
-
-    try do
-      Tracer.with_span "malachi.broker.produce" do
-        Tracer.set_attributes(%{"malachi.topic" => topic, "malachi.records" => length(records)})
-
-        if state.group_commit do
-          produce_grouped(from, topic, records, state)
-        else
-          produce_async(from, topic, records, state)
-        end
-      end
-    after
-      Ctx.detach(token)
+  def handle_call({:produce, topic, records, ctx} = request, from, state) do
+    case stamp(state, topic, records, {request, from}) do
+      {:ok, records, state} -> do_produce(from, topic, records, ctx, state)
+      {:wait, state} -> {:noreply, state}
+      {:error, reason, state} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -1030,8 +1038,8 @@ defmodule Malachi.BrokerServer do
     {:reply, reply, sweep_streams(%{state | broker: broker})}
   end
 
-  def handle_call({:delete_segment, segment_id}, _from, state) do
-    {broker, reply} = Broker.delete_segment(state.broker, segment_id)
+  def handle_call({:delete_segment, segment_id, cause}, _from, state) do
+    {broker, reply} = Broker.delete_segment(state.broker, segment_id, cause)
     {:reply, reply, %{state | broker: broker}}
   end
 
@@ -1241,6 +1249,21 @@ defmodule Malachi.BrokerServer do
   end
 
   # --- end of the reconcile task's replies ---
+
+  # A read of a policy's default TTL ended (`read_ttl_default/2`): with its value, with the store's error, or
+  # with the task gone. The last two are the same to the produces that waited for it.
+  def handle_info({ref, answer}, %{ttl_defaults: %{reading: reading}} = state) when is_map_key(reading, ref) do
+    Process.demonitor(ref, [:flush])
+
+    case answer do
+      {:ttl_default, ttl} -> {:noreply, finish_ttl_read(state, ref, {:ok, ttl})}
+      _error -> {:noreply, finish_ttl_read(state, ref, :error)}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{ttl_defaults: %{reading: reading}} = state)
+      when is_map_key(reading, ref),
+      do: {:noreply, finish_ttl_read(state, ref, :error)}
 
   # A producer or consume stream's connection went away: drop the stream.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{streams: streams} = state)
@@ -2394,6 +2417,97 @@ defmodule Malachi.BrokerServer do
       max(0, now_ms() - read_at)
     else
       _never_read -> nil
+    end
+  end
+
+  # The one place a record gets its expiry (`Malachi.Log.Expiry`), before anything is measured, planned or parked:
+  # what a fence or a roll holds back and plans again is the stamped record, so waiting never lengthens a life.
+  # `request` waits here when the topic's policy has to be read first (`Malachi.BrokerServer.TtlDefaults`).
+  defp stamp(state, topic, records, request) do
+    case ttl_default(state, topic, request) do
+      {{:ok, default}, state} ->
+        case Expiry.stamp(records, default, state.broker.clock.()) do
+          {:ok, records} -> {:ok, records, state}
+          {:error, reason} -> {:error, reason, state}
+        end
+
+      {:wait, state} ->
+        {:wait, state}
+    end
+  end
+
+  defp ttl_default(state, topic, request) do
+    case Broker.topic_policy_name(state.broker, topic) do
+      {:ok, name} when is_binary(name) ->
+        {verdict, due} = TtlDefaults.lookup(state.ttl_defaults, name, now_ms())
+        state = if due == :read, do: read_ttl_default(state, name), else: state
+
+        if verdict == :wait,
+          do: {:wait, %{state | ttl_defaults: TtlDefaults.wait(state.ttl_defaults, name, request)}},
+          else: {verdict, state}
+
+      # a topic that does not exist is refused by the produce itself
+      _no_policy_or_topic ->
+        {{:ok, nil}, state}
+    end
+  end
+
+  defp read_ttl_default(state, name) do
+    reader = state.policy_reader
+
+    task =
+      Task.Supervisor.async_nolink(Malachi.TaskSupervisor, fn ->
+        with {:ok, policy} <- reader.(name),
+             do: {:ttl_default, policy |> Policy.effective_policy_only(:default_ttl_ms) |> elem(0)}
+      end)
+
+    %{state | ttl_defaults: TtlDefaults.reading(state.ttl_defaults, task.ref, name)}
+  end
+
+  defp finish_ttl_read(state, ref, answer) do
+    {verdict, waiting, defaults} = TtlDefaults.finish(state.ttl_defaults, ref, answer, now_ms())
+    Enum.reduce(waiting, %{state | ttl_defaults: defaults}, &resume_produce(&2, verdict, &1))
+  end
+
+  defp resume_produce(state, :run, {request, from}) do
+    case handle_call(request, from, state) do
+      {:reply, reply, state} ->
+        GenServer.reply(from, reply)
+        state
+
+      {:noreply, state} ->
+        state
+    end
+  end
+
+  defp resume_produce(state, :refuse, {{:stream_produce, range_id, _records, _ctx}, from}) do
+    reply_produce({:stream, from, range_id}, {:error, :policy_unavailable}, state)
+    state
+  end
+
+  defp resume_produce(state, :refuse, {{:produce, _topic, _records, _ctx}, from}) do
+    reply_produce(from, {:error, :policy_unavailable}, state)
+    state
+  end
+
+  defp do_produce(from, topic, records, ctx, state) do
+    # Attach the caller's context so the broker span is a child of the caller's (for a stream append, the
+    # `malachi.produce` span `Malachi.ProducerStreams` opened), and the downstream replication span
+    # (started inside Broker.produce) is a grandchild. Detach after.
+    token = Ctx.attach(ctx)
+
+    try do
+      Tracer.with_span "malachi.broker.produce" do
+        Tracer.set_attributes(%{"malachi.topic" => topic, "malachi.records" => length(records)})
+
+        if state.group_commit do
+          produce_grouped(from, topic, records, state)
+        else
+          produce_async(from, topic, records, state)
+        end
+      end
+    after
+      Ctx.detach(token)
     end
   end
 

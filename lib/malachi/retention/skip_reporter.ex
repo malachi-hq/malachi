@@ -127,7 +127,8 @@ defmodule Malachi.Retention.SkipReporter do
   defp act({:log, held}, skip, topic, group) do
     Telemetry.retention_skip(topic, group, skip)
 
-    Logger.warning(
+    Logger.log(
+      level(skip.cause),
       I18n.t(skipped_key(skip.cause),
         group: inspect(group),
         topic: topic,
@@ -141,10 +142,15 @@ defmodule Malachi.Retention.SkipReporter do
     )
   end
 
-  # Three lines because they say different things: retention expiring what a reader had not read is a
+  # Four lines because they say different things: retention expiring what a reader had not read is a
   # loss to alert on, an operator's purge moving a reader is the purge doing what it was asked, and a stretch
-  # declared lost is damage the reader could never have read.
+  # declared lost is damage the reader could never have read. Messages gone after their TTL are what whoever wrote
+  # them asked for, and no news to an operator.
   defp skipped_key(:expired), do: :retention_consumer_skipped
   defp skipped_key(:purged), do: :purge_consumer_skipped
   defp skipped_key(:lost), do: :lost_consumer_skipped
+  defp skipped_key(:ttl), do: :ttl_consumer_skipped
+
+  defp level(:ttl), do: :info
+  defp level(_loss_or_purge), do: :warning
 end

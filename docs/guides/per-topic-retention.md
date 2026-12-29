@@ -18,6 +18,7 @@ A policy is a named, cluster-wide definition. It can set:
 | `retention.max_pin_age_ms` | integer, at least 60000 | how long a listed group keeps a sealed segment it has not read |
 | `retention.max_pin_bytes` | positive integer | per range, how many bytes the listed groups keep past the other rules |
 | `backlog_max_bytes` | positive integer | per topic, the unread bytes past which producers are refused (see [The backlog quota](#the-backlog-quota)) |
+| `default_ttl_ms` | positive integer | how long a message lives when it asks for nothing, and the most one may ask for; over 100 years counts as 100 years (see [Message TTL](#message-ttl)) |
 | `spread_by` | broker attribute key | the failure domain the topic's new segments, and the replicas healing puts in place of lost ones, are spread across |
 
 A topic is **bound** to a policy by name. One policy can serve any number of topics, and changing it
@@ -30,8 +31,8 @@ Each field of a policy is in one of three states, and every surface keeps them a
 
 - **Left out**: the topic inherits the cluster's global value (`MALACHI_RETENTION_MAX_AGE_MS`,
   `MALACHI_RETENTION_MAX_BYTES`, `MALACHI_SEGMENT_MAX_AGE_MS`, `MALACHI_LOG_SPREAD_BY`). The
-  exceptions are `retention.max_records` and the consumer group fields, which have no global value: left
-  out, they are off. A policy written before the field existed therefore never starts deleting by
+  exceptions are `retention.max_records`, `default_ttl_ms` and the consumer group fields, which have no global
+  value: left out, they are off. A policy written before the field existed therefore never starts deleting by
   count when a node is upgraded.
 - **Off** (`null`, `--off`): that rule does not apply to the policy's topics, whatever the global says.
 - **Zero** is a real budget. `retention.max_bytes=0` expires every sealed segment the rule can see.
@@ -130,6 +131,7 @@ the cluster reaches the version that introduced it. `retention.segment_max_age_m
 version 6. `retention.max_records` needs version 12, and so does turning it off (`--off`), since that sets
 the field too; until then no topic applies it, so there is nothing to turn off. `consumer_groups`,
 `retention.max_pin_age_ms`, `retention.max_pin_bytes` and `backlog_max_bytes` need version 14.
+`default_ttl_ms` needs version 21.
 
 `consumer_groups` is a list, which policy responses on the wire had never carried: a client from before it
 cannot decode one, and since `list_policies` answers every policy at once, one policy with the field is
@@ -205,6 +207,61 @@ What it guarantees, precisely:
 mix malachi.policy define last-thousand --set retention.max_records=1000 --off retention.max_age_ms
 mix malachi.policy bind sensor-readings last-thousand
 ```
+
+## Message TTL
+
+The rules above delete whole segments, long after the messages in them stopped being useful. A **TTL** says how
+long each message is worth delivering. Past it, no consumer is given the message, whether or not it is still on
+disk; and once every message of a sealed segment is past its TTL, the sweep removes the segment, even if
+`max_age_ms` would keep it for days.
+
+```bash
+mix malachi.policy define short-lived --set default_ttl_ms=60000
+mix malachi.policy bind price-ticks short-lived
+```
+
+A producer can also ask per message, with the `malachi-ttl-ms` header ([Produce and
+consume](produce-and-consume.md#messages-that-expire)), on any topic, with or without a policy. **The lower of
+the two applies**: the topic's value is the default for a message that asks for nothing and the ceiling for one
+that asks for more.
+
+What it does, precisely:
+
+- **The broker decides when a message expires**, once, as it takes the append, by its own clock. Changing the
+  policy changes the messages written after it, never the ones already stored. The producer's timestamp plays
+  no part.
+- **An expired message takes disk until its segment goes**, and a segment goes whole. One message without a
+  TTL, or with a long one, keeps every expired message beside it. The segment has to seal first, so on a quiet
+  topic set `retention.segment_max_age_ms` close to the TTL.
+- **A segment is removed 60 seconds after its last message expired**, at the next sweep. The margin is for a
+  clock that runs ahead: a message hidden too early comes back, one deleted too early does not.
+- **An active range keeps the last segment it sealed** until a newer one opens after it, since that segment
+  is what says where the range's offsets go on. An idle topic can so keep one expired segment per range,
+  whose messages no reader is given.
+- **The pin of [consumer groups](#waiting-for-consumer-groups) does not keep it**: nobody could be given those
+  messages any more. A [legal hold](legal-hold.md) does keep it, though its messages are still not delivered.
+- **The backlog counts expired messages** a group has not passed yet, as `backlog_max_bytes` and the unread
+  bytes both work on what is stored. Reading moves the group past them.
+- **Only what the seal vouches for is removed.** A segment sealed by a release before TTL, one with a
+  stretch declared lost, or one whose files could not be measured waits for the other rules instead.
+
+A reader that arrives after the segment went is moved past it with the cause `ttl`, apart from the `expired` that
+means data it should have read ([Operations](operations.md#retention-metrics)).
+
+This does not erase a message on request, and it is not a guarantee that its bytes are gone at the deadline: see
+[Data subject requests](data-subject-requests.md) for that.
+
+A node keeps the last value it read of a policy and reads it again beside the appends, so a change normally
+reaches a topic's producers within 30 seconds. An append waits for that read when the node has not asked for 30
+seconds or more, or never has. While the policy store does not answer, the last value read stays in use, however
+old. An append is answered `policy_unavailable` only when the read fails and the node holds no value: this is so
+for **a topic bound to any policy**, even one that sets no `default_ttl_ms`, since the node cannot tell before it
+has read it. A topic bound to no policy never waits.
+
+Which policy a topic is bound to is part of the metadata each node keeps a copy of and refreshes about once a
+second. So for about a second after a `bind`, a node can still write the topic's messages under the old binding,
+or with no TTL when there was none; and a node that cannot reach the nodes that hold that metadata goes on with the last
+binding it read until it can. Those messages keep the lifetime they were given.
 
 ## Waiting for consumer groups
 

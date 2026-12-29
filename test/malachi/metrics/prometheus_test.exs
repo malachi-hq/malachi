@@ -378,6 +378,8 @@ defmodule Malachi.Metrics.PrometheusTest do
           }
         ],
         expired: [%{topic: "orders", segments: 4, bytes: 4096}, %{topic: "audit", segments: 1, bytes: 10}],
+        ttl_reclaimed: [%{topic: "orders", segments: 6, bytes: 600}],
+        ttl_filtered: [%{topic: "orders", offsets: 60}],
         orphans_left: [%{topic: "orders", directories: 3}],
         orphans_removed: 2,
         unresolved_policies: [%{topic: "orders", sweeps: 4}],
@@ -390,7 +392,7 @@ defmodule Malachi.Metrics.PrometheusTest do
         pin_overrides: [%{topic: "orders", cap: :age, segments: 4}],
         backlogs: [%{topic: "orders", bytes: 900, limit: 800}],
         backlog_refused: [%{topic: "orders", appends: 7}],
-        failures: %{migrating: 1, segment_active: 0, legal_hold: 3, other: 2},
+        failures: %{migrating: 1, segment_active: 0, legal_hold: 3, last_segment: 5, other: 2},
         sweeps: sweeps(5, 1_789_000_100.5)
       }
     end
@@ -491,6 +493,14 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert out =~ ~s(malachi_retention_expire_failures_total{reply="segment_active"} 0\n)
       assert out =~ ~s(malachi_retention_expire_failures_total{reply="other"} 2\n)
       assert out =~ ~s(malachi_retention_expire_failures_total{reply="legal_hold"} 3\n)
+      assert out =~ ~s(malachi_retention_expire_failures_total{reply="last_segment"} 5\n)
+    end
+
+    test "what the messages' TTL took is per topic, in series of its own" do
+      out = render_retention(retention())
+      assert out =~ ~s(malachi_ttl_segments_reclaimed_total{topic="orders"} 6\n)
+      assert out =~ ~s(malachi_ttl_bytes_reclaimed_total{topic="orders"} 600\n)
+      assert out =~ ~s(malachi_ttl_offsets_filtered_total{topic="orders"} 60\n)
     end
 
     test "what a legal hold kept is a gauge per held topic" do

@@ -147,11 +147,13 @@ function encodeFrame(body) {
   return Buffer.concat([u32(body.length), body]);
 }
 
-// The largest frame this client will accept from the server, mirroring the server's own max_frame_size
-// (config/config.exs). Without a cap, a hostile or MITM server can declare a 4 GiB length and dribble
-// bytes, and the client's buffer grows toward it until the process runs out of memory. The server bounds
-// the client's input the same way (frame_too_large in lib/malachi/wire.ex); this bounds the server's.
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+// The largest frame this client will accept from the server: the server's own max_frame_size
+// (config/config.exs), which is also the most an appended batch may inflate to, and room for what the server
+// adds to the one record such a batch can be (the expiry it stamps, its position, the page around it).
+// Without a cap, a hostile or MITM server can declare a 4 GiB length and dribble bytes, and the client's
+// buffer grows toward it until the process runs out of memory. The server bounds the client's input the same
+// way (frame_too_large in lib/malachi/wire.ex); this bounds the server's.
+const MAX_FRAME_BYTES = 16 * 1024 * 1024 + 1024;
 
 // Peels one frame off a buffer: { body, rest }, null if the whole frame is not present yet, or throws on a
 // declared length past the cap (which no honest server would send).
@@ -362,6 +364,7 @@ const POLICY_FIELDS = {
   'retention.max_pin_age_ms': 'bound',
   'retention.max_pin_bytes': 'bound',
   backlog_max_bytes: 'bound',
+  default_ttl_ms: 'bound',
   spread_by: 'attribute',
 };
 

@@ -75,9 +75,10 @@ defmodule Malachi.Cluster.PolicyServer do
     end
   end
 
-  @doc "The policy named `name`, read from the local replica (`nil` when undefined)."
-  @spec get(server_id(), Policy.name()) :: {:ok, Policy.t() | nil} | {:error, term()}
-  def get(server_id, name), do: RaCluster.local_query(server_id, &PolicyRegistry.get(&1, name))
+  @doc "The policy named `name`, read from the local replica (`nil` when undefined), which has `timeout` to answer."
+  @spec get(server_id(), Policy.name(), timeout()) :: {:ok, Policy.t() | nil} | {:error, term()}
+  def get(server_id, name, timeout \\ 5_000),
+    do: RaCluster.local_query(server_id, &PolicyRegistry.get(&1, name), timeout)
 
   @doc "Every definition as a map from name to policy, read from the local replica."
   @spec all(server_id()) :: {:ok, %{Policy.name() => Policy.t()}} | {:error, term()}

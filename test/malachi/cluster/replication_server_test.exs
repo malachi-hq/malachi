@@ -1387,7 +1387,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
       assert active_segment_file_size(directory) == @prealloc
 
-      {:ok, _end_offset, active_bytes} = ReplicationServer.durable_stats(preallocated, @segment, 0)
+      {:ok, _end_offset, %{logical: active_bytes}} = ReplicationServer.durable_stats(preallocated, @segment, 0)
 
       assert active_bytes > 0 and active_bytes < @prealloc
 
@@ -1426,7 +1426,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       {:ok, _last} = ReplicationServer.append(server, @segment, [server], 0, records(["buffered"]))
 
       assert {:ok, 1, bytes} = ReplicationServer.seal(server, @segment, 0)
-      assert bytes == segment_bytes(server, @segment)
+      assert bytes.logical == segment_bytes(server, @segment)
       assert bytes > 0
 
       # Everything the fence counted is readable, which is the property the seal depends on.
@@ -1521,7 +1521,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
     test "a segment this server never stored fences at its base and refuses a stray append" do
       server = start_broker()
 
-      assert {:ok, 7, 0} = ReplicationServer.seal(server, @segment, 7)
+      assert {:ok, 7, %{logical: 0}} = ReplicationServer.seal(server, @segment, 7)
       assert {:error, {:sealed, 7}} = ReplicationServer.append(server, @segment, [server], 7, records(["a"]))
     end
 
@@ -1901,7 +1901,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       # the caller has to be able to tell that from a copy that only gained a marker.
       assert {:ok, 3, bytes, 2} = ReplicationServer.seal_at(server, @segment, 0, 3)
 
-      assert bytes == segment_bytes(server, @segment)
+      assert bytes.logical == segment_bytes(server, @segment)
       assert read_values(server, @segment) == ["a", "b", "c"]
       assert {:error, {:sealed, 3}} = ReplicationServer.replicate(server, @segment, [server], 0, records(["f"]))
     end
@@ -1937,7 +1937,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
       assert {:ok, 2, bytes, 0} = ReplicationServer.seal_at(server, @segment, 0, 9)
 
-      assert bytes == segment_bytes(server, @segment)
+      assert bytes.logical == segment_bytes(server, @segment)
       assert read_values(server, @segment) == ["a", "b"]
       assert {:error, {:sealed, 2}} = ReplicationServer.replicate(server, @segment, [server], 0, records(["c"]))
     end
@@ -1952,7 +1952,7 @@ defmodule Malachi.Cluster.ReplicationServerTest do
       {:ok, 3, _bytes, 0} = ReplicationServer.seal_at(source, @segment, 0, 3)
       {:ok, held} = ReplicationServer.read(source, @segment, 0, 10)
 
-      assert {:ok, 0, 0, 0} = ReplicationServer.seal_at(target, @segment, 0, 3)
+      assert {:ok, 0, %{logical: 0}, 0} = ReplicationServer.seal_at(target, @segment, 0, 3)
 
       assert {:ok, 2} = ReplicationServer.follow(target, @segment, 0, held)
       assert read_values(target, @segment) == ["a", "b", "c"]

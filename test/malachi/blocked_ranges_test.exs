@@ -11,6 +11,7 @@ defmodule Malachi.BlockedRangesTest do
   alias Malachi.BlockedRanges
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Log.Expiry
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Test.PollingHelper
@@ -303,6 +304,22 @@ defmodule Malachi.BlockedRangesTest do
       assert %{acknowledged_loss: :none, records: {0, :eq}, lost_end: 1} = view.assessment
       assert {:ok, _view} = seal(ctx, view, @refuse)
       assert %{state: :sealed, length: 1, lost: []} = segment(ctx)
+    end
+
+    test "a seal that loses nothing says when its messages expire", ctx do
+      at = 1_800_000_000_000
+      primary = server!()
+      follower = server!()
+      set = [primary.ref, follower.ref, gone(:other)]
+      register!(ctx, set, identity(primary))
+      stamped = for value <- ["a", "b"], do: Record.new(value, headers: [{Expiry.stamp_header(), "#{at}"}])
+      {:ok, 1} = ReplicationServer.replicate(primary.ref, @id, set, 0, stamped)
+      stop_supervised!(follower.name)
+      ctx = Map.merge(ctx, %{primary: primary, set: set, live: [primary.ref]})
+
+      assert {:ok, _view} = seal(ctx, view!(ctx), @refuse)
+      assert %{state: :sealed, length: 2, lost: []} = segment(ctx)
+      assert Metadata.expiry(segment(ctx)) == {:all, at}
     end
 
     test "a primary restarted since cannot vouch for its tail, so the lower offset is refused", ctx do

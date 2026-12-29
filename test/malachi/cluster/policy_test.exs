@@ -177,6 +177,17 @@ defmodule Malachi.Cluster.PolicyTest do
       assert Policy.validate(%{consumer_groups: ["billing"]}, 14) == :ok
     end
 
+    test "default_ttl_ms needs machine version 21, is at least 1 and has no global value" do
+      assert Policy.validate(%{default_ttl_ms: 1}, 20) == {:error, {:unsupported_policy_field, "default_ttl_ms", 21}}
+      assert Policy.validate(%{default_ttl_ms: 1}, 21) == :ok
+      assert Policy.validate(%{default_ttl_ms: nil}, 21) == :ok
+      assert Policy.validate(%{default_ttl_ms: 0}, 21) == {:error, :invalid_policy}
+      assert Policy.from_pairs([{"default_ttl_ms", 0}]) == {:error, {:invalid_policy_field, "default_ttl_ms"}}
+      assert {:ok, %{default_ttl_ms: 5} = policy} = Policy.from_pairs([{"default_ttl_ms", 5}])
+      assert Policy.effective_policy_only(policy, :default_ttl_ms) == {5, :policy}
+      assert Policy.effective_policy_only(%{}, :default_ttl_ms) == {nil, :global}
+    end
+
     test "a pin cap or a quota without what it requires is refused by name, and an off one satisfies nobody" do
       for {policy, name, required} <- [
             {%{retention: @pin_caps}, "retention.max_pin_age_ms", "consumer_groups"},

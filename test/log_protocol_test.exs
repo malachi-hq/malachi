@@ -542,7 +542,7 @@ defmodule Malachi.LogProtocolTest do
           metadata_source: fn ->
             with_old_sealed_segments(BrokerServer.metadata(Malachi.LogBroker), [ctx.short, ctx.kept], now)
           end,
-          expire_segment: fn segment -> send(parent, {:expired, segment.id}) && :ok end,
+          expire_segment: fn segment, _cause -> send(parent, {:expired, segment.id}) && :ok end,
           policy: %{max_age_ms: nil, max_bytes: nil},
           clock: fn -> now end,
           interval: 3_600_000

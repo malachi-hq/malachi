@@ -326,7 +326,15 @@ defmodule Malachi.Storage.ElixirStoreBatchTest do
       :ok = ElixirStore.close(store)
 
       assert ElixirStore.verify(dir, @id, []) ==
-               {:ok, %{records: 8, bytes: size, logical_bytes: logical, logical_hash: hash, format: :batch}}
+               {:ok,
+                %{
+                  records: 8,
+                  bytes: size,
+                  logical_bytes: logical,
+                  logical_hash: hash,
+                  format: :batch,
+                  expiry: {0, nil}
+                }}
     end
 
     test "index entries point at batch starts, and a stale one is caught", %{tmp_dir: dir} do

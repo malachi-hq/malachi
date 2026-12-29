@@ -215,6 +215,15 @@ defmodule Malachi.Console.GroupsViewTest do
       assert standing(purged, %{@root => {0, 5}})[@root].headroom.state == :reserved
     end
 
+    test "is not lost when what is gone was past its TTL, and is when anything else went with it" do
+      swept = orders([{@root, 10}])
+      spanned = fn span -> put_in(swept.ranges[@root][:ttl_span], span) end
+      headroom = fn metadata -> standing(metadata, %{@root => {0, 4}})[@root].headroom end
+      assert headroom.(spanned.({4, 10})) == %{state: :reserved, reason: nil}
+      assert headroom.(spanned.({5, 10})) == %{state: :lost, reason: :expired}
+      assert headroom.(spanned.({0, 9})) == %{state: :lost, reason: :expired}
+    end
+
     test "does not call an ancestor with nothing left lost, whether the reader is in it or past it" do
       metadata = orders([{@left, 0}], split: true)
       for at <- [:start, {1, 0}], do: assert(standing(metadata, %{@left => at})[@left].headroom.state == :reserved)

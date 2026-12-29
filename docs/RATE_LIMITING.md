@@ -339,6 +339,9 @@ different things to a client:
 | `overloaded` | a stream `append`, when the broker is saturated | back off briefly and retry |
 | `backlog_full` | a stream `append` to a topic over its policy's backlog quota | back off for seconds and retry |
 
+An append can also be refused for reasons that are no limit, `invalid_ttl` and `policy_unavailable`: see
+[Produce and consume](guides/produce-and-consume.md#errors-a-correct-client-retries).
+
 A connection cap answers `connection_limit_exceeded` (the per-IP cap) or `global_limit_exceeded` (the total
 cap), sent just before the socket is closed.
 
