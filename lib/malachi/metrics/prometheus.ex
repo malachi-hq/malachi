@@ -565,8 +565,8 @@ defmodule Malachi.Metrics.Prometheus do
       metric(
         "malachi_domain_violations",
         :gauge,
-        "Segments spanning fewer than min_domains failure domains, per topic (0 unless configured)",
-        samples(topics, &Map.get(&1, :domain_violations, 0))
+        "Segments spanning fewer than min_domains failure domains, per topic (0 unless configured, absent while unmeasured)",
+        for(%{domain_violations: count} = topic when not is_nil(count) <- topics, do: {[topic: topic.name], count})
       )
     ]
   end

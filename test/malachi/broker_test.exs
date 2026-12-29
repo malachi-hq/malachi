@@ -704,14 +704,14 @@ defmodule Malachi.BrokerTest do
       {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
 
       # the segment spans only two racks (a, b) but min_domains is 3 → one violation for the topic
-      assert Broker.domain_violations(broker) == %{"events" => 1}
+      assert Broker.domain_violations(broker) == {:ok, %{"events" => 1}}
     end
 
     test "domain_violations is empty when the segment meets the target", %{store: store} do
       {broker, _root} = broker_with_topic("events", 4, hardening_opts(2, :soft))
       {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
 
-      assert Broker.domain_violations(broker) == %{}
+      assert Broker.domain_violations(broker) == {:ok, %{}}
     end
 
     test "domain_violations counts over the attribute the topic's own policy spreads by", %{store: store} do
@@ -726,17 +726,17 @@ defmodule Malachi.BrokerTest do
         broker_attributes: zones,
         min_domains: 2,
         placement_policy: :soft,
-        policy_fun: &policies[&1]
+        policy_fun: &{:ok, policies[&1]}
       ]
 
       {broker, _root} = broker_with_topic("events", 4, opts)
       {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
-      assert Broker.domain_violations(broker) == %{"events" => 1}
+      assert Broker.domain_violations(broker) == {:ok, %{"events" => 1}}
 
       # two zones, and with no attribute two brokers, are what those policies ask for
       for name <- ["by-zone", "anywhere"] do
         {bound, _reply} = Broker.bind_topic_policy(broker, "events", name)
-        assert Broker.domain_violations(bound) == %{}, name
+        assert Broker.domain_violations(bound) == {:ok, %{}}, name
       end
 
       # and a policy's attribute can fail where the cluster's is met
@@ -745,16 +745,53 @@ defmodule Malachi.BrokerTest do
         | broker_attributes: %{a1: %{"rack" => "a", "zone" => "x"}, a2: %{"rack" => "b", "zone" => "x"}}
       }
 
-      assert Broker.domain_violations(flipped) == %{}
+      assert Broker.domain_violations(flipped) == {:ok, %{}}
       {bound, _reply} = Broker.bind_topic_policy(flipped, "events", "by-zone")
-      assert Broker.domain_violations(bound) == %{"events" => 1}
+      assert Broker.domain_violations(bound) == {:ok, %{"events" => 1}}
       # with no attribute anywhere the domains are the brokers, as a placement counts them
-      assert Broker.domain_violations(%{broker | spread_by: nil, min_domains: 3}) == %{"events" => 1}
+      assert Broker.domain_violations(%{broker | spread_by: nil, min_domains: 3}) == {:ok, %{"events" => 1}}
+    end
+
+    test "domain_violations is an error, never 0, when a policy a topic is bound to cannot be read", %{store: store} do
+      asked = :counters.new(1, [])
+
+      policy_fun = fn
+        nil ->
+          {:ok, nil}
+
+        _unreadable ->
+          :counters.add(asked, 1, 1)
+          {:error, :noproc}
+      end
+
+      opts = [
+        brokers: [:a1, :a2],
+        replication_factor: 2,
+        broker_attributes: %{a1: %{"zone" => "x"}, a2: %{"zone" => "x"}},
+        min_domains: 2,
+        placement_policy: :soft,
+        policy_fun: policy_fun
+      ]
+
+      {broker, _root} = broker_with_topic("events", 4, opts)
+      {broker, _reply} = Broker.bind_topic_policy(broker, "events", "by-zone")
+
+      # the produce goes on without the policy; only the count refuses to guess
+      assert {broker, {:ok, _}} = produce(broker, store, "events", [record("v", "k")])
+      assert Broker.domain_violations(broker) == {:error, :noproc}
+
+      # and the store is not asked again for the next policy once it did not answer
+      {broker, {:ok, _root}} = Broker.create_topic(broker, "others", 4)
+      {broker, _reply} = Broker.bind_topic_policy(broker, "others", "by-rack")
+      {broker, {:ok, _}} = produce(broker, store, "others", [record("v", "k")])
+      before = :counters.get(asked, 1)
+      assert Broker.domain_violations(broker) == {:error, :noproc}
+      assert :counters.get(asked, 1) == before + 1
     end
 
     test "domain_violations is empty when spread/min_domains are unconfigured" do
       {broker, _root} = broker_with_topic()
-      assert Broker.domain_violations(broker) == %{}
+      assert Broker.domain_violations(broker) == {:ok, %{}}
     end
   end
 
@@ -3393,8 +3430,8 @@ defmodule Malachi.BrokerTest do
         opts
         |> Keyword.put(:dsrsm, DSRSM.single(metadata))
         |> Keyword.put(:policy_fun, fn
-          "p" -> policy
-          _other -> nil
+          "p" -> {:ok, policy}
+          _other -> {:ok, nil}
         end)
 
       {open_broker(opts), {"events", 0}}

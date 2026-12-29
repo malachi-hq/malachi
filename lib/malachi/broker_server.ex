@@ -504,22 +504,11 @@ defmodule Malachi.BrokerServer do
   def replication_ref(server), do: GenServer.call(server, :replication_ref)
 
   @doc """
-  The per-topic overview (`Malachi.Metadata.overview/1`) annotated with each topic's failure-domain
-  violation count (`Malachi.Broker.domain_violations/2`), computed from a single merged-metadata view. The count is
-  made by the caller: it reads the topics' storage policies, which the process that appends should not wait for.
+  The per-topic overview (`Malachi.Metadata.overview/1`). The answer holds no range or segment, so it stays small as
+  segments grow.
   """
   @spec topics_overview(GenServer.server()) :: [map()]
-  def topics_overview(server) do
-    {overview, counted_by} = GenServer.call(server, :topics_overview)
-
-    violations =
-      case counted_by do
-        nil -> %{}
-        {metadata, domains} -> Broker.domain_violations_of(metadata, domains)
-      end
-
-    Enum.map(overview, &Map.put(&1, :domain_violations, Map.get(violations, &1.name, 0)))
-  end
+  def topics_overview(server), do: GenServer.call(server, :topics_overview)
 
   @doc """
   Asks this broker to seal the given active segments (`Malachi.Cluster.SegmentRoll.due/5`, from the
@@ -1066,9 +1055,7 @@ defmodule Malachi.BrokerServer do
   end
 
   def handle_call(:topics_overview, _from, state) do
-    metadata = Broker.metadata(state.broker)
-    domains = Broker.failure_domains(state.broker)
-    {:reply, {Metadata.overview(metadata), domains && {metadata, domains}}, state}
+    {:reply, state.broker |> Broker.metadata() |> Metadata.overview(), state}
   end
 
   def handle_call({:apply_heal, commands}, _from, state) do

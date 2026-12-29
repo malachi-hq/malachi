@@ -9,6 +9,8 @@ defmodule Malachi.Console.ApiTopicsTest do
   alias Malachi.Broker
   alias Malachi.BrokerServer
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Samples
+  alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.SamplerHelper
@@ -106,8 +108,67 @@ defmodule Malachi.Console.ApiTopicsTest do
     set.("rack", 2)
     seed!(metadata(3))
     assert %{spread_by: "rack", min_domains: 2} = BrokerServer.failure_domains(broker)
-    violations = Broker.domain_violations_of(metadata(3), BrokerServer.failure_domains(broker))
+    {:ok, violations} = Broker.domain_violations_of(metadata(3), BrokerServer.failure_domains(broker))
     assert listed.() == %{"big" => Map.get(violations, "big", 0), "payments" => 0}
+  end
+
+  test "a policy that cannot be read leaves the violations uncounted, everywhere they are shown", %{token: token} do
+    broker = Malachi.LogBroker
+    name = "violations_#{System.unique_integer([:positive])}"
+    {:ok, _root} = BrokerServer.create_topic(broker, name, 4)
+    {:ok, _placements} = BrokerServer.produce(broker, name, [Record.new("v", key: "k")])
+
+    set = fn changes -> :sys.replace_state(broker, &%{&1 | broker: Map.merge(&1.broker, changes)}) end
+    before = Map.take(:sys.get_state(broker).broker, [:spread_by, :min_domains, :policy_fun])
+    on_exit(fn -> set.(before) end)
+
+    shown = fn accept ->
+      Sampler.clear()
+      AccessHelper.call("GET", "/metrics", token, headers: [{"Accept", accept}])
+    end
+
+    in_json = fn -> Enum.find(shown.("application/json").json["topics"], &(&1["name"] == name))["domain_violations"] end
+
+    listed = fn ->
+      Enum.find(get("/api/v1/topics", token).json["topics"], &(&1["name"] == name))["domain_violations"]
+    end
+
+    series = ~s(malachi_domain_violations{topic="#{name}"})
+
+    set.(%{min_domains: nil})
+    assert in_json.() == 0
+    assert shown.("text/plain").body =~ series <> " 0"
+
+    # one replica never spans two domains
+    set.(%{spread_by: "rack", min_domains: 2, policy_fun: fn _name -> {:ok, nil} end})
+    assert in_json.() == 1
+    assert shown.("text/plain").body =~ series <> " 1"
+    assert listed.() == 1
+
+    set.(%{policy_fun: fn _name -> {:error, :noproc} end})
+    assert in_json.() == nil
+    refute shown.("text/plain").body =~ series
+    assert listed.() == nil
+    signals = get("/api/v1/signals", token).json["signals"]
+    assert %{"state" => "not_measured"} = Enum.find(signals, &(&1["key"] == "single_failure_domain"))
+  end
+
+  test "with no failure domain asked for, the count reads no metadata" do
+    Sampler.clear()
+    assert BrokerServer.failure_domains(Malachi.LogBroker) == nil
+    assert {:ok, %{value: :off}} = Samples.domain_violations()
+    assert Sampler.fetch(:metadata, fn -> {:error, :not_read} end, interval_ms: 0) == {:error, :unavailable}
+  end
+
+  test "a topic that is not there is refused from the read that said so", %{token: token} do
+    # between two reads the topic could appear, and the structure would then list it with no segments
+    seed!(metadata(3))
+    structure = {Samples, :structure, 0}
+    :erlang.trace_pattern(structure, true, [:call_count])
+    on_exit(fn -> :erlang.trace_pattern(structure, false, [:call_count]) end)
+
+    assert %{status: 404, json: %{"type" => "errors.topics.not_found"}} = get("/api/v1/topics/late/segments", token)
+    assert :erlang.trace_info(structure, :call_count) == {:call_count, 1}
   end
 
   test "the policies, and the one a topic is under, are read under the API too", %{token: token} do

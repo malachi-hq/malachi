@@ -16,6 +16,7 @@ defmodule Malachi.Console.Exposition do
   alias Malachi.Console.Admission
   alias Malachi.Console.Reads
   alias Malachi.Console.Response
+  alias Malachi.Console.Samples
   alias Malachi.Metadata
   alias Malachi.Metrics
   alias Malachi.Metrics.Prometheus
@@ -66,8 +67,9 @@ defmodule Malachi.Console.Exposition do
   def prometheus?(accept), do: String.contains?(accept, ["text/plain", "openmetrics"])
 
   @doc """
-  The system snapshot and a summary per topic (counts, bytes, groups), with no range or segment: those are
-  read a topic at a time (`topic_detail/1`), so this stays small as segments grow.
+  The system snapshot and a summary per topic (counts, bytes, groups, and the segments that span too few failure
+  domains, `nil` when they could not be counted now), with no range or segment: those are read a topic at a time
+  (`topic_detail/1`), so this stays small as segments grow.
   """
   @spec snapshot() :: map()
   def snapshot, do: %{system: Metrics.get_system_metrics(), topics: topics_overview()}
@@ -97,10 +99,21 @@ defmodule Malachi.Console.Exposition do
   def topic_detail(_absent), do: nil
 
   # Every topic with its failure-domain violation count, or [] when the broker is not running (a minimal test
-  # boot), so the answer degrades rather than crashes.
+  # boot), so the answer degrades rather than crashes. The count is the console's sample, so however often this is
+  # scraped the broker is not asked for its segments.
   defp topics_overview do
-    if Process.whereis(Malachi.LogBroker), do: BrokerServer.topics_overview(Malachi.LogBroker), else: []
+    if Process.whereis(Malachi.LogBroker) do
+      violations = violations_by_topic(Samples.domain_violations())
+      Enum.map(BrokerServer.topics_overview(Malachi.LogBroker), &Map.put(&1, :domain_violations, violations.(&1.name)))
+    else
+      []
+    end
   end
+
+  # 0 where nothing is checked, and `nil`, no measurement, where the count could not be made now.
+  defp violations_by_topic({:ok, %{value: :off}}), do: fn _topic -> 0 end
+  defp violations_by_topic({:ok, %{value: counted, stale: false}}), do: &Map.get(counted, &1, 0)
+  defp violations_by_topic(_stale_or_unread), do: fn _topic -> nil end
 
   @doc "Every rate limit in force, with its configuration and the identifiers it blocked most."
   @spec rate_limits() :: map()

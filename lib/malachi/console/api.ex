@@ -740,11 +740,13 @@ defmodule Malachi.Console.Api do
   end
 
   # A listing of one topic, from the `sample` of it. Whether the topic exists is asked first, so a name nobody created
-  # leaves no sample behind.
+  # leaves no sample behind. One that is not there is refused from that same read: the structure holds no segment, and
+  # a second read of it could have the topic by then.
   defp with_topic(conn, raw_topic, listing, sample, build) do
     case Admission.decode_segment(raw_topic) do
       {:ok, topic} ->
-        sampled = if unknown_topic?(topic), do: Samples.structure(), else: sample.(topic)
+        structure = Samples.structure()
+        sampled = if knows?(structure, topic), do: sample.(topic), else: structure
 
         with_sample(conn, listing, sampled, %Malachi.Metadata{}, fn metadata ->
           if TopicsView.topic?(metadata, topic),
@@ -757,12 +759,8 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp unknown_topic?(topic) do
-    case Samples.structure() do
-      {:ok, %{value: metadata}} -> not TopicsView.topic?(metadata, topic)
-      _unread -> true
-    end
-  end
+  defp knows?({:ok, %{value: metadata}}, topic), do: TopicsView.topic?(metadata, topic)
+  defp knows?(_unread, _topic), do: false
 
   defp structure(_topic), do: Samples.structure()
 

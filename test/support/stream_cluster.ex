@@ -179,8 +179,8 @@ defmodule Malachi.Test.StreamCluster do
   def data_directory(node), do: Path.join(directory(node), "data")
 
   @doc "No storage policy: every topic keeps the global defaults."
-  @spec no_policy(term()) :: nil
-  def no_policy(_name), do: nil
+  @spec no_policy(term()) :: {:ok, nil}
+  def no_policy(_name), do: {:ok, nil}
 
   @doc "Applies a heal command through the broker on this node, as the application wires it."
   @spec apply_heal(term()) :: :ok

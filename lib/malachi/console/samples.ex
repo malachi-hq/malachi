@@ -254,17 +254,18 @@ defmodule Malachi.Console.Samples do
   end
 
   @doc """
-  How many segments of each topic span too few failure domains (`Malachi.Broker.domain_violations/2`), or `:off`
-  when no such policy is configured. The broker is asked for the policy alone; the count is made here, over the
-  metadata sample. A sample that is stale is answered stale.
+  How many segments of each topic span too few failure domains (`Malachi.Broker.domain_violations_of/2`), or `:off`
+  when no such policy is configured, which is told without reading the metadata. The broker is asked for the policy
+  alone; the count is made here, over the metadata sample. A count that could not be made, a storage policy that could
+  not be read included, or one made of a stale sample, is stale or unavailable, never 0.
   """
   @spec domain_violations() :: result()
   def domain_violations do
-    with {:ok, %{stale: stale}} <- metadata_head() do
-      :domain_violations
-      |> Sampler.fetch(&read_domain_violations/0, @sample_opts)
-      |> stale_with(stale)
-    end
+    sampled = with_broker(fn -> Sampler.fetch(:domain_violations, &read_domain_violations/0, @sample_opts) end)
+
+    with {:ok, %{value: value} = sample} when value != :off <- sampled,
+         {:ok, %{stale: stale}} <- metadata_head(),
+         do: {:ok, %{sample | stale: sample.stale or stale}}
   end
 
   defp read_domain_violations do
@@ -274,17 +275,14 @@ defmodule Malachi.Console.Samples do
     end
   end
 
-  # What `count` finds in the metadata sample. For the sampler's task, which takes the sample itself: a read that held
+  # What `count` answers of the metadata sample. For the sampler's task, which takes the sample itself: a read that held
   # the metadata would copy it to the sampler, and again to its task, on every refresh and for whoever joins one.
   defp over_metadata(count) do
     case metadata() do
-      {:ok, %{value: metadata}} -> {:ok, count.(metadata)}
+      {:ok, %{value: metadata}} -> count.(metadata)
       _unread -> {:error, :unavailable}
     end
   end
-
-  defp stale_with({:ok, sample}, stale), do: {:ok, %{sample | stale: sample.stale or stale}}
-  defp stale_with(unavailable, _stale), do: unavailable
 
   @doc """
   The segments with fewer live replicas than the replication factor asks, given the `alive` nodes
@@ -294,7 +292,7 @@ defmodule Malachi.Console.Samples do
   @spec under_replicated([node()], pos_integer()) :: result()
   def under_replicated(alive, replication_factor) do
     with {:ok, %{stale: stale}} <- metadata_head() do
-      read = fn -> over_metadata(&{TopicsView.under_replicated(&1, alive, replication_factor), alive}) end
+      read = fn -> over_metadata(&{:ok, {TopicsView.under_replicated(&1, alive, replication_factor), alive}}) end
 
       case Sampler.fetch(:under_replicated, read, signals_opts(current?: fn {_segments, of} -> of == alive end)) do
         {:ok, %{value: {segments, of}} = sample} ->
