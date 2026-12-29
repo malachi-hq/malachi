@@ -46,7 +46,6 @@ defmodule ServeBatchesAB do
   alias Malachi.Loadtest.Payload
   alias Malachi.Loadtest.Producer
   alias Malachi.Loadtest.Router
-  alias Malachi.Log.Record
   alias Malachi.Metadata
 
   @broker Malachi.LogBroker
@@ -70,7 +69,7 @@ defmodule ServeBatchesAB do
     "hist_batch_c1" => %{@history_case | consumers: 1},
     "hist_record_c5" => %{@history_case | format: :record},
     "hist_record_c1" => %{@history_case | format: :record, consumers: 1},
-    "hist_batch_c5_b1" => %{@history_case | batch: 1, records: 400_000},
+    "hist_batch_c5_b1" => %{@history_case | batch: 1, records: 100_000},
     "hist_batch_c5_b1000" => %{@history_case | batch: 1_000, records: 500_000, window: 100, max: 100},
     "live_batch_c5" => %{@history_case | state: :live},
     "live_batch_c1" => %{@history_case | state: :live, consumers: 1},
