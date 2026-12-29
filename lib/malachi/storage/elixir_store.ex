@@ -1307,13 +1307,14 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
+  # Skips the count of stamps: neither caller answers with it, and reading it can inflate every batch.
   defp measure_from(scan, expected, position, totals, holes) do
     on_frame = fn summary, _position, {totals, _next} ->
       {total(totals, summary), summary.base_offset + summary.count}
     end
 
     {valid_bytes, {totals, next}, halt} =
-      do_walk(scan.file_descriptor, {scan.format, on_frame}, expected, position, <<>>, {totals, expected})
+      do_walk(scan.file_descriptor, {scan.format, on_frame}, expected, position, <<>>, {totals, expected}, :skip)
 
     case halt do
       {:read_error, reason} -> {:error, reason}
@@ -2333,10 +2334,10 @@ defmodule Malachi.Storage.ElixirStore do
     do_walk(file_descriptor, {format, on_frame}, base_offset, 0, <<>>, accumulator)
   end
 
-  # `expiry` is how the frames of `carry` are asked for their stamps. `:read` counts every one: each window is
-  # searched once for the stamp's name, and one without it is walked as `:unstamped`, so the frames of a topic with
-  # no TTL are not looked at one by one. `:while_stamped` looks at each frame up to the first that holds a record
-  # without a stamp, and goes on as `:skip`, which leaves the count unknown.
+  # `expiry` is how the frames of `carry` are asked for their stamps. `:read` counts every one: once a read ends the
+  # frame `carry` starts with, what is held is searched for the stamp's name, and without it the frames are walked as
+  # `:unstamped`, so those of a topic with no TTL are not looked at one by one. `:while_stamped` looks at each frame
+  # up to the first that holds a record without a stamp, and goes on as `:skip`, which leaves the count unknown.
   defp do_walk(file_descriptor, {format, on_frame} = scan, expected, valid_bytes, carry, accumulator, expiry \\ :read) do
     case Frames.summarize_one(format, carry, frame_scan(expiry)) do
       {:ok, %{base_offset: ^expected} = summary, frame_size, rest} ->
@@ -2386,7 +2387,14 @@ defmodule Malachi.Storage.ElixirStore do
   defp after_frame(expiry, _summary), do: expiry
 
   defp window_scan(expiry, _window) when expiry in [:while_stamped, :skip], do: expiry
-  defp window_scan(_counting, window), do: if(Expiry.maybe_stamped?(window), do: :read, else: :unstamped)
+
+  # A window that ends inside its first frame has no frame to ask yet. Searching it at every read of a large frame
+  # would go over the same bytes each time.
+  defp window_scan(_counting, window) do
+    if Frames.claimed_size(window) <= byte_size(window) and not Expiry.maybe_stamped?(window),
+      do: :unstamped,
+      else: :read
+  end
 
   defp read_on(file_descriptor, scan, expected, valid_bytes, carry, accumulator, expiry) do
     case :file.pread(file_descriptor, valid_bytes + byte_size(carry), @read_window_bytes) do
