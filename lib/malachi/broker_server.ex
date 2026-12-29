@@ -159,7 +159,8 @@ defmodule Malachi.BrokerServer do
       report skipped data to. Defaults to `Malachi.Retention.SkipReporter.name_for/1` of `:name` (nil, so no reporting,
       for an unnamed server).
     * `:policy_reader` - `(policy_name -> {:ok, policy | nil} | {:error, reason})`, how the default TTL of a
-      topic's storage policy is read (default `&Malachi.Cluster.PolicyStore.fetch/1`). Runs in a task.
+      topic's storage policy is read (default `&Malachi.Cluster.PolicyStore.fetch_confirmed/1`). Runs in a
+      task. `nil` must mean that nothing defines the name, not that this node has not heard of it.
     * `:clock` - the wall clock in epoch ms that stamps and judges message expiry (default
       `&Malachi.Log.Expiry.now_ms/0`).
     * remaining options are forwarded to a started `Malachi.Cluster.ReplicationServer` (segment log
@@ -612,7 +613,7 @@ defmodule Malachi.BrokerServer do
     {bootstrap_orchestrator, opts} = Keyword.pop(opts, :bootstrap_orchestrator, fn -> true end)
     {bootstrap_gate, opts} = pop_bootstrap_gate(opts)
     {skip_reporter, opts} = Keyword.pop(opts, :skip_reporter)
-    {policy_reader, opts} = Keyword.pop(opts, :policy_reader, &PolicyStore.fetch/1)
+    {policy_reader, opts} = Keyword.pop(opts, :policy_reader, &PolicyStore.fetch_confirmed/1)
     {clock, opts} = Keyword.pop(opts, :clock, &Expiry.now_ms/0)
     {external_brokers, log_opts} = Keyword.pop(opts, :brokers)
 

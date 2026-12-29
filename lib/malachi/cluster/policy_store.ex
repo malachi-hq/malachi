@@ -5,8 +5,8 @@ defmodule Malachi.Cluster.PolicyStore do
   starts the ra cluster at boot; this module routes definitions through the log (consensus) and reads to
   the local replica.
 
-  **Placement reads fail open; retention reads fail closed.** The two callers get opposite treatment on
-  purpose, because the cost of being wrong is not symmetric.
+  **Placement reads fail open; retention and append reads fail closed.** The callers get opposite treatment
+  on purpose, because the cost of being wrong is not symmetric.
 
   `get/1` answers `nil` when the store cannot be read, which is the same answer a topic with no policy
   gets, so placement falls back to the cluster-wide spread. A segment placed without its operator's rack
@@ -19,6 +19,11 @@ defmodule Malachi.Cluster.PolicyStore do
   whole sweep on it. Falling back there would expire under the cluster-wide limits exactly the data a
   more permissive policy was written to keep, on every replica, with no way back. A sweep that did not
   run is recovered by the next one. A deletion is not recovered at all.
+
+  `fetch_confirmed/2` is what an append's default TTL is read through (`Malachi.BrokerServer`). A record
+  stored without its lifetime never gets one, so neither an error nor a local replica that has not received
+  the definition yet may pass for a policy that sets none. A broker that never read the policy a topic is
+  bound to refuses the append, whatever that policy sets.
 
   There is no wire key, mix task or dashboard route reaching these yet: #194 is what opens the door. This
   module is where it will knock.
@@ -76,6 +81,24 @@ defmodule Malachi.Cluster.PolicyStore do
   @spec fetch(Policy.name() | nil) :: {:ok, Policy.t() | nil} | {:error, term()}
   def fetch(nil), do: {:ok, nil}
   def fetch(name), do: PolicyServer.get(server_id(), name)
+
+  @doc """
+  The policy named `name` as `fetch/1` reads it, except that `nil` means the cluster defines none.
+
+  The local replica answers `nil` both for a name nothing defines and for a definition it has not received
+  yet, so that answer is asked again of the leader (`fetch_all_linearizable/1`), whose failure is the error
+  answered. A name the local replica holds costs no more than `fetch/1`. Options, for a test: `:local` and
+  `:linearizable`, the two reads.
+  """
+  @spec fetch_confirmed(Policy.name(), keyword()) :: {:ok, Policy.t() | nil} | {:error, term()}
+  def fetch_confirmed(name, opts \\ []) do
+    local = Keyword.get(opts, :local, &fetch/1)
+    linearizable = Keyword.get(opts, :linearizable, &fetch_all_linearizable/0)
+
+    with {:ok, nil} <- local.(name),
+         {:ok, policies} <- linearizable.(),
+         do: {:ok, Map.get(policies, name)}
+  end
 
   @doc """
   Every definition as a map from name to policy, or the read error.

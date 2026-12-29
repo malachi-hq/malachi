@@ -31,6 +31,33 @@ defmodule Malachi.Cluster.PolicyStoreTest do
     assert PolicyStore.fetch(name) == {:ok, %{spread_by: "rack"}}
   end
 
+  describe "fetch_confirmed/2, for a caller to whom no policy and not received yet are not the same" do
+    defp never, do: fn -> flunk("the leader was asked") end
+
+    test "a name the local replica holds, and a read that failed, are answered without the leader" do
+      policy = %{default_ttl_ms: 5}
+
+      assert PolicyStore.fetch_confirmed("p", local: fn "p" -> {:ok, policy} end, linearizable: never()) ==
+               {:ok, policy}
+
+      failed = {:error, :timeout}
+      assert PolicyStore.fetch_confirmed("p", local: fn "p" -> failed end, linearizable: never()) == failed
+    end
+
+    test "a name the local replica does not hold is what the leader says of it" do
+      ask = &PolicyStore.fetch_confirmed("p", local: fn "p" -> {:ok, nil} end, linearizable: fn -> &1 end)
+      assert ask.({:ok, %{"p" => %{default_ttl_ms: 5}}}) == {:ok, %{default_ttl_ms: 5}}
+      assert ask.({:ok, %{"other" => %{default_ttl_ms: 5}}}) == {:ok, nil}
+      assert ask.({:error, :timeout}) == {:error, :timeout}
+    end
+
+    test "reads the store of the application", %{name: name} do
+      assert PolicyStore.fetch_confirmed(name) == {:ok, nil}
+      :ok = PolicyStore.define(name, %{default_ttl_ms: 5})
+      assert PolicyStore.fetch_confirmed(name) == {:ok, %{default_ttl_ms: 5}}
+    end
+  end
+
   test "a definition the cluster could not act on is refused", %{name: name} do
     assert PolicyStore.define(name, %{retention: %{max_age_ms: -1}}) == {:error, :invalid_policy}
     assert PolicyStore.get(name) == nil
