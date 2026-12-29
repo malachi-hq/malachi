@@ -1,7 +1,8 @@
 defmodule Malachi.Test.AliveMembersStub do
   @moduledoc """
   A tiny stand-in for `Malachi.Cluster.MembershipServer` that answers `:alive_members` with a fixed,
-  already-sorted list of member refs. Lets tests drive `Malachi.Application.membership_leader/1`
+  already-sorted list of member refs, and `:alive_member_attributes` with the same members, each with no
+  attributes (so each one serves). Lets tests drive `Malachi.Application.membership_leader/1`
   (the D-c-1d bootstrap-orchestrator policy) without a real SWIM cluster.
   """
   use GenServer
@@ -15,4 +16,7 @@ defmodule Malachi.Test.AliveMembersStub do
 
   @impl true
   def handle_call(:alive_members, _from, members), do: {:reply, members, members}
+
+  def handle_call(:alive_member_attributes, _from, members),
+    do: {:reply, Enum.map(members, &{&1, %{}}), members}
 end

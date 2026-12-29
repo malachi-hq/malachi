@@ -468,19 +468,79 @@ defmodule Malachi.I18n do
           "the sweep then removes them; on a cluster member whose peers still hold the control plane, " <>
           "adopting is the normal way back and the sweep removes only what no owner lists"
     },
-    data_dir_grow_unsupported: %{
+    data_dir_shrink_unsupported: %{
       "pt_BR" =>
-        "o control plane %{cluster} foi iniciado neste nó (%{node}) como cluster de um membro, e a " <>
-          "configuração agora lista também %{others}. Crescer um nó único em cluster no lugar não é " <>
-          "suportado: este nó voltaria sozinho enquanto os outros formariam outro cluster com o mesmo nome. " <>
-          "Remova os outros nós de MALACHI_LOG_NODES, ou forme o cluster novo com outro MALACHI_LOG_CLUSTER " <>
-          "e outro MALACHI_LOG_DATA_DIR e mova os dados com um cliente",
+        "o control plane %{cluster} deste nó (%{node}) registra também %{others}, e a configuração agora lista " <>
+          "este nó sozinho. Encolher um cluster para um nó no lugar não é suportado: este nó voltaria com um " <>
+          "grupo que não alcança quorum sem os outros. Devolva os outros nós a MALACHI_LOG_NODES; para um nó " <>
+          "único, forme um control plane novo com outro MALACHI_LOG_CLUSTER, outro MALACHI_LOG_DATA_DIR e outro " <>
+          "MALACHI_RA_DATA_DIR e mova os dados com um cliente",
       "en_US" =>
-        "the control plane %{cluster} was started on this node (%{node}) as a one-member cluster, and the " <>
-          "configuration now also lists %{others}. Growing a single node into a cluster in place is not " <>
-          "supported: this node would come back alone while the others formed another cluster under the " <>
-          "same name. Remove the other nodes from MALACHI_LOG_NODES, or form the new cluster under another " <>
-          "MALACHI_LOG_CLUSTER with another MALACHI_LOG_DATA_DIR and move the data with a client"
+        "the control plane %{cluster} of this node (%{node}) also records %{others}, and the configuration now " <>
+          "lists this node alone. Shrinking a cluster to one node in place is not supported: this node would " <>
+          "come back with a group that reaches no quorum without the others. Put the other nodes back into " <>
+          "MALACHI_LOG_NODES; for a single node, form a new control plane under another MALACHI_LOG_CLUSTER with " <>
+          "another MALACHI_LOG_DATA_DIR and another MALACHI_RA_DATA_DIR and move the data with a client"
+    },
+    data_dir_foreign_cluster: %{
+      "pt_BR" =>
+        "o control plane %{cluster} deste nó (%{node}) registra só este nó, e %{peers} rodam um control plane " <>
+          "com os mesmos nomes que não conta este nó: são dois control planes formados separados. Crescer um " <>
+          "deles sobre o outro apagaria as réplicas de um dos dois, então nenhum dos dois inicia. Apague os " <>
+          "diretórios (MALACHI_LOG_DATA_DIR e MALACHI_RA_DATA_DIR) dos nós que devem entrar no cluster do outro, " <>
+          "e inicie-os de novo",
+      "en_US" =>
+        "the control plane %{cluster} of this node (%{node}) records this node alone, and %{peers} run a " <>
+          "control plane under the same names that does not count this node: two control planes formed apart. " <>
+          "Growing one over the other would delete one side's replicas, so neither starts. Wipe the directories " <>
+          "(MALACHI_LOG_DATA_DIR and MALACHI_RA_DATA_DIR) of the nodes that should join the other's cluster, " <>
+          "and start them again"
+    },
+    control_plane_awaiting_admission: %{
+      "pt_BR" =>
+        "este nó aguarda ser admitido no store %{store} do control plane por %{member}; ele não serve até ser " <>
+          "membro de todos os stores",
+      "en_US" =>
+        "this node waits to be admitted into the control-plane store %{store} by %{member}; it does not serve " <>
+          "until it is a member of every store"
+    },
+    control_plane_awaiting_formation: %{
+      "pt_BR" =>
+        "este nó não forma o store %{store} do control plane enquanto algum nó configurado não responde " <>
+          "(o silêncio nunca forma); ele não serve até lá",
+      "en_US" =>
+        "this node does not form the control-plane store %{store} while some configured node does not answer " <>
+          "(silence never forms); it does not serve until then"
+    },
+    control_plane_formation_silent: %{
+      "pt_BR" => "o nó %{node} não respondeu à sonda do control plane: %{reason}",
+      "en_US" => "node %{node} did not answer the control-plane probe: %{reason}"
+    },
+    control_plane_admitted: %{
+      "pt_BR" => "nó %{node} admitido no store %{store} do control plane",
+      "en_US" => "node %{node} admitted into the control-plane store %{store}"
+    },
+    control_plane_admission_refused: %{
+      "pt_BR" => "nó %{node} não admitido no store %{store} do control plane: %{reason}",
+      "en_US" => "node %{node} not admitted into the control-plane store %{store}: %{reason}"
+    },
+    control_plane_serving: %{
+      "pt_BR" => "este nó é membro de todos os stores do control plane e passa a servir",
+      "en_US" => "this node is a member of every control-plane store and starts serving"
+    },
+    control_plane_stage: %{
+      "pt_BR" => "Este nó agora é anunciado como %{stage} (target: recebe réplicas; serving: atende clientes)",
+      "en_US" => "This node is now advertised as %{stage} (target: takes replicas; serving: takes clients)"
+    },
+    single_replica_cluster: %{
+      "pt_BR" =>
+        "MALACHI_LOG_REPLICATION_FACTOR=1 com %{count} nós configurados: cada segmento tem uma réplica só, e " <>
+          "perder o seu nó perde os registros dele. Para crescer um nó único em cluster, reinicie cada nó com " <>
+          "MALACHI_LOG_REPLICATION_FACTOR=3 (e MALACHI_GROUP_COMMIT=false, ou MALACHI_REPLICATION_GROUP_COMMIT=true)",
+      "en_US" =>
+        "MALACHI_LOG_REPLICATION_FACTOR=1 with %{count} configured nodes: every segment has one replica, and " <>
+          "losing its node loses its records. To grow a single node into a cluster, restart every node with " <>
+          "MALACHI_LOG_REPLICATION_FACTOR=3 (and MALACHI_GROUP_COMMIT=false, or MALACHI_REPLICATION_GROUP_COMMIT=true)"
     },
     data_dir_reshard_unsupported: %{
       "pt_BR" =>
@@ -519,15 +579,14 @@ defmodule Malachi.I18n do
     },
     data_dir_membership_unknown: %{
       "pt_BR" =>
-        "o control plane %{cluster} foi iniciado neste nó (%{node}) e a configuração lista outros nós, mas o " <>
+        "o control plane %{cluster} foi iniciado neste nó (%{node}), mas o " <>
           "membro do ring store não informou a sua membership dentro de MALACHI_LOG_RING_BOOT_TIMEOUT_MS. Sem ela não dá " <>
-          "para saber se é um cluster de um membro que cresceria no lugar, o que não é suportado. Veja o log " <>
+          "para saber se este nó cresce, encolhe ou encontra um control plane formado separado. Veja o log " <>
           "do ra deste nó, ou aumente o timeout se o replay do log for longo",
       "en_US" =>
-        "the control plane %{cluster} was started on this node (%{node}) and the configuration lists other " <>
-          "nodes, but the ring store member did not report its membership within MALACHI_LOG_RING_BOOT_TIMEOUT_MS. " <>
-          "Without it there is no telling whether this is a one-member cluster about to grow in place, which " <>
-          "is not supported. Check this node's ra log, or raise the timeout if the log replay is long"
+        "the control plane %{cluster} was started on this node (%{node}), but the ring store member did not report its membership within MALACHI_LOG_RING_BOOT_TIMEOUT_MS. " <>
+          "Without it there is no telling whether this node grows, shrinks or meets a control plane formed " <>
+          "apart. Check this node's ra log, or raise the timeout if the log replay is long"
     },
     data_dir_adopted: %{
       "pt_BR" =>

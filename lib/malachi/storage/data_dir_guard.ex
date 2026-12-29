@@ -37,13 +37,17 @@ defmodule Malachi.Storage.DataDirGuard do
       still hold the control plane: it would come back an amnesiac voter, and adopting is then the
       operator's way back, the sweep removing only what no owner lists. A node that joins a cluster for
       the first time has nothing on disk to refuse.
-    * **a single node told it has peers.** The control plane was started here as a cluster of one, and
-      the configuration now lists other nodes. Growing a one-member cluster in place is not supported:
-      this node would resume its ring store (and its metadata, sharded or not) alone while the others
-      formed clusters of their own over the same names. The ring store member, which every clustered
-      node runs and which was formed over the same nodes as the metadata, is asked for its recorded
-      membership; a member that does not answer within the ring boot timeout refuses the start too,
-      since a check that cannot be made must not read as passed.
+    * **a membership that changes in place the wrong way.** A node configured alone whose ring store
+      member records other members is a cluster told to shrink to one node, which is not supported: its
+      groups would reach no quorum. A node whose stores record only itself while peers are configured is
+      growing in place (`Malachi.Cluster.ControlPlaneGrowth`), which is supported, unless a peer runs a
+      store of the same name whose group does not count this node: two control planes formed apart, of
+      which growing either over the other would delete the other's replicas, so both refuse. A peer that
+      does not answer refuses nothing, since the old node of a growth starts before its joiners. The ring
+      store member, which every clustered node runs, is asked for its recorded membership whenever the ring
+      store was started here; a member that does not answer within the ring boot timeout refuses the start
+      too, since a check that cannot be made must not read as passed. A joiner, whose ring store was never
+      started here, is not asked: it has no member to answer.
 
   Each refuses the start through `Malachi.StartupRefusal` (exit 78) with a line that names the causes
   and the way out. Segments nobody knows can be adopted with `MALACHI_ADOPT_ORPHANED_LOG_DIR=true`, which is the
@@ -74,6 +78,7 @@ defmodule Malachi.Storage.DataDirGuard do
 
   require Logger
 
+  alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.RaResume
   alias Malachi.I18n
   alias Malachi.Retention.Orphans
@@ -101,18 +106,20 @@ defmodule Malachi.Storage.DataDirGuard do
   `missing_vnodes`
   names the vnodes of a sharded node configured alone that never were; `ring_members` is the ring store
   member's recorded membership, `:unknown` when it did not answer, or `nil` when it was not asked;
+  `foreign_peers` names the peers running a control plane formed apart (`[]` when none, or not asked);
   `adopted?` says the operator's adoption was already taken by `check_ring/4` or `check_seed/3`.
   """
   @type facts :: %{
-          self: node(),
-          configured_nodes: [node()],
-          sharded?: boolean(),
-          member_known?: boolean(),
-          missing_vnodes: [atom()],
-          ring_members: [node()] | :unknown | nil,
-          segment_dirs: [String.t()],
-          adopt?: boolean(),
-          adopted?: boolean()
+          required(:self) => node(),
+          required(:configured_nodes) => [node()],
+          required(:sharded?) => boolean(),
+          required(:member_known?) => boolean(),
+          required(:missing_vnodes) => [atom()],
+          required(:ring_members) => [node()] | :unknown | nil,
+          optional(:foreign_peers) => [node()],
+          required(:segment_dirs) => [String.t()],
+          required(:adopt?) => boolean(),
+          required(:adopted?) => boolean()
         }
 
   @typedoc """
@@ -132,7 +139,8 @@ defmodule Malachi.Storage.DataDirGuard do
           :ok
           | {:adopt, [String.t()]}
           | {:refuse, {:unknown_segments, [String.t()]}}
-          | {:refuse, {:grow_unsupported, [node()]}}
+          | {:refuse, {:shrink_unsupported, [node()]}}
+          | {:refuse, {:foreign_cluster, [node()]}}
           | {:refuse, :membership_unknown}
           | {:refuse, :reshard_unsupported}
           | {:refuse, :resharded}
@@ -143,8 +151,10 @@ defmodule Malachi.Storage.DataDirGuard do
 
     * `{:refuse, {:unknown_segments, dirs}}`: the log directory holds segment directories and the
       control plane is formed now (`{:adopt, dirs}` instead when `adopt?`);
-    * `{:refuse, {:grow_unsupported, others}}`: the ring store was started here as a cluster of one, and
-      the configuration lists `others` besides this node;
+    * `{:refuse, {:shrink_unsupported, others}}`: this node is configured alone and its ring store member
+      records `others` besides it;
+    * `{:refuse, {:foreign_cluster, peers}}`: its ring store member records it alone, and `peers` run a
+      control plane under the same names that does not count it;
     * `{:refuse, :membership_unknown}`: that member's membership was needed and it did not answer;
     * `{:refuse, :resharded}`: a sharded control plane on a node whose unsharded member ran here,
       whatever is on disk and whatever the operator would adopt;
@@ -192,12 +202,22 @@ defmodule Malachi.Storage.DataDirGuard do
 
   defp decide_membership(facts) do
     case {peers(facts), facts.ring_members} do
-      {[], _recorded} -> :ok
-      {_others, :unknown} -> {:refuse, :membership_unknown}
-      {others, [self]} when self == facts.self -> {:refuse, {:grow_unsupported, others}}
-      {_others, _recorded} -> :ok
+      {_peers, :unknown} -> {:refuse, :membership_unknown}
+      {[], [_ | _] = recorded} -> decide_alone(facts.self, recorded)
+      {[_ | _], [self]} when self == facts.self -> decide_growth(Map.get(facts, :foreign_peers, []))
+      {_peers, _recorded_or_not_asked} -> :ok
     end
   end
+
+  defp decide_alone(self, recorded) do
+    case recorded |> List.delete(self) |> Enum.sort() do
+      [] -> :ok
+      others -> {:refuse, {:shrink_unsupported, others}}
+    end
+  end
+
+  defp decide_growth([]), do: :ok
+  defp decide_growth(foreign), do: {:refuse, {:foreign_cluster, Enum.sort(foreign)}}
 
   defp peers(facts), do: facts.configured_nodes |> Enum.uniq() |> List.delete(facts.self) |> Enum.sort()
 
@@ -289,9 +309,11 @@ defmodule Malachi.Storage.DataDirGuard do
   `:ok` and `{:adopt, dirs}` return (the second after logging the names), a refusal halts through
   `Malachi.StartupRefusal.refuse!/2`.
 
-  The ring store member, started by the boot before this runs, is asked for its recorded membership only
-  when `nodes` lists other nodes, the one case that needs it; asking resumes it if it is not running,
-  which is idempotent (`Malachi.Cluster.RaResume.resume_or/3`).
+  The ring store member, started by the boot before this runs, is asked for its recorded membership whenever
+  it was ever started on this node and this node is configured; asking resumes it if it is not running, which
+  is idempotent (`Malachi.Cluster.RaResume.resume_or/3`). When it records this node alone while peers are
+  configured, the peers are asked whether they run a control plane formed apart
+  (`Malachi.Cluster.ControlPlaneGrowth.foreign_peers/3`).
 
   ## Options
 
@@ -304,6 +326,9 @@ defmodule Malachi.Storage.DataDirGuard do
       (default from `:log_ring_boot_timeout_ms`, 60000);
     * `:members_fun` - how one attempt asks it, `(server_id, timeout) -> ra members reply` (default a
       local `:ra.members/2` query), the seam a test uses;
+    * `:ring_registered?` - whether the ring store was ever started here (default `ring_known?/0`), a seam;
+    * `:foreign_peers_fun` - `(names, peers) -> [node]`, how the peers are asked (default
+      `Malachi.Cluster.ControlPlaneGrowth.foreign_peers/2`), a seam;
     * `:sync_fun` - how the cluster marker's directory is fsynced (default `Malachi.Storage.Directory.sync/1`),
       the seam a test uses;
     * `:halt_fun` - how a refusal halts (default `System.halt/1`), the seam a test uses.
@@ -312,6 +337,7 @@ defmodule Malachi.Storage.DataDirGuard do
   def check(cluster, nodes, dir, opts \\ []) do
     sharded? = Keyword.get(opts, :sharded?, false)
     alone? = Enum.uniq(nodes) == [node()]
+    ring_members = ring_members(nodes, opts)
 
     facts = %{
       self: node(),
@@ -319,7 +345,8 @@ defmodule Malachi.Storage.DataDirGuard do
       sharded?: sharded?,
       member_known?: RaResume.registered?(@system, {cluster, node()}),
       missing_vnodes: if(sharded? and alone?, do: missing_vnodes(Keyword.get(opts, :vnodes, [])), else: []),
-      ring_members: if(alone? or node() not in nodes, do: nil, else: recorded_members({@log_ring, node()}, opts)),
+      ring_members: ring_members,
+      foreign_peers: foreign_peers(cluster, nodes, alone?, ring_members, opts),
       segment_dirs: segment_dirs(dir),
       adopt?: adopt?(opts),
       adopted?: Keyword.get(opts, :adopted?, false)
@@ -330,6 +357,23 @@ defmodule Malachi.Storage.DataDirGuard do
     |> record_on_pass(cluster, dir, opts)
     |> act(cluster, dir, Keyword.get(opts, :halt_fun, &System.halt/1))
   end
+
+  # Asked only of a member that exists: a node outside the configured list, or a joiner whose ring store was never
+  # started here, has none.
+  defp ring_members(nodes, opts) do
+    registered? = Keyword.get_lazy(opts, :ring_registered?, fn -> ring_known?() end)
+    if node() in nodes and registered?, do: recorded_members({@log_ring, node()}, opts), else: nil
+  end
+
+  # Asked only when this node's ring records it alone while peers are configured: the old node of a growth, or a node
+  # of a control plane formed apart.
+  defp foreign_peers(cluster, nodes, false = _alone?, [self], opts) when self == node() do
+    peers = nodes |> Enum.uniq() |> List.delete(node())
+    foreign_peers = Keyword.get(opts, :foreign_peers_fun, &ControlPlaneGrowth.foreign_peers/2)
+    foreign_peers.(ControlPlaneGrowth.names(cluster), peers)
+  end
+
+  defp foreign_peers(_cluster, _nodes, _alone?, _ring_members, _opts), do: []
 
   defp adopt?(opts) do
     Keyword.get_lazy(opts, :adopt?, fn -> Application.get_env(:malachi, :adopt_orphaned_log_dir, false) end)
@@ -457,12 +501,13 @@ defmodule Malachi.Storage.DataDirGuard do
     |> StartupRefusal.refuse!(halt_fun)
   end
 
-  defp act({:refuse, {:grow_unsupported, others}}, cluster, _dir, halt_fun) do
-    I18n.t(:data_dir_grow_unsupported,
-      cluster: cluster,
-      node: node(),
-      others: Enum.map_join(others, ", ", &to_string/1)
-    )
+  defp act({:refuse, {:shrink_unsupported, others}}, cluster, _dir, halt_fun) do
+    I18n.t(:data_dir_shrink_unsupported, cluster: cluster, node: node(), others: listed(Enum.map(others, &to_string/1)))
+    |> StartupRefusal.refuse!(halt_fun)
+  end
+
+  defp act({:refuse, {:foreign_cluster, peers}}, cluster, _dir, halt_fun) do
+    I18n.t(:data_dir_foreign_cluster, cluster: cluster, node: node(), peers: listed(Enum.map(peers, &to_string/1)))
     |> StartupRefusal.refuse!(halt_fun)
   end
 

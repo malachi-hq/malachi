@@ -3,6 +3,7 @@ defmodule Malachi.RoutingTest do
 
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.HashRing
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Metadata
   alias Malachi.Routing
   alias Malachi.Wire
@@ -186,6 +187,18 @@ defmodule Malachi.RoutingTest do
                %{id: "malachi@a", host: "a.svc", port: 5050, status: :alive},
                %{id: "malachi@b", host: "b.svc", port: 4040, status: :suspect}
              ]
+    end
+
+    test "a node waiting at the serving gate is left out, a replica target or not, and one that serves is in" do
+      members = [
+        {:malachi@old, :alive, %{}},
+        {:malachi@waiting, :alive, ServingRole.attributes(:waiting)},
+        {:malachi@target, :alive, ServingRole.attributes(:target)},
+        {:malachi@serving, :alive, ServingRole.attributes(:serving)}
+      ]
+
+      ids = for broker <- Routing.cluster_state(members, [0]).brokers, do: broker.id
+      assert ids == ["malachi@old", "malachi@serving"]
     end
 
     test "a member that advertises no address has a nil host and port 0" do

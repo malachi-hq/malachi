@@ -1,0 +1,90 @@
+name: Grow in place certification
+
+# Runs scripts/docker-grow-chaos.sh on a real Linux host: a single node with data grown into a three-node RF=3 cluster
+# in place, under load, with a node killed mid-growth, every sealed segment brought to three copies, a broker lost and
+# back, and the shrink back to one node refused.
+#
+# On pull requests that change what the growth goes through (the control-plane formation and admission, the promotable
+# add, the data directory checks, the heal and its pacing) or the drill and its harness, and on demand, where
+# `records_window_s` lengthens the single node's window for a measurement over more data. Not a required check and
+# nothing publishes its result.
+on:
+  pull_request:
+    paths:
+      - scripts/docker-grow-chaos.sh
+      - scripts/chaos_lib.sh
+      - scripts/cluster_lib.sh
+      - scripts/cluster_dist_lib.sh
+      - scripts/generate-dist-certs.sh
+      - scripts/chaos_checker.exs
+      - docker-compose.cluster.yml
+      - docker-compose.grow.yml
+      - benchmark/Dockerfile.loadtest
+      - lib/malachi/application.ex
+      - lib/malachi/cluster/control_plane_growth.ex
+      - lib/malachi/cluster/serving_gate.ex
+      - lib/malachi/cluster/serving_role.ex
+      - lib/malachi/cluster/ra_cluster.ex
+      - lib/malachi/cluster/vnode_member.ex
+      - lib/malachi/storage/data_dir_guard.ex
+      - lib/malachi/cluster/self_healing.ex
+      - lib/malachi/cluster/heal_coordinator.ex
+      - lib/malachi/cluster/placement.ex
+      - lib/malachi/cluster/rebalance.ex
+      - lib/malachi/i18n.ex
+      - lib/malachi/startup_refusal.ex
+      - config/runtime.exs
+      - .github/workflows/grow-chaos.yml
+  workflow_dispatch:
+    inputs:
+      records_window_s:
+        description: Seconds the single node takes writes before it grows (more data to copy)
+        required: false
+        default: '90'
+
+permissions:
+  contents: read
+
+jobs:
+  grow-chaos:
+    name: Grow in place certification
+    runs-on: ubuntu-latest
+    # Four checker windows (90s, 180s and 60s by default), up to two waits of 600s for the copies, and six node starts:
+    # estimated at 15 to 25 minutes, to be replaced by the first measured run. Well past that is stuck rather than slow.
+    timeout-minutes: 45
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same cpuset split as the other drills: a runner has four cores. The scratch and evidence directories go under
+      # the runner's temp dir so the upload below finds them.
+      - name: 🌱 Run the grow certification
+        env:
+          SRV_CPUSET: '1,2,3'
+          LT_CPUSET: '0'
+          BATCH_FORMAT: '1'
+          P1_WINDOW_S: ${{ inputs.records_window_s || '90' }}
+          CHAOS_COMMAND: scripts/docker-grow-chaos.sh
+          CHAOS_WORK_ROOT: ${{ runner.temp }}/chaos
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          CHAOS_RESULT_FILE="$RUNNER_TEMP/results/chaos-grow.json" scripts/docker-grow-chaos.sh
+
+      # if: always() because a failed certification is the run whose record matters most.
+      - name: 📤 Upload result and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-grow
+          path: |
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/chaos/evidence/
+          if-no-files-found: warn

@@ -48,15 +48,19 @@ defmodule Malachi.Cluster.ClusterFlagsServer do
   @doc """
   Starts the flag store's Raft cluster named `cluster_name` across `nodes` (default the local node) and
   returns a `server_id` addressing a real member (the local node when it is one, else the first).
+
+  `verdict` is what the boot's registration probe said of the store (`Malachi.Cluster.RaCluster.start/4`):
+  a node joining a running cluster waits to be added rather than forming it.
   """
-  @spec start(cluster_name(), [node()]) :: {:ok, server_id()} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(ClusterFlagsMachine, cluster_name, nodes)
+  @spec start(cluster_name(), [node()], RaCluster.verdict() | nil) ::
+          {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
+  def start(cluster_name, nodes \\ [node()], verdict \\ nil) do
+    RaCluster.start(ClusterFlagsMachine, cluster_name, nodes, verdict)
   end
 
   @doc """
-  Keeps this node joined to the flag store, so a staggered boot converges to a fully-replicated store.
-  Idempotent and best-effort; meant to be called periodically until the node has joined.
+  Keeps this node in the flag store and the store at the configured `nodes`
+  (`Malachi.Cluster.RaCluster.reconcile/3`). Idempotent and best-effort; meant to be called periodically.
 
   During a rolling upgrade the nodes still on the old build have no machine module to start, so they
   simply are not members yet. That is why the capability check in `enable/5` counts the configured node
