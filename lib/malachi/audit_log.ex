@@ -66,6 +66,11 @@ defmodule Malachi.AuditLog do
     asked for and the kind of key filter, never the key or a record
   - `:records_inspection_ended` - A record search ended: its reason, and how many records matched, were
     scanned and how many bytes it was charged
+  - `:mutation_failed` - The answer a console apply was refused with after its `:mutation_requested` entry was
+    written (`Malachi.Console.Mutation`): the problem type the client got as `reason`, and `outcome_unknown: true`
+    when the change may still have been applied. It carries the request's `audit_id`, beside any outcome the
+    change itself wrote (such as a failed `:policy_defined`), which says what the change did; this one says what
+    the client was told
 
   ## Event Structure
 
@@ -73,6 +78,21 @@ defmodule Malachi.AuditLog do
   ```elixir
   {event_id, timestamp, event_type, username, ip, action, status, metadata}
   ```
+
+  ## Mutation indexes
+
+  Two ordered indexes serve the console's audit read (`mutation_page/4`, `linked/1`), and nothing else reads them:
+
+  - every console mutation request, `:mutation_dry_run` and `:mutation_requested` entries that name a
+    `mutation`, as `{{-timestamp, event_id}, event_type, mutation, actor, status}`: newest first in key order,
+    so a page walks it with `:ets.next/2`, and filters on the object alone, never copying an entry's metadata;
+  - every outcome entry that repeats a request's `audit_id` (`:mutation_failed`, `:policy_defined`,
+    `:policy_deleted`, `:topic_policy_bound`, `:topic_deleted`, `:range_sealed`, `:range_seal_started`,
+    `:cluster_flag_changed`, `:session_revoked` and `:account_unlocked`), as
+    `{{audit_id, event_id}, timestamp, status, event_type}`, so a request's outcomes and whether any failed
+    are one range read.
+
+  Both expire with the entries, in the same hourly pass. Every other event costs one clause match more.
   """
   use GenServer
   require Logger
@@ -82,8 +102,23 @@ defmodule Malachi.AuditLog do
   @table_main :malachi_audit_log
   @table_by_type :malachi_audit_by_type
   @table_by_user :malachi_audit_by_user
+  @table_mutations :malachi_audit_mutations
+  @table_links :malachi_audit_links
   # 1 hour
   @cleanup_interval_ms 3_600_000
+  # The outcome entries that repeat a console request's audit_id, so its outcomes are one range read.
+  @linked_outcomes [
+    :mutation_failed,
+    :policy_defined,
+    :policy_deleted,
+    :topic_policy_bound,
+    :topic_deleted,
+    :range_sealed,
+    :range_seal_started,
+    :cluster_flag_changed,
+    :session_revoked,
+    :account_unlocked
+  ]
   @retention_days 30
   # Buffer flush interval for file/stdout output (1 second)
   @flush_interval_ms 1_000
@@ -254,6 +289,147 @@ defmodule Malachi.AuditLog do
     ArgumentError -> %{total_events: 0, by_type: %{}, retention_days: @retention_days}
   end
 
+  @typedoc "Where a `mutation_page/4` walk stands: the last key it scanned, or `:end` when nothing is left."
+  @type frontier :: {integer(), String.t()} | :end
+
+  @typedoc """
+  What `mutation_page/4` keeps: `kind` (`:dry_run` or `:apply`), `mutation` (a name), `actor` (a username) and
+  `outcome` (`:success` or `:failure`, as `outcome/2` derives it), each optional.
+  """
+  @type mutation_filter :: %{
+          optional(:kind) => :dry_run | :apply,
+          optional(:mutation) => String.t(),
+          optional(:actor) => String.t(),
+          optional(:outcome) => :success | :failure
+        }
+
+  @doc """
+  Console mutation requests newest first, after `after_key` (`:start` for the newest), at most `limit` of them
+  that match `filter`, scanning at most `scan_cap` index entries. Answers `{entries, frontier}`: each entry as
+  `get_event/1` formats it, with its derived `outcome` (`outcome/2`); `frontier` is the last key scanned, from
+  which the next page resumes, or `:end` when the index has nothing older. A page can be empty and still have a
+  frontier: it scanned `scan_cap` entries and none matched.
+
+  `after_key` is a key `{-timestamp, event_id}`, or `{:inclusive, -timestamp}` or `{:after, -timestamp}` to
+  resume at, or past, every entry of one millisecond (a number sorts below any binary, so `{-ts, -1}` sits
+  just before that millisecond's first entry and `{-ts + 1, -1}` just after its last).
+  """
+  @spec mutation_page(
+          :start | {integer(), String.t()} | {:inclusive | :after, integer()},
+          pos_integer(),
+          mutation_filter(),
+          pos_integer()
+        ) :: {[map()], frontier()}
+  def mutation_page(after_key, limit, filter, scan_cap) do
+    walk(@table_mutations, start_key(after_key), limit, filter, scan_cap, [])
+  rescue
+    ArgumentError -> {[], :end}
+  end
+
+  defp start_key(:start), do: :start
+  defp start_key({:inclusive, neg_ts}), do: {neg_ts, -1}
+  defp start_key({:after, neg_ts}), do: {neg_ts + 1, -1}
+  defp start_key({_neg_ts, _event_id} = key), do: key
+
+  defp walk(_table, key, _limit, _filter, 0, acc), do: {Enum.reverse(acc), key}
+
+  defp walk(table, key, limit, filter, scan_cap, acc) do
+    case next_key(table, key) do
+      :"$end_of_table" ->
+        {Enum.reverse(acc), :end}
+
+      next ->
+        acc = collect(table, next, filter, acc)
+
+        if length(acc) >= limit,
+          do: {Enum.reverse(acc), next},
+          else: walk(table, next, limit, filter, scan_cap - 1, acc)
+    end
+  end
+
+  defp next_key(table, :start), do: :ets.first(table)
+  defp next_key(table, key), do: :ets.next(table, key)
+
+  defp collect(table, {_neg_ts, event_id} = key, filter, acc) do
+    with [{^key, type, mutation, actor, status}] <- :ets.lookup(table, key),
+         true <- object_matches?(filter, type, mutation, actor),
+         outcome = outcome(type, event_id, status),
+         true <- outcome_matches?(filter, outcome),
+         [event] <- :ets.lookup(@table_main, event_id) do
+      [Map.put(format_event(event), :outcome, outcome) | acc]
+    else
+      _ -> acc
+    end
+  end
+
+  defp object_matches?(filter, type, mutation, actor) do
+    kind_matches?(filter, type) and field_matches?(filter, :mutation, mutation) and
+      field_matches?(filter, :actor, actor)
+  end
+
+  defp kind_matches?(%{kind: :dry_run}, type), do: type == :mutation_dry_run
+  defp kind_matches?(%{kind: :apply}, type), do: type == :mutation_requested
+  defp kind_matches?(_filter, _type), do: true
+
+  defp field_matches?(filter, field, value) do
+    case Map.fetch(filter, field) do
+      {:ok, wanted} -> wanted == value
+      :error -> true
+    end
+  end
+
+  defp outcome_matches?(%{outcome: wanted}, outcome), do: wanted == outcome
+  defp outcome_matches?(_filter, _outcome), do: true
+
+  @doc """
+  The outcome of the request entry `event_id` of type `type` whose own status is `status`: `:failure` when it
+  failed or, for an apply, any outcome linked to it on this node failed (a change refused at commit writes its
+  failure only there), `:success` otherwise. A request's outcomes on other nodes are not seen here.
+  """
+  @spec outcome(atom(), String.t(), atom()) :: :success | :failure
+  def outcome(_type, _event_id, :failure), do: :failure
+  def outcome(:mutation_requested, event_id, _status), do: linked_outcome(event_id)
+  def outcome(_type, _event_id, _status), do: :success
+
+  defp linked_outcome(event_id) do
+    if :ets.select_count(@table_links, [{{{event_id, :_}, :_, :failure, :_}, [], [true]}]) > 0,
+      do: :failure,
+      else: :success
+  rescue
+    ArgumentError -> :success
+  end
+
+  @doc """
+  The request entry `audit_id` names on this node, and up to `limit` of the outcome entries linked to it,
+  oldest first (ties by their own id). Answers `{request, outcomes, truncated}`, `request` `nil` when this
+  node does not hold it (its outcomes can still be here: a session revoke writes on the node holding the
+  session) and `truncated` true when more than `limit` outcomes are linked.
+  """
+  @spec linked(String.t(), pos_integer()) :: {map() | nil, [map()], boolean()}
+  def linked(audit_id, limit) when is_binary(audit_id) do
+    {outcomes, truncated} = outcomes(audit_id, limit)
+    {get_event(audit_id), outcomes, truncated}
+  end
+
+  @doc "The outcomes of `linked/2` alone, as `{outcomes, truncated}`, for a request already in hand."
+  @spec outcomes(String.t(), pos_integer()) :: {[map()], boolean()}
+  def outcomes(audit_id, limit) when is_binary(audit_id) do
+    links =
+      @table_links
+      |> :ets.select([{{{audit_id, :"$1"}, :"$2", :_, :_}, [], [{{:"$2", :"$1"}}]}])
+      |> Enum.sort()
+
+    outcomes =
+      links
+      |> Enum.take(limit)
+      |> Enum.flat_map(fn {_timestamp, event_id} -> :ets.lookup(@table_main, event_id) end)
+      |> Enum.map(&format_event/1)
+
+    {outcomes, length(links) > limit}
+  rescue
+    ArgumentError -> {[], false}
+  end
+
   ## GenServer Callbacks
 
   @impl true
@@ -287,6 +463,12 @@ defmodule Malachi.AuditLog do
         read_concurrency: true,
         write_concurrency: true
       ])
+
+    # The console's audit read: ordered, written only here, read from any process.
+    mutations_table =
+      :ets.new(@table_mutations, [:ordered_set, :protected, :named_table, read_concurrency: true])
+
+    links_table = :ets.new(@table_links, [:ordered_set, :protected, :named_table, read_concurrency: true])
 
     # Initialize file/stdout output if configured
     output_mode = Application.get_env(:malachi, :audit_log_output, :ets_only)
@@ -323,6 +505,9 @@ defmodule Malachi.AuditLog do
        main: main_table,
        by_type: type_table,
        by_user: user_table,
+       mutations: mutations_table,
+       links: links_table,
+       clock: fn -> System.system_time(:millisecond) end,
        output_mode: output_mode,
        file_handle: file_handle,
        file_path: file_path,
@@ -340,7 +525,7 @@ defmodule Malachi.AuditLog do
 
   defp record(event_type, context, action, status, metadata, state) do
     event_id = generate_event_id()
-    timestamp = System.system_time(:millisecond)
+    timestamp = state.clock.()
     username = Map.get(context, :username, "system")
     ip = Map.get(context, :ip, nil)
 
@@ -353,6 +538,8 @@ defmodule Malachi.AuditLog do
     # Insert into secondary indexes
     :ets.insert(state.by_type, {{event_type, timestamp}, event_id})
     :ets.insert(state.by_user, {{username, timestamp}, event_id})
+    index_mutation(state, event_type, timestamp, event_id, username, status, metadata)
+    index_link(state, event_type, timestamp, event_id, status, metadata)
 
     # Increment metric (safe - checks if Metrics is available)
     try do
@@ -452,6 +639,18 @@ defmodule Malachi.AuditLog do
 
   ## Private Functions
 
+  defp index_mutation(state, type, timestamp, event_id, username, status, %{mutation: mutation})
+       when type in [:mutation_dry_run, :mutation_requested] and is_binary(mutation),
+       do: :ets.insert(state.mutations, {{-timestamp, event_id}, type, mutation, username, status})
+
+  defp index_mutation(_state, _type, _timestamp, _event_id, _username, _status, _metadata), do: true
+
+  defp index_link(state, type, timestamp, event_id, status, %{audit_id: audit_id})
+       when type in @linked_outcomes and is_binary(audit_id),
+       do: :ets.insert(state.links, {{audit_id, event_id}, timestamp, status, type})
+
+  defp index_link(_state, _type, _timestamp, _event_id, _status, _metadata), do: true
+
   defp generate_event_id do
     :crypto.strong_rand_bytes(16)
     |> Base.url_encode64(padding: false)
@@ -489,6 +688,17 @@ defmodule Malachi.AuditLog do
     _deleted_by_user =
       :ets.select_delete(state.by_user, [
         {{{:_, :"$1"}, :_}, [{:<, :"$1", cutoff_ms}], [true]}
+      ])
+
+    # Keyed by -timestamp, newest first: older than the cutoff is greater than -cutoff.
+    _deleted_mutations =
+      :ets.select_delete(state.mutations, [
+        {{{:"$1", :_}, :_, :_, :_, :_}, [{:>, :"$1", -cutoff_ms}], [true]}
+      ])
+
+    _deleted_links =
+      :ets.select_delete(state.links, [
+        {{{:_, :_}, :"$1", :_, :_}, [{:<, :"$1", cutoff_ms}], [true]}
       ])
 
     if deleted_main > 0 do

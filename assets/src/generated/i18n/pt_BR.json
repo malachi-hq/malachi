@@ -111,6 +111,7 @@
   "errors.flags.unsupported_nodes": "Há nós configurados que não estão vivos ou não suportam essa flag, então ela não pode ser ligada.",
   "errors.groups.not_found": "O grupo %{group} não tem posição nem membros no tópico %{topic}.",
   "errors.http.header_fields_too_large": "Os cabeçalhos da requisição são grandes demais.",
+  "errors.http.internal": "O servidor falhou ao conferir o que mudou, e nada foi aplicado. O log do nó traz o erro.",
   "errors.http.invalid_request": "A requisição não é válida.",
   "errors.http.length_required": "Uma alteração precisa informar o tamanho do corpo (Content-Length); corpo em partes não é aceito.",
   "errors.http.method_not_allowed": "Este endereço não aceita esse método.",

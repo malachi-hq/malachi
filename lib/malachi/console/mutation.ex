@@ -39,7 +39,14 @@ defmodule Malachi.Console.Mutation do
      the state machine that owns the object checks in the same command (machine version 17); a client's
      JSON never becomes a term the cluster applies. A refusal there means the state moved between the check
      and the commit: the plan is computed again to name what moved, and the answer is the same `409`, with
-     `reason: "changed_and_restored"` and no changes when it has moved back since.
+     `reason: "changed_and_restored"` and no changes when it has moved back since. An apply that crashes is
+     answered `503 errors.cluster.control_plane_unavailable` with `reason: "outcome_unknown"`, since it may
+     have committed first; a re-plan that crashes after such a refusal is answered `500 errors.http.internal`,
+     and nothing was applied. Both are logged with their stack trace.
+  7. **Its answer, recorded.** Every refusal after the `:mutation_requested` entry is written (steps 6 on) is
+     recorded as a `:mutation_failed` entry carrying the same `audit_id`: the problem type the client got, and
+     whether the change may still have been applied. The change's own outcome entry, when it wrote one, says
+     what the change did; this one says what the client was told.
 
   The comparison of `expected` is by value: a member missing on either side, a key the server does not
   know, a list in another order or `1.0` for `1` are all differences.
@@ -91,7 +98,10 @@ defmodule Malachi.Console.Mutation do
   alias Malachi.Console.RequestGuard
   alias Malachi.Console.Response
   alias Malachi.HTTP.Problem
+  alias Malachi.I18n
   alias Malachi.IPAddress
+
+  require Logger
 
   # How many differences a 409 lists.
   @max_changes 100
@@ -250,7 +260,7 @@ defmodule Malachi.Console.Mutation do
   defp submit(conn, context, request, plan) do
     case audit(context, :ok, audit_metadata(plan)) do
       {:ok, audit_id} ->
-        case context.module.apply(request, plan, context.actor, audit_id) do
+        case applied(context, request, plan, audit_id) do
           {:ok, result} ->
             json(conn, 200, %{
               "mutation" => context.module.name(),
@@ -259,10 +269,14 @@ defmodule Malachi.Console.Mutation do
               "audit_id" => audit_id
             })
 
+          # It may have committed before it crashed, so the answer says it is not known.
+          :crashed ->
+            failed(conn, context, {:control_plane_unavailable, :outcome_unknown}, audit_id, true)
+
           {:error, reason} ->
             if context.module.stale?(reason),
               do: moved(conn, context, request, plan, audit_id),
-              else: problem(conn, reason, audit_id)
+              else: failed(conn, context, reason, audit_id, unknown_outcome?(reason))
         end
 
       {:error, :audit_unavailable} ->
@@ -272,18 +286,75 @@ defmodule Malachi.Console.Mutation do
 
   # The compare and set refused: the state moved between the check and the commit. Planned again to name what
   # moved; when nothing differs any more, it moved and came back.
+  # The refusal proves nothing was committed, so none of these answers says the outcome is unknown.
   defp moved(conn, context, request, plan, audit_id) do
-    case plan_at_low_priority(context.module, request) do
+    case replanned(context, request, audit_id) do
       {:ok, fresh} ->
         case differences(json_form(plan.expected), json_form(fresh.expected)) do
-          [] -> problem(conn, {:state_changed, [], "changed_and_restored"}, audit_id)
-          changes -> problem(conn, {:state_changed, Enum.take(changes, @max_changes), "changed"}, audit_id)
+          [] ->
+            failed(conn, context, {:state_changed, [], "changed_and_restored"}, audit_id, false)
+
+          changes ->
+            failed(conn, context, {:state_changed, Enum.take(changes, @max_changes), "changed"}, audit_id, false)
         end
 
       {:error, reason} ->
-        problem(conn, reason, audit_id)
+        failed(conn, context, reason, audit_id, false)
+
+      :crashed ->
+        failed(conn, context, :internal_error, audit_id, false)
     end
   end
+
+  # Only the module's apply is caught here; what runs after it (a re-plan) has its own catch, so one failure is
+  # never recorded twice.
+  defp applied(context, request, plan, audit_id) do
+    context.module.apply(request, plan, context.actor, audit_id)
+  catch
+    kind, reason -> crashed(context, audit_id, :apply, kind, reason, __STACKTRACE__)
+  end
+
+  defp replanned(context, request, audit_id) do
+    plan_at_low_priority(context.module, request)
+  catch
+    kind, reason -> crashed(context, audit_id, :plan, kind, reason, __STACKTRACE__)
+  end
+
+  defp crashed(context, audit_id, step, kind, reason, stacktrace) do
+    Logger.error(
+      I18n.t(:console_mutation_crashed,
+        mutation: context.module.name(),
+        step: step,
+        audit_id: audit_id,
+        error: Exception.format(kind, reason, stacktrace)
+      )
+    )
+
+    :crashed
+  end
+
+  # A refusal after the request's entry was written: its answer is recorded as its own outcome, linked by the
+  # audit id, so the trail says what the client was told (the request's own entry, written before the apply,
+  # says it was asked). `unknown?` is the caller's, which alone knows whether the refusal proves nothing
+  # committed; a problem that itself says the outcome is unknown is recorded so whoever asked.
+  defp failed(conn, context, reason, audit_id, unknown?) do
+    {_status, type, members} = Problem.from_error(reason)
+
+    AuditLog.log_event(:mutation_failed, %{username: context.actor, ip: context.ip}, action(context), :failure, %{
+      audit_id: audit_id,
+      mutation: context.module.name(),
+      reason: type,
+      outcome_unknown: unknown? or members["reason"] == "outcome_unknown"
+    })
+
+    problem(conn, reason, audit_id)
+  end
+
+  # A call that timed out, or a broker that went away mid-call, may still have committed (`Malachi.AdminCall`,
+  # `Malachi.RaCluster`). Every other apply that cannot tell maps it to `outcome_unknown` itself.
+  defp unknown_outcome?(:timeout), do: true
+  defp unknown_outcome?({:broker_unavailable, _reason}), do: true
+  defp unknown_outcome?(_reason), do: false
 
   # A plan reads and judges a lot (a policy's estimates go over this node's whole metadata sample), and many can
   # be asked at once, so it runs at low priority: whatever serves produce and consume runs first. Only the

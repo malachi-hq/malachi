@@ -214,6 +214,7 @@
                 "example": {
                   "username": "ana",
                   "authenticated": true,
+                  "read_only": false,
                   "role": "admin",
                   "capabilities": [
                     "read_cluster",
@@ -1350,6 +1351,24 @@
                         "retention_ms": 604800000,
                         "replication_factor": 3
                       }
+                    }
+                  ],
+                  "fields": [
+                    {
+                      "name": "retention.max_age_ms",
+                      "type": "bound",
+                      "since": 3,
+                      "min": 0,
+                      "policy_only": false,
+                      "requires": []
+                    },
+                    {
+                      "name": "spread_by",
+                      "type": "attribute",
+                      "since": 3,
+                      "min": null,
+                      "policy_only": false,
+                      "requires": []
                     }
                   ]
                 }
@@ -2590,6 +2609,9 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -2743,6 +2765,9 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -2894,6 +2919,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3065,6 +3093,9 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -3216,6 +3247,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3371,6 +3405,9 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -3524,6 +3561,9 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -3669,6 +3709,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3818,6 +3861,9 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -3965,6 +4011,217 @@
           "429": {
             "$ref": "#/components/responses/Problem"
           },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "operationId": "listAudit",
+        "summary": "The console's dry runs and applies, newest first across every node",
+        "tags": [
+          "audit"
+        ],
+        "x-required-role": "admin",
+        "description": "Every dry run and apply of a console mutation, refused ones included, newest first by time, node and id. At most 200 a page, a larger `page_size` is lowered to it. Each node walks at most 10,000 entries a page, so a page can be empty and carry a token. Any parameter not listed here, or a value outside its list, is a 400.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PageSize"
+          },
+          {
+            "$ref": "#/components/parameters/PageToken"
+          },
+          {
+            "name": "mutation",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only this mutation, such as `policies.define`."
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "dry_run",
+                "apply"
+              ]
+            },
+            "description": "Only dry runs, or only applies."
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "success",
+                "failure"
+              ]
+            },
+            "description": "Only what succeeded, or only what failed (refused, failed at commit, or with an unknown outcome)."
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only what this user asked."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                },
+                "example": {
+                  "entries": [
+                    {
+                      "audit_id": "Xr3v0q2Lm9TgB7cYwP1aZk",
+                      "at": "2026-12-28T12:00:00.123Z",
+                      "node": "malachi@node-1",
+                      "kind": "apply",
+                      "mutation": "policies.define",
+                      "action": "define_policy",
+                      "actor": "ana",
+                      "ip": "192.0.2.10",
+                      "outcome": "failure",
+                      "reason": "errors.mutations.state_changed",
+                      "outcome_unknown": false,
+                      "outcomes_elsewhere": false
+                    }
+                  ],
+                  "total": {
+                    "count": 1,
+                    "relation": "gte"
+                  },
+                  "next_page_token": "",
+                  "complete": true,
+                  "unanswered_nodes": [],
+                  "unsupported_nodes": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/audit/{audit_id}": {
+      "get": {
+        "operationId": "getAuditEntry",
+        "summary": "One request with every outcome linked to it, from every node",
+        "tags": [
+          "audit"
+        ],
+        "x-required-role": "admin",
+        "parameters": [
+          {
+            "name": "audit_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{22}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditDetail"
+                },
+                "example": {
+                  "request": {
+                    "audit_id": "Xr3v0q2Lm9TgB7cYwP1aZk",
+                    "at": "2026-12-28T12:00:00.123Z",
+                    "node": "malachi@node-1",
+                    "kind": "apply",
+                    "mutation": "policies.define",
+                    "action": "define_policy",
+                    "actor": "ana",
+                    "ip": "192.0.2.10",
+                    "outcome": "failure",
+                    "reason": "errors.mutations.state_changed",
+                    "outcome_unknown": false,
+                    "outcomes_elsewhere": false,
+                    "details": {
+                      "mutation": "policies.define",
+                      "reason": "errors.mutations.state_changed"
+                    }
+                  },
+                  "outcomes": [
+                    {
+                      "event_id": "Yq8w1r3Mn0UhC8dZxQ2bAl",
+                      "at": "2026-12-28T12:00:00.140Z",
+                      "node": "malachi@node-1",
+                      "event_type": "mutation_failed",
+                      "answered": true,
+                      "action": "define_policy",
+                      "actor": "ana",
+                      "status": "failure",
+                      "details": {
+                        "audit_id": "Xr3v0q2Lm9TgB7cYwP1aZk",
+                        "mutation": "policies.define",
+                        "reason": "errors.mutations.state_changed",
+                        "outcome_unknown": false
+                      }
+                    }
+                  ],
+                  "truncated": false,
+                  "unanswered_nodes": [],
+                  "unsupported_nodes": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -4052,6 +4309,341 @@
           "appends",
           "bytes"
         ]
+      },
+      "AuditDetail": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "$ref": "#/components/schemas/AuditRequest"
+          },
+          "outcomes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditOutcome"
+            },
+            "description": "Oldest first, from every node that answered."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Some node held more than the 100 outcomes it returned."
+          },
+          "unanswered_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The nodes that did not answer."
+          },
+          "unsupported_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The nodes whose release lacks this read."
+          },
+          "membership": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unavailable"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "description": "Present only when the membership could not be read, so the other nodes were not asked."
+          }
+        },
+        "required": [
+          "request",
+          "outcomes",
+          "truncated",
+          "unanswered_nodes",
+          "unsupported_nodes"
+        ]
+      },
+      "AuditEntry": {
+        "type": "object",
+        "properties": {
+          "audit_id": {
+            "type": "string",
+            "description": "The id the request's answer carried."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "node": {
+            "type": "string",
+            "description": "The node that holds the entry, the one that served the request."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "dry_run",
+              "apply"
+            ]
+          },
+          "mutation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mutation's name, such as `policies.define`."
+          },
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string",
+            "description": "Who asked."
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "failure"
+            ],
+            "description": "`failure` when the request was refused or an outcome linked to it on its node failed."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The problem type the client was answered with, a translation key; `null` when it was not refused."
+          },
+          "outcome_unknown": {
+            "type": "boolean",
+            "description": "The change may have been applied all the same: look at the object again."
+          },
+          "outcomes_elsewhere": {
+            "type": "boolean",
+            "description": "This mutation writes outcomes on other nodes, which only `GET /api/v1/audit/{audit_id}` gathers."
+          }
+        },
+        "required": [
+          "audit_id",
+          "at",
+          "node",
+          "kind",
+          "mutation",
+          "action",
+          "actor",
+          "ip",
+          "outcome",
+          "reason",
+          "outcome_unknown",
+          "outcomes_elsewhere"
+        ],
+        "description": "One dry run or apply of a console mutation."
+      },
+      "AuditOutcome": {
+        "type": "object",
+        "properties": {
+          "event_id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "node": {
+            "type": "string",
+            "description": "The node that wrote it."
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Such as `policy_defined`, or `mutation_failed` for the answer the client got."
+          },
+          "answered": {
+            "type": "boolean",
+            "description": "True for the answer the client got (`mutation_failed`), false for what the change itself recorded."
+          },
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "success",
+              "failure",
+              "other"
+            ]
+          },
+          "details": {
+            "description": "The entry's metadata as JSON, credentials never included."
+          }
+        },
+        "required": [
+          "event_id",
+          "at",
+          "node",
+          "event_type",
+          "answered",
+          "action",
+          "actor",
+          "status",
+          "details"
+        ],
+        "description": "An outcome entry that repeats the request's audit id."
+      },
+      "AuditPage": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            }
+          },
+          "total": {
+            "$ref": "#/components/schemas/Total"
+          },
+          "next_page_token": {
+            "type": "string",
+            "description": "Opaque; empty on the last page. A page can be empty and still carry one."
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "False once any page of the walk had a source that did not answer."
+          },
+          "unanswered_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The nodes that did not answer."
+          },
+          "unsupported_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The nodes whose release lacks this read."
+          },
+          "membership": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unavailable"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "description": "Present only when the membership could not be read, so the other nodes were not asked."
+          }
+        },
+        "required": [
+          "entries",
+          "total",
+          "next_page_token",
+          "complete",
+          "unanswered_nodes",
+          "unsupported_nodes"
+        ]
+      },
+      "AuditRequest": {
+        "type": "object",
+        "properties": {
+          "audit_id": {
+            "type": "string",
+            "description": "The id the request's answer carried."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "node": {
+            "type": "string",
+            "description": "The node that holds the entry, the one that served the request."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "dry_run",
+              "apply"
+            ]
+          },
+          "mutation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mutation's name, such as `policies.define`."
+          },
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string",
+            "description": "Who asked."
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "failure"
+            ],
+            "description": "`failure` when the request was refused or an outcome linked to it on its node failed."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The problem type the client was answered with, a translation key; `null` when it was not refused."
+          },
+          "outcome_unknown": {
+            "type": "boolean",
+            "description": "The change may have been applied all the same: look at the object again."
+          },
+          "outcomes_elsewhere": {
+            "type": "boolean",
+            "description": "This mutation writes outcomes on other nodes, which only `GET /api/v1/audit/{audit_id}` gathers."
+          },
+          "details": {
+            "description": "The entry's metadata as JSON, credentials never included."
+          }
+        },
+        "required": [
+          "audit_id",
+          "at",
+          "node",
+          "kind",
+          "mutation",
+          "action",
+          "actor",
+          "ip",
+          "outcome",
+          "reason",
+          "outcome_unknown",
+          "outcomes_elsewhere",
+          "details"
+        ],
+        "description": "The request, with its details."
       },
       "BearerToken": {
         "type": "object",
@@ -7108,6 +7700,10 @@
             "type": "boolean",
             "description": "False while authentication is disabled."
           },
+          "read_only": {
+            "type": "boolean",
+            "description": "True for an API token, which no mutation accepts whatever its owner's role."
+          },
           "role": {
             "anyOf": [
               {
@@ -7174,6 +7770,7 @@
         "required": [
           "username",
           "authenticated",
+          "read_only",
           "role",
           "capabilities",
           "permissions",
@@ -7630,10 +8227,18 @@
             "items": {
               "$ref": "#/components/schemas/Policy"
             }
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyField"
+            },
+            "description": "Every field a policy can set, for a form that defines one."
           }
         },
         "required": [
-          "policies"
+          "policies",
+          "fields"
         ]
       },
       "Policy": {
@@ -7650,6 +8255,57 @@
           "name",
           "fields"
         ]
+      },
+      "PolicyField": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The flat field name, as a policy's `fields` key."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "bound",
+              "attribute",
+              "names"
+            ],
+            "description": "A `bound` is a non-negative integer, an `attribute` a non-empty string, `names` a list of 1 to 64 names; each may be `null`."
+          },
+          "since": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The machine version that introduced it: a policy machine below it refuses the field."
+          },
+          "min": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The smallest value a bound accepts other than `null`; `null` for a field that is not a bound."
+          },
+          "policy_only": {
+            "type": "boolean",
+            "description": "The cluster has no global value for it: a policy that leaves it out turns it off."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields a policy that sets this one must set too."
+          }
+        },
+        "required": [
+          "name",
+          "type",
+          "since",
+          "min",
+          "policy_only",
+          "requires"
+        ],
+        "description": "A field a policy can set."
       },
       "PolicyFields": {
         "type": "object",
@@ -7701,6 +8357,7 @@
               "errors.flags.unsupported_nodes",
               "errors.groups.not_found",
               "errors.http.header_fields_too_large",
+              "errors.http.internal",
               "errors.http.invalid_request",
               "errors.http.length_required",
               "errors.http.method_not_allowed",

@@ -90,6 +90,8 @@ defmodule Malachi.HTTP.Problem do
     "errors.mutations.expected_required" => 428,
     "errors.mutations.state_changed" => 409,
     "errors.mutations.audit_unavailable" => 503,
+    # A console apply's re-plan raised after the change was refused as stale: nothing applied.
+    "errors.http.internal" => 500,
     "errors.policies.bindings_unavailable" => 503,
     "errors.policies.unavailable" => 503,
     # The seal of a blocked range (`Malachi.BlockedRanges`).
@@ -275,6 +277,7 @@ defmodule Malachi.HTTP.Problem do
   defp classify(:length_required), do: {"errors.http.length_required", %{}}
   defp classify(:expected_required), do: {"errors.mutations.expected_required", %{}}
   defp classify({:mutations, :audit_unavailable}), do: {"errors.mutations.audit_unavailable", %{}}
+  defp classify(:internal_error), do: {"errors.http.internal", %{}}
 
   defp classify({:state_changed, changes, reason}),
     do: {"errors.mutations.state_changed", %{"changes" => changes, "reason" => reason}}

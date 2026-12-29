@@ -10,11 +10,13 @@ defmodule Malachi.Console.Reads do
   change for the nodes of a rolling upgrade, which report it as unsupported; add a new function instead.
   """
 
+  alias Malachi.AuditLog
   alias Malachi.Auth.SessionManager
   alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.Cluster.MachineVersion
   alias Malachi.ConnectionRegistry
   alias Malachi.Console.Access
+  alias Malachi.Console.AuditView
   alias Malachi.Console.Samples
   alias Malachi.Consumer.FirstUnread
   alias Malachi.Flags
@@ -430,5 +432,57 @@ defmodule Malachi.Console.Reads do
           {name, Enum.map(samples, &get_in(&1.system, path))}
         end
     }
+  end
+
+  # How many outcomes one request's read returns; a revoke of a user's sessions writes one per node.
+  @max_linked_outcomes 100
+
+  @doc """
+  One page of this node's console mutation requests, newest first, as `Malachi.Console.AuditView` rows, for
+  `GET /api/v1/audit`. `query` is built by the node that asked, never by a client: `after` (where this node
+  resumes, as `Malachi.AuditLog.mutation_page/4` takes it), `limit`, `scan_cap` and `filter`. Answers the rows
+  and the frontier the walk stopped at, which is `:end` when nothing older is left.
+
+  It runs at low process priority, as a plan does, and a node whose audit log is not running (restarting)
+  answers no rows and `:end`, rather than not answering.
+  """
+  @spec audit(%{after: term(), limit: pos_integer(), scan_cap: pos_integer(), filter: map()}) ::
+          %{rows: [AuditView.row()], frontier: AuditLog.frontier()}
+  def audit(%{after: after_key, limit: limit, scan_cap: scan_cap, filter: filter}) do
+    at_low_priority(fn ->
+      {entries, frontier} = AuditLog.mutation_page(after_key, limit, filter, scan_cap)
+      %{rows: Enum.map(entries, &row/1), frontier: frontier}
+    end)
+  end
+
+  # A dry run has no outcomes, and neither has a request refused before its apply; the rest read theirs.
+  defp row(%{event_type: :mutation_requested, status: :success} = entry) do
+    {outcomes, _truncated} = AuditLog.outcomes(entry.event_id, @max_linked_outcomes)
+    AuditView.summarize(entry, outcomes)
+  end
+
+  defp row(entry), do: AuditView.summarize(entry, [])
+
+  @doc """
+  What this node holds of the console request `audit_id`: its entry, `nil` when another node holds it, and up
+  to #{@max_linked_outcomes} of the outcome entries linked to it written here, with `truncated` past that.
+  `audit_id` is checked by the node that asked. At low process priority, as `audit/1`.
+  """
+  @spec audit_linked(String.t()) :: %{request: map() | nil, outcomes: [map()], truncated: boolean()}
+  def audit_linked(audit_id) when is_binary(audit_id) do
+    at_low_priority(fn ->
+      {request, outcomes, truncated} = AuditLog.linked(audit_id, @max_linked_outcomes)
+      %{request: request, outcomes: outcomes, truncated: truncated}
+    end)
+  end
+
+  defp at_low_priority(read) do
+    previous = Process.flag(:priority, :low)
+
+    try do
+      read.()
+    after
+      Process.flag(:priority, previous)
+    end
   end
 end

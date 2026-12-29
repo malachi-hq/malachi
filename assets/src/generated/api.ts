@@ -13,6 +13,106 @@ appends: Int;
 bytes: Int;
 };
 
+export type AuditDetail = {
+request: AuditRequest;
+/** Oldest first, from every node that answered. */
+outcomes: Array<AuditOutcome>;
+/** Some node held more than the 100 outcomes it returned. */
+truncated: boolean;
+/** The nodes that did not answer. */
+unanswered_nodes: Array<string>;
+/** The nodes whose release lacks this read. */
+unsupported_nodes: Array<string>;
+/** Present only when the membership could not be read, so the other nodes were not asked. */
+membership?: {
+state: "unavailable";
+};
+};
+
+/** One dry run or apply of a console mutation. */
+export type AuditEntry = {
+/** The id the request's answer carried. */
+audit_id: string;
+at: string;
+/** The node that holds the entry, the one that served the request. */
+node: string;
+kind: "dry_run" | "apply";
+/** The mutation's name, such as `policies.define`. */
+mutation: string | null;
+action: string;
+/** Who asked. */
+actor: string;
+ip: string | null;
+/** `failure` when the request was refused or an outcome linked to it on its node failed. */
+outcome: "success" | "failure";
+/** The problem type the client was answered with, a translation key; `null` when it was not refused. */
+reason: string | null;
+/** The change may have been applied all the same: look at the object again. */
+outcome_unknown: boolean;
+/** This mutation writes outcomes on other nodes, which only `GET /api/v1/audit/{audit_id}` gathers. */
+outcomes_elsewhere: boolean;
+};
+
+/** An outcome entry that repeats the request's audit id. */
+export type AuditOutcome = {
+event_id: string;
+at: string;
+/** The node that wrote it. */
+node: string;
+/** Such as `policy_defined`, or `mutation_failed` for the answer the client got. */
+event_type: string;
+/** True for the answer the client got (`mutation_failed`), false for what the change itself recorded. */
+answered: boolean;
+action: string;
+actor: string;
+status: "success" | "failure" | "other";
+/** The entry's metadata as JSON, credentials never included. */
+details: unknown;
+};
+
+export type AuditPage = {
+entries: Array<AuditEntry>;
+total: Total;
+/** Opaque; empty on the last page. A page can be empty and still carry one. */
+next_page_token: string;
+/** False once any page of the walk had a source that did not answer. */
+complete: boolean;
+/** The nodes that did not answer. */
+unanswered_nodes: Array<string>;
+/** The nodes whose release lacks this read. */
+unsupported_nodes: Array<string>;
+/** Present only when the membership could not be read, so the other nodes were not asked. */
+membership?: {
+state: "unavailable";
+};
+};
+
+/** The request, with its details. */
+export type AuditRequest = {
+/** The id the request's answer carried. */
+audit_id: string;
+at: string;
+/** The node that holds the entry, the one that served the request. */
+node: string;
+kind: "dry_run" | "apply";
+/** The mutation's name, such as `policies.define`. */
+mutation: string | null;
+action: string;
+/** Who asked. */
+actor: string;
+ip: string | null;
+/** `failure` when the request was refused or an outcome linked to it on its node failed. */
+outcome: "success" | "failure";
+/** The problem type the client was answered with, a translation key; `null` when it was not refused. */
+reason: string | null;
+/** The change may have been applied all the same: look at the object again. */
+outcome_unknown: boolean;
+/** This mutation writes outcomes on other nodes, which only `GET /api/v1/audit/{audit_id}` gathers. */
+outcomes_elsewhere: boolean;
+/** The entry's metadata as JSON, credentials never included. */
+details: unknown;
+};
+
 export type BearerToken = {
 s: "ok";
 token: string;
@@ -695,6 +795,8 @@ export type Me = {
 username: string | null;
 /** False while authentication is disabled. */
 authenticated: boolean;
+/** True for an API token, which no mutation accepts whatever its owner's role. */
+read_only: boolean;
 role: Role | null;
 capabilities: Array<"read_cluster" | "manage_policies" | "inspect_records" | "manage_users" | "manage_acls" | "diagnostics">;
 permissions: Array<Permission>;
@@ -806,11 +908,29 @@ records: Total | null;
 
 export type Policies = {
 policies: Array<Policy>;
+/** Every field a policy can set, for a form that defines one. */
+fields: Array<PolicyField>;
 };
 
 export type Policy = {
 name: string;
 fields: PolicyFields;
+};
+
+/** A field a policy can set. */
+export type PolicyField = {
+/** The flat field name, as a policy's `fields` key. */
+name: string;
+/** A `bound` is a non-negative integer, an `attribute` a non-empty string, `names` a list of 1 to 64 names; each may be `null`. */
+type: "bound" | "attribute" | "names";
+/** The machine version that introduced it: a policy machine below it refuses the field. */
+since: number;
+/** The smallest value a bound accepts other than `null`; `null` for a field that is not a bound. */
+min: number | null;
+/** The cluster has no global value for it: a policy that leaves it out turns it off. */
+policy_only: boolean;
+/** The fields a policy that sets this one must set too. */
+requires: Array<string>;
 };
 
 /** By field name. A field left out inherits the global value. */
@@ -821,7 +941,7 @@ export type PolicyValue = Int | string | Array<string> | null;
 
 /** RFC 9457. `type` is a translation key; the members beside it are its data and depend on it. */
 export type Problem = {
-type: "errors.acls.invalid" | "errors.acls.invalid_operation" | "errors.auth.csrf_rejected" | "errors.auth.host_rejected" | "errors.auth.invalid_credentials" | "errors.auth.missing_role" | "errors.auth.read_only_token" | "errors.auth.session_expired" | "errors.auth.session_invalid" | "errors.auth.session_rejected" | "errors.auth.token_expired" | "errors.auth.token_invalid" | "errors.auth.unauthenticated" | "errors.auth.unavailable" | "errors.cluster.control_plane_unavailable" | "errors.cluster.upgrade_pending" | "errors.flags.floor_not_accepted" | "errors.flags.not_enabled" | "errors.flags.not_found" | "errors.flags.not_pausable" | "errors.flags.unsupported_nodes" | "errors.groups.not_found" | "errors.http.header_fields_too_large" | "errors.http.invalid_request" | "errors.http.length_required" | "errors.http.method_not_allowed" | "errors.http.not_found" | "errors.http.payload_too_large" | "errors.http.rate_limited" | "errors.http.request_timeout" | "errors.http.unavailable" | "errors.http.unsupported_media_type" | "errors.mutations.audit_unavailable" | "errors.mutations.expected_required" | "errors.mutations.state_changed" | "errors.policies.bindings_unavailable" | "errors.policies.duplicate_policy_field" | "errors.policies.invalid_policy" | "errors.policies.invalid_policy_field" | "errors.policies.invalid_policy_name" | "errors.policies.invalid_topic" | "errors.policies.missing_policy_field" | "errors.policies.no_such_policy" | "errors.policies.no_such_topic" | "errors.policies.policy_in_use" | "errors.policies.timeout" | "errors.policies.unavailable" | "errors.policies.unknown_policy_field" | "errors.policies.unsupported_policy_field" | "errors.ranges.insufficient_domains" | "errors.ranges.insufficient_replicas" | "errors.ranges.loss_not_accepted" | "errors.ranges.no_survivor" | "errors.ranges.not_blocked" | "errors.ranges.not_found" | "errors.ranges.offset_not_accepted" | "errors.ranges.seal_interrupted" | "errors.records.audit_unavailable" | "errors.records.busy" | "errors.records.forbidden" | "errors.records.gone" | "errors.records.invalid_cursor" | "errors.records.invalid_next" | "errors.records.invalid_parameter" | "errors.records.node_unavailable" | "errors.records.not_found" | "errors.records.read_failed" | "errors.records.too_many_ranges" | "errors.records.unavailable" | "errors.records.unknown_range" | "errors.records.unsupported_node" | "errors.sessions.node_unavailable" | "errors.streams.limit_reached" | "errors.topics.legal_hold" | "errors.topics.not_found" | "errors.users.exists" | "errors.users.invalid_permissions" | "errors.users.invalid_role" | "errors.users.not_found" | "errors.users.persist_failed";
+type: "errors.acls.invalid" | "errors.acls.invalid_operation" | "errors.auth.csrf_rejected" | "errors.auth.host_rejected" | "errors.auth.invalid_credentials" | "errors.auth.missing_role" | "errors.auth.read_only_token" | "errors.auth.session_expired" | "errors.auth.session_invalid" | "errors.auth.session_rejected" | "errors.auth.token_expired" | "errors.auth.token_invalid" | "errors.auth.unauthenticated" | "errors.auth.unavailable" | "errors.cluster.control_plane_unavailable" | "errors.cluster.upgrade_pending" | "errors.flags.floor_not_accepted" | "errors.flags.not_enabled" | "errors.flags.not_found" | "errors.flags.not_pausable" | "errors.flags.unsupported_nodes" | "errors.groups.not_found" | "errors.http.header_fields_too_large" | "errors.http.internal" | "errors.http.invalid_request" | "errors.http.length_required" | "errors.http.method_not_allowed" | "errors.http.not_found" | "errors.http.payload_too_large" | "errors.http.rate_limited" | "errors.http.request_timeout" | "errors.http.unavailable" | "errors.http.unsupported_media_type" | "errors.mutations.audit_unavailable" | "errors.mutations.expected_required" | "errors.mutations.state_changed" | "errors.policies.bindings_unavailable" | "errors.policies.duplicate_policy_field" | "errors.policies.invalid_policy" | "errors.policies.invalid_policy_field" | "errors.policies.invalid_policy_name" | "errors.policies.invalid_topic" | "errors.policies.missing_policy_field" | "errors.policies.no_such_policy" | "errors.policies.no_such_topic" | "errors.policies.policy_in_use" | "errors.policies.timeout" | "errors.policies.unavailable" | "errors.policies.unknown_policy_field" | "errors.policies.unsupported_policy_field" | "errors.ranges.insufficient_domains" | "errors.ranges.insufficient_replicas" | "errors.ranges.loss_not_accepted" | "errors.ranges.no_survivor" | "errors.ranges.not_blocked" | "errors.ranges.not_found" | "errors.ranges.offset_not_accepted" | "errors.ranges.seal_interrupted" | "errors.records.audit_unavailable" | "errors.records.busy" | "errors.records.forbidden" | "errors.records.gone" | "errors.records.invalid_cursor" | "errors.records.invalid_next" | "errors.records.invalid_parameter" | "errors.records.node_unavailable" | "errors.records.not_found" | "errors.records.read_failed" | "errors.records.too_many_ranges" | "errors.records.unavailable" | "errors.records.unknown_range" | "errors.records.unsupported_node" | "errors.sessions.node_unavailable" | "errors.streams.limit_reached" | "errors.topics.legal_hold" | "errors.topics.not_found" | "errors.users.exists" | "errors.users.invalid_permissions" | "errors.users.invalid_role" | "errors.users.not_found" | "errors.users.persist_failed";
 status: number;
 /** The audit entry of a refused mutation. */
 audit_id?: string;
@@ -1488,4 +1608,6 @@ export type Reads = {
 "/api/v1/users": { query: { page_size?: number; page_token?: string; }; answer: UserPage };
 "/api/v1/lockouts": { query: { page_size?: number; page_token?: string; }; answer: LockoutPage };
 "/api/v1/ranges/blocked": { query: { page_size?: number; page_token?: string; }; answer: BlockedRangePage };
+"/api/v1/audit": { query: { page_size?: number; page_token?: string; mutation?: string; kind?: "dry_run" | "apply"; outcome?: "success" | "failure"; actor?: string; }; answer: AuditPage };
+"/api/v1/audit/{audit_id}": { query: { [name: string]: never }; answer: AuditDetail };
 };

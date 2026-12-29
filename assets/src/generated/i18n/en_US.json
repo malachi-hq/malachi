@@ -111,6 +111,7 @@
   "errors.flags.unsupported_nodes": "Some configured nodes are not alive or do not support that flag, so it cannot be switched on.",
   "errors.groups.not_found": "The group %{group} has no position or members on the topic %{topic}.",
   "errors.http.header_fields_too_large": "The request headers are too large.",
+  "errors.http.internal": "The server failed while checking what changed, and nothing was applied. The node's log has the error.",
   "errors.http.invalid_request": "The request is not valid.",
   "errors.http.length_required": "A change must state its body's length (Content-Length); a chunked body is not accepted.",
   "errors.http.method_not_allowed": "This address does not take that method.",
