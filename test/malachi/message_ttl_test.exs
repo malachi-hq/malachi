@@ -136,6 +136,8 @@ defmodule Malachi.MessageTtlTest do
       on_exit(fn -> PolicyStore.delete(name) end)
       :ok = PolicyStore.define(name, %{default_ttl_ms: 60_000})
       {:ok, server} = BrokerServer.start_link(ctx.tmp_dir, clock: fn -> @start end)
+      # A single node never lags, so what follows would pass with a reader that takes a lagging replica's word too.
+      assert :sys.get_state(server).policy_reader == (&PolicyStore.fetch_confirmed/1)
       on_exit(fn -> stop_quietly(server) end)
       {:ok, root} = BrokerServer.create_topic(server, "events", 4)
       :ok = BrokerServer.bind_topic_policy(server, "events", name)
