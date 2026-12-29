@@ -76,7 +76,7 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     GenServer.start_link(__MODULE__, opts, gen_server_opts)
   end
 
-  @doc "Runs one retention sweep synchronously; returns the list of expired segment ids."
+  @doc "Runs one retention sweep synchronously; returns the ids of the segments it tried to expire."
   @spec run_now(GenServer.server()) :: [Metadata.segment_id()]
   def run_now(server), do: GenServer.call(server, :run_now)
 
@@ -175,9 +175,8 @@ defmodule Malachi.Cluster.RetentionCoordinator do
     ttl = MapSet.new(plan.ttl)
     cause = fn id -> if id in ttl, do: :ttl, else: :retention end
 
-    replies =
-      for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: {id, expire(state, segment, cause.(id))}
-
+    segments = for id <- expired_ids, segment = Metadata.get_segment(metadata, id), do: segment
+    replies = expire_all(state, segments, cause)
     labels = Enum.map(replies, &elem(&1, 1))
 
     overridden = deleted(plan.overridden, replies)
@@ -193,7 +192,28 @@ defmodule Malachi.Cluster.RetentionCoordinator do
 
     duration_us = System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
     Telemetry.retention_sweep(duration_us, Enum.count(labels, &(&1 == :ok)), Enum.count(labels, &failed?/1))
-    {expired_ids, PeriodicWorker.resume(state)}
+    left = MapSet.new(segments, & &1.id) |> MapSet.difference(MapSet.new(replies, &elem(&1, 0)))
+    {Enum.reject(expired_ids, &(&1 in left)), PeriodicWorker.resume(state)}
+  end
+
+  # Expires `segments` in order. Once a removal for the TTL failed, the rest of its range waits for the next sweep:
+  # the range remembers what the TTL removed as if nothing past it had gone for another reason before it
+  # (`Malachi.Metadata`), and a removal that overtakes it would hide that loss from a reader. `:last_segment` holds
+  # nothing back, since nothing sealed follows that segment.
+  defp expire_all(state, segments, cause) do
+    {replies, _stopped} =
+      Enum.reduce(segments, {[], MapSet.new()}, fn segment, {replies, stopped} ->
+        if segment.range_id in stopped do
+          {replies, stopped}
+        else
+          cause = cause.(segment.id)
+          label = expire(state, segment, cause)
+          stop? = cause == :ttl and label != :last_segment and failed?(label)
+          {[{segment.id, label} | replies], if(stop?, do: MapSet.put(stopped, segment.range_id), else: stopped)}
+        end
+      end)
+
+    Enum.reverse(replies)
   end
 
   # How many of the segments each cap released this sweep deleted. A refused one is released again by the next

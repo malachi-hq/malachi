@@ -53,6 +53,61 @@ defmodule Malachi.Cluster.RetentionCoordinatorTest do
     assert_receive {:expired, %{id: "old", replica_set: [:b1], state: :sealed}}
   end
 
+  describe "a removal for the TTL that failed" do
+    # Two topics alike: a segment gone by its messages' TTL, one gone by its age, and the active one.
+    defp by_ttl_and_age do
+      for topic <- ["t", "u"], reduce: Metadata.new() do
+        metadata ->
+          range = {topic, 0}
+
+          for command <- [
+                {:create_topic, topic, 4},
+                {:register_segment, range, {range, 0}, [:b1], 0},
+                {:seal_segment, {range, 0}, 1, 100, 100, 1_000, [], {:all, 10}},
+                {:register_segment, range, {range, 1}, [:b1], 1},
+                {:seal_segment, {range, 1}, 1, 100, 100, 1_000, [], :some},
+                {:register_segment, range, {range, 2}, [:b1], 2}
+              ],
+              reduce: metadata do
+            metadata ->
+              {metadata, reply} = Metadata.apply(metadata, command)
+              refute match?({:error, _}, reply)
+              metadata
+          end
+      end
+    end
+
+    defp sweep_answering(reply) do
+      test_pid = self()
+
+      expire = fn segment, cause ->
+        send(test_pid, {:tried, segment.id, cause})
+        if segment.id == {{"t", 0}, 0}, do: reply, else: :ok
+      end
+
+      [metadata_source: &by_ttl_and_age/0, expire_segment: expire, clock: fn -> 100_000 end]
+      |> start()
+      |> RetentionCoordinator.run_now()
+      |> Enum.sort()
+    end
+
+    test "leaves the rest of its range to the next sweep, and no other range" do
+      for reply <- [{:error, :call_failed}, {:error, :migrating}] do
+        assert sweep_answering(reply) == [{{"t", 0}, 0}, {{"u", 0}, 0}, {{"u", 0}, 1}]
+        assert_received {:tried, {{"t", 0}, 0}, :ttl}
+        refute_received {:tried, {{"t", 0}, 1}, _cause}
+        assert_received {:tried, {{"u", 0}, 1}, :retention}
+      end
+    end
+
+    test "holds nothing back when the segment was gone already, or is the last its range sealed" do
+      for reply <- [:ok, {:error, :no_such_segment}, {:error, :last_segment}] do
+        assert length(sweep_answering(reply)) == 4
+        assert_received {:tried, {{"t", 0}, 1}, :retention}
+      end
+    end
+  end
+
   test "a sweep runs on the tick" do
     test_pid = self()
     _server = start(expire_segment: fn segment, _cause -> send(test_pid, {:expired, segment.id}) end, interval: 20)
