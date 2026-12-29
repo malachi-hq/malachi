@@ -8,11 +8,14 @@ defmodule Malachi.ApplicationTest do
   alias Malachi.Cluster.MemberIncarnation
   alias Malachi.Cluster.Rebalance
   alias Malachi.Cluster.ReplicaIdentity
+  alias Malachi.Cluster.ServingRole
   alias Malachi.Log.Record
   alias Malachi.Metadata
   alias Malachi.Storage.FormatMarker
   alias Malachi.Test.PollingHelper
   alias Malachi.Test.TmpDir
+
+  doctest Malachi.Application, only: [serving_leader: 1]
 
   describe "metadata_cluster_opts/2" do
     test "no cluster configured yields no metadata options (single-node in-memory default)" do
@@ -1324,15 +1327,55 @@ defmodule Malachi.ApplicationTest do
     end
   end
 
-  describe "broker_attributes_for/2" do
+  describe "broker_attributes_for/1" do
     test "maps members to their ReplicationServer refs with each member's attributes (by node)" do
-      members = [{Malachi.LogMembership, :"a@127.0.0.1"}, {Malachi.LogMembership, :"b@127.0.0.1"}]
-      attributes_of = fn {_name, node} -> %{"rack" => to_string(node)} end
+      members = [
+        {{Malachi.LogMembership, :"a@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"b@127.0.0.1"}, %{}}
+      ]
 
-      assert App.broker_attributes_for(members, attributes_of) == %{
-               {Malachi.LogReplication, :"a@127.0.0.1"} => %{"rack" => "a@127.0.0.1"},
-               {Malachi.LogReplication, :"b@127.0.0.1"} => %{"rack" => "b@127.0.0.1"}
+      assert App.broker_attributes_for(members) == %{
+               {Malachi.LogReplication, :"a@127.0.0.1"} => %{"rack" => "a"},
+               {Malachi.LogReplication, :"b@127.0.0.1"} => %{}
              }
+    end
+  end
+
+  describe "replica_targets/1" do
+    test "every alive member takes replicas but a joiner that has not registered its segment stores" do
+      members = [
+        {{Malachi.LogMembership, :"old@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"waiting@127.0.0.1"}, ServingRole.attributes(:waiting)},
+        {{Malachi.LogMembership, :"target@127.0.0.1"}, ServingRole.attributes(:target)},
+        {{Malachi.LogMembership, :"serving@127.0.0.1"}, ServingRole.attributes(:serving)}
+      ]
+
+      assert App.replica_targets(members) == [
+               {Malachi.LogReplication, :"old@127.0.0.1"},
+               {Malachi.LogReplication, :"target@127.0.0.1"},
+               {Malachi.LogReplication, :"serving@127.0.0.1"}
+             ]
+    end
+  end
+
+  describe "serving_leader/1" do
+    test "the lowest-sorted member that serves leads: a joiner that sorts first, waiting or a replica target, does not" do
+      members = [
+        {{Malachi.LogMembership, :"a_waiting@127.0.0.1"}, ServingRole.attributes(:waiting)},
+        {{Malachi.LogMembership, :"b_target@127.0.0.1"}, ServingRole.attributes(:target)},
+        {{Malachi.LogMembership, :"c_old@127.0.0.1"}, %{"rack" => "a"}},
+        {{Malachi.LogMembership, :"d_serving@127.0.0.1"}, ServingRole.attributes(:serving)}
+      ]
+
+      assert App.serving_leader(members) == :"c_old@127.0.0.1"
+      assert App.serving_leader(Enum.drop(members, 2)) == :"c_old@127.0.0.1"
+      assert App.serving_leader(Enum.take(members, 2)) == nil
+      assert App.serving_leader([]) == nil
+    end
+
+    test "a membership that does not answer leaves no leader" do
+      assert App.live_leader(:no_such_membership_server) == nil
+      refute App.membership_leader(:no_such_membership_server).()
     end
   end
 

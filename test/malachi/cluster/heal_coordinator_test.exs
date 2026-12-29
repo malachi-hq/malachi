@@ -83,6 +83,131 @@ defmodule Malachi.Cluster.HealCoordinatorTest do
     assert HealCoordinator.heal_now(coordinator) == %{below_min_domains: [], applied: [], failed: [], repaired: []}
   end
 
+  test "a segment whose heal failed is taken after the others on the next pass, and forgotten once it heals" do
+    [a, d] = [start_broker(), start_broker()]
+    # No live replica holds it: its backfill has no source.
+    {metadata, segment_id} = sealed_segment([:b, :c], a, ["x"])
+    {source, apply} = metadata_store(metadata)
+    coordinator = start_coordinator(live_brokers: fn -> [a, d] end, metadata_source: source, apply_command: apply)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert [{^segment_id, _reason}] = HealCoordinator.heal_now(coordinator).failed
+    end)
+
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new([segment_id])
+
+    # Once the live set is its own replicas, it has nothing left to heal, and nothing is deferred any more.
+    :sys.replace_state(coordinator, &%{&1 | live_brokers: fn -> [:b, :c] end})
+    ExUnit.CaptureLog.capture_log(fn -> HealCoordinator.heal_now(coordinator) end)
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new()
+  end
+
+  test "the next pass takes a segment that failed after the others, so it does not hold the cap" do
+    [a, d] = [start_broker(), start_broker()]
+    {metadata, {:ok, lost_root}} = Metadata.apply(Metadata.new(), {:create_topic, "lost", 1})
+    {metadata, {:ok, held_root}} = Metadata.apply(metadata, {:create_topic, "held", 1})
+    {lost, held} = {{lost_root, 0}, {held_root, 0}}
+    # No live copy of `lost`, so it is first by risk and its backfill fails; `held` has one, on a.
+    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, lost_root, lost, [:b, :c], 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, lost, 1, 0, 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, held_root, held, [a, :c], 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, held, 1, 0, 0})
+    {:ok, _last} = ReplicationServer.replicate(a, held, [a], 0, records(["x"]))
+    {source, apply} = metadata_store(metadata)
+
+    coordinator =
+      start_coordinator(
+        live_brokers: fn -> [a, d] end,
+        metadata_source: source,
+        apply_command: apply,
+        replication_factor: 2,
+        heal_opts: [max_segments_per_pass: 1]
+      )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      first = HealCoordinator.heal_now(coordinator)
+      assert [{^lost, _reason}] = first.failed
+      assert first.applied == []
+
+      second = HealCoordinator.heal_now(coordinator)
+      assert [{:set_segment_replicas, ^held, _set}] = second.applied
+    end)
+
+    assert read_values(d, held) == ["x"]
+  end
+
+  test "a segment that failed stays last while a pass does not reach it, not only on the pass right after" do
+    [a, d] = [start_broker(), start_broker()]
+    {metadata, {:ok, lost_root}} = Metadata.apply(Metadata.new(), {:create_topic, "lost", 1})
+
+    {ids, metadata} =
+      Enum.map_reduce(["s", "t"], metadata, fn topic, metadata ->
+        {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, topic, 1})
+        {{root, 0}, metadata}
+      end)
+
+    lost = {lost_root, 0}
+    {metadata, :ok} = Metadata.apply(metadata, {:register_segment, lost_root, lost, [:b, :c], 0})
+    {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, lost, 1, 0, 0})
+
+    metadata =
+      Enum.reduce(ids, metadata, fn {root, 0} = id, metadata ->
+        {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, id, [a, :c], 0})
+        {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, id, 1, 0, 0})
+        {:ok, _last} = ReplicationServer.replicate(a, id, [a], 0, records(["x"]))
+        metadata
+      end)
+
+    {source, apply} = metadata_store(metadata)
+
+    coordinator =
+      start_coordinator(
+        live_brokers: fn -> [a, d] end,
+        metadata_source: source,
+        apply_command: apply,
+        replication_factor: 2,
+        heal_opts: [max_segments_per_pass: 1]
+      )
+
+    healed =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert [{^lost, _reason}] = HealCoordinator.heal_now(coordinator).failed
+        send(self(), {:passes, for(_ <- 1..2, do: HealCoordinator.heal_now(coordinator))})
+      end)
+
+    assert is_binary(healed)
+    assert_received {:passes, [second, third]}
+    assert second.failed == [] and third.failed == []
+    assert Enum.sort(Enum.map(second.applied ++ third.applied, &elem(&1, 1))) == Enum.sort(ids)
+  end
+
+  test "a segment held for a failed copy stays deferred while a pass does not reach it, though its set is whole" do
+    [a, b] = [start_broker(), start_broker()]
+    # Its set is live and whole, but its copy on b failed, and a holds no copy to repair it from.
+    {metadata, segment_id} = sealed_segment([a, b], b, ["x"])
+    {source, apply} = metadata_store(metadata)
+
+    coordinator =
+      start_coordinator(
+        live_brokers: fn -> [a, b] end,
+        metadata_source: source,
+        apply_command: apply,
+        replication_factor: 2,
+        failed_state: fn replica, segments -> if replica == b, do: MapSet.new(segments), else: MapSet.new() end
+      )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert [{^segment_id, _reason}] = HealCoordinator.heal_now(coordinator).failed
+    end)
+
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new([segment_id])
+
+    # A pass whose budget is spent before it reaches the segment: it still needs a heal, so it stays deferred.
+    :sys.replace_state(coordinator, &%{&1 | heal_opts: Keyword.put(&1.heal_opts, :pass_budget_ms, 0)})
+    ExUnit.CaptureLog.capture_log(fn -> assert HealCoordinator.heal_now(coordinator).failed == [] end)
+    assert :sys.get_state(coordinator).heal_deferred == MapSet.new([segment_id])
+  end
+
   test "a heal command the control plane refuses is logged and recorded as :heal_commands_refused" do
     a = start_broker()
     d = start_broker()

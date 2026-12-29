@@ -44,6 +44,7 @@ defmodule Malachi.Broker do
   alias Malachi.Cluster.ReplicaIdentity
   alias Malachi.Cluster.ReplicaTracker
   alias Malachi.Cluster.Retention
+  alias Malachi.Cluster.ServingRole
   alias Malachi.I18n
   alias Malachi.Keyspace
   alias Malachi.Log.Expiry
@@ -2726,8 +2727,15 @@ defmodule Malachi.Broker do
     # surface it so the produce fails fast instead of silently placing a non-HA replica set.
     # Below the replica floor the segment is refused rather than placed on what the view holds: it stored
     # nothing, so the client sends it again, by when the view has usually caught up.
+    # The head of the set leads the segment, so it is a broker that serves (`Placement.place_led/5`).
     with {:ok, replica_set} <-
-           Placement.place(segment_id, broker.brokers, broker.replication_factor, place_opts(broker, range_id)),
+           Placement.place_led(
+             segment_id,
+             broker.brokers,
+             broker.replication_factor,
+             place_opts(broker, range_id),
+             &serving_broker?(broker, &1)
+           ),
          :ok <- check_replica_floor(broker, replica_set) do
       case register_segment(broker, range_id, segment_id, replica_set, start_offset, seq) do
         {:behind, broker, reason, segments} -> after_lost_race(broker, range_id, segments, reason, attempts - 1)
@@ -3037,6 +3045,10 @@ defmodule Malachi.Broker do
   # (`Malachi.Cluster.Policy.spread_key/2`, the rule healing applies too) using the current broker attributes, else none
   # (plain rendezvous ranking), plus the failure-domain guarantee when one is configured.
   defp place_opts(broker, range_id), do: broker |> topic_policy(range_id) |> Placement.segment_opts(broker)
+
+  # Whether `replica` takes clients, by the attributes membership gossips for it: a joiner that does not serve yet
+  # holds replicas, never a primary (`Malachi.Cluster.ServingRole`).
+  defp serving_broker?(broker, replica), do: ServingRole.serving?(Map.get(broker.broker_attributes, replica, %{}))
 
   # The storage policy `range_id`'s topic is bound to, or `nil`. Its `spread_by`, when the policy sets that
   # key (an explicit nil opts the topic out of spreading), overrides the broker's global `spread_by`.

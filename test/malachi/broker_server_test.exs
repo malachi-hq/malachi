@@ -84,6 +84,32 @@ defmodule Malachi.BrokerServerTest do
       {:ok, _root} = BrokerServer.create_topic(broker, "still-serving", 4)
     end
 
+    # The first produce after a start must not place on the configured set the broker starts with: a node in it may
+    # be a joiner the membership already says takes no replica yet.
+    test "reads the set and the attributes as it starts, before the first produce" do
+      directory = TmpDir.path("bs_refresh_at_start")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      repls = for n <- 1..2, do: start_supervised!({ReplicationServer, directory: Path.join(directory, "r#{n}")}, id: n)
+      [live, waiting] = repls
+
+      {:ok, broker} =
+        BrokerServer.start_link(directory,
+          brokers: repls,
+          replication_factor: 2,
+          live_brokers: fn -> [live] end,
+          broker_attributes: fn -> %{live => %{"rack" => "r1"}} end,
+          brokers_refresh_interval: 3_600_000
+        )
+
+      on_exit(fn -> stop_quietly(broker) end)
+      assert :sys.get_state(broker).broker.brokers == [live]
+      assert :sys.get_state(broker).broker.broker_attributes == %{live => %{"rack" => "r1"}}
+      {:ok, root} = BrokerServer.create_topic(broker, "events", 4)
+      {:ok, _placements} = BrokerServer.produce(broker, "events", [record("a", "k")])
+      assert [%{replica_set: [^live]}] = Metadata.segments_of_range(BrokerServer.metadata(broker), root)
+      refute waiting in hd(Metadata.segments_of_range(BrokerServer.metadata(broker), root)).replica_set
+    end
+
     test "takes the attributes membership answers with" do
       directory = TmpDir.path("bs_refresh_attrs")
       on_exit(fn -> File.rm_rf!(directory) end)
@@ -138,9 +164,10 @@ defmodule Malachi.BrokerServerTest do
 
     test "refuses the range's first segment while the view holds one broker, and opens it once the view is back",
          %{tmp_dir: directory} do
-      %{repls: [one | _] = repls, live: live} = cluster = three_with_view(directory, &Enum.take(&1, 1))
+      # The view is read as the broker starts, so that is where the crossing is reported.
+      {%{repls: [one | _] = repls, live: live} = cluster, log} =
+        with_log(fn -> three_with_view(directory, &Enum.take(&1, 1)) end)
 
-      log = capture_log(fn -> refresh(cluster) end)
       assert log =~ "fewer brokers than a new segment's floor of 2 replica(s)"
       assert log =~ inspect([one])
 

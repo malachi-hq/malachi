@@ -24,8 +24,8 @@ defmodule Malachi.Storage.DataDirGuardBootTest do
   alias Malachi.Cluster.RingTopology
   alias Malachi.Storage.DataDirGuard
   alias Malachi.Storage.Layout
+  alias Malachi.Test.BootedPeer
   alias Malachi.Test.Distribution
-  alias Malachi.Test.PollingHelper
   alias Malachi.Test.TmpDir
 
   setup_all do
@@ -44,34 +44,8 @@ defmodule Malachi.Storage.DataDirGuardBootTest do
 
   # The same node name and the same directories each time it is called, which is what a restart is: ra
   # keeps a node's state under its name.
-  defp boot_named(name, log_dir, ra_dir, overrides \\ [], before_boot \\ fn _node -> :ok end) do
-    {peer, node} = start_named_peer(name)
-    on_exit(fn -> Distribution.stop_peer(peer) end)
-
-    env =
-      Application.get_all_env(:malachi)
-      |> Keyword.merge(log_data_dir: log_dir, ra_data_dir: ra_dir)
-      |> Keyword.merge(overrides)
-
-    :ok = :erpc.call(node, Application, :put_all_env, [[malachi: env]])
-    :ok = before_boot.(node)
-
-    try do
-      {node, :erpc.call(node, Application, :ensure_all_started, [:malachi], 60_000)}
-    catch
-      :error, {:erpc, :noconnection} -> {node, :halted}
-    end
-  end
-
-  # A name a stopped peer held can stay registered in epmd for a moment after the node is gone, and a
-  # peer started under it then never comes up (`:peer.start_link/1` exits with a timeout rather than
-  # answering an error), so the name is waited free first.
-  defp start_named_peer(name) do
-    PollingHelper.wait_until!(fn -> :erl_epmd.port_please(Atom.to_charlist(name), ~c"127.0.0.1") == :noport end)
-    {:ok, peer, node} = :peer.start_link(%{name: name, host: ~c"127.0.0.1", longnames: true})
-    :ok = :erpc.call(node, :code, :add_paths, [:code.get_path()])
-    {peer, node}
-  end
+  defp boot_named(name, log_dir, ra_dir, overrides \\ [], before_boot \\ fn _node -> :ok end),
+    do: BootedPeer.boot(name, log_dir, ra_dir, overrides, before_boot)
 
   defp segment_dir(log_dir) do
     path = Layout.segment_directory(log_dir, {{"orders", 0}, 0})
@@ -228,12 +202,7 @@ defmodule Malachi.Storage.DataDirGuardBootTest do
     assert DataDirGuard.recorded_cluster(log_dir) == "guard_old"
   end
 
-  # A restart, not a crash: the application stops and ra closes its files.
-  defp stop_gracefully(node) do
-    true = Node.monitor(node, true)
-    :ok = :erpc.call(node, :init, :stop, [])
-    assert_receive {:nodedown, ^node}, 60_000
-  end
+  defp stop_gracefully(node), do: BootedPeer.stop_gracefully(node)
 
   test "a boot over an empty log directory starts" do
     log_dir = TmpDir.path("malachi_guard_boot_empty")

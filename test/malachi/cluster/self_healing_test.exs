@@ -720,8 +720,10 @@ defmodule Malachi.Cluster.SelfHealingTest do
 
       for pid <- pids do
         :erlang.trace(pid, false, [:receive])
+        # The answer comes once every trace message of `pid` is delivered, which under a loaded suite can take
+        # longer than assert_receive's default of 100 ms; it always comes, so the wait is only a bound.
         ref = :erlang.trace_delivered(pid)
-        assert_receive {:trace_delivered, ^pid, ^ref}
+        assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
       end
 
       {result, collect_calls([])}
@@ -1379,6 +1381,142 @@ defmodule Malachi.Cluster.SelfHealingTest do
       assert kept.applied == []
       assert {segment_id, {:no_spare_broker, [f]}} in kept.failed
       assert kept.below_min_domains == []
+    end
+  end
+
+  describe "pacing" do
+    # One sealed segment per spec `{replica_set, holders}`, in order, each written to `holders` only.
+    defp paced_segments(specs) do
+      {ids, metadata} =
+        specs
+        |> Enum.with_index(1)
+        |> Enum.map_reduce(Metadata.new(), fn {{replica_set, holders}, i}, metadata ->
+          {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, "paced-#{i}", 1})
+          segment_id = {root, 0}
+          {metadata, :ok} = Metadata.apply(metadata, {:register_segment, root, segment_id, replica_set, 0})
+          for holder <- holders, do: {:ok, 1} = ReplicationServer.follow(holder, segment_id, 0, records(["x", "y"]))
+          bytes = if holders == [], do: 0, else: ReplicationServer.stored_bytes(hd(holders), segment_id)
+          {metadata, :ok} = Metadata.apply(metadata, {:seal_segment, segment_id, 2, bytes, 0})
+          {segment_id, metadata}
+        end)
+
+      {metadata, ids}
+    end
+
+    defp healed_ids(result), do: Enum.map(result.applied, fn {:set_segment_replicas, id, _set} -> id end)
+    defp failed_ids(result), do: Enum.map(result.failed, &elem(&1, 0))
+
+    setup do
+      [a, b] = [start_broker(), start_broker()]
+      [x, y] = [dead_broker(), dead_broker()]
+      # one live copy, none, one: the one with none is the most at risk.
+      {metadata, [one, none, other]} = paced_segments([{[a, x], [a]}, {[x, y], []}, {[a, y], [a]}])
+      %{a: a, b: b, metadata: metadata, one: one, none: none, other: other}
+    end
+
+    test "takes the fewest live copies first, ties by id, and at most the cap", ctx do
+      result = SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, max_segments_per_pass: 2)
+
+      assert failed_ids(result) == [ctx.none]
+      assert healed_ids(result) == [ctx.one]
+
+      # The rest is the next pass's.
+      assert healed_ids(SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2)) == Enum.sort([ctx.one, ctx.other])
+    end
+
+    test "a segment that failed on the previous pass goes after every other", ctx do
+      opts = [max_segments_per_pass: 2, deferred: MapSet.new([ctx.none])]
+      result = SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, opts)
+
+      assert failed_ids(result) == []
+      assert healed_ids(result) == Enum.sort([ctx.one, ctx.other])
+    end
+
+    test "a spent budget starts no backfill and no integrity repair", ctx do
+      clock = :counters.new(1, [])
+
+      now_ms = fn ->
+        :counters.add(clock, 1, 10)
+        :counters.get(clock, 1)
+      end
+
+      empty = %{applied: [], below_min_domains: [], failed: [], repaired: [], unsettled: []}
+      assert SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, pass_budget_ms: 0, now_ms: now_ms) == empty
+
+      # A budget of 35 ms on a clock that moves 10 ms a read, read once for the deadline and once by the integrity
+      # pass that runs first: the first two segments start, the third does not.
+      result = SelfHealing.heal_sealed(ctx.metadata, [ctx.a, ctx.b], 2, pass_budget_ms: 35, now_ms: now_ms)
+      assert failed_ids(result) ++ healed_ids(result) == [ctx.none, ctx.one]
+    end
+
+    # Fresh brokers, as below. The segment with fewer live copies has the higher id, so taking them by id alone
+    # takes the other one.
+    test "under the cap, fewer live copies go first even against the id order", ctx do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      {metadata, [two_live, one_live]} = paced_segments([{[a, b, ctx.b], [a, b]}, {[a, dead_broker(), ctx.b], [a]}])
+
+      assert two_live < one_live
+      result = SelfHealing.heal_sealed(metadata, [a, b, c], 3, max_segments_per_pass: 1)
+      assert healed_ids(result) == [one_live]
+    end
+
+    test "the integrity repairs run first, within half the budget, and the backfills keep the rest" do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      # `whole` has its replica set live but c lost its copy; `short` is under-replicated.
+      {metadata, [whole, short]} = paced_segments([{[a, c], [a]}, {[a, dead_broker()], [a]}])
+      clock = :counters.new(1, [])
+
+      now_ms = fn ->
+        :counters.add(clock, 1, 10)
+        :counters.get(clock, 1)
+      end
+
+      # Read at 10, so the integrity pass may start a step until 55 and the backfills until 100. The integrity pass
+      # reads the clock four times (its start, a probe call per replica, its repair): the repair starts at 50.
+      result = SelfHealing.heal_sealed(metadata, [a, b, c], 2, pass_budget_ms: 90, now_ms: now_ms)
+      assert result.repaired == [{whole, c}]
+      assert short in healed_ids(result)
+    end
+
+    test "a probe that takes long stops at half the budget, so the backfills still run" do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      {metadata, [whole, short]} = paced_segments([{[a, c], [a]}, {[a, dead_broker()], [a]}])
+      clock = :counters.new(1, [])
+      now_ms = fn -> :counters.get(clock, 1) end
+      test_pid = self()
+
+      # Each probe call takes 50 ms of the pass.
+      slow_probe = fn replica, segment_ids ->
+        send(test_pid, {:probed, replica})
+        :counters.add(clock, 1, 50)
+        ReplicationServer.stored_bytes_of(replica, segment_ids)
+      end
+
+      result =
+        SelfHealing.heal_sealed(metadata, [a, b, c], 2,
+          pass_budget_ms: 80,
+          now_ms: now_ms,
+          stored_bytes_of: slow_probe
+        )
+
+      # One call, then the integrity pass's 40 ms are spent: the other replica is not asked and nothing is repaired
+      # on what was not measured, and the backfill of `short` starts inside the pass's 80.
+      assert_received {:probed, _replica}
+      refute_received {:probed, _replica}
+      refute {whole, c} in result.repaired
+      assert short in healed_ids(result)
+    end
+
+    # Fresh brokers: the setup's already hold the segment ids a new metadata gives its first topics.
+    test "a segment with a failed copy comes first and is not counted against the cap", ctx do
+      [a, b, c] = [start_broker(), start_broker(), start_broker()]
+      {metadata, [copied, short]} = paced_segments([{[a, c], [a, c]}, {[a, ctx.b], [a]}])
+
+      result =
+        SelfHealing.heal_sealed(metadata, [a, b, c], 2, max_segments_per_pass: 0, failed: MapSet.new([{copied, c}]))
+
+      assert healed_ids(result) == [copied]
+      refute short in healed_ids(result)
     end
   end
 end

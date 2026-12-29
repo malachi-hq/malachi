@@ -249,6 +249,13 @@ MALACHI_REPLICATION_MIN_HEAP_WORDS=256000
 # Active-segment roll size (bytes); unset keeps the 64MB default. Smaller segments seal (and become
 # independently replicable/repairable units) sooner, at the cost of more metadata churn.
 MALACHI_SEGMENT_MAX_BYTES=67108864
+
+# Heal pacing: the most under-replicated sealed segments one heal pass copies, the fewest live copies first,
+# and the milliseconds past which a pass starts no new copy or integrity repair (below the 5 s heal interval,
+# since the failover plan runs after the heal in the same pass). The rest is the next pass's. A value below
+# 1 takes the default. See "Growing a single node into a cluster".
+MALACHI_HEAL_MAX_SEGMENTS_PER_PASS=128
+MALACHI_HEAL_PASS_BUDGET_MS=4000
 ```
 
 ## Reading records back
@@ -965,12 +972,19 @@ same data, and refuses to start (exit status 78, one `REFUSING TO START` line) i
   control plane (only its own `ra` directory was lost), adopting is the normal way back: the sweep asks
   the owners and removes only what none of them lists. A node that joins for the first time has nothing
   on disk to refuse.
-- **A single node told it has peers.** The control plane was started on this node as a one-member
-  cluster (sharded or not), and `MALACHI_LOG_NODES` now lists other nodes. Growing a single node into a cluster in place is
-  not supported yet: this node would come back alone while the others formed a second cluster under the
-  same name. Remove the other nodes, or form the new cluster under another `MALACHI_LOG_CLUSTER` with
-  another `MALACHI_LOG_DATA_DIR` and another `MALACHI_RA_DATA_DIR`, and move the data with a client.
-  Pointing a new cluster name at the old log directory is the first case above, and refuses.
+- **A cluster told it is a single node.** The control plane on this node records other members, and
+  `MALACHI_LOG_NODES` now lists this node alone. Shrinking a cluster to one node in place is not
+  supported: this node would come back with groups that reach no quorum without the others. Put the
+  other nodes back into `MALACHI_LOG_NODES`; for a single node, form a new control plane under another
+  `MALACHI_LOG_CLUSTER`, another `MALACHI_LOG_DATA_DIR` and another `MALACHI_RA_DATA_DIR`, and move the
+  data with a client. Dropping one node from a list of several is not this case, and is not refused.
+- **Two control planes formed apart.** The control plane on this node records this node alone,
+  `MALACHI_LOG_NODES` lists peers, and a peer runs a control plane under the same names that does not
+  count this node: each was formed on its own, as a single node or as a cluster of its own. Growing one
+  over the other would delete one side's replicas, so both sides refuse, each naming the other. Wipe
+  `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR` on the nodes that should join the other's cluster,
+  and start them again. A peer that does not answer is not counted against this node, since the single
+  node of a growth must be able to start before its new peers do.
 - **A switch to sharding.** The control plane already ran unsharded on this node, and
   `MALACHI_LOG_VNODES` now asks for vnodes. Converting it in place is not supported: the sharded ring
   would outrank the environment from then on and the topics' current metadata would never be read again,
@@ -996,6 +1010,72 @@ same data, and refuses to start (exit status 78, one `REFUSING TO START` line) i
 `MALACHI_DATA_SHARDS` above 1 with no `MALACHI_LOG_CLUSTER` is a throughput measurement mode, not a
 deployment: each shard keeps its metadata in memory, nothing written survives a restart, and it runs no
 orphan sweep. The node logs a warning saying so at boot.
+
+### Growing a single node into a cluster
+
+A single node grows into a cluster in place: no migration, no new cluster name, no client moving the
+data. Every node runs this release or a later one before the growth starts.
+
+1. Start the new nodes with the full list in `MALACHI_LOG_NODES` (the single node and every new one) and
+   the same `MALACHI_LOG_CLUSTER`, over empty `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR`. They ask
+   every configured node whether it runs the control plane, find the single node does, and wait to be
+   added (`this node waits to be admitted into the control-plane store ...`, once per store). A waiting
+   node serves no client: no broker, no client listener, no dashboard, no console, so its health check
+   fails and a load balancer leaves it out. It does gossip and run its replication server, advertised as
+   neither serving nor taking replicas.
+2. Restart the single node with the same list. On its next reconcile pass, at once when a waiting node
+   asks for it and otherwise within 30 seconds, the leader of every control-plane store (the users, the
+   lockouts, the ACLs, the storage policies, the cluster flags, the ring, and the metadata, or the
+   rebalancing lease of a sharded control plane) adds each new node as a non-voting member, which raises
+   no quorum, and promotes it once it has caught up (`node ... admitted into the control-plane store
+   ...`). Once a new node holds a member of the ring and of the metadata (or the lease), the stores a
+   segment directory belongs to, it takes replicas (`This node is now advertised as target`): the other
+   brokers place new segments' followers on it and the heal starts copying the sealed segments to it,
+   before it serves. A new node starts serving once it is a voter in every store (`this node is a member
+   of every control-plane store and starts serving`, then `advertised as serving`). Until then it never
+   leads a new segment, the broker producers are sent to, and the cluster state clients route by leaves
+   it out.
+
+The order can be reversed: the single node restarted with the list first starts and serves at once,
+alone, and adds each new node when it comes up. A new node is admitted only if it is in the admitting
+node's own `MALACHI_LOG_NODES` and advertises the capability of every cluster flag switched on (an older
+release cannot be asked and is not admitted; the refusal is logged once per store, node and reason). A
+new node that finds the single node's stores under the same names never forms its own over them, and a
+new node that does not hear from some configured node does not form anything either: silence never
+forms, since the node that did not answer may be the one holding the control plane. The cost is that
+the first formation of a brand new cluster needs every configured node up.
+
+A restart in the middle is safe, on any node: the single node resumes as it always does, a new node not
+yet added waits again, and one added as a non-voter is reused rather than added a second time. A
+new node whose `ra` directory was lost after it was added is still counted by the stores: it is
+repaired by a member (demoted and added again under a new identity), never started empty as a voter.
+
+What to watch: the log lines above, `:ra.members/1` of each store on any node, and the replication
+factor coming back (the console's topics view marks a segment under-replicated until it has its copies).
+
+- **While two of three are voters.** Between the first new node's promotion and the second's, each store
+  has two voters: losing either of them stalls the control plane until it returns. Nothing is lost, and
+  writes resume once it is back. Start the new nodes together, and promptly.
+- **The replica floor.** Once three nodes are configured, a new segment needs two live brokers
+  (`Malachi.Broker.replica_floor/1`), so the single node alone stops opening segments until a new node
+  serves. Restart the single node last, or start the new nodes promptly after it.
+- **The replication factor.** A single node holds one copy of each segment. Once the new nodes serve,
+  new segments are placed on them at once, and the heal pass copies every sealed segment until it has
+  `MALACHI_LOG_REPLICATION_FACTOR` copies (three by default), the fewest live copies first, at most
+  `MALACHI_HEAL_MAX_SEGMENTS_PER_PASS` segments (default 128) and `MALACHI_HEAL_PASS_BUDGET_MS`
+  milliseconds (default 4000) per pass, a pass every 5 seconds. This is not a rebalance: no segment
+  moves off the single node. The grow drill (`scripts/docker-grow-chaos.sh`) records how long the copies
+  took on its data.
+- **A replication factor of 1.** A single node run with `MALACHI_LOG_REPLICATION_FACTOR=1` for group
+  commit keeps one copy of each segment after the growth too, and the boot warns about it. To get
+  replicas, set `MALACHI_LOG_REPLICATION_FACTOR=3` on every node in a rolling restart, and either
+  `MALACHI_GROUP_COMMIT=false` or `MALACHI_REPLICATION_GROUP_COMMIT=true` (group commit at the broker
+  level applies only with a factor of 1).
+- **A sharded single node.** The static stores, the rebalancing lease among them, grow as above. Each
+  vnode's own replicas grow through the rebalance, manual by default, or on its own with
+  `MALACHI_AUTO_REBALANCE=true` (see [Rebalancing](clustering-and-resharding.md#rebalancing)).
+- **Shrinking back** to one node is not supported, and refuses at boot (see "A cluster told it is a
+  single node" above).
 
 ### When a topic's policy cannot be read
 
