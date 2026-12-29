@@ -75,10 +75,10 @@ defmodule StartIssueWorkSkillTest do
     end
   end
 
-  test "the worktree port range names all six ports the script reserves, through +5" do
+  test "the worktree port range names all five ports the script reserves, through +4" do
     skill = File.read!(@skill)
-    assert skill =~ "`20000 + 10N + 5`"
-    assert skill =~ "`MALACHI_CONSOLE_PORT`"
+    assert skill =~ "`20000 + 10N + 4`"
+    assert skill =~ "`PROMETHEUS_PORT`"
   end
 
   test "states that the board has no Priority field, so the P0 rule is not applied silently", %{skill: skill} do

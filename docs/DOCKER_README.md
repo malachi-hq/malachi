@@ -11,7 +11,7 @@
 
 - 🚀 **Append-only log on disk** - CRC-checked segments, sharded into ranges the broker restripes online
 - 🔐 **TLS/SSL Support** - Secure connections with certificate-based auth
-- 📊 **Real-time Dashboard** - Built-in web UI with live metrics
+- 📊 **Web Console** - Topics, ranges, segments, consumers, records and signals in the browser
 - 🔄 **Consumer groups and streaming** - Server-committed positions, plus server-push with credit-based flow control
 - 🌐 **Multi-language Support** - i18n support (en_US, pt_BR)
 - 🐳 **Production Ready** - Alpine-based image for minimal attack surface
@@ -53,7 +53,7 @@ your machine cannot resolve.
 
 **Note**: The image automatically detects your platform (AMD64 or ARM64) and uses the appropriate build.
 
-### Access the dashboard
+### Open the web console
 
 Open [http://localhost:4041](http://localhost:4041) in your browser.
 
@@ -89,10 +89,10 @@ Open [http://localhost:4041](http://localhost:4041) in your browser.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MALACHI_TCP_PORT` | `4040` | TCP server port for clients |
-| `MALACHI_DASHBOARD_PORT` | `4041` | HTTP dashboard port |
+| `MALACHI_DASHBOARD_PORT` | `4041` | HTTP port: web console, health and metrics |
 | `MALACHI_LOCALE` | `en_US` | Language (`en_US`, `pt_BR`) |
-| `MALACHI_ENABLE_TLS` | `false` | Enable TLS encryption on the broker port. It says nothing about the dashboard, which has no TLS path. |
-| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the dashboard session cookie `Secure`. Set it only behind a TLS-terminating proxy; see the ports note below. |
+| `MALACHI_ENABLE_TLS` | `false` | Enable TLS encryption on the broker port. It says nothing about the HTTP port, which has no TLS path. |
+| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the session cookie `Secure`. Set it only behind a TLS-terminating proxy; see the ports note below. |
 | `MALACHI_ADMIN_PASS` | *(generated)* | Admin password; if unset, a random one is generated and logged on first boot. Without a persistent ra volume, this happens again on every restart. See Users and credentials. |
 | `MALACHI_LOG_DATA_DIR` | *(tmp)* | Directory for the durable log segments. Must be an absolute path on a volume; see Data Persistence. |
 | `MALACHI_RA_DATA_DIR` | *(tmp)* | Directory for the ra log (users, ACLs, lockouts). Must be an absolute path on a volume; see Data Persistence. |
@@ -149,18 +149,18 @@ certificates.
 
 The two ports are bound differently on purpose, and the asymmetry is the important part. TLS covers
 the broker on 4040, which is why that one is published: encrypting it is what the certificates are
-for. It does not cover the dashboard. `Malachi.Dashboard` listens with `:gen_tcp.listen` and has no
+for. It does not cover the HTTP port, which has no
 TLS path at all, so 4041 serves plain HTTP whatever the certificates say, and it is the port carrying
 the login form and the session cookie. Publishing it on every interface would hand those out in
-cleartext next to a broker you had just taken the trouble to encrypt. Reach a remote dashboard
+cleartext next to a broker you had just taken the trouble to encrypt. Reach a remote console
 through a reverse proxy that terminates TLS in front of it, not by widening this binding.
 
 When you do put a proxy in front, set `MALACHI_DASHBOARD_SECURE_COOKIE=true`. That is the one thing
 the server cannot work out for itself: it only ever sees a plain-HTTP connection from the proxy, so
 whether the browser reached it over HTTPS is a fact about your deployment. Leave it off for a
-dashboard reached directly, because a browser refuses to store a `Secure` cookie served over plain
+console reached directly, because a browser refuses to store a `Secure` cookie served over plain
 HTTP: the login page's CSRF cookie is dropped with the session one, and every login is refused with
-"This login page expired", however often the page is reloaded. The boot log states which of the two
+"This login did not come from the console's login page", however often the page is reloaded. The boot log states which of the two
 is in effect, and a proxy that forwards `X-Forwarded-Proto: http` gets a warning on each such login. Note that this used to follow `MALACHI_ENABLE_TLS`, which describes the broker port
 and made every production build mark the cookie `Secure` over plain HTTP; if you run behind a proxy
 and login worked before without setting anything, that is the setting you now need.
@@ -181,7 +181,7 @@ services:
     container_name: malachi
     ports:
       - "4040:4040"  # TCP server
-      - "4041:4041"  # Dashboard
+      - "4041:4041"  # Web console, health, metrics
     environment:
       - MALACHI_LOCALE=en_US
       - MALACHI_LOG_DATA_DIR=/app/data/log
@@ -214,7 +214,7 @@ A broker plus **Jaeger** and **Prometheus**, so the thing you just started is on
 | What | Where |
 |------|-------|
 | Broker (binary protocol) | `localhost:4040` |
-| Dashboard | http://localhost:4041 |
+| Web console | http://localhost:4041 |
 | Traces | http://localhost:16686 |
 | Metrics | http://localhost:9090 |
 
@@ -338,7 +338,7 @@ Set `MALACHI_DISABLE_DEFAULT_USERS=true` to seed no users and manage them entire
 
 ## Health Check
 
-The dashboard exposes two public probe endpoints (no authentication, so a probe never sends credentials):
+Port 4041 has two public probe endpoints (no authentication, so a probe never sends credentials):
 
 - `/health` - liveness: returns `200 {"status":"ok"}` once the HTTP server is up.
 - `/ready` - readiness: returns `200 {"status":"ready"}` when the log broker is running, else `503`.
@@ -380,7 +380,7 @@ make docker-validate
 Checks:
 - ✅ Runtime dependencies (argon2 NIF, crypto NIF loading libcrypto)
 - ✅ ERL_FLAGS configuration with JIT
-- ✅ Service availability (TCP + Dashboard)
+- ✅ Service availability (TCP + HTTP)
 - ✅ Performance benchmarks with throughput metrics
 - ✅ Memory usage validation
 

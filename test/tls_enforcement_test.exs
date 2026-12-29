@@ -5,7 +5,7 @@ defmodule Malachi.TLSEnforcementTest do
   # different seed order (a flaky, order-dependent failure).
   use ExUnit.Case, async: false
 
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
 
   # Every :malachi TLS/HSTS key these tests read or write; snapshotted and restored around each test.
   @tls_keys [:enable_tls, :require_tls, :hsts_enabled, :hsts_include_subdomains]

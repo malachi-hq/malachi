@@ -129,10 +129,6 @@ defmodule Malachi.I18n do
       "pt_BR" => "✅ Sistema de métricas iniciado",
       "en_US" => "✅ Metrics system started"
     },
-    dashboard_started: %{
-      "pt_BR" => "🌐 Malachi Dashboard rodando em http://localhost:%{port}",
-      "en_US" => "🌐 Malachi Dashboard running at http://localhost:%{port}"
-    },
     console_started: %{
       "pt_BR" => "Console do Malachi servindo em http://localhost:%{port}",
       "en_US" => "Malachi console serving at http://localhost:%{port}"
@@ -151,38 +147,38 @@ defmodule Malachi.I18n do
     },
     console_listen_failed: %{
       "pt_BR" =>
-        "Console não abriu a porta %{port} (%{reason}). O broker segue sem console; libere a porta ou " <>
-          "defina MALACHI_CONSOLE_PORT e reinicie",
+        "O endpoint HTTP não abriu a porta %{port} (%{reason}). Sem ele o nó não tem /health, /ready nem " <>
+          "/metrics, então o boot para aqui; libere a porta ou defina MALACHI_DASHBOARD_PORT e reinicie",
       "en_US" =>
-        "Console could not listen on port %{port} (%{reason}). The broker carries on without a console; " <>
-          "free the port or set MALACHI_CONSOLE_PORT and restart"
+        "The HTTP endpoint could not listen on port %{port} (%{reason}). Without it the node has no /health, " <>
+          "/ready or /metrics, so the boot stops here; free the port or set MALACHI_DASHBOARD_PORT and restart"
     },
     dashboard_cookie_plain: %{
       "pt_BR" =>
-        "Cookie de sessão do dashboard sem Secure. O listener serve HTTP puro; defina " <>
+        "Cookie de sessão do console sem Secure. O listener serve HTTP puro; defina " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true se um proxy terminar TLS na frente dele",
       "en_US" =>
-        "Dashboard session cookie is not marked Secure. This listener serves plain HTTP; set " <>
+        "Console session cookie is not marked Secure. This listener serves plain HTTP; set " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true when a TLS-terminating proxy sits in front of it"
     },
     dashboard_cookie_secure: %{
       "pt_BR" =>
-        "Cookie de sessão do dashboard marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
+        "Cookie de sessão do console marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>
           "frente: alcançado direto por HTTP, o navegador descarta os cookies e todo login é recusado como " <>
           "se a página tivesse expirado",
       "en_US" =>
-        "Dashboard session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
+        "Console session cookie is marked Secure. That assumes a TLS-terminating proxy in front: " <>
           "reached directly over HTTP, the browser drops the cookies and every login is refused as if the " <>
           "page had expired"
     },
     dashboard_cookie_secure_over_plain: %{
       "pt_BR" =>
         "Cookie Secure emitido, mas a requisição chegou com X-Forwarded-Proto: %{proto}. Se o navegador " <>
-          "alcança o dashboard por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
+          "alcança o console por HTTP puro, ele descarta os cookies e todo login é recusado como se a " <>
           "página tivesse expirado",
       "en_US" =>
         "Issued a Secure cookie, but the request arrived with X-Forwarded-Proto: %{proto}. If the browser " <>
-          "reaches the dashboard over plain HTTP it drops the cookies and every login is refused as if the " <>
+          "reaches the console over plain HTTP it drops the cookies and every login is refused as if the " <>
           "page had expired"
     },
     dashboard_cookie_plain_over_https: %{
@@ -195,11 +191,11 @@ defmodule Malachi.I18n do
     },
     dashboard_csp_weak_override: %{
       "pt_BR" =>
-        "MALACHI_DASHBOARD_CSP permite código inline ou eval (%{csp}). Isso reabre o dashboard a script " <>
+        "MALACHI_DASHBOARD_CSP permite código inline ou eval (%{csp}). Isso abre o console a script " <>
           "injetado; remova 'unsafe-inline', 'unsafe-eval' e 'unsafe-hashes' ou deixe a variável sem valor " <>
           "para usar a política padrão",
       "en_US" =>
-        "MALACHI_DASHBOARD_CSP allows inline code or eval (%{csp}). That reopens the dashboard to injected " <>
+        "MALACHI_DASHBOARD_CSP allows inline code or eval (%{csp}). That opens the console to injected " <>
           "script; drop 'unsafe-inline', 'unsafe-eval' and 'unsafe-hashes', or leave the variable unset for the " <>
           "default policy"
     },
@@ -1748,7 +1744,7 @@ defmodule Malachi.I18n do
   # words of the payloads), translated for the console, the terminal UI and the desktop build. The server
   # never translates these itself, since its locale is the node's and not the operator's; a client resolves
   # the key with `ui_t/3` or from the exported catalog. The values interpolate the problem's members.
-  @ui_translations %{
+  @api_texts %{
     "errors.auth.unauthenticated" => %{
       "pt_BR" => "Entre para continuar.",
       "en_US" => "Sign in to continue."
@@ -1786,8 +1782,8 @@ defmodule Malachi.I18n do
       "en_US" => "Your account could not be read right now. Try again shortly."
     },
     "errors.auth.csrf_rejected" => %{
-      "pt_BR" => "Este login não veio da página de login do painel. Recarregue a página e entre de novo.",
-      "en_US" => "This login did not come from the dashboard's login page. Reload the page and sign in again."
+      "pt_BR" => "Este login não veio da página de login do console. Recarregue a página e entre de novo.",
+      "en_US" => "This login did not come from the console's login page. Reload the page and sign in again."
     },
     "errors.http.unsupported_media_type" => %{
       "pt_BR" => "Este endereço só aceita um corpo application/json.",
@@ -1812,6 +1808,10 @@ defmodule Malachi.I18n do
     "errors.http.rate_limited" => %{
       "pt_BR" => "Requisições demais. Tente de novo em %{retry_after_ms} ms.",
       "en_US" => "Too many requests. Try again in %{retry_after_ms} ms."
+    },
+    "errors.streams.limit_reached" => %{
+      "pt_BR" => "Já há %{limit} streams abertos, o máximo permitido. Feche outra aba do console e tente de novo.",
+      "en_US" => "%{limit} streams are open already, the most allowed. Close another console tab and try again."
     },
     "errors.users.exists" => %{
       "pt_BR" => "Esse usuário já existe.",
@@ -2085,8 +2085,11 @@ defmodule Malachi.I18n do
     }
   }
 
+  # With what the console's own screens say.
+  @ui_translations Map.merge(Malachi.I18n.Console.texts(), @api_texts)
+
   @doc """
-  Every key of the interface catalog: the keys an `/api/v1` response can carry.
+  Every key of the interface catalog: the keys an `/api/v1` response can carry, and the console's own texts.
   """
   @spec ui_keys() :: [String.t()]
   def ui_keys, do: Map.keys(@ui_translations)

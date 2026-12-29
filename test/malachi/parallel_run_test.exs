@@ -5,10 +5,10 @@ defmodule Malachi.ParallelRunTest do
   #
   # Linux only, like every reproduction in this project. There, the kernel lets two sockets of one user
   # that both set `reuseport` share a port, so the second run's broker listener used to bind 4040 beside
-  # this one and split its connections silently; the dashboard, without `reuseport`, is what failed.
+  # this one and split its connections silently; the HTTP listener, without `reuseport`, is what failed.
   use ExUnit.Case, async: false
 
-  alias Malachi.Dashboard
+  alias Malachi.Console.Endpoint
   alias Malachi.TCPAcceptorPool
 
   @moduletag :linux
@@ -22,7 +22,7 @@ defmodule Malachi.ParallelRunTest do
     parent = [
       {"MIX_ENV", "test"},
       {"MALACHI_PARENT_TCP_PORT", Integer.to_string(TCPAcceptorPool.port())},
-      {"MALACHI_PARENT_DASHBOARD_PORT", Integer.to_string(Dashboard.port())}
+      {"MALACHI_PARENT_DASHBOARD_PORT", Integer.to_string(Endpoint.port())}
     ]
 
     System.cmd(mix, ["test", "--only", "parallel_probe", @probe],
@@ -42,7 +42,7 @@ defmodule Malachi.ParallelRunTest do
     # What `worktree.env` exports for the dev node: pointed at this run's ports, which are taken.
     env = [
       {"MALACHI_TCP_PORT", Integer.to_string(TCPAcceptorPool.port())},
-      {"MALACHI_DASHBOARD_PORT", Integer.to_string(Dashboard.port())}
+      {"MALACHI_DASHBOARD_PORT", Integer.to_string(Endpoint.port())}
     ]
 
     {output, status} = second_run(env)

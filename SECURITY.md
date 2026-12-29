@@ -59,7 +59,7 @@ export MALACHI_CONSUMER_PASS="$(openssl rand -base64 32)"
 export MALACHI_TLS_CERTFILE=/path/to/cert.pem
 export MALACHI_TLS_KEYFILE=/path/to/key.pem
 
-# Dashboard: authentication is on by default. It reuses the system users above; what each
+# HTTP and the web console: authentication is on by default. It reuses the system users above; what each
 # may see and change is its console role (viewer, editor, admin), and the wire permissions
 # produce and consume grant none. See docs/guides/authentication.md#console-roles. Keep it
 # enabled in production.
@@ -71,7 +71,7 @@ export MALACHI_SESSION_IP_BINDING=true
 export MALACHI_AUDIT_LOG_OUTPUT=both
 export MALACHI_HSTS_ENABLED=true
 
-# OPTIONAL: also pin each dashboard session to the User-Agent seen at login. Off by default: a UA is
+# OPTIONAL: also pin each session to the User-Agent seen at login. Off by default: a UA is
 # spoofable and changes on browser updates, so it is a weaker signal than the IP and can invalidate
 # legitimate sessions. Enable only where clients have a stable User-Agent. Note it only protects sessions
 # whose login carried a non-empty User-Agent (browsers always send one); a session created without the
@@ -86,7 +86,7 @@ export MALACHI_GC_THRESHOLD_MB=500
 
 ### Network Security
 
-- **Firewall:** Restrict access to ports 4040 (message), 4041 (dashboard)
+- **Firewall:** Restrict access to ports 4040 (message), 4041 (HTTP: the web console, its API and metrics)
 - **TLS:** Always use TLS in production
 - **VPC:** Deploy within private network when possible
 - **Reverse Proxy:** Use nginx/HAProxy for additional protection

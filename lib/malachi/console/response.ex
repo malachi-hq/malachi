@@ -22,7 +22,8 @@ defmodule Malachi.Console.Response do
 
   @doc """
   Sends the problem `Malachi.HTTP.Problem.from_error/1` classifies `error` as, with `members` added to its
-  extension members.
+  extension members. A refusal that left the request's body unread, or read in part, closes the connection:
+  what is still on it would be taken for the next request.
   """
   @spec problem(Plug.Conn.t(), term(), map()) :: Plug.Conn.t()
   def problem(conn, error, members \\ %{}) do
@@ -32,7 +33,13 @@ defmodule Malachi.Console.Response do
     headers
     |> Enum.reduce(conn, fn {name, value}, acc -> put_resp_header(acc, String.downcase(name), value) end)
     |> put_resp_header("cache-control", "no-store")
+    |> close_after(error)
     |> send_resp(status, body)
     |> halt()
   end
+
+  defp close_after(conn, error) when error in [:payload_too_large, :request_timeout, :length_required],
+    do: put_resp_header(conn, "connection", "close")
+
+  defp close_after(conn, _error), do: conn
 end

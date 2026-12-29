@@ -73,7 +73,7 @@ defmodule Malachi.Auth.RemovedUsersTest do
   test "a removal through the dashboard is recorded under who asked", ctx do
     admin = "dashboard_#{ctx.username}"
     token = AccessHelper.account!(admin, [], :admin)
-    assert %{status: 200} = AccessHelper.call(:dashboard, "DELETE", "/users/#{ctx.username}", token)
+    assert %{status: 200} = AccessHelper.call("DELETE", "/users/#{ctx.username}", token, body: %{})
     _ = :sys.get_state(AuditLog)
 
     assert [%{metadata: %{target: target}}] =

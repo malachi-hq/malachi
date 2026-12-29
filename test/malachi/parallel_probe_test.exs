@@ -4,6 +4,8 @@ defmodule Malachi.ParallelProbeTest do
   # starting the application; the assertions say it did so on its own ports.
   use ExUnit.Case, async: false
 
+  alias Malachi.Console.Endpoint
+
   @moduletag :parallel_probe
 
   test "this run bound its own listener ports" do
@@ -11,7 +13,7 @@ defmodule Malachi.ParallelProbeTest do
     assert Application.get_env(:malachi, :dashboard_port) == 0
 
     tcp = Malachi.TCPAcceptorPool.port()
-    dashboard = Malachi.Dashboard.port()
+    dashboard = Endpoint.port()
     assert tcp > 0 and dashboard > 0
 
     refute tcp == String.to_integer(System.fetch_env!("MALACHI_PARENT_TCP_PORT"))

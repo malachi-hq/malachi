@@ -32,7 +32,6 @@
 #   BATCH_FORMAT=0 (1 switches the batch_format cluster flag on over the console API at every boot, and fails the point
 #     unless the node acts on it. The node must be able to audit the change: MALACHI_AUDIT_LOG_FILE has to be writable)
 #   SERVER_SEGMENT_FORMAT  the server's MALACHI_SEGMENT_FORMAT, for a SERVER_ROOT from before that flag
-#   MALACHI_CONSOLE_PORT=4042
 # Exit: 0 with a headline peak, 1 without one ($OUT is still written) or on a failed step, 2 on invalid
 # knobs.
 #
@@ -230,7 +229,6 @@ wait_for_marker() { # wait_for_marker <marker> <gen_pid>
 source "$ROOT/scripts/metrics_scrape_lib.sh"
 CURL="${CURL:-curl}"
 DASHBOARD_URL="http://127.0.0.1:${MALACHI_DASHBOARD_PORT:-4041}"
-CONSOLE_URL="http://127.0.0.1:${MALACHI_CONSOLE_PORT:-4042}"
 # The curl transport: dashboard_request, ms_http_post and ms_http_get, with the password and the token
 # on curl's stdin rather than its argv (#180).
 # shellcheck source=scripts/lib/dashboard_curl.sh
@@ -292,7 +290,7 @@ trap kill_server EXIT
 # first segment the generator opens is already in batches; anything else is a point measured in the wrong format.
 enable_batch_format() { # enable_batch_format <token>
   local answer
-  answer="$(ms_http_post_as "$CONSOLE_URL/api/v1/flags/batch_format/enable" \
+  answer="$(ms_http_post_as "$DASHBOARD_URL/api/v1/flags/batch_format/enable" \
     '{"accept_floor":"0.30.0","expected":{"state":"off"}}' "$1")" &&
     jq -e '.result.state == "on" and .result.adoption == "adopted"' > /dev/null 2>&1 <<< "$answer" && return 0
   echo "the batch_format flag is not on: $answer" >&2

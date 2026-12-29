@@ -283,6 +283,25 @@ defmodule Malachi.RecordScan.SearchTest do
     assert [{:DOWN, _ref, :process, _pid, :normal}] = left
   end
 
+  test "a node that stops ends its searches with where to go on from, and its connection still hears of it", ctx do
+    topic = topic_with(1)
+    test = self()
+
+    script = fn 0, _position ->
+      send(test, {:holding, self()})
+      []
+    end
+
+    task = Task.async(fn -> run(ctx, topic, [{"seek", "earliest"}], script) end)
+    assert_receive {:holding, reader}, 5_000
+    send(:sys.get_state(reader).owner, {:EXIT, test, :shutdown})
+
+    assert {{:ended, {:messages, left}}, events} = Task.await(task, 1_000)
+    assert %{"next" => next} = ended_with(events, "done", "node_unavailable")
+    assert is_binary(next)
+    assert left == [{:EXIT, test, :shutdown}]
+  end
+
   test "page errors: a copy that did not answer is node_unavailable, other failures an error", ctx do
     for {reply, type, reason} <- [
           {{:error, :timeout}, "done", "node_unavailable"},

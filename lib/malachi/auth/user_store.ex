@@ -112,11 +112,18 @@ defmodule Malachi.Auth.UserStore do
   @doc "Lists all users (no hashes) as `%{username, permissions, role}` maps."
   @spec list_users() :: [map()]
   def list_users do
-    case UserServer.list_users(server_id()) do
+    case fetch_users() do
       {:ok, users} -> users
       {:error, _reason} -> []
     end
   end
+
+  @doc """
+  `list_users/0` for a caller that must not show an empty list nobody read: an unreachable replica is
+  `{:error, reason}`.
+  """
+  @spec fetch_users() :: {:ok, [map()]} | {:error, term()}
+  def fetch_users, do: UserServer.list_users(server_id())
 
   @doc "Exports all users (no hashes) as JSON-serializable maps. Returns `{:ok, list}`."
   @spec export_users() :: {:ok, [map()]} | {:error, atom()}

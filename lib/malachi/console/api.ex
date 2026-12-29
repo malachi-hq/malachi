@@ -125,7 +125,8 @@ defmodule Malachi.Console.Api do
 
   The topics by name with their state, keyspace, policy, ranges and segments (active of total), bytes and
   the consumer groups that committed a position (section 6.3), and how many segments each storage format has
-  (`segment_formats`), at the `viewer` role, read from this node's sampled metadata (`Malachi.Console.Samples.metadata/0`): `sampled_at` says
+  (`segment_formats`) and how many span too few failure domains (`domain_violations`, `null` where no such policy is
+  set or nobody could count), at the `viewer` role, read from this node's sampled metadata (`Malachi.Console.Samples.metadata/0`): `sampled_at` says
   when it was taken and `stale` whether a newer read failed. Metadata that could not be read at all is a
   503, never an empty list.
 
@@ -167,6 +168,32 @@ defmodule Malachi.Console.Api do
   `errors.groups.not_found` problem when every node and coordinator answered, and a 503
   (`errors.http.unavailable`, naming what did not answer) when one did not, since the group may be held
   there. The listing is then a lower bound (`gte`, `complete: false`).
+
+  ## `GET /api/v1/policies` and `GET /api/v1/topics/:topic/policy`
+
+  The storage policies by name, each with the fields it sets, and the policy one topic is under with every field in
+  effect and where it comes from (`Malachi.Console.PoliciesView`), at the `viewer` role.
+
+  ## `GET /api/v1/signals`
+
+  What needs attention (section 6.9), at the `viewer` role: every check, always listed, `firing`, `ok` or
+  `not_measured`. `Malachi.Console.Signals` classifies what each alive node reported about itself, read at most once
+  in 15 seconds per node. `window_seconds` is the shortest history a counter was judged over.
+
+      {
+        "signals": [{
+          "key": "copy_damaged", "severity": "error", "state": "firing", "count": 1,
+          "resources": [{"node": "malachi@10.0.0.2", "topic": "orders", "range": 0, "segment": 7}],
+          "actions": ["open_segments", "check_disk"]
+        }],
+        "window_seconds": 300, "unanswered_nodes": [], "unsupported_nodes": []
+      }
+
+  ## `GET /api/v1/users`
+
+  The accounts by name (section 6.10), at the `admin` role: wire permissions, console role as stored and in effect,
+  when each was created, and every ACL grant it holds, from this node's replicas, sampled. A store that could not be
+  read is a 503, never an account without grants.
 
   ## `GET /api/v1/sessions`
 
@@ -251,6 +278,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Cluster.Retention
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
+  alias Malachi.Console.Admission
   alias Malachi.Console.BlockedListing
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
@@ -258,16 +286,21 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.GroupsView
   alias Malachi.Console.Mutation
   alias Malachi.Console.Page
+  alias Malachi.Console.PoliciesView
   alias Malachi.Console.Reads
   alias Malachi.Console.Records
   alias Malachi.Console.Response
   alias Malachi.Console.Samples
+  alias Malachi.Console.Signals
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.Lag
   alias Malachi.Flags
   alias Malachi.IPAddress
   alias Malachi.Metadata
+
+  # How many groups of a topic one read works out: two pages of the Consumers screen.
+  @groups_measured_together 50
 
   # How long each node waits for its connections to describe their streams; the fan-out's own bound is
   # looser, so a node whose connections are slow still answers, with them counted.
@@ -281,12 +314,13 @@ defmodule Malachi.Console.Api do
   @doc "Answers an `/api/v1` request."
   @spec call(Plug.Conn.t()) :: Plug.Conn.t()
   def call(%Plug.Conn{path_info: ["api", "v1" | path]} = conn) do
-    case Enum.filter(routes(), fn {_method, pattern} -> matches?(pattern, path) end) do
+    case Enum.filter(routes(), fn {_method, pattern} -> Access.matches?(pattern, path) end) do
       [] ->
         problem(conn, :not_found)
 
       matching ->
-        methods = matching |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+        methods =
+          matching |> Enum.flat_map(fn {method, pattern} -> answered_methods(method, pattern) end) |> Enum.uniq()
 
         if conn.method in methods,
           do: authorized(conn, path),
@@ -304,48 +338,23 @@ defmodule Malachi.Console.Api do
     for {method, ["api", "v1" | pattern], _level} <- Access.routes(), do: {method, pattern}
   end
 
-  defp matches?(pattern, path) when length(pattern) != length(path), do: false
-
-  defp matches?(pattern, path) do
-    pattern
-    |> Enum.zip(path)
-    |> Enum.all?(fn
-      {:param, segment} -> segment != ""
-      {literal, segment} -> literal == segment
-    end)
-  end
+  # A `HEAD` is the `GET` without its body, except where the body is what the request costs: the event stream,
+  # which would never end, and the reads of records.
+  defp answered_methods("GET", ["stream"]), do: ["GET"]
+  defp answered_methods("GET", pattern), do: if("records" in pattern, do: ["GET"], else: ["GET", "HEAD"])
+  defp answered_methods(method, _pattern), do: [method]
 
   defp authorized(conn, path) do
-    token = Access.token(header(conn, "authorization"), header(conn, "cookie"))
+    case Admission.admit(conn) do
+      {:ok, subject, conn} -> admitted(conn, path, subject)
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
 
-    request = %{
-      ip: IPAddress.format(conn.remote_ip),
-      user_agent: header(conn, "user-agent") || "",
-      method: conn.method,
-      path: conn.request_path
-    }
-
-    case Access.admit(token, Access.required_role(conn.method, conn.request_path), request) do
-      {:ok, subject} ->
-        case Access.mutation(conn.method, conn.request_path) do
-          nil ->
-            conn
-            |> put_private(:malachi_console_origin, %{token: token, ip: request.ip, user_agent: request.user_agent})
-            |> fetch_query_params()
-            |> serve(path, subject)
-
-          {module, raw_params, mode} ->
-            mutate(conn, module, raw_params, subject, mode)
-        end
-
-      {:error, :api_rate_limit_exceeded, retry_after_ms, _digest, _username} ->
-        problem(conn, {:rate_limited, retry_after_ms})
-
-      {:error, :rate_limit_exceeded, retry_after_ms} ->
-        problem(conn, {:rate_limited, retry_after_ms})
-
-      {:error, reason} ->
-        problem(conn, reason)
+  defp admitted(conn, path, subject) do
+    case Access.mutation(conn.method, conn.request_path) do
+      nil -> conn |> fetch_query_params() |> serve(path, subject)
+      {module, raw_params, mode} -> mutate(conn, module, raw_params, subject, mode)
     end
   end
 
@@ -358,14 +367,14 @@ defmodule Malachi.Console.Api do
   end
 
   defp decode_param(raw, {:ok, acc}) do
-    case decode_segment(raw) do
+    case Admission.decode_segment(raw) do
       {:ok, param} -> {:cont, {:ok, [param | acc]}}
       :error -> {:halt, :error}
     end
   end
 
   defp serve(conn, ["records"], subject) do
-    case Records.search(conn, subject, conn.private.malachi_console_origin) do
+    case Records.search(conn, subject, Admission.origin(conn)) do
       %Plug.Conn{} = conn -> conn
       {:error, reason} -> problem(conn, reason)
     end
@@ -439,19 +448,25 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["topics"], _subject) do
-    with_metadata(conn, topics_listing(), fn metadata ->
-      {:ok, {TopicsView.topics(metadata), "topics", &TopicsView.render_topic/1, %{}}}
+    with_sample(conn, topics_listing(), Samples.topics(), [], fn topics ->
+      violations = domain_violations()
+
+      render = fn topic ->
+        Map.put(TopicsView.render_topic(topic), "domain_violations", violations && Map.get(violations, topic.name, 0))
+      end
+
+      {:ok, {topics, "topics", render, %{}}}
     end)
   end
 
   defp serve(conn, ["topics", topic, "ranges"], _subject) do
-    with_topic(conn, topic, integer_listing("ranges", & &1.seq), fn metadata, name ->
+    with_topic(conn, topic, integer_listing("ranges", & &1.seq), &structure/1, fn metadata, name ->
       {:ok, {TopicsView.ranges(metadata, name), "ranges", &TopicsView.render_range/1, %{"topic" => name}}}
     end)
   end
 
   defp serve(conn, ["topics", topic, "segments"], _subject) do
-    with_topic(conn, topic, segments_listing(), fn metadata, name ->
+    with_topic(conn, topic, segments_listing(), &Samples.topic_segments/1, fn metadata, name ->
       # one list of nodes for both the copies asked and the replica count
       fanout = Fanout.call(:copy_health, [], fanout_opts())
       alive = if fanout.membership_unavailable, do: :unknown, else: fanout.asked
@@ -464,7 +479,7 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["groups"], _subject) do
-    with_metadata(conn, groups_listing(), fn metadata ->
+    with_sample(conn, groups_listing(), Samples.structure(), %Malachi.Metadata{}, fn metadata ->
       fanout = Fanout.call(:groups, [], fanout_opts())
       groups = GroupsView.groups(%{fanout: fanout, metadata: metadata})
 
@@ -491,16 +506,14 @@ defmodule Malachi.Console.Api do
   end
 
   defp serve(conn, ["groups", raw_group], _subject) do
-    with {:ok, group} <- decode_segment(raw_group),
+    with {:ok, group} <- Admission.decode_segment(raw_group),
          topic when is_binary(topic) and topic != "" <- conn.query_params["topic"],
          {:ok, time_lag?} <- flag(conn.query_params["time_lag"]),
-         {:ok, metadata, sample_members} <- sampled_metadata() do
+         {:ok, metadata, sample_members} <- metadata_sample(Samples.structure(), %Malachi.Metadata{}) do
       fanout = Fanout.call(:groups, [], fanout_opts())
+      groups = GroupsView.groups(%{fanout: fanout, metadata: metadata})
 
-      case Enum.find(
-             GroupsView.groups(%{fanout: fanout, metadata: metadata}),
-             &(&1.group == group and &1.topic == topic)
-           ) do
+      case Enum.find(groups, &(&1.group == group and &1.topic == topic)) do
         # not found where something did not answer: the group may be held by what did not answer, so it
         # is not reported missing
         nil ->
@@ -511,13 +524,12 @@ defmodule Malachi.Console.Api do
             else: problem(conn, {:group_not_found, group, topic})
 
         found ->
-          lag = Lag.of_group(metadata, group, topic, found.positions, [times: time_lag?] ++ fanout_opts())
-          standings = GroupsView.standings(found, metadata, fates(topic, metadata), lag)
+          %{standings: standings, missing: missing} = standing(found, groups, time_lag?)
 
           body =
             found
             |> GroupsView.render_detail(standings, System.system_time(:millisecond), time_lag?)
-            |> Map.merge(fanout |> Fanout.add_missing(lag.missing) |> Fanout.members())
+            |> Map.merge(fanout |> Fanout.add_missing(missing) |> Fanout.members())
             |> Map.merge(sample_members)
             |> Map.put("unanswered_coordinators", GroupsView.unanswered_coordinators(fanout))
 
@@ -548,7 +560,7 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["lockouts"], _subject) do
     with {:ok, request} <- page_request(conn, lockouts_listing()),
-         {:ok, lockouts, sample_members} <- sampled_lockouts() do
+         {:ok, lockouts, sample_members} <- sampled(Samples.lockouts(), :lockouts_unavailable) do
       page = Page.page(lockouts, request, lockouts_listing(), false)
       json(conn, 200, page |> Page.to_json("lockouts", &AccessView.render_lockout/1) |> Map.merge(sample_members))
     else
@@ -556,11 +568,57 @@ defmodule Malachi.Console.Api do
     end
   end
 
+  defp serve(conn, ["users"], _subject) do
+    with {:ok, request} <- page_request(conn, users_listing()),
+         {:ok, %{users: users} = sample, sample_members} <- sampled(Samples.users(), :users_unavailable) do
+      page = Page.page(users, request, users_listing(), false)
+      json(conn, 200, page |> Page.to_json("users", &AccessView.render_user(&1, sample)) |> Map.merge(sample_members))
+    else
+      {:error, error} -> problem(conn, error)
+    end
+  end
+
+  defp serve(conn, ["policies"], _subject) do
+    case PoliciesView.list() do
+      {:ok, policies} -> json(conn, 200, %{"policies" => policies})
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
+
+  defp serve(conn, ["topics", raw_topic, "policy"], _subject) do
+    with {:ok, topic} <- Admission.decode_segment(raw_topic),
+         {:ok, policy} <- PoliciesView.topic(topic) do
+      json(conn, 200, policy)
+    else
+      :error -> problem(conn, :invalid_request)
+      {:error, reason} -> problem(conn, reason)
+    end
+  end
+
+  defp serve(conn, ["signals"], _subject) do
+    fanout = Fanout.call(:signals, [], fanout_opts())
+
+    cluster = %{
+      under_replicated: under_replicated(fanout),
+      domain_violations: violations_or_unknown(),
+      metadata_complete?: current(Samples.ready()) == true,
+      sharded?: ClusterView.control_plane(ClusterView.gather_ring()) != "unsharded"
+    }
+
+    body = %{
+      "signals" => Signals.classify(fanout.answers, Fanout.partial?(fanout), cluster),
+      "window_seconds" =>
+        fanout.answers |> Enum.map(fn {_node, report} -> report.window_seconds end) |> Enum.min(fn -> 0 end)
+    }
+
+    json(conn, 200, Map.merge(body, Fanout.members(fanout)))
+  end
+
   defp serve(conn, ["ranges", "blocked"], _subject) do
     listing = blocked_listing()
 
     with {:ok, request} <- page_request(conn, listing),
-         {:ok, metadata, sample_members} <- sampled_metadata(),
+         {:ok, metadata, sample_members} <- metadata_sample(Samples.metadata(), %Malachi.Metadata{}),
          {:ok, found} <- BlockedListing.find(metadata, fanout_opts()) do
       page = Page.page(found.blocked, request, listing, found.partial)
       render = BlockedListing.renderer(page.items, found, fanout_opts())
@@ -580,7 +638,7 @@ defmodule Malachi.Console.Api do
       StreamAccess.watch(
         subject,
         Access.required_role(conn.method, conn.request_path),
-        conn.private.malachi_console_origin
+        Admission.origin(conn)
       )
 
     Malachi.Console.Stream.serve(conn, access, stream_opts())
@@ -630,25 +688,37 @@ defmodule Malachi.Console.Api do
 
   defp history_series(_repeated), do: :error
 
-  # An empty list would say nobody is locked out; a store that could not be read is a 503 instead.
-  defp sampled_lockouts do
-    case Samples.lockouts() do
-      {:ok, %{value: lockouts, sampled_at: at, stale: stale}} ->
-        {:ok, lockouts, %{"sampled_at" => iso8601(at), "stale" => stale}}
+  # An empty list would say nobody is locked out, or that there are no accounts; a store that could not be read is
+  # the error `unavailable`, a 503, instead.
+  defp sampled({:ok, %{value: value, sampled_at: at, stale: stale}}, _unavailable),
+    do: {:ok, value, %{"sampled_at" => iso8601(at), "stale" => stale}}
 
-      {:error, :unavailable} ->
-        {:error, :lockouts_unavailable}
+  defp sampled({:error, :unavailable}, unavailable), do: {:error, unavailable}
+
+  # Nil where no failure domain policy is set, or nobody could count: 0 would say that placements were checked.
+  defp domain_violations do
+    case violations_or_unknown() do
+      %{} = violations -> violations
+      _off_or_unknown -> nil
     end
   end
 
-  # A listing read from this node's sampled metadata: `build` turns it into the items, the name they go
+  defp violations_or_unknown, do: current(Samples.domain_violations())
+
+  defp under_replicated(%{membership_unavailable: true}), do: :unknown
+  defp under_replicated(fanout), do: current(Samples.under_replicated(fanout.asked, replication_factor()))
+
+  defp current({:ok, %{value: value, stale: false}}), do: value
+  defp current(_stale_or_unread), do: :unknown
+
+  # A listing read from a sample of this node's metadata: `build` turns it into the items, the name they go
   # under, how each renders and the members the body adds, or refuses with an error. No broker on this node
-  # is an empty listing; metadata that could not be read is a 503, since an empty page would read as no
+  # is a listing of `empty`; metadata that could not be read is a 503, since an empty page would read as no
   # topics.
-  defp with_metadata(conn, listing, build) do
+  defp with_sample(conn, listing, sample, empty, build) do
     with {:ok, request} <- page_request(conn, listing),
-         {:ok, metadata, sample_members} <- sampled_metadata(),
-         {:ok, {items, name, render, members}} <- build.(metadata) do
+         {:ok, value, sample_members} <- metadata_sample(sample, empty),
+         {:ok, {items, name, render, members}} <- build.(value) do
       # a builder that gathered from other nodes says whether some did not answer, which makes the
       # listing a lower bound
       page = Page.page(items, request, listing, Map.get(members, :partial, false))
@@ -660,8 +730,8 @@ defmodule Malachi.Console.Api do
   end
 
   defp record(conn, raw_topic, cursor, subject, form) do
-    with {:ok, topic} <- decode_segment(raw_topic),
-         %Plug.Conn{} = conn <- Records.record(conn, subject, conn.private.malachi_console_origin, topic, cursor, form) do
+    with {:ok, topic} <- Admission.decode_segment(raw_topic),
+         %Plug.Conn{} = conn <- Records.record(conn, subject, Admission.origin(conn), topic, cursor, form) do
       conn
     else
       :error -> problem(conn, :invalid_request)
@@ -669,10 +739,16 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp with_topic(conn, raw_topic, listing, build) do
-    case decode_segment(raw_topic) do
+  # A listing of one topic, from the `sample` of it. Whether the topic exists is asked first, so a name nobody created
+  # leaves no sample behind. One that is not there is refused from that same read: the structure holds no segment, and
+  # a second read of it could have the topic by then.
+  defp with_topic(conn, raw_topic, listing, sample, build) do
+    case Admission.decode_segment(raw_topic) do
       {:ok, topic} ->
-        with_metadata(conn, listing, fn metadata ->
+        structure = Samples.structure()
+        sampled = if knows?(structure, topic), do: sample.(topic), else: structure
+
+        with_sample(conn, listing, sampled, %Malachi.Metadata{}, fn metadata ->
           if TopicsView.topic?(metadata, topic),
             do: build.(metadata, topic),
             else: {:error, {:topic_not_found, topic}}
@@ -683,6 +759,11 @@ defmodule Malachi.Console.Api do
     end
   end
 
+  defp knows?({:ok, %{value: metadata}}, topic), do: TopicsView.topic?(metadata, topic)
+  defp knows?(_unread, _topic), do: false
+
+  defp structure(_topic), do: Samples.structure()
+
   defp page_request(conn, listing) do
     case Page.request(conn.query_params, listing) do
       {:ok, request} -> {:ok, request}
@@ -690,32 +771,77 @@ defmodule Malachi.Console.Api do
     end
   end
 
-  defp sampled_metadata do
-    case Samples.metadata() do
-      {:ok, %{value: metadata, sampled_at: at, stale: stale}} ->
-        {:ok, metadata, %{"sampled_at" => iso8601(at), "stale" => stale}}
+  # What a sample of the metadata holds, `empty` on a node without a broker, and when it was read.
+  defp metadata_sample(sample, empty) do
+    case sample do
+      {:ok, %{value: value, sampled_at: at, stale: stale}} ->
+        {:ok, value, %{"sampled_at" => iso8601(at), "stale" => stale}}
 
       :none ->
-        {:ok, %Malachi.Metadata{}, %{"sampled_at" => nil, "stale" => false}}
+        {:ok, empty, %{"sampled_at" => nil, "stale" => false}}
 
       {:error, :unavailable} ->
         {:error, :metadata_unavailable}
     end
   end
 
-  # A path segment arrives percent-encoded (`path_info` is not decoded); a topic name is the decoded text.
-  # `URI.decode/1` leaves a malformed escape such as `%zz` as it is, which would then be looked up as a name,
-  # so a `%` not followed by two hex digits is refused here. So is a name that is not UTF-8, which no answer
-  # could carry back.
-  defp decode_segment(raw) do
-    name = URI.decode(raw)
-    if raw =~ ~r/%(?![0-9A-Fa-f]{2})/ or not String.valid?(name), do: :error, else: {:ok, name}
-  end
-
   defp flag(nil), do: {:ok, false}
   defp flag("true"), do: {:ok, true}
   defp flag("false"), do: {:ok, false}
   defp flag(_other), do: :error
+
+  # The time lag is asked for by one side sheet and sampled by itself (`Samples.group_times/4`); the rest is what
+  # every row of every open screen asks for.
+  defp standing(found, _groups, true), do: measure_standing(found, whole_metadata(), true)
+
+  # Every row of a screen asks for its own group, and the work is nearly all in the topic's segments, which they share:
+  # the groups listed near this one are measured with it.
+  defp standing(%{group: group, topic: topic, positions: positions} = found, groups, false) do
+    {nearby, chunk} =
+      groups
+      |> Enum.filter(&(&1.topic == topic))
+      |> Enum.chunk_every(@groups_measured_together)
+      |> Enum.with_index()
+      |> Enum.find(fn {nearby, _chunk} -> Enum.any?(nearby, &(&1.group == group)) end)
+
+    # the sampler's task takes the metadata itself rather than being sent a copy
+    read = fn ->
+      with {:ok, %{value: metadata}} <- Samples.metadata(),
+           do: {:ok, measure_standings(nearby, topic, metadata, false)}
+    end
+
+    case Samples.group_standings(topic, chunk, {group, positions}, read) do
+      # a read another request started, and this one joined, may be of earlier positions
+      {:ok, %{value: %{^group => %{positions: ^positions} = standing}, stale: false}} -> standing
+      _not_measured_now -> measure_standing(found, whole_metadata(), false)
+    end
+  end
+
+  # The group was found in this sample a moment ago, so not finding it now is a node that is stopping.
+  defp whole_metadata do
+    case Samples.metadata() do
+      {:ok, %{value: metadata}} -> metadata
+      _gone -> %Malachi.Metadata{}
+    end
+  end
+
+  defp measure_standing(%{group: group, topic: topic} = found, metadata, time_lag?),
+    do: [found] |> measure_standings(topic, metadata, time_lag?) |> Map.fetch!(group)
+
+  # How far behind each of `groups`, all of `topic`, is, by group.
+  defp measure_standings(groups, topic, metadata, time_lag?) do
+    lags =
+      Lag.of_groups(metadata, topic, Enum.map(groups, &{&1.group, &1.positions}), [times: time_lag?] ++ fanout_opts())
+
+    segments = GroupsView.segments_view(metadata, topic)
+    fates = fates(topic, metadata)
+
+    Map.new(groups, fn %{group: group, positions: positions} = found ->
+      lag = Map.fetch!(lags, group)
+      standings = GroupsView.standings(found, segments, fates, lag)
+      {group, %{positions: positions, standings: standings, missing: lag.missing}}
+    end)
+  end
 
   # What the retention sweep would do with the segments of `topic` now, nil when the policy store does not
   # answer: under which rules its records are kept is then not known.
@@ -777,6 +903,8 @@ defmodule Malachi.Console.Api do
   end
 
   # Topics sort by name, which is unique.
+  defp users_listing, do: %{kind: "users", key: & &1.username, encode: &[&1], decode: &decode_text/1}
+
   defp topics_listing, do: %{kind: "topics", key: & &1.name, encode: &[&1], decode: &decode_text/1}
 
   defp decode_text([text]), do: {:ok, text}
@@ -888,13 +1016,6 @@ defmodule Malachi.Console.Api do
 
   defp role_string(nil), do: nil
   defp role_string(role), do: Atom.to_string(role)
-
-  defp header(conn, name) do
-    case get_req_header(conn, name) do
-      [value | _rest] -> value
-      [] -> nil
-    end
-  end
 
   defp json(conn, status, body), do: Response.json(conn, status, body)
   defp problem(conn, error), do: Response.problem(conn, error)

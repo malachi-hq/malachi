@@ -108,18 +108,12 @@ defmodule Malachi.Console.GroupsView do
   `fates` of the topic's segments (`nil` when the policies they come from could not be read) and the group's `lag`.
   A range the topic no longer has gets none.
   """
-  @spec standings(map(), Metadata.t(), fates() | nil, Lag.group_lag()) :: %{Metadata.range_id() => standing()}
-  def standings(%{topic: topic, positions: positions}, metadata, fates, lag) do
-    ranges = Metadata.ranges_of_topic(metadata, topic)
-    segments = Map.new(ranges, &{&1.id, Metadata.segments_of_range(metadata, &1.id)})
-    sealed = Map.new(segments, fn {id, all} -> {id, Enum.filter(all, &(&1.state == :sealed))} end)
-    view = ConsumerMarks.view(ranges, sealed)
+  @spec standings(map(), Metadata.t() | segments_view(), fates() | nil, Lag.group_lag()) ::
+          %{Metadata.range_id() => standing()}
+  def standings(%{topic: topic} = group, %Metadata{} = metadata, fates, lag),
+    do: standings(group, segments_view(metadata, topic), fates, lag)
 
-    # Once per range, outside the loop: after many splits every reader shares the same long ancestors.
-    firsts = for {id, [_ | _] = all} <- segments, into: %{}, do: {id, all |> Enum.map(& &1.start_offset) |> Enum.min()}
-
-    ttl_spans = for range <- ranges, span = Metadata.ttl_span(range), into: %{}, do: {range.id, span}
-
+  def standings(%{positions: positions}, %{ranges: ranges, view: view} = segments, fates, lag) do
     for range <- ranges, is_map_key(positions, range.id), into: %{} do
       marks = ConsumerMarks.marks(%{view | readers: [range]}, positions, :lineage)
       unread = ConsumerMarks.unread(view, marks)
@@ -129,9 +123,33 @@ defmodule Malachi.Console.GroupsView do
          records: Map.get(lag.records, range.id, :unknown),
          sealed_bytes: ConsumerMarks.total_bytes(unread),
          first_unread_at: Map.get(lag.times, range.id),
-         headroom: fates && (lost(range, marks, view.starts, firsts, ttl_spans) || headroom(unread, fates))
+         headroom:
+           fates && (lost(range, marks, view.starts, segments.firsts, segments.ttl_spans) || headroom(unread, fates))
        }}
     end
+  end
+
+  @typedoc "What `standings/4` reads of a topic's segments, the same for each of its groups."
+  @type segments_view :: %{
+          ranges: [Metadata.range_meta()],
+          view: ConsumerMarks.view(),
+          firsts: %{Metadata.range_id() => non_neg_integer()},
+          ttl_spans: %{Metadata.range_id() => Metadata.ttl_span()}
+        }
+
+  @doc "The `t:segments_view/0` of `topic`, to work out several of its groups from one pass over its segments."
+  @spec segments_view(Metadata.t(), Metadata.topic_name()) :: segments_view()
+  def segments_view(metadata, topic) do
+    ranges = Metadata.ranges_of_topic(metadata, topic)
+    segments = Map.new(ranges, &{&1.id, Metadata.segments_of_range(metadata, &1.id)})
+    sealed = Map.new(segments, fn {id, all} -> {id, Enum.filter(all, &(&1.state == :sealed))} end)
+
+    # Once per range: after many splits every reader shares the same long ancestors.
+    firsts = for {id, [_ | _] = all} <- segments, into: %{}, do: {id, all |> Enum.map(& &1.start_offset) |> Enum.min()}
+
+    ttl_spans = for range <- ranges, span = Metadata.ttl_span(range), into: %{}, do: {range.id, span}
+
+    %{ranges: ranges, view: ConsumerMarks.view(ranges, sealed), firsts: firsts, ttl_spans: ttl_spans}
   end
 
   # Whether records the reader still needs of some source are gone: below the range's logical start, or below

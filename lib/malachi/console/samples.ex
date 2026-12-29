@@ -8,13 +8,18 @@ defmodule Malachi.Console.Samples do
   `:log_cluster`, has no membership; an unsharded control plane has no ring).
   """
 
+  alias Malachi.Auth.AclStore
   alias Malachi.Auth.LockoutManager
+  alias Malachi.Auth.UserStore
+  alias Malachi.Broker
   alias Malachi.BrokerServer
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
+  alias Malachi.Console.MetadataMirror
   alias Malachi.Console.Sampler
+  alias Malachi.Console.TopicsView
   alias Malachi.Consumer.GroupCoordinator
   alias Malachi.Metadata
   alias Malachi.ProducerDirectory
@@ -26,6 +31,14 @@ defmodule Malachi.Console.Samples do
 
   @times_interval_ms 10_000
 
+  # Longer than a fan-out waits for a silent node (`Malachi.Console.Fanout`), which says who did not answer.
+  @standing_timeout_ms 3_000
+  @ready_ms 1_000
+
+  # What the signals are classified from scans every segment or asks several processes, and changes slowly: once in
+  # this long, or in the sampling interval when that is longer.
+  @signals_interval_ms 15_000
+
   # How long one listing may hold a replication server (`replica_ends/1`).
   @evidence_budget_ms 200
 
@@ -34,13 +47,62 @@ defmodule Malachi.Console.Samples do
 
   @doc """
   The broker's merged metadata on this node (`Malachi.BrokerServer.metadata/1`): every topic, range and
-  segment, as this node's cache of the control plane holds it.
+  segment, as this node's cache of the control plane holds it. The broker is asked only for what changed
+  (`Malachi.Console.MetadataMirror`).
+
+  Every caller gets a copy of all of it, so a request that needs less asks for less: `topics/0`, `structure/0` or
+  `topic_segments/1`, each worked out from it once for however many ask, and again only when it changed.
   """
   @spec metadata() :: result()
-  def metadata do
-    if Process.whereis(Malachi.LogBroker),
-      do: Sampler.fetch(:metadata, fn -> {:ok, BrokerServer.metadata(Malachi.LogBroker)} end, @sample_opts),
-      else: :none
+  def metadata, do: with_broker(fn -> Sampler.fetch(:metadata, &read_metadata/1, @sample_opts) end)
+
+  # How old the metadata sample is and which one it is, without a copy of it.
+  defp metadata_head, do: with_broker(fn -> Sampler.head(:metadata, &read_metadata/1, @sample_opts) end)
+
+  defp read_metadata(known), do: MetadataMirror.read(known, @read_timeout_ms)
+
+  defp with_broker(sample), do: if(Process.whereis(Malachi.LogBroker), do: sample.(), else: :none)
+
+  @doc "Every topic's summary (`Malachi.Console.TopicsView.topics/1`)."
+  @spec topics() :: result()
+  def topics, do: derived(:topics, &TopicsView.topics/1, [])
+
+  @doc "The metadata without its segments: topics, ranges, and what the consumer groups committed."
+  @spec structure() :: result()
+  def structure, do: derived(:structure, &%{&1 | segments: %{}, range_segments: %{}}, [])
+
+  @doc "The metadata with the ranges and segments of `topic` alone."
+  @spec topic_segments(Metadata.topic_name()) :: result()
+  def topic_segments(topic), do: derived({:topic_segments, topic}, &only_topic(&1, topic), expire_ms: 60_000)
+
+  defp only_topic(metadata, topic) do
+    ranges = Metadata.ranges_of_topic(metadata, topic)
+    ids = Enum.map(ranges, & &1.id)
+    segments = Enum.flat_map(ids, &Metadata.segments_of_range(metadata, &1))
+
+    %Metadata{
+      topics: Map.take(metadata.topics, [topic]),
+      ranges: Map.new(ranges, &{&1.id, &1}),
+      segments: Map.new(segments, &{&1.id, &1}),
+      topic_ranges: Map.take(metadata.topic_ranges, [topic]),
+      range_segments: Map.take(metadata.range_segments, ids)
+    }
+  end
+
+  # What `work_out` makes of the metadata, kept until the metadata is another. It is as old as the metadata it was made
+  # from, which is the sample's own age when that is the one of now.
+  defp derived(key, work_out, opts) do
+    with {:ok, %{version: version, sampled_at: at, stale: stale}} <- metadata_head() do
+      read = fn _known ->
+        with {:ok, %{value: metadata, version: version}} <- metadata(), do: {:ok, work_out.(metadata), version}
+      end
+
+      case Sampler.fetch({:derived, key}, read, [version: version] ++ opts ++ @sample_opts) do
+        {:ok, %{version: ^version} = sample} -> {:ok, %{sample | sampled_at: at, stale: stale}}
+        {:ok, sample} -> {:ok, %{sample | stale: sample.stale or stale}}
+        unavailable -> unavailable
+      end
+    end
   end
 
   @doc """
@@ -59,6 +121,22 @@ defmodule Malachi.Console.Samples do
           @sample_opts
         ),
       else: :none
+  end
+
+  @doc """
+  What `read` finds of how far behind some groups of `topic` are, the `chunk` of them `group` is in, by group: each a map
+  with the `positions` it was measured from. It goes over every segment of the topic, and each open Consumers screen asks
+  for every group in view one by one, so this node works a chunk out once per interval however many ask for its groups,
+  or again once `group` has committed.
+  """
+  @spec group_standings(Metadata.topic_name(), non_neg_integer(), {Metadata.group(), map()}, (-> {:ok, map()})) ::
+          result()
+  def group_standings(topic, chunk, {group, positions}, read) do
+    Sampler.fetch({:group_standings, topic, chunk}, read,
+      current?: &match?(%{^group => %{positions: ^positions}}, &1),
+      timeout_ms: @standing_timeout_ms,
+      expire_ms: 6 * @times_interval_ms
+    )
   end
 
   @doc """
@@ -146,6 +224,97 @@ defmodule Malachi.Console.Samples do
   def lockouts, do: Sampler.fetch(:lockouts, &LockoutManager.locked_accounts/0, @sample_opts)
 
   @doc """
+  Whether this node's broker has read every metadata vnode (`Malachi.BrokerServer.metadata_ready?/2`), asked at
+  most once a second. The interval is fixed: an orchestrator acts on the answer, so raising
+  `MALACHI_CONSOLE_SAMPLE_MS` must not make it older.
+  """
+  @spec ready() :: result()
+  def ready do
+    read = fn -> {:ok, BrokerServer.metadata_ready?(Malachi.LogBroker, @ready_ms)} end
+    Sampler.fetch(:ready, read, interval_ms: @ready_ms, timeout_ms: @ready_ms)
+  end
+
+  @doc """
+  Every account with its grants and when it was created, from this node's replicas of the user and ACL stores.
+  Either one unread is an error, never an account with nothing.
+  """
+  @spec users() :: result()
+  def users do
+    Sampler.fetch(
+      :users,
+      fn ->
+        with {:ok, users} <- UserStore.fetch_users(),
+             {:ok, created_at} <- UserStore.created_at(Enum.map(users, & &1.username)),
+             {:ok, grants} <- AclStore.fetch_all() do
+          {:ok, %{users: users, created_at: created_at, grants: Enum.group_by(grants, &elem(&1, 0))}}
+        end
+      end,
+      @sample_opts
+    )
+  end
+
+  @doc """
+  How many segments of each topic span too few failure domains (`Malachi.Broker.domain_violations_of/2`), or `:off`
+  when no such policy is configured, which is told without reading the metadata. The broker is asked for the policy
+  alone; the count is made here, over the metadata sample. A count that could not be made, a storage policy that could
+  not be read included, or one made of a stale sample, is stale or unavailable, never 0.
+  """
+  @spec domain_violations() :: result()
+  def domain_violations do
+    sampled = with_broker(fn -> Sampler.fetch(:domain_violations, &read_domain_violations/0, @sample_opts) end)
+
+    with {:ok, %{value: value} = sample} when value != :off <- sampled,
+         {:ok, %{stale: stale}} <- metadata_head(),
+         do: {:ok, %{sample | stale: sample.stale or stale}}
+  end
+
+  defp read_domain_violations do
+    case BrokerServer.failure_domains(Malachi.LogBroker, @read_timeout_ms) do
+      nil -> {:ok, :off}
+      domains -> over_metadata(&Broker.domain_violations_of(&1, domains))
+    end
+  end
+
+  # What `count` answers of the metadata sample. For the sampler's task, which takes the sample itself: a read that held
+  # the metadata would copy it to the sampler, and again to its task, on every refresh and for whoever joins one.
+  defp over_metadata(count) do
+    case metadata() do
+      {:ok, %{value: metadata}} -> count.(metadata)
+      _unread -> {:error, :unavailable}
+    end
+  end
+
+  @doc """
+  The segments with fewer live replicas than the replication factor asks, given the `alive` nodes
+  (`Malachi.Console.TopicsView.under_replicated/3`). It scans every segment, so it is taken once in
+  #{div(@signals_interval_ms, 1_000)} seconds, and again when the nodes alive change.
+  """
+  @spec under_replicated([node()], pos_integer()) :: result()
+  def under_replicated(alive, replication_factor) do
+    with {:ok, %{stale: stale}} <- metadata_head() do
+      read = fn -> over_metadata(&{:ok, {TopicsView.under_replicated(&1, alive, replication_factor), alive}}) end
+
+      case Sampler.fetch(:under_replicated, read, signals_opts(current?: fn {_segments, of} -> of == alive end)) do
+        {:ok, %{value: {segments, of}} = sample} ->
+          {:ok, %{sample | value: segments, stale: sample.stale or stale or of != alive}}
+
+        unavailable ->
+          unavailable
+      end
+    end
+  end
+
+  @doc """
+  What this node reports for the signals (`Malachi.Console.Reads.signals/0`), read by `read` once in
+  #{div(@signals_interval_ms, 1_000)} seconds however many operators watch.
+  """
+  @spec signals((-> {:ok, term()})) :: result()
+  def signals(read), do: Sampler.fetch(:signals, read, signals_opts(timeout_ms: 2_000))
+
+  defp signals_opts(opts),
+    do: Keyword.merge([interval_ms: max(@signals_interval_ms, Sampler.interval_ms())] ++ @sample_opts, opts)
+
+  @doc """
   The segments this node's scrubber found damaged (`Malachi.Cluster.Scrubber.damaged/1`). The scrubber
   verifies a whole segment inside its own process, so the call can wait behind a scan: the sample is
   bounded, and an overrun keeps the last list.
@@ -172,10 +341,12 @@ defmodule Malachi.Console.Samples do
   """
   @spec failed() :: result()
   def failed do
-    case metadata() do
-      {:ok, %{value: %Metadata{} = metadata, sampled_at: basis, stale: metadata_stale}} ->
+    case metadata_head() do
+      {:ok, %{version: basis, stale: metadata_stale}} ->
         read = fn ->
-          with {:ok, failed} <- read_failed(metadata), do: {:ok, {failed, basis}}
+          with {:ok, %{value: %Metadata{} = metadata, version: built_from}} <- metadata(),
+               {:ok, failed} <- read_failed(metadata),
+               do: {:ok, {failed, built_from}}
         end
 
         current? = fn {_failed, built_from} -> built_from == basis end

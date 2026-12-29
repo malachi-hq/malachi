@@ -7,7 +7,6 @@ defmodule Malachi.Console.AccessTest do
   alias Malachi.Auth.ApiToken
   alias Malachi.Auth.UserStore
   alias Malachi.Console.Access
-  alias Malachi.Dashboard.Assets
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.RaPeers
 
@@ -18,15 +17,12 @@ defmodule Malachi.Console.AccessTest do
   describe "required_role/2" do
     test "public routes need no credentials" do
       for {method, path} <- [
-            {"GET", "/login"},
+            {"GET", "/csrf"},
             {"POST", "/login"},
-            {"GET", "/logout"},
+            {"POST", "/token"},
+            {"POST", "/logout"},
             {"GET", "/health"},
             {"GET", "/ready"},
-            {"GET", "/logo.svg"},
-            {"GET", "/app.css"},
-            {"GET", "/app.js"},
-            {"GET", "/login.js"},
             {"OPTIONS", "/metrics"},
             {"OPTIONS", "/anything/at/all"}
           ],
@@ -34,8 +30,6 @@ defmodule Malachi.Console.AccessTest do
     end
 
     test "reads need a viewer, storage policy writes an editor, users and ACLs an admin" do
-      assert Access.required_role("GET", "/") == :viewer
-      assert Access.required_role("GET", "/stream") == :viewer
       assert Access.required_role("GET", "/topic") == :viewer
       assert Access.required_role("GET", "/rate_limits") == :viewer
       assert Access.required_role("GET", "/policies") == :viewer
@@ -58,19 +52,6 @@ defmodule Malachi.Console.AccessTest do
       assert Access.required_role("GET", "/api/v1/unknown") == :admin
       assert Access.required_role("POST", "/api/v1/policies//define") == :admin
       assert Access.required_role("POST", "/api/v1/topics//policy/bind") == :admin
-    end
-
-    test "every dashboard asset is public for GET and for nothing else, and its neighbors are not" do
-      # The login page loads its assets before there is a session, so a forgotten row would break login.
-      for path <- Assets.paths() do
-        assert Access.required_role("GET", path) == :public, "GET #{path}"
-        assert Access.required_role("POST", path) == :admin, "POST #{path}"
-        assert Access.required_role("PUT", path) == :admin, "PUT #{path}"
-      end
-
-      assert Access.required_role("GET", "/app.js.map") == :admin
-      assert Access.required_role("GET", "/static/app.js") == :admin
-      assert Access.required_role("GET", "/foo.js") == :admin
     end
 
     test "every row has a known method and level" do

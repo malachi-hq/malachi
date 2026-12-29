@@ -1,7 +1,6 @@
 defmodule Malachi.DashboardRolesTest do
   @moduledoc """
-  The legacy dashboard under the console roles (#228): a wire permission no longer reads the cluster's
-  operational state, a viewer reads every read only route and is refused every mutation with the role it
+  The console roles over HTTP: a wire permission does not read the cluster's operational state, a viewer reads every read only route and is refused every mutation with the role it
   lacks, an admin is unchanged, and the console role is managed over HTTP.
   """
 
@@ -9,8 +8,6 @@ defmodule Malachi.DashboardRolesTest do
 
   alias Malachi.Auth
   alias Malachi.Auth.UserStore
-  alias Malachi.Dashboard.Assets
-  alias Malachi.HTTP.Problem
   alias Malachi.Test.AccessHelper
 
   setup do
@@ -18,7 +15,7 @@ defmodule Malachi.DashboardRolesTest do
     :ok
   end
 
-  defp get(path, token), do: AccessHelper.call(:dashboard, "GET", path, token)
+  defp get(path, token), do: AccessHelper.call("GET", path, token)
 
   describe "a wire permission is not a console role" do
     test "a :produce account is refused /metrics, /topic and /rate_limits" do
@@ -40,7 +37,7 @@ defmodule Malachi.DashboardRolesTest do
 
     test "a Prometheus scrape with a :produce account is refused too" do
       token = AccessHelper.account!("roles_scraper", [:consume], nil)
-      response = AccessHelper.call(:dashboard, "GET", "/metrics", token, headers: [{"Accept", "text/plain"}])
+      response = AccessHelper.call("GET", "/metrics", token, headers: [{"Accept", "text/plain"}])
       assert response.status == 403
     end
   end
@@ -49,7 +46,7 @@ defmodule Malachi.DashboardRolesTest do
     test "reads every read only route" do
       token = AccessHelper.account!("roles_viewer", [], :viewer)
 
-      for path <- ["/", "/metrics", "/topic?name=roles_absent", "/rate_limits", "/policies"] do
+      for path <- ["/metrics", "/topic?name=roles_absent", "/rate_limits", "/policies"] do
         refute get(path, token).status in [401, 403], path
       end
     end
@@ -62,13 +59,13 @@ defmodule Malachi.DashboardRolesTest do
             {"PUT", "/users/roles_viewer_mut/role", "admin"},
             {"DELETE", "/users/roles_viewer_mut", "admin"}
           ] do
-        response = AccessHelper.call(:dashboard, method, path, token, body: %{"role" => "admin"})
+        response = AccessHelper.call(method, path, token, body: %{"role" => "admin"})
         assert response.status == 403, "#{method} #{path}"
         assert response.json["required_role"] == required
       end
 
       for path <- ["/api/v1/policies/roles_p/define/dry_run", "/api/v1/topics/roles_t/policy/bind"] do
-        response = AccessHelper.call(:console, "POST", path, token, body: %{})
+        response = AccessHelper.call("POST", path, token, body: %{})
         assert %{status: 403, json: %{"required_role" => "editor"}} = response, path
       end
 
@@ -81,16 +78,16 @@ defmodule Malachi.DashboardRolesTest do
     token = AccessHelper.account!("roles_editor", [], :editor)
 
     response =
-      AccessHelper.call(:console, "POST", "/api/v1/policies/roles_absent_policy/delete/dry_run", token, body: %{})
+      AccessHelper.call("POST", "/api/v1/policies/roles_absent_policy/delete/dry_run", token, body: %{})
 
     refute response.status in [401, 403]
-    assert AccessHelper.call(:dashboard, "GET", "/users", token).status == 403
+    assert AccessHelper.call("GET", "/users", token).status == 403
   end
 
   test "an :admin account is unchanged: it reaches users, policies and reads" do
     token = AccessHelper.account!("roles_wire_admin", [:admin], nil)
 
-    for path <- ["/", "/metrics", "/users", "/policies"], do: assert(get(path, token).status == 200, path)
+    for path <- ["/metrics", "/users", "/policies"], do: assert(get(path, token).status == 200, path)
   end
 
   describe "managing the console role over HTTP" do
@@ -102,7 +99,7 @@ defmodule Malachi.DashboardRolesTest do
       user = AccessHelper.account!("roles_target", [:produce], nil)
       assert get("/metrics", user).status == 403
 
-      put = &AccessHelper.call(:dashboard, "PUT", "/users/roles_target/role", admin, body: %{"role" => &1})
+      put = &AccessHelper.call("PUT", "/users/roles_target/role", admin, body: %{"role" => &1})
 
       assert %{status: 200} = put.("viewer")
       assert get("/metrics", user).status == 200
@@ -115,7 +112,7 @@ defmodule Malachi.DashboardRolesTest do
       AccessHelper.account!("roles_target2", [], nil)
       unseen = "role_never_seen_#{System.unique_integer([:positive])}"
 
-      response = AccessHelper.call(:dashboard, "PUT", "/users/roles_target2/role", admin, body: %{"role" => unseen})
+      response = AccessHelper.call("PUT", "/users/roles_target2/role", admin, body: %{"role" => unseen})
 
       assert %{status: 400, json: %{"type" => "errors.users.invalid_role"}} = response
       assert_raise ArgumentError, fn -> String.to_existing_atom(unseen) end
@@ -123,17 +120,17 @@ defmodule Malachi.DashboardRolesTest do
 
     test "an unknown user is a 404 problem, a body without a role a 400", %{admin: admin} do
       assert %{status: 404, json: %{"type" => "errors.users.not_found"}} =
-               AccessHelper.call(:dashboard, "PUT", "/users/roles_nobody/role", admin, body: %{"role" => "viewer"})
+               AccessHelper.call("PUT", "/users/roles_nobody/role", admin, body: %{"role" => "viewer"})
 
       assert %{status: 400, json: %{"type" => "errors.http.invalid_request"}} =
-               AccessHelper.call(:dashboard, "PUT", "/users/roles_nobody/role", admin, body: %{"other" => 1})
+               AccessHelper.call("PUT", "/users/roles_nobody/role", admin, body: %{"other" => 1})
     end
 
     test "POST /users takes a role and GET /users lists it", %{admin: admin} do
       on_exit(fn -> Auth.remove_user("roles_created") end)
 
       body = %{"username" => "roles_created", "password" => "pw-roles-created", "permissions" => [], "role" => "editor"}
-      assert %{status: 201} = AccessHelper.call(:dashboard, "POST", "/users", admin, body: body)
+      assert %{status: 201} = AccessHelper.call("POST", "/users", admin, body: body)
 
       %{json: %{"users" => users}} = get("/users", admin)
       assert %{"username" => "roles_created", "permissions" => [], "role" => "editor"} in users
@@ -141,12 +138,12 @@ defmodule Malachi.DashboardRolesTest do
       bad = %{body | "username" => "roles_bad", "role" => "root"}
 
       assert %{status: 400, json: %{"type" => "errors.users.invalid_role"}} =
-               AccessHelper.call(:dashboard, "POST", "/users", admin, body: bad)
+               AccessHelper.call("POST", "/users", admin, body: bad)
     end
 
     test "a role change is audited with who made it", %{admin: admin} do
       AccessHelper.account!("roles_audited", [], nil)
-      AccessHelper.call(:dashboard, "PUT", "/users/roles_audited/role", admin, body: %{"role" => "viewer"})
+      AccessHelper.call("PUT", "/users/roles_audited/role", admin, body: %{"role" => "viewer"})
 
       Malachi.AuditLog.flush()
 
@@ -187,18 +184,18 @@ defmodule Malachi.DashboardRolesTest do
 
   # Without its local replica of the user store a node cannot know anyone's role, so it answers 503, and a
   # browser keeps its cookie: the session is still good once the replica is back.
-  test "a node whose user store replica is down answers 503 on both endpoints and logs no one out" do
+  test "a node whose user store replica is down answers 503 and logs no one out" do
     token = AccessHelper.account!("roles_store_down", [], :viewer)
     server_id = {UserStore.cluster_name(), node()}
     :ok = :ra.stop_server(:default, server_id)
 
     try do
-      page = get("/", token)
-      assert %{status: 503, json: %{"type" => "errors.auth.unavailable"}} = page
-      assert AccessHelper.header(page, "set-cookie") == nil
+      read = get("/metrics", token)
+      assert %{status: 503, json: %{"type" => "errors.auth.unavailable"}} = read
+      assert AccessHelper.header(read, "set-cookie") == nil
 
       assert %{status: 503, json: %{"type" => "errors.auth.unavailable"}} =
-               AccessHelper.call(:console, "GET", "/api/v1/me", token)
+               AccessHelper.call("GET", "/api/v1/me", token)
     after
       :ok = :ra.restart_server(:default, server_id)
     end
@@ -220,33 +217,5 @@ defmodule Malachi.DashboardRolesTest do
       attempts == 0 -> false
       true -> Process.sleep(100) && eventually(fun, attempts - 1)
     end
-  end
-
-  # The login page reads the problem body the dashboard now sends: it has a message for exactly the types
-  # POST /login can answer with (its own five, and the header limit every request meets before routing),
-  # no dead ones, and no longer looks for the reason member the old body carried.
-  # The mapping lives in the script the page loads (/login.js, #38), so that is what is read, as served.
-  test "the login page maps exactly the problem types the login can answer with" do
-    %{status: 200, body: html} = AccessHelper.call(:dashboard, "GET", "/login", nil)
-    assert html =~ Assets.versioned_path("/login.js")
-    %{status: 200, body: page} = AccessHelper.call(:dashboard, "GET", "/login.js", nil)
-
-    login_types = [
-      "errors.auth.invalid_credentials",
-      "errors.auth.csrf_rejected",
-      "errors.http.unsupported_media_type",
-      "errors.http.rate_limited",
-      "errors.http.invalid_request",
-      "errors.http.header_fields_too_large"
-    ]
-
-    # Any quoted errors.* key followed by a colon, whichever quotes and spacing it is written with.
-    mapped = ~r/['"](errors\.[a-z0-9_.]+)['"]\s*:/ |> Regex.scan(page, capture: :all_but_first) |> List.flatten()
-
-    assert Enum.sort(mapped) == Enum.sort(login_types)
-    for type <- login_types, do: assert(Map.has_key?(Problem.types(), type))
-
-    assert page =~ "data.type"
-    refute page =~ "data.reason"
   end
 end

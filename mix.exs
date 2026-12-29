@@ -50,9 +50,10 @@ defmodule Malachi.MixProject do
       # `test/support`, which are compiled in the test environment and analysed there, and `:earmark_parser`
       # (a dev and test dependency, `runtime: false`) by the blog's Malachi.Site.Markdown (#373), and `:yamerl`
       # (reached through mix_audit's yaml_elixir) by the workflow reader in test/support/workflow_text.ex (#390),
-      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex.
+      # and `:stream_data` (`runtime: false`) by the shared wire generators in test/support/wire_generators.ex,
+      # and `:jsv` (`runtime: false`) by the check of the API contract in test/support/api_contract.ex.
       # Without them every such call is reported as an unknown function.
-      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data]]
+      dialyzer: [plt_add_apps: [:mix, :ex_unit, :earmark_parser, :yamerl, :stream_data, :jsv]]
     ]
   end
 
@@ -307,7 +308,6 @@ defmodule Malachi.MixProject do
       Observability: [
         Malachi.Metrics,
         Malachi.Telemetry,
-        Malachi.Dashboard,
         ~r/^Malachi\.(Metrics|Telemetry|Dashboard)\./
       ],
       Operations: [
@@ -380,8 +380,7 @@ defmodule Malachi.MixProject do
       # Automatic node discovery + connection (Erlang distribution) for a multi-node deploy; opt-in via
       # MALACHI_CLUSTER_STRATEGY (gossip/kubernetes/epmd). Absent => single-node, no distribution.
       {:libcluster, "~> 3.6.1"},
-      # HTTP server for the operator console (Malachi.Console.Endpoint). The legacy dashboard parses
-      # HTTP by hand on :gen_tcp and closes the socket after every response; a bundled single page
+      # The node's one HTTP server (Malachi.Console.Endpoint). A bundled single page
       # application needs keep alive, conditional requests and content negotiation, which Bandit and
       # Plug provide with bounded, configurable parsing. Pinned to patch level because this is the
       # first dependency that parses bytes straight off an untrusted socket.
@@ -398,6 +397,8 @@ defmodule Malachi.MixProject do
       # there renders Markdown.
       {:earmark_parser, "~> 1.4.46", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.18.5", only: :test},
+      # Validates what the console API answers against docs/api/openapi.json (JSON Schema 2020-12).
+      {:jsv, "~> 0.28.3", only: :test, runtime: false},
       {:mix_audit, "~> 2.1.5", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.19.0", only: [:dev, :test], runtime: false},
       {:benchee, "~> 1.5.0", only: :dev, runtime: false},

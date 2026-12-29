@@ -266,12 +266,75 @@ defmodule Malachi.Cluster.DSRSM do
   topic lives on one vnode), so the union is unambiguous; with one vnode it is that vnode's metadata.
   """
   @spec merged_metadata(t()) :: Metadata.t()
-  def merged_metadata(%__MODULE__{vnodes: vnodes}) do
+  def merged_metadata(%__MODULE__{vnodes: vnodes}), do: merge_vnodes(vnodes)
+
+  @doc "`merged_metadata/1` of the vnodes alone, for a caller that holds a copy of them and no ring."
+  @spec merge_vnodes(%{vnode_id() => Metadata.t()}) :: Metadata.t()
+  def merge_vnodes(vnodes) do
     case Map.values(vnodes) do
       [single] -> single
       many -> Enum.reduce(many, Metadata.new(), &merge_metadata/2)
     end
   end
+
+  @typedoc """
+  What turns one set of vnodes into another: the vnodes that went away, and for each one that changed, the fields of its
+  metadata that did. A field that is a map in both carries only its entries that were put and the keys that were dropped.
+  """
+  @type changes :: %{
+          dropped: [vnode_id()],
+          changed: %{vnode_id() => %{atom() => {:set, term()} | {:entries, map(), [term()]}}}
+        }
+
+  @doc """
+  What changed from the vnodes `old` to `new`, `nil` when nothing did. For a process that hands its metadata to another
+  over and over: sending this copies what changed, where sending the metadata copies every segment. A field the two
+  share is recognized without being read. One that is another term is compared entry by entry, so a segment sealed costs
+  a pass over every segment of its vnode, and so does metadata read again from the control plane, which shares nothing
+  with the last one.
+  """
+  @spec changes(%{vnode_id() => Metadata.t()}, %{vnode_id() => Metadata.t()}) :: changes() | nil
+  def changes(old, new) do
+    changed =
+      for {id, metadata} <- new,
+          fields = changed_fields(Map.get(old, id, %Metadata{}), metadata),
+          fields != %{} or not is_map_key(old, id),
+          into: %{},
+          do: {id, fields}
+
+    dropped = Map.keys(old) -- Map.keys(new)
+    if changed == %{} and dropped == [], do: nil, else: %{dropped: dropped, changed: changed}
+  end
+
+  @doc "`changes/2` the other way: `vnodes` with `changes` applied. `nil` changes nothing."
+  @spec apply_changes(%{vnode_id() => Metadata.t()}, changes() | nil) :: %{vnode_id() => Metadata.t()}
+  def apply_changes(vnodes, nil), do: vnodes
+
+  def apply_changes(vnodes, %{dropped: dropped, changed: changed}) do
+    Enum.reduce(changed, Map.drop(vnodes, dropped), fn {id, fields}, vnodes ->
+      Map.put(vnodes, id, Enum.reduce(fields, Map.get(vnodes, id, %Metadata{}), &apply_field/2))
+    end)
+  end
+
+  defp changed_fields(old, new) do
+    for {field, value} <- Map.from_struct(new),
+        before = Map.fetch!(old, field),
+        value !== before,
+        into: %{},
+        do: {field, field_change(before, value)}
+  end
+
+  defp field_change(before, value) when is_map(before) and is_map(value) and not is_struct(value) do
+    put = Map.filter(value, fn {key, entry} -> not match?(%{^key => ^entry}, before) end)
+    {:entries, put, for({key, _entry} <- before, not is_map_key(value, key), do: key)}
+  end
+
+  defp field_change(_before, value), do: {:set, value}
+
+  defp apply_field({field, {:set, value}}, metadata), do: Map.put(metadata, field, value)
+
+  defp apply_field({field, {:entries, put, dropped}}, metadata),
+    do: Map.update!(metadata, field, &(&1 |> Map.drop(dropped) |> Map.merge(put)))
 
   # --- internals ---
 

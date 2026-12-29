@@ -19,7 +19,7 @@ defmodule Malachi.Console.ApiClusterTest do
     %{token: AccessHelper.account!("cluster_viewer", [], :viewer)}
   end
 
-  defp get(path, token), do: AccessHelper.call(:console, "GET", path, token, [])
+  defp get(path, token), do: AccessHelper.call("GET", path, token, [])
 
   test "a viewer sees this node with what it says about itself", %{token: token} do
     assert %{status: 200, json: body} = get("/api/v1/cluster", token)

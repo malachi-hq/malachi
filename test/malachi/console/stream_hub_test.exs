@@ -145,6 +145,39 @@ defmodule Malachi.Console.StreamHubTest do
     assert %{event: "overview", data: %{"system" => %{"run_queue" => 7}}} = next_event()
   end
 
+  test "a hub whose first reads failed tells who waited of everything the first good one found" do
+    %{hub: hub, source: source} = start_hub()
+    set(source, {:error, :down})
+    assert [%{data: %{"topics" => [], "available" => false}}] = StreamHub.subscribe(nil, hub)
+
+    orders = %{"name" => "orders", "bytes" => 1}
+    set(source, {:ok, overview(%{"run_queue" => 0}, %{"orders" => orders})})
+    tick(hub)
+
+    assert %{event: "overview", data: data} = next_event()
+    assert data == %{"system" => %{"run_queue" => 0}, "topics" => %{"changed" => [orders], "removed" => []}}
+  end
+
+  test "a read that works after one that failed is said even when nothing changed" do
+    nothing = %{"system" => %{}, "topics" => %{"changed" => [], "removed" => []}}
+
+    for found <- [overview(%{"run_queue" => 0}), overview(%{})] do
+      %{hub: hub, source: source} = start_hub()
+      set(source, {:ok, found})
+      StreamHub.subscribe(nil, hub)
+      set(source, {:error, :down})
+      tick(hub)
+      assert %{event: "error"} = next_event()
+
+      set(source, {:ok, found})
+      tick(hub)
+      assert %{event: "overview", data: ^nothing} = next_event()
+      tick(hub)
+      refute_receive {:console_stream_event, _}, 50
+      StreamHub.unsubscribe(hub)
+    end
+  end
+
   test "it samples once per tick however many subscribe, and not at all with none" do
     %{hub: hub, source: source} = start_hub(interval_ms: 20)
     ref = make_ref()

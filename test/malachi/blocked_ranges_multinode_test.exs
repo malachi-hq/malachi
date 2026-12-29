@@ -113,8 +113,8 @@ defmodule Malachi.BlockedRangesMultinodeTest do
     SamplerHelper.seed!(:metadata, metadata(first))
   end
 
-  defp get(ctx, path), do: AccessHelper.call(:console, "GET", path, ctx.token, timeout: 20_000)
-  defp post(ctx, path, body), do: AccessHelper.call(:console, "POST", path, ctx.token, body: body, timeout: 60_000)
+  defp get(ctx, path), do: AccessHelper.call("GET", path, ctx.token, timeout: 20_000)
+  defp post(ctx, path, body), do: AccessHelper.call("POST", path, ctx.token, body: body, timeout: 60_000)
 
   @seal "/api/v1/topics/events/ranges/0/seal"
 

@@ -18,6 +18,7 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.RecordScan.Events
   alias Malachi.RecordScan.Governor
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.ApiContract
   alias Malachi.Test.HttpClient
   alias Malachi.Test.PollingHelper
 
@@ -70,7 +71,10 @@ defmodule Malachi.Console.ApiRecordsTest do
       end
 
     :gen_tcp.close(socket)
-    %{status: status, headers: headers, body: body, events: events(headers, body), json: json(headers, body)}
+    response = %{status: status, headers: headers, body: body, events: events(headers, body), json: json(headers, body)}
+    ApiContract.check!("GET", "/api/v1/records", response, response.json)
+    Enum.each(response.events || [], &ApiContract.check_event!("/api/v1/records", &1["event"], &1["data"]))
+    response
   end
 
   defp read_head(socket, buffer) do

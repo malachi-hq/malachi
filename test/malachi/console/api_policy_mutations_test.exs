@@ -35,7 +35,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
   end
 
   defp post(path, token, body, headers \\ []),
-    do: AccessHelper.call(:console, "POST", path, token, body: body, headers: headers)
+    do: AccessHelper.call("POST", path, token, body: body, headers: headers)
 
   # A dry run and the apply of what it previewed, which must pass.
   defp preview_and_apply(path, token, body) do
@@ -255,7 +255,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
       assert :error == Map.fetch(elem(PolicyStore.fetch_all(), 1), ctx.name)
 
       assert %{status: 200, json: %{"resolution" => "unresolved"}} =
-               AccessHelper.call(:dashboard, "GET", "/topics/#{ctx.topic}/policy", ctx.editor)
+               AccessHelper.call("GET", "/topics/#{ctx.topic}/policy", ctx.editor)
     end
 
     test "a name nothing defines deletes nothing and answers 200", ctx do
@@ -292,7 +292,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
       assert is_integer(root) and to == ctx.name
 
       assert %{status: 200} = post(ctx.bind, ctx.editor, %{"policy" => ctx.name, "expected" => plan["expected"]})
-      read = fn -> AccessHelper.call(:dashboard, "GET", "/topics/#{ctx.topic}/policy", ctx.editor).json end
+      read = fn -> AccessHelper.call("GET", "/topics/#{ctx.topic}/policy", ctx.editor).json end
       assert %{"policy" => policy} = read.()
       assert policy == ctx.name
 
@@ -326,7 +326,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
       assert %{status: 409, json: %{"changes" => [%{"path" => ["topic", "root"]}]}} =
                post(ctx.bind, ctx.editor, %{"policy" => ctx.name, "expected" => earlier})
 
-      assert %{"policy" => nil} = AccessHelper.call(:dashboard, "GET", "/topics/#{ctx.topic}/policy", ctx.editor).json
+      assert %{"policy" => nil} = AccessHelper.call("GET", "/topics/#{ctx.topic}/policy", ctx.editor).json
     end
 
     test "refusals: a policy nothing defines, a topic that does not exist, a body that is not one", ctx do
@@ -359,7 +359,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
 
     test "a body that is not JSON, a cross site request and an oversized body are refused before any work", ctx do
       response =
-        AccessHelper.call(:console, "POST", ctx.define <> "/dry_run", ctx.editor,
+        AccessHelper.call("POST", ctx.define <> "/dry_run", ctx.editor,
           headers: [{"Content-Type", "text/plain"}, {"Content-Length", "0"}]
         )
 
@@ -380,7 +380,7 @@ defmodule Malachi.Console.ApiPolicyMutationsTest do
 
     test "a chunked body is refused before any of it is read, and the connection closed", ctx do
       response =
-        AccessHelper.call(:console, "POST", ctx.define <> "/dry_run", ctx.editor,
+        AccessHelper.call("POST", ctx.define <> "/dry_run", ctx.editor,
           headers: [{"Content-Type", "application/json"}, {"Transfer-Encoding", "chunked"}]
         )
 

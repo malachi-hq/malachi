@@ -1,0 +1,19 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+/* The attribute Base UI gives a component its direction in, under the name shadcn/ui writes. */
+@custom-variant data-horizontal (&[data-orientation="horizontal"]);
+@custom-variant data-vertical (&[data-orientation="vertical"]);
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@layer base {
+  * {
+    border-color: var(--border-default);
+  }
+}
+
+body {
+  background: var(--surface-page);
+  color: var(--text-body);
+  font: var(--type-body);
+}

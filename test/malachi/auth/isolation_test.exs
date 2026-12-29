@@ -36,7 +36,7 @@ defmodule Malachi.Auth.IsolationTest do
   test "past the cutoff everyone is closed and refused, and back with the majority admitted", ctx do
     viewer = AccessHelper.account!("isolation_viewer", [], :viewer)
     api_token = AccessHelper.api_token!("isolation_viewer", "isolated")
-    topics = fn token -> AccessHelper.call(:console, "GET", "/api/v1/topics", token).status end
+    topics = fn token -> AccessHelper.call("GET", "/api/v1/topics", token).status end
     for token <- [viewer, api_token], do: assert(topics.(token) == 200)
 
     {socket, {:ok, _token}} = login()
@@ -86,7 +86,7 @@ defmodule Malachi.Auth.IsolationTest do
     :persistent_term.put({Isolation, :isolated}, true)
 
     login = fn password ->
-      AccessHelper.call(:dashboard, "POST", "/token", nil, body: %{username: "app", password: password})
+      AccessHelper.call("POST", "/token", nil, body: %{username: "app", password: password})
     end
 
     failures = fn ->

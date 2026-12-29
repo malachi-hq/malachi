@@ -411,19 +411,19 @@ defmodule Malachi.Storage.RottedTailRecoveryTest do
     end
   end
 
-  describe "TailProof.prove/5 on its own" do
+  describe "TailProof.prove/6 on its own" do
     test "answers torn at the end of the file and on a descriptor it cannot read", %{tmp_dir: directory} do
       path = Path.join(directory, "bytes")
       File.write!(path, record_frame(0, "value-0"))
       {:ok, fd} = :file.open(path, [:read, :raw, :binary])
       size = File.stat!(path).size
 
-      assert TailProof.prove(fd, size, 1, size, :eof) == :torn
+      assert TailProof.prove(fd, :record, size, 1, size, :eof) == :torn
       assert TailProof.frame_at(fd, :record, 0, size) == {:ok, %{base_offset: 0, count: 1, size: size}}
       assert TailProof.frame_at(fd, :batch, 0, size) == :none
       :ok = :file.close(fd)
 
-      assert TailProof.prove(fd, 0, 0, size, {:error, :bad_crc}) == :torn
+      assert TailProof.prove(fd, :record, 0, 0, size, {:error, :bad_crc}) == :torn
     end
   end
 end

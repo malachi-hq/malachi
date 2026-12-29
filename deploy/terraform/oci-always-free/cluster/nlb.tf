@@ -13,7 +13,7 @@ resource "oci_network_load_balancer_backend_set" "client" {
   policy                   = "FIVE_TUPLE"
 
   # The health check is the readiness gate: /ready on the dashboard port answers 200 only once the broker has
-  # read every metadata vnode (Malachi.Dashboard). A node that is not ready gets no client traffic, and the
+  # read every metadata vnode (Malachi.Console.Probes). A node that is not ready gets no client traffic, and the
   # orchestrator reads the same answer from the load balancer's backend health, so it never needs to enter
   # the VCN. Probes come from the subnet, which the 4041 rule already allows.
   health_checker {

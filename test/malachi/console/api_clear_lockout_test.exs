@@ -33,7 +33,7 @@ defmodule Malachi.Console.ApiClearLockoutTest do
     do: for(_ <- 1..times, do: {:ok, _reply} = LockoutServer.record_failed_attempt(@server, {username, ip}, @config))
 
   defp post(username, suffix, token, body \\ %{}),
-    do: AccessHelper.call(:console, "POST", "/api/v1/lockouts/#{username}/clear" <> suffix, token, body: body)
+    do: AccessHelper.call("POST", "/api/v1/lockouts/#{username}/clear" <> suffix, token, body: body)
 
   defp locked?(username, ip), do: LockoutManager.locked?(username, ip) != :not_locked
 

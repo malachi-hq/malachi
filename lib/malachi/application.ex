@@ -245,14 +245,10 @@ defmodule Malachi.Application do
       [
         # The consumer-group coordinator is wired inside `log_children/2`: node-wide when non-sharded,
         # or one per led vnode (on the leader) when the control plane is sharded.
-        {Malachi.TCPAcceptorPool, Application.get_env(:malachi, :tcp_port, 4040)},
-        {Malachi.Dashboard, Application.get_env(:malachi, :dashboard_port, 4041)}
+        {Malachi.TCPAcceptorPool, Application.get_env(:malachi, :tcp_port, 4040)}
       ] ++
       console_read_children() ++
-      console_children(
-        Application.get_env(:malachi, :console_enabled, true),
-        Application.get_env(:malachi, :console_port, 4042)
-      )
+      http_children(Application.get_env(:malachi, :dashboard_port, 4041))
   end
 
   @doc """
@@ -281,8 +277,9 @@ defmodule Malachi.Application do
 
   @doc """
   What answers the console's reads on this node, started whether or not this node serves the console: the
-  sampler its costly reads go through (`Malachi.Console.Sampler`, with the tasks each read runs in) and the
-  stream hub (`Malachi.Console.StreamHub`). A console on another node asks every alive node for its part
+  count of open streams and connections (`Malachi.Console.Slots`), the sampler its costly reads go through
+  (`Malachi.Console.Sampler`, with the tasks each read runs in), the copy of the broker's metadata
+  (`Malachi.Console.MetadataMirror`) and the stream hub (`Malachi.Console.StreamHub`). A console on another node asks every alive node for its part
   (`Malachi.Console.Fanout`), so a node with `MALACHI_CONSOLE_ENABLED=false` still has to answer. The
   record search governor (`Malachi.RecordScan.Governor`) and its readers (`Malachi.RecordScan.Reader`) are
   here for the same reason: a search received by another node's console runs its reads on the node that
@@ -292,7 +289,9 @@ defmodule Malachi.Application do
   @spec console_read_children() :: [Supervisor.child_spec() | {module(), term()} | module()]
   def console_read_children do
     [
+      Malachi.Console.Slots,
       {Task.Supervisor, name: Malachi.Console.SamplerTasks},
+      Malachi.Console.MetadataMirror,
       Malachi.Console.Sampler,
       Malachi.Console.StreamHub,
       Malachi.RecordScan.Governor,
@@ -301,20 +300,18 @@ defmodule Malachi.Application do
   end
 
   @doc """
-  The console endpoint on `port`, with the registry its header deadlines live in
-  (`Malachi.Console.HeaderDeadline`), or nothing when the console is switched off. It is the last child,
-  so it never delays one the broker needs, and a port it cannot open makes it `:ignore` rather than
-  failing the boot (see `Malachi.Console.Endpoint`).
+  The HTTP endpoint on `port` (`Malachi.Console.Endpoint`), with the registry its header deadlines live in
+  (`Malachi.Console.HeaderDeadline`). Started on every node, since the probes and the metrics are served there
+  whatever `MALACHI_CONSOLE_ENABLED` says. They are the last children, so a node answers its probes only once
+  everything they ask about is running.
   """
-  @spec console_children(boolean(), :inet.port_number()) :: [Supervisor.child_spec() | {module(), term()}]
-  def console_children(true, port) do
+  @spec http_children(:inet.port_number()) :: [Supervisor.child_spec() | {module(), term()}]
+  def http_children(port) do
     [
       {Registry, keys: :unique, name: HeaderDeadline.registry()},
       {Endpoint, port}
     ]
   end
-
-  def console_children(false, _port), do: []
 
   # libcluster node discovery (connectivity-only): starts a Cluster.Supervisor only when a strategy is
   # configured (MALACHI_CLUSTER_STRATEGY). Absent => [] (single-node default, no Erlang distribution

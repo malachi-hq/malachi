@@ -8,6 +8,8 @@ defmodule Malachi.Console.EndpointTest do
   alias Malachi.Console.Assets
   alias Malachi.Console.Endpoint
   alias Malachi.Console.HeaderDeadline
+  alias Malachi.Console.Slots
+  alias Malachi.Metrics
   alias Malachi.Test.ConsoleFixture
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.HttpClient
@@ -19,7 +21,10 @@ defmodule Malachi.Console.EndpointTest do
     :dashboard_recv_timeout_ms,
     :console_num_acceptors,
     :console_max_connections,
-    :console_static_dir
+    :console_static_dir,
+    :console_enabled,
+    :dashboard_secure_cookie,
+    :dashboard_csp
   ]
 
   setup do
@@ -115,9 +120,9 @@ defmodule Malachi.Console.EndpointTest do
       # Not before the first request: until its first bytes arrive, Bandit waits in a blocking read, outside
       # the gen_server loop that hibernates.
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
-      [{connection, watchdog}] = await_connection(socket)
+      [{connection, {watchdog, _socket}}] = await_connection(socket)
       assert await_hibernated(connection)
-      assert connections_of(socket) == [{connection, watchdog}]
+      assert [{^connection, {^watchdog, _socket}}] = connections_of(socket)
 
       assert {:ok, %{status: 200} = second} = HttpClient.request(socket, "GET", "/assets/app-3f2aB9x1.js")
       assert byte_size(second.body) == declared_length(second)
@@ -149,7 +154,7 @@ defmodule Malachi.Console.EndpointTest do
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
 
-      assert [{connection, watchdog}] = connections_of(socket)
+      assert [{connection, {watchdog, _socket}}] = connections_of(socket)
 
       assert Process.alive?(watchdog)
       ref = Process.monitor(watchdog)
@@ -165,7 +170,7 @@ defmodule Malachi.Console.EndpointTest do
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/")
 
-      [{connection, _watchdog}] = connections_of(socket)
+      [{connection, {_watchdog, _socket}}] = connections_of(socket)
       ref = Process.monitor(connection)
 
       assert_receive {:DOWN, ^ref, :process, ^connection, reason}, 3_000
@@ -189,7 +194,7 @@ defmodule Malachi.Console.EndpointTest do
       Application.put_env(:malachi, :dashboard_recv_timeout_ms, 600)
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       opened = System.monotonic_time(:millisecond)
-      [{_connection, watchdog}] = await_connection(socket)
+      [{_connection, {watchdog, _socket}}] = await_connection(socket)
 
       # Armed since the connection opened: moving the deadline to about 1,000 ms keeps it open at 800.
       sleep_until(opened + 400)
@@ -203,7 +208,7 @@ defmodule Malachi.Console.EndpointTest do
       Application.put_env(:malachi, :dashboard_recv_timeout_ms, 300)
       {:ok, socket} = dir |> start!() |> HttpClient.connect()
       opened = System.monotonic_time(:millisecond)
-      [{_connection, watchdog}] = await_connection(socket)
+      [{_connection, {watchdog, _socket}}] = await_connection(socket)
 
       send(watchdog, :disarm)
       send(watchdog, :disarm)
@@ -268,7 +273,7 @@ defmodule Malachi.Console.EndpointTest do
     end
   end
 
-  # The {connection, watchdog} pairs registered for the server side of our client `socket`.
+  # The {connection, {watchdog, socket}} pairs registered for the server side of our client `socket`.
   defp connections_of(socket) do
     HeaderDeadline.registry()
     |> Registry.select([{{:"$1", :"$2", :"$3"}, [], [{{:"$1", :"$3"}}]}])
@@ -306,6 +311,59 @@ defmodule Malachi.Console.EndpointTest do
     end
   end
 
+  describe "the bound per address" do
+    setup do
+      on_exit(fn ->
+        for key <- [:console_max_connections_per_ip, :console_proxy_addresses],
+            do: Application.delete_env(:malachi, key)
+      end)
+    end
+
+    defp held, do: Map.get(Slots.in_use(:connections), {127, 0, 0, 1}, 0)
+
+    defp await_held(count, attempts \\ 200) do
+      cond do
+        held() == count -> :ok
+        attempts == 0 -> flunk("#{held()} connections counted, expected #{count}")
+        true -> Process.sleep(10) && await_held(count, attempts - 1)
+      end
+    end
+
+    test "a connection past it is closed unanswered and counted, and one that ends makes room", %{dir: dir} do
+      port = start!(dir)
+      await_held(0)
+      Application.put_env(:malachi, :console_max_connections_per_ip, 2)
+      blocked = Metrics.get_system_metrics().rate_limiting.connection_blocks
+
+      # idle: neither has sent a byte
+      {:ok, first} = HttpClient.connect(port)
+      {:ok, second} = HttpClient.connect(port)
+      await_held(2)
+
+      {:ok, third} = HttpClient.connect(port)
+      assert {:error, :closed} = :gen_tcp.recv(third, 0, 2_000)
+      assert Metrics.get_system_metrics().rate_limiting.connection_blocks == blocked + 1
+      assert held() == 2
+
+      :gen_tcp.close(first)
+      await_held(1)
+      assert %{status: 200} = HttpClient.get(port, "/health")
+
+      :gen_tcp.close(second)
+      await_held(0)
+    end
+
+    test "a connection cut off at the header deadline stops counting", %{dir: dir} do
+      Application.put_env(:malachi, :dashboard_recv_timeout_ms, 200)
+      port = start!(dir)
+      await_held(0)
+      {:ok, socket} = HttpClient.connect(port)
+      :ok = HttpClient.send_raw(socket, "GET / HTTP/1.1\r\nHost:")
+      await_held(1)
+      await_held(0)
+    end
+  end
+
   describe "bandit_options/2" do
     test "maps the shared header limits and the read deadline" do
       Application.put_env(:malachi, :dashboard_max_header_count, 7)
@@ -318,8 +376,14 @@ defmodule Malachi.Console.EndpointTest do
       assert opts[:http_1_options] == [max_request_line_length: 700, max_header_length: 700, max_header_count: 7]
       assert opts[:thousand_island_options][:read_timeout] == 2_468
       assert opts[:thousand_island_options][:handler_module] == HeaderDeadline
+      # ten acceptors stop one after another, inside the stop grace of deploy/kubernetes/malachi.yaml
+      assert opts[:thousand_island_options][:shutdown_timeout] == 2_000
       assert opts[:http_2_options] == [enabled: false]
-      assert {Malachi.Console.Router, %{manifest: :absent, max_header_bytes: 1_400}} = opts[:plug]
+
+      assert {Malachi.Console.Router, %{manifest: {Assets, _ref} = key, max_header_bytes: 1_400, console: true}} =
+               opts[:plug]
+
+      assert Assets.published(key) == :absent
       assert opts[:scheme] == :http
       assert opts[:startup_log] == false
       assert opts[:http_options] == [compress: false, log_protocol_errors: false]
@@ -360,30 +424,58 @@ defmodule Malachi.Console.EndpointTest do
       assert log =~ "console serving at http://localhost:#{port}"
     end
 
-    test "a port that cannot be opened is :ignore, logged, and its supervisor carries on", %{dir: dir} do
+    test "a port that cannot be opened is logged and fails the start, which stops the boot", %{dir: dir} do
       {:ok, taken} = :gen_tcp.listen(0, [])
       {:ok, port} = :inet.port(taken)
       on_exit(fn -> :gen_tcp.close(taken) end)
       name = :"console_#{System.unique_integer([:positive])}"
 
-      # Under a supervisor, as in the application: the failed listener's exit reaches a process that
-      # traps exits, and the child is recorded as ignored instead of failing the supervisor's start.
       log =
         capture_log(fn ->
-          assert {:ok, :undefined} = start_supervised({Endpoint, {port, name: name, static_dir: dir}})
+          assert {:error, reason} = start_supervised({Endpoint, {port, name: name, static_dir: dir}})
+          assert inspect(reason) =~ "eaddrinuse"
         end)
 
-      assert log =~ "Console could not listen on port #{port}"
-      assert log =~ "eaddrinuse"
+      assert log =~ "could not listen on port #{port}"
+      assert log =~ "MALACHI_DASHBOARD_PORT"
       assert Endpoint.port(name) == nil
+    end
 
-      # The supervisor is still there and still starts children.
-      assert {:ok, _} = start_supervised({Agent, fn -> :ok end})
+    test "says at start what the cookie policy is and whether the content policy lets injected code run", %{dir: dir} do
+      start_log = fn -> capture_log(fn -> start!(dir) end) end
+
+      Application.put_env(:malachi, :dashboard_secure_cookie, false)
+      Application.delete_env(:malachi, :dashboard_csp)
+      log = start_log.()
+      assert log =~ "cookie is not marked Secure"
+      refute log =~ "MALACHI_DASHBOARD_CSP"
+
+      Application.put_env(:malachi, :dashboard_secure_cookie, true)
+      Application.put_env(:malachi, :dashboard_csp, "script-src 'self' 'unsafe-inline'")
+      log = start_log.()
+      assert log =~ "cookie is marked Secure"
+      assert log =~ "MALACHI_DASHBOARD_CSP allows inline code or eval (script-src 'self' 'unsafe-inline')"
+
+      for strict <- ["", "default-src 'none'"] do
+        Application.put_env(:malachi, :dashboard_csp, strict)
+        refute start_log.() =~ "MALACHI_DASHBOARD_CSP", strict
+      end
+    end
+
+    test "without the console it still starts, for the probes, and says nothing of a bundle it does not serve" do
+      Application.put_env(:malachi, :console_enabled, false)
+      log = capture_log(fn -> send(self(), {:port, start!("/nonexistent/bundle")}) end)
+      assert_received {:port, port}
+
+      refute log =~ "bundle"
+      assert %{status: 200} = HttpClient.get(port, "/health")
+      assert %{status: 404, body: "The console is switched off" <> _rest} = HttpClient.get(port, "/")
+      assert %{status: 404} = HttpClient.get(port, "/api/v1/me")
     end
 
     test "the application runs one endpoint on its own ephemeral port" do
       assert is_integer(Endpoint.port()) and Endpoint.port() > 0
-      refute Endpoint.port() == Malachi.Dashboard.port()
+      assert Application.get_env(:malachi, :dashboard_port) == 0
       assert %{status: 503} = HttpClient.get(Endpoint.port(), "/")
     end
 
@@ -403,18 +495,18 @@ defmodule Malachi.Console.EndpointTest do
       assert %{status: 404} = HttpClient.get(port, "/favicon.ico")
     end
 
-    test "the console switch decides whether there is a child at all" do
-      assert Malachi.Application.console_children(true, 4042) == [
+    test "the application starts it on every node, after the registry its deadlines live in" do
+      assert Malachi.Application.http_children(4041) == [
                {Registry, keys: :unique, name: HeaderDeadline.registry()},
-               {Endpoint, 4042}
+               {Endpoint, 4041}
              ]
-
-      assert Malachi.Application.console_children(false, 4042) == []
     end
 
     test "what answers the console's reads runs whether or not this node serves the console" do
       assert Malachi.Application.console_read_children() == [
+               Malachi.Console.Slots,
                {Task.Supervisor, name: Malachi.Console.SamplerTasks},
+               Malachi.Console.MetadataMirror,
                Malachi.Console.Sampler,
                Malachi.Console.StreamHub,
                Malachi.RecordScan.Governor,
@@ -423,7 +515,9 @@ defmodule Malachi.Console.EndpointTest do
 
       # the application starts them apart from the listener: they are running on the test node
       for name <- [
+            Malachi.Console.Slots,
             Malachi.Console.SamplerTasks,
+            Malachi.Console.MetadataMirror,
             Malachi.Console.Sampler,
             Malachi.Console.StreamHub,
             Malachi.RecordScan.Governor,
@@ -434,9 +528,9 @@ defmodule Malachi.Console.EndpointTest do
     end
 
     test "child specs are distinct per name" do
-      assert Endpoint.child_spec(4042).id == {Endpoint, Endpoint}
+      assert Endpoint.child_spec(4041).id == {Endpoint, Endpoint}
       assert Endpoint.child_spec({0, name: :other}).id == {Endpoint, :other}
-      assert Endpoint.child_spec(4042).type == :supervisor
+      assert Endpoint.child_spec(4041).type == :supervisor
     end
   end
 

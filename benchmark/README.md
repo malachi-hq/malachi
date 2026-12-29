@@ -527,10 +527,28 @@ asking for batches, and not between the two formats at 1 or 10 records per reque
 by 0.4% at 10 records and 2.7% at 1, but single runs of one arm spread by about 8% and more, so what this rules out is a
 large effect, not a small one. One run of the baseline in batches fell to half the rate of its others.
 
+### `record_scan_ab.sh` / `record_scan_ab.exs`
+
+A paired A/B of what reading the cluster costs the node that serves it: record searches, the consumer group lag and
+the web console, each against the same node with nobody asking, and the release's own code against the branch with
+nobody connected. The cases and the limit each was given before any number existed are at the top of
+`record_scan_ab.exs`. The `console` case holds 8 tabs open (live stream, topics, a topic's
+segments, consumer groups, signals, and `/ready` every second) over 4000 sealed segments and 100 groups, and fails when produce, consume or segment flushes
+get more than 5% slower. One node only: it does not measure the calls between the nodes of a cluster. Only a Linux run
+counts; in CI it is the `record_scan_ab` input of the benchmark workflow (`all`, `group_lag`,
+`console`, `console_parts`, which runs the streams, the lists, the groups in view and `/ready` of those tabs apart, each
+on a runner of its own, to tell which one a cost comes from, or `console_50k`, the same tabs over 50,000 segments, with
+what the console's mirror of the metadata asks of the broker timed against a copy of all of it). `AB_SEGMENTS` sets the
+number of segments.
+
+```bash
+AB_CASES="routes console" benchmark/record_scan_ab.sh /path/to/baseline-checkout . /tmp/record-scan-ab
+```
+
 ### `dashboard_security_benchmark.exs`
 
 Measures the overhead that authentication, security headers, and audit logging add
-to the dashboard HTTP endpoints (`/login`, `/metrics`, `/stream`). Acceptance
+to the HTTP endpoints (`/`, `/token`, `/metrics`, `/api/v1/stream`). Acceptance
 criterion: under 25% latency increase. Requires a running server.
 
 ```bash
@@ -621,7 +639,7 @@ AB_CELLS="restart:100:67108864:volume:10 burst:12:67108864:volume:10" \
 
 A paired A/B of how long a node's broker loop keeps a client waiting while one peer is frozen (issue
 #283, Part 2). One sample is a fresh three-node cluster (`loop_stall_cluster.sh`, through
-`scripts/chaos_lib.sh`): single-range topics are seeded, node 1's `GET /ready` is sampled every 20ms
+`scripts/chaos_lib.sh`): single-range topics are seeded, node 1's `GET /topic` is sampled every 20ms
 (`support/ready_probe.exs`), and node 3 is frozen with `docker pause` for 40s, under the distribution
 tick. The frozen window's latencies are judged by `support/paired_stats.exs`. It brings a cluster up,
 so it is serial with every chaos drill: check `docker ps` first.

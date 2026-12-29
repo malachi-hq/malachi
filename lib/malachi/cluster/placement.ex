@@ -350,21 +350,19 @@ defmodule Malachi.Cluster.Placement do
   end
 
   @doc """
-  The ids of segments whose replica set spans **fewer than `min_domains`** distinct values of
-  `attribute_key` (per `attributes`): i.e. segments whose placement does not meet the failure-domain
+  The ids of segments whose replica set covers **fewer than `min_domains`** failure domains
+  (`domains_covered/2`, under the placement options `opts_of` answers for the segment's id): i.e. segments whose placement does not meet the failure-domain
   diversity target and so are not HA to that degree. Independent of liveness (it audits the placed set,
   not whether replicas are up); `under_replicated/3` covers lost replicas. Returns a sorted list, for
   alerting/observability (`heal/3` re-replicates for durability but stays best-effort about domains, so a
   cluster that lost a whole domain can converge to a diversity violation this surfaces). Empty when every
   segment meets the target.
   """
-  @spec domain_violations(Metadata.t(), term(), %{Metadata.broker() => map()}, pos_integer()) ::
+  @spec domain_violations(Metadata.t(), pos_integer(), (Metadata.segment_id() -> keyword())) ::
           [Metadata.segment_id()]
-  def domain_violations(%Metadata{} = metadata, attribute_key, attributes, min_domains) do
+  def domain_violations(%Metadata{} = metadata, min_domains, opts_of) do
     metadata.segments
-    |> Enum.filter(fn {_id, segment} ->
-      distinct_domains(segment.replica_set, attribute_key, attributes) < min_domains
-    end)
+    |> Enum.filter(fn {id, segment} -> domains_covered(segment.replica_set, opts_of.(id)) < min_domains end)
     |> Enum.map(fn {id, _segment} -> id end)
     |> Enum.sort()
   end

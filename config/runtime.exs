@@ -401,6 +401,10 @@ config :malachi,
   vnode_stray_sweep_interval_ms: parse_int.("MALACHI_VNODE_STRAY_SWEEP_INTERVAL_MS", 60_000),
   vnode_stray_dir_min_age_ms: parse_int.("MALACHI_VNODE_STRAY_DIR_MIN_AGE_MS", 600_000)
 
+positive_int = fn var, setting, default ->
+  Malachi.Config.checked(parse_int.(var, default), setting, default, &(is_integer(&1) and &1 > 0))
+end
+
 # Everything in this block is owned by config/test.exs when running tests. runtime.exs is evaluated after
 # the environment file, so setting any of it unconditionally would silently overwrite the test values,
 # which for the rate limits are deliberately permissive (integration tests make many connections), and
@@ -410,18 +414,20 @@ if config_env() != :test do
   config :malachi,
     tcp_port: String.to_integer(System.get_env("MALACHI_TCP_PORT") || "4040"),
     dashboard_port: String.to_integer(System.get_env("MALACHI_DASHBOARD_PORT") || "4041"),
-    console_port: String.to_integer(System.get_env("MALACHI_CONSOLE_PORT") || "4042"),
-    # Off starts no console listener; the dashboard and the broker are unaffected either way.
+    # Off takes away the console, its API and the browser login; the probes, the metrics and the scripts' login stay.
     console_enabled: System.get_env("MALACHI_CONSOLE_ENABLED") != "false",
     # How old a sample of costly state the console reads may be before it is taken again
     # (`Malachi.Console.Sampler`): the most each such read costs is one per interval, however many look.
-    console_sample_ms:
-      Malachi.Config.checked(
-        parse_int.("MALACHI_CONSOLE_SAMPLE_MS", 1_000),
-        :console_sample_ms,
-        1_000,
-        &(is_integer(&1) and &1 > 0)
-      ),
+    console_sample_ms: positive_int.("MALACHI_CONSOLE_SAMPLE_MS", :console_sample_ms, 1_000),
+    # What one address and one user may hold of the console's listener (`Malachi.Console.ConnectionCap`,
+    # `Malachi.Console.Stream`), and the proxies whose address stands for many clients.
+    console_max_connections_per_ip:
+      positive_int.("MALACHI_CONSOLE_MAX_CONN_PER_IP", :console_max_connections_per_ip, 128),
+    console_proxy_addresses:
+      Malachi.Config.addresses("MALACHI_CONSOLE_PROXY_ADDRESSES", System.get_env("MALACHI_CONSOLE_PROXY_ADDRESSES")),
+    console_max_streams_per_user:
+      positive_int.("MALACHI_CONSOLE_MAX_STREAMS_PER_USER", :console_max_streams_per_user, 8),
+    console_max_streams: positive_int.("MALACHI_CONSOLE_MAX_STREAMS", :console_max_streams, 256),
     # Rate limiting configuration
     auth_rate_limit: parse_int.("MALACHI_AUTH_RATE_LIMIT", 10),
     auth_rate_window_ms: parse_int.("MALACHI_AUTH_RATE_WINDOW_MS", 60_000),
@@ -497,10 +503,10 @@ config :malachi,
   dashboard_api_rate_window_ms: parse_int.("MALACHI_DASHBOARD_API_RATE_WINDOW_MS", 60_000),
   api_token_rate_limit: parse_int.("MALACHI_API_TOKEN_RATE_LIMIT", 300),
   api_token_rate_window_ms: parse_int.("MALACHI_API_TOKEN_RATE_WINDOW_MS", 60_000),
-  # Whether the session cookie is marked Secure. Off by default because `Malachi.Dashboard` listens with
-  # `:gen_tcp.listen` and has no TLS path, so the transport it actually serves is plain HTTP, and a browser
+  # Whether the session cookie is marked Secure. Off by default because `Malachi.Console.Endpoint`
+  # has no TLS path, so the transport it actually serves is plain HTTP, and a browser
   # refuses to store a Secure cookie from a non-trustworthy origin. Turn it on when a TLS-terminating proxy
-  # sits in front, which is the only shape where the dashboard is reached over HTTPS. This deliberately does
+  # sits in front, which is the only shape where the console is reached over HTTPS. This deliberately does
   # not read `enable_tls`: that switch describes the broker listener on another port.
   dashboard_secure_cookie: System.get_env("MALACHI_DASHBOARD_SECURE_COOKIE") == "true",
   # CORS configuration
@@ -510,7 +516,7 @@ config :malachi,
        nil -> ["*"]
        str -> String.split(str, ",") |> Enum.map(&String.trim/1)
      end),
-  # Security headers. Unset (or blank) means Malachi.Dashboard.SecurityHeaders.default_csp/0, the one place the
+  # Security headers. Unset (or blank) means Malachi.HTTP.SecurityHeaders.default_csp/0, the one place the
   # default policy is written.
   dashboard_csp: System.get_env("MALACHI_DASHBOARD_CSP"),
   # Header limits; see config/config.exs for what happens past each.

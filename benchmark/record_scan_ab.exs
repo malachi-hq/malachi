@@ -15,18 +15,32 @@
 #                 unequal records and a 16 MiB batch, so the first reads scan cold         limit: p999 and
 #                 segments; this tree in every arm                                         the longest stall
 #   open          this tree alone: opening a search over a topic of 4000 sealed            recorded, no
-#                 segments (the metadata sample and the broker's view), and the two         limit
-#                 reads of a lag pass over it (the metadata, and the range ends)
+#                 segments (the metadata sample and the broker's view), the two reads       limit
+#                 of a lag pass over it (the metadata, and the range ends), and what
+#                 the console's mirror asks of the broker: all of the metadata, what
+#                 changed when nothing did and when a segment opened, against a copy
 #   group_lag     produce and consume while the consumer group lag is measured every        the 95% interval
 #                 second, 15 times as often as it ships (branch arm), or never (main       up to 5% slower
 #                 arms), with 50 groups on a topic of 4000 sealed segments and on the
 #                 topic produced to; this tree in every arm
+#   console       produce and consume while 8 tabs of the console are open (branch         the 95% interval
+#                 arm) or none is (main arms): 8 live streams, and in each the topics,     up to 5% slower,
+#                 a topic's segments, the consumer groups with 25 in view and the          flushes included
+#                 signals, as often as the screens ask, with `/ready` every second,
+#                 over the 4000 segments and 100 groups of group_lag; this tree in
+#                 every arm, on one node, so it says nothing of the calls a cluster's
+#                 nodes make to each other
+#   console_X     one part of what the tabs of console ask, alone, to tell which part a      the same, to
+#                 cost comes from: streams, lists (topics, segments, groups and            find a cost, not
+#                 signals), groups (the standing of those in view) or ready                to pass
+#
+# AB_SEGMENTS changes the 4000 segments of open, group_lag and console, for how a cost grows with them.
 #
 # The searches use a key prefix nothing matches, so they read every range from the start and hand out
 # nothing: the most a search reads for the least it shows. A produce sample is 32 closed-loop producers over
 # TCP in the node's own BEAM, so the numbers are relative, not a ceiling. Every produce sample also carries
 # the broker's and its replication server's queue lengths, the broker's memory and its garbage collections,
-# the p999 and the longest append, and what the searches read.
+# the p999 and the longest append, how long the segment flushes took, and what the searches read.
 #
 #   AB_MODE=sample AB_CASE=scan_record AB_ARM=branch mix run --no-start benchmark/record_scan_ab.exs
 #   AB_MODE=analyze AB_RESULTS=dir AB_OUT=file mix run --no-start benchmark/record_scan_ab.exs
@@ -53,7 +67,20 @@ defmodule RecordScanAB do
   @scan_topic "ab-scan"
   @searches 4
   @lag_groups 50
-  @produce_cases ~w(routes scan_record scan_batch cold group_lag)
+  @console_parts ~w(streams lists groups ready)
+  @console_cases ["console" | Enum.map(@console_parts, &("console_" <> &1))]
+  @produce_cases ~w(routes scan_record scan_batch cold group_lag) ++ @console_cases
+  @tabs 8
+  # what the screens ask for while they are open, and how often (assets/src/screens): the lists, the segments of a
+  # topic's side sheet, and the standing of the 25 groups in view, which a tab asks for four at a time
+  @tab_reads [
+    {"/api/v1/topics?page_size=1000", 10_000},
+    {"/api/v1/topics/#{@scan_topic}/segments?page_size=1000", 10_000},
+    {"/api/v1/groups?page_size=1000", 10_000},
+    {"/api/v1/signals", 15_000}
+  ]
+  @tab_groups for i <- 1..25, do: "/api/v1/groups/ab-group-#{i}?topic=#{@scan_topic}"
+  @groups_at_once 4
   @tolerance_pct 5
 
   # --- samples ---
@@ -65,8 +92,12 @@ defmodule RecordScanAB do
     view = for _ <- 1..5, do: timed(fn -> {:ok, _view} = BrokerServer.scan_view(@broker, @scan_topic) end)
     {:ok, built} = BrokerServer.scan_view(@broker, @scan_topic)
     commit_groups(@scan_topic)
-    lag_views = for _ <- 1..5, do: timed(fn -> {:ok, [_view]} = MetadataServer.query(control_plane(), &Metadata.lag_views/1) end)
+
+    lag_views =
+      for _ <- 1..5, do: timed(fn -> {:ok, [_view]} = MetadataServer.query(control_plane(), &Metadata.lag_views/1) end)
+
     range_ends = for _ <- 1..5, do: timed(fn -> BrokerServer.range_ends(@broker) end)
+    mirrored = mirror_costs()
 
     ABRun.emit(%{
       p50: PairedStats.median(view),
@@ -76,7 +107,8 @@ defmodule RecordScanAB do
       view_bytes: :erlang.external_size(built),
       lag_views_us: PairedStats.median(lag_views),
       range_ends_us: PairedStats.median(range_ends),
-      segments: 4_000
+      mirror: mirrored,
+      segments: sealed_segments()
     })
   end
 
@@ -107,6 +139,20 @@ defmodule RecordScanAB do
     end)
   end
 
+  def sample("console" <> part = kase, arm) when kase in @console_cases do
+    start_node()
+    preload_sealed()
+    commit_groups(@scan_topic)
+
+    if arm == "branch" do
+      parts = if part == "", do: @console_parts, else: [String.trim_leading(part, "_")]
+      seen = open_tabs(parts)
+      produce_sample(false, fn -> tabs_seen(seen, parts) end)
+    else
+      produce_sample(false)
+    end
+  end
+
   def sample("cold", arm) do
     start_node()
     preload_cold()
@@ -131,9 +177,10 @@ defmodule RecordScanAB do
   # `extra` is what the case itself adds to the sample, taken once the load is over.
   defp produce_sample(searching?, extra \\ fn -> %{} end) do
     {:ok, root} = BrokerServer.create_topic(@broker, @topic, 4)
-    if System.get_env("AB_CASE") == "group_lag", do: commit_groups(@topic)
+    if System.get_env("AB_CASE") in ["group_lag" | @console_cases], do: commit_groups(@topic)
     seconds = env("AB_DUR", 12)
     watcher = watch()
+    flushes = watch_flushes()
     scan = if searching?, do: start_searches()
     consumer = start_consumer(root)
     latencies = TcpProducer.run(@topic, seconds)
@@ -149,6 +196,7 @@ defmodule RecordScanAB do
       records_per_s: length(latencies) * TcpProducer.batch() / seconds,
       consume: PairedStats.summarize(consumed),
       node: stop_watching(watcher),
+      flush: PairedStats.summarize(flushes.()),
       scan: read
     })
     |> Map.merge(extra.())
@@ -157,11 +205,44 @@ defmodule RecordScanAB do
 
   # --- the data the searches read ---
 
-  # One range with 4000 sealed segments that exist in the control plane only.
+  # What the broker takes to answer the console's mirror, against handing over all of its metadata. A second apart, as
+  # the console samples, so the metadata was read again from the control plane in between, as on every node.
+  defp mirror_costs do
+    ask = fn since ->
+      Process.sleep(1_100)
+      started = System.monotonic_time(:microsecond)
+      {version, _changes} = BrokerServer.metadata_changes(@broker, since, 30_000)
+      {System.monotonic_time(:microsecond) - started, version}
+    end
+
+    {first_us, version} = ask.(nil)
+
+    {unchanged, version} = Enum.map_reduce(1..5, version, fn _, since -> ask.(since) end)
+
+    {opened, _version} =
+      Enum.map_reduce(1..5, version, fn i, since ->
+        {:ok, _root} = BrokerServer.create_topic(@broker, "ab-mirror-#{i}", 4)
+        {:ok, _placements} = BrokerServer.produce(@broker, "ab-mirror-#{i}", [Record.new("v", key: "k")])
+        ask.(since)
+      end)
+
+    copy = for _ <- 1..5, do: timed(fn -> BrokerServer.metadata(@broker) end)
+
+    %{
+      first_us: first_us,
+      unchanged_us: PairedStats.median(unchanged),
+      segment_opened_us: PairedStats.median(opened),
+      copy_us: PairedStats.median(copy)
+    }
+  end
+
+  defp sealed_segments, do: env("AB_SEGMENTS", 4_000)
+
+  # One range with that many sealed segments that exist in the control plane only.
   defp preload_sealed do
     {:ok, root} = BrokerServer.create_topic(@broker, @scan_topic, 4)
 
-    for command <- seal_commands(root, 4_000) do
+    for command <- seal_commands(root, sealed_segments()) do
       {:ok, :ok} = MetadataServer.command(control_plane(), command, 30_000)
     end
   end
@@ -291,6 +372,107 @@ defmodule RecordScanAB do
       duration_ms_max: List.last(durations),
       refused: seen.refused
     })
+  end
+
+  # --- the tabs of the console ---
+
+  # Each tab is a session of its own: a stream it keeps reading and the lists it asks for again, over HTTP as a
+  # browser does. One more client asks `/ready`, as an orchestrator does. Only the `parts` named are asked.
+  defp open_tabs(parts) do
+    {:ok, _apps} = Application.ensure_all_started(:inets)
+    :ok = :httpc.set_options(max_sessions: 4 * @tabs)
+    :ok = Malachi.Auth.add_user("ab-operator", "ab-operator-pass", [:admin])
+    {:ok, seen} = Agent.start_link(fn -> %{events: 0, reads: 0, refused: []} end)
+
+    for _tab <- 1..@tabs do
+      {:ok, token} = Malachi.Auth.authenticate("ab-operator", "ab-operator-pass", {127, 0, 0, 1})
+      if "streams" in parts, do: spawn_link(fn -> follow_stream(token, seen) end)
+
+      for {path, every} <- @tab_reads,
+          "lists" in parts,
+          do: spawn_link(fn -> ask_forever([path], token, every, seen) end)
+
+      for lane <- 0..(@groups_at_once - 1), "groups" in parts do
+        paths = @tab_groups |> Enum.drop(lane) |> Enum.take_every(@groups_at_once)
+        spawn_link(fn -> ask_forever(paths, token, 30_000, seen) end)
+      end
+    end
+
+    if "ready" in parts, do: spawn_link(fn -> ask_forever(["/ready"], nil, 1_000, seen) end)
+    seen
+  end
+
+  defp follow_stream(token, seen) do
+    {:ok, socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, Malachi.Console.Endpoint.port(), [:binary, active: false])
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "GET /api/v1/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n",
+        "Authorization: Bearer #{token}\r\n\r\n"
+      ])
+
+    {:ok, "HTTP/1.1 200 " <> _rest} = :gen_tcp.recv(socket, 0, 10_000)
+    read_events(socket, seen)
+  end
+
+  # A stream that ends takes the sample down with it: a tab that lost its stream costs less than one that did not.
+  defp read_events(socket, seen) do
+    {:ok, data} = :gen_tcp.recv(socket, 0, 60_000)
+    events = data |> :binary.matches("\nevent:") |> length()
+    Agent.update(seen, &%{&1 | events: &1.events + events})
+    read_events(socket, seen)
+  end
+
+  # The `paths` one after another, and all of them again after `every`.
+  defp ask_forever(paths, token, every, seen) do
+    Enum.each(paths, &ask(&1, token, seen))
+    Process.sleep(every)
+    ask_forever(paths, token, every, seen)
+  end
+
+  defp ask(path, token, seen) do
+    url = ~c"http://127.0.0.1:#{Malachi.Console.Endpoint.port()}#{path}"
+    headers = if token, do: [{~c"authorization", ~c"Bearer #{token}"}], else: []
+
+    {:ok, {{_version, status, _reason}, _headers, _body}} =
+      :httpc.request(:get, {url, headers}, [timeout: 30_000], body_format: :binary)
+
+    Agent.update(seen, fn counts ->
+      counts = %{counts | reads: counts.reads + 1}
+      if status == 200, do: counts, else: %{counts | refused: [{path, status} | counts.refused]}
+    end)
+  end
+
+  # Tabs that read nothing, or were refused, would pass for tabs that cost nothing.
+  defp tabs_seen(seen, parts) do
+    %{events: events, reads: reads, refused: refused} = Agent.get(seen, & &1)
+
+    least = %{"lists" => @tabs * length(@tab_reads), "groups" => @tabs * length(@tab_groups), "ready" => 5}
+    due = least |> Map.take(parts) |> Map.values() |> Enum.sum()
+
+    if ("streams" in parts and events < @tabs) or reads < due or refused != [],
+      do: raise("the tabs saw #{events} events and #{reads} answers, refused: #{inspect(Enum.uniq(refused))}")
+
+    %{tab_events: events, tab_reads: reads}
+  end
+
+  # How long every segment flush took, in us, from here until the function it answers is called.
+  defp watch_flushes do
+    {:ok, durations} = Agent.start_link(fn -> [] end)
+    handler = "record-scan-ab-flushes"
+
+    :telemetry.attach(
+      handler,
+      [:malachi, :storage, :flush],
+      fn _event, %{duration_us: took}, _meta, _config -> Agent.cast(durations, &[took | &1]) end,
+      nil
+    )
+
+    fn ->
+      :telemetry.detach(handler)
+      Agent.get(durations, & &1)
+    end
   end
 
   # --- the consumer ---
@@ -424,7 +606,7 @@ defmodule RecordScanAB do
 
   def analyze(results, out) do
     ran = results |> File.ls!() |> Enum.filter(&File.dir?(Path.join(results, &1))) |> Enum.sort()
-    verdicted = Enum.filter(ran, &(&1 in ~w(routes scan_record scan_batch group_lag)))
+    verdicted = Enum.filter(ran, &(&1 in (@produce_cases -- ["cold"])))
 
     cases =
       Enum.flat_map(verdicted, fn name ->
@@ -434,7 +616,7 @@ defmodule RecordScanAB do
           {name <> " produce", name, &stats/1, tolerance},
           {name <> " us per 1000 records", name, &per_record/1, tolerance},
           {name <> " consume", name, &consume/1, tolerance}
-        ]
+        ] ++ if(name in @console_cases, do: [{name <> " flush", name, &flush/1, tolerance}], else: [])
       end)
 
     recorded = Map.new(Enum.filter(ran, &(&1 in @produce_cases)), &{&1, recorded(results, &1)})
@@ -462,6 +644,11 @@ defmodule RecordScanAB do
 
   defp consume(output) do
     %{"p50" => p50, "p99" => p99} = ABRun.marked(output)["consume"]
+    %{p50: p50, p99: p99}
+  end
+
+  defp flush(output) do
+    %{"p50" => p50, "p99" => p99} = ABRun.marked(output)["flush"]
     %{p50: p50, p99: p99}
   end
 

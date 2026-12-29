@@ -55,7 +55,7 @@ defmodule Malachi.Console.ReadApiMultinodeTest do
 
     Application.put_env(:malachi, :console_fanout, nodes: nodes, timeout_ms: 2_000)
     token = AccessHelper.account!("multinode_viewer", [], :viewer)
-    response = AccessHelper.call(:console, "GET", "/api/v1/producers", token, [])
+    response = AccessHelper.call("GET", "/api/v1/producers", token, [])
 
     assert %{
              status: 200,
@@ -72,7 +72,7 @@ defmodule Malachi.Console.ReadApiMultinodeTest do
 
     # the cluster view asks the same nodes what each says about itself: the node with no producer directory
     # can answer that one, the node that went away cannot
-    cluster = AccessHelper.call(:console, "GET", "/api/v1/cluster", token, [])
+    cluster = AccessHelper.call("GET", "/api/v1/cluster", token, [])
     assert %{status: 200, json: %{"unsupported_nodes" => [^unsupported]}} = cluster
     assert cluster.json["unanswered_nodes"] == [Atom.to_string(gone)]
   end

@@ -17,6 +17,7 @@ defmodule Malachi.Console.Reads do
   alias Malachi.Console.Access
   alias Malachi.Console.Samples
   alias Malachi.Consumer.FirstUnread
+  alias Malachi.Flags
   alias Malachi.Metadata
   alias Malachi.Metrics
   alias Malachi.Storage.FormatMarker
@@ -188,6 +189,76 @@ defmodule Malachi.Console.Reads do
       blocked: Metrics.blocked_segments()
     }
   end
+
+  @signals_window_seconds 300
+
+  # The counters a signal is raised from when they grow, each the sum of the snapshot fields named here.
+  defp signal_counters do
+    %{
+      orphaned_fences: [[:operations, :orphaned_fences]],
+      scrub_verified: [[:operations, :scrub_segments_verified]],
+      scrub_unrepairable: [[:operations, :scrub_segments_unrepairable]],
+      storage_failures: [
+        [:operations, :storage_failure_enospc],
+        [:operations, :storage_failure_eio],
+        [:operations, :storage_failure_eacces],
+        [:operations, :storage_failure_other]
+      ],
+      retention_sweeps: [[:operations, :retention_sweeps]],
+      consumer_records_expired: [[:operations, :consumer_records_expired]],
+      unexpected_messages: [[:operations, :unexpected_messages, Elixir.Access.all(), :count]]
+    }
+  end
+
+  @doc """
+  What this node knows that may need an operator's attention, for `Malachi.Console.Signals`: how much each
+  counter grew over the history it keeps (`nil` with fewer than two samples), the ranges its healers could not
+  seal (`nil` when none here reported), the copies its scrubber found damaged and the ones whose storage failed,
+  and what it runs. From one sample (`Malachi.Console.Samples.signals/1`); one that could not be taken now exits,
+  which the fan-out counts as a node that did not answer, since an old report would hide what began after it.
+  """
+  @spec signals() :: Malachi.Console.Signals.report()
+  def signals do
+    case Samples.signals(fn -> {:ok, read_signals()} end) do
+      {:ok, %{value: report, stale: false}} -> report
+      _stale_or_unavailable -> exit(:signals_unavailable)
+    end
+  end
+
+  defp read_signals do
+    health = copy_health()
+    {window, growth} = counter_growth()
+    versions = machine_versions()
+    format = format_marker()
+
+    %{
+      version: release_version(),
+      window_seconds: window,
+      growth: growth,
+      blocked: if(Metrics.blocked_ranges(), do: health.blocked),
+      damaged: health.damaged,
+      failed: health.failed,
+      machine_versions: versions,
+      rollback_floor: Flags.rollback_floor([%{format: format, machine_versions: versions}]),
+      retention_interval_ms: Application.get_env(:malachi, :retention_interval_ms, 60_000)
+    }
+  end
+
+  defp counter_growth do
+    case Metrics.history_edges(@signals_window_seconds) do
+      nil ->
+        {0, nil}
+
+      {first, last} ->
+        growth =
+          Map.new(signal_counters(), fn {name, paths} -> {name, max(sum(last, paths) - sum(first, paths), 0)} end)
+
+        {last.timestamp - first.timestamp, growth}
+    end
+  end
+
+  defp sum(%{system: system}, paths),
+    do: paths |> Enum.flat_map(&List.wrap(get_in(system, &1))) |> Enum.sum()
 
   @doc """
   Where this node's copies of some segments end, by segment id, for the blocked ranges listing and for the plan of a

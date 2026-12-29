@@ -1,18 +1,22 @@
 defmodule Malachi.Console.AccessView do
   @moduledoc """
-  The Access view's sessions and lockouts (section 6.10 of `docs/design/operator-interfaces.md`), for
-  `GET /api/v1/sessions` and `GET /api/v1/lockouts`, both at the `admin` role since they name users and
-  the addresses they come from.
+  The Access view's users, sessions and lockouts (section 6.10 of `docs/design/operator-interfaces.md`), for
+  `GET /api/v1/users`, `GET /api/v1/sessions` and `GET /api/v1/lockouts`, all at the `admin` role since they
+  name users, what they may do and the addresses they come from.
 
   **Sessions** are per node: each node keeps its own, so the listing gathers every alive node's
   (`Malachi.Console.Reads.sessions/0`). A session is named by its digest
   (`Malachi.Console.Access.session_digest/1`), never by any part of its token, which would hand a live
   session to whoever reads the listing.
 
+  **Users and grants** are replicated too, and both come from the replicas of the node that answers.
+
   **Lockouts** are replicated: every node's replica of the lockout store holds the whole cluster's
   (`Malachi.Auth.LockoutManager.locked_accounts/0`), so the node that answers reads its own.
   """
 
+  alias Malachi.Auth.AclRegistry
+  alias Malachi.Console.Access
   alias Malachi.IPAddress
   alias Malachi.Text
 
@@ -44,6 +48,30 @@ defmodule Malachi.Console.AccessView do
       "locked_at" => iso8601(lockout.locked_at, :millisecond),
       "locked_until" => iso8601(lockout.locked_until, :millisecond),
       "remaining_ms" => lockout.time_remaining_ms
+    }
+  end
+
+  @doc """
+  An account as JSON, from the sample of `Malachi.Console.Samples.users/0`: its console role as stored
+  (`role`) and as it adds up with its wire permissions (`effective_role`), and every grant it holds.
+  """
+  @spec render_user(map(), map()) :: map()
+  def render_user(user, %{created_at: created_at, grants: grants}) do
+    effective = Access.effective_role(user.permissions, user.role)
+
+    %{
+      "username" => Text.printable(user.username),
+      "permissions" => Enum.map(user.permissions, &Atom.to_string/1),
+      "role" => user.role && Atom.to_string(user.role),
+      "effective_role" => effective && Atom.to_string(effective),
+      "created_at" => iso8601(created_at[user.username], :millisecond),
+      "acls" =>
+        for {_username, operation, resource} <- Enum.sort(Map.get(grants, user.username, [])) do
+          %{
+            "operation" => Atom.to_string(operation),
+            "resource" => resource |> AclRegistry.render_resource() |> Text.printable()
+          }
+        end
     }
   end
 

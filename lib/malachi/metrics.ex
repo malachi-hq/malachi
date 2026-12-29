@@ -215,6 +215,11 @@ defmodule Malachi.Metrics do
     {reader, label} = retention_reader(topic, group)
     key = {:retention_skip, topic, reader, label, origin, span, cause}
     :ets.update_counter(@metrics_table, key, [{2, 1}, {3, offsets}], {key, 0, 0})
+    # What a consumer's own committed position lost, in one counter the history keeps.
+    if origin == :cursor and cause == :expired do
+      :ets.update_counter(@metrics_table, :consumer_records_expired, {2, offsets}, {:consumer_records_expired, 0})
+    end
+
     :ok
   end
 
@@ -502,6 +507,7 @@ defmodule Malachi.Metrics do
   @spec record_retention_sweep(non_neg_integer()) :: :ok
   def record_retention_sweep(duration_us) do
     %{histogram: histogram} = :persistent_term.get(@retention_sweep_key)
+    :ets.update_counter(@metrics_table, :retention_sweeps, {2, 1}, {:retention_sweeps, 0})
     Histogram.record(histogram, duration_us)
   end
 
@@ -1036,6 +1042,8 @@ defmodule Malachi.Metrics do
         sealed_copies_unsettled: get_counter({:sealed_copies_settled, :failed}),
         sealed_records_dropped: get_counter(:sealed_records_dropped),
         reconcile_degraded: reconcile_degraded_counts(),
+        retention_sweeps: get_counter(:retention_sweeps),
+        consumer_records_expired: get_counter(:consumer_records_expired),
         unexpected_messages: unexpected_message_counts()
       },
       distribution: %{
@@ -1215,5 +1223,27 @@ defmodule Malachi.Metrics do
     :ets.select(:malachi_metrics_history, [
       {{:"$1", :"$2"}, [{:>=, :"$1", cutoff}], [:"$2"]}
     ])
+  end
+
+  @doc """
+  The oldest and the newest sample of the last `seconds`, for what changed between them without copying the
+  ones in the middle, or `nil` with fewer than two.
+  """
+  @spec history_edges(pos_integer()) :: {map(), map()} | nil
+  def history_edges(seconds) do
+    cutoff = System.system_time(:second) - seconds
+    oldest = :ets.next(:malachi_metrics_history, cutoff - 1)
+    newest = :ets.last(:malachi_metrics_history)
+
+    with true <- is_integer(oldest) and is_integer(newest) and oldest < newest,
+         [{_from, first}] <- :ets.lookup(:malachi_metrics_history, oldest),
+         [{_to, last}] <- :ets.lookup(:malachi_metrics_history, newest) do
+      {first, last}
+    else
+      _too_few -> nil
+    end
+  rescue
+    # the table goes with the metrics server, and a read between a crash and the restart finds none
+    ArgumentError -> nil
   end
 end

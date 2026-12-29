@@ -4,7 +4,7 @@ defmodule Malachi.Console.Stream do
   `Malachi.Console.StreamHub`, discriminated by `event:` (section 10.5 of
   `docs/design/operator-interfaces.md`).
 
-  What the wire carries, against what today's dashboard stream does not:
+  What the wire carries, against a plain repetition of the whole overview:
 
     * an `id:` on every event, which a client sends back as `Last-Event-ID` to resume (the hub describes
       how a resume either replays what it missed or says it cannot);
@@ -13,9 +13,17 @@ defmodule Malachi.Console.Stream do
       closes a quiet stream;
     * deltas rather than a whole snapshot every second.
 
+  A node that is stopping ends its streams at once, and their clients come back to it, or to another node, on their own.
+
   A refusal before the stream opens keeps its status (401, 403, 429 as `application/problem+json`, from
   `Malachi.Console.Api`), because the client reads the stream through `fetch` and can re-authenticate on
   it. Once the 200 is sent, an error is an `error` event on the stream.
+
+  A user may have 8 streams open at once and a node 256 (`:console_max_streams_per_user`,
+  `:console_max_streams`); past either, the answer is a 429 (`errors.streams.limit_reached`) naming the bound.
+  The slot is taken before the 200 is sent, and returned however the stream ends (`Malachi.Console.Slots`). The
+  connection closes with the stream. A client that goes away ends its stream at once, without waiting for the next
+  write to fail, or reloading a page a few times would use up its user's slots.
 
   The stream is authorized when it opens, as `Malachi.Console.Access` describes, and checked again while it
   runs: it ends once the session or API token that opened it no longer admits it
@@ -29,16 +37,64 @@ defmodule Malachi.Console.Stream do
 
   import Plug.Conn
 
+  alias Malachi.Console.ConnectionCap
+  alias Malachi.Console.HeaderDeadline
+  alias Malachi.Console.Response
+  alias Malachi.Console.Slots
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
 
   @retry_ms 5_000
   @default_heartbeat_ms 15_000
   @behind_threshold 100
+  @default_per_user 8
+  @default_per_node 256
 
-  @doc "Opens the stream on an authorized `conn` and serves it until the client goes away or `access` ends."
+  @doc """
+  Opens the stream on an authorized `conn` and serves it until the client goes away or `access` ends, or answers
+  429 when its user, or the node, has as many open as it may.
+  """
   @spec serve(Plug.Conn.t(), StreamAccess.t(), keyword()) :: Plug.Conn.t()
   def serve(conn, access, opts \\ []) do
+    {scope, holder} = holder(access)
+    limits = limits()
+
+    case Slots.take(:streams, holder, limits) do
+      :ok ->
+        # counted as a stream from here on, and no longer as one of its address's connections
+        ConnectionCap.release()
+
+        try do
+          open(conn, access, opts)
+        after
+          Slots.give_back(:streams)
+        end
+
+      {:error, :key} ->
+        Response.problem(conn, {:stream_limit, scope, limits.key})
+
+      {:error, :node} ->
+        Response.problem(conn, {:stream_limit, :node, limits.node})
+
+      {:error, :unavailable} ->
+        Response.problem(conn, :streams_unavailable)
+    end
+  end
+
+  # With authentication off every client is the same nobody, so they are told apart by address.
+  defp holder(%{subject: %{username: username}}) when is_binary(username), do: {:user, {:user, username}}
+  defp holder(%{origin: %{ip: ip}}), do: {:address, {:address, ip}}
+
+  @doc "How many streams one user, and this node, may have open."
+  @spec limits() :: Slots.limits()
+  def limits do
+    %{
+      key: Application.get_env(:malachi, :console_max_streams_per_user, @default_per_user),
+      node: Application.get_env(:malachi, :console_max_streams, @default_per_node)
+    }
+  end
+
+  defp open(conn, access, opts) do
     hub = Keyword.get(opts, :hub, StreamHub)
     heartbeat = Keyword.get_lazy(opts, :heartbeat_ms, &heartbeat_ms/0)
     last_event_id = last_event_id(conn)
@@ -48,12 +104,15 @@ defmodule Malachi.Console.Stream do
       |> put_resp_header("content-type", "text/event-stream")
       |> put_resp_header("cache-control", "no-store")
       |> put_resp_header("x-accel-buffering", "no")
+      # what comes after a stream would be a connection nobody counts
+      |> put_resp_header("connection", "close")
       |> send_chunked(200)
 
     with {:ok, conn} <- chunk(conn, "retry: #{@retry_ms}\n\n"),
          {:ok, monitor} <- watch_hub(hub),
          {:ok, conn, last} <- write_events(conn, StreamHub.subscribe(last_event_id, hub), last_event_id) do
-      loop(conn, %{hub: hub, heartbeat: heartbeat, last: last, monitor: monitor, access: access})
+      client = HeaderDeadline.watch_client()
+      loop(conn, %{hub: hub, heartbeat: heartbeat, last: last, monitor: monitor, access: access, client: client})
     else
       # no hub to stream from: the client reconnects and finds one
       :no_hub -> halt(conn)
@@ -62,7 +121,7 @@ defmodule Malachi.Console.Stream do
     end
   end
 
-  # Runs until a write fails, which is how a client that went away shows, or until the access it was opened
+  # Runs until the client goes away, which its connection says or else a failed write, or until the access it was opened
   # with ends: the response is then over.
   defp loop(conn, state) do
     case StreamAccess.check(state.access) do
@@ -71,8 +130,8 @@ defmodule Malachi.Console.Stream do
     end
   end
 
-  # The client is still there, so the connection may carry another request: leave the hub and take its
-  # messages out of the mailbox, or they would pile up in a process that no longer reads them.
+  # The client is still there, and the connection closes behind the response: leave the hub, and take its
+  # messages out of the mailbox, so none is read as something else on the way out.
   defp end_stream(conn, state) do
     StreamHub.unsubscribe(state.hub)
     Process.demonitor(state.monitor, [:flush])
@@ -99,6 +158,22 @@ defmodule Malachi.Console.Stream do
 
         {:DOWN, monitor, :process, _hub, _reason} when monitor == state.monitor ->
           resubscribe(conn, state)
+
+        {:tcp_closed, client} when client == state.client ->
+          {:error, :closed}
+
+        {:tcp_error, client, reason} when client == state.client ->
+          {:error, reason}
+
+        # The endpoint is stopping: end the response now, or the node would wait for this stream. The message goes back
+        # for the connection itself, which stops on it.
+        {:EXIT, _supervisor, :shutdown} = stop ->
+          send(self(), stop)
+          :stopping
+
+        # A stream takes nothing from its client. Not asking for more leaves the rest unread in the socket.
+        {:tcp, client, _data} when client == state.client ->
+          {:ok, conn, state.last}
       after
         # Waking for an access check sends a heartbeat too: one early comment costs less than keeping two clocks.
         StreamAccess.wait_ms(state.access, state.heartbeat) -> heartbeat(conn, state.last)
@@ -107,6 +182,7 @@ defmodule Malachi.Console.Stream do
     case written do
       {:ok, conn, last} -> loop(conn, %{state | last: last})
       {:ok, conn, last, monitor} -> loop(conn, %{state | last: last, monitor: monitor})
+      :stopping -> end_stream(conn, state)
       {:error, _closed} -> halt(conn)
     end
   end

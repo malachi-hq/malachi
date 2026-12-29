@@ -206,7 +206,7 @@ defmodule Malachi.Metrics.PrometheusTest do
     assert length(Regex.scan(~r/^malachi_segments\{/m, out)) == 4
   end
 
-  test "domain_violations gauge is emitted per topic, defaulting to 0 when absent" do
+  test "domain_violations gauge is emitted per topic, and left out where nobody could count" do
     topics = [
       %{
         name: "events",
@@ -225,7 +225,18 @@ defmodule Malachi.Metrics.PrometheusTest do
         segment_count: 0,
         segment_formats: @formats,
         total_bytes: 0,
-        groups: []
+        groups: [],
+        domain_violations: 0
+      },
+      %{
+        name: "unmeasured",
+        range_count: 1,
+        active_range_count: 1,
+        segment_count: 0,
+        segment_formats: @formats,
+        total_bytes: 0,
+        groups: [],
+        domain_violations: nil
       }
     ]
 
@@ -234,6 +245,7 @@ defmodule Malachi.Metrics.PrometheusTest do
     assert out =~ "# TYPE malachi_domain_violations gauge\n"
     assert out =~ ~s(malachi_domain_violations{topic="events"} 3)
     assert out =~ ~s(malachi_domain_violations{topic="orders"} 0)
+    refute out =~ ~s(malachi_domain_violations{topic="unmeasured"})
   end
 
   test "no topic series are emitted when there are no topics" do

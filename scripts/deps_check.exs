@@ -59,10 +59,10 @@ defmodule DepsCheck do
   @auth_suite "mix test test/malachi/auth/jwt_provider_test.exs test/malachi/auth/jwt_validator_test.exs " <>
                 "test/malachi/auth/oidc_config_test.exs test/oidc_auth_test.exs"
   @tracing_suite "mix test test/malachi/stream_tracing_test.exs test/malachi/cluster/scrubber_tracing_test.exs"
-  @runtime_suite "mix test test/malachi/wire_test.exs test/dashboard_test.exs test/acl_enforcement_test.exs " <>
+  @runtime_suite "mix test test/malachi/wire_test.exs test/malachi/console/root_test.exs test/acl_enforcement_test.exs " <>
                    "test/auth_test.exs test/malachi/telemetry"
-  @http_suite "mix test test/malachi/http test/malachi/dashboard test/malachi/console test/dashboard_security_test.exs " <>
-                "test/dashboard_security_headers_test.exs test/dashboard_content_length_test.exs " <>
+  @http_suite "mix test test/malachi/http test/malachi/console test/dashboard_security_test.exs " <>
+                "test/dashboard_content_length_test.exs " <>
                 "test/http_transport_contract_test.exs"
 
   # The gates, cheapest first: a group stops at its first failure, so the order is the order they run.
@@ -212,6 +212,7 @@ defmodule DepsCheck do
     "benchee" => :tool,
     "benchee_html" => :tool,
     "stream_data" => :tool,
+    "jsv" => :tool,
     "jason" => :runtime,
     "telemetry" => :runtime,
     "inet_cidr" => :runtime,

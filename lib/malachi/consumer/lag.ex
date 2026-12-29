@@ -9,7 +9,7 @@ defmodule Malachi.Consumer.Lag do
   same arithmetic retention keeps a group's records by. What a node that did not answer leads is `:unknown`,
   never a count without it.
 
-  The operator API (`Malachi.Console.Api`) measures one group by it, range by range (`of_group/5`), and
+  The operator API (`Malachi.Console.Api`) measures one group by it, range by range (`of_group/5`, `of_groups/4`), and
   `Malachi.Consumer.LagReporter` every group of a vnode, one number per topic (`of_views/2`).
 
   The metadata and the ends are read at different times, so a count can be off by what was appended or committed in
@@ -53,11 +53,36 @@ defmodule Malachi.Consumer.Lag do
   """
   @spec of_group(Metadata.t(), Metadata.group(), Metadata.topic_name(), Metadata.offsets(), keyword()) :: group_lag()
   def of_group(metadata, group, topic, positions, opts \\ []) do
+    metadata |> of_groups(topic, [{group, positions}], opts) |> Map.fetch!(group)
+  end
+
+  @doc """
+  `of_group/5` of several groups of one topic, by group. The topic's segments are gone over once and each node that leads
+  a range is asked once, however many the groups.
+  """
+  @spec of_groups(Metadata.t(), Metadata.topic_name(), [{Metadata.group(), Metadata.offsets()}], keyword()) ::
+          %{Metadata.group() => group_lag()}
+  def of_groups(metadata, topic, groups, opts) do
     {times?, opts} = Keyword.pop(opts, :times, false)
     lag_view = Metadata.lag_view(metadata, topic)
     view = ConsumerMarks.view_of_spans(lag_view.ranges, lag_view.sealed)
-    {tails, missing} = tails(%{topic => Map.take(lag_view.active, Map.keys(positions))}, opts)
+    committed = Enum.flat_map(groups, fn {_group, positions} -> Map.keys(positions) end)
+    {tails, missing} = tails(%{topic => Map.take(lag_view.active, committed)}, opts)
 
+    Map.new(groups, fn {group, positions} ->
+      # a node that did not answer is missing to the groups that have a position in a range it leads
+      led_by =
+        for {_start, leader} <- Map.values(Map.take(lag_view.active, Map.keys(positions))),
+            leader,
+            do: Nodes.node_of(leader)
+
+      missing = Map.new(missing, fn {kind, nodes} -> {kind, Enum.filter(nodes, &(&1 in led_by))} end)
+      times = if times?, do: &times(metadata, group, topic, &1, opts), else: fn _firsts -> {%{}, nobody()} end
+      {group, lag(lag_view, view, positions, tails, missing, times)}
+    end)
+  end
+
+  defp lag(lag_view, view, positions, tails, missing, read_times) do
     readers =
       for range <- lag_view.ranges, is_map_key(positions, range.id) do
         own = %{view | readers: [range]}
@@ -73,10 +98,7 @@ defmodule Malachi.Consumer.Lag do
           into: %{},
           do: {range.id, position}
 
-    {times, times_missing} =
-      if times? and firsts != %{},
-        do: times(metadata, group, topic, firsts, opts),
-        else: {%{}, nobody()}
+    {times, times_missing} = if firsts != %{}, do: read_times.(firsts), else: {%{}, nobody()}
 
     %{
       records: records,

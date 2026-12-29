@@ -1,8 +1,8 @@
 defmodule DockerfileStaticAssetsTest do
-  # Malachi.Dashboard.Assets reads priv/static/dashboard while it compiles (#38). An image that runs
-  # `mix compile` before copying priv/static fails to build, and benchmark/Dockerfile.loadtest is the image
-  # every drill and cluster benchmark runs its brokers on, so a missed COPY there broke them all while the
-  # release image still built. Every Dockerfile that compiles Malachi is checked here, without Docker.
+  # `mix compile` links the priv directory it finds into the build, so priv/static comes before it, and it is only
+  # that part of priv: the rest of a checkout's priv holds gitignored keys. benchmark/Dockerfile.loadtest is the
+  # image every drill and cluster benchmark runs its brokers on, and no job builds it on a pull request that does
+  # not touch it. Every Dockerfile that compiles Malachi is checked here, without Docker.
   use ExUnit.Case, async: true
 
   @root Path.expand("../..", __DIR__)

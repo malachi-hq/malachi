@@ -17,6 +17,7 @@ defmodule Malachi.Config do
   alias Malachi.Auth.ConsoleRole
   alias Malachi.Cluster.Policy
   alias Malachi.I18n
+  alias Malachi.IPAddress
 
   # The control plane a single node runs when MALACHI_LOG_CLUSTER is not set (`log_cluster/2`).
   @default_log_cluster :malachi_log
@@ -180,6 +181,29 @@ defmodule Malachi.Config do
   """
   @spec integer(String.t(), String.t() | nil, value) :: integer() | value when value: term()
   def integer(var, raw, default), do: parsed(var, raw, default, &Integer.parse/1, "a whole number")
+
+  @doc """
+  The addresses in `raw`, separated by commas: none when the variable is absent or blank. One that is not an
+  address stops the node, for the reason `integer/3` gives: skipped, it would leave the operator believing it
+  was in force.
+
+  ## Examples
+
+      iex> Malachi.Config.addresses("MALACHI_X", nil)
+      []
+
+      iex> Malachi.Config.addresses("MALACHI_X", "10.0.0.7, ::1")
+      [{10, 0, 0, 7}, {0, 0, 0, 0, 0, 0, 0, 1}]
+  """
+  @spec addresses(String.t(), String.t() | nil) :: [:inet.ip_address()]
+  def addresses(var, raw) do
+    for item <- String.split(raw || "", ",", trim: true), item = String.trim(item), item != "" do
+      case IPAddress.parse(item) do
+        {:ok, address} -> address
+        :error -> raise "#{var} must be IP addresses separated by commas, got: #{inspect(item)}"
+      end
+    end
+  end
 
   @doc """
   A retention bound from `raw`: `nil` when the variable is absent or blank (the rule is off), otherwise a

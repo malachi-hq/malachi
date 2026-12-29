@@ -319,25 +319,27 @@ defmodule Malachi.Cluster.PlacementTest do
     end
   end
 
-  describe "domain_violations/4" do
+  describe "domain_violations/3" do
     @dattrs2 %{a1: %{"rack" => "a"}, a2: %{"rack" => "a"}, b1: %{"rack" => "b"}, c1: %{"rack" => "c"}}
 
     test "flags segments spanning fewer than min_domains distinct domains" do
       metadata = with_segments([{"diverse", [:a1, :b1, :c1]}, {"concentrated", [:a1, :a2]}], rf: 3)
 
-      assert Placement.domain_violations(metadata, "rack", @dattrs2, 2) == ["concentrated"]
+      assert Placement.domain_violations(metadata, 2, fn _segment -> [spread: {"rack", @dattrs2}] end) == [
+               "concentrated"
+             ]
     end
 
     test "empty when every segment meets the target" do
       metadata = with_segments([{"s1", [:a1, :b1]}, {"s2", [:b1, :c1]}], rf: 2)
 
-      assert Placement.domain_violations(metadata, "rack", @dattrs2, 2) == []
+      assert Placement.domain_violations(metadata, 2, fn _segment -> [spread: {"rack", @dattrs2}] end) == []
     end
 
     test "a higher target flags more segments and results are sorted" do
       metadata = with_segments([{"z", [:a1, :b1]}, {"a", [:a1, :b1, :c1]}], rf: 3)
 
-      assert Placement.domain_violations(metadata, "rack", @dattrs2, 3) == ["z"]
+      assert Placement.domain_violations(metadata, 3, fn _segment -> [spread: {"rack", @dattrs2}] end) == ["z"]
     end
   end
 

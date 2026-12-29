@@ -1,15 +1,14 @@
 defmodule Malachi.HTTP.Problem do
   @moduledoc """
-  The one error shape of every HTTP surface, the legacy dashboard (`Malachi.Dashboard`) and the console
-  (`Malachi.Console.Router`): an RFC 9457 `application/problem+json` body whose `type` is a **translation
+  The one error shape of the HTTP endpoint (`Malachi.Console.Router`): an RFC 9457 `application/problem+json` body whose `type` is a **translation
   key** and whose data travel in extension members, as section 10.3 of
   `docs/design/operator-interfaces.md` sets. The body carries no `title` or `detail`: `Malachi.I18n.locale/0`
   is node global, so a phrase translated here would come out in the node's language rather than the
   operator's, and the client translates the key itself.
 
   `from_error/1` is the single map from an error a handler meets to its status, key and members, so two
-  endpoints meeting the same error answer it the same way. `build/2` and `for_error/1` are pure and
-  return the status, the headers and the encoded body, which each endpoint frames with its own transport.
+  routes meeting the same error answer it the same way. `build/2` and `for_error/1` are pure and
+  return the status, the headers and the encoded body, which `Malachi.Console.Response` sends.
 
   ## Example
 
@@ -44,6 +43,7 @@ defmodule Malachi.HTTP.Problem do
     "errors.http.unsupported_media_type" => 415,
     "errors.http.header_fields_too_large" => 431,
     "errors.http.rate_limited" => 429,
+    "errors.streams.limit_reached" => 429,
     "errors.users.exists" => 409,
     "errors.users.not_found" => 404,
     "errors.users.invalid_permissions" => 400,
@@ -188,6 +188,9 @@ defmodule Malachi.HTTP.Problem do
 
   defp classify({:rate_limited, retry_after_ms}),
     do: {"errors.http.rate_limited", %{"retry_after_ms" => retry_after_ms}}
+
+  defp classify({:stream_limit, scope, limit}),
+    do: {"errors.streams.limit_reached", %{"scope" => Atom.to_string(scope), "limit" => limit}}
 
   defp classify(:user_exists), do: {"errors.users.exists", %{}}
   defp classify(:user_not_found), do: {"errors.users.not_found", %{}}

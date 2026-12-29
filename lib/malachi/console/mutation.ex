@@ -10,20 +10,13 @@ defmodule Malachi.Console.Mutation do
 
   ## The flow
 
-  1. **Origin.** With authentication disabled, the request must address the node as `localhost` or by an IP
-     literal (`host_allowed?/1`); anything else is `403 errors.auth.host_rejected`. A page that reached the
-     node through DNS rebinding has a name of its own as its host. This is not access control: whoever can
-     reach the port can set the header. The headers then pass the login's own check
-     (`Malachi.Dashboard.LoginGuard.check_headers/1`): `application/json` only, which a cross-origin page
-     cannot send without a preflight the console never grants, and `Sec-Fetch-Site` `cross-site` or
-     `same-site` refused. Both before the body is read.
-  2. **Body.** At most #{64 * 1024} bytes, with its length stated: a `content-length` above it is refused
-     before anything is read, and so is a chunked body (`411 errors.http.length_required`), whose pieces
-     each restart the server's wait for the next and would let a body sent a byte at a time hold the
-     connection for hours. The stated length is read in pieces against a deadline for the whole of it
-     (`Malachi.HTTP.Limits.recv_timeout_ms/0`), so it cannot hold the connection longer than headers may.
-     `413 errors.http.payload_too_large`, `411` and `408 errors.http.request_timeout` close the connection.
-     It must be a JSON object; an empty body is `{}`.
+  1. **Origin.** `Malachi.Console.RequestGuard.check/2`: with authentication disabled the request must address
+     the node as `localhost` or by an IP literal, or it is `403 errors.auth.host_rejected`; then the headers
+     pass the login's own check, `application/json` only and no `Sec-Fetch-Site` from another site. Both
+     before the body is read.
+  2. **Body.** `Malachi.Console.RequestBody.read_json/1`: a JSON object of at most #{64 * 1024} bytes, with its
+     length stated, read against one deadline. `413 errors.http.payload_too_large`,
+     `411 errors.http.length_required` and `408 errors.http.request_timeout` close the connection.
   3. **Parse, then plan.** The mutation validates the request and plans it against fresh state, read the
      way the change will be checked (linearizably, never from a cache). A plan the change would be refused
      with is refused here too, so the dry run of a refused change is the refusal.
@@ -91,19 +84,14 @@ defmodule Malachi.Console.Mutation do
   authentication disabled, or a budget of `0`, there is none.
   """
 
-  import Plug.Conn
-
   alias Malachi.AdminCall
   alias Malachi.AuditLog
   alias Malachi.Console.Access
+  alias Malachi.Console.RequestBody
+  alias Malachi.Console.RequestGuard
   alias Malachi.Console.Response
-  alias Malachi.Dashboard.LoginGuard
-  alias Malachi.HTTP.Limits
   alias Malachi.HTTP.Problem
   alias Malachi.IPAddress
-
-  @max_body_bytes 64 * 1024
-  @read_length 16 * 1024
 
   # How many differences a 409 lists.
   @max_changes 100
@@ -166,10 +154,6 @@ defmodule Malachi.Console.Mutation do
 
   @optional_callbacks audit_refusal: 1, audit_request: 1, with_caller: 2
 
-  @doc "The largest request body a mutation takes, in bytes."
-  @spec max_body_bytes() :: pos_integer()
-  def max_body_bytes, do: @max_body_bytes
-
   @doc """
   Serves the request `conn` for `module`'s mutation, with the path's `params`, as a dry run or an apply, for
   `subject` (already admitted by `Malachi.Console.Access.admit/3`).
@@ -178,9 +162,8 @@ defmodule Malachi.Console.Mutation do
   def run(conn, module, params, subject, mode) do
     context = %{module: module, mode: mode, actor: Access.actor(subject), ip: IPAddress.format(conn.remote_ip)}
 
-    with :ok <- check_host(conn, subject),
-         :ok <- LoginGuard.check_headers(headers(conn)),
-         {:ok, body, conn} <- read_json(conn),
+    with :ok <- RequestGuard.check(conn, subject),
+         {:ok, body, conn} <- RequestBody.read_json(conn),
          {:ok, expected, body} <- take_expected(body, mode),
          {:ok, request} <- module.parse(params, body) do
       planned(conn, context, with_caller(module, request, subject), expected)
@@ -188,33 +171,6 @@ defmodule Malachi.Console.Mutation do
       {:error, reason, %Plug.Conn{} = conn} -> refuse_early(conn, context, reason)
       {:error, reason} -> refuse_early(conn, context, reason)
     end
-  end
-
-  @doc """
-  Whether `host` (the request's, without its port) may address a mutation while authentication is
-  disabled: `localhost`, with or without a trailing dot and in any case, or an IP literal, which DNS
-  rebinding cannot produce.
-
-      iex> Malachi.Console.Mutation.host_allowed?("LOCALHOST.")
-      true
-
-      iex> Malachi.Console.Mutation.host_allowed?("[::1]")
-      true
-
-      iex> Malachi.Console.Mutation.host_allowed?("10.0.0.7")
-      true
-
-      iex> Malachi.Console.Mutation.host_allowed?("localhost.attacker.example")
-      false
-
-      iex> Malachi.Console.Mutation.host_allowed?("")
-      false
-
-  """
-  @spec host_allowed?(String.t()) :: boolean()
-  def host_allowed?(host) when is_binary(host) do
-    name = host |> String.downcase() |> String.trim_trailing(".")
-    name == "localhost" or ip_literal?(name)
   end
 
   @doc """
@@ -250,75 +206,7 @@ defmodule Malachi.Console.Mutation do
 
   defp change(path, expected, actual), do: %{"path" => path, "expected" => expected, "actual" => actual}
 
-  # ---- origin and body ------------------------------------------------------------------------------------
-
-  defp check_host(_conn, %{authenticated: true}), do: :ok
-  defp check_host(conn, _anonymous), do: if(host_allowed?(conn.host), do: :ok, else: {:error, :host_rejected})
-
-  defp ip_literal?(name) do
-    literal = name |> String.trim_leading("[") |> String.trim_trailing("]")
-    match?({:ok, _address}, :inet.parse_strict_address(String.to_charlist(literal)))
-  end
-
-  defp headers(conn), do: Map.new(conn.req_headers)
-
-  defp read_json(conn) do
-    with {:ok, conn} <- check_length(conn),
-         {:ok, raw, conn} <- read_all(conn, [], 0, System.monotonic_time(:millisecond) + Limits.recv_timeout_ms()) do
-      decode(raw, conn)
-    end
-  end
-
-  defp check_length(conn) do
-    case get_req_header(conn, "content-length") do
-      [] ->
-        if get_req_header(conn, "transfer-encoding") == [], do: {:ok, conn}, else: {:error, :length_required, conn}
-
-      [value | _rest] ->
-        case Integer.parse(value) do
-          {length, ""} when length > @max_body_bytes -> {:error, :payload_too_large, conn}
-          {length, ""} when length >= 0 -> {:ok, conn}
-          _malformed -> {:error, :invalid_request, conn}
-        end
-    end
-  end
-
-  defp read_all(conn, acc, size, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, :request_timeout, conn}
-    else
-      case read_piece(conn, remaining) do
-        {:ok, data, conn} -> collect(conn, [acc, data], size + byte_size(data), :done, deadline)
-        {:more, data, conn} -> collect(conn, [acc, data], size + byte_size(data), :more, deadline)
-        {:error, :timeout} -> {:error, :request_timeout, conn}
-        {:error, _reason} -> {:error, :invalid_request, conn}
-      end
-    end
-  end
-
-  # Bandit raises rather than answers when a read times out, which would skip the refusal's audit entry and
-  # its problem: the timeout is answered here like any other.
-  defp read_piece(conn, remaining) do
-    read_body(conn, length: @read_length, read_length: @read_length, read_timeout: remaining)
-  rescue
-    error in Bandit.HTTPError ->
-      if error.plug_status == :request_timeout, do: {:error, :timeout}, else: reraise(error, __STACKTRACE__)
-  end
-
-  defp collect(conn, _acc, size, _state, _deadline) when size > @max_body_bytes, do: {:error, :payload_too_large, conn}
-  defp collect(conn, acc, _size, :done, _deadline), do: {:ok, IO.iodata_to_binary(acc), conn}
-  defp collect(conn, acc, size, :more, deadline), do: read_all(conn, acc, size, deadline)
-
-  defp decode("", conn), do: {:ok, %{}, conn}
-
-  defp decode(raw, conn) do
-    case Jason.decode(raw) do
-      {:ok, %{} = body} -> {:ok, body, conn}
-      _not_an_object -> {:error, :invalid_request, conn}
-    end
-  end
+  # ---- expectation ------------------------------------------------------------------------------------
 
   # A dry run sends no expectation; an apply must send one, an object, which is not the mutation's to parse.
   defp take_expected(body, :dry_run) do
@@ -462,11 +350,6 @@ defmodule Malachi.Console.Mutation do
       mutation: context.module.name(),
       reason: problem_type(reason)
     })
-
-    conn =
-      if reason in [:payload_too_large, :request_timeout, :length_required],
-        do: put_resp_header(conn, "connection", "close"),
-        else: conn
 
     problem(conn, reason, nil)
   end

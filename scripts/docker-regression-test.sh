@@ -83,7 +83,7 @@ check_metrics_json() { ms_http_get /metrics "$TOKEN" '*/*' | grep -q 'topics'; }
 check_stream() {
     local code
     code="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
-        "$CURL" -s -o /dev/null --max-time 2 -K - -w '%{http_code}' "$DASHBOARD_URL/stream")"
+        "$CURL" -s -o /dev/null --max-time 2 -K - -w '%{http_code}' "$DASHBOARD_URL/api/v1/stream")"
     [ "$code" = 200 ]
 }
 
@@ -124,7 +124,7 @@ TOKEN="$(ms_login admin "$MALACHI_ADMIN_PASS")" || {
 echo -e "${GREEN}Dashboard authentication successful${NC}"
 echo ""
 
-# Test 1: Dashboard health check (with auth)
+# Test 1: The console is in the image (its page needs no session)
 run_test "Dashboard HTTP endpoint" check_dashboard_root
 
 # Test 2: Metrics endpoint (with auth)

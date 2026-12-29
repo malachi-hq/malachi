@@ -10,7 +10,7 @@ defmodule Malachi.Cluster.ServingGate do
   a store the cluster already runs. The boot (`Malachi.Application.start/2`)
   starts what every node needs to be admitted (`ra`, the stores' reconcilers, the task supervisor), then
   waits here, and only then starts what serves: the authentication with its default users, the log stack
-  with its ring seed and its broker, the client acceptor, the dashboard and the console. So a joiner never
+  with its ring seed and its broker, the client acceptor and the HTTP port. So a joiner never
   seeds a user or a ring over a cluster that has them, never starts a broker over a metadata member it does
   not have, and refuses client connections until it can serve them.
 

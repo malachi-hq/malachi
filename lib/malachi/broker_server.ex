@@ -492,6 +492,23 @@ defmodule Malachi.BrokerServer do
   def metadata(server), do: GenServer.call(server, :metadata)
 
   @doc """
+  What changed in the metadata since the version `since`, which an earlier call answered: the version of now, and the
+  changes to apply (`Malachi.Cluster.DSRSM.apply_changes/2`), `nil` when there are none. From any other `since`, the
+  whole of it, to apply over nothing. For one reader that asks again and again (`Malachi.Console.MetadataMirror`): the
+  server remembers the last answer alone.
+  """
+  @spec metadata_changes(GenServer.server(), reference() | nil, timeout()) ::
+          {reference(), {:from_nothing, DSRSM.changes()} | {:from_last, DSRSM.changes() | nil}}
+  def metadata_changes(server, since, timeout), do: GenServer.call(server, {:metadata_changes, since}, timeout)
+
+  @doc """
+  The failure domain policy placements are held to (`Malachi.Broker.failure_domains/1`), a few fields read from
+  the state, so a reader counts the violations over its own copy of the metadata instead of here.
+  """
+  @spec failure_domains(GenServer.server(), timeout()) :: Broker.failure_domains() | nil
+  def failure_domains(server, timeout \\ 5_000), do: GenServer.call(server, :failure_domains, timeout)
+
+  @doc """
   The `Malachi.Cluster.ReplicationServer` this broker owns, or `nil` when it was given an external
   broker set (the clustered shape, where the replication server is supervised and named separately).
 
@@ -503,9 +520,10 @@ defmodule Malachi.BrokerServer do
   def replication_ref(server), do: GenServer.call(server, :replication_ref)
 
   @doc """
-  The per-topic overview (`Malachi.Metadata.overview/1`) annotated with each topic's failure-domain
-  violation count (`Malachi.Broker.domain_violations/2`), computed from a single merged-metadata view.
+  The per-topic overview (`Malachi.Metadata.overview/1`). The answer holds no range or segment, so it stays small as
+  segments grow.
   """
+  @spec topics_overview(GenServer.server()) :: [map()]
   def topics_overview(server), do: GenServer.call(server, :topics_overview)
 
   @doc """
@@ -745,6 +763,8 @@ defmodule Malachi.BrokerServer do
       # segment and primary each was opened on. A stream whose range moves on is sent `{:stream_moved, ...}`
       # and dropped (`sweep_streams/1`).
       streams: %{},
+      # What the last `metadata_changes/3` answered from, as {version, vnodes}: the next is told what changed since.
+      metadata_answered: nil,
       # Open consume streams and waiting `fetch_range` calls, by range (`ConsumeIndex`).
       consume: ConsumeIndex.new(),
       # The view of each range whose readers were woken, built once per view epoch
@@ -1017,20 +1037,33 @@ defmodule Malachi.BrokerServer do
     {:reply, Broker.metadata(state.broker), state}
   end
 
+  def handle_call({:metadata_changes, since}, _from, state) do
+    vnodes = Broker.vnodes(state.broker)
+
+    case state.metadata_answered do
+      {^since, answered} ->
+        changes = DSRSM.changes(answered, vnodes)
+        version = if changes, do: make_ref(), else: since
+        {:reply, {version, {:from_last, changes}}, %{state | metadata_answered: {version, vnodes}}}
+
+      _another_or_none ->
+        version = make_ref()
+
+        {:reply, {version, {:from_nothing, DSRSM.changes(%{}, vnodes)}},
+         %{state | metadata_answered: {version, vnodes}}}
+    end
+  end
+
+  def handle_call(:failure_domains, _from, state) do
+    {:reply, Broker.failure_domains(state.broker), state}
+  end
+
   def handle_call(:replication_ref, _from, state) do
     {:reply, state.replication, state}
   end
 
   def handle_call(:topics_overview, _from, state) do
-    metadata = Broker.metadata(state.broker)
-    violations = Broker.domain_violations(state.broker, metadata)
-
-    overview =
-      metadata
-      |> Metadata.overview()
-      |> Enum.map(fn topic -> Map.put(topic, :domain_violations, Map.get(violations, topic.name, 0)) end)
-
-    {:reply, overview, state}
+    {:reply, state.broker |> Broker.metadata() |> Metadata.overview(), state}
   end
 
   def handle_call({:apply_heal, commands}, _from, state) do

@@ -10,9 +10,12 @@ defmodule Malachi.Console.MutationTest do
   alias Malachi.AuditLog
   alias Malachi.Console.Access
   alias Malachi.Console.Mutation
+  alias Malachi.Console.RequestBody
+  alias Malachi.Console.RequestGuard
   alias Malachi.Test.SealMutation
 
   doctest Mutation
+  doctest RequestGuard
 
   @subject %{authenticated: true, username: "seal_tester", role: :editor, api_token: nil}
 
@@ -199,13 +202,13 @@ defmodule Malachi.Console.MutationTest do
     end
 
     test "a body without a declared length is read in pieces and refused once it passes the limit" do
-      padded = Jason.encode!(%{"offset" => 1, "pad" => String.duplicate("x", Mutation.max_body_bytes())})
+      padded = Jason.encode!(%{"offset" => 1, "pad" => String.duplicate("x", RequestBody.max_bytes())})
       assert {413, _problem, response} = run(padded, :dry_run)
       assert get_resp_header(response, "connection") == ["close"]
 
       # Exactly at the limit is read.
-      fit = ~s({"offset": 1}) <> String.duplicate(" ", Mutation.max_body_bytes() - 13)
-      assert byte_size(fit) == Mutation.max_body_bytes()
+      fit = ~s({"offset": 1}) <> String.duplicate(" ", RequestBody.max_bytes() - 13)
+      assert byte_size(fit) == RequestBody.max_bytes()
       assert {200, _plan, _response} = run(fit, :dry_run)
     end
 

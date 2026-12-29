@@ -1,4 +1,4 @@
-.PHONY: build run test docker-build docker-run docker-push clean release docker-buildx docker-buildx-push docker-buildx-setup docker-validate docker-regression-test site-stage site-check site-serve site-jsonld site-motion
+.PHONY: console build run test docker-build docker-run docker-push clean release docker-buildx docker-buildx-push docker-buildx-setup docker-validate docker-regression-test site-stage site-check site-serve site-jsonld site-motion
 
 APP_NAME = malachi
 DOCKER_USERNAME ?= hectorcardoso
@@ -8,6 +8,13 @@ PLATFORMS ?= linux/amd64,linux/arm64
 build:
 	mix deps.get
 	mix compile
+
+# The web console's bundle, for a node run from this checkout. A release built without it is valid too: the node
+# serves everything but the console's pages.
+console:
+	cd assets && npm ci --no-audit --no-fund && npm run build
+	find priv/static/console -mindepth 1 ! -name .gitignore -delete
+	cp -R assets/dist/. priv/static/console/
 
 run:
 	mix run --no-halt

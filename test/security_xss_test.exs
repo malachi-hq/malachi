@@ -1,7 +1,7 @@
 defmodule Malachi.Security.XSSTest do
   use ExUnit.Case, async: true
 
-  alias Malachi.Dashboard.SecurityHeaders
+  alias Malachi.HTTP.SecurityHeaders
 
   @moduledoc """
   Security tests to prevent XSS (Cross-Site Scripting) attacks.

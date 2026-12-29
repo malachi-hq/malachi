@@ -16,7 +16,8 @@ defmodule Malachi.Storage.TailProof do
   these rules look for proof that the frame was written whole, and any one of them is enough:
 
     0. **The CRC verifies** over the extent the header declares. The frame is whole, and it was refused
-       for something outside the CRC (a base offset out of place) or after it (a version or attributes
+       for something outside the CRC (a base offset out of place, or a magic that rotted, into the other
+       format's included) or after it (a version or attributes
        this release does not know).
     1. **The CRC verifies at the internal length** of a record frame: the length its own fields add up
        to. The length field rotted; the payload did not.
@@ -60,13 +61,21 @@ defmodule Malachi.Storage.TailProof do
   @doc """
   `{:rot, reason}` when one of the rules proves the frame at `start` was written whole, else `:torn`.
 
-  `start` is where the last valid frame ended, `expected` the offset the damaged frame should hold,
+  `format` is the file's, `start` is where the last valid frame ended, `expected` the offset the damaged frame should hold,
   `file_size` the file's size, and `halt` why the scan stopped there. `reason` is the halt's own
   reason, or `:bad_length` when the scan ran out inside the frame.
   """
-  @spec prove(:file.io_device(), non_neg_integer(), non_neg_integer(), non_neg_integer(), term()) ::
+  @spec prove(:file.io_device(), Frames.format(), non_neg_integer(), non_neg_integer(), non_neg_integer(), term()) ::
           {:rot, atom()} | :torn
-  def prove(fd, start, expected, file_size, halt) do
+  def prove(fd, format, start, expected, file_size, halt) do
+    # Asked first, and whatever the magic says: a magic that rotted into the other format's names a frame of another
+    # shape, and every rule below would measure it by that.
+    if whole_frame?(fd, format, start, file_size),
+      do: {:rot, reason(halt)},
+      else: prove_as_named(fd, start, expected, file_size, halt)
+  end
+
+  defp prove_as_named(fd, start, expected, file_size, halt) do
     with {:ok, head} <- read(fd, start, @batch_header + @batch_fixed, file_size),
          kind when kind != nil <- Frames.detect(head) do
       extent = declared_extent(kind, head)
@@ -91,6 +100,13 @@ defmodule Malachi.Storage.TailProof do
       _no_frame -> :none
     end
   end
+
+  @doc """
+  Whether the CRC of the bytes at `position` verifies as a frame of `kind`, whatever its magic or its header's length say
+  (`reach/4`): a frame that was written whole.
+  """
+  @spec whole_frame?(:file.io_device(), :record | :batch, non_neg_integer(), non_neg_integer()) :: boolean()
+  def whole_frame?(fd, kind, position, file_size), do: match?({:proven, _extent}, reach(fd, kind, position, file_size))
 
   @doc """
   How far the damaged frame of `kind` at `position` reaches, so a scan can resume where it ends, or

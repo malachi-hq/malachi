@@ -9,10 +9,12 @@ defmodule Malachi.Console.ApiStreamTest do
   alias Malachi.Auth.SessionManager
   alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
+  alias Malachi.Console.Slots
   alias Malachi.Console.Stream, as: ConsoleStream
   alias Malachi.Console.StreamAccess
   alias Malachi.Console.StreamHub
   alias Malachi.Test.AccessHelper
+  alias Malachi.Test.ApiContract
   alias Malachi.Test.DashboardHelper
   alias Malachi.Test.HttpClient
 
@@ -53,8 +55,8 @@ defmodule Malachi.Console.ApiStreamTest do
   end
 
   # Opens the stream and answers the status line, the headers and a reader of what follows.
-  defp open(token, headers \\ []) do
-    {:ok, socket} = HttpClient.connect(Endpoint.port())
+  defp open(token, headers \\ [], port \\ Endpoint.port()) do
+    {:ok, socket} = HttpClient.connect(port)
     auth = if token, do: [{"Authorization", "Bearer #{token}"}], else: []
     :ok = HttpClient.send_raw(socket, HttpClient.encode("GET", "/api/v1/stream", auth ++ headers))
     {head, rest} = read_head(socket, "")
@@ -106,10 +108,22 @@ defmodule Malachi.Console.ApiStreamTest do
   defp rechunk(""), do: ""
   defp rechunk(data), do: Integer.to_string(byte_size(data), 16) <> "\r\n" <> data <> "\r\n"
 
-  defp event(block) do
-    for line <- String.split(block, "\n"), [key, value] = String.split(line, ": ", parts: 2), into: %{} do
-      if key == "data", do: {key, Jason.decode!(value)}, else: {key, value}
+  # The next block that is an event, past any heartbeat.
+  defp next_event(stream) do
+    case next_block(stream) do
+      {": " <> _heartbeat, stream} -> next_event(stream)
+      found -> found
     end
+  end
+
+  defp event(block) do
+    event =
+      for line <- String.split(block, "\n"), [key, value] = String.split(line, ": ", parts: 2), into: %{} do
+        if key == "data", do: {key, Jason.decode!(value)}, else: {key, value}
+      end
+
+    ApiContract.check_event!("/api/v1/stream", event["event"], event["data"])
+    event
   end
 
   test "the stream opens with an explicit retry and a snapshot, then carries numbered deltas", ctx do
@@ -260,6 +274,165 @@ defmodule Malachi.Console.ApiStreamTest do
     Application.delete_env(:malachi, :console_stream_heartbeat_ms)
   end
 
+  describe "the bounds on open streams" do
+    setup do
+      # A stream another test left open would still hold its slot.
+      :ok = Supervisor.terminate_child(Malachi.Supervisor, Slots)
+      {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, Slots)
+
+      on_exit(fn ->
+        for key <- [:console_max_streams_per_user, :console_max_streams], do: Application.delete_env(:malachi, key)
+      end)
+    end
+
+    defp refused(token) do
+      stream = open(token)
+      length = String.to_integer(stream.headers["content-length"])
+      assert byte_size(stream.buffer) <= length
+      body = if byte_size(stream.buffer) < length, do: stream.buffer <> recv!(stream.socket), else: stream.buffer
+      :gen_tcp.close(stream.socket)
+      {stream.status, stream.headers["content-type"], Jason.decode!(body)}
+    end
+
+    test "a user past theirs is a 429 before the stream opens, another is not, and a closed one frees its slot", ctx do
+      Application.put_env(:malachi, :console_max_streams_per_user, 1)
+      first = open(ctx.token)
+      assert %{status: 200, headers: %{"connection" => "close"}} = first
+      {_retry, _stream} = next_block(first)
+
+      assert {429, "application/problem+json" <> _charset, problem} = refused(ctx.token)
+      assert %{"type" => "errors.streams.limit_reached", "scope" => "user", "limit" => 1} = problem
+
+      other = open(AccessHelper.account!("stream_other", [], :viewer))
+      assert other.status == 200
+      :gen_tcp.close(other.socket)
+
+      :gen_tcp.close(first.socket)
+      wait_until(fn -> Slots.in_use(:streams) == %{} end)
+      assert %{status: 200, socket: socket} = open(ctx.token)
+      :gen_tcp.close(socket)
+    end
+
+    test "an open stream counts as a stream, and no longer as a connection of its address", ctx do
+      connections = fn -> Slots.in_use(:connections) |> Map.values() |> Enum.sum() end
+      before = connections.()
+      {:ok, idle} = HttpClient.connect(Endpoint.port())
+      wait_until(fn -> connections.() == before + 1 end)
+
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      assert map_size(Slots.in_use(:streams)) == 1
+      assert connections.() == before + 1
+
+      :gen_tcp.close(stream.socket)
+      :gen_tcp.close(idle)
+    end
+
+    test "a client that leaves a quiet stream frees its slot at once, not at the next write", ctx do
+      Application.put_env(:malachi, :console_stream, hub: ctx.hub, heartbeat_ms: 60_000)
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      {_snapshot, stream} = next_block(stream)
+      assert map_size(Slots.in_use(:streams)) == 1
+
+      :gen_tcp.close(stream.socket)
+      wait_until(fn -> Slots.in_use(:streams) == %{} end)
+    end
+
+    test "what a client sends while its stream runs changes nothing", ctx do
+      stream = open(ctx.token)
+      {_retry, stream} = next_block(stream)
+      {_snapshot, stream} = next_block(stream)
+      for _request <- 1..3, do: :ok = HttpClient.send_raw(stream.socket, HttpClient.encode("GET", "/health", []))
+
+      next!(ctx, 5)
+      {delta, stream} = next_event(stream)
+      assert %{"event" => "overview", "data" => %{"system" => %{"run_queue" => 5}}} = event(delta)
+      :gen_tcp.close(stream.socket)
+    end
+
+    test "a connection that breaks ends its stream" do
+      {:ok, subject} = Access.resolve(AccessHelper.account!("stream_broken", [], :viewer), {127, 0, 0, 1}, "")
+      access = StreamAccess.watch(subject, :viewer, %{token: "any", ip: "127.0.0.1", user_agent: ""})
+      # a plug test is no connection, so the stream watches the socket `nil`
+      send(self(), {:tcp_error, nil, :etimedout})
+      assert ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), access, heartbeat_ms: 60_000).halted
+      refute Map.has_key?(Slots.in_use(:streams), {:user, "stream_broken"})
+    end
+
+    test "the node has a bound of its own", ctx do
+      Application.put_env(:malachi, :console_max_streams, 1)
+      first = open(ctx.token)
+      other = AccessHelper.account!("stream_other", [], :viewer)
+      assert {429, _type, %{"scope" => "node", "limit" => 1}} = refused(other)
+      # what serves no stream still answers
+      assert %{status: 200} = HttpClient.get(Endpoint.port(), "/health")
+      :gen_tcp.close(first.socket)
+    end
+
+    test "a stream the server ends frees its slot, and its connection closes" do
+      {:ok, subject} = Access.resolve(AccessHelper.account!("stream_ended", [], :viewer), {127, 0, 0, 1}, "")
+      access = StreamAccess.watch(subject, :viewer, %{token: "not a session", ip: "127.0.0.1", user_agent: ""})
+
+      conn =
+        ConsoleStream.serve(
+          Plug.Test.conn(:get, "/api/v1/stream"),
+          %{access | due: System.monotonic_time(:millisecond)},
+          heartbeat_ms: 5_000
+        )
+
+      assert conn.halted
+      assert Plug.Conn.get_resp_header(conn, "connection") == ["close"]
+      refute Map.has_key?(Slots.in_use(:streams), {:user, "stream_ended"})
+    end
+
+    test "without authentication a stream is counted by address" do
+      Application.put_env(:malachi, :console_max_streams_per_user, 1)
+      access = StreamAccess.watch(Access.anonymous(), :viewer, %{token: nil, ip: "10.9.9.9", user_agent: ""})
+
+      task =
+        Task.async(fn ->
+          Slots.take(:streams, {:address, "10.9.9.9"}, ConsoleStream.limits()) && Process.sleep(:infinity)
+        end)
+
+      wait_until(fn -> Map.has_key?(Slots.in_use(:streams), {:address, "10.9.9.9"}) end)
+      conn = ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), access)
+      assert %{"scope" => "address", "limit" => 1} = Jason.decode!(conn.resp_body)
+      Task.shutdown(task, :brutal_kill)
+    end
+
+    test "a stream nobody can count is a 503" do
+      :ok = Supervisor.terminate_child(Malachi.Supervisor, Slots)
+
+      try do
+        access = StreamAccess.watch(Access.anonymous(), :viewer, %{token: nil, ip: "10.9.9.9", user_agent: ""})
+        assert %{status: 503} = ConsoleStream.serve(Plug.Test.conn(:get, "/api/v1/stream"), access)
+        # and the probes go on being answered
+        assert %{status: 200} = HttpClient.get(Endpoint.port(), "/health")
+      after
+        {:ok, _pid} = Supervisor.restart_child(Malachi.Supervisor, Slots)
+      end
+    end
+  end
+
+  test "an endpoint that stops ends its streams at once, each to its end", ctx do
+    Application.put_env(:malachi, :console_stream, hub: ctx.hub, heartbeat_ms: 60_000)
+    name = :"stream_stop_#{System.unique_integer([:positive])}"
+    start_supervised!({Endpoint, {0, name: name}}, id: name)
+
+    streams =
+      for _tab <- 1..4 do
+        {_retry, stream} = ctx.token |> open([], Endpoint.port(name)) |> next_block()
+        {_snapshot, stream} = next_block(stream)
+        stream
+      end
+
+    {stopped_us, :ok} = :timer.tc(fn -> stop_supervised(name) end)
+    # one connection killed at the shutdown timeout would take 2 s by itself
+    assert stopped_us < 1_500_000
+    for stream <- streams, do: assert({:ok, "0\r\n\r\n"} = :gen_tcp.recv(stream.socket, 0, 1_000))
+  end
+
   test "a closed stream leaves the hub", ctx do
     stream = open(ctx.token)
     {_retry, stream} = next_block(stream)
@@ -319,11 +492,9 @@ defmodule Malachi.Console.ApiStreamTest do
       :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
       assert ended?(stream)
 
-      # The connection outlives the stream and serves the next request, so the hub must have let go of it:
-      # otherwise every later event would pile up in a process that no longer reads them.
+      # The connection stopped counting against its address when the stream took over, so it closes with it.
       assert :sys.get_state(ctx.hub).subscribers == %{}
-      :ok = HttpClient.send_raw(stream.socket, HttpClient.encode("GET", "/api/v1/me", []))
-      assert {:ok, %{status: 401}, _rest} = HttpClient.recv(stream.socket)
+      assert {:error, :closed} = :gen_tcp.recv(stream.socket, 0, 2_000)
       assert open(ctx.secret).status == 401
     end
 
@@ -386,7 +557,7 @@ defmodule Malachi.Console.ApiStreamTest do
       :gen_tcp.close(stream.socket)
     end
 
-    test "with authentication disabled a stream on either endpoint has nothing that can end it", ctx do
+    test "with authentication disabled a stream has nothing that can end it", ctx do
       prior = Application.fetch_env(:malachi, :dashboard_auth_enabled)
 
       on_exit(fn ->
@@ -394,17 +565,9 @@ defmodule Malachi.Console.ApiStreamTest do
           {:ok, value} -> Application.put_env(:malachi, :dashboard_auth_enabled, value)
           :error -> Application.delete_env(:malachi, :dashboard_auth_enabled)
         end
-
-        Application.delete_env(:malachi, :dashboard_update_interval_ms)
       end)
 
       Application.put_env(:malachi, :dashboard_auth_enabled, false)
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
-
-      {:ok, dashboard} = DashboardHelper.connect()
-      :ok = :gen_tcp.send(dashboard, HttpClient.encode("GET", "/stream", []))
-      assert_open_for(dashboard, 500)
-      :gen_tcp.close(dashboard)
 
       console = open(nil)
       assert console.status == 200
@@ -417,43 +580,11 @@ defmodule Malachi.Console.ApiStreamTest do
       :gen_tcp.close(console.socket)
     end
 
-    test "the dashboard's /stream ends the same way, for a token and for a session", ctx do
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
-      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
-
-      [by_token, by_session] =
-        for credential <- [ctx.secret, ctx.token] do
-          dashboard_stream(credential)
-        end
-
-      # Past several checks it is still open.
-      assert_open_for(by_token, 300)
-
-      :ok = Auth.revoke_api_token("stream_viewer", "stream", "test")
-      assert {:closed, _rest} = read_to_end(by_token, "")
-      assert_open_for(by_session, 300)
-
-      :ok = Auth.logout(ctx.token)
-      assert {:closed, _rest} = read_to_end(by_session, "")
-    end
-
-    test "the dashboard's /stream is checked when it is due, however long it waits between events", ctx do
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 60_000)
-      on_exit(fn -> Application.delete_env(:malachi, :dashboard_update_interval_ms) end)
-
-      socket = dashboard_stream(ctx.token)
-      :ok = Auth.logout(ctx.token)
-      assert {:closed, _rest} = read_to_end(socket, "")
-    end
-
-    test "a session bound to its User-Agent keeps the dashboard's /stream it opened with it", _ctx do
+    test "a session bound to its User-Agent keeps the stream it opened with it", _ctx do
       binding = Application.fetch_env(:malachi, :session_ua_binding)
       Application.put_env(:malachi, :session_ua_binding, true)
-      Application.put_env(:malachi, :dashboard_update_interval_ms, 20)
 
       on_exit(fn ->
-        Application.delete_env(:malachi, :dashboard_update_interval_ms)
-
         case binding do
           {:ok, value} -> Application.put_env(:malachi, :session_ua_binding, value)
           :error -> Application.delete_env(:malachi, :session_ua_binding)
@@ -461,19 +592,12 @@ defmodule Malachi.Console.ApiStreamTest do
       end)
 
       {:ok, token} = SessionManager.create_session("stream_viewer", [], "127.0.0.1", "browser/1")
-      socket = dashboard_stream(token, [{"User-Agent", "browser/1"}])
-      assert_open_for(socket, 500)
+      stream = open(token, [{"User-Agent", "browser/1"}])
+      assert stream.status == 200
+      assert_open_for(stream.socket, 500)
       :ok = Auth.logout(token)
-      assert {:closed, _rest} = read_to_end(socket, "")
-    end
-
-    defp dashboard_stream(token, headers \\ []) do
-      {:ok, socket} = DashboardHelper.connect()
-      on_exit(fn -> :gen_tcp.close(socket) end)
-      auth = [{"Authorization", "Bearer #{token}"} | headers]
-      :ok = :gen_tcp.send(socket, HttpClient.encode("GET", "/stream", auth))
-      assert {:ok, "HTTP/1.1 200 OK" <> _head} = :gen_tcp.recv(socket, 0, 5_000)
-      socket
+      assert ended?(stream)
+      :gen_tcp.close(stream.socket)
     end
   end
 end

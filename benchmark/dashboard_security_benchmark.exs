@@ -26,10 +26,10 @@ defmodule DashboardSecurityBenchmark do
 
     Benchee.run(
       %{
-        "Dashboard HTML (authenticated)" => fn ->
+        "Console page" => fn ->
           request_dashboard_html(token)
         end,
-        "Dashboard HTML (no auth - simulated)" => fn ->
+        "Console page (connection only)" => fn ->
           # Simulate no-auth by measuring connection overhead only
           request_dashboard_html_no_validation(token)
         end,
@@ -136,8 +136,9 @@ defmodule DashboardSecurityBenchmark do
     case :gen_tcp.connect({127, 0, 0, 1}, @dashboard_port, [:binary, active: false], 1000) do
       {:ok, socket} ->
         request = """
-        GET /stream?token=#{token} HTTP/1.1\r
+        GET /api/v1/stream HTTP/1.1\r
         Host: localhost\r
+        Authorization: Bearer #{token}\r
         \r
         """
         
@@ -217,11 +218,9 @@ defmodule DashboardSecurityBenchmark do
   end
 
   defp generate_security_headers do
-    # The real code path, not a copy of it: a hand-written list drifts from the module (this one had lost
-    # HSTS, CORS and the configured CSP), and then the benchmark measures something the server never runs.
-    response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html></html>"
-
-    Malachi.Dashboard.SecurityHeaders.add_security_headers(response, "/")
+    # The real code path, not a copy of it: a hand-written list drifts from the module, and then the benchmark
+    # measures something the server never runs.
+    Malachi.HTTP.SecurityHeaders.headers("/")
   end
 
   defp validate_token(token) do

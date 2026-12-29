@@ -27,11 +27,8 @@ defmodule Malachi.Console.Assets do
   startup, or one below a directory swapped for a link, is refused at request time instead of served.
   `unchanged?/1` says what that check cannot see.
 
-  The manifest is handed to the plug as its options (`plug: {Malachi.Console.Router, opts}`), so no
-  global state is involved. The price is memory: plug options are copied into every connection
-  process, so each open connection holds its own copy of the manifest (large binaries excepted, which
-  the VM shares), and the total grows with the number of files times the number of connections. It is
-  bounded by `:console_max_connections`.
+  The manifest is published once, in `:persistent_term`, and the plug's options hold only its key (`publish/1`): plug
+  options are copied into every connection's process, and connections share the one manifest instead.
   """
 
   require Logger
@@ -58,6 +55,25 @@ defmodule Malachi.Console.Assets do
         }
 
   @type t :: %{files: %{required(String.t()) => entry()}, index: entry()} | :absent
+
+  @typedoc "Where a manifest is published for the requests to read."
+  @type key :: {module(), binary()}
+
+  @doc """
+  Publishes a manifest and answers its key. What the endpoint hands its plug is copied into every connection's
+  process, and a manifest lists every file of the bundle, so connections share this one instead. The key comes from
+  the manifest, so an endpoint that restarts over the same bundle leaves nothing behind.
+  """
+  @spec publish(t()) :: key()
+  def publish(manifest) do
+    key = {__MODULE__, manifest |> :erlang.term_to_binary() |> :erlang.md5()}
+    :persistent_term.put(key, manifest)
+    key
+  end
+
+  @doc "The manifest published under `key`."
+  @spec published(key()) :: t()
+  def published(key), do: :persistent_term.get(key)
 
   # A file under assets/ whose name ends in a build hash, as Vite writes it (app-B9x1C4d5.js), never
   # has different bytes under the same name, so a browser may keep it for a year without asking.

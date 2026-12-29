@@ -79,7 +79,8 @@ Requires Elixir `~> 1.19` / OTP 28+.
 git clone https://github.com/malachi-hq/malachi.git
 cd malachi
 mix deps.get
-iex -S mix        # starts the broker: TCP on 4040, dashboard on 4041
+make console      # optional, needs Node 22.18 or later: the web console's pages on http://localhost:4041
+iex -S mix        # starts the broker: TCP on 4040, HTTP on 4041
 ```
 
 The quickest way to see the model is a client in that `iex` session. `Malachi.Loadtest.Client` speaks the
@@ -207,11 +208,10 @@ cd malachi
 docker-compose up -d
 ```
 
-Access the dashboard at: http://localhost:4041
+Open the web console at: http://localhost:4041
 
 Every host port the stack publishes can be moved, so two stacks (two checkouts) can run side by side:
-`MALACHI_TCP_PORT` (4040), `MALACHI_DASHBOARD_PORT` (4041), `MALACHI_CONSOLE_PORT` (4042),
-`JAEGER_UI_PORT` (16686), `OTLP_PORT` (4318) and `PROMETHEUS_PORT` (9090), each defaulting to the value in parentheses, plus a `COMPOSE_PROJECT_NAME`
+`MALACHI_TCP_PORT` (4040), `MALACHI_DASHBOARD_PORT` (4041), `JAEGER_UI_PORT` (16686), `OTLP_PORT` (4318) and `PROMETHEUS_PORT` (9090), each defaulting to the value in parentheses, plus a `COMPOSE_PROJECT_NAME`
 of its own. They change only the ports on your machine; inside the containers nothing moves.
 
 ### Build Locally (All Platforms)
@@ -236,11 +236,11 @@ Malachi ships with security hardening on by default:
 
 - **TLS 1.2/1.3 Enforcement** - Required by default in production with certificate validation at startup
 - **Argon2 Password Hashing** - Industry-standard password hashing replacing SHA-256
-- **Rate Limiting** - Token bucket limiting on authentication (TCP and dashboard login), keyed by IP
+- **Rate Limiting** - Token bucket limiting on authentication (TCP and HTTP login), keyed by IP
 - **Connection Controls** - Per-IP and global connection limits to prevent DoS
 - **Input Validation** - Topic name allowlist (path-traversal safe), a configurable frame-size cap, and malformed-frame handling at the connection boundary
 - **Streaming Backpressure** - credit-window flow control on push subscriptions (a slow consumer applies backpressure instead of overflowing)
-- **Dashboard Security** - CSP, HSTS, CORS, X-Frame-Options, authentication required by default
+- **Web Console Security** - CSP, HSTS, CORS, X-Frame-Options, authentication required by default
 - **Audit Logging** - JSON-formatted security event logging with automatic rotation
 - **Account Lockout** - Progressive lockout after failed authentication attempts
 - **Atom Exhaustion Prevention** - BEAM atom table monitoring with configurable thresholds
@@ -254,12 +254,11 @@ For complete configuration, see [SECURITY.md](SECURITY.md) and the [Security Har
 | Port | Description |
 |------|-------------|
 | 4040 | TCP log protocol (binary) |
-| 4041 | Web Dashboard |
-| 4042 | Operator console (see [Operations](docs/guides/operations.md#the-console-endpoint)) |
+| 4041 | HTTP: the web console and its API, health checks and metrics (see [Operations](docs/guides/operations.md#the-http-endpoint)) |
 
 ## 📈 Observability
 
-Unauthenticated HTTP endpoints on the dashboard port (for load balancers and k8s probes):
+Unauthenticated HTTP endpoints on port 4041 (for load balancers and k8s probes):
 
 | Endpoint | Purpose | Returns |
 |----------|---------|---------|
@@ -276,7 +275,7 @@ readinessProbe: { httpGet: { path: /ready,  port: 4041 } }
 ### Prometheus metrics
 
 `GET /metrics` serves the **Prometheus text exposition** (v0.0.4) when the scraper asks for it
-(`Accept: text/plain`), and the JSON dashboard payload otherwise, same path, content-negotiated. Series
+(`Accept: text/plain`), and JSON otherwise, same path, content-negotiated. Series
 are namespaced `malachi_`: BEAM health (`malachi_process_count`, `malachi_memory_bytes`,
 `malachi_uptime_seconds`, …), security counters (`malachi_rate_limit_blocked_total`,
 `malachi_failed_auth_total`, `malachi_tls_handshakes_total`, …), operation totals fed by the telemetry
@@ -376,10 +375,12 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_STREAM_INFLIGHT_SOFT` / `_HARD` | 50000 / 200000 | Records a range may have in flight before its streams' windows shrink, and where they reach 0 |
 | `MALACHI_MAX_INFLATED_BATCH_BYTES` | 16777216 | Most one append's batch may inflate to |
 | `MALACHI_GROUP_SESSION_MS` | 30000 | How long a group member may go without a heartbeat or a commit before it is evicted, within a third of the session more (at most 10 s); a positive count below 2^32 |
-| `MALACHI_DASHBOARD_PORT` | 4041 | Dashboard port |
-| `MALACHI_CONSOLE_PORT` | 4042 | Operator console port |
-| `MALACHI_CONSOLE_ENABLED` | true | `false` starts no console listener |
+| `MALACHI_DASHBOARD_PORT` | 4041 | HTTP port: the web console and its API, health checks and metrics |
+| `MALACHI_CONSOLE_ENABLED` | true | `false` serves no console pages, no `/api/v1` and no browser login; the rest of the HTTP port stays |
 | `MALACHI_CONSOLE_SAMPLE_MS` | 1000 | How old a sample of costly state the console API reads may be before it is taken again |
+| `MALACHI_CONSOLE_MAX_CONN_PER_IP` | 128 | Connections one address may hold on the HTTP port (an IPv6 client counts by its /64) |
+| `MALACHI_CONSOLE_PROXY_ADDRESSES` | (none) | Proxies in front of the console, separated by commas: each may hold all the port takes but one address's share |
+| `MALACHI_CONSOLE_MAX_STREAMS_PER_USER` / `MALACHI_CONSOLE_MAX_STREAMS` | 8 / 256 | Live streams one user, and one node, may have open; past it the console answers 429 |
 | `MALACHI_RECORD_SCAN_READ_BYTES_PER_SEC` | 1048576 | What record searches may read on a node, all of them together, in charged bytes a second |
 | `MALACHI_RECORD_SCAN_READERS` | 8 | Search readers a node runs at once |
 | `MALACHI_RECORD_SCAN_SEARCHES` / `_SEARCHES_PER_USER` | 8 / 2 | Searches a node receives at once, in all and from one user |
@@ -424,7 +425,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_LOG_RING_BOOT_TIMEOUT_MS` | 60000 | How long a clustered node waits at boot for the durable vnode ring before refusing to start |
 | `MALACHI_LOG_REPLICATION_FACTOR` | 3 | Segment replicas (clamped to node count) |
 | `MALACHI_LOG_SPREAD_BY` | _(unset)_ | Broker attribute to spread replicas over (e.g. `rack`), rack/DC-aware placement |
-| `MALACHI_LOG_MIN_DOMAINS` | _(unset)_ | Min distinct `spread_by` domains a segment's replicas must span |
+| `MALACHI_LOG_MIN_DOMAINS` | _(unset)_ | Min distinct failure domains a segment's replicas must span, by the `spread_by` of the topic's storage policy or else the cluster's; distinct brokers with neither |
 | `MALACHI_LOG_PLACEMENT_POLICY` | soft | `hard` fails a produce that cannot meet `min_domains`; `soft` places best-effort |
 | `MALACHI_AUTO_REBALANCE` | false | Auto-commit vnode rebalancing on membership change (else operator-driven) |
 | `MALACHI_AUTO_REBALANCE_INTERVAL_MS` | 30000 | Reconcile interval for auto-rebalancing |
@@ -597,39 +598,42 @@ placeholder, a value from this repository, or one under 20 bytes) has to change 
 nodes on different cookies cannot talk: set the new `RELEASE_COOKIE` everywhere, stop them all, and start them all.
 That holds whether the cluster moves to TLS at the same time or stays on plaintext with `MALACHI_DIST_TLS=false`.
 
-## 🔐 Dashboard Security
+## 🔐 Web Console Security
 
-The web dashboard (port 4041) requires authentication in production, so an unauthenticated client cannot
-reach it. Set `MALACHI_DASHBOARD_AUTH_ENABLED=false` only for local development.
+The web console and its API (port 4041) require authentication in production: without a session only the page
+itself loads, which holds no data. Set `MALACHI_DASHBOARD_AUTH_ENABLED=false` only for local development.
 
 ### Required Configuration
 
-You **MUST** configure dashboard credentials when deploying to production:
+You **MUST** configure credentials when deploying to production:
 
 ```bash
-# Option 1: Use existing admin user credentials
 docker run \
   -e MALACHI_DEFAULT_USERS="admin:your_strong_password:admin" \
   hectorcardoso/malachi:latest
-
-# Option 2: Separate dashboard credentials (recommended)
-docker run \
-  -e MALACHI_DASHBOARD_USER="dashboard_admin" \
-  -e MALACHI_DASHBOARD_PASS="dashboard_secure_pass_123" \
-  hectorcardoso/malachi:latest
 ```
 
-### Accessing the Dashboard
+That account is an administrator of the console and of the wire protocol alike. For whoever only looks at the
+cluster, create an account with a console role and no wire permission, with the administrator's token
+([below](#api-access-with-bearer-token)):
+
+```bash
+curl -X POST http://localhost:4041/users \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"username": "operator", "password": "another_strong_password", "permissions": [], "role": "viewer"}'
+```
+
+### Accessing the Console
 
 #### Browser Access
 
-1. Navigate to `http://localhost:4041/login`
-2. Enter your credentials
-3. The session is kept in an `HttpOnly` cookie, which no script on the page can read
-4. Auto-redirect on token expiry
+1. Open `http://localhost:4041` and sign in
+2. The session is kept in an `HttpOnly` cookie, which no script on the page can read
+3. A session that ends sends you to the login, and back to where you were after it
 
-`POST /login` is the browser's login only. It takes a JSON body carrying the `csrf_token` of the login page,
-checks it against the cookie the page set, refuses a browser that says the request came from another site
+`POST /login` is the browser's login only. It takes a JSON body carrying the `csrf_token` that `GET /csrf`
+answered, checks it against the cookie that came with it, refuses a browser that says the request came from another site
 (`Sec-Fetch-Site`), and answers with the session cookie alone. Scripts and API clients log in on `POST /token`.
 
 #### API Access with Bearer Token
@@ -641,46 +645,48 @@ TOKEN=$(curl -X POST http://localhost:4041/token \
   -d '{"username":"admin","password":"your_password"}' \
   | jq -r '.token')
 
-# Access dashboard with token
+# Read with the token
 curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/metrics
 
 # SSE stream with token
-curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/stream
+curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/api/v1/stream
 ```
+
+The API under `/api/v1`, with the logins, is described in [`docs/api/openapi.json`](docs/api/openapi.json) (OpenAPI 3.1).
 
 #### Using Existing Session Tokens
 
-Malachi session tokens (from TCP authentication) can be used for dashboard access if the user holds a console role (`viewer`, `editor` or `admin`), or the `:admin` permission, which implies the console `admin` role. See [console roles](docs/guides/authentication.md#console-roles):
+Malachi session tokens (from TCP authentication) can be used over HTTP if the user holds a console role (`viewer`, `editor` or `admin`), or the `:admin` permission, which implies the console `admin` role. See [console roles](docs/guides/authentication.md#console-roles):
 
 ```bash
 # Authenticate via TCP to get token
 TOKEN="your_tcp_session_token"
 
-# Use token for dashboard
-curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/
+# Use it over HTTP
+curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/api/v1/me
 ```
 
 ### Configuration Options
 
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
-| `MALACHI_DASHBOARD_AUTH_ENABLED` | `true` (prod) | Enable/disable dashboard auth |
+| `MALACHI_DASHBOARD_AUTH_ENABLED` | `true` (prod) | Enable/disable authentication over HTTP |
 | `MALACHI_CLUSTER_DISPLAY_NAME` | (none) | The cluster's name in the console (`GET /api/v1/me`); set the same on every node |
 | `MALACHI_CLUSTER_COLOR` | (none) | The cluster's color in the console, `#RRGGBB` |
-| `MALACHI_CLUSTER_ICON` | (none) | The cluster's icon in the console, a slug of `a-z`, `0-9` and `-` |
+| `MALACHI_CLUSTER_ICON` | (none) | The cluster's icon in the console: `box` (the default), `building`, `cloud`, `database`, `flask`, `globe`, `leaf`, `rocket`, `server`, `shield`, `star`, `wrench` or `zap` |
 | `MALACHI_DASHBOARD_AUTH_RATE_LIMIT` | `10` | Max auth attempts per window |
 | `MALACHI_DASHBOARD_AUTH_RATE_WINDOW_MS` | `60000` | Rate limit window (1 minute) |
 | `MALACHI_DASHBOARD_API_RATE_LIMIT` | `300` | Max authenticated requests per window, per session (`0` = no limit) |
-| `MALACHI_DASHBOARD_API_RATE_WINDOW_MS` | `60000` | Dashboard API rate limit window (1 minute) |
+| `MALACHI_DASHBOARD_API_RATE_WINDOW_MS` | `60000` | Rate limit window of authenticated requests (1 minute) |
 | `MALACHI_API_TOKEN_RATE_LIMIT` | `300` | Max HTTP requests per window, per API token and node (`0` = no limit) |
 | `MALACHI_API_TOKEN_RATE_WINDOW_MS` | `60000` | API token rate limit window (1 minute) |
-| `MALACHI_DASHBOARD_CORS_ENABLED` | `false` | Enable CORS for `/metrics` and `/stream` |
+| `MALACHI_DASHBOARD_CORS_ENABLED` | `false` | Enable CORS for `/metrics` |
 | `MALACHI_DASHBOARD_CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
-| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the session cookie `Secure`. Set it only behind a TLS-terminating proxy: the dashboard listener itself serves plain HTTP, and a browser refuses to store a `Secure` cookie from a plain-HTTP origin, which makes login fail with no error. |
-| `MALACHI_DASHBOARD_CSP` | (strict default, see [CSP](#content-security-policy-csp)) | Replaces the Content-Security-Policy of the dashboard and the console. Unset or blank keeps the default; a policy with `'unsafe-inline'`, `'unsafe-eval'` or `'unsafe-hashes'` is honored but warned about at boot |
-| `MALACHI_DASHBOARD_MAX_HEADER_COUNT` | `50` | Max header lines in one request; past it the dashboard answers 431 |
-| `MALACHI_DASHBOARD_MAX_HEADER_LINE_SIZE` | `10000` | Max bytes in one request or header line, CRLF included; past it the connection is closed without an answer. Each connection reserves a buffer this size, so it is capped at 1048576; a larger value falls back to the default with a warning |
-| `MALACHI_DASHBOARD_MAX_HEADER_SIZE` | `32768` | Max bytes across all header names and values; past it the dashboard answers 431. The three header limits are read when the dashboard starts, and zero or a negative value falls back to its default with a warning |
+| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the session cookie `Secure`. Set it only behind a TLS-terminating proxy: the HTTP port itself serves plain HTTP, and a browser refuses to store a `Secure` cookie from a plain-HTTP origin, which makes login fail with no error. |
+| `MALACHI_DASHBOARD_CSP` | (strict default, see [CSP](#content-security-policy-csp)) | Replaces the Content-Security-Policy of the HTTP port. Unset or blank keeps the default; a policy with `'unsafe-inline'`, `'unsafe-eval'` or `'unsafe-hashes'` is honored but warned about at boot |
+| `MALACHI_DASHBOARD_MAX_HEADER_COUNT` | `50` | Max header lines in one request; past it the node answers 431 |
+| `MALACHI_DASHBOARD_MAX_HEADER_LINE_SIZE` | `10000` | Max bytes in one request or header line; past it the node answers 414 or 431. At most 1048576; a larger value falls back to the default with a warning |
+| `MALACHI_DASHBOARD_MAX_HEADER_SIZE` | `32768` | Max bytes across all header names and values; past it the node answers 431. The three header limits are read when the node starts, and zero or a negative value falls back to its default with a warning |
 | `MALACHI_HSTS_ENABLED` | `true` | Enable HTTP Strict Transport Security |
 | `MALACHI_HSTS_MAX_AGE` | `31536000` | HSTS max-age (1 year) |
 
@@ -702,21 +708,24 @@ Access is by **console role** (`viewer` reads, `editor` adds storage policy chan
 and ACLs), independent of the wire permissions: `produce` and `consume` grant none, and the wire `admin` is
 a console `admin`. See [console roles](docs/guides/authentication.md#console-roles).
 
-- **`/`**, **`/stream`**, **`/metrics`**, **`/topic`** and **`/rate_limits`**: `viewer`
+- **`/api/v1`**, **`/metrics`**, **`/topic`** and **`/rate_limits`**: `viewer` to read, except
+  - **the records** of a topic (`/api/v1/records`, `/api/v1/topics/:topic/records/:cursor`): `editor`, with the topic's
+    consume permission
+  - **sessions, accounts, lockouts and blocked ranges**: `admin`
 - **Storage policy writes**: `editor`
 - **Users and ACLs**: `admin`
-- **`/login`**, **`/token`**, **`/health`**, **`/ready`**: public
+- **`/csrf`**, **`/login`**, **`/token`**, **`/logout`**, **`/health`**, **`/ready`** and the console's pages: public
 
 ### Security Headers
 
-All dashboard responses include comprehensive security headers:
+All HTTP responses include comprehensive security headers:
 
 - **Content-Security-Policy (CSP)**: Prevents XSS attacks
 - **X-Frame-Options**: Prevents clickjacking
 - **X-Content-Type-Options**: Prevents MIME-sniffing
 - **X-XSS-Protection**: Legacy XSS protection
 - **Referrer-Policy**: Controls referrer information
-- **Permissions-Policy**: Denies every powerful browser feature (camera, microphone, geolocation, USB, payment and the rest), none of which the dashboard uses
+- **Permissions-Policy**: Denies every powerful browser feature (camera, microphone, geolocation, USB, payment and the rest), none of which the console uses
 - **Strict-Transport-Security (HSTS)**: Enforces HTTPS (when TLS enabled)
 
 ### CORS Configuration
@@ -733,9 +742,9 @@ docker run \
 With an explicit list, the request's own `Origin` is echoed back when it is on the list, and nothing is sent
 when it is not: `Access-Control-Allow-Origin` carries a single origin, never the whole list. The default `*`
 answers every origin. The `OPTIONS` preflight applies the same rules, so it never advertises access the real
-request would be denied, and it carries the same security headers as every other dashboard response.
+request would be denied, and it carries the same security headers as every other response.
 
-Only `/metrics` and `/stream` are cross-origin endpoints, and a preflight for any other path is refused. Note
+Only `/metrics` is a cross-origin endpoint, and a preflight for any other path is refused. Note
 what that does and does not buy: CORS decides whether a browser lets a page **read** a response, not what
 reaches the server. Refusing the preflight blocks the cross-origin requests that need one (a custom header, a
 JSON content type), but a CORS-simple request still arrives and is processed, with its response unreadable to
@@ -743,8 +752,7 @@ the caller. What keeps such a request unprivileged is the session cookie being `
 sent cross-origin at all.
 
 Credentials are never part of a cross-origin exchange here: no `Access-Control-Allow-Credentials` is sent, so
-a cross-origin caller authenticates with a `Bearer` token. That also makes `/stream` same-origin only, since
-an `EventSource` cannot set headers.
+a cross-origin caller authenticates with a `Bearer` token.
 
 ## 🔍 Audit Logging
 
@@ -840,7 +848,7 @@ Malachi.AuditLog.get_stats()
 
 - [ ] **Enable TLS encryption** (`MALACHI_ENABLE_TLS=true`)
 - [ ] **Use strong passwords** (min 16 characters, mix of letters/numbers/symbols)
-- [ ] **Configure dashboard authentication** (never disable in production)
+- [ ] **Configure HTTP authentication** (never disable in production)
 - [ ] **Enable HSTS** when using TLS (`MALACHI_HSTS_ENABLED=true`)
 - [ ] **Restrict CORS origins** (whitelist specific domains)
 - [ ] **Enable audit logging** (`MALACHI_AUDIT_LOG_OUTPUT=both`)
@@ -861,24 +869,20 @@ The default policy allows no inline script or style, no framing, no form posting
 plugins:
 
 ```
-default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
+default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'
 ```
 
-The dashboard's script and stylesheet are files of their own (`/app.js`, `/login.js`, `/app.css`), public
-because the login page needs them before there is a session, and no page carries an inline block, an inline event
-handler or a `style` attribute. Each page references its assets by a URL that carries a hash of their content
-(`/app.js?v=<hash>`). A request carrying the node's own version gets `Cache-Control: public, max-age=31536000,
-immutable`; any other version, or none, gets the node's bytes with `no-store`. During a rolling upgrade an asset
-request can reach a node that is not upgraded yet, and that answer is used once and never cached, so a browser
-keeps no stale script once every node runs the new release.
+The console carries no inline script, style or event handler: everything it loads is a file of its own, and every
+file under `/assets` is named by a hash of its content, so it is cached for a year while the page itself is
+revalidated on every load.
 
-`MALACHI_DASHBOARD_CSP` replaces the policy for the dashboard and the console. A value that brings back
-`'unsafe-inline'`, `'unsafe-eval'` or `'unsafe-hashes'` is honored, and the dashboard logs a warning at boot,
-since it reopens the dashboard to injected script. An empty value counts as unset.
+`MALACHI_DASHBOARD_CSP` replaces the policy. A value that brings back
+`'unsafe-inline'`, `'unsafe-eval'` or `'unsafe-hashes'` is honored, and the node logs a warning at boot,
+since it reopens the console to injected script. An empty value counts as unset.
 
 ### Rate Limiting
 
-Dashboard authentication is rate-limited to prevent brute-force attacks:
+Logging in over HTTP is rate-limited to prevent brute-force attacks:
 - Default: 10 attempts per 60 seconds per IP
 - Failed attempts trigger account lockout (configurable)
 - The limit applies to the `/login` and `/token` endpoints and to tokens (cookie or Bearer) that do not validate

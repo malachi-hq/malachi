@@ -3,13 +3,13 @@ defmodule Malachi.Console.StreamHub do
   The one sampler behind every open `/api/v1/stream` on this node (section 10.5 of
   `docs/design/operator-interfaces.md`): it takes the overview once per interval, whatever the number of
   streams open, turns it into a delta against the previous one, numbers it, keeps the recent ones in a
-  bounded ring, and sends it to every subscriber. Today's dashboard stream calls into the broker once per
-  connection per second instead, which taxes the data plane hardest during an incident.
+  bounded ring, and sends it to every subscriber. A read per connection would tax the data plane hardest
+  during an incident, when everybody is looking.
 
   ## What the overview is
 
   The system series `Malachi.Console.Reads.history_series/0` serves, at their latest value, and every
-  topic's summary as `GET /api/v1/topics` renders it. A delta names the series whose value changed, the
+  topic's summary as `GET /api/v1/topics` renders it, without its count of `domain_violations`. A delta names the series whose value changed, the
   topics that changed or appeared (each in full) and the topics that went away. A tick that changed nothing
   sends nothing.
 
@@ -44,6 +44,9 @@ defmodule Malachi.Console.StreamHub do
   alias Malachi.Console.TopicsView
 
   @default_ring_size 300
+
+  # What stands for the overview while no read of it has worked.
+  @unread %{"system" => %{}, "topics" => %{}}
 
   @typedoc "An event: its id, its kind (`snapshot`, `overview`, `gap` or `error`) and its JSON data."
   @type event :: %{id: String.t(), event: String.t(), data: map()}
@@ -134,7 +137,7 @@ defmodule Malachi.Console.StreamHub do
 
     case state.read.() do
       {:ok, overview} ->
-        delta = if state.overview, do: delta(state.overview, overview), else: :unchanged
+        delta = changed_since(state, overview)
         state = %{state | overview: overview, failing: false}
         if delta == :unchanged, do: state, else: publish(state, "overview", delta)
 
@@ -143,6 +146,18 @@ defmodule Malachi.Console.StreamHub do
 
       {:error, _reason} ->
         publish(%{state | failing: true}, "error", %{"type" => "errors.http.unavailable"})
+    end
+  end
+
+  # What the subscribers were not told of `overview`. The first sample is what a snapshot starts from, unless reads
+  # failed before it: whoever subscribed meanwhile was told of nothing at all. And a read that works after one that
+  # failed is always said, since the last thing they heard is that there was none.
+  defp changed_since(%{overview: nil, failing: false}, _overview), do: :unchanged
+
+  defp changed_since(state, overview) do
+    case delta(state.overview || @unread, overview) do
+      :unchanged when state.failing -> %{"system" => %{}, "topics" => %{"changed" => [], "removed" => []}}
+      delta -> delta
     end
   end
 
@@ -160,14 +175,14 @@ defmodule Malachi.Console.StreamHub do
   # samples. Public so a test can build one the same way.
   @spec read_overview() :: {:ok, map()} | {:error, term()}
   def read_overview do
-    case Samples.metadata() do
+    case Samples.topics() do
       {:error, :unavailable} ->
         {:error, :metadata_unavailable}
 
       sampled ->
         topics =
           case sampled do
-            {:ok, %{value: metadata}} -> TopicsView.topics(metadata)
+            {:ok, %{value: topics}} -> topics
             :none -> []
           end
 
@@ -244,7 +259,7 @@ defmodule Malachi.Console.StreamHub do
   end
 
   defp snapshot(state) do
-    overview = state.overview || %{"system" => %{}, "topics" => %{}}
+    overview = state.overview || @unread
 
     data = %{
       "system" => overview["system"],

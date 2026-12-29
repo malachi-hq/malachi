@@ -1,15 +1,16 @@
 defmodule Malachi.Test.AccessHelper do
   @moduledoc """
-  Accounts and requests for the tests of `Malachi.Console.Access` across both HTTP endpoints: an account
-  with given wire permissions and console role, its session token, and one request to either endpoint
-  answered as `%{status, headers, json}`, with the body decoded when it is JSON.
+  Accounts and requests for the tests of the HTTP endpoint: an account with given wire permissions and
+  console role, its session token, and one request answered as `%{status, headers, json}`, with the body
+  decoded when it is JSON. What the endpoint answers is held against its OpenAPI document on the way
+  (`Malachi.Test.ApiContract`).
   """
 
   import ExUnit.Callbacks, only: [on_exit: 1]
 
   alias Malachi.Auth
   alias Malachi.Console.Endpoint
-  alias Malachi.Test.DashboardHelper
+  alias Malachi.Test.ApiContract
   alias Malachi.Test.HttpClient
 
   @password "access-helper-pass"
@@ -41,32 +42,20 @@ defmodule Malachi.Test.AccessHelper do
   end
 
   @doc """
-  Sends `method` `path` to `endpoint` (`:dashboard` or `:console`) with `token` as a Bearer credential
-  (none when `nil`) and an optional JSON `body`. Extra `headers` are a list of pairs.
-  `:timeout` is how long a console request waits for its answer (2 s by default).
+  Sends `method` `path` with `token` as a Bearer credential (none when `nil`) and an optional JSON `body`.
+  Extra `headers` are a list of pairs. `:timeout` is how long the request waits for its answer (2 s by default).
   """
-  @spec call(:dashboard | :console, String.t(), String.t(), String.t() | nil, keyword()) :: map()
-  def call(endpoint, method, path, token, opts \\ []) do
+  @spec call(String.t(), String.t(), String.t() | nil, keyword()) :: map()
+  def call(method, path, token, opts \\ []) do
     body = opts |> Keyword.get(:body) |> encode()
     headers = auth_headers(token) ++ body_headers(body) ++ Keyword.get(opts, :headers, [])
-    response = send_to(endpoint, method, path, headers, body, Keyword.take(opts, [:timeout]))
-    Map.put(response, :json, decode(response))
-  end
-
-  defp send_to(:dashboard, method, path, headers, body, _opts) do
-    {:ok, socket} = DashboardHelper.connect()
-    :ok = :gen_tcp.send(socket, [HttpClient.encode(method, path, headers), body || ""])
-    {:ok, response} = DashboardHelper.recv_framed(socket)
-    :gen_tcp.close(socket)
-    response
-  end
-
-  defp send_to(:console, method, path, headers, body, opts) do
     {:ok, socket} = HttpClient.connect(Endpoint.port())
     :ok = HttpClient.send_raw(socket, [HttpClient.encode(method, path, headers), body || ""])
-    {:ok, response, _rest} = HttpClient.recv(socket, "", opts)
+    {:ok, response, _rest} = HttpClient.recv(socket, "", Keyword.take(opts, [:timeout]))
     :gen_tcp.close(socket)
-    response
+    json = decode(response)
+    ApiContract.check!(method, path, response, json)
+    Map.put(response, :json, json)
   end
 
   defp auth_headers(nil), do: []
