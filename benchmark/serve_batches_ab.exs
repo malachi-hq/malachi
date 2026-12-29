@@ -69,7 +69,8 @@ defmodule ServeBatchesAB do
     "hist_batch_c1" => %{@history_case | consumers: 1},
     "hist_record_c5" => %{@history_case | format: :record},
     "hist_record_c1" => %{@history_case | format: :record, consumers: 1},
-    "hist_batch_c5_b1" => %{@history_case | batch: 1, records: 100_000},
+    # Fewer records, which take as long to write one by one, in segments small enough for them to fill one.
+    "hist_batch_c5_b1" => Map.put(%{@history_case | batch: 1, records: 100_000}, :segment_bytes, 16 * 1_048_576),
     "hist_batch_c5_b1000" => %{@history_case | batch: 1_000, records: 500_000, window: 100, max: 100},
     "live_batch_c5" => %{@history_case | state: :live},
     "live_batch_c1" => %{@history_case | state: :live, consumers: 1},
@@ -90,6 +91,7 @@ defmodule ServeBatchesAB do
 
   def serve(kase, ready) do
     %{format: format, state: state} = kase = Map.fetch!(@cases, kase)
+    if bytes = kase[:segment_bytes], do: Application.put_env(:malachi, :segment_max_bytes, bytes)
     {:ok, _apps} = Application.ensure_all_started(:malachi)
     Logger.configure(level: :error)
 
@@ -108,11 +110,15 @@ defmodule ServeBatchesAB do
   # Written over many processes, for speed: the order of the batches does not matter, their size does.
   defp write_history(%{batch: batch, records: records, format: format}) do
     {:ok, root} = BrokerServer.create_topic(@broker, @history, 4)
-    pool = batches(batch)
+    # Shared, or every append below would start with a copy of the whole pool.
+    :persistent_term.put(:ab_history, batches(batch))
 
     1..div(records, batch)
     |> Task.async_stream(
-      fn i -> {:ok, _} = BrokerServer.produce(@broker, @history, elem(pool, rem(i, tuple_size(pool)))) end,
+      fn i ->
+        pool = :persistent_term.get(:ab_history)
+        {:ok, _} = BrokerServer.produce(@broker, @history, elem(pool, rem(i, tuple_size(pool))))
+      end,
       max_concurrency: 64,
       ordered: false,
       timeout: 60_000
