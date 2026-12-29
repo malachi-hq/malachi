@@ -1,0 +1,168 @@
+defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
+  # A node out of file descriptors refuses what needs one and keeps its copies in service: nothing was found wrong
+  # with them, and latching every copy a consumer touched would turn a passing limit into a repair of the node.
+  use ExUnit.Case, async: true
+
+  alias Malachi.Cluster.ReplicationServer
+  alias Malachi.Log
+  alias Malachi.Log.Record
+  alias Malachi.Storage.Layout
+  alias Malachi.Test.DescriptorLimit
+  alias Malachi.Test.FaultySegmentStore
+  alias Malachi.Test.TmpDir
+
+  @segment {{"events", 0}, 0}
+
+  defp start_server(opts) do
+    name = :"descriptors_#{System.unique_integer([:positive])}"
+    directory = Keyword.get_lazy(opts, :directory, fn -> TmpDir.path("malachi_descriptors") end)
+
+    on_exit(fn ->
+      FaultySegmentStore.clear(directory)
+      File.rm_rf!(directory)
+    end)
+
+    opts = Keyword.merge([name: name, directory: directory, store: FaultySegmentStore], opts)
+    start_supervised!({ReplicationServer, opts}, id: name)
+    {name, directory}
+  end
+
+  defp records(values), do: for(value <- values, do: Record.new(value))
+
+  defp values(server, offset \\ 0) do
+    {:ok, records} = ReplicationServer.read(server, @segment, offset, 100)
+    Enum.map(records, & &1.value)
+  end
+
+  defp in_service?(server), do: ReplicationServer.failed_segments(server, [@segment]) == {:ok, MapSet.new()}
+
+  for reason <- [:emfile, :enfile] do
+    test "an open refused with #{reason} is asked again by the next request" do
+      {server, directory} = start_server([])
+      {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a", "b"]))
+      stop_supervised!(server)
+      FaultySegmentStore.fail(directory, :recover, {:error, unquote(reason)})
+      {server, ^directory} = start_server(directory: directory)
+
+      assert ReplicationServer.read(server, @segment, 0, 10) == {:error, {:storage, unquote(reason)}}
+
+      assert ReplicationServer.replicate(server, @segment, [server], 0, records(["c"])) ==
+               {:error, {:storage, unquote(reason)}}
+
+      assert in_service?(server)
+
+      FaultySegmentStore.clear(directory)
+      assert values(server) == ["a", "b"]
+      assert {:ok, 2} = ReplicationServer.replicate(server, @segment, [server], 0, records(["c"]))
+    end
+
+    test "a read of a sealed file refused with #{reason} fails that read only" do
+      {server, directory} = start_server(max_bytes: 1)
+      {:ok, 0} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a"]))
+      {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["b"]))
+      FaultySegmentStore.fail(directory, :open_read, {:error, unquote(reason)})
+
+      assert ReplicationServer.read(server, @segment, 0, 10) == {:error, {:storage, unquote(reason)}}
+      assert in_service?(server)
+
+      FaultySegmentStore.clear(directory)
+      assert values(server) == ["a"]
+    end
+  end
+
+  test "any other failure of the same read still takes the copy out of service" do
+    {server, directory} = start_server(max_bytes: 1)
+    {:ok, 0} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a"]))
+    FaultySegmentStore.fail(directory, :open_read, {:error, :eio})
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert ReplicationServer.read(server, @segment, 0, 10) == {:error, {:storage, :eio}}
+    end)
+
+    refute in_service?(server)
+  end
+
+  describe "a seal with no descriptor left" do
+    test "is refused, leaves the copy writable, and succeeds when asked again" do
+      {server, directory} = start_server([])
+      {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a", "b"]))
+      FaultySegmentStore.fail(directory, :seal, {:error, :emfile})
+
+      assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :emfile}}
+      assert in_service?(server)
+      assert {:ok, 2} = ReplicationServer.replicate(server, @segment, [server], 0, records(["c"]))
+
+      FaultySegmentStore.clear(directory)
+      assert {:ok, 3, %{logical: bytes}} = ReplicationServer.seal(server, @segment, 0)
+      assert bytes > 0
+      assert values(server) == ["a", "b", "c"]
+    end
+
+    # Under group commit the primary acknowledges its own records on the flush tick, through the log it holds. The
+    # seal makes them durable and then lets that log go, so without its own acknowledgement the batch would wait for
+    # a tick that finds no log, end as `:no_quorum`, and be sent again by its producer.
+    test "acknowledges the batches it made durable before it lets the log go" do
+      {server, directory} = start_server(group_commit: true, group_commit_interval_ms: 600_000, follow_timeout: 600_000)
+      follower = :"gone_#{System.unique_integer([:positive])}"
+      replica_set = [server, follower]
+
+      :ok = ReplicationServer.replicate_async(server, @segment, replica_set, 0, records(["a"]), self(), :batch)
+      FaultySegmentStore.fail(directory, :seal, {:error, {:seal_marker_unsynced, :emfile}})
+      assert {:error, {:storage, {:seal_marker_unsynced, :emfile}}} = ReplicationServer.seal(server, @segment, 0)
+      refute_received {:replicate_result, :batch, _early}
+
+      GenServer.cast(server, {:replica_ack, @segment, {follower, node()}, {:ok, 0}})
+      assert_receive {:replicate_result, :batch, {:ok, 0}}, 5_000
+      assert in_service?(server)
+      assert values(server) == ["a"]
+    end
+
+    test "fails the copy when it is the flush that failed" do
+      {server, directory} = start_server(group_commit: true, group_commit_interval_ms: 600_000)
+      :ok = ReplicationServer.replicate_async(server, @segment, [server], 0, records(["a"]), self(), :batch)
+      FaultySegmentStore.fail(directory, :sync, {:error, :emfile})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :emfile}}
+        assert_receive {:replicate_result, :batch, {:error, {:storage, :emfile}}}, 5_000
+      end)
+
+      refute in_service?(server)
+    end
+
+    test "fails the copy for any other reason" do
+      {server, directory} = start_server([])
+      {:ok, 0} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a"]))
+      FaultySegmentStore.fail(directory, :seal, {:error, :enospc})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :enospc}}
+      end)
+
+      refute in_service?(server)
+    end
+
+    test "on a node really at its limit, closes nothing it cannot open again" do
+      directory = TmpDir.path("malachi_descriptors_peer")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      peer = DescriptorLimit.start_peer()
+      opts = [name: :limited, directory: directory]
+      {:ok, _pid} = :peer.call(peer, GenServer, :start, [ReplicationServer, opts, [name: :limited]])
+      call = fn function, args -> {ReplicationServer, function, [:limited, @segment | args]} end
+      now = fn {module, function, args} -> :peer.call(peer, module, function, args) end
+
+      assert {:ok, 1} = now.(call.(:replicate, [[:limited], 0, records(["a", "b"])]))
+      assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal, [0]))
+      assert now.({ReplicationServer, :failed_segments, [:limited, [@segment]]}) == {:ok, MapSet.new()}
+
+      assert {:ok, 2, %{logical: bytes}} = now.(call.(:seal, [0]))
+      assert bytes > 0
+
+      # Sealed and out of the cache or not, a fence that cannot measure what it closed refuses, and never answers 0.
+      assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal, [0]))
+      assert {:ok, 2, %{logical: ^bytes}} = now.(call.(:seal, [0]))
+      assert {:ok, [%{value: "a"}, %{value: "b"}]} = now.(call.(:read, [0, 10]))
+      assert Log.seal_marker_visible(Layout.segment_directory(directory, @segment)) == {:ok, true}
+    end
+  end
+end

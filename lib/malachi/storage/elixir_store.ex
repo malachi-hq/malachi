@@ -319,17 +319,17 @@ defmodule Malachi.Storage.ElixirStore do
   defp rewrite_path(%Segment{directory: directory, id: id}), do: SegmentFiles.path(directory, to_string(id), :rewrite)
 
   defp recover_from(%Segment{} = segment, path, file_descriptor, opts) do
-    with {:ok, format} <- file_format(file_descriptor, opts) do
-      recover_from(segment, path, file_descriptor, opts, format)
+    with {:ok, format} <- file_format(file_descriptor, opts),
+         {:ok, holes} <- declared_holes(segment, path) do
+      recover_from(segment, path, file_descriptor, opts, format, holes)
     end
   end
 
-  defp recover_from(%Segment{} = segment, path, file_descriptor, opts, format) do
+  defp recover_from(%Segment{} = segment, path, file_descriptor, opts, format, holes) do
     index_interval = Keyword.get(opts, :index_interval, @default_index_interval)
     prealloc_bytes = Keyword.get(opts, :prealloc_bytes, @default_prealloc_bytes)
 
     sealed? = File.exists?(Segment.seal_marker_path(segment))
-    holes = declared_holes(segment, path)
 
     # Scan the file in bounded chunks (never loading it whole), counting records and
     # building the sparse index. `valid_bytes` is where valid frames end. A file with declared holes is
@@ -404,15 +404,17 @@ defmodule Malachi.Storage.ElixirStore do
   # manifest is believed: the file still has the size it was written for, the marker says the file is sealed,
   # the manifest names this file's segment directory and base offset, and its stretches are in order inside
   # the file. Anything else declares nothing, so the file reads, and is scanned, as it would without one: up to
-  # its first damaged frame.
+  # its first damaged frame. A manifest that could not be opened for want of a descriptor is an error, not one
+  # that declares nothing: taken for that, the holes of an intact copy would read as damage.
   defp declared_holes(%Segment{} = segment, path) do
     with true <- File.exists?(Segment.seal_marker_path(segment)),
          {:ok, %Manifest{holes: [_ | _] = holes} = manifest} <- Manifest.trusted(manifest_path(segment), path),
          true <- Manifest.describes?(manifest, Path.basename(segment.directory), segment.base_offset),
          true <- coherent_holes?(holes, segment.base_offset, manifest.stored_bytes) do
-      holes
+      {:ok, holes}
     else
-      _nothing_declared -> []
+      {:error, _no_descriptor} = error -> error
+      _nothing_declared -> {:ok, []}
     end
   end
 
@@ -1155,7 +1157,7 @@ defmodule Malachi.Storage.ElixirStore do
   # (`declared_holes/2`), and a file with neither declares nothing.
   defp file_holes(segment, path, file_descriptor, format, opts) do
     case clip_holes(Keyword.get(opts, :lost, []), segment.base_offset, Keyword.get(opts, :end_limit)) do
-      [] -> {:ok, declared_holes(segment, path)}
+      [] -> declared_holes(segment, path)
       declared -> matched_holes(segment, path, file_descriptor, format, {declared, Keyword.get(opts, :end_limit)})
     end
   end
@@ -1403,7 +1405,7 @@ defmodule Malachi.Storage.ElixirStore do
       # is immutable, so the size cannot change between the two.
       with {:ok, %{size: file_size}} <- File.stat(path),
            {:ok, file_descriptor} <- :file.open(path, [:read, :raw, :binary]),
-           {:ok, format} <- format_or_close(file_descriptor, opts) do
+           {:ok, {format, holes}} <- described_or_close(segment, path, file_descriptor, opts) do
         index = load_index_file(Segment.index_path(segment))
 
         segment = %Segment{segment | state: :sealed, byte_size: file_size, record_count: record_count}
@@ -1418,7 +1420,7 @@ defmodule Malachi.Storage.ElixirStore do
            index: index,
            index_interval: index_interval,
            last_indexed_position: last_indexed_position(index, index_interval),
-           holes: declared_holes(segment, path)
+           holes: holes
          }}
       end
     else
@@ -1426,11 +1428,11 @@ defmodule Malachi.Storage.ElixirStore do
     end
   end
 
-  defp format_or_close(file_descriptor, opts) do
-    case file_format(file_descriptor, opts) do
-      {:ok, _format} = ok ->
-        ok
-
+  defp described_or_close(segment, path, file_descriptor, opts) do
+    with {:ok, format} <- file_format(file_descriptor, opts),
+         {:ok, holes} <- declared_holes(segment, path) do
+      {:ok, {format, holes}}
+    else
       {:error, _reason} = error ->
         _ = :file.close(file_descriptor)
         error

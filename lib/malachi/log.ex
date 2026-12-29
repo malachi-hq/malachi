@@ -47,6 +47,7 @@ defmodule Malachi.Log do
   alias Malachi.Log.Holes
   alias Malachi.Log.Manifest
   alias Malachi.Log.SegmentFiles
+  alias Malachi.Storage.Descriptors
   alias Malachi.Storage.Directory
   alias Malachi.Storage.ElixirStore
   alias Malachi.Storage.FileFormat
@@ -224,9 +225,18 @@ defmodule Malachi.Log do
   def sync(%__MODULE__{active: nil} = log), do: {:ok, log}
 
   def sync(%__MODULE__{} = log) do
-    with {:ok, active} <- log.store.sync(log.active) do
-      maybe_roll(%{log | active: active})
-    end
+    with {:ok, log} <- flush(log), do: maybe_roll(log)
+  end
+
+  @doc """
+  Makes every buffered record durable and nothing else: `sync/1` without the roll that may follow it, so an error
+  is always the records' own and never that of a file the roll could not write.
+  """
+  @spec flush(t()) :: {:ok, t()} | {:error, term()}
+  def flush(%__MODULE__{active: nil} = log), do: {:ok, log}
+
+  def flush(%__MODULE__{} = log) do
+    with {:ok, active} <- log.store.sync(log.active), do: {:ok, %{log | active: active}}
   end
 
   @doc """
@@ -365,8 +375,7 @@ defmodule Malachi.Log do
         cond do
           base_offsets == [] -> {:error, :below_base_offset}
           end_offset < hd(base_offsets) -> {:error, :below_base_offset}
-          declares_holes?(log.directory, base_offsets) -> {:error, :declared_holes}
-          true -> do_truncate_to(log, end_offset, base_offsets)
+          true -> cut_unless_holed(log, end_offset, base_offsets)
         end
       end
     end
@@ -528,6 +537,7 @@ defmodule Malachi.Log do
     case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log)) do
       {:ok, manifest} -> {:ok, manifest.expiry}
       :untrusted -> {:ok, :unknown}
+      {:error, _no_descriptor} = error -> error
     end
   end
 
@@ -567,6 +577,7 @@ defmodule Malachi.Log do
     case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), log_path) do
       {:ok, manifest} -> {:ok, manifest.logical_bytes}
       :untrusted -> scanned_logical_bytes(directory, base_offset, log, log_path)
+      {:error, _no_descriptor} = error -> error
     end
   end
 
@@ -584,11 +595,8 @@ defmodule Malachi.Log do
               _ = cache_manifest(directory, base_offset, log_path, counts)
               {:ok, bytes}
 
-            {:error, :enoent} ->
-              {:ok, 0}
-
-            {:error, _damage} ->
-              {:ok, 0}
+            {:error, reason} ->
+              unscanned_bytes(reason)
           end
 
         _record_or_unknown ->
@@ -596,6 +604,9 @@ defmodule Malachi.Log do
       end
     end
   end
+
+  # A scan that could not open the file says nothing about it: not a copy that holds nothing.
+  defp unscanned_bytes(reason), do: if(Descriptors.exhausted?(reason), do: {:error, reason}, else: {:ok, 0})
 
   # A clean scan's numbers, kept as the file's manifest so the next question about it is a stat instead of a
   # scan: a follower's copy is never sealed by its own store, so without this every probe of it after a restart
@@ -843,17 +854,23 @@ defmodule Malachi.Log do
 
   # --- internals ---
 
-  # Whether a file of the log declares lost stretches in a manifest that is believed: what a seal declared lost
-  # never changes after it, so such a log is never cut.
-  defp declares_holes?(directory, base_offsets) do
-    Enum.any?(base_offsets, fn base_offset ->
-      id = segment_id_for(base_offset)
+  # What a seal declared lost never changes after it, so a log with a file that declares lost stretches in a
+  # manifest that is believed is never cut. One whose manifests cannot be opened is not cut either.
+  defp cut_unless_holed(log, end_offset, base_offsets) do
+    case Enum.find_value(base_offsets, &uncuttable(log.directory, &1)) do
+      nil -> do_truncate_to(log, end_offset, base_offsets)
+      reason -> {:error, reason}
+    end
+  end
 
-      match?(
-        {:ok, %Manifest{holes: [_ | _]}},
-        Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log))
-      )
-    end)
+  defp uncuttable(directory, base_offset) do
+    id = segment_id_for(base_offset)
+
+    case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log)) do
+      {:ok, %Manifest{holes: [_ | _]}} -> :declared_holes
+      {:error, reason} -> {:segments_unreadable, reason}
+      _nothing_declared -> nil
+    end
   end
 
   # Each file's options: its base offset and, for every file but the last, where the next one starts, which
