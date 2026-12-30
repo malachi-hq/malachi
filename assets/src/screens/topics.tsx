@@ -29,6 +29,7 @@ import {
   useColumns,
 } from "./columns";
 import { BindPolicy, DefinePolicy, DeletePolicy } from "./policy-forms";
+import { SendRecord } from "./send-record";
 
 const everyMs = 10_000;
 
@@ -140,6 +141,7 @@ function TopicSheet({ name, query }: { name: string; query: ListingQuery<TopicLi
       onClose={close}
       footer={
         <>
+          <SendRecord topic={name} />
           {me.capabilities.includes("inspect_records") ? (
             <Link
               to={to("records", {}, { topic: name })}

@@ -4,7 +4,7 @@ import type { Role } from "../../generated/api";
 import { useI18n } from "../../lib/i18n";
 import { useMutationAccess } from "../../lib/mutation-access";
 import type { Change } from "../../lib/mutation-flow";
-import type { MutationPath } from "../../lib/mutations";
+import type { MutationPath, MutationPlan } from "../../lib/mutations";
 import { Button } from "../ui/button";
 import { InertButton } from "./inert-button";
 import { MutationDialog } from "./mutation/mutation-dialog";
@@ -23,6 +23,7 @@ export function MutationButton<P extends MutationPath>({
   description,
   form,
   ready,
+  summary,
   onOpen,
 }: {
   needs: Role;
@@ -34,6 +35,7 @@ export function MutationButton<P extends MutationPath>({
   description?: string;
   form?: ReactNode;
   ready?: boolean;
+  summary?: (plan: MutationPlan<P>) => ReactNode;
   /** Called when the dialog opens, as for a form that starts from what is there. */
   onOpen?: () => void;
 }) {
@@ -69,6 +71,7 @@ export function MutationButton<P extends MutationPath>({
           {...(description ? { description } : {})}
           {...(form ? { form } : {})}
           {...(ready !== undefined ? { ready } : {})}
+          {...(summary ? { summary } : {})}
         />
       ) : null}
     </>

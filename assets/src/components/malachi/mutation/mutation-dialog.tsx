@@ -2,11 +2,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { stringify } from "lossless-json";
 import { LoaderCircleIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { ApiError } from "../../../lib/api";
 import { useI18n } from "../../../lib/i18n";
 import { useMe } from "../../../lib/me";
 import { type Change, useMutationFlow } from "../../../lib/mutation-flow";
-import type { MutationPath } from "../../../lib/mutations";
+import type { MutationPath, MutationPlan } from "../../../lib/mutations";
 import { UNDO_MS } from "../../../lib/pending";
 import {
   AlertDialog,
@@ -16,7 +17,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "../../ui/alert-dialog";
-import { Button } from "../../ui/button";
+import { Button, buttonVariants } from "../../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../ui/dialog";
 import { ConfirmGate } from "./confirm-gate";
 import { ConsequenceList } from "./consequence-list";
@@ -38,6 +39,7 @@ export function MutationDialog<P extends MutationPath>({
   description,
   form,
   ready = true,
+  summary,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -48,6 +50,8 @@ export function MutationDialog<P extends MutationPath>({
   form?: ReactNode;
   /** Whether the form holds a change to preview. */
   ready?: boolean;
+  /** What the preview shows in place of the fields the change sets, for one that sets none. */
+  summary?: (plan: MutationPlan<P>) => ReactNode;
 }) {
   const i18n = useI18n();
   const { t } = i18n;
@@ -91,10 +95,13 @@ export function MutationDialog<P extends MutationPath>({
   const gate = planned?.confirmation.typeName;
   const canApply = state.step === "preview" && (!gate || typed === gate);
   const irreversible = planned?.confirmation.tier === "irreversible";
+  const sends = planned?.confirmation.tier === "send";
+  const look = state.step === "unknown" ? change.unknown?.look : undefined;
 
   const body = (
     <div className="grid gap-4">
-      {form}
+      {/* An outcome nobody knows is looked at, never sent again from the same form. */}
+      {state.step === "unknown" ? null : form}
       {state.step === "previewing" ? (
         <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
           <LoaderCircleIcon aria-hidden="true" className="size-4 animate-spin" />
@@ -103,11 +110,15 @@ export function MutationDialog<P extends MutationPath>({
       ) : null}
       {planned ? (
         <>
-          <PlanDiff
-            changes={planned.dry.plan.plan.changes}
-            target={planned.dry.plan.target}
-            sampledAt={(planned.dry.plan as { sampled_at?: string | null }).sampled_at ?? null}
-          />
+          {summary ? (
+            summary(planned.dry.plan)
+          ) : (
+            <PlanDiff
+              changes={planned.dry.plan.plan.changes}
+              target={planned.dry.plan.target}
+              sampledAt={(planned.dry.plan as { sampled_at?: string | null }).sampled_at ?? null}
+            />
+          )}
           <ConsequenceList items={planned.confirmation.consequences} />
           {gate ? <ConfirmGate name={gate} value={typed} onChange={setTyped} /> : null}
           <p className="text-xs text-muted-foreground">
@@ -115,7 +126,7 @@ export function MutationDialog<P extends MutationPath>({
               ? t("confirm.undo_window", { seconds: UNDO_MS / 1000 })
               : irreversible
                 ? t("confirm.no_undo")
-                : t("confirm.at_once")}
+                : t(sends ? "confirm.sent_at_once" : "confirm.at_once")}
           </p>
         </>
       ) : null}
@@ -127,9 +138,15 @@ export function MutationDialog<P extends MutationPath>({
         <RefusalNotice
           unknown
           error={state.problem ? new ApiError(state.problem) : undefined}
-          onRefresh={() => {
-            for (const key of change.invalidates) void client.invalidateQueries({ queryKey: key });
-          }}
+          heading={change.unknown?.title}
+          hint={change.unknown?.hint}
+          {...(look
+            ? {}
+            : {
+                onRefresh: () => {
+                  for (const key of change.invalidates) void client.invalidateQueries({ queryKey: key });
+                },
+              })}
         />
       ) : null}
     </div>
@@ -152,8 +169,15 @@ export function MutationDialog<P extends MutationPath>({
           onClick={() => void confirm(change)}
         >
           {state.step === "applying" ? <LoaderCircleIcon aria-hidden="true" className="size-4 animate-spin" /> : null}
-          {state.step === "applying" ? t("mutation.applying") : t("mutation.apply")}
+          {sends
+            ? t(state.step === "applying" ? "send.sending" : "send.send")
+            : t(state.step === "applying" ? "mutation.applying" : "mutation.apply")}
         </Button>
+      ) : null}
+      {look ? (
+        <Link to={look.path} className={buttonVariants()} onClick={() => close(false)}>
+          {look.label}
+        </Link>
       ) : null}
     </>
   );

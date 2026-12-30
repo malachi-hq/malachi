@@ -1,6 +1,6 @@
 import { type QueryClient, type QueryKey, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { followNotice, notify } from "../components/malachi/toaster";
+import { followNotice, type NoticeAction, notify } from "../components/malachi/toaster";
 import type { Problem } from "../generated/api";
 import { ApiError, NotSentError, read } from "./api";
 import { type Confirmation, confirmationFor } from "./confirmation";
@@ -51,6 +51,10 @@ export type Change<P extends MutationPath> = {
   label: string;
   /** The reads it changes, refreshed once it is applied. */
   invalidates: QueryKey[];
+  /** What the notice of its success says, for a change whose result is what the reader came for. */
+  done?: (result: MutationResult<P>) => { title: string; description: string; actions: NoticeAction[] };
+  /** What to say, and where to look, when nobody knows whether it happened. */
+  unknown?: { title: string; hint: string; look: { label: string; path: string } };
 };
 
 const auditPath = (auditId: string) => `/access?tab=audit&audit_id=${encodeURIComponent(auditId)}`;
@@ -99,11 +103,14 @@ export async function commit<P extends MutationPath>(
     case "done": {
       for (const key of change.invalidates) void client.invalidateQueries({ queryKey: key });
       const auditId = (outcome.result as { audit_id?: string }).audit_id;
+      const said = change.done?.(outcome.result);
       notify({
         id: notice,
-        title: t("mutation.done", { what }),
-        ...(auditId ? { description: t("mutation.audit_id", { audit_id: auditId }) } : {}),
-        actions: auditActions(auditId, i18n),
+        title: said?.title ?? t("mutation.done", { what }),
+        ...(said || auditId
+          ? { description: said?.description ?? t("mutation.audit_id", { audit_id: auditId ?? "" }) }
+          : {}),
+        actions: [...(said?.actions ?? []), ...auditActions(auditId, i18n)],
         timeout: 10_000,
       });
       break;
@@ -130,16 +137,23 @@ export async function commit<P extends MutationPath>(
       });
       break;
     }
-    case "unknown":
+    case "unknown": {
+      const { unknown } = change;
       notify({
         id: notice,
         title: t("mutation.unknown_title", { what }),
-        description: t("mutation.unknown_hint"),
-        actions: auditActions(outcome.problem?.audit_id as string | undefined, i18n),
+        description: unknown?.hint ?? t("mutation.unknown_hint"),
+        actions: [
+          ...(unknown
+            ? [{ label: unknown.look.label, onClick: () => followNotice(unknown.look.path), closes: true }]
+            : []),
+          ...auditActions(outcome.problem?.audit_id as string | undefined, i18n),
+        ],
         timeout: 0,
         urgent: true,
       });
       break;
+    }
     case "not_sent":
       notify({ id: notice, title: t(`mutation.not_sent.${outcome.why}`, { what }), timeout: 0 });
       break;

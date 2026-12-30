@@ -5,6 +5,16 @@ export function toBytes({ encoding, data }: Bytes): Uint8Array {
   return encoding === "utf8" ? new TextEncoder().encode(data) : Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
 }
 
+const base64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/** What a reader typed, as the node takes it; `undefined` while it is not the Base64 they said it is. */
+export function typedBytes(encoding: Bytes["encoding"], text: string): Bytes | undefined {
+  if (encoding === "utf8") return { encoding, data: text };
+  // a Base64 text is often pasted over several lines
+  const data = text.replace(/\s+/g, "");
+  return base64.test(data) ? { encoding, data } : undefined;
+}
+
 const tokens = /"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g;
 const deepest = 64;
 

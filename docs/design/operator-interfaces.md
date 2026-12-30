@@ -1481,6 +1481,25 @@ plan is read on the node that leads it:
   split is moving `503 errors.cluster.control_plane_unavailable` with `migrating` or `split_in_progress`. A commit
   that failed without a refusal of the vnode's is the same `503` with `outcome_unknown`.
 
+**Sending a record** (`POST /api/v1/topics/:t/records/send`, at `editor`) stores one record in the topic, for trying a
+topic out or repairing it by hand. It is no producer: it has no stream, no sequence and no deduplication.
+
+* The body is `key` (`null` or left out for none), `value` and `headers`, each a `{encoding, data}` as the record reads
+  answer them. A `null` value is refused, and so is a `malachi-expires-at-ms` header, which the broker sets itself.
+* It takes the topic's `produce` permission besides the role. That is asked right after the body is read and before
+  anything else, so the refusal is the same whether or not the topic exists. With authentication disabled there is
+  nobody to hold a permission, and it is refused.
+* `expected` is `{"topic": {"root"}}`: a topic created again under the name is another one, while a range that split
+  since the preview only moves the record to the child that owns its key. The plan's `record` says the range it goes to, the
+  sizes and the time to live the broker will stamp.
+* The append goes to the broker that leads the range. A refusal that proves nothing was stored (another leader, a
+  sealed segment) is tried again at most twice, a second apart; anything else ends as
+  `503 errors.records.send_unknown` with `reason: "outcome_unknown"`, and is never tried again: a second append could
+  store the record twice.
+* Only the apply spends the sender's publish quota, the one the wire protocol charges on the same node.
+* The result is the record's range, offset, cursor and time. The audit entries and the logs hold sizes and counts,
+  never the key, the value or a header.
+
 **Sessions and lockouts**, all at `admin`:
 
 | Route | Body | `expected` |
@@ -1545,6 +1564,7 @@ asks, never as a fixed list of dangerous verbs:
 | Credential | `sessions.revoke`, `users.revoke_sessions` | Apply, sent at once: a closed tab must never leave a session alive |
 | Consequence | `policies.define`, `policies.delete`, `topics.policy.bind` | What it does, from the plan, and 5 seconds to undo; the name typed when it discards records, when the count is a floor or unavailable, or when a delete leaves bound topics |
 | Irreversible | `topics.delete`, `flags.enable` with a rollback floor | An alert dialog, the name typed exactly, no undo |
+| Send | `topics.records.send` | Send, at once and with no undo; an outcome nobody knows leads to Records, never to a second send |
 
 A change waiting out its undo window is the browser's only: leaving the page asks first, and a logout, a `401` or
 another account signing in drops it, unsent, saying so. Before it is sent, `/api/v1/me` is read and it goes only
