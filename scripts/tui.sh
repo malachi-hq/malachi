@@ -13,6 +13,9 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache="${TUI_CACHE:-malachi-tui-cache}"
 image="malachi-tui-toolchain"
 channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$root/tui/rust-toolchain.toml")"
+# Named even when it is the container's own: the static target's flags would otherwise apply to the procedural macros
+# as well, which cannot be static.
+native="$(uname -m | sed 's/arm64/aarch64/')-unknown-linux-musl"
 # The least of the lines the tests must cover. The aim is all of them.
 coverage=85
 
@@ -28,7 +31,7 @@ toolchain() {
   # rustup would otherwise read rust-toolchain.toml as a toolchain to install, beside the one the image has.
   docker run --rm ${terminal[@]+"${terminal[@]}"} \
     --volume "$root:/src" --volume "$cache:/cache" \
-    --env CARGO_HOME=/cache/cargo --env CARGO_TARGET_DIR=/cache/target --env CARGO_TERM_COLOR=always \
+    --env CARGO_BUILD_TARGET="$native" --env CARGO_HOME=/cache/cargo --env CARGO_TARGET_DIR=/cache/target --env CARGO_TERM_COLOR=always \
     --env RUSTUP_TOOLCHAIN="$channel" --env MALACHI_TUI_VERSION --env INSTA_UPDATE="${INSTA_UPDATE:-no}" \
     "$image" "$@"
 }
@@ -46,7 +49,7 @@ case "${1:-}" in
     "
     ;;
   build)
-    target="${2:-$(uname -m | sed 's/arm64/aarch64/')-unknown-linux-musl}"
+    target="${2:-$native}"
     toolchain sh -euc "
       cargo auditable build --release --locked --package malachi-tui --target '$target'
       mkdir -p 'dist/$target'

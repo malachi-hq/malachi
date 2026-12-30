@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, test } from "vitest";
 import { allowed, refused } from "./check-licenses.mjs";
+import { generateRust } from "./generate-rust.mjs";
 import { generate, typeOf } from "./generate-types.mjs";
 
 describe("licenses", () => {
@@ -42,5 +43,88 @@ describe("types", () => {
       paths: { "/s": { get: { responses: { 200: { content: events } } } } },
     };
     expect(generate(document)).toContain('"/s": { query: { [name: string]: never }; answer: { gap: Gap; } };');
+  });
+});
+
+describe("the terminal interface's types", () => {
+  const text = { type: "string" };
+  const page = {
+    type: "object",
+    properties: {
+      rows: { type: "array", items: { $ref: "#/components/schemas/Row" } },
+      next_page_token: text,
+      complete: { type: "boolean" },
+      membership: { type: "object", properties: { state: text }, required: ["state"] },
+    },
+    required: ["rows", "next_page_token", "complete"],
+  };
+  const row = {
+    type: "object",
+    properties: {
+      type: text,
+      size: { type: ["integer", "null"], format: "int64" },
+      state: { type: "string", enum: ["on", "of-the-future"] },
+      membership: { type: "object", properties: { state: text }, required: ["state"] },
+      value: { type: ["integer", "string", "null"] },
+      parent: { anyOf: [{ $ref: "#/components/schemas/Row" }, { type: "null" }] },
+    },
+    required: ["type", "size", "state", "membership", "value", "parent"],
+  };
+  const problem = { type: "object", properties: { type: { enum: ["a", "b"] } }, additionalProperties: true };
+  const get = {
+    operationId: "listRows",
+    summary: "The rows",
+    parameters: [
+      { name: "topic", in: "path", required: true, schema: text },
+      { name: "page_token", in: "query", schema: text },
+    ],
+    responses: { 200: { content: { "application/json": { schema: { $ref: "#/components/schemas/RowPage" } } } } },
+  };
+  const written = (schemas = {}, paths = {}) =>
+    generateRust({
+      components: { schemas: { Problem: problem, Row: row, RowPage: page, ...schemas }, parameters: {} },
+      paths: { "/t/{topic}/rows": { get }, ...paths },
+    });
+
+  test("a member keeps its width, its null and its place", () => {
+    const rust = written();
+    for (const line of [
+      '#[serde(rename = "type")]\n    pub kind: Text,',
+      "pub size: Option<Int>,",
+      "pub state: RowState,",
+      'OfTheFuture = "of-the-future",',
+      "pub value: Plain,",
+      "pub parent: Option<Row>,",
+      "#[serde(flatten)]\n    pub members: Members,",
+    ]) {
+      expect(rust).toContain(line);
+    }
+  });
+
+  test("one type stands for an object many answers carry", () => {
+    const rust = written();
+    expect(rust.match(/pub struct Membership /g)).toHaveLength(1);
+    expect(rust).toContain("pub membership: Option<Membership>,");
+    expect(rust).toContain("membership_unread: self.membership.is_some(),");
+  });
+
+  test("a listing goes on to its next page, and its path is encoded", () => {
+    const rust = written();
+    expect(rust).toContain('.literal("/t/")\n            .part(&self.topic)\n            .literal("/rows")');
+    expect(rust).toContain("impl Paged for ListRows {\n    type Row = Row;");
+  });
+
+  test("what the interface cannot send has no type at all", () => {
+    const post = { operationId: "deleteRow", summary: "Delete", responses: {} };
+    const rust = written({ DeleteRow: { type: "object", properties: { a: text } } }, { "/t": { post } });
+    expect(rust).not.toContain("DeleteRow");
+  });
+
+  test("a shape it does not know stops it", () => {
+    const broken = (value) => () => written({ Row: { type: "object", properties: { value } } });
+    expect(broken({ type: "date" })).toThrow("date");
+    expect(broken({ type: "object" })).toThrow("no members");
+    expect(broken({ $ref: "#/components/schemas/Gone" })).toThrow("Gone");
+    expect(broken({ anyOf: [text, { type: "integer" }] })).toThrow("anyOf");
   });
 });

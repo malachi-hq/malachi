@@ -11,6 +11,21 @@ license = "MIT"
 repository = "https://github.com/malachi-hq/malachi"
 publish = false
 
+[workspace.dependencies]
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = "0.7"
+zeroize = { version = "1.9", features = ["serde"] }
+
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
