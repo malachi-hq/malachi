@@ -749,7 +749,9 @@ defmodule Malachi.RateLimiter do
     Process.send_after(self(), :scheduled_cleanup, interval)
   end
 
-  defp enabled?, do: cfg(:rate_limit_enabled, true)
+  @doc "Whether anything is limited at all (`rate_limit_enabled`, on unless set to false)."
+  @spec enabled?() :: boolean()
+  def enabled?, do: cfg(:rate_limit_enabled, true)
 
   defp cfg(key, default) do
     Application.get_env(:malachi, key, default)

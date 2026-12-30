@@ -31,6 +31,7 @@ defmodule Malachi.TCPProtocol do
   alias Malachi.Policies
   alias Malachi.Position
   alias Malachi.ProducerStreams
+  alias Malachi.PublishQuota
   alias Malachi.Purge
   alias Malachi.RateLimiter
   alias Malachi.Routing
@@ -201,7 +202,7 @@ defmodule Malachi.TCPProtocol do
   # stream is open). A refusal uses up no sequence, so the appends after it would break the
   # sequence: it ends the stream, as a client that is refused retires it, and every later append is
   # answered `unknown_stream`. The publish quotas are charged inside `ProducerStreams.append/6`, once
-  # the batch is decoded, by its inflated records and bytes (`charge_publish/3`). The topic's backlog quota
+  # the batch is decoded, by its inflated records and bytes (`Malachi.PublishQuota`). The topic's backlog quota
   # is asked there too, before the batch is decoded, and its refusal leaves the stream open.
   defp append(correlation_id, stream_id, sequence, batch, session, streams, socket, transport) do
     case ProducerStreams.topic(streams.producers, stream_id) do
@@ -227,32 +228,10 @@ defmodule Malachi.TCPProtocol do
     end
   end
 
-  # Charges a produce's records and bytes to the user's publish quotas (records under `:publish`, bytes
-  # under `:publish_bytes`), both or neither. A cost bigger than a whole window of its quota can never be
-  # admitted, so it is refused as `quota_too_small` rather than as a `rate_limited` the client would retry
-  # forever. The quota charges the attempt: a produce the broker then refuses (overloaded, sealed, a key
-  # outside its range) has spent its records and bytes all the same, since on a path that can fail after
-  # the batch was written (a replication timeout) no refund could tell whether it landed. Unconfigured
-  # quotas, the default, cost five config reads (each quota's limit and window, and whether limiting is
-  # on) and touch no table.
+  # What the wire answers of a refused charge: a client learns nothing it can use from how long is left.
   defp charge_publish(session, records, bytes) do
-    charges = [
-      {:publish, RateLimiter.action_config(:publish), records},
-      {:publish_bytes, RateLimiter.action_config(:publish_bytes), bytes}
-    ]
-
-    case RateLimiter.charge_in_caller(session.username, charges) do
-      :ok ->
-        :ok
-
-      {:error, :rate_limit_exceeded, action, _retry_after_ms} ->
-        Metrics.increment_rate_limit_blocked(action)
-        {:error, :rate_limited}
-
-      {:error, :cost_exceeds_limit, action} ->
-        Metrics.increment_rate_limit_blocked(action)
-        {:error, :quota_too_small}
-    end
+    with {:error, {:rate_limited, _retry_after_ms}} <- PublishQuota.charge(session.username, records, bytes),
+         do: {:error, :rate_limited}
   end
 
   defp max_inflated_batch_bytes, do: Malachi.BatchCodec.max_inflated_bytes()
@@ -961,7 +940,7 @@ defmodule Malachi.TCPProtocol do
   # Ordering matters: the callers check it AFTER the permission, so a request the caller was never allowed
   # to make cannot spend tokens from the quota. Unconfigured is the default and the whole cost is two config
   # reads (the limit and the window). An `open_consume` and a `fetch_range` spend one `:subscribe` token; an
-  # append is charged by its records and bytes (`charge_publish/3`).
+  # append is charged by its records and bytes (`Malachi.PublishQuota`).
   #
   # The check runs in this connection's own process (`check_limit_in_caller/3`) rather than through the
   # limiter GenServer, which would put every connection in the system behind one process on the hottest
