@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  9 Access                                 ● live  ana (viewer)
+┌ Access ──────────────────────────────────────────────────────────────────────┐
+│ Requires the admin role                                                      │
+│ Your account has the viewer role.                                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  p pause  : command  ? help  q quit
+ read 3 s ago                                                2/3 nodes answered

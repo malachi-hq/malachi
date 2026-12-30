@@ -2,6 +2,8 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -27,7 +29,9 @@ impl Command for Clicks {
 
 /// The screen while the interface has it. It is given back when this is dropped.
 #[derive(Debug)]
-pub struct Screen(());
+pub struct Screen {
+    colored: Arc<AtomicBool>,
+}
 
 impl Screen {
     /// Takes the keys as they are typed. Nothing is drawn yet, so the terminal can still be asked about itself.
@@ -46,7 +50,7 @@ impl Screen {
             restore();
             told(panic);
         }));
-        Ok(Self(()))
+        Ok(Self { colored: Arc::default() })
     }
 
     /// Opens the screen to draw on. With `colored` off, no code for a colour ever reaches the terminal.
@@ -56,9 +60,15 @@ impl Screen {
     pub fn open(&self, colored: bool, clicks: bool) -> io::Result<Terminal<CrosstermBackend<Out<io::Stdout>>>> {
         // the depth was settled from the environment already, so crossterm is not to look at it again
         crossterm::style::force_color_output(true);
-        let mut out = Out::new(io::stdout(), colored);
+        self.set_colored(colored);
+        let mut out = Out { to: io::stdout(), colored: Arc::clone(&self.colored), code: Vec::new() };
         begin(&mut out, clicks)?;
         Terminal::new(CrosstermBackend::new(out))
+    }
+
+    /// Changes whether colours are written, from here on.
+    pub fn set_colored(&self, colored: bool) {
+        self.colored.store(colored, Ordering::Relaxed);
     }
 }
 
@@ -92,26 +102,14 @@ fn end(out: &mut impl Write) -> io::Result<()> {
 #[derive(Debug)]
 pub struct Out<W> {
     to: W,
-    colored: bool,
+    colored: Arc<AtomicBool>,
     // a code that has not ended yet
     code: Vec<u8>,
 }
 
-impl<W: Write> Out<W> {
-    /// Writes to `to`, with or without colours.
-    pub const fn new(to: W, colored: bool) -> Self {
-        Self { to, colored, code: Vec::new() }
-    }
-
-    /// Changes whether colours are written, from here on.
-    pub fn set_colored(&mut self, colored: bool) {
-        self.colored = colored;
-    }
-}
-
 impl<W: Write> Write for Out<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.colored && self.code.is_empty() {
+        if self.colored.load(Ordering::Relaxed) && self.code.is_empty() {
             return self.to.write(bytes);
         }
         let mut kept = Vec::with_capacity(bytes.len());
@@ -163,8 +161,12 @@ mod tests {
 
     use super::*;
 
+    fn out(colored: bool) -> Out<Vec<u8>> {
+        Out { to: Vec::new(), colored: Arc::new(colored.into()), code: Vec::new() }
+    }
+
     fn through(colored: bool, parts: &[&[u8]]) -> String {
-        let mut out = Out::new(Vec::new(), colored);
+        let mut out = out(colored);
         for part in parts {
             out.write_all(part).unwrap();
         }
@@ -210,9 +212,9 @@ mod tests {
 
     #[test]
     fn a_change_of_depth_does_not_lose_half_a_code() {
-        let mut out = Out::new(Vec::new(), false);
+        let mut out = out(false);
         out.write_all(b"\x1b[").unwrap();
-        out.set_colored(true);
+        out.colored.store(true, Ordering::Relaxed);
         out.write_all(b"2J\x1b[31m").unwrap();
         out.write_all(b"\x1b[32m").unwrap();
         assert_eq!(out.to, b"\x1b[2J\x1b[32m");

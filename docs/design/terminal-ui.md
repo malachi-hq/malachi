@@ -34,31 +34,38 @@ With a browser on the same machine:
 ```text
  malachi  http://node-1:4041                                     Terminal login
 
-┌ Sign in ─────────────────────────────────────────────────────────────────────┐
-│ Approve this terminal in the browser. If it did not open, open this address: │
-│                                                                              │
-│ http://node-1:4041/authorize-cli?challenge=3q2-7w&state=Zm9v&port=53122      │
-│                                                                              │
-│ ◌ Waiting for the browser. 4 min 41 s left.                                  │
-│                                                                              │
-│ On another machine, or over SSH, press c to paste a code instead.            │
-└──────────────────────────────────────────────────────────────────────────────┘
- c paste a code  esc cancel  q quit
+ Approve this terminal in the browser. If it did not open, open this address:
+
+http://node-1:4041/authorize-cli?challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJS
+stw-cM&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk&port=53122
+
+ ◌ Waiting for the browser. 4:41 left.
+
+ On another machine, or over SSH, press c to paste a code instead.
+
+ c paste a code  q quit
 ```
+
+The address starts at the first column and has no border around it, so it can be selected and copied whole.
 
 Over SSH, in a container, or after `c`:
 
 ```text
-┌ Sign in ─────────────────────────────────────────────────────────────────────┐
-│ Open this address in a browser that reaches the same node:                   │
-│                                                                              │
-│ http://node-1:4041/authorize-cli?challenge=3q2-7w&state=Zm9v                 │
-│                                                                              │
-│ Code  ••••••••••••••••••••••______________________________________________   │
-│                                                                              │
-│ The page shows the code after you approve. It works once, for 120 seconds.   │
-└──────────────────────────────────────────────────────────────────────────────┘
- enter sign in  esc back
+ malachi  http://node-1:4041                                     Terminal login
+
+ Open this address in a browser that reaches the same node:
+
+http://node-1:4041/authorize-cli?challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJS
+stw-cM&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+
+ Code  ••••••••••••••••••••••__________________________________________
+
+ The page shows the code after you approve. It works once, for 120 seconds.
+
+ Paste it only in the terminal you started. Never send it to anyone, whoever
+ asks for it.
+
+ enter sign in  esc quit
 ```
 
 ## 1 Overview

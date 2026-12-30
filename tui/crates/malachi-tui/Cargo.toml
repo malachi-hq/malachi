@@ -9,3 +9,19 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+crossterm.workspace = true
+lexopt.workspace = true
+malachi-client.workspace = true
+malachi-tui-core.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+unicode-width.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

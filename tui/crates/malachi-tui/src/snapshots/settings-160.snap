@@ -1,0 +1,51 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  0 Settings                                                                                                                ● live  ana (admin)
+ 1 Overview   ┌ Appearance ──────────────────────────────────────────────────────────┐ ┌ About ────────────────────────────────────────────────────────────────┐
+ 2 Topics     │ ▸ Theme        [Follow the system] Light  Dark                       │ │ Signed in as      ana                                                 │
+ 3 Ranges     │   Background   [terminal] painted                                    │ │ Console role      admin                                               │
+ 4 Segments   │   Color depth  [auto] truecolor  256  16  none                       │ │ Wire permissions  admin                                               │
+ 5 Consumers  │   Shapes       [unicode] nerd  ascii                                 │ │ Release           0.30.0 (malachi@node-1), 0.30.0 (malachi@node-2)    │
+ 6 Records    │   Mouse        [On] Off                                              │ │ malachi-tui       dev                                                 │
+ 7 Cluster    │   Language     [Automatic] English  Português                        │ │ Source code       github.com/malachi-hq/malachi                       │
+ 8 Signals    │   Times        [UTC] local                                           │ │                                                                       │
+ 9 Access     └──────────────────────────────────────────────────────────────────────┘ └───────────────────────────────────────────────────────────────────────┘
+▸0 Settings   ┌ Keyboard ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+              │   Key        Action                                                                                                                            │
+              │   1          Overview                                                                                                                          │
+              │   2          Topics                                                                                                                            │
+              │   3          Ranges                                                                                                                            │
+              │   4          Segments                                                                                                                          │
+              │   5          Consumers                                                                                                                         │
+              │   6          Records                                                                                                                           │
+              │   7          Cluster                                                                                                                           │
+              │   8          Signals                                                                                                                           │
+              │   9          Access                                                                                                                            │
+              │   0          Settings                                                                                                                          │
+              │   /          Filter the table                                                                                                                  │
+              │   r          Read this screen again                                                                                                            │
+              │   p          Pause or resume the live view                                                                                                     │
+              │   [, Left    Previous view                                                                                                                     │
+              │   ], Right   Next view                                                                                                                         │
+              │   Enter      Open what is selected                                                                                                             │
+              │   Esc        Close or go back                                                                                                                  │
+              │   Tab        Next panel or field                                                                                                               │
+              │   Shift+Tab  Previous panel or field                                                                                                           │
+              │   Up, k      Up                                                                                                                                │
+              │   Down, j    Down                                                                                                                              │
+              │   PgUp       Up one page                                                                                                                       │
+              │   PgDn       Down one page                                                                                                                     │
+              │   g, Home    First row                                                                                                                         │
+              │   G, End     Last row                                                                                                                          │
+              │   s          Sort by the next column                                                                                                           │
+              │   S          Reverse the order                                                                                                                 │
+              │   m          Load more                                                                                                                         │
+              │   t          Choose the topic                                                                                                                  │
+              │   x          Stop or continue the search                                                                                                       │
+              │   w          Save the value to a file                                                                                                          │
+              │   :          Commands                                                                                                                          │
+              │   ?          Help                                                                                                                              │
+              └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-0 section  ← → change  tab field  p pause  : command  ? help  q quit
+ Kept in ~/.config/malachi/tui.json, without any secret.                                                                                     2/3 nodes answered

@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  6 Records                                 ● live  ana (admin)
+ Topic audit
+┌ Find records ──────────────────────────────────────────────── enter searches ┐
+│ ▸ Start  [Latest] Earliest  At a time  At a cursor  After a cursor           │
+│   Match  [Exact key] Key prefix     Key  any key_________________            │
+│   Key written as  [Text] Base64     Range  every range_____________          │
+│   Limit   50 [100] 500                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Results ────────────────────────────────────────────────────────────────── 4 ┐
+│ ◆ Stopped at the limit   Matching 4   Scanned 48,210   Consumed 12.4 MB      │
+│ Elapsed 410 ms   x Next records                                              │
+│                                                                              │
+│   Key       Written         Range   Size  Value                              │
+│   order-10  12-28 12:04:31      3  412 B  {"id":10,"total":99.90,"currency"… │
+│   order-10  12-28 12:04:31      3  412 B  �[31mnot red�                      │
+│   ┄ Records missing from range 3, removed by retention, 1,204 records ┄      │
+│   ┄ Range 3 ends here and goes on in 4, 5 ┄                                  │
+│   no key    12-28 12:04:31      4  412 B  0x009f92960010                     │
+│   order-10  12-28 12:04:31      4  412 B  too large to show                  │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-0 section  ← → change  tab field  enter search  : command  ? help  q quit
+ Looking at records never moves a consumer group.            2/3 nodes answered

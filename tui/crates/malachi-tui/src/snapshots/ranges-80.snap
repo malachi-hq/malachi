@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  3 Ranges                                  ● live  ana (admin)
+ Topic audit   Ranges 3   Active ranges 2   Lineage depth 2
+┌ Range lineage ──────────────────────────────────────────────────────────── 3 ┐
+│   Range  State     Keys                                   Came from  Became  │
+│ ▸ 0      ■ sealed  ████████████  0x00000000 … 0xffffffff  -          1, 2    │
+│   ├ 1    ● active  ██████······  0x00000000 … 0x7fffffff  0          -       │
+│   └ 2    ● active  ······██████  0x80000000 … 0xffffffff  0          -       │
+│                                                                              │
+│ A child range numbers its own records from zero. After a split, a position   │
+│ read in the parent names the same record in its children; after a merge, a   │
+│ position of either range is refused in the merged one.                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  / filter  t topic  s sort  p pause  : command  ? help  q quit
+ read 2 s ago                                                2/3 nodes answered

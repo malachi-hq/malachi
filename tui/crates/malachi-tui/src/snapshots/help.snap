@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  5 Consumers › billing                     ● live  ana (admin)
+┌ bi┌ Help ────────────────────────────────────────────────────────────────┐───┐
+│ Co│ 1                 Overview                                           │   │
+│ Ge│ 2                 Topics                                             │   │
+│ La│ 3                 Ranges                                             │   │
+└───│ 4                 Segments                                           │───┘
+┌ Po│ 5                 Consumers                                          │───┐
+│   │ 6                 Records                                            │   │
+│ ▸ │ 7                 Cluster                                            │   │
+│   │ 8                 Signals                                            │   │
+│   │ 9                 Access                                             │   │
+│ He│ 0                 Settings                                           │   │
+│ es│ /                 Filter the table                                   │   │
+└───│ r                 Read this screen again                             │───┘
+┌ Me│ p                 Pause or resume the live view                      │ 2 ┐
+│   │ enter             Open what is selected                              │   │
+│   │ esc               Close or go back                                   │   │
+│   │ tab               Next panel or field                                │   │
+└───│ shift+tab         Previous panel or field                            │───┘
+    │ up, k             Up                                                 │
+    └──────────────────────────────────────────────────────────────────────┘
+
+ esc close
+ read 0 s ago                                                2/3 nodes answered

@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  7 Cluster › malachi@node-1/7              ● live  ana (admin)
+┌ Producer stream malachi@node-1/7 ────────────────────────────────────────────┐
+│ Label              checkout                                                  │
+│ Topic              orders                                                    │
+│ Range              0                                                         │
+│ Node               malachi@node-1                                            │
+│ Primary            malachi@node-1                                            │
+│ Client address     192.0.2.10                                                │
+│ Window             64 appends, 8.39 MB                                       │
+│ In flight          2 appends, 2.05 KB                                        │
+│ Next sequence      1,201                                                     │
+│ Last acknowledged  1,198                                                     │
+│ Opened             2026-12-28T12:00:00Z                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+ 1-0 section  esc back  p pause  : command  ? help  q quit
+ read 0 s ago                                                2/3 nodes answered

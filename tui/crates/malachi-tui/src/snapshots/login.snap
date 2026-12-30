@@ -1,0 +1,26 @@
+---
+source: crates/malachi-tui/src/signin.rs
+---
+ malachi  http://10.0.0.1:4041                                   Terminal login
+
+ Open this address in a browser that reaches the same node:
+
+[ADDRESS]
+
+ Code  ••••••••••••••••••••____________________________________________
+
+ The page shows the code after you approve. It works once, for 120 seconds.
+
+ Paste it only in the terminal you started. Never send it to anyone, whoever
+ asks for it.
+
+
+
+
+
+
+
+
+
+
+ enter sign in  esc quit

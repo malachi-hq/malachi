@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  7 Cluster                                 ● live  ana (admin)
+  Nodes   State machines   Compatibility  [Ring]  Producers
+┌ Ring ───────────────────────────────┐ ┌ Lease ───────────────────────────────┐
+│ ◌ malachi@node-3 did not answer, so │ │ Reading      ● fresh                 │
+│   what it holds is missing here.    │ │ Holder       malachi@node-1          │
+│ Reading      ● fresh                │ │ Fence        5                       │
+│ Version      12                     │ │ Renewal due  2026-12-28T12:00:10Z    │
+│ Fence        3                      │ │ Duration     15 s                    │
+│ Vnodes       2                      │ │                                      │
+│ Joining now  nothing                │ │                                      │
+└─────────────────────────────────────┘ └──────────────────────────────────────┘
+┌ Vnodes ─────────────────────────────────────────────────────────────────── 2 ┐
+│   Vnode            Token  Formed on                                 State    │
+│ ▸ vnode_1              0  malachi@node-1 malachi@node-2 malachi@n…  ● formed │
+│   vnode_2  2,147,483,648  malachi@node-1 malachi@node-2 malachi@n…  ● formed │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+ 1-0 section  [ ] view  / filter  s sort  p pause  : command  ? help  q quit
+ read 0 s ago                                                2/3 nodes answered

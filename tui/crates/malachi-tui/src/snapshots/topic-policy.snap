@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  2 Topics › orders                         ● live  ana (admin)
+  Overview   Ranges   Segments   Consumers  [Policy]
+┌ Policy ──────────────────────────────────────────────────────────────────────┐
+│ Policy      standard                                                         │
+│ Resolution  bound                                                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Policy in force ─────────────────────────────────────────────────────────────┐
+│   Field            Value  Comes from                                         │
+│ ▸ retention_ms     7 d    policy                                             │
+│   retention_bytes  off    global                                             │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  [ ] view  / filter  esc back  s sort  : command  ? help  q quit
+ read 0 s ago                                                2/3 nodes answered

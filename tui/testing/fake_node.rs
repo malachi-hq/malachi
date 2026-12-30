@@ -55,9 +55,11 @@ impl Reply {
 
     /// Events, after which the connection closes.
     pub fn events(events: &[(&str, &str, Value)]) -> Self {
-        let text: String =
-            events.iter().map(|(id, name, data)| format!("id: {id}\nevent: {name}\ndata: {data}\n\n")).collect();
-        Self::file("text/event-stream", text.into_bytes())
+        let mut text = Vec::new();
+        for (id, name, data) in events {
+            write!(text, "id: {id}\nevent: {name}\ndata: {data}\n\n").unwrap();
+        }
+        Self::file("text/event-stream", text)
     }
 
     /// Keeps the connection open after what it says, until the client leaves.
@@ -170,19 +172,17 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         next.or_else(|| state.always.get(&seen.path).cloned())
     };
     let reply = reply.unwrap_or_else(|| default_reply(&seen));
-    let mut head = format!("HTTP/1.1 {} Said\r\nconnection: close\r\n", reply.status);
+    let mut head = vec![format!("HTTP/1.1 {} Said", reply.status), "connection: close".to_owned()];
     if reply.status != 204 {
-        head += &format!("content-type: {}\r\n", reply.kind);
+        head.push(format!("content-type: {}", reply.kind));
     }
-    for (name, value) in &reply.headers {
-        head += &format!("{name}: {value}\r\n");
-    }
+    head.extend(reply.headers.iter().map(|(name, value)| format!("{name}: {value}")));
     if reply.cut {
-        head += &format!("content-length: {}\r\n", reply.body.len() + 100);
+        head.push(format!("content-length: {}", reply.body.len() + 100));
     } else if !reply.held && reply.status != 204 {
-        head += &format!("content-length: {}\r\n", reply.body.len());
+        head.push(format!("content-length: {}", reply.body.len()));
     }
-    let _ = stream.write_all((head + "\r\n").as_bytes());
+    let _ = stream.write_all((head.join("\r\n") + "\r\n\r\n").as_bytes());
     let _ = stream.write_all(&reply.body);
     if reply.held {
         lock(state).open += 1;

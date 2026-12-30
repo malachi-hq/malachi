@@ -2,6 +2,7 @@
 //! same on a screen, in a screenshot and in a log.
 
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
 use crate::api::Total;
@@ -119,6 +120,18 @@ pub fn time_ms(ms: Int, zone: Zone) -> Option<String> {
     Some(at_second(at, &zone.rules()))
 }
 
+/// A moment as a person writes one, `2026-12-28 12:00` or with the seconds, as RFC 3339. One with an offset of its own
+/// keeps it. Nothing when it is not a moment.
+#[must_use]
+pub fn moment(written: &str, zone: Zone) -> Option<String> {
+    let written = written.trim();
+    let at = written.parse::<Timestamp>().ok().or_else(|| {
+        let local: DateTime = written.parse().ok()?;
+        zone.rules().to_timestamp(local).ok()
+    })?;
+    Some(at_second(at, &TimeZone::UTC))
+}
+
 impl Zone {
     fn rules(self) -> TimeZone {
         match self {
@@ -199,5 +212,20 @@ mod tests {
         assert_eq!(time_ms(1_798_459_200_000, Zone::Utc).as_deref(), Some("2026-12-28T12:00:00Z"));
         assert_eq!(time_ms(i128::from(u64::MAX), Zone::Utc), None);
         assert!(time_ms(0, Zone::Local).is_some());
+    }
+
+    #[test]
+    fn a_moment_is_read_as_a_person_writes_it() {
+        for (written, read) in [
+            (" 2026-12-28 12:00:01 ", Some("2026-12-28T12:00:01Z")),
+            ("2026-12-28T12:00", Some("2026-12-28T12:00:00Z")),
+            ("2026-12-28", Some("2026-12-28T00:00:00Z")),
+            ("2026-12-28T12:00:00-03:00", Some("2026-12-28T15:00:00Z")),
+            ("2026-13-28 12:00", None),
+            ("yesterday", None),
+            ("", None),
+        ] {
+            assert_eq!(moment(written, Zone::Utc).as_deref(), read, "{written}");
+        }
     }
 }

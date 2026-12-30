@@ -588,12 +588,13 @@ async fn a_connection_silent_for_three_heartbeats_is_dropped_and_opened_again() 
     let session = signed_in(&node).await;
     let (pause, paused) = watch::channel(false);
     let (send, mut changes) = mpsc::channel(8);
+    // before the first heartbeat is waited for, which is sooner than this hears of the snapshot
+    let before = tokio::time::Instant::now();
     let following = tokio::spawn(live::follow(session, paused, send));
     let mut live = Live::default();
     until(&mut live, &mut changes, |live| live.loaded).await;
     // with nothing on its way, the clock runs ahead to the next thing that waits for it
     tokio::time::pause();
-    let before = tokio::time::Instant::now();
     until(&mut live, &mut changes, |live| live.status == Status::Reconnecting).await;
     assert!(before.elapsed() >= Duration::from_secs(45));
     tokio::time::resume();
