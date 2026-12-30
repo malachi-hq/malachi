@@ -1,4 +1,4 @@
-import type { Problem, Reads } from "../generated/api";
+import type { CliCode, Problem, Reads } from "../generated/api";
 import { parseJson } from "./json";
 
 /** A refusal the server explained, or an answer that was not one of its own. */
@@ -99,6 +99,12 @@ export async function login(username: string, password: string) {
     await send("/login", { method: "POST", headers: json, body: JSON.stringify({ username, password, csrf_token }) }),
   );
   startSession();
+}
+
+/** Approves a terminal's login: the code it answers opens a session only for the terminal that holds the verifier. */
+export async function approveTerminal(challenge: string): Promise<CliCode> {
+  const init = { method: "POST", headers: json, body: JSON.stringify({ challenge }) };
+  return parseJson(await (await request("/cli/authorize", init)).text()) as CliCode;
 }
 
 /** Signs out, on the node and here. */
