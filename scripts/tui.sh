@@ -3,7 +3,7 @@
 # laptop check the same thing with the same versions, and a host needs Docker and no Rust.
 #
 #   scripts/tui.sh check           format, lints, tests with coverage, docs, unused and unwanted dependencies
-#   scripts/tui.sh build [target]  the static binary, into tui/dist/<target>/malachi-tui
+#   scripts/tui.sh build [target]  the static binary and the licenses of what it is built from, into tui/dist/<target>/
 #   scripts/tui.sh run <command>   any command, in tui/
 #
 # TUI_CACHE is where cargo keeps what it downloads and compiles: a volume name, or a directory (CI caches one).
@@ -55,6 +55,7 @@ case "${1:-}" in
       mkdir -p 'dist/$target'
       cp '/cache/target/$target/release/malachi-tui' 'dist/$target/malachi-tui'
       file 'dist/$target/malachi-tui' | grep -E 'statically linked|static-pie linked'
+      ./licenses.sh '$target' >'dist/$target/THIRD-PARTY-LICENSES.txt'
       chown -R '$(id -u):$(id -g)' dist
     "
     ;;

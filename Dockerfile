@@ -10,6 +10,62 @@ RUN npm ci --no-audit --no-fund
 COPY assets ./
 RUN npm run build
 
+# The terminal interface, one static binary. It is compiled on the builder's own platform for the image's, so neither
+# architecture is built under emulation. The toolchain is the one tui/rust-toolchain.toml names.
+FROM --platform=$BUILDPLATFORM rust:1.101.0-alpine3.25@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS tui
+
+RUN apk add --no-cache clang23 lld23 llvm23 musl-dev
+ENV PATH="${PATH}:/usr/lib/llvm23/bin"
+
+# Writes the list of crates into the binary, where image scanners read it.
+COPY tui/tools.sha256 /tools/
+RUN set -eu; cd /tools; \
+    grep "/cargo-auditable-$(apk --print-arch)-" tools.sha256 | { read -r digest url; \
+      wget -q -O archive "$url"; \
+      echo "$digest  archive" | sha256sum -c -; }; \
+    tar -xf archive; \
+    find . -type f -name cargo-auditable -exec mv {} /usr/local/bin/ \;; \
+    rm -rf /tools
+
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-musl ;; \
+      arm64) target=aarch64-unknown-linux-musl ;; \
+      *) echo "malachi-tui is not built for '$TARGETARCH'" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "$target"; \
+    echo "$target" > /target
+
+WORKDIR /src/tui
+
+# The crates it depends on, from the manifests alone and around empty sources, so a change to a screen or a text
+# compiles only this project's own.
+COPY tui/Cargo.toml tui/Cargo.lock ./
+COPY tui/.cargo .cargo
+COPY tui/crates/malachi-client/Cargo.toml crates/malachi-client/
+COPY tui/crates/malachi-tui-core/Cargo.toml crates/malachi-tui-core/
+COPY tui/crates/malachi-tui/Cargo.toml crates/malachi-tui/
+RUN set -eu; \
+    mkdir crates/malachi-client/src crates/malachi-tui-core/src crates/malachi-tui/src; \
+    touch crates/malachi-client/src/lib.rs crates/malachi-tui-core/src/lib.rs; \
+    echo 'fn main() {}' > crates/malachi-tui/src/main.rs; \
+    cargo auditable build --release --locked --package malachi-tui --target "$(cat /target)"
+
+COPY tui/licenses.sh ./
+RUN ./licenses.sh "$(cat /target)" > /THIRD-PARTY-LICENSES.txt
+
+# What the sources read at compile time: the keys and the texts are the web console's.
+COPY assets/src/keymap.json /src/assets/src/
+COPY assets/src/generated/i18n /src/assets/src/generated/i18n
+COPY tui/crates crates
+ARG APP_VERSION
+# cargo compares times, and a copied file may be older than the empty one it replaces.
+RUN find crates -name '*.rs' -exec touch {} + && \
+    MALACHI_TUI_VERSION="$APP_VERSION" \
+      cargo auditable build --release --locked --package malachi-tui --target "$(cat /target)" && \
+    mv "target/$(cat /target)/release/malachi-tui" /malachi-tui
+
 FROM elixir:1.19-otp-28-alpine@sha256:ae6fe457b11a76dfe8cb182d4414002352ba7371b1d45dfc6ddd56b1fc55ad4b AS builder
 
 WORKDIR /app
@@ -108,6 +164,10 @@ RUN addgroup -g 1000 malachi && \
 # which the non-root user below needs to write the log segments and the ra state stored under it.
 RUN mkdir -p /app/data && \
     chown -R malachi:malachi /app/data
+
+# The terminal interface: `docker exec -it <container> malachi-tui http://127.0.0.1:4041`.
+COPY --from=tui /malachi-tui /usr/local/bin/malachi-tui
+COPY --from=tui /THIRD-PARTY-LICENSES.txt /usr/share/licenses/malachi-tui/THIRD-PARTY-LICENSES.txt
 
 COPY --from=builder --chown=malachi:malachi /app/_build/prod/rel/malachi ./
 
