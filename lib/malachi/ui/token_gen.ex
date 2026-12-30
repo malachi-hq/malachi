@@ -9,7 +9,7 @@ defmodule Malachi.UI.TokenGen do
   | Output | For |
   |---|---|
   | `assets/src/styles/tokens.css` | The web console (#231) |
-  | `tui/crates/malachi-tui-core/src/theme/generated.rs` | The terminal interface (#233) |
+  | `tui/crates/malachi-tui-core/src/theme/generated.rs` | The terminal interface |
   | `lib/malachi/ui/tokens.ex` | `Malachi.UI.Tokens`, any server rendered page |
   | `docs/design/tokens.snapshot.json` | The cross language contract tests |
 
