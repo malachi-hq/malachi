@@ -144,7 +144,7 @@ defmodule Malachi.Retention.SkipReporter do
 
   # Four lines because they say different things: retention expiring what a reader had not read is a
   # loss to alert on, an operator's purge moving a reader is the purge doing what it was asked, and a stretch
-  # declared lost is damage the reader could never have read. Messages gone after their TTL are what whoever wrote
+  # lost is damage the reader could never have read. Messages gone after their TTL are what whoever wrote
   # them asked for, and no news to an operator.
   defp skipped_key(:expired), do: :retention_consumer_skipped
   defp skipped_key(:purged), do: :purge_consumer_skipped

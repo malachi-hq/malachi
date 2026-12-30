@@ -8,6 +8,7 @@ defmodule Malachi.StoredBatchesTest do
   import Malachi.Test.TeardownHelper
 
   alias Malachi.BatchCodec
+  alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ReplicationServer
@@ -17,9 +18,11 @@ defmodule Malachi.StoredBatchesTest do
   alias Malachi.Log.Expiry
   alias Malachi.Log.Frames
   alias Malachi.Log.Record
+  alias Malachi.Log.SegmentFiles
   alias Malachi.Metadata
   alias Malachi.Metrics.ConsumeCounters
   alias Malachi.Position
+  alias Malachi.Storage.Layout
   alias Malachi.Test.CallTrace
   alias Malachi.Test.Pages
   alias Malachi.Test.TmpDir
@@ -210,6 +213,72 @@ defmodule Malachi.StoredBatchesTest do
       # A page is of one source, so each record's position names the half it was read from.
       for {{source, _offset}, value} <- read,
           do: assert(Keyspace.owns?(metadata.ranges[Enum.at([root, left, right], source)], value))
+    end
+  end
+
+  describe "a merged range whose first half has a batch no copy can read" do
+    # The left half holds a good batch, a damaged one and a good one, in one segment; the right half one good batch.
+    setup ctx do
+      %{server: server, root: root} = start(ctx)
+      {:ok, left, right} = BrokerServer.split_range(server, root)
+      ranges = BrokerServer.metadata(server).ranges
+      keys = fn range -> 1..200 |> Enum.map(&"k#{&1}") |> Enum.filter(&Keyspace.owns?(ranges[range], &1)) end
+      [a, b, c, d, e, f | _] = keys.(left)
+      for values <- [[a, b], [c, d], [e, f]], do: produce(server, values)
+      [g, h | _] = keys.(right)
+      produce(server, [g, h])
+      {:ok, merged} = BrokerServer.merge_ranges(server, left, right)
+
+      [segment] = server |> BrokerServer.metadata() |> Metadata.segments_of_range(left)
+      {:ok, directory} = ReplicationServer.directory(hd(segment.replica_set))
+
+      file =
+        directory
+        |> Layout.segment_directory(segment.id)
+        |> SegmentFiles.path(SegmentFiles.id(0), :log)
+
+      stored = File.read!(file)
+      {:ok, _first, first, _rest} = BatchFrame.split(stored)
+      {:ok, _second, second, _rest} = stored |> binary_part(first, byte_size(stored) - first) |> BatchFrame.split()
+      <<before::binary-size(first + second - 1), last, rest::binary>> = stored
+      File.write!(file, <<before::binary, Bitwise.bxor(last, 1), rest::binary>>)
+
+      %{server: server, merged: merged, left: [a, b], right: [g, h]}
+    end
+
+    # A record served under the wrong half's position would have its reader resume in the wrong place.
+    test "gives each record the position of its own half, and says what it could not give", ctx do
+      %{server: server, merged: merged, left: [a, b], right: [g, h]} = ctx
+
+      {first, second} =
+        capture_logged(fn ->
+          first = page(server, merged, {1, 0})
+          {first, page(server, merged, first.next)}
+        end)
+
+      assert first.layout == :stored
+      assert Pages.values(first) == [{{1, 0}, a}, {{1, 1}, b}]
+      assert %{next: {1, 2}, expired: 0, more?: true} = first
+
+      # The damaged batch and the one behind it, which the reader is moved past: a ceiling on what it lost.
+      assert Pages.values(second) == [{{2, 0}, g}, {{2, 1}, h}]
+      assert %{next: {2, 2}, expired: 4, expired_exact: false, skipped: true} = second
+    end
+
+    test "says so to a reader of records too, whose page goes on in the other half", ctx do
+      %{server: server, merged: merged, left: [a, b], right: [g, h]} = ctx
+      read = fn _offer -> fn copy, id, offset, max -> ReplicationServer.read(copy, id, offset, max) end end
+      {:ok, page} = ConsumePage.read(view(server), merged, {1, 0}, 100, read)
+
+      assert for({position, record} <- page.records, do: {position, record.value}) ==
+               [{{1, 0}, a}, {{1, 1}, b}, {{2, 0}, g}, {{2, 1}, h}]
+
+      assert [%{cause: :lost, from: 2, offsets: 4, bound: :upper_bound, source: :ancestor}] = page.skips
+    end
+
+    defp capture_logged(fun) do
+      {result, _log} = ExUnit.CaptureLog.with_log(fun)
+      result
     end
   end
 

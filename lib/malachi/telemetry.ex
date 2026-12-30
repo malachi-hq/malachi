@@ -92,7 +92,7 @@ defmodule Malachi.Telemetry do
       skip (a re-read before the commit is not counted again). `cause` is `:expired` for data that
       retention expired or an operator removed, and `:purged` for a stretch below the range's logical
       start, set by an operator's purge (#198), whose records may still be on disk, and `:lost` for a
-      stretch a segment's seal declared lost to a damaged tail, and `:ttl` for messages retention removed after
+      stretch a segment's seal declared lost to a damaged tail, or the rest of an ancestor that no copy could read, and `:ttl` for messages retention removed after
       their TTL. `group` is `nil` for
       a fetch outside a group. `origin` is `:start` for a reader that had
       no position (a new group, or a child range after a split) and `:cursor` for one that resumed from

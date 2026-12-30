@@ -341,8 +341,11 @@ defmodule Malachi.Broker.ConsumePage do
       {:error, _reason} = error ->
         error
 
-      _eof_or_empty ->
+      :eof ->
         consume_drained(page, at, read)
+
+      {:ok, [], _start} ->
+        consume_unreadable(page, at, read)
     end
   end
 
@@ -444,11 +447,28 @@ defmodule Malachi.Broker.ConsumePage do
   defp walked_enough?(walked, page),
     do: walked.records >= max(10 * page.max_records, @scan_records) or walked.bytes >= @scan_bytes
 
-  # :eof, or a defensive empty page: this source is drained. Advance to the next ancestor, or
-  # pause on the self source so records produced later tail in on a subsequent call.
+  # A sealed segment holds the records asked for, and no copy that answered could read them: the frames are damaged in
+  # each. An ancestor is left there, as when it is drained, and the reader is told of all it stored from there on, a
+  # ceiling on what the reader lost. The range's own records are not left behind: the page pauses.
+  defp consume_unreadable(page, %{source: :ancestor, stored: stored} = at, %{batches: []} = read) do
+    stored_end = page.view |> ReadView.segments(at.id) |> stored_end()
+    read = stepped(read, page, at, stored)
+    lost = max(0, stored_end - stored)
+    skips = SegmentRead.add_skip(read.skips, page, at.id, at.source, stored, lost, :lost, :upper_bound)
+    consume_drained(page, %{at | offset: stored + lost, stored: stored + lost}, %{read | skips: skips})
+  end
+
+  defp consume_unreadable(page, at, read), do: consume_drained(page, at, read)
+
+  # :eof, or nothing readable: this source is drained. Advance to the next ancestor, or
+  # pause on the self source so records produced later tail in on a subsequent call. A page of whole batches is of one
+  # source, which gives its batches their positions, so it ends here and the next page advances.
   #
   # A purge can put an ancestor's floor at its very end, so the clamp itself is a skip here too;
   # what the ancestor still owed past the floor is counted from it.
+  defp consume_drained(_page, %{source: :ancestor} = at, %{batches: [_ | _]} = read),
+    do: consumed(read, {at.index, at.offset}, true)
+
   defp consume_drained(page, %{source: :ancestor, stored: stored} = at, read) do
     read =
       case unread_remainder(page.view, at.id, stored) do
@@ -486,8 +506,7 @@ defmodule Malachi.Broker.ConsumePage do
       {:ok, range_end} ->
         # Every segment of an ancestor is sealed: a split or a merge is refused while the range still
         # has an active segment, so each one here has the length its end is computed from.
-        stored_end = segments |> Enum.map(&SegmentRead.sealed_end/1) |> Enum.max(fn -> 0 end)
-        max(0, range_end - max(offset, stored_end))
+        max(0, range_end - max(offset, stored_end(segments)))
 
       :error when segments == [] ->
         case ReadView.ttl_span(view, range_id) do
@@ -500,4 +519,7 @@ defmodule Malachi.Broker.ConsumePage do
         0
     end
   end
+
+  # Where the last of an ancestor's segments, all of them sealed, ends.
+  defp stored_end(segments), do: segments |> Enum.map(&SegmentRead.sealed_end/1) |> Enum.max(fn -> 0 end)
 end

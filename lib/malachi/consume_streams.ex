@@ -443,7 +443,7 @@ defmodule Malachi.ConsumeStreams do
   end
 
   # The records before a page that can no longer be read, and whether that count is exact: those retention
-  # removed, and those a segment's seal declared lost (`cause: :lost`, counted exactly or as a ceiling). A
+  # removed, and those lost to damage (`cause: :lost`, counted exactly or as a ceiling). A
   # stretch an operator purged (`cause: :purged`) is not counted: it was removed on purpose, and a client that
   # alerts on `expired` must not page on every purge. It reaches the operator through the skip log and metrics.
   defp expired(skips) do
