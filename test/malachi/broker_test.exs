@@ -3753,7 +3753,9 @@ defmodule Malachi.BrokerTest do
       {broker, :ok} = delete_topic(broker, "scratch")
       {broker, {:ok, 2}} = Broker.open_group(broker, "billing", "events")
 
-      assert reseed(broker, read).dsrsm |> DSRSM.merged_metadata() |> Metadata.group_known?("billing", "events")
+      metadata = DSRSM.merged_metadata(reseed(broker, read).dsrsm)
+      assert Metadata.group_known?(metadata, "billing", "events")
+      assert Metadata.group_fence(metadata, "billing", "events").epoch == 2
     end
 
     test "a command the control plane refused or never answered is not journaled" do

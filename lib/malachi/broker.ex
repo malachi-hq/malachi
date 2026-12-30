@@ -1910,13 +1910,13 @@ defmodule Malachi.Broker do
 
   # A read that knows the group is left as it is: opening it again would hand the cache an epoch the log never gave
   # anyone, and the epoch is only read from the log's own reply. One taken before the group's first opening does not
-  # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. Opened there
-  # once, its epoch is at most the one the log gave, unless a delete replayed before it raised the floor. A topic the
-  # read does not hold is gone, and its groups with it; one that another has replaced is left out before this
+  # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. It is opened
+  # there at the epoch the log gave: a delete replayed before it may have raised the floor to that epoch or past it. A
+  # topic the read does not hold is gone, and its groups with it; one that another has replaced is left out before this
   # (`opened_before?/2`).
-  defp replay_apply(metadata, {:opened, group, topic, _epoch}) do
+  defp replay_apply(metadata, {:opened, group, topic, epoch}) do
     if is_map_key(metadata.topics, topic) and not Metadata.group_known?(metadata, group, topic),
-      do: Metadata.apply(metadata, {:open_group, group, topic}, System.system_time(:millisecond)),
+      do: {Metadata.follow_open(metadata, group, topic, epoch, System.system_time(:millisecond)), :ok},
       else: {metadata, :ok}
   end
 

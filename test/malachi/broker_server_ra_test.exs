@@ -13,6 +13,7 @@ defmodule Malachi.BrokerServerRaTest do
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.ReplicatedMetadata
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Retention
   alias Malachi.Cluster.RingTopology
@@ -38,6 +39,45 @@ defmodule Malachi.BrokerServerRaTest do
     directory = TmpDir.path("malachi_ra_bs_repl")
     on_exit(fn -> File.rm_rf!(directory) end)
     start_supervised!({ReplicationServer, directory: directory}, id: {:repl, System.unique_integer([:positive])})
+  end
+
+  test "a commit the log took is not lost to a read from before the group's opening and another topic's delete" do
+    {:ok, server} = MetadataServer.start(:"bs_epoch_#{System.unique_integer([:positive])}")
+    on_exit(fn -> MetadataServer.delete(server) end)
+
+    read = fn ->
+      {:ok, metadata} = MetadataServer.query(server, & &1)
+      DSRSM.single(metadata)
+    end
+
+    # a node's broker: commands go to the log, and its own cache follows the answers
+    command = fn dsrsm, topic, command ->
+      DSRSM.update_vnode(dsrsm, topic, &ReplicatedMetadata.apply_command(server, &1, command))
+    end
+
+    node_broker = fn -> elem(Broker.open(dsrsm: read.(), command_fun: command, brokers: [:primary]), 1) end
+
+    {broker, {:ok, root}} = Broker.create_topic(node_broker.(), "events", 4)
+    {_broker, {:ok, {_name, scratch_seq}}} = Broker.create_topic(broker, "scratch", 4)
+    {here, other} = {Broker.journal(node_broker.()), node_broker.()}
+
+    {other, {:ok, 1}} = Broker.open_group(other, "any", "scratch")
+    in_flight = read.()
+    {_other, {:ok, 1}} = Broker.open_group(other, "billing", "events")
+
+    {here, :ok} = Broker.delete_topic(here, "scratch", scratch_seq)
+    {here, {:ok, 2}} = Broker.open_group(here, "billing", "events")
+    generation = Bitwise.bsl(2, 32) + 1
+    {here, :ok} = Broker.commit_offset(here, "billing", "events", %{root => {0, 10}}, generation)
+
+    # what `BrokerServer` does with a read that lands
+    {journaled, here} = Broker.take_journal(here)
+    here = here |> Broker.put_cache(in_flight, []) |> Broker.replay_journal(journaled)
+    assert Broker.committed_offsets(here, "billing", "events") == %{root => {0, 10}}
+
+    {here, :ok} = Broker.commit_offset(here, "billing", "events", %{root => {0, 20}}, generation)
+    assert Broker.committed_offsets(here, "billing", "events") == %{root => {0, 20}}
+    assert DSRSM.committed_offsets(read.(), "billing", "events") == %{root => {0, 20}}
   end
 
   test "metadata mutations are committed to the Raft cluster, and the cache matches it" do

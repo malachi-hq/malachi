@@ -398,6 +398,16 @@ defmodule Malachi.Metadata do
   end
 
   @doc """
+  `cache` with `group`, which it does not know, opened on `topic` at the `epoch` the log answered. Opened by the cache's
+  own count, an epoch above the log's would refuse the commits the log takes.
+  """
+  @spec follow_open(t(), group(), topic_name(), pos_integer(), non_neg_integer()) :: t()
+  def follow_open(%__MODULE__{} = cache, group, topic, epoch, at_ms) do
+    fence = %{epoch: epoch, generations: %{}, opened_at: at_ms}
+    %{cache | group_fences: Map.put(cache.group_fences, {group, topic}, fence)}
+  end
+
+  @doc """
   The seq of a topic's root range, from all its `ranges` (`nil` for none): what tells a topic from any other
   that had its name, before or after it.
 
