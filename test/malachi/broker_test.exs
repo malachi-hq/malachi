@@ -3504,22 +3504,37 @@ defmodule Malachi.BrokerTest do
       assert Broker.active_range_ids(Broker.replay_journal(reseeded, commands), "orders") != []
     end
 
-    test "a replayed commit changes nothing in a read that carries it, the split after it included" do
+    test "a replayed commit leaves the positions of a read that carries it, the split after it included" do
       {broker, root} = broker_with_topic("events")
       {before, broker} = {broker.dsrsm, Broker.journal(broker)}
       {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
       {broker, {:ok, _left, _right}} = Broker.split_range(broker, root)
 
-      # The log keeps the position in the range that split until the group commits again, and when it committed.
+      # The log keeps the position in the range that split until the group commits again.
       assert Broker.committed_offsets(broker, "billing", "events") == %{root => {0, 7}}
       fence = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_fence("billing", "events"))
-      Process.sleep(2)
       replayed = reseed(broker, broker.dsrsm)
       assert Broker.committed_offsets(replayed, "billing", "events") == %{root => {0, 7}}
-      assert fence.(replayed) == fence.(broker)
+      assert Map.delete(fence.(replayed), :last_commit_at) == Map.delete(fence.(broker), :last_commit_at)
 
       # and a read from before both takes both
       assert Broker.committed_offsets(reseed(broker, before), "billing", "events") == %{root => {0, 7}}
+    end
+
+    test "a position committed again keeps the time of the later commit over a read from between the two" do
+      # A retention sweep judges the group's pin by this time: an earlier one could let go of unread segments.
+      active_at = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_active_at("billing", "events"))
+
+      for split? <- [false, true] do
+        {broker, root} = broker_with_topic("events")
+        {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+        broker = if split?, do: broker |> Broker.split_range(root) |> elem(0), else: broker
+        {between, broker} = {broker.dsrsm, Broker.journal(broker)}
+        Process.sleep(5)
+        {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+        assert active_at.(broker) > active_at.(%{broker | dsrsm: between})
+        assert active_at.(reseed(broker, between)) >= active_at.(broker)
+      end
     end
 
     # The topic of that name as this broker knows it, which is what an operator would have been shown.
@@ -3673,6 +3688,12 @@ defmodule Malachi.BrokerTest do
       replayed = Broker.replay_journal(later, commands)
       assert Broker.committed_offsets(replayed, "billing", "events") == %{root_id => {0, 3}}
       assert fence.(replayed).generations == %{root_id => g8}
+
+      # a read that has the position from an earlier generation takes the later one
+      {again, :ok} = Broker.commit_offset(broker, "billing", "events", %{root_id => {0, 10}}, g8)
+      {commands, _drained} = Broker.take_journal(again)
+      assert fence.(broker).generations == %{root_id => g5}
+      assert fence.(Broker.replay_journal(broker, commands)).generations == %{root_id => g8}
     end
 
     test "a command the control plane refused or never answered is not journaled" do

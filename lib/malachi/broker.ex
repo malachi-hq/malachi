@@ -1867,9 +1867,11 @@ defmodule Malachi.Broker do
   # fence still holds: a read that already carries a higher generation for one of its ranges refuses the
   # commit, which leaves the read as it was.
   #
-  # A read that already carries the commit is left as it is too. It may have been taken after more than the
-  # commit: over a read that also holds the split that retired the range, applying it again would prune the
-  # position the log keeps until the group's next commit, and time that commit now.
+  # A read that already holds the positions at this generation keeps them as they are. It may have been taken
+  # after more than the commit: over a read that also holds the split that retired the range, applying it
+  # again would prune the position the log keeps until the group's next commit. Only the time moves: the read
+  # may as well come from before the commit, when a group commits a position again, and the group's unread
+  # segments are kept by when it last did. Timed at the replay, that errs on keeping them longer.
   #
   # The cost is narrow and self-correcting: a deliberate backwards seek made inside the same window is
   # held back by one refresh, after which the log's own value (the seek) is what the cache reads.
@@ -1877,12 +1879,11 @@ defmodule Malachi.Broker do
     read = metadata |> Metadata.committed_offsets(group, topic) |> Map.take(Map.keys(offsets))
     merged = Map.merge(read, offsets, fn _range_id, read, journaled -> max(read, journaled) end)
     generations = Metadata.group_fence(metadata, group, topic).generations
+    now = System.system_time(:millisecond)
 
-    if merged == read and Enum.all?(offsets, fn {range_id, _at} -> generations[range_id] == generation end) do
-      {metadata, :ok}
-    else
-      Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, System.system_time(:millisecond))
-    end
+    if merged == read and Enum.all?(offsets, fn {range_id, _at} -> generations[range_id] == generation end),
+      do: {Metadata.follow_commit(metadata, group, topic, now), :ok},
+      else: Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, now)
   end
 
   # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read
