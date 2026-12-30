@@ -141,6 +141,46 @@ describe("the terminal interface's types", () => {
     expect(rust).not.toContain("DeleteRow");
   });
 
+  test("a change the interface makes has its plan and its result, and what it sends can be written", () => {
+    const answered = (name) => ({
+      content: { "application/json": { schema: { $ref: `#/components/schemas/${name}` } } },
+    });
+    const part = { type: "object", properties: { data: text }, required: ["data"] };
+    const sent = {
+      type: "object",
+      properties: { value: { $ref: "#/components/schemas/Part" }, tag: text },
+      required: ["value"],
+    };
+    const plan = {
+      type: "object",
+      properties: {
+        expected: { type: "object", properties: { root: {} } },
+        part: { $ref: "#/components/schemas/Part" },
+      },
+      required: ["expected", "part"],
+    };
+    const operation = {
+      operationId: "sendRecord",
+      summary: "Send",
+      parameters: [{ name: "topic", in: "path", required: true, schema: text }],
+      requestBody: answered("Sent"),
+    };
+    const path = "/api/v1/topics/{topic}/records/send";
+    const rust = written(
+      { Part: part, Sent: sent, SendPlan: plan, Done: part },
+      {
+        [path]: { post: { ...operation, responses: { 200: answered("Done") } } },
+        [`${path}/dry_run`]: { post: { ...operation, responses: { 200: answered("SendPlan") } } },
+      },
+    );
+    expect(rust).toContain("impl Mutation for SendRecord {\n    type Plan = SendPlan;\n    type Done = Done;");
+    expect(rust).toContain("PartialEq, Serialize)]\npub struct Sent {");
+    expect(rust).toContain('#[serde(skip_serializing_if = "Option::is_none")]\n    pub tag: Option<Text>,');
+    expect(rust).toContain("PartialEq, Serialize)]\npub struct Part {");
+    // it goes back as it came, and no type may touch it
+    expect(rust).not.toContain("pub expected");
+  });
+
   test("a shape it does not know stops it", () => {
     const broken = (value) => () => written({ Row: { type: "object", properties: { value } } });
     expect(broken({ type: "date" })).toThrow("date");

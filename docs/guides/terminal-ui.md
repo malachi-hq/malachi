@@ -4,7 +4,8 @@
 for whoever reaches a node over SSH and has no browser there. It is one static binary for Linux, amd64 and arm64. It
 needs neither Erlang nor any library on the host, and only an `https` address needs the certificates the host trusts.
 
-It only reads. Nothing in it changes the cluster, and reading records commits no consumer position.
+It reads everything the web console does, and makes three changes to a topic: send a record, bind a policy and delete it.
+Each shows first what the node says it would do. Reading records commits no consumer position.
 
 ## Getting it
 
@@ -53,7 +54,7 @@ A code works once, for 120 seconds, and only in the program that asked for it. A
 yourself, and never send a code to anyone.
 
 The session lasts as long as one of the console (`MALACHI_SESSION_TIMEOUT_SEC`, an hour by default), has the console
-role of whoever approved it, and can read and nothing else. It lives in the program's memory, never in a file. Quitting
+role of whoever approved it, and can do everything that role can but approve another terminal. It lives in the program's memory, never in a file. Quitting
 ends the session you are in. If the node cannot be told, the program says so as it leaves, and the session lasts there
 until it expires. So does one that a login opened and lost the connection to, which the program may not know of. An
 administrator sees each in Access like any other, and can revoke it.
@@ -90,6 +91,8 @@ Everything can be done from the keyboard. The bottom line shows the keys of the 
 | `p`, `r` | Pause or resume the live view, and read the screen again |
 | `x`, `w` | In Records: stop a search or go on with it, and save the value of a record |
 | `y` | In an open record: copy the key, the value or the header in focus |
+| `n`, `v` | On a topic, open or selected in the list: send a record to it, and see its records |
+| `b`, `d` | On a topic: bind it to a policy, and delete it |
 | `:` | Command palette: sections, topics, groups and every command by name |
 | `?`, `q` | Help, and quit |
 

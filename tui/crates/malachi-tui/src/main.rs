@@ -2,6 +2,8 @@
 
 mod app;
 mod args;
+mod change;
+mod dialog;
 mod draw;
 mod line;
 mod marks;

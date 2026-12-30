@@ -23,5 +23,5 @@ source: crates/malachi-tui/src/tests.rs
 
 
 
- 1-0 section  [ ] view  / filter  esc back  s sort  : command  ? help  q quit
+ [ ] view  n send  v records  b policy  d delete  esc back  ? help  q quit
  read 0 s ago                                                2/3 nodes answered

@@ -97,7 +97,8 @@ export function RefusalNotice({
         <div className="text-base font-medium">
           {unknown ? (heading ?? t("mutation.unknown_heading")) : t("mutation.refused_heading")}
         </div>
-        {described ? <div className="mt-0.5 text-sm break-words">{described.message}</div> : null}
+        {/* The words of a refusal say to try again, which is what must not be done when nobody knows. */}
+        {described && !unknown ? <div className="mt-0.5 text-sm break-words">{described.message}</div> : null}
         {unknown ? <div className="mt-0.5 text-sm">{hint ?? t("mutation.unknown_hint")}</div> : null}
         {described?.detail ? (
           <div className="mt-0.5 font-mono text-xs break-words text-muted-foreground">{described.detail}</div>

@@ -23,5 +23,5 @@ source: crates/malachi-tui/src/tests.rs
 
 
 
- 1-0 section  [ ] view  / filter  enter open  : command  ? help  q quit
+ enter open  n send  v records  b policy  d delete  : command  ? help  q quit
  read 2 s ago                                                2/3 nodes answered

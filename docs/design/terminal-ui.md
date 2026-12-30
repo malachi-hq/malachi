@@ -258,8 +258,9 @@ the account may do.
        │            "total": 99.90                                      │
        │          }                                                     │
        │                                                                │
-       │ Headers  trace-id             4bf92f3577b34da6                 │
-       │          + add a header                                        │
+       │ Headers  [Text] Base64                                         │
+       │          trace-id____________ 4bf92f3577b34da6________________ │
+       │          + Add a header                                        │
        │                                                                │
        │                                         [Cancel]    Preview    │
        └────────────────────────────────────────────────────────────────┘
@@ -267,7 +268,8 @@ the account may do.
  tab field  ← → choice  enter new line, or the button  esc cancel
 ```
 
-`enter` breaks the line in the value, and text pasted there keeps its lines and tabs.
+`enter` breaks the line in the value, and text pasted there keeps its lines and tabs. In a field of one line it goes on
+to the next. A header with nothing in it is not sent, and `backspace` takes it out.
 
 ```text
        ┌ Send a record to orders ───────────────────────────────────────┐
@@ -287,10 +289,13 @@ The preview stores nothing. Going back to edit it asks for a new one. `Cancel` i
 is chosen, so no single key sends or deletes.
 
 ```text
-       ┌ Delete orders ─────────────────────────────────────────────────┐
-       │ Deletes 22 ranges and 326 segments, 41.2 GB, on every replica. │
-       │ 4 consumer groups lose their position in it.                   │
-       │ It cannot be undone.                                           │
+       ┌ Delete the topic orders ───────────────────────────────────────┐
+       │ - Discards 48,210 records                                      │
+       │ - Deletes 41.2 GB of sealed data                               │
+       │ - Deletes 22 ranges                                            │
+       │ - Deletes 2 consumer groups: billing, fraud                    │
+       │                                                                │
+       │ This cannot be undone.                                         │
        │                                                                │
        │ Type orders to confirm  ord____________                        │
        │                                                                │
@@ -310,14 +315,15 @@ Binding a policy asks for the name too when the new policy discards records. The
 
        ┌ Send a record to orders ───────────────────────────────────────┐
        │ ◌ The record may have been stored                              │
-       │   The node did not answer in time. Look for its key before     │
-       │   sending it again: a second send could store it twice.        │
+       │   Look for it before sending it again: a second send could     │
+       │   store it twice.                                              │
        │                                                                │
        │                                [Close]    Look in Records      │
        └────────────────────────────────────────────────────────────────┘
 ```
 
-Nothing is ever sent twice on its own. Quitting while a change is on its way says that nobody will see how it ended.
+Nothing is ever sent twice on its own. Quitting while a change is on its way says first that nobody will see how it
+ended, and `ctrl+c` again quits. When the session ends meanwhile, the dialog stays until the outcome is read.
 
 ## 3 Ranges
 

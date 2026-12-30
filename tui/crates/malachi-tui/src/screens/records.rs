@@ -119,6 +119,15 @@ impl Find {
         Self { seek: Seek::AtCursor, cursor: Line::new(cursor), ..Self::default() }
     }
 
+    /// A form that looks among the latest for a record with this key.
+    pub(crate) fn with_key(key: &Bytes) -> Self {
+        Self {
+            key: Line::new(key.data.raw()),
+            base64: key.encoding == malachi_client::api::BytesEncoding::Base64,
+            ..Self::default()
+        }
+    }
+
     fn slots(&self) -> Vec<Slot> {
         let start = match self.seek {
             Seek::Timestamp => Some(Slot::At),

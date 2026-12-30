@@ -2,16 +2,23 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::wire::{
-    Address, Covered, Coverage, Download, Event, Int, Members, Page, Paged, Plain, Read, Request, Stream, Text, words,
+    Address, Covered, Coverage, Download, Event, Int, Members, Mutation, Page, Paged, Plain, Read, Request, Stream, Text,
+    words,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct AclGrant {
     pub operation: Text,
     pub resource: Text,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct AclsKept {
+    pub count: Int,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -24,6 +31,69 @@ pub struct AppendBudget {
 pub struct Behind {
     pub records: Option<Estimate>,
     pub sealed_bytes: Estimate,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BindTopicPolicyDryRunRequest {
+    /// Null unbinds.
+    pub policy: Option<Text>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct BindTopicPolicyPlan {
+    pub mutation: BindTopicPolicyPlanMutation,
+    pub target: Target,
+    pub plan: BindTopicPolicyPlanPlan,
+    pub audit_id: Text,
+    pub sampled_at: Option<Text>,
+}
+
+words! {
+    BindTopicPolicyPlanMutation {
+        TopicsPolicyBind = "topics.policy.bind",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct BindTopicPolicyPlanPlan {
+    pub state_machines: Vec<Text>,
+    pub changes: Vec<Change>,
+    pub segments_sealed: Vec<SegmentsSealed>,
+    pub copies_fenced: Vec<Text>,
+    pub cursors_moved: Vec<Value>,
+    pub topics: Option<SendRecordPlanPlanTopics>,
+    pub records: Option<Total>,
+    pub records_kept: Option<Total>,
+    pub segments_expiring: Option<Int>,
+    /// Present only when the effects could not be estimated, and so are null.
+    pub estimate: Option<BindTopicPolicyPlanPlanEstimate>,
+}
+
+words! {
+    /// Present only when the effects could not be estimated, and so are null.
+    BindTopicPolicyPlanPlanEstimate {
+        Unavailable = "unavailable",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct BindTopicPolicyResult {
+    pub mutation: BindTopicPolicyResultMutation,
+    pub target: Target,
+    pub result: BindTopicPolicyResultResult,
+    pub audit_id: Text,
+}
+
+words! {
+    BindTopicPolicyResultMutation {
+        TopicsPolicyBind = "topics.policy.bind",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct BindTopicPolicyResultResult {
+    pub topic: Text,
+    pub policy: Option<Text>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -81,7 +151,7 @@ words! {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Bytes {
     pub encoding: BytesEncoding,
     pub data: Text,
@@ -92,6 +162,14 @@ words! {
         Utf8 = "utf8",
         Base64 = "base64",
     }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Change {
+    pub object: Text,
+    pub field: Text,
+    pub from: Value,
+    pub to: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -145,6 +223,64 @@ words! {
 pub struct Counts {
     pub active: Int,
     pub total: Int,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct DeleteTopicPlan {
+    pub mutation: DeleteTopicPlanMutation,
+    pub target: Target,
+    pub plan: DeleteTopicPlanPlan,
+    pub audit_id: Text,
+    pub views_refresh_ms: Int,
+}
+
+words! {
+    DeleteTopicPlanMutation {
+        TopicsDelete = "topics.delete",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct DeleteTopicPlanPlan {
+    pub state_machines: Vec<Text>,
+    pub changes: Vec<Change>,
+    pub segments_sealed: Vec<SegmentsSealed>,
+    pub copies_fenced: Vec<Text>,
+    pub cursors_moved: Vec<Value>,
+    pub topics: Option<SendRecordPlanPlanTopics>,
+    pub records: Option<Total>,
+    pub ranges: Counts,
+    pub segments: Counts,
+    pub bytes: Total,
+    pub groups: SendRecordPlanPlanTopics,
+    pub silent_replicas: Vec<Text>,
+    pub acls_kept: Option<AclsKept>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct DeleteTopicResult {
+    pub mutation: DeleteTopicResultMutation,
+    pub target: Target,
+    pub result: DeleteTopicResultResult,
+    pub audit_id: Text,
+}
+
+words! {
+    DeleteTopicResultMutation {
+        TopicsDelete = "topics.delete",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct DeleteTopicResultResult {
+    pub topic: Text,
+    pub root: Value,
+    pub ranges: Int,
+    pub segments: Int,
+    pub records: Total,
+    pub bytes: Total,
+    pub groups: AclsKept,
+    pub views_refresh_ms: Int,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -324,7 +460,7 @@ pub struct GroupsAheadGroup {
     pub offset: Int,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Header {
     pub name: Bytes,
     pub value: Bytes,
@@ -944,6 +1080,93 @@ words! {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SegmentsSealed {
+    pub topic: Text,
+    pub range: Int,
+    pub segment: Int,
+    pub offset: Int,
+}
+
+/// A record, its parts as a record is read. The whole body holds at most 64 KiB. The header `malachi-ttl-ms` asks for a lifetime; `malachi-expires-at-ms` is the broker's and is refused.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SendRecordDryRunRequest {
+    /// Null, or left out, is a record without a key.
+    pub key: Option<Bytes>,
+    pub value: Bytes,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<Header>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SendRecordPlan {
+    pub mutation: SendRecordPlanMutation,
+    pub target: Target,
+    pub plan: SendRecordPlanPlan,
+    pub audit_id: Text,
+}
+
+words! {
+    SendRecordPlanMutation {
+        TopicsRecordsSend = "topics.records.send",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SendRecordPlanPlan {
+    pub state_machines: Vec<Text>,
+    pub changes: Vec<Change>,
+    pub segments_sealed: Vec<SegmentsSealed>,
+    pub copies_fenced: Vec<Text>,
+    pub cursors_moved: Vec<Value>,
+    pub topics: Option<SendRecordPlanPlanTopics>,
+    pub records: Option<Total>,
+    pub record: SendRecordPlanPlanRecord,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SendRecordPlanPlanRecord {
+    /// Where it would go now; a range that splits meanwhile changes it.
+    pub range: Int,
+    /// Null for a record without a key.
+    pub key_bytes: Option<Int>,
+    pub value_bytes: Int,
+    pub headers: Int,
+    pub headers_bytes: Int,
+    /// How long it would live, or null for as long as retention keeps it.
+    pub ttl_ms: Option<Int>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SendRecordPlanPlanTopics {
+    pub count: Int,
+    pub names: Vec<Text>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SendRecordResult {
+    pub mutation: SendRecordResultMutation,
+    pub target: Target,
+    pub result: SendRecordResultResult,
+    pub audit_id: Text,
+}
+
+words! {
+    SendRecordResultMutation {
+        TopicsRecordsSend = "topics.records.send",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SendRecordResultResult {
+    pub topic: Text,
+    pub range: Int,
+    pub offset: Int,
+    /// Names the record, for `/api/v1/topics/{topic}/records/{cursor}`.
+    pub cursor: Text,
+    pub timestamp_ms: Int,
+}
+
 /// Whether this node takes reads and writes now. It takes both when `failing` is empty.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Serving {
@@ -1135,6 +1358,11 @@ pub struct StreamSnapshot {
 
 /// The latest value of each history series.
 pub type SystemSeries = BTreeMap<Text, Option<f64>>;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Target {
+    pub topic: Text,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Topic {
@@ -2154,5 +2382,73 @@ impl Paged for ListBlockedRanges {
 
     fn page(answer: Self::Answer) -> Page<Self::Row> {
         Page { coverage: answer.coverage(), total: answer.total, next: answer.next_page_token, rows: answer.ranges }
+    }
+}
+
+/// `POST /api/v1/topics/{topic}/records/send`: Send a record to a topic.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendRecord {
+    pub topic: String,
+    pub body: SendRecordDryRunRequest,
+}
+
+impl Mutation for SendRecord {
+    type Plan = SendRecordPlan;
+    type Done = SendRecordResult;
+
+    fn address(&self) -> Address {
+        Address::default()
+            .literal("/api/v1/topics/")
+            .part(&self.topic)
+            .literal("/records/send")
+    }
+
+    fn body(&self) -> serde_json::Result<Value> {
+        serde_json::to_value(&self.body)
+    }
+}
+
+/// `POST /api/v1/topics/{topic}/policy/bind`: Bind a topic to a policy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindTopicPolicy {
+    pub topic: String,
+    pub body: BindTopicPolicyDryRunRequest,
+}
+
+impl Mutation for BindTopicPolicy {
+    type Plan = BindTopicPolicyPlan;
+    type Done = BindTopicPolicyResult;
+
+    fn address(&self) -> Address {
+        Address::default()
+            .literal("/api/v1/topics/")
+            .part(&self.topic)
+            .literal("/policy/bind")
+    }
+
+    fn body(&self) -> serde_json::Result<Value> {
+        serde_json::to_value(&self.body)
+    }
+}
+
+/// `POST /api/v1/topics/{topic}/delete`: Delete a topic.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteTopic {
+    pub topic: String,
+}
+
+impl Mutation for DeleteTopic {
+    type Plan = DeleteTopicPlan;
+    type Done = DeleteTopicResult;
+
+    fn address(&self) -> Address {
+        Address::default()
+            .literal("/api/v1/topics/")
+            .part(&self.topic)
+            .literal("/delete")
+    }
+
+    fn body(&self) -> serde_json::Result<Value> {
+        Ok(Value::Object(Members::new()))
     }
 }

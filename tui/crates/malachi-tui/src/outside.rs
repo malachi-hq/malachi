@@ -107,6 +107,18 @@ impl Outside {
                 }));
             }
             Effect::StopScan => self.stop_scan(),
+            Effect::Preview(run, asked) => {
+                let session = self.session.clone();
+                self.work.spawn(async move {
+                    let _ = messages.send(Message::Planned(run, asked.preview(&session).await)).await;
+                });
+            }
+            Effect::Make(run, planned) => {
+                let session = self.session.clone();
+                self.work.spawn(async move {
+                    let _ = messages.send(Message::Made(run, planned.apply(&session).await)).await;
+                });
+            }
             Effect::Save { path, topic, cursor } => {
                 let session = self.session.clone();
                 self.work.spawn(async move {
@@ -303,6 +315,33 @@ mod tests {
             _ => None,
         });
         assert_eq!(why.await.unwrap().status, 401);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_previewed_and_made_and_what_came_of_each_is_told() {
+        use malachi_client::api::DeleteTopic;
+
+        use crate::change::{Asked, Done};
+        use crate::stage::fake_node::changes;
+
+        let node = FakeNode::start();
+        for (path, answer) in changes("orders") {
+            node.always(&path, Reply::json(200, &answer));
+        }
+        let (mut outside, mut arrives) = outside(&node, &place("change")).await;
+        outside.perform(Effect::Preview(4, Asked::Delete(DeleteTopic { topic: "orders".to_owned() })));
+        let planned = heard(&mut arrives, |message| match message {
+            Message::Planned(4, result) => Some(result),
+            _ => None,
+        });
+        let planned = planned.await.unwrap();
+        assert_eq!(node.seen_at("/api/v1/topics/orders/delete"), []);
+        outside.perform(Effect::Make(5, planned));
+        let done = heard(&mut arrives, |message| match message {
+            Message::Made(5, result) => Some(result),
+            _ => None,
+        });
+        assert!(matches!(done.await, Ok(Done::Deleted(_))));
     }
 
     #[tokio::test]

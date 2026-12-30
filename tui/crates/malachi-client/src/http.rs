@@ -1,6 +1,10 @@
-//! The only way to the node: typed `GET`s, and the three requests a login is made of. There is no function here that
-//! sends any other method, so nothing built on this crate can change the cluster or commit a position.
+//! The only way to the node: typed `GET`s, the requests a login is made of, and the changes the generated file declares.
+//! There is no function here that sends anything else, so nothing built on this crate can commit a position.
+//!
+//! A change is made from its [`Preview`], which only the node's answer to a dry run makes, and which is spent by the
+//! one request it is good for: nothing here sends a change nobody saw the plan of, or sends one twice.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -12,13 +16,14 @@ use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::failure::Failure;
+use crate::failure::{Failure, NotDone};
 use crate::generated::api::Problem;
 use crate::sse;
-use crate::wire::{Download, Event, Read, Request, Stream};
+use crate::wire::{Download, Event, Mutation, Read, Request, Stream};
 
 /// The longest answer kept in memory: a page of a thousand rows is far below it.
 const LONGEST_ANSWER: usize = 32 * 1024 * 1024;
@@ -27,6 +32,17 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// How long a connection can have nothing at all on it. A node says something every fifteen seconds, if only that it is
 /// there, so after three of those the connection is dead, whatever the system thinks.
 const SILENCE: Duration = Duration::from_secs(45);
+
+/// What a change would do, as the node said it, and the only thing it can be made from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview<M: Mutation> {
+    /// The change.
+    pub change: M,
+    /// What it would do.
+    pub plan: M::Plan,
+    // What the plan was computed against, as it came: it goes back the same to the last digit.
+    expected: String,
+}
 
 /// Why an address cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -255,6 +271,64 @@ impl Session {
         }))
     }
 
+    /// Asks the node what `change` would do. It does nothing of it.
+    ///
+    /// # Errors
+    /// See [`Failure`].
+    pub async fn preview<M: Mutation>(&self, change: M) -> Result<Preview<M>, Failure> {
+        #[derive(Deserialize)]
+        struct Against<'a> {
+            #[serde(borrow)]
+            expected: &'a RawValue,
+        }
+
+        let body = change.body().map_err(|error| Failure::Unreadable(error.to_string()))?.to_string();
+        let request = self.authorized(self.node.post(&format!("{}/dry_run", change.address().as_str()), &body));
+        let answer = self.unless_over(async { whole(answered(request).await?).await }).await?;
+        let Against { expected } = parse(&answer)?;
+        Ok(Preview { change, plan: parse(&answer)?, expected: expected.get().to_owned() })
+    }
+
+    /// Makes the change `preview` is of, as long as what it was computed against has not moved. Once it is sent nothing
+    /// here stops it, not even the end of the session, and it is never sent again.
+    ///
+    /// # Errors
+    /// See [`NotDone`]: what no answer of the node settles is unknown, and never told as a refusal.
+    pub async fn apply<M: Mutation>(&self, preview: Preview<M>) -> Result<M::Done, NotDone> {
+        let Preview { change, expected, .. } = preview;
+        let unreadable = |error: serde_json::Error| NotDone::Refused(Failure::Unreadable(error.to_string()));
+        let body = change.body().map_err(unreadable)?.to_string();
+        let mut body: BTreeMap<String, Box<RawValue>> = serde_json::from_str(&body).map_err(unreadable)?;
+        body.insert("expected".to_owned(), RawValue::from_string(expected).map_err(unreadable)?);
+        let body = serde_json::to_string(&body).map_err(unreadable)?;
+        if self.over.token.is_cancelled() {
+            return Err(NotDone::Refused(Failure::Ended));
+        }
+        let request = self.authorized(self.node.post(change.address().as_str(), &body));
+        let answer = request.send().await.map_err(|error| {
+            let failure = Failure::Unreachable(reason(&error));
+            // with no connection nothing left this machine
+            if error.is_connect() { NotDone::Refused(failure) } else { NotDone::Unknown(failure) }
+        })?;
+        if answer.status().is_success() {
+            let body = whole(answer).await.map_err(NotDone::Unknown)?;
+            return parse(&body).map_err(NotDone::Unknown);
+        }
+        let status = answer.status();
+        let Some(problem) = problem(answer).await else {
+            let failure = Failure::status_only(status.as_u16());
+            // a proxy that gave up on the node cannot say what the node did
+            return Err(if status.is_server_error() { NotDone::Unknown(failure) } else { NotDone::Refused(failure) });
+        };
+        if problem.kind.raw() == "errors.mutations.state_changed" {
+            return Err(NotDone::Stale(Box::new(problem)));
+        }
+        let unknown = problem.members.get("reason").is_some_and(|reason| reason == "outcome_unknown");
+        let failure = Failure::Refused(Box::new(problem));
+        self.over_after(&failure);
+        Err(if unknown { NotDone::Unknown(failure) } else { NotDone::Refused(failure) })
+    }
+
     /// Ends the session, on the node and here. Whatever was in flight stops at once.
     ///
     /// # Errors
@@ -289,14 +363,21 @@ impl Session {
             () = self.over.token.cancelled() => return Err(Failure::Ended),
             done = work => done,
         };
-        if let Err(Failure::Refused(problem)) = &done
+        if let Err(failure) = &done {
+            self.over_after(failure);
+        }
+        done
+    }
+
+    // A refused token is refused for every request there is still to send.
+    fn over_after(&self, failure: &Failure) {
+        if let Failure::Refused(problem) = failure
             && problem.status == 401
         {
             // the first refusal is the one that says why
             let _ = self.over.refusal.set(problem.as_ref().clone());
             self.over.token.cancel();
         }
-        done
     }
 }
 
@@ -363,9 +444,13 @@ async fn answered(request: RequestBuilder) -> Result<Response, Failure> {
         return Ok(answer);
     }
     let status = answer.status().as_u16();
-    // What a proxy in front of the node answers is no problem document; its status is all there is to go by.
-    let said = whole(answer).await.ok().and_then(|body| serde_json::from_slice::<Problem>(&body).ok());
+    let said = problem(answer).await;
     Err(said.map_or_else(|| Failure::status_only(status), |problem| Failure::Refused(Box::new(problem))))
+}
+
+// Why the node refused. What a proxy in front of it answers is no such document, and its status is all there is to go by.
+async fn problem(answer: Response) -> Option<Problem> {
+    whole(answer).await.ok().and_then(|body| serde_json::from_slice(&body).ok())
 }
 
 /// Ends `work` when nothing comes of it in [`SILENCE`]. It is for one step of an answer and not for all of it: a slow one

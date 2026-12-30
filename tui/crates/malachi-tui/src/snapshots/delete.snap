@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  2 Topics › orders                         ● live  ana (admin)
+ [Overview]  Ranges   Segments   Consumers   Policy
+┌ orders ──────────────────────────────────────────────────────────────────────┐
+│ State┌ Delete the topic orders ───────────────────────────────────────┐      │
+│ Polic│ - Discards 48,210 records                                      │      │
+│ Keysp│ - Deletes 41.2 GB of sealed data                               │      │
+│ Range│ - Deletes 22 ranges                                            │      │
+│ Segme│ - Deletes 2 consumer groups: billing, fraud                    │      │
+│ Segme│ - 1 grant on its name is kept, and would apply to a new topic  │      │
+│ Seale│   of that name                                                 │      │
+│ In to│ - Screens catch up within 10 s                                 │      │
+└──────│                                                                │──────┘
+       │ This cannot be undone.                                         │
+       │                                                                │
+       │ Type orders to confirm  ________________                       │
+       │                                                                │
+       │                                             [Cancel]   Delete  │
+       └────────────────────────────────────────────────────────────────┘
+
+
+
+
+ tab field  enter choose  esc cancel
+ read 0 s ago                                                2/3 nodes answered

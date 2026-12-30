@@ -5,14 +5,14 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Deref;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Stands where a character that a terminal would obey, or that a reader would not see, was.
 const REPLACED: char = '\u{fffd}';
 
 /// A text of the node, exact. It shows itself only as [`SafeText`], so that formatting one is always safe; what goes
 /// back to the node is asked for by name, with [`Text::raw`].
-#[derive(Clone, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Text(String);
 
 impl Text {

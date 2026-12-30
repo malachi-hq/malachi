@@ -16,6 +16,18 @@ const PREVIEWED_BYTES: usize = 32;
 const DEEPEST: usize = 64;
 
 impl Bytes {
+    /// What was typed, as the node takes it, or nothing when it is not the Base64 it is said to be.
+    #[must_use]
+    pub fn typed(text: &str, base64: bool) -> Option<Self> {
+        if !base64 {
+            return Some(Self { encoding: BytesEncoding::Utf8, data: text.into() });
+        }
+        // a Base64 text is often pasted over several lines
+        let data: String = text.split_whitespace().collect();
+        STANDARD.decode(&data).ok()?;
+        Some(Self { encoding: BytesEncoding::Base64, data: data.into() })
+    }
+
     /// Its text, or nothing when it is not text.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
@@ -141,6 +153,18 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn what_is_typed_is_taken_as_it_is_or_not_at_all() {
+        let text = Bytes::typed(" a\n\tb ", false).unwrap();
+        assert_eq!((text.encoding.word(), text.data.raw()), ("utf8", " a\n\tb "));
+        let base64 = Bytes::typed(" AP8=\n", true).unwrap();
+        assert_eq!((base64.encoding.word(), base64.data.raw()), ("base64", "AP8="));
+        assert_eq!(Bytes::typed("", true).unwrap().data.raw(), "");
+        for wrong in ["AP8", "não", "AP8=x"] {
+            assert_eq!(Bytes::typed(wrong, true), None, "{wrong}");
+        }
+    }
 
     fn json() -> impl Strategy<Value = Value> {
         let one = prop_oneof![
