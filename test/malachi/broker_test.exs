@@ -3709,6 +3709,33 @@ defmodule Malachi.BrokerTest do
       assert fence.(replayed).generations == %{root_id => g8}
     end
 
+    test "a group opened while a read was under way is still known after it, or a sweep would take what it holds" do
+      {broker, _root} = broker_with_topic("events")
+      broker = Broker.journal(broker)
+      before = broker.dsrsm
+      now = System.system_time(:millisecond)
+      metadata = fn broker -> DSRSM.merged_metadata(broker.dsrsm) end
+
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "events")
+      # opened again by a coordinator that restarted: no epoch above the log's either
+      {broker, {:ok, 2}} = Broker.open_group(broker, "billing", "events")
+      replayed = reseed(broker, before)
+
+      assert Metadata.group_known?(metadata.(replayed), "billing", "events")
+      assert Metadata.group_active_at(metadata.(replayed), "billing", "events") >= now
+      assert Metadata.group_fence(metadata.(replayed), "billing", "events").epoch <= 2
+    end
+
+    test "a group opened of a topic the read no longer holds is not brought back" do
+      {broker, _root} = broker_with_topic("events")
+      broker = Broker.journal(broker)
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "events")
+      # deleted through another node: this broker's journal does not say so
+      {gone, :ok} = delete_topic(broker, "events")
+
+      refute reseed(broker, gone.dsrsm).dsrsm |> DSRSM.merged_metadata() |> Metadata.group_known?("billing", "events")
+    end
+
     test "a command the control plane refused or never answered is not journaled" do
       # `ReplicatedMetadata.apply_command/3` returns the cache it was given when the command errored, so
       # a refusal and a transport failure look the same from here: nothing changed. Journaling either

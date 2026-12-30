@@ -1999,9 +1999,15 @@ defmodule Malachi.Broker do
     Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, System.system_time(:millisecond))
   end
 
-  # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read
-  # from the log's own reply, so the read is left as it is.
-  defp replay_apply(metadata, {:open_group, _group, _topic}), do: {metadata, :ok}
+  # A read that knows the group is left as it is: opening it again would hand the cache an epoch the log never gave
+  # anyone, and the epoch is only read from the log's own reply. One taken before the group's first opening does not
+  # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. Opened there
+  # once, its epoch is at most the one the log gave. A topic the read does not hold is gone, and its groups with it.
+  defp replay_apply(metadata, {:open_group, group, topic} = command) do
+    if is_map_key(metadata.topics, topic) and not Metadata.group_known?(metadata, group, topic),
+      do: Metadata.apply(metadata, command, System.system_time(:millisecond)),
+      else: {metadata, :ok}
+  end
 
   defp replay_apply(metadata, {:created, command, root_id}),
     do: {Metadata.follow_create(metadata, command, root_id, System.system_time(:millisecond)), :ok}
