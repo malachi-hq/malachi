@@ -534,7 +534,9 @@ summary, and the flush panel's maximum.
 ### 6.3 Topics
 
 List: the standard three layer screen. Columns are name, state, ranges active of total, segments
-sealed of total, bytes, groups, domain violations, and activity.
+sealed of total, bytes, groups, domain violations, and activity. The last column holds what can be done with
+the topic, as icons named after it: send a record, see its records, bind a policy, delete it. The sheet has the
+same four. One the account may not use stays in place, inert, and its tooltip says what is missing.
 
 **There is no message count column.** KafkIO's `# Msgs` and Kafbat's "Number of messages" are both
 `offsetMax - offsetMin`, arithmetic that requires dense integer offsets. Malachi has no cheap count.

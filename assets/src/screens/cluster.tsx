@@ -203,6 +203,7 @@ const flagColumns = ({ t }: Translator): Column<Flag>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ name, state, pausable, accept_floor }) =>
       state !== "on" ? (
         <MutationButton

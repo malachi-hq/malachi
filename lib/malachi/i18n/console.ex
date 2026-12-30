@@ -783,6 +783,7 @@ defmodule Malachi.I18n.Console do
     {"topic.keyspace", "Keyspace", "Espaço de chaves"},
     {"topic.label", "Topic", "Tópico"},
     {"topic.open_in", "Open in %{screen}", "Abrir em %{screen}"},
+    {"topic.records_of", "See the records of %{topic}", "Ver os registros de %{topic}"},
     {"topics.empty", "No topics yet", "Nenhum tópico ainda"},
     {"topics.empty_hint", "A topic is created by a client or from the command line.",
      "Um tópico é criado por um cliente ou pela linha de comando."},

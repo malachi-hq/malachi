@@ -747,6 +747,7 @@
   "topic.keyspace": "Keyspace",
   "topic.label": "Topic",
   "topic.open_in": "Open in %{screen}",
+  "topic.records_of": "See the records of %{topic}",
   "topics.empty": "No topics yet",
   "topics.empty_hint": "A topic is created by a client or from the command line.",
   "topics.ranges": "Ranges active",

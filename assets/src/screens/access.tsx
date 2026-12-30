@@ -65,6 +65,7 @@ const userColumns = ({ t }: Translator): Column<User>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ username }) => (
       <MutationButton
         size="xs"
@@ -157,6 +158,7 @@ const sessionColumns = ({ t, tServer }: Translator): Column<Session>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ session, username }) => (
       <MutationButton
         size="xs"
@@ -210,6 +212,7 @@ const lockoutColumns = ({ t }: Translator): Column<Lockout>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ username, ip }) => (
       <MutationButton
         size="xs"

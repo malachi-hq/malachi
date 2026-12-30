@@ -1,4 +1,4 @@
-import { PlusIcon, XIcon } from "lucide-react";
+import { type LucideIcon, PlusIcon, XIcon } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { MutationButton } from "../components/malachi/mutation-button";
 import { Facts } from "../components/malachi/panel";
@@ -57,7 +57,7 @@ export function lookFor(topic: string, key: Bytes | null | undefined): string {
 }
 
 /** Sends one record to `topic`: its form, the preview of where it goes, and its outcome. */
-export function SendRecord({ topic }: { topic: string }) {
+export function SendRecord({ topic, icon }: { topic: string; icon?: LucideIcon }) {
   const i18n = useI18n();
   const { t } = i18n;
   const [draft, setDraft] = useState(empty);
@@ -66,6 +66,7 @@ export function SendRecord({ topic }: { topic: string }) {
   return (
     <MutationButton
       needs="editor"
+      {...(icon ? { icon } : {})}
       title={title}
       onOpen={() => setDraft(empty)}
       ready={record !== undefined}
@@ -96,7 +97,7 @@ export function SendRecord({ topic }: { topic: string }) {
       )}
       form={<SendForm draft={draft} onChange={setDraft} />}
     >
-      {t("send.record")}
+      {icon ? title : t("send.record")}
     </MutationButton>
   );
 }

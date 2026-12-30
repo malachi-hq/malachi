@@ -747,6 +747,7 @@
   "topic.keyspace": "Espaço de chaves",
   "topic.label": "Tópico",
   "topic.open_in": "Abrir em %{screen}",
+  "topic.records_of": "Ver os registros de %{topic}",
   "topics.empty": "Nenhum tópico ainda",
   "topics.empty_hint": "Um tópico é criado por um cliente ou pela linha de comando.",
   "topics.ranges": "Ranges ativos",
