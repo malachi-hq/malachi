@@ -70,6 +70,8 @@ routes scripts use (`/topic`, `/rate_limits`, `/users`, `/policies`).
 - **Who may read what.** The pages hold no data and need no login; the `/api/v1` routes do, with
   `Authorization: Bearer` or the `malachi_token` cookie a login sets. Each route requires a console role
   ([console roles](authentication.md#console-roles)), and `GET /api/v1/me` says who the session is.
+- **Live and Down.** The header of the console says whether the node takes reads and writes, which is more than
+  `/ready` asks of it: see [Operating topics](operating-topics.md#live-and-down).
 - **What the console changed.** `GET /api/v1/audit`, at the `admin` role, lists every dry run and apply of a
   console change across the cluster, newest first, refused ones included, filtered by `mutation`, `kind`,
   `outcome` and `actor`, at most 200 a page. `GET /api/v1/audit/<audit_id>` is one of them with what it did on

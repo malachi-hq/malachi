@@ -644,7 +644,8 @@ answered, checks it against the cookie that came with it, refuses a browser that
 
 `malachi-tui` shows the same sections over SSH, in a single static binary: it is in the image and in each release. Its
 login is approved in the browser, and its session can do what the console role of whoever approved it can. It sends
-records, binds policies and deletes topics, each after a preview. See [the guide](docs/guides/terminal-ui.md).
+records, binds policies and deletes topics, each after a preview. See [the guide](docs/guides/terminal-ui.md),
+and [Operating topics](docs/guides/operating-topics.md) for the same from the browser.
 
 #### API Access with Bearer Token
 

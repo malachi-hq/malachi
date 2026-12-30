@@ -16,7 +16,7 @@ All seven actions are enforced:
 | `:publish_bytes` | authenticated username | the inflated bytes of a stream `append` | **off** (limit `0`) |
 | `:subscribe` | authenticated username | an `open_consume` and a `fetch_range` (one token each) | **off** (limit `0`) |
 
-Read the publish and subscribe rows carefully, because four things about them are deliberate:
+Read the publish and subscribe rows carefully, because five things about them are deliberate:
 
 **Off by default.** A limit of `0` means no limit, and that is what ships. An operator opts in. Enabling
 them by default would have capped every deployment at the old configured value (1000 produce requests a
@@ -30,6 +30,9 @@ below, and nothing here should be read as a cluster-wide quota.
 one unit of `:publish_bytes` per inflated byte, after its batch is inflated and decoded, so a compressed
 batch costs what it holds, not what it weighs on the wire. Both charges are taken together or not at all:
 an append over either quota spends neither. An `open_consume` or a `fetch_range` costs one token.
+
+**The console spends the same quota.** A record sent from the web console or the terminal interface is charged to its
+user's `:publish` and `:publish_bytes` on that node, one record and the bytes of its batch, so it is no way around them.
 
 **The attempt is charged.** An append is charged before the broker takes it, and a refusal from the
 broker (`overloaded`, `not_primary`, a sealed segment, a key outside the stream's range) does not give the

@@ -5,7 +5,7 @@ for whoever reaches a node over SSH and has no browser there. It is one static b
 needs neither Erlang nor any library on the host, and only an `https` address needs the certificates the host trusts.
 
 It reads everything the web console does, and makes three changes to a topic: send a record, bind a policy and delete it.
-Each shows first what the node says it would do. Reading records commits no consumer position.
+Each shows first what the node says it would do, and [Operating topics](operating-topics.md) tells what each does. Reading records commits no consumer position.
 
 ## Getting it
 
@@ -135,6 +135,9 @@ An option holds for that run. What you choose in Settings (`0`), which has all o
   `disconnected`, and the sections still work.
 - **A search in Records never starts by itself.** It is audited, as in the web console, and needs the `editor` role and
   permission to consume the topic.
+- **`Live` pulses** while the node takes reads and writes, and `Down` says what stopped. See
+  [Live and Down](operating-topics.md#live-and-down).
+- **A change is never sent twice.** When no answer settles whether it was applied, the dialog says so and offers to look.
 - **A saved value** goes to a new file that only you can read. A file that exists is never overwritten.
 - **What no node measured says so.** It is never shown as zero.
 - **A panel that fails** says why and leaves the others alone. The bottom line says how many nodes answered.
