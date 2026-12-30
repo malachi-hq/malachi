@@ -1,6 +1,6 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ending } from "../components/malachi/result-strip";
 import type { Record as StoredRecord } from "../generated/api";
 import { setPreference } from "../lib/preferences";
@@ -36,6 +36,8 @@ beforeEach(() => {
   asked = [];
   streams("/api/v1/stream", [{ event: "snapshot", id: "e.1", data: { system: {}, topics, available: true } }]);
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("Records", () => {
   test("nothing is read until it is asked for, even from a link", async () => {
@@ -214,6 +216,28 @@ describe("Records", () => {
     expect(await screen.findByRole("dialog", { name: "empty" })).toBeInTheDocument();
   });
 
+  test("a record opens from anywhere on its row, but not from the button that copies its cursor", async () => {
+    const user = userEvent.setup();
+    finds([data(record("c1")), done("exhausted")]);
+    open("/records?topic=orders");
+    await search();
+    const [, row] = within(await screen.findByRole("table", { name: "Records" })).getAllByRole("row");
+    if (!row) throw new Error("a record was found");
+    await user.click(within(row).getByRole("button", { name: "Copy cursor c1" }));
+    expect(await navigator.clipboard.readText()).toBe("c1");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
+    await user.click(await within(row).findByRole("button", { name: /Copy cursor c1|Copied/ }));
+    const refused = await screen.findByRole("dialog", { name: "Copy cursor c1" });
+    await user.click(within(refused).getByRole("heading"));
+    expect(screen.queryByRole("dialog", { name: "order-42" })).not.toBeInTheDocument();
+    await user.click(within(refused).getAllByRole("button", { name: "Close" })[0] as HTMLElement);
+
+    await user.click(within(row).getByText(/9007199254740993/));
+    expect(await screen.findByRole("dialog", { name: "order-42" })).toBeInTheDocument();
+  });
+
   test("a role that reads no records is refused before anything is asked", async () => {
     server.use(answers("/api/v1/me", account({ role: "viewer", capabilities: ["read_cluster"] })));
     open("/records/orders/c1");
@@ -243,6 +267,59 @@ describe("the page of one record", () => {
     );
     open("/records/orders/AAAA");
     expect(await screen.findByText(/The first 4.1 KB of 5 KB/)).toBeInTheDocument();
+  });
+
+  test("the key, the value and a header are copied whole, in the form shown", async () => {
+    const user = userEvent.setup();
+    const bytes = Uint8Array.from({ length: 5000 }, (_, index) => index % 256);
+    const long = "h".repeat(400);
+    server.use(
+      answers("/api/v1/topics/{topic}/records/{cursor}", {
+        ...detail,
+        key: { encoding: "utf8", data: '{"id":9007199254740993,"rate":1.10}' },
+        value: { encoding: "base64", data: btoa(String.fromCharCode(...bytes)) },
+        headers: [
+          { name: { encoding: "utf8", data: "long" }, value: { encoding: "utf8", data: long } },
+          { name: { encoding: "utf8", data: "bytes" }, value: { encoding: "base64", data: btoa("\xff\x00") } },
+          {
+            name: { encoding: "utf8", data: "many" },
+            value: { encoding: "base64", data: btoa("\xfe".repeat(60)) },
+          },
+        ],
+      }),
+    );
+    open("/records/orders/AAAA");
+    const copied = async (name: string) => {
+      await user.click(await screen.findByRole("button", { name }));
+      return navigator.clipboard.readText();
+    };
+    expect(await copied("Copy the key")).toBe('{\n  "id": 9007199254740993,\n  "rate": 1.10\n}');
+    const forms = within(screen.getByRole("group", { name: "Show Key as" }));
+    await user.click(forms.getByRole("button", { name: "Text" }));
+    await screen.findByRole("button", { name: "Copy the key" });
+    expect(await copied("Copy the key")).toBe('{"id":9007199254740993,"rate":1.10}');
+
+    const dump = (await copied("Copy the value")).split("\n");
+    expect(dump).toHaveLength(Math.ceil(5000 / 16));
+    expect(dump.at(-1)).toMatch(/^00001380 {2}80 81 82 83 84 85 86 87 /);
+    expect(await copied("Copy the header long")).toBe(long);
+    expect(await copied("Copy the header bytes")).toBe("0xff00");
+    expect(await copied("Copy the header many")).toBe(`0x${"fe".repeat(60)}`);
+  });
+
+  test("what is not there has no button to copy it", async () => {
+    server.use(
+      answers("/api/v1/topics/{topic}/records/{cursor}", {
+        ...detail,
+        key: { encoding: "utf8", data: "" },
+        value: null,
+        too_large: true,
+        headers: [],
+      }),
+    );
+    open("/records/orders/AAAA");
+    await screen.findByRole("link", { name: "Download the value" });
+    expect(screen.queryByRole("button", { name: /^Copy the (key|value|header)/ })).not.toBeInTheDocument();
   });
 
   test("a record that is gone says why", async () => {

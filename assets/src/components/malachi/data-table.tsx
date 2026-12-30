@@ -16,6 +16,7 @@ import { formatInt, formatTotal } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import { usePreferences } from "../../lib/preferences";
 import type { ListingQuery } from "../../lib/queries";
+import { isRowClick } from "../../lib/row-click";
 import { Button } from "../ui/button";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "../ui/dropdown-menu";
 import { Input } from "../ui/input";
@@ -169,8 +170,7 @@ export function DataTable<Row extends object>({
                 data-state={selected ? "selected" : undefined}
                 className={cn("h-(--row-height)", href && "cursor-pointer")}
                 onClick={(event) => {
-                  // the link, the chips and the buttons inside the row act for themselves
-                  if (href && !(event.target as Element).closest("a, button")) navigate(href);
+                  if (href && isRowClick(event)) navigate(href);
                 }}
               >
                 {columns.map((column, position) => {

@@ -3,10 +3,10 @@ import type { Record as StoredRecord } from "../../generated/api";
 import { readUrl } from "../../lib/api";
 import { formatBytes, formatInt } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
-import { preview } from "../../lib/payload";
+import { onOneLine, preview } from "../../lib/payload";
 import { buttonVariants } from "../ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
-import { CursorChip } from "./cursor-chip";
+import { CopyButton, CursorChip } from "./cursor-chip";
 import { SheetPart } from "./detail-sheet";
 import { Facts } from "./panel";
 import { Payload } from "./payload";
@@ -54,14 +54,14 @@ export function RecordView({ record }: { record: StoredRecord }) {
         {record.key === null ? (
           <p className="text-sm text-muted-foreground">{t("record.no_key")}</p>
         ) : (
-          <Payload payload={record.key} label={t("record.key")} />
+          <Payload payload={record.key} label={t("record.key")} copy={t("record.copy_key")} />
         )}
       </SheetPart>
       <SheetPart title={t("record.value")}>
         {record.value === null ? (
           <p className="text-sm text-muted-foreground">{t("record.too_large", { size: formatBytes(record.size) })}</p>
         ) : (
-          <Payload payload={record.value} label={t("record.value")} />
+          <Payload payload={record.value} label={t("record.value")} copy={t("record.copy_value")} />
         )}
       </SheetPart>
       {record.headers.length > 0 ? (
@@ -71,6 +71,9 @@ export function RecordView({ record }: { record: StoredRecord }) {
               <TableRow>
                 <TableHead>{t("record.header_name")}</TableHead>
                 <TableHead>{t("record.value")}</TableHead>
+                <TableHead>
+                  <span className="sr-only">{t("common.actions")}</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -79,6 +82,12 @@ export function RecordView({ record }: { record: StoredRecord }) {
                 <TableRow key={index}>
                   <TableCell className="font-mono text-sm">{preview(name)}</TableCell>
                   <TableCell className="font-mono text-sm break-all whitespace-normal">{preview(value)}</TableCell>
+                  <TableCell className="text-right">
+                    <CopyButton
+                      text={() => onOneLine(value)}
+                      label={t("record.copy_header", { name: preview(name) })}
+                    />
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>
