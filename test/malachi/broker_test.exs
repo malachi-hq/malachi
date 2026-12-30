@@ -3819,6 +3819,7 @@ defmodule Malachi.BrokerTest do
       {broker, _root_id} = broker_with_topic("events")
       broker = Broker.journal(broker)
       {broker, _reply} = Broker.create_topic(broker, "orders", 4)
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "orders")
       {commands, broker} = Broker.take_journal(broker)
 
       # An empty ring routes nowhere, which is what a broker adopting a topology it has no vnode for
