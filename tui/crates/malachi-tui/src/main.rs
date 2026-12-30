@@ -295,15 +295,19 @@ impl Whole {
         let (mut outside, arrives) = Outside::new(session.clone(), self.file.clone());
         let screen = &self.screen;
         let mut perform = |effect, window: &mut Window| {
-            if let Effect::Look { colored, clicks } = effect {
-                screen.set_colored(colored);
-                // a terminal that cannot be written to fails at the next frame
-                let _ = crossterm::execute!(window.backend_mut(), Clicks(clicks));
-                // what is on it was drawn with the other colours. Terminal::clear asks where the cursor is, and until the
-                // terminal answers nothing is drawn and the keys are its own; this clears as well and asks nothing
-                let _ = window.size().and_then(|size| window.resize(size.into()));
-            } else {
-                outside.perform(effect);
+            match effect {
+                Effect::Look { colored, clicks } => {
+                    screen.set_colored(colored);
+                    // a terminal that cannot be written to fails at the next frame
+                    let _ = crossterm::execute!(window.backend_mut(), Clicks(clicks));
+                    // what is on it was drawn with the other colours. Terminal::clear asks where the cursor is, and until
+                    // the terminal answers nothing is drawn and the keys are its own; this clears as well and asks nothing
+                    let _ = window.size().and_then(|size| window.resize(size.into()));
+                }
+                Effect::Copy(text) => {
+                    let _ = crossterm::execute!(window.backend_mut(), text);
+                }
+                effect => outside.perform(effect),
             }
         };
         for effect in app.begin() {

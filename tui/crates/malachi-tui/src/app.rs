@@ -8,14 +8,16 @@ use std::time::{Duration, Instant};
 use malachi_client::api::{Group, Me, MeCapability, Problem, Record};
 use malachi_client::catalog::{Catalog, Locale};
 use malachi_client::failure::Failure;
-use malachi_client::format::Zone;
+use malachi_client::format::{self, Zone};
 use malachi_client::listing::Listing;
 use malachi_client::live::{self, Live};
 use malachi_client::payload::indent_json;
 use malachi_client::scan::{self, Attempt, Row as Found, Scan};
 use malachi_client::sections::Section;
 use malachi_client::text::{SafeText, Text};
+use malachi_client::wire::Int;
 use malachi_tui_core::nav::{Closed, Focus, Nav};
+use malachi_tui_core::terminal::ToClipboard;
 use malachi_tui_core::theme::probe::Answer as Probed;
 use malachi_tui_core::theme::{Depth, Environment};
 use malachi_tui_core::{App, Command, Event, Hits, Key, Keymap, State, Target, Theme};
@@ -25,7 +27,7 @@ use crate::line::Line;
 use crate::overlay::{Does, Modal, Pick, Picks, matching, place_of};
 use crate::page::{Ask, Entry, Go, Page, Place, Row, Spot};
 use crate::prefs::{Choice, Prefs};
-use crate::screens::{self, Ctx, Find, Kept, Part, Shown, topic_names, value_of};
+use crate::screens::{self, Ctx, Find, Kept, Part, RecordPart, Shown, topic_names, value_of};
 use crate::store::{Answer, Question, Store};
 use crate::table::Held;
 
@@ -57,6 +59,8 @@ pub(crate) enum Effect {
         topic: String,
         cursor: String,
     },
+    /// Have the terminal put this on its clipboard.
+    Copy(ToClipboard),
     /// Keep the choices.
     Keep(Prefs),
     /// Have the terminal write colours, and tell clicks.
@@ -378,6 +382,7 @@ impl Console {
                 let scan = &self.records.scan;
                 self.on_records() && (scan.status == scan::Status::Running || scan.has_more())
             }
+            Command::Copy => self.to_copy().is_some(),
             Command::Save => self.to_save().is_some(),
             _ => true,
         }
@@ -413,6 +418,34 @@ impl Console {
         };
         // over them is the panel of the facts
         row.checked_sub(1).filter(|at| *at < 2)
+    }
+
+    /// What of a record is in focus: its key, its value, or the header that is selected.
+    fn to_copy(&self) -> Option<RecordPart> {
+        if let Some(at) = self.payload() {
+            return Some(if at == 0 { RecordPart::Key } else { RecordPart::Value });
+        }
+        let Place::Record { record, .. } = &self.nav.screen().place else { return None };
+        let at: usize = self.row()?.id.parse().ok()?;
+        // an empty one would only clear the clipboard
+        (!record.headers.get(at)?.value.data.is_empty()).then_some(RecordPart::Header(at))
+    }
+
+    fn copy(&mut self, effects: &mut Vec<Effect>) {
+        let (open, part) = (self.nav.screen(), self.to_copy());
+        let (Some(part), Place::Record { topic, record }) = (part, &open.place) else { return };
+        let Some(whole) = part.whole(&self.store, topic, record, open.shown) else { return };
+        let size = format::bytes(whole.len().try_into().unwrap_or(Int::MAX));
+        let (sent, too_large) = part.said();
+        // whether the terminal did it, it does not say
+        let (state, said) = match ToClipboard::new(whole) {
+            Some(copy) => {
+                effects.push(Effect::Copy(copy));
+                (State::Unknown, sent)
+            }
+            None => (State::Fenced, too_large),
+        };
+        self.say(state, self.catalog.fill(said, &[("size", &size)]));
     }
 
     /// The record whose value there is to save: the open one, or the one selected among the results.
@@ -762,6 +795,7 @@ impl Console {
                     self.attempt(Duration::ZERO, effects);
                 }
             }
+            Command::Copy => self.copy(effects),
             Command::Save => self.ask_name(),
             Command::Theme => self.next_of(Choice::Theme, effects),
             Command::Color => self.next_of(Choice::Color, effects),

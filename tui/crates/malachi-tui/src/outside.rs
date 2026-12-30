@@ -129,7 +129,8 @@ impl Outside {
                     });
                 }
             }
-            Effect::Look { .. } => {}
+            // the terminal itself does these
+            Effect::Look { .. } | Effect::Copy(_) => {}
         }
     }
 

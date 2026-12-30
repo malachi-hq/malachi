@@ -24,7 +24,7 @@ use malachi_tui_core::Keymap;
 use malachi_tui_core::state::{self, State};
 
 pub(crate) use self::consumers::asked_by;
-pub(crate) use self::records::{Find, Kept, Shown, value_of};
+pub(crate) use self::records::{Find, Kept, RecordPart, Shown, value_of};
 pub(crate) use self::settings::chosen as chosen_option;
 use crate::marks::Marks;
 use crate::page::{Ask, Body, Cell, Column, Figure, Page, Panel, Place, Row, Table};

@@ -186,6 +186,9 @@ fn a_search_and_the_records_it_finds() {
     stage.keys("]");
     assert!(stage.text().contains("JSON [Text] Hex"), "{}", stage.text());
     assert!(stage.node.seen().iter().all(|seen| !seen.path.contains("/records/")), "what is held is not read again");
+    stage.keys("y");
+    shows!("copied", stage);
+    stage.wait(9);
     stage.keys("w");
     shows!("save", stage);
     stage.press([Key::Enter]);
@@ -785,6 +788,70 @@ fn a_value_that_is_not_text_shows_as_bytes() {
     assert!(stage.text().contains("audit-4-1a00.dat"), "{}", stage.text());
 }
 
+/// What the last key sent to the clipboard, if it did, and what was said of it.
+fn copies(stage: &mut Stage) -> (Option<String>, String) {
+    stage.done.clear();
+    stage.keys("y");
+    let sent = stage.done.iter().find_map(|effect| match effect {
+        Effect::Copy(copied) => Some(copied.text().to_owned()),
+        _ => None,
+    });
+    (sent, stage.text().lines().last().unwrap().trim().to_owned())
+}
+
+#[test]
+fn what_is_in_focus_of_a_record_is_copied_whole_in_the_form_shown() {
+    let mut stage = console(NARROW);
+    stage.keys("6");
+    stage.press([Key::Enter]);
+    assert_eq!(copies(&mut stage).0, None, "a list has nothing in focus to copy");
+    stage.press([Key::BackTab, Key::Enter]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent.as_deref(), Some("order-10"));
+    assert!(said.contains("Sent the key to the terminal's clipboard, 8 B. A terminal may ignore it."), "{said}");
+    stage.press([Key::Tab]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent.as_deref(), Some("{\n  \"id\": 10,\n  \"total\": 99.90,\n  \"currency\": \"BRL\"\n}"));
+    assert!(said.ends_with("Not there? w saves it."), "{said}");
+    stage.keys("]");
+    assert_eq!(copies(&mut stage).0.as_deref(), Some("{\"id\":10,\"total\":99.90,\"currency\":\"BRL\"}"));
+    stage.press([Key::Tab]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent.as_deref(), Some("4bf92f35"));
+    assert!(said.contains("Sent the header"), "{said}");
+
+    // what a terminal would obey is copied as it is, and shown as it never is
+    stage.press([Key::Esc, Key::Down, Key::Enter, Key::Tab]);
+    assert_eq!(copies(&mut stage).0.as_deref(), Some("\u{1b}[31mnot red\u{7}"));
+}
+
+#[test]
+fn what_is_too_large_or_is_not_there_is_not_copied() {
+    let text = |data: &str| json!({ "encoding": "utf8", "data": data });
+    let mut large = record(3, "3.7fB9", &text(&"k".repeat(75_000)), &text(&"v".repeat(74_994)));
+    large["headers"][0]["value"]["data"] = "".into();
+    let node = node();
+    let ending = found("exhausted").pop().unwrap();
+    let data = ("e.2", "data", json!({ "records": [large] }));
+    node.always("/api/v1/records", Reply::events(&[data, ending]));
+    let mut stage = open(node, Some("admin"), NARROW);
+    stage.keys("6");
+    stage.press([Key::Enter, Key::BackTab, Key::Enter]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent, None);
+    assert!(said.contains("The key is too large to copy, 75 KB."), "{said}");
+    stage.press([Key::Tab]);
+    assert_eq!(copies(&mut stage).0.map(|sent| sent.len()), Some(74_994));
+    // the same bytes take more room as a dump
+    stage.keys("]");
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent, None);
+    assert!(said.contains("The value is too large to copy") && said.contains("w saves it"), "{said}");
+    stage.press([Key::Tab]);
+    assert_eq!(copies(&mut stage).0, None, "an empty header would only clear the clipboard");
+    assert!(!stage.console.can(Command::Copy));
+}
+
 #[test]
 fn a_time_is_read_where_the_operator_says_it_is() {
     let mut stage = console(NARROW);
@@ -992,7 +1059,7 @@ fn event() -> impl Strategy<Value = Event<Message>> {
         Key::Backspace,
         Key::Delete,
     ]);
-    let typed = prop::sample::select("1234567890/rp[]jkgGsSmtxw:? aé".chars().collect::<Vec<_>>());
+    let typed = prop::sample::select("1234567890/rp[]jkgGsSmtxyw:? aé".chars().collect::<Vec<_>>());
     prop_oneof![
         6 => typed.prop_map(|key| Event::Key(Key::Char(key))),
         5 => special.prop_map(Event::Key),

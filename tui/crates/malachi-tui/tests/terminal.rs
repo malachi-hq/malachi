@@ -452,6 +452,42 @@ fn without_the_mouse_the_terminal_keeps_it() {
 }
 
 #[test]
+fn a_copy_goes_to_the_terminal_and_nothing_a_producer_wrote_does() {
+    // what a record holds is a code for the clipboard as well, of the producer's choosing
+    let hostile = "\x1b]52;c;aG9zdGlsZQ==\x07";
+    let (mut detail, node) = (serde_json::Value::Null, FakeNode::start());
+    for (path, example) in examples() {
+        if path == "/api/v1/topics/{topic}/records/{cursor}" {
+            detail = example;
+        }
+    }
+    detail["key"] = serde_json::json!({ "encoding": "utf8", "data": hostile });
+    let ending = serde_json::json!({
+        "matching": 1, "scanned": 1, "consumed_bytes": 412, "elapsed_ms": 4, "next": "resume-1",
+        "reason": "exhausted", "approximate": false,
+    });
+    let found = [("e.1", "data", serde_json::json!({ "records": [detail] })), ("e.2", "done", ending)];
+    node.always("/api/v1/records", Reply::events(&found));
+    for environment in [&[][..], &[("NO_COLOR", "1")][..]] {
+        let mut tty = Tty::signed_in(&node, &[], environment);
+        tty.keys("6");
+        // a search is about a topic, which is known once the live view tells of one
+        tty.wait_for("Topic audit");
+        tty.keys("\r");
+        tty.wait_for("Reached the end");
+        tty.keys("\x1b[Z\r");
+        tty.wait_for("y copy  w save value");
+        tty.keys("y");
+        tty.wait_for("Sent the key to the terminal's clipboard");
+        tty.keys("q");
+        let (ended, raw) = tty.end();
+        assert!(ended);
+        let copied: Vec<_> = raw.split("\x1b]52;").skip(1).map(|rest| rest.split('\x07').next().unwrap()).collect();
+        assert_eq!(copied, ["c;G101MjtjO2FHOXpkR2xzWlE9PQc="]);
+    }
+}
+
+#[test]
 fn the_window_is_drawn_again_at_its_new_size() {
     let node = FakeNode::start();
     let tty = Tty::signed_in(&node, &[], &[]);

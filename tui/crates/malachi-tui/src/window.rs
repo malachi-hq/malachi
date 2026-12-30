@@ -275,7 +275,10 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
     }
     let form = matches!(console.spot(), Some(Spot::Field { .. }));
     let first = format!("{}-{}", keys(Command::Go(Section::Overview)), keys(Command::Go(Section::Settings)));
-    let mut some = vec![(first, console.t("tui.hint.section"), Some(Command::Palette))];
+    let section = (first, console.t("tui.hint.section"), Some(Command::Palette));
+    // an open record has much to do in it, and the way back leads to the sections
+    let in_record = matches!(console.nav.screen().place, Place::Record { .. });
+    let mut some = if in_record { Vec::new() } else { vec![section] };
     if console.field_options() > 0 {
         let sides = Marks::of(console.prefs.glyphs).sides.to_owned();
         some.push((sides, console.t("tui.hint.change"), None));
@@ -301,6 +304,7 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
     offer(Command::Open, if form { "tui.hint.search" } else { "tui.hint.open" });
     offer(Command::Topic, "tui.hint.topic");
     offer(Command::Stop, if console.records.scan.has_more() { "tui.hint.next" } else { "tui.hint.stop" });
+    offer(Command::Copy, "tui.hint.copy");
     offer(Command::Save, "tui.hint.save");
     offer(Command::Back, "tui.hint.back");
     offer(Command::More, "tui.hint.more");
@@ -338,7 +342,15 @@ fn hints(console: &Console, painter: &mut Painter<'_>, area: Rect) {
 }
 
 fn status(console: &Console, painter: &mut Painter<'_>, area: Rect) {
+    let x = area.x + 1;
     let mut room = usize::from(area.width).saturating_sub(2);
+    let filtering = matches!(console.nav.modal(), Some(Modal::Filter { .. }));
+    // for the seconds it stays, what is said of something just done has the whole line
+    if let Some((state, text, _)) = console.said.as_ref().filter(|_| !filtering) {
+        painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(*state));
+        painter.put(x + 2, area.y, room.saturating_sub(2), text, painter.theme.base());
+        return;
+    }
     let asked = || console.page.asks.iter().map(|ask| &ask.question);
     if let Some(cluster) = console.store.look::<Cluster>(&Question::Cluster).data {
         let (all, silent) = (cluster.nodes.len(), console.store.silent(asked()).len());
@@ -348,17 +360,11 @@ fn status(console: &Console, painter: &mut Painter<'_>, area: Rect) {
         painter.put(x, area.y, text.width(), &text, painter.theme.muted());
         room = room.saturating_sub(text.width() + 2);
     }
-    let x = area.x + 1;
     if let Some(Modal::Filter { line }) = console.nav.modal() {
         let label = console.t("table.filter");
         let taken = painter.put(x, area.y, room, &label, painter.theme.title()) + 1;
         let place = Rect { x: x + taken, width: columns(room.min(48)).saturating_sub(taken), ..area };
         painter.typed(place, line.text(), line.caret(), "", true);
-        return;
-    }
-    if let Some((state, text, _)) = &console.said {
-        painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(*state));
-        painter.put(x + 2, area.y, room.saturating_sub(2), text, painter.theme.base());
         return;
     }
     let text = console.page.note.clone().or_else(|| {

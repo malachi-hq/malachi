@@ -42,12 +42,24 @@ impl Bytes {
         // four characters of base64 are three bytes
         let start = self.data.raw().get(..44).unwrap_or(self.data.raw());
         let start = STANDARD.decode(start).unwrap_or_default();
-        let mut shown = String::from("0x");
-        for byte in start.iter().take(PREVIEWED_BYTES) {
-            let _ = write!(shown, "{byte:02x}");
-        }
+        let shown = in_hex(start.get(..PREVIEWED_BYTES).unwrap_or(&start));
         if start.len() > PREVIEWED_BYTES { shown + "…" } else { shown }
     }
+
+    /// All of it as its preview writes it: the text, or the bytes when they are not text.
+    #[must_use]
+    pub fn whole(&self) -> String {
+        self.text().map_or_else(|| in_hex(&self.bytes()), str::to_owned)
+    }
+}
+
+fn in_hex(bytes: &[u8]) -> String {
+    let mut shown = String::with_capacity(2 + bytes.len() * 2);
+    shown.push_str("0x");
+    for byte in bytes {
+        let _ = write!(shown, "{byte:02x}");
+    }
+    shown
 }
 
 /// JSON text over several lines, or nothing for a text that is not JSON. Only the space between the tokens changes: a
@@ -202,5 +214,7 @@ mod tests {
         assert_eq!(utf8("é").preview(), "é");
         assert_eq!(utf8(&"x".repeat(200)).preview(), format!("{}…", "x".repeat(160)));
         assert_eq!(utf8("é").bytes().len(), 2);
+        assert_eq!(utf8(&"x".repeat(200)).whole(), "x".repeat(200));
+        assert_eq!(base64(&[0xff; 100]).whole(), format!("0x{}", "ff".repeat(100)));
     }
 }

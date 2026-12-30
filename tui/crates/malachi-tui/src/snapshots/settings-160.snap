@@ -43,9 +43,9 @@ source: crates/malachi-tui/src/tests.rs
               │   m          Load more                                                                                                                         │
               │   t          Choose the topic                                                                                                                  │
               │   x          Stop or continue the search                                                                                                       │
+              │   y          Copy the key, the value or the header in focus                                                                                    │
               │   w          Save the value to a file                                                                                                          │
               │   :          Commands                                                                                                                          │
-              │   ?          Help                                                                                                                              │
               └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  1-0 section  ← → change  tab field  p pause  : command  ? help  q quit
  Kept in ~/.config/malachi/tui.json, without any secret.                                                                                     2/3 nodes answered

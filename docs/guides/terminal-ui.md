@@ -89,8 +89,15 @@ Everything can be done from the keyboard. The bottom line shows the keys of the 
 | `t` | Choose the topic, in the sections about one topic |
 | `p`, `r` | Pause or resume the live view, and read the screen again |
 | `x`, `w` | In Records: stop a search or go on with it, and save the value of a record |
+| `y` | In an open record: copy the key, the value or the header in focus |
 | `:` | Command palette: sections, topics, groups and every command by name |
 | `?`, `q` | Help, and quit |
+
+`y` copies all of what is in focus, in the form shown, and it reaches the clipboard of the machine you sit at even over
+SSH. The program hands the text to the terminal (OSC 52), and a terminal does not say whether it took it: some do not
+know how, others have it turned off, and in `tmux` it needs `set -g set-clipboard on`. Above 74,994 bytes it is not
+sent. When it does not arrive, `w` saves the value to a file. What a producer wrote is copied as it is, line breaks
+included, so look at it before you paste it into a shell: a line break there runs the line.
 
 The keys the web console also has are the same ones there: both read them from one file.
 

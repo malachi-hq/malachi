@@ -602,7 +602,7 @@ Nothing is read until the operator asks: each search is written to the audit log
 does the copying, and it does not say whether it did:
 
 ```text
- Sent the value to the terminal's clipboard, 412 B. If it did not arrive, w saves it.
+ Sent the value to the terminal's clipboard, 412 B. Not there? w saves it.
 ```
 
 Above 74,994 bytes nothing is sent, since many terminals would drop it:

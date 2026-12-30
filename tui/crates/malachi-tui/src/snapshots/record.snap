@@ -23,5 +23,5 @@ source: crates/malachi-tui/src/tests.rs
 │   trace-id  4bf92f35                                                         │
 └──────────────────────────────────────────────────────────────────────────────┘
 
- 1-0 section  [ ] form  tab panel  w save value  : command  ? help  q quit
+ [ ] form  tab panel  y copy  w save value  : command  ? help  q quit
  Each read is written to the audit log.                      2/3 nodes answered
