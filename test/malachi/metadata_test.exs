@@ -1044,12 +1044,17 @@ defmodule Malachi.MetadataTest do
     end
 
     test "a commit a cache follows moves the group's time forward only, and nothing else" do
-      {state, root} = create_topic(Metadata.new(), "events", 4)
-      {state, :ok} = Metadata.apply(state, {:commit_offset, "g", "events", %{root => {0, 5}}, 0}, 3_000)
+      {empty, root} = create_topic(Metadata.new(), "events", 4)
+      {state, :ok} = Metadata.apply(empty, {:commit_offset, "g", "events", %{root => {0, 5}}, 0}, 3_000)
       assert Metadata.follow_commit(state, "g", "events", 2_000) == state
 
       {later, :ok} = Metadata.apply(state, {:commit_offset, "g", "events", %{root => {0, 5}}, 0}, 4_000)
       assert Metadata.follow_commit(state, "g", "events", 4_000) == later
+
+      # a group that a build from before the times wrote has none to compare with
+      {untimed, :ok} = Metadata.apply(empty, {:commit_offset, "g", "events", %{root => {0, 5}}, 0}, nil)
+      assert Metadata.group_active_at(untimed, "g", "events") == nil
+      assert Metadata.group_active_at(Metadata.follow_commit(untimed, "g", "events", 4_000), "g", "events") == 4_000
     end
 
     test "a refused commit does not make a group look alive" do

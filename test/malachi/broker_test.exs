@@ -3694,6 +3694,17 @@ defmodule Malachi.BrokerTest do
       {commands, _drained} = Broker.take_journal(again)
       assert fence.(broker).generations == %{root_id => g5}
       assert fence.(Broker.replay_journal(broker, commands)).generations == %{root_id => g8}
+
+      # and so does each range of the commit, when the read has only some of them at the later generation
+      {broker, {:ok, left, right}} = Broker.split_range(broker, root_id)
+      both = %{left => {0, 10}, right => {0, 10}}
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", both, g5)
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{left => {0, 10}}, g8)
+      {_earlier, read} = Broker.take_journal(broker)
+      assert fence.(read).generations == %{left => g8, right => g5}
+      {again, :ok} = Broker.commit_offset(read, "billing", "events", both, g8)
+      {commands, _drained} = Broker.take_journal(again)
+      assert fence.(Broker.replay_journal(read, commands)).generations == %{left => g8, right => g8}
     end
 
     test "a command the control plane refused or never answered is not journaled" do
