@@ -1,5 +1,5 @@
 defmodule Malachi.ConsumeStreamsTest do
-  # Consume streams and `fetch_range` end to end over the real TCP server (`Malachi.Wire` keys 29 to 31):
+  # Consume streams and `fetch_range` end to end over the real TCP server (`Malachi.Wire` keys 30, 39 and 40):
   # pushes of records with their positions, credit returned by read acks, the wake on new records, where a
   # stream starts, the unary read and its wait, the refusals, the move a split sends, and a connection that
   # produces and consumes at once.
@@ -12,8 +12,12 @@ defmodule Malachi.ConsumeStreamsTest do
   import Malachi.Test.StreamTCP
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.ClusterFlagsCache
+  alias Malachi.ConsumeLimits
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
+  alias Malachi.Test.ClusterFlagsPause
+  alias Malachi.Test.CompressedCopy
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
@@ -134,6 +138,26 @@ defmodule Malachi.ConsumeStreamsTest do
   end
 
   describe "compression and history" do
+    test "a batch stored compressed goes as it is to a client that takes its codec, and opened to one that does not",
+         ctx do
+      :ok = ClusterFlagsPause.pause()
+      ClusterFlagsCache.put([:batch_format])
+      on_exit(fn -> ClusterFlagsCache.put([]) end)
+      CompressedCopy.produce(DataPlaneRouter.shard_for(ctx.topic), ctx.topic, ["a", "b"])
+
+      for {accept, layout, codec} <- [{[:none, :zstd], :stored, :zstd}, {[:none], :positioned, :none}] do
+        {:ok, fetched} = fetch_range(ctx.consumer, ctx.topic, accept: accept)
+        {:ok, _resp} = open_consume(stream = connect(), ctx.topic, accept: accept)
+
+        for page <- [fetched, records_push(stream)] do
+          assert page.layout == layout
+          assert [{_base_offset, <<code, _rest::binary>>}] = page.batches
+          assert code == Wire.Batch.codec_code(codec)
+          assert page_records(page) == [{{0, 0}, "a"}, {{0, 1}, "b"}]
+        end
+      end
+    end
+
     test "a child range reads its share of its parent first, then its own records", ctx do
       broker = DataPlaneRouter.shard_for(ctx.topic)
 
@@ -330,6 +354,22 @@ defmodule Malachi.ConsumeStreamsTest do
     test "after its wait without records, answers an empty page at its start", ctx do
       {:ok, page} = fetch_range(ctx.consumer, ctx.topic, start: :latest, wait_ms: 200)
       assert page_records(page) == [] and page.ack == {0, 0}
+    end
+
+    test "a large batch with no memory left for it on the node is waited for, and then overloaded", ctx do
+      value = String.duplicate("x", 1_500_000)
+      # past what a producer stream may send at once, so it goes to the broker directly
+      shard = DataPlaneRouter.shard_for(ctx.topic)
+      {:ok, _} = BrokerServer.produce(shard, ctx.topic, [Record.new(value, key: "k")])
+      {:ok, hold} = ConsumeLimits.reserve(1_000_000_000_000)
+      on_exit(fn -> ConsumeLimits.give_back(hold) end)
+      assert fetch_range(ctx.consumer, ctx.topic) == {:error, "overloaded"}
+
+      fetching = Task.async(fn -> fetch_range(ctx.consumer, ctx.topic) end)
+      Process.sleep(300)
+      ConsumeLimits.give_back(hold)
+      assert {:ok, page} = Task.await(fetching)
+      assert [{{0, 0}, ^value}] = page_records(page)
     end
   end
 

@@ -250,7 +250,9 @@ merge is tagged, so when your tree's code (`lib`, `config`, `mix.lock`) is the n
 on `main`, that is the newest release whose code differs (a release that only changed the docs is
 skipped); when your tree changes the code, it is the newest release. OLD must serve the stream keys, which
 the checker and the traffic speak and nothing else, and no client speaks both them and the keys before them,
-so a roll under traffic from a release that predates them cannot be measured at all. When the release chosen
+so a roll under traffic from a release that predates them cannot be measured at all. (`fetch_range` changed its key and
+page format in 0.30.0. The checker, and no other client, falls back to the older key on a node that does not know the
+new one, so the drill can roll from the releases before it.) When the release chosen
 by default predates them, OLD is your working tree itself, and that release becomes **DATA**, built from its
 own tree too, whose data phase 0 (below) carries over; an `OLD_REF` that predates them is refused. A cluster
 that starts on OLD has the stream keys switched on, as in every drill, and they stay on through every roll

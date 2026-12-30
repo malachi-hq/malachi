@@ -213,6 +213,24 @@ defmodule Malachi.Log.BatchFrame do
   def split(binary, _max_frame) when byte_size(binary) < 2, do: :incomplete
   def split(_binary, _max_frame), do: {:error, :bad_magic}
 
+  @doc "What `Malachi.Log.Frames.peek_one/2` answers of a batch frame: read off its header, the CRC not checked."
+  @spec peek_one(binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: pos_integer()}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, error()}
+  def peek_one(
+        <<@magic::16, base::64, _crc::32, length::32, _version_attributes_codec::32, count::32,
+          _body::binary-size(length - 8), rest::binary>>
+      )
+      when length >= @fixed_body_size and count > 0,
+      do: {:ok, %{base_offset: base, count: count}, @header_size + length, rest}
+
+  # Not a whole frame: what it is instead is told as for any other scan.
+  def peek_one(binary) do
+    with {:ok, header, size, rest} <- split(binary), do: {:ok, Map.take(header, [:base_offset, :count]), size, rest}
+  end
+
   @doc """
   How many bytes the frame starting at `bytes` claims, from its header alone, or `0` when `bytes` does not
   start a believable frame: another magic, a header cut short, or a length past `max_frame`. Recovery uses
@@ -260,6 +278,17 @@ defmodule Malachi.Log.BatchFrame do
   @spec records(header(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error() | :bad_entries}
   def records(header, max_inflated \\ @max_stored_inflated) do
     with {:ok, entries} <- entries(header, max_inflated), do: {:ok, Enum.map(entries, &elem(&1, 0))}
+  end
+
+  @doc """
+  The records of a checked frame from position `skip` on, at most `take` of them, with their offsets
+  (`Malachi.BatchCodec.slice/4`). For a reader that starts, or stops, inside the batch.
+  """
+  @spec slice(header(), non_neg_integer(), pos_integer()) :: {:ok, [Record.t()]} | {:error, BatchCodec.error()}
+  def slice(header, skip, take) do
+    with {:ok, entries} <- BatchCodec.slice(header, @max_stored_inflated, skip, take) do
+      {:ok, entries |> Enum.with_index(header.base_offset + skip) |> Enum.map(&(&1 |> with_offset() |> elem(0)))}
+    end
   end
 
   @doc """

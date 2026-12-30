@@ -76,7 +76,7 @@ defmodule Malachi.Retention.SkipReporterTest do
         flush(reporter)
       end)
 
-    assert log =~ "declared lost when their segment was sealed with a damaged tail"
+    assert log =~ "lost to damaged data"
     refute log =~ "no longer stored"
     assert_receive {:skip_event, %{count: 1, offsets: 2}, %{cause: :lost, span: :upper_bound}}
   end

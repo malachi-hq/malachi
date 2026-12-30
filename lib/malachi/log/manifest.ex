@@ -217,14 +217,16 @@ defmodule Malachi.Log.Manifest do
 
   @doc """
   The manifest at `manifest_path`, when it still describes the data file at `log_path`: same size as when it
-  was written. `:untrusted` when it is missing, damaged, or the file has changed size since.
+  was written. `:untrusted` when it is missing, damaged, or the file has changed size since, and the error when it
+  could not be opened for want of a file descriptor, which says nothing about it.
   """
-  @spec trusted(Path.t(), Path.t()) :: {:ok, t()} | :untrusted
+  @spec trusted(Path.t(), Path.t()) :: {:ok, t()} | :untrusted | {:error, :emfile | :enfile}
   def trusted(manifest_path, log_path) do
     with {:ok, %__MODULE__{stored_bytes: stored} = manifest} <- read(manifest_path),
          {:ok, %{size: ^stored}} <- File.stat(log_path) do
       {:ok, manifest}
     else
+      {:error, reason} when reason in [:emfile, :enfile] -> {:error, reason}
       _missing_damaged_or_changed -> :untrusted
     end
   end

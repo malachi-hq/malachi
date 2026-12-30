@@ -152,6 +152,10 @@ defmodule Malachi.Test.FaultySegmentStore do
     do: intercept_read(handle, offset, fn -> ElixirStore.read_frames(handle, offset, to_offset, max_bytes) end)
 
   @impl true
+  def read_batches(handle, offset, max_records, limits),
+    do: intercept_read(handle, offset, fn -> ElixirStore.read_batches(handle, offset, max_records, limits) end)
+
+  @impl true
   def seal(handle), do: intercept(directory_of(handle), :seal, fn -> ElixirStore.seal(handle) end)
 
   @impl true

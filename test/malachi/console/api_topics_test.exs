@@ -130,11 +130,11 @@ defmodule Malachi.Console.ApiTopicsTest do
 
     in_json = fn -> Enum.find(shown.("application/json").json["topics"], &(&1["name"] == name))["domain_violations"] end
 
-    # every page: the node holds the topics of the tests before, and a topic past the first page is not one uncounted
+    # Over every page: the topics other tests left on this node can take the whole first one.
     listed = fn ->
-      topics = Enum.flat_map(walk("/api/v1/topics", token, 500), & &1["topics"])
-      assert %{"domain_violations" => violations} = Enum.find(topics, &(&1["name"] == name))
-      violations
+      topics = Enum.flat_map(walk("/api/v1/topics", token, 1_000), & &1["topics"])
+      assert %{} = topic = Enum.find(topics, &(&1["name"] == name))
+      topic["domain_violations"]
     end
 
     series = ~s(malachi_domain_violations{topic="#{name}"})

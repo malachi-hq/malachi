@@ -1,7 +1,7 @@
 defmodule Malachi.WireStreamFramesTest do
   @moduledoc """
-  The stream, consume, group and routing keys (24 to 34) against the golden frames both clients read
-  (`test/support/fixtures/wire/{route,stream,consume,group}_frames.json`; the Node side is
+  The stream, consume, group and routing keys (24 to 34, 39 and 40) against the golden frames both clients read
+  (`test/support/fixtures/wire/{route,stream,consume,consume_page,group}_frames.json`; the Node side is
   `scripts/lib/wire_streams.selftest.js`). A shipped frame is frozen, so a difference here is a wire
   break, not a fixture to regenerate.
   """
@@ -11,7 +11,7 @@ defmodule Malachi.WireStreamFramesTest do
   alias Malachi.Wire
   alias Malachi.Wire.Batch
 
-  @fixtures ~w(route_frames.json stream_frames.json consume_frames.json group_frames.json)
+  @fixtures ~w(route_frames.json stream_frames.json consume_frames.json consume_page_frames.json group_frames.json)
   for fixture <- @fixtures, do: @external_resource(Path.join("test/support/fixtures/wire", fixture))
 
   @cases Enum.flat_map(@fixtures, fn fixture ->
@@ -43,20 +43,20 @@ defmodule Malachi.WireStreamFramesTest do
     end
   end
 
-  test "the api keys are the next free numbers after the console role keys" do
+  test "the api keys are the numbers the clients were compiled with, 29 and 31 being retired" do
     assert [
              Wire.cluster_state_key(),
              Wire.topic_routes_key(),
              Wire.open_stream_key(),
              Wire.append_key(),
              Wire.close_stream_key(),
-             Wire.open_consume_key(),
              Wire.consume_ack_key(),
-             Wire.fetch_range_key(),
              Wire.join_group_key(),
              Wire.group_heartbeat_key(),
-             Wire.commit_offsets_key()
-           ] == Enum.to_list(24..34)
+             Wire.commit_offsets_key(),
+             Wire.open_consume_key(),
+             Wire.fetch_range_key()
+           ] == Enum.to_list(24..28) ++ [30, 32, 33, 34, 39, 40]
   end
 
   # The connection decodes inside a `try` and answers any raise as malformed_request
@@ -87,6 +87,30 @@ defmodule Malachi.WireStreamFramesTest do
       assert_malformed(fn -> Wire.decode_append_req(append <> <<0>>) end)
     end
 
+    test "a page of an unknown layout, cut short, or followed by more bytes" do
+      page = %{
+        next: Malachi.Position.encode({"t", 0}, {0, 1}),
+        ack: {0, 1},
+        skip: 0,
+        backlog: 0,
+        expired: 0,
+        expired_exact: true,
+        source: 0,
+        layout: :stored,
+        batches: []
+      }
+
+      empty = IO.iodata_to_binary(Wire.encode_page(page))
+      head = binary_part(empty, 0, byte_size(empty) - 3)
+      assert_malformed(fn -> Wire.decode_page(<<head::binary, 2::8, 0::16>>) end)
+
+      batch = Batch.encode([{Malachi.Log.Record.new("v"), false}], :none)
+      whole = IO.iodata_to_binary(Wire.encode_page(%{page | batches: [{7, batch}]}))
+      assert %{batches: [{7, ^batch}]} = Wire.decode_page(whole)
+      assert_malformed(fn -> Wire.decode_page(binary_part(whole, 0, byte_size(whole) - 1)) end)
+      assert_malformed(fn -> Wire.decode_page(whole <> <<0>>) end)
+    end
+
     test "an unknown push kind, start kind, codec, broker status or range state" do
       assert_malformed(fn -> Wire.decode_push(<<3::8, 1::32>>) end)
       assert_malformed(fn -> Batch.codec_of(9) end)
@@ -115,6 +139,23 @@ defmodule Malachi.WireStreamFramesTest do
       bytes = Wire.encode_cluster_state_resp(state)
       bad_status = binary_part(bytes, 0, byte_size(bytes) - 3) <> <<7::8, 0::16>>
       assert_malformed(fn -> Wire.decode_cluster_state_resp(bad_status) end)
+    end
+  end
+
+  test "a page is counted and read alike in either layout" do
+    for %{"codec" => "page", "hex" => hex, "name" => name} <- @cases do
+      page = hex |> Base.decode16!(case: :lower) |> Wire.decode_page()
+      assert {:ok, entries} = Wire.page_entries(page, 1_000)
+      assert length(entries) == Wire.page_count(page)
+      positions = Enum.map(entries, &elem(&1, 0))
+
+      case name do
+        "two batches as they are stored" <> _ -> assert positions == [{1, 6}, {1, 9}]
+        "one batch the server built" <> _ -> assert positions == [{0, 5}, {1, 0}]
+        "a page without records" -> assert positions == []
+      end
+
+      if entries != [], do: assert(Wire.page_entries(page, 1) == {:error, :batch_too_large})
     end
   end
 

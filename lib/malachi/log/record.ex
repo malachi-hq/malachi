@@ -111,6 +111,10 @@ defmodule Malachi.Log.Record do
     @frame_header_size + @fixed_payload_size + key_size + byte_size(record.value) + headers_size
   end
 
+  @doc "What `records` occupy on disk together, in bytes (`encoded_size/1`)."
+  @spec encoded_size_all([t()]) :: non_neg_integer()
+  def encoded_size_all(records), do: Enum.reduce(records, 0, fn record, acc -> acc + encoded_size(record) end)
+
   @doc """
   Decodes a single frame from the front of `binary`.
 
@@ -190,6 +194,24 @@ defmodule Malachi.Log.Record do
       incomplete_or_error ->
         incomplete_or_error
     end
+  end
+
+  @doc "What `Malachi.Log.Frames.peek_one/2` answers of a record frame: read off its header, the CRC not checked."
+  @spec peek_one(binary()) ::
+          {:ok, %{base_offset: non_neg_integer(), count: 1}, pos_integer(), binary()}
+          | :incomplete
+          | :blank
+          | {:error, atom()}
+  def peek_one(<<@magic::16, length::32, _crc::32, payload::binary-size(length), rest::binary>>)
+      when length >= @fixed_payload_size do
+    <<offset::64, _fields::binary>> = payload
+    {:ok, %{base_offset: offset, count: 1}, @frame_header_size + length, rest}
+  end
+
+  # Not a whole frame: what it is instead is told as for any other scan.
+  def peek_one(binary) do
+    with {:ok, summary, size, rest} <- summarize_one(binary, :skip),
+         do: {:ok, Map.take(summary, [:base_offset, :count]), size, rest}
   end
 
   defp scan_expiry(:read, payload), do: payload_expiry(payload)
@@ -310,6 +332,36 @@ defmodule Malachi.Log.Record do
         {Enum.reverse(decoded), position}
     end
   end
+
+  @doc """
+  The records of the valid frames at the front of `binary` from `offset` on, at most `max_records`. Stops where
+  `decode_all/1` does. For a consumer's connection, which decodes on a small heap: nothing but the records is built,
+  since what a decoder throws away there is collected several times a page.
+  """
+  @spec decode_from(binary(), non_neg_integer(), non_neg_integer()) :: [t()]
+  def decode_from(_binary, _offset, 0), do: []
+
+  def decode_from(
+        <<@magic::16, length::32, crc::32, payload::binary-size(length), rest::binary>>,
+        offset,
+        max_records
+      )
+      when length >= @fixed_payload_size do
+    <<record_offset::64, _fields::binary>> = payload
+
+    cond do
+      :erlang.crc32(payload) != crc -> []
+      record_offset < offset -> decode_from(rest, offset, max_records)
+      true -> decoded_from(decode_payload(payload), rest, offset, max_records)
+    end
+  end
+
+  def decode_from(_no_whole_frame, _offset, _max_records), do: []
+
+  defp decoded_from({:ok, record}, rest, offset, max_records),
+    do: [record | decode_from(rest, offset, max_records - 1)]
+
+  defp decoded_from(:error, _rest, _offset, _max_records), do: []
 
   # --- private encoding helpers ---
 

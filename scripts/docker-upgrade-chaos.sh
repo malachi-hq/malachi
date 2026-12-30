@@ -122,7 +122,8 @@ same_code_as() {
 
 # Whether release $1 serves the stream keys, which the checker speaks and nothing else: the last of them it
 # reads with, fetch_range, answered by its wire protocol (an older tree may name the keys, or gate them
-# behind their flag, and answer none).
+# behind their flag, and answer none). Its number changed in 0.30.0; the checker asks a node of an older release
+# on the number that one knows.
 serves_stream_keys() { git show "$1:lib/malachi/tcp_protocol.ex" 2>/dev/null | grep -q 'api_key == Wire.fetch_range_key()'; }
 
 resolve_old_ref() {

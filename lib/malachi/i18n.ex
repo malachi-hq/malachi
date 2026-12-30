@@ -881,6 +881,18 @@ defmodule Malachi.I18n do
       "pt_BR" => "⚠️ scrub pulou a passada: o plano de controle não respondeu (%{reason}); a próxima tenta de novo",
       "en_US" => "⚠️ the scrub skipped the pass: the control plane did not answer (%{reason}); the next one tries again"
     },
+    sealed_read_failed: %{
+      "pt_BR" =>
+        "a leitura direta do segmento selado %{segment_id} para um consumidor falhou (%{reason}); ele segue pelo servidor de replicação",
+      "en_US" =>
+        "the direct read of sealed segment %{segment_id} for a consumer failed (%{reason}); it goes on through the replication server"
+    },
+    scrub_copy_not_sealed: %{
+      "pt_BR" =>
+        "scrub não conseguiu selar em disco a cópia íntegra de %{segment_id} (%{reason}); ela segue servida pelo servidor de replicação",
+      "en_US" =>
+        "the scrub could not seal the intact copy of %{segment_id} on disk (%{reason}); the replication server goes on serving it"
+    },
     scrub_segment_damaged: %{
       "pt_BR" => "scrub encontrou %{segment_id} danificado (%{reason} no byte %{position})%{outcome}",
       "en_US" => "scrub found %{segment_id} damaged (%{reason} at byte %{position})%{outcome}"
@@ -1732,13 +1744,13 @@ defmodule Malachi.I18n do
     },
     lost_consumer_skipped: %{
       "pt_BR" =>
-        "🩹 O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets declarados perdidos " <>
-          "quando o segmento foi selado com a cauda danificada (range %{range}, range de origem " <>
+        "🩹 O grupo %{group} no tópico %{topic} foi movido além de %{offsets} offsets perdidos para " <>
+          "dados danificados, declarados ao selar o segmento ou ilegíveis em toda cópia que respondeu (range %{range}, range de origem " <>
           "%{source_range}, origem %{origin}, extensão %{span}); %{held} outros pulos deste leitor foram " <>
           "contados sem linha desde a última",
       "en_US" =>
-        "🩹 Group %{group} on topic %{topic} was moved past %{offsets} offsets declared lost when their " <>
-          "segment was sealed with a damaged tail (range %{range}, source range %{source_range}, origin " <>
+        "🩹 Group %{group} on topic %{topic} was moved past %{offsets} offsets lost to damaged data, " <>
+          "declared when their segment was sealed or unreadable in every copy that answered (range %{range}, source range %{source_range}, origin " <>
           "%{origin}, span %{span}); %{held} more skips of this reader were counted without a line since the " <>
           "last one"
     }

@@ -1,6 +1,6 @@
 defmodule Malachi.Test.WireStreamJson do
   @moduledoc """
-  The golden frames of the stream, consume, group and routing keys (`Malachi.Wire`, keys 24 to 34): how a
+  The golden frames of the stream, consume, group and routing keys (`Malachi.Wire`, keys 24 to 34, 39 and 40): how a
   value is written in their JSON fixtures (`test/support/fixtures/wire/{route,stream,consume,group}_frames.json`)
   and back, and the cases they were first written from.
 
@@ -175,7 +175,9 @@ defmodule Malachi.Test.WireStreamJson do
       backlog: v["backlog"],
       expired: v["expired"],
       expired_exact: v["expired_exact"],
-      batch: batch(v["batch"])
+      source: v["source"],
+      layout: String.to_existing_atom(v["layout"]),
+      batches: Enum.map(v["batches"], &{&1["base_offset"], batch(&1)})
     }
   end
 
@@ -208,9 +210,14 @@ defmodule Malachi.Test.WireStreamJson do
       "backlog" => page.backlog,
       "expired" => page.expired,
       "expired_exact" => page.expired_exact,
-      "batch" => batch_json(page.batch, :positioned)
+      "source" => page.source,
+      "layout" => Atom.to_string(page.layout),
+      "batches" => Enum.map(page.batches, &page_batch_json(page.layout, &1))
     }
   end
+
+  defp page_batch_json(:positioned, {nil, batch}), do: batch_json(batch, :positioned)
+  defp page_batch_json(:stored, {base, batch}), do: batch |> batch_json(:plain) |> Map.put("base_offset", base)
 
   defp pos([source, offset]), do: {source, offset}
 

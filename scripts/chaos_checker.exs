@@ -1059,6 +1059,9 @@ defmodule ChaosChecker do
   @final_acks_ms 5_000
   # Records a page carries at most.
   @page_records 500
+  # The fetch_range key of releases before 0.30.0, which the upgrade drill reads while it rolls from one. A node that
+  # does not know this tree's key is asked on this one. To be removed once no release the drill rolls from needs it.
+  @older_fetch_range_key 31
   # Refusals that are routing, not reading: the reader reads the routes again and asks again.
   @routing_errors ["connect_failed", "metadata_unavailable"]
 
@@ -1856,10 +1859,23 @@ defmodule ChaosChecker do
   """
   @spec read_topic(Router.t(), String.t(), integer()) :: {MapSet.t(), Router.t(), map()}
   def read_topic(router, topic, deadline) do
-    reader = Fetcher.new(router, @conn_opts, at_tail: :wait, max: @page_records)
+    older = {@older_fetch_range_key, &page_of_older_release/1}
+    reader = Fetcher.new(router, @conn_opts, at_tail: :wait, max: @page_records, older: older)
     {values, reader, scan} = drain(read_page(topic), reader, deadline: deadline)
     Fetcher.close(reader)
     {values, reader.router, scan}
+  end
+
+  @doc """
+  The payload of a page as releases before 0.30.0 answer a `fetch_range`, as the page this tree's client reads: the same
+  fields, then a single batch whose records carry their positions, which is a page of that one batch now.
+  """
+  @spec page_of_older_release(binary()) :: binary()
+  def page_of_older_release(<<len::8, _rest::binary>> = page) do
+    # the token and its length, then ack, skip, backlog, expired and expired_exact
+    size = 1 + len + 10 + 4 + 8 + 8 + 1
+    <<fields::binary-size(size), batch::binary>> = page
+    <<fields::binary, 0::16, 1::8, 1::16, batch::binary>>
   end
 
   # A page over the wire. Routing answers are no page and no failure: the routes moved (a failover sealed

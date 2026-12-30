@@ -1,5 +1,5 @@
 {
-  "about": "Golden frames for the consume keys 29 to 31 (#275), read by test/malachi/wire_stream_frames_test.exs and by scripts/lib/wire_streams.selftest.js. Bytes are frozen once shipped: never edit a hex string, add a case.",
+  "about": "Golden frames for the requests of the consume keys 30, 39 and 40, and what opens a stream, read by test/malachi/wire_stream_frames_test.exs and by scripts/lib/wire_streams.selftest.js. Bytes are frozen once shipped: never edit a hex string, add a case.",
   "cases": [
     {
       "codec": "open_consume_req",
@@ -127,75 +127,6 @@
         },
         "topic": "orders",
         "wait_ms": 500
-      }
-    },
-    {
-      "codec": "page",
-      "hex": "1301e52ffdee00000002000100000000000000010001000000000000000100000002000000000000000000000000000000030000000000020000004a0000004a000000000000000000050001000000026b32000000036f6c640000019b76daa80000000000000100000000000000000001000000026b32000000036e65770000019b76daa80000000000",
-      "name": "an ancestor's records then the range's own, past expired data",
-      "value": {
-        "ack": [
-          1,
-          1
-        ],
-        "backlog": 0,
-        "batch": {
-          "codec": "none",
-          "layout": "positioned",
-          "records": [
-            {
-              "position": [
-                0,
-                5
-              ],
-              "record": {
-                "headers": [],
-                "key": "k2",
-                "timestamp": 1767225600000,
-                "value": "old"
-              },
-              "tombstone": false
-            },
-            {
-              "position": [
-                1,
-                0
-              ],
-              "record": {
-                "headers": [],
-                "key": "k2",
-                "timestamp": 1767225600000,
-                "value": "new"
-              },
-              "tombstone": false
-            }
-          ]
-        },
-        "expired": 3,
-        "expired_exact": false,
-        "next": "01e52ffdee0000000200010000000000000001",
-        "skip": 2
-      }
-    },
-    {
-      "codec": "page",
-      "hex": "1301e52ffdee00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000",
-      "name": "an empty page",
-      "value": {
-        "ack": [
-          0,
-          0
-        ],
-        "backlog": 0,
-        "batch": {
-          "codec": "none",
-          "layout": "positioned",
-          "records": []
-        },
-        "expired": 0,
-        "expired_exact": true,
-        "next": "01e52ffdee0000000000000000000000000000",
-        "skip": 0
       }
     },
     {

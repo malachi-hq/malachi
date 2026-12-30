@@ -194,7 +194,9 @@ defmodule Malachi.Test.StreamCluster do
 
   @doc """
   Kills the replication server leading `segment` of the cluster `start/1` returned, takes it out of what every node
-  counts as live, and runs one heal pass on a survivor: `{failed_node, healer}`.
+  counts as live, and runs a heal pass on a survivor: `{failed_node, healer}`. The survivor goes on healing every
+  second, as a node of the application does every five: a broker counts the failed node as live until its next refresh,
+  and a segment it places there meanwhile is one only a later pass can close.
   """
   @spec fail_primary(%{nodes: [node()], refs: [{atom(), node()}]}, Malachi.Metadata.segment_meta()) :: {node(), node()}
   def fail_primary(%{nodes: nodes, refs: refs}, segment) do
@@ -211,7 +213,7 @@ defmodule Malachi.Test.StreamCluster do
       metadata_source: &__MODULE__.metadata/0,
       apply_command: &__MODULE__.apply_heal/1,
       replication_factor: 2,
-      interval: 60_000,
+      interval: 1_000,
       probe_timeout: 2_000
     ]
 

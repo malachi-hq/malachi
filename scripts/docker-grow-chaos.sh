@@ -131,15 +131,15 @@ await_three_copies() {
   return 1
 }
 
-# Whether the log of node $1 has $2. The log is read whole first: piped, grep -q leaves at the first match, the command
-# still writing dies of it, and under pipefail what was found counts as missing.
-logged() { grep -qF "$2" <<<"$(docker logs "malachi-cluster-$1" 2>&1)"; }
+# The lines of node $1's log that hold $2, none being a failure. It reads the log to its end: grep -q leaves at the
+# first match, which kills docker logs mid-write, and pipefail then answers that the line is not there.
+logged() { docker logs "malachi-cluster-$1" 2>&1 | grep -F -- "$2"; }
 
 # Fails when any node's log says it refused to start: a refusal during growth is the bug this drill exists to catch.
 check_no_refusal() {
   for n in 1 2 3; do
-    if logged "$n" "REFUSING TO START"; then
-      fail "malachi$n refused to start during $1: $(docker logs "malachi-cluster-$n" 2>&1 | grep "REFUSING TO START" | tail -1)"
+    if refusals=$(logged "$n" "REFUSING TO START"); then
+      fail "malachi$n refused to start during $1: $(tail -1 <<<"$refusals")"
     fi
   done
 }
@@ -244,7 +244,7 @@ event "p5: malachi1 recreated alone"
 export GROW_NODES_1=malachi@malachi1 GROW_RESTART_1=no
 $COMPOSE up -d --force-recreate --no-deps malachi1 >/dev/null 2>&1 || fail "compose could not recreate malachi1 alone"
 status=$(timeout 120 docker wait malachi-cluster-1) || status=timeout
-if [ "$status" = 78 ] && logged 1 "Shrinking a cluster to one node in place is not supported"; then
+if [ "$status" = 78 ] && logged 1 "Shrinking a cluster to one node in place is not supported" >/dev/null; then
   echo "malachi1 configured alone refused to start (exit 78)"
 else
   fail "malachi1 configured alone was not refused as a shrink (status $status)"

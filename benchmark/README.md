@@ -604,6 +604,19 @@ Only a Linux run counts; in CI it is the `heal_pass` choice of the benchmark wor
 AB_REPS=7 benchmark/heal_pass_ab.sh /path/to/baseline-checkout . /tmp/heal-pass-ab
 ```
 
+### `serve_batches_ab.sh` / `serve_batches_ab.exs`
+
+A paired A/B of what serving consumers costs a broker, the branch tree against a baseline tree, each with its own server
+and its own client in processes and CPUs apart, with an A-A control and arms interleaved by run. One and five consumers
+read sealed history, or the live edge, in both segment formats, while a producer writes at a fixed rate. It reports the
+time and the broker's CPU per 1,000 records, the p99 of produce and of delivery, the bytes sent and the broker's peak
+memory; the cases, the measures and what they cannot say are at the top of the `.exs`. Needs four CPUs. Only a Linux run
+counts; in CI it is the `serve_batches` choice of the benchmark workflow's `record_scan_ab` input, a runner per case.
+
+```bash
+AB_REPS=15 AB_CASES=hist_batch_c5 benchmark/serve_batches_ab.sh /path/to/baseline-checkout . /tmp/serve-batches-ab
+```
+
 ### `ttl_ab.sh` / `ttl_ab.exs`
 
 A paired A/B of what per-message TTL costs, the branch tree against a baseline from before it, with an A-A control

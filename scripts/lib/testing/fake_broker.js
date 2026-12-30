@@ -414,7 +414,7 @@ function readStart(r) {
 // first `skip` records ones the reader already had.
 function page(topic, range, values, offset, max, { skip = 0, next } = {}) {
   const taken = values.slice(offset, offset + max);
-  const entries = taken.map((value, i) => ({ position: [0, offset + i], tombstone: false, record: { key: null, value, timestamp: 1 } }));
+  const entries = taken.map((value) => ({ tombstone: false, record: { key: null, value, timestamp: 1 } }));
   const end = next || [0, offset + taken.length];
   return Buffer.concat([
     putToken(mint(topic, range, end)),
@@ -424,7 +424,9 @@ function page(topic, range, values, offset, max, { skip = 0, next } = {}) {
     u64(values.length - offset - taken.length),
     u64(0),
     u8(0),
-    wire.encodeBatch(entries, 'none', 'positioned'),
+    u16(0), // the source
+    u8(0), // batches as they are stored
+    ...(taken.length === 0 ? [u16(0)] : [u16(1), u64(offset), wire.encodeBatch(entries, 'none')]),
   ]);
 }
 

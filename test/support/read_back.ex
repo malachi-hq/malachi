@@ -25,7 +25,7 @@ defmodule Malachi.Test.ReadBack do
   alias Malachi.ConsumeStreams
   alias Malachi.Log.Record
   alias Malachi.Metadata
-  alias Malachi.Wire.Batch
+  alias Malachi.Test.Pages
 
   @page 1_000
   @max_bytes 64 * 1_048_576
@@ -85,10 +85,9 @@ defmodule Malachi.Test.ReadBack do
   defp read_range(server, range_id, start, acc, hops) do
     with {:ok, position, view, reporter} <- BrokerServer.fetch_range(server, range_id, start, 0),
          {:ok, page, _count} <- read_page(server, [view, range_id, position, @page, @max_bytes, reporter]) do
-      {:ok, entries} = Batch.decode(page.batch, max_inflated_bytes: @max_bytes, layout: :positioned)
-      mine = for {_position, record, _tombstone} <- Enum.drop(entries, page.skip), do: record
+      mine = for {_position, record} <- Pages.records(page), do: record
 
-      if entries == [] or page.next == position,
+      if mine == [] or page.next == position,
         do: {:ok, acc ++ mine},
         else: read_range(server, range_id, {:position, page.next}, acc ++ mine, hops)
     else

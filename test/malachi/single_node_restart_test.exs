@@ -21,8 +21,8 @@ defmodule Malachi.SingleNodeRestartTest do
   alias Malachi.LogApi
   alias Malachi.Retention.OrphanSweeper
   alias Malachi.Storage.Layout
+  alias Malachi.Test.Pages
   alias Malachi.Test.ReadBack
-  alias Malachi.Wire.Batch
 
   @broker Malachi.LogBroker
 
@@ -98,8 +98,7 @@ defmodule Malachi.SingleNodeRestartTest do
   defp first_page(root, max) do
     {:ok, position, view, reporter} = BrokerServer.fetch_range(@broker, root, :earliest, 0)
     {:ok, page, _count} = ConsumeStreams.read_page(view, root, position, max, 1_048_576, reporter)
-    {:ok, entries} = Batch.decode(page.batch, max_inflated_bytes: 1_048_576, layout: :positioned)
-    {entries, page.next}
+    {Pages.records(page), page.next}
   end
 
   # The checkpoints of `group` on `topic` in the broker's metadata.

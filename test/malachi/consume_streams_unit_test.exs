@@ -11,8 +11,8 @@ defmodule Malachi.ConsumeStreamsUnitTest do
   alias Malachi.ConsumeStreams
   alias Malachi.Log.Record
   alias Malachi.Position
+  alias Malachi.Test.Pages
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @moduletag :tmp_dir
 
@@ -44,6 +44,7 @@ defmodule Malachi.ConsumeStreamsUnitTest do
       window: Keyword.get(opts, :window, 100),
       max: Keyword.get(opts, :max, 100),
       max_bytes: Keyword.get(opts, :max_bytes, 1_048_576),
+      accept: Keyword.get(opts, :accept, [:none]),
       allowed: Keyword.get(opts, :allowed, fn -> :ok end)
     }
 
@@ -69,10 +70,7 @@ defmodule Malachi.ConsumeStreamsUnitTest do
     Wire.decode_push(payload)
   end
 
-  defp values(%{batch: batch}) do
-    {:ok, entries} = Batch.decode(batch, max_inflated_bytes: 1_048_576, layout: :positioned)
-    Enum.map(entries, fn {position, record, false} -> {position, record.value} end)
-  end
+  defp values(page), do: Pages.values(page)
 
   test "an ack inside a page frees none of it; one at its end frees all of it", ctx do
     produce(ctx.server, ["a", "b", "c", "d"])
@@ -201,6 +199,7 @@ defmodule Malachi.ConsumeStreamsUnitTest do
       window: 2,
       max: 2,
       max_bytes: 1_048_576,
+      accept: [:none],
       allowed: fn -> :ok end
     }
 

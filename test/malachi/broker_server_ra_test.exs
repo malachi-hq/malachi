@@ -2268,10 +2268,11 @@ defmodule Malachi.BrokerServerRaTest do
   # call runs the same pass on the loop and answers when its result has been applied.
   defp reconcile!(server), do: BrokerServer.reconcile_now(server)
 
+  # Every record of the range's history, three at a time, until a page neither brings a record nor moves on.
   defp drain_history(server, range_id, cursor \\ :start, accumulated \\ []) do
-    case BrokerServer.stream_history(server, range_id, cursor, 3) do
-      {:ok, records, :done} -> [records | accumulated] |> Enum.reverse() |> List.flatten()
-      {:ok, records, next} -> drain_history(server, range_id, next, [records | accumulated])
+    case BrokerServer.read_consume(server, range_id, cursor, 3) do
+      {:ok, [], next, _skips} when next == cursor -> accumulated |> Enum.reverse() |> List.flatten()
+      {:ok, records, next, _skips} -> drain_history(server, range_id, next, [records | accumulated])
     end
   end
 

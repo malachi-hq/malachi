@@ -19,6 +19,10 @@ defmodule Malachi.Console.ApiContractTest do
   alias Malachi.Test.ApiContract
   alias Malachi.Test.SamplerHelper
 
+  # The group the reads are asked about joins the node's own coordinator, which refuses with `:not_owner` under a
+  # router topology a sharded broker of another test left behind.
+  setup {Malachi.Test.RouterTopology, :clear}
+
   defp schemas, do: ApiContract.document()["components"]["schemas"]
 
   describe "the document" do

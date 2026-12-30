@@ -1,7 +1,9 @@
 defmodule Malachi.Metrics.PrometheusTest do
   use ExUnit.Case, async: true
 
+  alias Malachi.Broker.ServePath
   alias Malachi.Histogram
+  alias Malachi.Metrics.ConsumeCounters
   alias Malachi.Metrics.Prometheus
   alias Malachi.Test.MetricsFixtures
 
@@ -513,6 +515,28 @@ defmodule Malachi.Metrics.PrometheusTest do
       assert out =~ ~s(malachi_ttl_segments_reclaimed_total{topic="orders"} 6\n)
       assert out =~ ~s(malachi_ttl_bytes_reclaimed_total{topic="orders"} 600\n)
       assert out =~ ~s(malachi_ttl_offsets_filtered_total{topic="orders"} 60\n)
+    end
+
+    test "how consumers were served is a counter per path of the sealed reads, and per reason of the pages" do
+      # every counter there is, so one added without its series fails here
+      counts =
+        Map.merge(Map.new(ConsumeCounters.snapshot(), fn {counter, _count} -> {counter, 0} end), %{
+          {:sealed_read, :local} => 7,
+          {:page, :stored} => 5,
+          {:inflated, :ttl} => 2
+        })
+
+      system = MetricsFixtures.system()
+      groups = %{records: [], unmeasured: 0}
+      out = system |> Prometheus.export([], flush(), retention(), [], groups, nil, counts) |> IO.iodata_to_binary()
+      assert out =~ ~s(malachi_consume_sealed_reads_total{path="local"} 7\n)
+      assert out =~ ~s(malachi_consume_sealed_reads_total{path="server"} 0\n)
+      assert out =~ ~s(malachi_consume_pages_total{mode="stored",reason="none"} 5\n)
+
+      for reason <- ServePath.reasons() do
+        pages = if reason == :ttl, do: 2, else: 0
+        assert out =~ ~s(malachi_consume_pages_total{mode="inflated",reason="#{reason}"} #{pages}\n)
+      end
     end
 
     test "what a legal hold kept is a gauge per held topic" do

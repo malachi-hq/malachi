@@ -4,7 +4,7 @@ defmodule Malachi.Loadtest do
   across all schedulers (unlike a single-threaded event loop). It drives produce/fetch/mixed/stream load
   and control-plane (user/acl) load against a running Malachi server, measuring throughput and latency.
 
-  The data path is the stream keys alone (`Malachi.Wire` keys 24 to 34): a producing connection is a
+  The data path is the stream keys alone (`Malachi.Wire` keys 24 to 34, 39 and 40): a producing connection is a
   routing client (`Malachi.Loadtest.Producer`), a `stream` connection a consumer
   (`Malachi.Loadtest.Consumer`) and a `fetch` connection a fetcher (`Malachi.Loadtest.Fetcher`). The
   setup reads the cluster state first, on the setup connection, and fails with a `SetupError` when the

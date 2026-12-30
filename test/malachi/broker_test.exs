@@ -861,41 +861,13 @@ defmodule Malachi.BrokerTest do
 
   describe "cross-epoch history" do
     test "a hole is stepped over once, not re-delivered on every page", %{store: store} do
-      # The symmetry `consume_page/8` got and `read_history_page/6` did not. Since `read/5` steps over a
-      # hole, a read can start ABOVE the offset asked for, and a cursor advanced by "where I asked plus
-      # how many came back" lands back inside the hole, so the same page is served again and again. The
-      # consume path was fixed for this; the history path kept the old arithmetic and duplicated.
+      # A read steps over a hole, so it can start ABOVE the offset asked for, and a cursor advanced by
+      # "where I asked plus how many came back" lands back inside the hole, so the same page is served
+      # again and again.
       {broker, root_id} = range_with_hole(store)
 
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
+      {values, _cursor} = consume(broker, store, root_id, :start)
       assert Enum.map(values, & &1.value) == ["v0", "v2", "v3"]
-    end
-
-    test "an empty page ends the source instead of asking the same question forever", %{store: store} do
-      # A read that answers `{:ok, []}` used to match the records clause, which returned the cursor
-      # unchanged, so `read_history/3` looped on it with no way out: a hang rather than a wrong answer.
-      # `Malachi.Storage.ElixirStore.read/3` makes no non-empty guarantee and `read_fun` is caller
-      # supplied, so this is improbable rather than impossible, and a hang is the worst shape to debug.
-      {broker, root_id} = range_with_hole(store)
-      empty = fn _ref, _segment, _offset, _max -> {:ok, []} end
-
-      assert Broker.stream_history(broker, root_id, :start, 100, empty) == {:ok, [], :done}
-      assert Broker.read_history(broker, root_id, empty) == {:ok, []}
-    end
-
-    test "with a store that assigns no offsets, a history page past a hole moves on from where it began",
-         %{store: store} do
-      # The read asked for offset 1, inside the hole, and began at 2; counting the cursor from the request
-      # put it back at 2, and the next history page returned v2 a second time.
-      {broker, root_id} = range_with_hole(store)
-
-      unassigned = fn ref, segment, offset, max ->
-        with {:ok, records} <- FakeSegmentStore.read(store, ref, segment, offset, max),
-             do: {:ok, Enum.map(records, &%{&1 | offset: nil})}
-      end
-
-      assert {:ok, [%{value: "v2"}], cursor} = Broker.stream_history(broker, root_id, {0, 1}, 1, unassigned)
-      assert {:ok, [%{value: "v3"}], _cursor} = Broker.stream_history(broker, root_id, cursor, 1, unassigned)
     end
 
     test "a read error is surfaced, never taken for the end of a source", %{store: store} do
@@ -904,7 +876,7 @@ defmodule Malachi.BrokerTest do
       {broker, root_id} = range_with_hole(store)
       failing = fn _ref, _segment, _offset, _max -> {:error, :unreachable} end
 
-      assert Broker.stream_history(broker, root_id, :start, 100, failing) == {:error, :unreachable}
+      assert Broker.read_consume(broker, root_id, :start, 100, failing) == {:error, :unreachable}
     end
 
     test "a child's history is the parent's slice then the child's own records", %{store: store} do
@@ -918,8 +890,8 @@ defmodule Malachi.BrokerTest do
       child_records = for index <- 20..39, do: record("v#{index}", "k#{index}")
       {broker, {:ok, _placements}} = produce(broker, store, "events", child_records)
 
-      {:ok, left_history} = Broker.read_history(broker, left_id, read_fun(store))
-      {:ok, right_history} = Broker.read_history(broker, right_id, read_fun(store))
+      {left_history, _cursor} = consume(broker, store, left_id, :start)
+      {right_history, _cursor} = consume(broker, store, right_id, :start)
 
       # together the children histories reconstruct every record exactly once
       all_values = Enum.map(left_history ++ right_history, & &1.value)
@@ -933,11 +905,6 @@ defmodule Malachi.BrokerTest do
         {_parents, rest} = Enum.split_while(origins, &(&1 == :parent))
         assert Enum.all?(rest, &(&1 == :child)), "a child-epoch record appeared before a parent one"
       end
-    end
-
-    test "read_history of an unknown range fails", %{store: store} do
-      {broker, _root_id} = broker_with_topic()
-      assert Broker.read_history(broker, {"events", 999}, read_fun(store)) == {:error, :no_such_range}
     end
   end
 
@@ -1555,17 +1522,6 @@ defmodule Malachi.BrokerTest do
       assert {:ok, _records, {1, 0}, []} = Broker.read_consume(broker, left_id, :start, 100, read_fun(store))
     end
 
-    test "the history read keeps its shape and still steps over expired data", %{store: store} do
-      {broker, root_id} = one_record_segments(store, 3)
-      [s0 | _] = segments(broker, root_id)
-      broker = delete_segments(broker, [s0])
-
-      # One segment per page, and the first page starts at the earliest record still stored.
-      assert {:ok, [%{value: "v1"}], {0, 2}} = Broker.stream_history(broker, root_id, {0, 0}, 100, read_fun(store))
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
-      assert Enum.map(values, & &1.value) == ["v1", "v2"]
-    end
-
     property "every offset of a range is either delivered or reported as skipped, exactly once" do
       check all(
               count <- integer(2..10),
@@ -1684,14 +1640,6 @@ defmodule Malachi.BrokerTest do
 
       assert {:ok, [], {0, 3}, [%Skip{from: 1, offsets: 2, cause: :purged}]} =
                Broker.read_consume(broker, root_id, {0, 1}, 100, read_fun(store))
-    end
-
-    test "the history read is clamped too", %{store: store} do
-      {broker, root_id} = one_record_segments(store, 4)
-      broker = purge(broker, "events", %{root_id => 2})
-
-      assert {:ok, values} = Broker.read_history(broker, root_id, read_fun(store))
-      assert Enum.map(values, & &1.value) == ["v2", "v3"]
     end
 
     test "a child's read of a purged ancestor is clamped there, and the skip is an upper bound",
@@ -3556,6 +3504,39 @@ defmodule Malachi.BrokerTest do
       assert Broker.active_range_ids(Broker.replay_journal(reseeded, commands), "orders") != []
     end
 
+    test "a replayed commit leaves the positions of a read that carries it, the split after it included" do
+      {broker, root} = broker_with_topic("events")
+      {before, broker} = {broker.dsrsm, Broker.journal(broker)}
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root)
+
+      # The log keeps the position in the range that split until the group commits again.
+      assert Broker.committed_offsets(broker, "billing", "events") == %{root => {0, 7}}
+      fence = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_fence("billing", "events"))
+      replayed = reseed(broker, broker.dsrsm)
+      assert Broker.committed_offsets(replayed, "billing", "events") == %{root => {0, 7}}
+      assert Map.delete(fence.(replayed), :last_commit_at) == Map.delete(fence.(broker), :last_commit_at)
+
+      # and a read from before both takes both
+      assert Broker.committed_offsets(reseed(broker, before), "billing", "events") == %{root => {0, 7}}
+    end
+
+    test "a position committed again keeps the time of the later commit over a read from between the two" do
+      # A retention sweep judges the group's pin by this time: an earlier one could let go of unread segments.
+      active_at = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_active_at("billing", "events"))
+
+      for split? <- [false, true] do
+        {broker, root} = broker_with_topic("events")
+        {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+        broker = if split?, do: broker |> Broker.split_range(root) |> elem(0), else: broker
+        {between, broker} = {broker.dsrsm, Broker.journal(broker)}
+        Process.sleep(5)
+        {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+        assert active_at.(broker) > active_at.(%{broker | dsrsm: between})
+        assert active_at.(reseed(broker, between)) >= active_at.(broker)
+      end
+    end
+
     # The topic of that name as this broker knows it, which is what an operator would have been shown.
     defp delete_topic(broker, topic),
       do: Broker.delete_topic(broker, topic, broker.dsrsm |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq())
@@ -3707,6 +3688,23 @@ defmodule Malachi.BrokerTest do
       replayed = Broker.replay_journal(later, commands)
       assert Broker.committed_offsets(replayed, "billing", "events") == %{root_id => {0, 3}}
       assert fence.(replayed).generations == %{root_id => g8}
+
+      # a read that has the position from an earlier generation takes the later one
+      {again, :ok} = Broker.commit_offset(broker, "billing", "events", %{root_id => {0, 10}}, g8)
+      {commands, _drained} = Broker.take_journal(again)
+      assert fence.(broker).generations == %{root_id => g5}
+      assert fence.(Broker.replay_journal(broker, commands)).generations == %{root_id => g8}
+
+      # and so does each range of the commit, when the read has only some of them at the later generation
+      {broker, {:ok, left, right}} = Broker.split_range(broker, root_id)
+      both = %{left => {0, 10}, right => {0, 10}}
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", both, g5)
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{left => {0, 10}}, g8)
+      {_earlier, read} = Broker.take_journal(broker)
+      assert fence.(read).generations == %{left => g8, right => g5}
+      {again, :ok} = Broker.commit_offset(read, "billing", "events", both, g8)
+      {commands, _drained} = Broker.take_journal(again)
+      assert fence.(Broker.replay_journal(read, commands)).generations == %{left => g8, right => g8}
     end
 
     test "a group opened while a read was under way is still known after it, or a sweep would take what it holds" do

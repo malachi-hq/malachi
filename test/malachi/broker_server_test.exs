@@ -342,6 +342,17 @@ defmodule Malachi.BrokerServerTest do
   end
 
   describe "operations" do
+    test "segments_named/2 answers the segments asked for that exist, and no other", %{tmp_dir: directory} do
+      {server, root_id} = with_topic(directory)
+      {:ok, _other} = BrokerServer.create_topic(server, "other", 4)
+      for topic <- ["events", "other"], do: {:ok, _} = BrokerServer.produce(server, topic, [record("v", "k")])
+
+      [segment] = server |> BrokerServer.metadata() |> Metadata.segments_of_range(root_id)
+      asked = [segment.id, {root_id, 99}, {{"no_such_topic", 0}, 0}]
+      assert BrokerServer.segments_named(server, asked) == [segment]
+      assert BrokerServer.segments_named(server, []) == []
+    end
+
     test "split, produce and read through the server", %{tmp_dir: directory} do
       {server, root_id} = with_topic(directory)
       {:ok, left_id, right_id} = BrokerServer.split_range(server, root_id)
@@ -924,10 +935,11 @@ defmodule Malachi.BrokerServerTest do
     end
   end
 
+  # Every record of the range's history, three at a time, until a page neither brings a record nor moves on.
   defp drain_history(server, range_id, cursor \\ :start, accumulated \\ []) do
-    case BrokerServer.stream_history(server, range_id, cursor, 3) do
-      {:ok, records, :done} -> [records | accumulated] |> Enum.reverse() |> List.flatten()
-      {:ok, records, next_cursor} -> drain_history(server, range_id, next_cursor, [records | accumulated])
+    case BrokerServer.read_consume(server, range_id, cursor, 3) do
+      {:ok, [], next, _skips} when next == cursor -> accumulated |> Enum.reverse() |> List.flatten()
+      {:ok, records, next, _skips} -> drain_history(server, range_id, next, [records | accumulated])
     end
   end
 
