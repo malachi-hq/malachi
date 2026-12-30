@@ -1,6 +1,7 @@
 //! How a panel is drawn, and what a click on each part of it does.
 
 use malachi_client::text::SafeText;
+use malachi_tui_core::state::Glyphs;
 use malachi_tui_core::{Hits, Target, Theme};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -138,6 +139,21 @@ fn has_titles(table: &Table) -> bool {
 }
 
 impl Painter<'_> {
+    /// Ends the frame. A terminal said to have ASCII alone gets none of the punctuation this program adds, wherever it
+    /// was written; the names and the texts of others stay as they are.
+    pub(crate) fn finish(self) {
+        if self.theme.glyphs != Glyphs::Ascii {
+            return;
+        }
+        for cell in &mut self.buffer.content {
+            match cell.symbol() {
+                "…" => cell.set_symbol("~"),
+                "·" => cell.set_symbol("-"),
+                _ => continue,
+            };
+        }
+    }
+
     /// Writes `text` from a cell on, in at most `room` cells, and answers how many it took. What does not fit is cut,
     /// and the cut shows.
     pub(crate) fn put(&mut self, x: u16, y: u16, room: usize, text: &str, style: Style) -> u16 {

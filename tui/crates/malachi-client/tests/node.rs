@@ -1,8 +1,6 @@
 //! The client against a node that says what each test wants it to.
 #![allow(
     clippy::expect_used,
-    clippy::format_collect,
-    clippy::format_push_string,
     clippy::indexing_slicing,
     clippy::panic,
     clippy::unwrap_used,

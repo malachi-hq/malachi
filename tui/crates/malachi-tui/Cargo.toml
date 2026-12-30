@@ -23,5 +23,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+portable-pty.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+vt100.workspace = true

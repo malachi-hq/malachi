@@ -342,7 +342,9 @@ impl App for Signin {
 
     fn render(&mut self, frame: &mut Frame<'_>) {
         let (area, mut hits, theme) = (frame.area(), Hits::default(), self.theme);
-        self.draw(&mut plain(frame, &mut hits, &theme), area);
+        let mut painter = plain(frame, &mut hits, &theme);
+        self.draw(&mut painter, area);
+        painter.finish();
     }
 
     fn is_over(&self) -> bool {

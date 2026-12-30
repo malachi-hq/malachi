@@ -33,7 +33,7 @@ use crossterm::event::EventStream;
 use malachi_client::api::{GetMe, Me, Problem};
 use malachi_client::catalog::{Catalog, Locale};
 use malachi_client::failure::Failure;
-use malachi_client::http::{Node, Origin, Session};
+use malachi_client::http::{BadAddress, Node, Origin, Session};
 use malachi_client::login::{Callback, Login};
 use malachi_tui_core::run;
 use malachi_tui_core::terminal::{Clicks, Out, Screen};
@@ -85,9 +85,9 @@ fn main() -> ExitCode {
 }
 
 fn start(args: &Args) -> Result<(), Box<dyn Error>> {
-    let origin = Origin::new(&args.address, args.allow_plaintext)?;
+    let origin = origin_of(&args.address, args)?;
     let seen_at = match &args.login_url {
-        Some(address) => Origin::new(address, args.allow_plaintext)?,
+        Some(address) => origin_of(address, args)?,
         None => origin.clone(),
     };
     let agent = format!("malachi-tui/{}", version::version());
@@ -112,6 +112,13 @@ fn start(args: &Args) -> Result<(), Box<dyn Error>> {
     // whatever still runs is not worth waiting for
     runtime.shutdown_background();
     ended
+}
+
+fn origin_of(address: &str, args: &Args) -> Result<Origin, String> {
+    Origin::new(address, args.allow_plaintext).map_err(|error| match error {
+        BadAddress::Plaintext => format!("{error}: use https, or --allow-plaintext to accept that"),
+        _ => error.to_string(),
+    })
 }
 
 /// The language the system is in, as POSIX has it told.
@@ -234,8 +241,9 @@ impl Whole {
                 screen.set_colored(colored);
                 // a terminal that cannot be written to fails at the next frame
                 let _ = crossterm::execute!(window.backend_mut(), Clicks(clicks));
-                // what is on it was drawn with the other colours
-                let _ = window.clear();
+                // what is on it was drawn with the other colours. Terminal::clear asks where the cursor is, and until the
+                // terminal answers nothing is drawn and the keys are its own; this clears as well and asks nothing
+                let _ = window.size().and_then(|size| window.resize(size.into()));
             } else {
                 outside.perform(effect);
             }
@@ -307,6 +315,30 @@ mod own_tests {
         assert!(!has_browser(among(&[]), |_| false));
         assert!(!has_browser(among(&[("DISPLAY", ":0"), ("SSH_CONNECTION", "10.0.0.1 1 10.0.0.2 22")]), |_| false));
         assert!(!has_browser(among(&[("DISPLAY", ":0")]), |path| path == "/.dockerenv"));
+    }
+
+    #[tokio::test]
+    async fn the_code_the_browser_brings_is_told_once() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (messages, mut arrives) = mpsc::channel(4);
+        let login = std::sync::Arc::new(Login::new().unwrap());
+        let page = login.page(&Origin::new("http://localhost:4041", false).unwrap(), Some(1));
+        let (_, state) = page.split_once("state=").unwrap();
+        let state = state.split('&').next().unwrap().to_owned();
+        let listening = tokio::spawn(listen(login, messages, "You can close this page."));
+        let Some(signin::Message::Listening(Some(port))) = arrives.recv().await else { panic!("no port") };
+        let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request =
+            format!("GET /callback?code=Zm9vYmFyYmF6cXV4&state={state} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\r\n");
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.contains("You can close this page."), "{answer}");
+        let Some(signin::Message::Code(code)) = arrives.recv().await else { panic!("no code") };
+        assert_eq!(code.as_str(), "Zm9vYmFyYmF6cXV4");
+        listening.await.unwrap();
+        assert!(arrives.recv().await.is_none());
     }
 
     #[test]

@@ -36,9 +36,7 @@ pub(crate) fn draw(console: &mut Console, frame: &mut Frame<'_>) {
     let theme = console.theme;
     let mut hits = std::mem::take(&mut console.hits);
     hits.clear();
-    let marks = Marks::of(console.prefs.glyphs);
-    let mut painter = Painter { buffer: frame.buffer_mut(), hits: &mut hits, theme: &theme, marks };
-    painter.buffer.set_style(area, theme.base());
+    let mut painter = plain(frame, &mut hits, &theme);
     if area.width < LEAST.0 || area.height < LEAST.1 {
         let values: [(&str, &dyn std::fmt::Display); 2] = [("columns", &LEAST.0), ("rows", &LEAST.1)];
         too_small(&mut painter, area, &console.catalog.fill("tui.too_small", &values));
@@ -56,6 +54,7 @@ pub(crate) fn draw(console: &mut Console, frame: &mut Frame<'_>) {
         status(console, &mut painter, line(area.bottom() - 1));
         over(console, &mut painter, area);
     }
+    painter.finish();
     console.hits = hits;
 }
 
