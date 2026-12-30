@@ -182,7 +182,8 @@ async function send<P extends MutationPath>(
     if (!(error instanceof ApiError)) return { kind: "unknown" };
     const { problem } = error;
     if (problem.type === "errors.mutations.state_changed") return { kind: "stale", problem };
-    if (mayHaveApplied(problem)) return { kind: "unknown", problem };
+    // a proxy that gave up on the node cannot say whether the change was made
+    if (mayHaveApplied(problem) || (!error.explained && problem.status >= 500)) return { kind: "unknown", problem };
     return { kind: "refused", error };
   }
 }

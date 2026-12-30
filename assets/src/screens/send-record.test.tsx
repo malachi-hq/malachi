@@ -158,6 +158,22 @@ describe("sending a record", () => {
     expect(applies).toHaveLength(1);
   });
 
+  test("a proxy that gave up on the node leaves the outcome unknown, and one that refused does not", async () => {
+    node(() => new HttpResponse("<h1>Gateway timeout</h1>", { status: 504 }));
+    const { user, form } = await openForm();
+    await user.click(form.getByRole("button", { name: "Preview" }));
+    await user.click(await form.findByRole("button", { name: "Send" }));
+    expect(await form.findByText("The record may have been stored")).toBeInTheDocument();
+    await user.click(form.getAllByRole("button", { name: "Close" })[0] as HTMLElement);
+
+    node(() => new HttpResponse("too large", { status: 413 }));
+    await user.click(screen.getByRole("button", { name: "Send a record" }));
+    const again = within(await screen.findByRole("dialog", { name: "Send a record to orders" }));
+    await user.click(again.getByRole("button", { name: "Preview" }));
+    await user.click(await again.findByRole("button", { name: "Send" }));
+    expect(await again.findByText("Refused: nothing was applied")).toBeInTheDocument();
+  });
+
   test("the notice of an unknown outcome leads there too, once the dialog is gone", async () => {
     let answer = () => {};
     const held = new Promise<void>((resolve) => {

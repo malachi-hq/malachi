@@ -4,11 +4,14 @@ import { parseJson } from "./json";
 /** A refusal the server explained, or an answer that was not one of its own. */
 export class ApiError extends Error {
   readonly problem: Problem;
+  /** False when it was not the node that answered, so nothing says what the node did. */
+  readonly explained: boolean;
 
-  constructor(problem: Problem) {
+  constructor(problem: Problem, explained = true) {
     super(problem.type);
     this.name = "ApiError";
     this.problem = problem;
+    this.explained = explained;
   }
 
   get status() {
@@ -109,12 +112,13 @@ export async function applyRequest(url: string, init: RequestInit = {}): Promise
 }
 
 async function refusal(session: AbortController, response: Response) {
-  const problem = await readProblem(response);
+  const error = await readRefusal(response);
+  const { problem } = error;
   if (problem.status === 401 && !session.signal.aborted) {
     end(session);
     onEnd(problem);
   }
-  return new ApiError(problem);
+  return error;
 }
 
 /** Reads `path` of the API. */
@@ -152,7 +156,7 @@ export async function logout() {
 }
 
 async function answered(response: Response) {
-  if (!response.ok) throw new ApiError(await readProblem(response));
+  if (!response.ok) throw await readRefusal(response);
   return response;
 }
 
@@ -166,14 +170,14 @@ async function send(url: string, init: RequestInit = {}) {
 }
 
 // What a proxy in front of the node answers is not a problem document; its status is all there is to go by.
-async function readProblem(response: Response): Promise<Problem> {
+async function readRefusal(response: Response): Promise<ApiError> {
   try {
     const body = parseJson(await response.text());
-    if (isProblem(body)) return body;
+    if (isProblem(body)) return new ApiError(body);
   } catch {
     // not JSON
   }
-  return { type: "errors.http.unavailable", status: response.status };
+  return new ApiError({ type: "errors.http.unavailable", status: response.status }, false);
 }
 
 function isProblem(body: unknown): body is Problem {
