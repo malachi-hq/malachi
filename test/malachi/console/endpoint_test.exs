@@ -505,6 +505,7 @@ defmodule Malachi.Console.EndpointTest do
     test "what answers the console's reads runs whether or not this node serves the console" do
       assert Malachi.Application.console_read_children() == [
                Malachi.Console.Slots,
+               Malachi.Console.CliLogin,
                {Task.Supervisor, name: Malachi.Console.SamplerTasks},
                Malachi.Console.MetadataMirror,
                Malachi.Console.Sampler,
