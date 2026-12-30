@@ -65,6 +65,12 @@ end
 
 Auth.grant_acl("e2e-editor", :consume, "orders")
 
+# What is sent to, bound and deleted from the topic list and from the terminal, one topic for each so neither waits for
+# the other. The editor may produce to the first alone.
+for topic <- ["e2e-sent", "e2e-listed", "e2e-typed"], do: BrokerServer.create_topic(log, topic, 8)
+Auth.grant_acl("e2e-editor", :produce, "e2e-sent")
+Auth.grant_acl("e2e-editor", :consume, "e2e-sent")
+
 # What the mutation suite deletes, revokes and clears, apart from what every other test reads.
 BrokerServer.create_topic(log, "e2e-doomed", 8)
 

@@ -1,5 +1,5 @@
-import AxeBuilder from "@axe-core/playwright";
-import type { Locator, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { look, notice, preview } from "../dialogs";
 import { expect, password, session, signIn, test } from "../fixtures";
 
 // The changes of the console, made in a browser against the node: each one previewed, confirmed as its blast radius
@@ -11,28 +11,6 @@ test.use({
   storageState: session("admin"),
   allowed: [/^console: Failed to load resource: the server responded with a status of (401|409)/],
 });
-
-// A notice's title, in the notifications region: Base UI also repeats it for screen readers in an alert, and hides
-// the region's own toasts from the accessibility tree while it announces one, so the text is matched, not the role.
-const notice = (page: Page, title: string) =>
-  page.getByRole("region", { name: "Notifications" }).getByText(title, { exact: true });
-
-async function look(page: Page, dialog: Locator, name: string, theme = "light") {
-  await page.screenshot({ path: `test-results/screens/${theme}-${name}.png` });
-  const { violations } = await new AxeBuilder({ page }).include(await selectorOf(dialog)).analyze();
-  const serious = violations.filter(({ impact }) => impact === "serious" || impact === "critical");
-  expect(serious.map(({ id, nodes }) => `${id}: ${nodes.map(({ html }) => html).join(" ")}`)).toEqual([]);
-}
-
-// axe takes a CSS selector: the dialog's own id, which Base UI always gives it.
-async function selectorOf(dialog: Locator) {
-  return `#${await dialog.getAttribute("id")}`;
-}
-
-async function preview(dialog: Locator) {
-  await dialog.getByRole("button", { name: "Preview" }).click();
-  await expect(dialog.getByRole("button", { name: "Apply" })).toBeVisible();
-}
 
 /** The audit id the last notice offers, read from its text. */
 async function noticeAuditId(page: Page) {
