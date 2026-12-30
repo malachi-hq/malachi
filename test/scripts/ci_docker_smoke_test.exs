@@ -67,6 +67,8 @@ defmodule CiDockerSmokeTest do
     assert step =~ "export E2E_PASS\n"
     assert step =~ ~r/^\s+-e E2E_PASS \\$/m
     assert step =~ ~s|(cd assets && E2E_URL="$DASHBOARD_URL" npx playwright test)|
+    # without it the suite skips the terminal interface, and says nothing
+    assert step =~ ~r/^\s+export E2E_TUI='script .*malachi-tui http/m
   end
 
   # The guard against the ways a secret could come back that the first version of this test let through,
