@@ -83,17 +83,44 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
   end
 
   describe "a seal with no descriptor left" do
+    # The range takes no write until its segment is closed, and only a copy out of service has the heal pass close it
+    # on another replica.
+    test "takes the copy out of service, whoever asked for the seal" do
+      for seal <- [:seal, :seal_async, :seal_at] do
+        {server, directory} = start_server([])
+        {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a", "b"]))
+        FaultySegmentStore.fail(directory, :seal, {:error, :emfile})
+
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert sealed_by(seal, server) == {:error, {:storage, :emfile}}
+        end)
+
+        refute in_service?(server)
+      end
+    end
+
+    defp sealed_by(:seal, server), do: ReplicationServer.seal(server, @segment, 0)
+    defp sealed_by(:seal_at, server), do: ReplicationServer.seal_at(server, @segment, 0, 2)
+
+    defp sealed_by(:seal_async, server) do
+      :ok = ReplicationServer.seal_async(server, @segment, 0, self(), :roll)
+      assert_receive {:seal_result, :roll, answer}, 5_000
+      answer
+    end
+  end
+
+  describe "a seal of a copy no writer waits for, with no descriptor left," do
     test "is refused, leaves the copy writable, and succeeds when asked again" do
       {server, directory} = start_server([])
       {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a", "b"]))
       FaultySegmentStore.fail(directory, :seal, {:error, :emfile})
 
-      assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :emfile}}
+      assert ReplicationServer.seal_if(server, @segment, 0, {:exactly, 2}) == {:error, {:storage, :emfile}}
       assert in_service?(server)
       assert {:ok, 2} = ReplicationServer.replicate(server, @segment, [server], 0, records(["c"]))
 
       FaultySegmentStore.clear(directory)
-      assert {:ok, 3, %{logical: bytes}} = ReplicationServer.seal(server, @segment, 0)
+      assert {:ok, 3, %{logical: bytes}, 0} = ReplicationServer.seal_if(server, @segment, 0, {:exactly, 3})
       assert bytes > 0
       assert values(server) == ["a", "b", "c"]
     end
@@ -108,7 +135,10 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
 
       :ok = ReplicationServer.replicate_async(server, @segment, replica_set, 0, records(["a"]), self(), :batch)
       FaultySegmentStore.fail(directory, :seal, {:error, {:seal_marker_unsynced, :emfile}})
-      assert {:error, {:storage, {:seal_marker_unsynced, :emfile}}} = ReplicationServer.seal(server, @segment, 0)
+
+      assert {:error, {:storage, {:seal_marker_unsynced, :emfile}}} =
+               ReplicationServer.seal_if(server, @segment, 0, {:exactly, 1})
+
       refute_received {:replicate_result, :batch, _early}
 
       GenServer.cast(server, {:replica_ack, @segment, {follower, node()}, {:ok, 0}})
@@ -123,7 +153,7 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
       FaultySegmentStore.fail(directory, :sync, {:error, :emfile})
 
       ExUnit.CaptureLog.capture_log(fn ->
-        assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :emfile}}
+        assert ReplicationServer.seal_if(server, @segment, 0, {:exactly, 1}) == {:error, {:storage, :emfile}}
         assert_receive {:replicate_result, :batch, {:error, {:storage, :emfile}}}, 5_000
       end)
 
@@ -136,7 +166,7 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
       FaultySegmentStore.fail(directory, :seal, {:error, :enospc})
 
       ExUnit.CaptureLog.capture_log(fn ->
-        assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :enospc}}
+        assert ReplicationServer.seal_if(server, @segment, 0, {:exactly, 1}) == {:error, {:storage, :enospc}}
       end)
 
       refute in_service?(server)
@@ -152,14 +182,14 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
       now = fn {module, function, args} -> :peer.call(peer, module, function, args) end
 
       assert {:ok, 1} = now.(call.(:replicate, [[:limited], 0, records(["a", "b"])]))
-      assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal, [0]))
+      assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal_if, [0, {:exactly, 2}]))
       assert now.({ReplicationServer, :failed_segments, [:limited, [@segment]]}) == {:ok, MapSet.new()}
 
-      assert {:ok, 2, %{logical: bytes}} = now.(call.(:seal, [0]))
+      assert {:ok, 2, %{logical: bytes}, 0} = now.(call.(:seal_if, [0, {:exactly, 2}]))
       assert bytes > 0
 
       # Sealed and out of the cache or not, a fence that cannot measure what it closed refuses, and never answers 0.
-      assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal, [0]))
+      assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal_if, [0, {:exactly, 2}]))
       assert {:ok, 2, %{logical: ^bytes}} = now.(call.(:seal, [0]))
       assert {:ok, [%{value: "a"}, %{value: "b"}]} = now.(call.(:read, [0, 10]))
       assert Log.seal_marker_visible(Layout.segment_directory(directory, @segment)) == {:ok, true}

@@ -92,8 +92,11 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   Two failures do not latch on the first answer, and for them the open IS repeated on each later request: a
   directory or seal marker that a read cannot list or stat, and a node with no file descriptor left
-  (`Malachi.Storage.Descriptors`) when it opens, reads or seals a copy. Both are refused and never latched, since
-  they may pass. An append or a flush that meets the second latches like any other failed write.
+  (`Malachi.Storage.Descriptors`) when it opens a copy or reads it. Both are refused, since they may pass. A write
+  that meets the second latches like any other failed write: an append, a flush, the cut of a copy down to its
+  segment's end, and the seal that closes a segment. A primary that cannot seal would hold its range without writes,
+  and latched, the heal pass seals the segment on the other replicas. Only `seal_if/5` refuses there without latching: it
+  closes a copy of a segment nothing is written to, and its caller asks again.
   A seal marker whose directory fsync fails latches at once, and is never fsynced again: the failed fsync is the one the
   paragraph above rules out retrying. Every other failure of the bytes latches at once too, except the SETTLED
   marker: a failed write or sync of it answers its error and never latches, because the copy is only selected again.
@@ -2191,7 +2194,7 @@ defmodule Malachi.Cluster.ReplicationServer do
          was_fenced = Log.sealed?(log),
          held = log.next_offset,
          {:ok, state, log} <- trim_copy(state, segment_id, log, target, held, base_offset),
-         {:ok, state, log} <- seal_log(state, segment_id, log) do
+         {:ok, state, log} <- seal_log(state, segment_id, log, via) do
       unless was_fenced do
         Logger.info(
           I18n.t(:segment_fenced,
@@ -2346,12 +2349,13 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
-  # The buffered records are made durable first, and a failure there fails the copy as any flush does. What comes
-  # after only writes the files that close the log, so running out of descriptors for one of them loses nothing:
-  # the seal is refused and the copy stays in service. Its handle may have been closed half way, so it leaves the
+  # A seal that fails takes the copy out of service, whatever the reason: the range can only go on writing once another
+  # replica closes the segment. `:seal_if` closes a copy no writer waits for, so there running out of descriptors is
+  # refused and the copy stays in service: the buffered records are made durable first, and what comes after only
+  # writes the files that close the log, so nothing is lost. The handle may have been closed half way, so it leaves the
   # cache, but only once the batches it holds durably are acknowledged: with no log in the state their
   # acknowledgement would never come, and producers would send again what is already stored.
-  defp seal_log(state, segment_id, log) do
+  defp seal_log(state, segment_id, log, :seal_if) do
     with {:ok, state, log} <- run_log(state, segment_id, log, &Log.flush/1) do
       case Log.seal(log) do
         {:ok, log} ->
@@ -2364,6 +2368,8 @@ defmodule Malachi.Cluster.ReplicationServer do
       end
     end
   end
+
+  defp seal_log(state, segment_id, log, _via), do: run_log(state, segment_id, log, &Log.seal/1)
 
   defp notify_seal({pid, tag}, reply), do: send(pid, {:seal_result, tag, reply})
 
