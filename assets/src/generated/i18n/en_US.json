@@ -38,7 +38,7 @@
   "action.open_topics": "Open the topics",
   "action.read_logs": "Read the node's log",
   "audit.actor": "Who",
-  "audit.actor_invalid": "Not a user name: at most 255 bytes, no control characters.",
+  "audit.actor_invalid": "Not a user name: at most 255 bytes, no control or format characters, no line breaks.",
   "audit.answered": "Answer the client got",
   "audit.any": "Any",
   "audit.at": "When",

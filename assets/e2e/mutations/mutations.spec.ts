@@ -197,14 +197,15 @@ test("a pause undone is never applied, and a pause then an enable round trip", a
   await expect.poll(flagState).toBe("paused");
 
   await row.getByRole("button", { name: "Enable" }).click();
-  // With a rollback floor the enable is irreversible: an alert dialog that asks for the flag's name.
-  const enable = page
-    .getByRole("dialog", { name: "Enable batch_format" })
-    .or(page.getByRole("alertdialog", { name: "Enable batch_format" }));
+  // batch_format always has a rollback floor, so its enable is irreversible: an alert dialog that asks for its name.
+  const enable = page.getByRole("alertdialog", { name: "Enable batch_format" });
   await preview(enable);
   const gate = enable.getByLabel("Type batch_format to confirm");
-  if (await gate.isVisible()) await gate.fill("batch_format");
-  await enable.getByRole("button", { name: "Apply" }).click();
+  const apply = enable.getByRole("button", { name: "Apply" });
+  await expect(gate).toBeVisible();
+  await expect(apply).toBeDisabled();
+  await gate.fill("batch_format");
+  await apply.click();
   await expect(notice(page, "Enable batch_format: applied")).toBeVisible({ timeout: 15_000 });
   await expect.poll(flagState).toBe("on");
 });

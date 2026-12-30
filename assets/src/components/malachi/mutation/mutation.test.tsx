@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { dropAll } from "../../../lib/pending";
+import { actorName } from "../../../screens/audit-tab";
 import { answers, example, open, server, streams } from "../../../test/api";
 import { auditId, planOf } from "../../../test/plans";
 
@@ -499,6 +500,23 @@ describe("an audit entry", () => {
     expect(within(list).getByText("define_policy")).toBeInTheDocument();
   });
 
+  test("the sheet reads the entry again every 15 seconds, so an outcome written late is shown", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    server.use(
+      answers("/api/v1/audit/{audit_id}", () => {
+        reads += 1;
+        return reads === 1 ? { ...detail, outcomes: [] } : detail;
+      }),
+    );
+    open(`/access?tab=audit&audit_id=${entry.audit_id}`);
+    const sheet = await screen.findByRole("dialog", { name: entry.audit_id });
+    expect(await within(sheet).findByText("No outcome recorded")).toBeInTheDocument();
+    vi.advanceTimersByTime(15_000);
+    await waitFor(() => expect(within(sheet).queryByText("No outcome recorded")).not.toBeInTheDocument());
+    expect(reads).toBe(2);
+  });
+
   test("the sheet shows the request, its details, and says when outcomes were cut short or none were written", async () => {
     server.use(
       answers("/api/v1/audit/{audit_id}", {
@@ -540,7 +558,9 @@ describe("an audit entry", () => {
     const who = screen.getByLabelText("Who");
     await user.type(who, "a".repeat(256));
     await user.tab();
-    expect(screen.getByText("Not a user name: at most 255 bytes, no control characters.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Not a user name: at most 255 bytes, no control or format characters, no line breaks."),
+    ).toBeInTheDocument();
     expect(who).toHaveAttribute("aria-invalid", "true");
     expect(asked.every((query) => !query.has("actor"))).toBe(true);
     await user.clear(who);
@@ -567,6 +587,20 @@ describe("an audit entry", () => {
     await waitFor(() => expect(asked.at(-1)?.get("mutation")).toBe("topics.delete"));
     await user.selectOptions(screen.getByLabelText("Kind"), "dry_run");
     await waitFor(() => expect(asked.at(-1)?.get("kind")).toBe("dry_run"));
+  });
+});
+
+describe("a user name the audit filter takes", () => {
+  test("is counted in UTF-8 bytes, 255 at most, and needs at least one", () => {
+    expect(actorName("é".repeat(127) + "a")).toBe(true); // 255 bytes, 128 characters
+    expect(actorName("é".repeat(128))).toBe(false); // 256 bytes, 128 characters
+    expect(actorName("a".repeat(255))).toBe(true);
+    expect(actorName("")).toBe(false);
+  });
+
+  test("takes spaces, and no control or format character or line break", () => {
+    expect(actorName("ana maria")).toBe(true);
+    for (const bad of ["ana\u0007", "\u202Eana", "ana\u2028", "ana\u2029"]) expect(actorName(bad)).toBe(false);
   });
 });
 

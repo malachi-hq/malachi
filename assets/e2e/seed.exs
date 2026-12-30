@@ -93,7 +93,7 @@ end
 
 :ok = wait.(wait, 100)
 
-# The one flag a node can pause, on, for the pause, undo and enable round trip. Its rollback floor, if it has one,
+# The one flag a node can pause, on, for the pause, undo and enable round trip. Its rollback floor, which it always has,
 # is accepted: the container is thrown away after the suite.
 {:ok, flag} = Malachi.Flags.plan(:enable, "batch_format", [])
 {:ok, _changed} = Malachi.Flags.change(flag, flag.floor, "seed")

@@ -39,7 +39,8 @@ export const mutationNames = mutationPaths.map(mutationName).sort();
 const kinds = ["dry_run", "apply"] as const;
 const outcomes = ["success", "failure"] as const;
 
-/** A name the node takes as a user's: 1 to 255 bytes, with no control, format or separator character. */
+/** A name the node takes as a user's: 1 to 255 UTF-8 bytes, with no control or format character and no line or
+ * paragraph separator (spaces are fine). */
 export const actorName = (name: string) =>
   new TextEncoder().encode(name).length <= 255 && name.length > 0 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name);
 
@@ -226,7 +227,7 @@ function AuditFilters({ filters }: { filters: Filters }) {
           onBlur={apply}
         />
         {invalid && (
-          <p id="audit-actor-invalid" className="text-destructive text-xs">
+          <p id="audit-actor-invalid" className="text-state-damaged text-xs">
             {t("audit.actor_invalid")}
           </p>
         )}

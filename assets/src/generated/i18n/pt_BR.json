@@ -38,7 +38,7 @@
   "action.open_topics": "Abrir os tópicos",
   "action.read_logs": "Ler o log do nó",
   "audit.actor": "Quem",
-  "audit.actor_invalid": "Não é um nome de usuário: no máximo 255 bytes, sem caracteres de controle.",
+  "audit.actor_invalid": "Não é um nome de usuário: no máximo 255 bytes, sem caracteres de controle ou de formatação, sem quebras de linha.",
   "audit.answered": "Resposta que o cliente recebeu",
   "audit.any": "Qualquer",
   "audit.at": "Quando",
