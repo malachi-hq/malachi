@@ -1234,10 +1234,18 @@ defmodule Malachi.BrokerServerRaTest do
     {:ok, root} = BrokerServer.create_topic(server, "events", 4)
     {:ok, _} = BrokerServer.produce(server, "events", [Record.new("v1", key: "k1")])
     assert BrokerServer.metadata_ready?(server)
+    assert %{metadata: {:read, age}, below_replica_floor: false} = BrokerServer.standing(server)
+    assert age < 5_000
 
     # The control plane goes away. Several refreshes fail before the assertions below.
     MetadataServer.delete(cluster)
     Process.sleep(300)
+
+    # its view stays, and says how old it is
+    %{metadata: {:read, older}} = BrokerServer.standing(server)
+    Process.sleep(50)
+    assert %{metadata: {:read, oldest}} = BrokerServer.standing(server)
+    assert oldest >= older + 50
 
     assert BrokerServer.metadata_ready?(server), "a node serving from its retained view is ready"
     assert {:ok, [record]} = BrokerServer.read(server, root, 0, 100)
@@ -1340,6 +1348,7 @@ defmodule Malachi.BrokerServerRaTest do
     # And the node says it is not ready, so an orchestrator stops routing to it rather than letting it
     # answer half its keyspace with a successful lie.
     refute BrokerServer.metadata_ready?(control)
+    assert %{metadata: :unread} = BrokerServer.standing(control)
 
     :ok = BrokerServer.stop(control)
   end

@@ -944,6 +944,25 @@ words! {
     }
 }
 
+/// Whether this node takes reads and writes now. It takes both when `failing` is empty.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Serving {
+    pub reads: bool,
+    pub writes: bool,
+    /// The checks that fail, the one that explains the most first. A check whose source did not answer fails.
+    pub failing: Vec<ServingFailing>,
+}
+
+words! {
+    ServingFailing {
+        Broker = "broker",
+        MetadataRead = "metadata_read",
+        ControlPlane = "control_plane",
+        ReplicaFloor = "replica_floor",
+        ActiveSegments = "active_segments",
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Session {
     /// The session's digest, never any part of its token.
@@ -1060,6 +1079,7 @@ pub struct StreamError {
     /// A translation key.
     #[serde(rename = "type")]
     pub kind: Text,
+    pub serving: Option<Serving>,
 }
 
 /// Events this client missed; a snapshot follows.
@@ -1086,11 +1106,12 @@ words! {
     }
 }
 
-/// What changed since the event before.
+/// What changed since the event before. `serving` is there only when it changed, here as in an `error`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct StreamOverview {
     pub system: SystemSeries,
     pub topics: Topics,
+    pub serving: Option<Serving>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1098,6 +1119,8 @@ pub struct StreamSnapshot {
     pub system: SystemSeries,
     pub topics: Vec<Topic>,
     pub available: bool,
+    /// Null until the node first found out, which an event tells.
+    pub serving: Option<Serving>,
 }
 
 /// The latest value of each history series.

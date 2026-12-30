@@ -13,14 +13,17 @@ defmodule Malachi.Console.Samples do
   alias Malachi.Auth.UserStore
   alias Malachi.Broker
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.Membership
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
   alias Malachi.Console.MetadataMirror
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Serving
   alias Malachi.Console.TopicsView
   alias Malachi.Consumer.GroupCoordinator
+  alias Malachi.DataPlaneRouter
   alias Malachi.Metadata
   alias Malachi.ProducerDirectory
 
@@ -311,6 +314,57 @@ defmodule Malachi.Console.Samples do
   @spec signals((-> {:ok, term()})) :: result()
   def signals(read), do: Sampler.fetch(:signals, read, signals_opts(timeout_ms: 2_000))
 
+  # How long a process may take to say how it stands. Longer than a console request waits, since nothing waits for this
+  # one: a process that is only busy is not to pass for one that stopped.
+  @standing_ms 4_000
+
+  @doc """
+  The checks this node fails (`Malachi.Console.Serving`), but for the one the reader of the overview makes: taken once
+  in #{div(@signals_interval_ms, 1_000)} seconds however many operators watch. It can take several seconds when a
+  process does not answer, so nothing that must not wait calls it.
+  """
+  @spec serving() :: result()
+  def serving,
+    do: Sampler.fetch(:serving, fn -> {:ok, read_serving()} end, signals_opts(timeout_ms: 3 * @standing_ms))
+
+  defp read_serving do
+    shards = for index <- 0..(DataPlaneRouter.shard_count() - 1), do: DataPlaneRouter.shard_name(index)
+    segments = if led_writable?(), do: [], else: ["active_segments"]
+    Serving.of_brokers(Enum.map(shards, &standing/1)) ++ segments
+  end
+
+  defp standing(shard) do
+    BrokerServer.standing(shard, @standing_ms)
+  catch
+    :exit, _unanswered -> :unanswered
+  end
+
+  defp led_writable? do
+    with {:ok, %{value: metadata}} <- metadata(),
+         led = Serving.led(metadata, &local?/1),
+         {:ok, alive?} <- alive(),
+         {:ok, failed} <- led |> Enum.map(fn {primary, id, _replicas} -> {primary, id} end) |> failed_of(@standing_ms) do
+      Serving.all_writable?(led, failed, alive?)
+    else
+      _unread -> false
+    end
+  end
+
+  # Which replicas are on a node that is alive, by this node's membership. With no membership this node is all there is.
+  defp alive do
+    case membership() do
+      {:ok, %{value: view}} ->
+        nodes = MapSet.new(Membership.alive_members(view), fn {_name, node} -> node end)
+        {:ok, &(local?(&1) or (match?({_name, _node}, &1) and MapSet.member?(nodes, elem(&1, 1))))}
+
+      :none ->
+        {:ok, &local?/1}
+
+      unavailable ->
+        unavailable
+    end
+  end
+
   defp signals_opts(opts),
     do: Keyword.merge([interval_ms: max(@signals_interval_ms, Sampler.interval_ms())] ++ @sample_opts, opts)
 
@@ -400,9 +454,15 @@ defmodule Malachi.Console.Samples do
     metadata.segments
     |> Map.values()
     |> Enum.flat_map(fn segment -> for ref <- segment.replica_set, local?(ref), do: {ref, segment.id} end)
+    |> failed_of(@read_timeout_ms)
+  end
+
+  # Those of some segments that failed, given with the replication server to ask about each.
+  defp failed_of(copies, timeout_ms) do
+    copies
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Enum.reduce_while({:ok, MapSet.new()}, fn {ref, ids}, {:ok, acc} ->
-      case ReplicationServer.failed_segments(ref, ids, @read_timeout_ms) do
+      case ReplicationServer.failed_segments(ref, ids, timeout_ms) do
         {:ok, failed} -> {:cont, {:ok, MapSet.union(acc, failed)}}
         {:error, reason} -> {:halt, {:error, reason}}
       end

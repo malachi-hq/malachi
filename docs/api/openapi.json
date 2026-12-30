@@ -10827,12 +10827,46 @@
           "actual"
         ]
       },
+      "Serving": {
+        "type": "object",
+        "description": "Whether this node takes reads and writes now. It takes both when `failing` is empty.",
+        "properties": {
+          "reads": {
+            "type": "boolean"
+          },
+          "writes": {
+            "type": "boolean"
+          },
+          "failing": {
+            "type": "array",
+            "description": "The checks that fail, the one that explains the most first. A check whose source did not answer fails.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "broker",
+                "metadata_read",
+                "control_plane",
+                "replica_floor",
+                "active_segments"
+              ]
+            }
+          }
+        },
+        "required": [
+          "reads",
+          "writes",
+          "failing"
+        ]
+      },
       "StreamError": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
             "description": "A translation key."
+          },
+          "serving": {
+            "$ref": "#/components/schemas/Serving"
           }
         },
         "required": [
@@ -10905,13 +10939,16 @@
               "changed",
               "removed"
             ]
+          },
+          "serving": {
+            "$ref": "#/components/schemas/Serving"
           }
         },
         "required": [
           "system",
           "topics"
         ],
-        "description": "What changed since the event before."
+        "description": "What changed since the event before. `serving` is there only when it changed, here as in an `error`."
       },
       "StreamSnapshot": {
         "type": "object",
@@ -10927,12 +10964,24 @@
           },
           "available": {
             "type": "boolean"
+          },
+          "serving": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Serving"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null until the node first found out, which an event tells."
           }
         },
         "required": [
           "system",
           "topics",
-          "available"
+          "available",
+          "serving"
         ]
       },
       "SystemSeries": {

@@ -172,6 +172,7 @@ defmodule Malachi.BrokerServerTest do
       assert log =~ inspect([one])
 
       assert {:error, :insufficient_replicas} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
+      assert BrokerServer.standing(cluster.server) == %{metadata: :local, below_replica_floor: true}
 
       # the same view again says nothing more: the crossing was already reported
       refute capture_log(fn -> refresh(cluster) end) =~ "floor"
@@ -179,6 +180,7 @@ defmodule Malachi.BrokerServerTest do
       Agent.update(live, fn _ -> repls end)
       log = capture_log(fn -> refresh(cluster) end)
       assert log =~ "is back at the floor of 2 replica(s)"
+      assert BrokerServer.standing(cluster.server) == %{metadata: :local, below_replica_floor: false}
 
       assert {:ok, _placements} = BrokerServer.produce(cluster.server, "events", [record("a", "k")])
       assert read_all(cluster.server, cluster.root) |> Enum.map(& &1.value) == ["a"]

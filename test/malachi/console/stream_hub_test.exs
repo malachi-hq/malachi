@@ -1,8 +1,11 @@
 defmodule Malachi.Console.StreamHubTest do
   use ExUnit.Case, async: true
 
+  import Malachi.Test.HubHelper, only: [never_answers: 0]
+
   alias Malachi.Console.Reads
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Serving
   alias Malachi.Console.StreamHub
 
   defp overview(system, topics \\ %{}), do: %{"system" => system, "topics" => topics}
@@ -18,7 +21,8 @@ defmodule Malachi.Console.StreamHubTest do
       name: name,
       read: read,
       interval_ms: Keyword.get(opts, :interval_ms, 3_600_000),
-      ring_size: Keyword.get(opts, :ring_size, 300)
+      ring_size: Keyword.get(opts, :ring_size, 300),
+      read_serving: Keyword.get(opts, :read_serving, &never_answers/0)
     ]
 
     start_supervised!({StreamHub, hub_opts}, id: name)
@@ -26,7 +30,12 @@ defmodule Malachi.Console.StreamHubTest do
   end
 
   defp set(source, value), do: Agent.update(source, fn _ -> value end)
-  defp tick(hub), do: send(Process.whereis(hub), :tick)
+
+  # Returns once the hub took its sample, so what the source says next is of the next one.
+  defp tick(hub) do
+    send(Process.whereis(hub), :tick)
+    _ = :sys.get_state(hub)
+  end
 
   defp next_event do
     assert_receive {:console_stream_event, event}, 1_000
@@ -51,7 +60,7 @@ defmodule Malachi.Console.StreamHubTest do
     %{hub: hub} = start_hub()
     assert [%{event: "snapshot", id: id, data: data}] = StreamHub.subscribe(nil, hub)
     assert [_epoch, "0"] = String.split(id, ".")
-    assert data == %{"system" => %{"run_queue" => 0}, "topics" => [], "available" => true}
+    assert data == %{"system" => %{"run_queue" => 0}, "topics" => [], "available" => true, "serving" => nil}
   end
 
   test "unsubscribing stops the events, is idempotent, and outlives a hub that is gone" do
@@ -129,13 +138,15 @@ defmodule Malachi.Console.StreamHubTest do
     end
   end
 
-  test "a sample that fails is one error event, and the next that works resumes the deltas" do
+  test "samples that fail are one error event, but for the broker that is given up on, and the next deltas resume" do
     %{hub: hub, source: source} = start_hub()
     StreamHub.subscribe(nil, hub)
 
     set(source, {:error, :down})
     tick(hub)
     assert %{event: "error", data: %{"type" => "errors.http.unavailable"}} = next_event()
+    tick(hub)
+    assert %{event: "error", data: %{"serving" => %{"failing" => ["broker"]}}} = next_event()
     tick(hub)
     refute_receive {:console_stream_event, _}, 100
     assert [%{data: %{"available" => false}}] = StreamHub.subscribe(nil, hub)
@@ -175,6 +186,154 @@ defmodule Malachi.Console.StreamHubTest do
       tick(hub)
       refute_receive {:console_stream_event, _}, 50
       StreamHub.unsubscribe(hub)
+    end
+  end
+
+  describe "whether the node serves" do
+    @live %{"reads" => true, "writes" => true, "failing" => []}
+    @nothing %{"system" => %{}, "topics" => %{"changed" => [], "removed" => []}}
+
+    # A hub whose checks answer what the test last put in the Agent.
+    defp start_judged(failing) do
+      {:ok, checks} = Agent.start_link(fn -> failing end)
+      Map.put(start_hub(read_serving: fn -> Agent.get(checks, & &1) end), :checks, checks)
+    end
+
+    defp down(failing, reads), do: %{"reads" => reads, "writes" => false, "failing" => failing}
+
+    test "is told once it is known, and again only when it changes" do
+      %{hub: hub, checks: checks} = start_judged([])
+      assert [%{data: %{"serving" => nil}}] = StreamHub.subscribe(nil, hub)
+      told = Map.put(@nothing, "serving", @live)
+      assert %{event: "overview", data: ^told} = next_event()
+      assert [%{data: %{"serving" => @live}}] = StreamHub.subscribe(nil, hub)
+
+      tick(hub)
+      refute_receive {:console_stream_event, _}, 100
+
+      set(checks, ["replica_floor"])
+      tick(hub)
+      down = down(["replica_floor"], true)
+      assert %{event: "overview", data: %{"serving" => ^down}} = next_event()
+
+      set(checks, [])
+      tick(hub)
+      assert %{event: "overview", data: %{"serving" => @live}} = next_event()
+    end
+
+    test "a broker that misses one read is busy, and one that misses two does not serve" do
+      %{hub: hub, source: source} = start_judged([])
+      StreamHub.subscribe(nil, hub)
+      assert %{data: %{"serving" => @live}} = next_event()
+
+      set(source, {:stale, overview(%{"run_queue" => 0})})
+      tick(hub)
+      set(source, {:ok, overview(%{"run_queue" => 0})})
+      tick(hub)
+      set(source, {:stale, overview(%{"run_queue" => 0})})
+      tick(hub)
+      refute_receive {:console_stream_event, _}, 100
+
+      tick(hub)
+      down = down(["broker"], false)
+      assert %{event: "overview", data: %{"serving" => ^down}} = next_event()
+
+      set(source, {:ok, overview(%{"run_queue" => 0})})
+      tick(hub)
+      assert %{event: "overview", data: %{"serving" => @live}} = next_event()
+    end
+
+    test "while the overview cannot be read it is told as an error, which says nothing was read" do
+      %{hub: hub, source: source, checks: checks} = start_judged([])
+      StreamHub.subscribe(nil, hub)
+      assert %{data: %{"serving" => @live}} = next_event()
+
+      set(source, {:error, :down})
+      tick(hub)
+      assert %{event: "error", data: data} = next_event()
+      refute Map.has_key?(data, "serving")
+      tick(hub)
+      down = down(["broker"], false)
+      assert %{event: "error", data: %{"type" => "errors.http.unavailable", "serving" => ^down}} = next_event()
+
+      set(checks, ["control_plane"])
+      tick(hub)
+      down = down(["broker", "control_plane"], false)
+      assert %{event: "error", data: %{"serving" => ^down}} = next_event()
+      assert [%{data: %{"available" => false, "serving" => ^down}}] = StreamHub.subscribe(nil, hub)
+    end
+
+    test "a change of both the overview and whether it serves is one event" do
+      %{hub: hub, source: source} = start_hub()
+      StreamHub.subscribe(nil, hub)
+      set(source, {:stale, overview(%{"run_queue" => 1})})
+      tick(hub)
+      assert %{event: "overview", data: data} = next_event()
+      refute Map.has_key?(data, "serving")
+      set(source, {:stale, overview(%{"run_queue" => 2})})
+      tick(hub)
+      down = down(["broker"], false)
+      assert %{event: "overview", data: %{"system" => %{"run_queue" => 2}, "serving" => ^down}} = next_event()
+      refute_receive {:console_stream_event, _}, 50
+    end
+
+    @tag :capture_log
+    test "checks that could not even be made all fail, and are made again" do
+      {:ok, broken} = Agent.start_link(fn -> true end)
+      read = fn -> if Agent.get(broken, & &1), do: exit(:broken), else: [] end
+      %{hub: hub} = start_hub(read_serving: read)
+      StreamHub.subscribe(nil, hub)
+      down = down(Serving.unread(), false)
+      assert %{data: %{"serving" => ^down}} = next_event()
+      set(broken, false)
+      tick(hub)
+      assert %{data: %{"serving" => @live}} = next_event()
+    end
+
+    test "checks that take long hold up no event, and are made one at a time" do
+      parent = self()
+
+      read = fn ->
+        send(parent, :checked)
+        never_answers()
+      end
+
+      %{hub: hub, source: source} = start_hub(read_serving: read)
+      StreamHub.subscribe(nil, hub)
+      assert_receive :checked
+
+      for n <- 1..3 do
+        set(source, {:ok, overview(%{"run_queue" => n})})
+        tick(hub)
+        assert %{event: "overview", data: %{"system" => %{"run_queue" => ^n}}} = next_event()
+      end
+
+      refute_received :checked
+    end
+
+    test "a hub that was idle tells nothing of before, nor of checks begun then" do
+      parent = self()
+
+      read = fn ->
+        send(parent, {:checking, self()})
+        receive do: ({:answer, failing} -> failing)
+      end
+
+      %{hub: hub} = start_hub(read_serving: read)
+      StreamHub.subscribe(nil, hub)
+      assert_receive {:checking, first}
+      send(first, {:answer, ["replica_floor"]})
+      assert %{data: %{"serving" => %{"writes" => false}}} = next_event()
+      tick(hub)
+      assert_receive {:checking, of_before}
+
+      StreamHub.unsubscribe(hub)
+      assert [%{data: %{"serving" => nil}}] = StreamHub.subscribe(nil, hub)
+      assert_receive {:checking, of_now}
+      send(of_before, {:answer, ["replica_floor"]})
+      refute_receive {:console_stream_event, _}, 100
+      send(of_now, {:answer, []})
+      assert %{data: %{"serving" => @live}} = next_event()
     end
   end
 
@@ -249,13 +408,32 @@ defmodule Malachi.Console.StreamHubTest do
       assert is_map(topics)
     end
 
-    test "is an error when the metadata cannot be read" do
-      :ok = :sys.suspend(Malachi.LogBroker)
+    test "is an error when the metadata cannot be read, and stale when it once was" do
+      suspended = fn check ->
+        :ok = :sys.suspend(Malachi.LogBroker)
+
+        try do
+          check.()
+        after
+          :sys.resume(Malachi.LogBroker)
+        end
+      end
+
+      suspended.(fn -> assert {:error, :metadata_unavailable} = StreamHub.read_overview() end)
+      Sampler.clear()
+      assert {:ok, _overview} = StreamHub.read_overview()
+      Process.sleep(Sampler.interval_ms() + 5)
+      suspended.(fn -> assert {:stale, %{"topics" => _}} = StreamHub.read_overview() end)
+    end
+
+    test "is an error, and not a node without topics, when the broker is not there" do
+      broker = Process.whereis(Malachi.LogBroker)
+      Process.unregister(Malachi.LogBroker)
 
       try do
         assert {:error, :metadata_unavailable} = StreamHub.read_overview()
       after
-        :sys.resume(Malachi.LogBroker)
+        Process.register(broker, Malachi.LogBroker)
       end
     end
   end

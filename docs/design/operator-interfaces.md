@@ -1607,6 +1607,17 @@ open to a `viewer`, who may not read records. A tail is a record search (`GET /a
 ids. While no
   stream is open the node samples nothing, so a client that returns after a quiet period receives what
   changed during it as one delta.
+- **Whether the node serves travels with the overview.** `serving` says whether this node takes reads and writes, and
+  names the checks that fail: `broker`, `metadata_read`, `control_plane`, `replica_floor` and `active_segments`
+  (`Malachi.Console.Serving` says when each fails). A `snapshot` has it, null until the node first found out, and an
+  `overview` or an `error` only when it changed. The stream being open says nothing of this, which is why the live
+  indicator reads both. It is not readiness: `/ready` answers a load balancer and stays as it was. The checks are made
+  every 15 seconds, once for every tab, and beside the hub, which never waits for them. What follows from that:
+  - a control plane without a quorum is told up to 25 seconds after it lost it, the other failures up to 15, and a
+    recovery up to 15. A broker that stopped is told after two missed reads, about two seconds;
+  - one range that cannot take a write is enough for the node to say it does not take writes;
+  - a disk that broke and that nothing has written to yet still looks well;
+  - with more than one data plane shard, only the first one's active segments are looked at.
 - A single sampler broadcasting through `:pg` or a `Registry`, replacing today's per connection
   `GenServer.call` into `Malachi.LogBroker` on every tick. **Delivered (#230)** as
   `Malachi.Console.StreamHub`, one per node, sending each event to its subscribers directly; a subscriber

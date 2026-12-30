@@ -2,11 +2,16 @@ defmodule Malachi.Console.SamplesTest do
   # async: false. The sampler and its samples are the node's.
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
+  alias Malachi.Cluster.Membership
+  alias Malachi.Cluster.ReplicationServer
   alias Malachi.Console.Sampler
   alias Malachi.Console.Samples
   alias Malachi.Console.TopicsView
   alias Malachi.Metadata
   alias Malachi.Test.SamplerHelper
+  alias Malachi.Test.TmpDir
 
   setup do
     # one sample for the whole test: only a seed replaces it
@@ -23,9 +28,9 @@ defmodule Malachi.Console.SamplesTest do
     %{orders: orders}
   end
 
-  defp with_topic(metadata, name) do
+  defp with_topic(metadata, name, replicas \\ [node()]) do
     {metadata, {:ok, root}} = Metadata.apply(metadata, {:create_topic, name, 16})
-    {metadata, _reply} = Metadata.apply(metadata, {:register_segment, root, {root, 0}, [node()], 0})
+    {metadata, _reply} = Metadata.apply(metadata, {:register_segment, root, {root, 0}, replicas, 0})
     metadata
   end
 
@@ -61,6 +66,71 @@ defmodule Malachi.Console.SamplesTest do
     assert TopicsView.ranges(only, "orders") == TopicsView.ranges(metadata, "orders")
     assert {:ok, %{value: %Metadata{segments: none}}} = Samples.topic_segments("gone")
     assert none == %{}
+  end
+
+  describe "serving/0" do
+    defp failing do
+      Sampler.clear()
+      {:ok, %{value: failing, stale: false}} = Samples.serving()
+      failing
+    end
+
+    test "a node with nothing in it that failed serves" do
+      assert failing() == []
+    end
+
+    test "a copy that failed in storage stops writes until its segment is another's" do
+      # A server of its own: a topic deleted from the shared broker would move the sequence other tests start from.
+      name = :"serving_replication_#{System.unique_integer([:positive])}"
+      directory = TmpDir.path("malachi_serving")
+      on_exit(fn -> File.rm_rf!(directory) end)
+      start_supervised!({ReplicationServer, directory: directory, name: name})
+      ref = {name, node()}
+      metadata = with_topic(Metadata.new(), "orders", [ref])
+      [id] = Map.keys(metadata.segments)
+      assert failing_with(metadata) == []
+
+      capture_log(fn -> :ok = ReplicationServer.fail_copy(ref, id, :eio) end)
+      assert failing_with(metadata) == ["active_segments"]
+
+      {sealed, _reply} = Metadata.apply(metadata, {:seal_segment, id, 0, 0, 0})
+      assert failing_with(sealed) == []
+    end
+
+    defp failing_with(metadata) do
+      Sampler.clear()
+      SamplerHelper.seed!(:metadata, metadata)
+      {:ok, %{value: failing, stale: false}} = Samples.serving()
+      failing
+    end
+
+    test "with most replicas of a segment it leads not alive it takes no writes" do
+      here = {Malachi.LogReplication, node()}
+      others = for n <- 1..2, do: {Malachi.LogReplication, :"serving#{n}@127.0.0.1"}
+      {_name, other} = hd(others)
+      metadata = with_topic(Metadata.new(), "orders", [here | others])
+      alone = Membership.new({Malachi.LogMembership, node()})
+      two = Membership.new({Malachi.LogMembership, node()}, peers: [{Malachi.LogMembership, other}])
+
+      for {membership, expected} <- [{alone, ["active_segments"]}, {two, []}] do
+        Sampler.clear()
+        SamplerHelper.seed!(:metadata, metadata)
+        SamplerHelper.seed!(:membership, membership)
+        assert {:ok, %{value: ^expected}} = Samples.serving()
+      end
+    end
+
+    test "a broker that does not answer fails what only it can tell, and is found well again" do
+      :ok = :sys.suspend(Malachi.LogBroker)
+
+      try do
+        assert failing() == ["metadata_read", "control_plane", "replica_floor", "active_segments"]
+      after
+        :sys.resume(Malachi.LogBroker)
+      end
+
+      assert failing() == []
+    end
   end
 
   test "metadata that cannot be read again leaves what was worked out of it, stale" do

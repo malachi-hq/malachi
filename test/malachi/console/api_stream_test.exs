@@ -5,6 +5,8 @@ defmodule Malachi.Console.ApiStreamTest do
   # async: false. The endpoint and its stream options are the node's.
   use ExUnit.Case, async: false
 
+  import Malachi.Test.HubHelper, only: [never_answers: 0]
+
   alias Malachi.Auth
   alias Malachi.Auth.SessionManager
   alias Malachi.Console.Access
@@ -26,7 +28,12 @@ defmodule Malachi.Console.ApiStreamTest do
     name = :"stream_hub_#{System.unique_integer([:positive])}"
 
     start_supervised!(
-      {StreamHub, name: name, read: fn -> Agent.get(source, & &1) end, interval_ms: 3_600_000, ring_size: 3}
+      {StreamHub,
+       name: name,
+       read: fn -> Agent.get(source, & &1) end,
+       read_serving: &never_answers/0,
+       interval_ms: 3_600_000,
+       ring_size: 3}
     )
 
     Application.put_env(:malachi, :console_stream, hub: name, heartbeat_ms: 200)

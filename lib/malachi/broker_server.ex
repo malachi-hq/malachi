@@ -442,6 +442,17 @@ defmodule Malachi.BrokerServer do
   @spec metadata_ready?(GenServer.server(), timeout()) :: boolean()
   def metadata_ready?(server, timeout \\ 1_000), do: GenServer.call(server, :metadata_ready?, timeout)
 
+  @typedoc """
+  What a broker says of itself: `:metadata`, `:local` with no control plane to read, `:unread` while some vnode was
+  never read, or `{:read, age_ms}` with how long ago the one read longest ago was; and whether the brokers it knows
+  alive are too few for a new segment (`Malachi.Broker.below_replica_floor?/2`).
+  """
+  @type standing :: %{metadata: :local | :unread | {:read, non_neg_integer()}, below_replica_floor: boolean()}
+
+  @doc "What this broker says of itself, from its state alone (`t:standing/0`). It exits when the broker does not answer."
+  @spec standing(GenServer.server(), timeout()) :: standing()
+  def standing(server, timeout \\ 5_000), do: GenServer.call(server, :standing, timeout)
+
   @doc """
   Runs one control plane reconcile **synchronously** and returns once its result has been applied.
 
@@ -971,6 +982,12 @@ defmodule Malachi.BrokerServer do
 
   def handle_call(:metadata_ready?, _from, state) do
     {:reply, all_vnodes_seen?(state), state}
+  end
+
+  def handle_call(:standing, _from, %{broker: broker} = state) do
+    {:reply,
+     %{metadata: metadata_standing(state), below_replica_floor: Broker.below_replica_floor?(broker, broker.brokers)},
+     state}
   end
 
   def handle_call({:read, range_id, offset, max_records}, _from, state) do
@@ -2420,6 +2437,18 @@ defmodule Malachi.BrokerServer do
 
   defp all_vnodes_seen?(state) do
     state.broker.dsrsm |> DSRSM.vnode_ids() |> Enum.all?(&is_map_key(state.vnodes_read_at, &1))
+  end
+
+  defp metadata_standing(%{metadata_refresh: nil}), do: :local
+
+  defp metadata_standing(state) do
+    if all_vnodes_seen?(state) do
+      vnodes = DSRSM.vnode_ids(state.broker.dsrsm)
+      now = now_ms()
+      {:read, vnodes |> Enum.map(&max(0, now - Map.fetch!(state.vnodes_read_at, &1))) |> Enum.max(fn -> 0 end)}
+    else
+      :unread
+    end
   end
 
   # Whether this broker holds a view of `topic`'s metadata that it is entitled to answer from. Without a

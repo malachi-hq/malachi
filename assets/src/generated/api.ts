@@ -1470,9 +1470,18 @@ expected: unknown;
 actual: unknown;
 };
 
+/** Whether this node takes reads and writes now. It takes both when `failing` is empty. */
+export type Serving = {
+reads: boolean;
+writes: boolean;
+/** The checks that fail, the one that explains the most first. A check whose source did not answer fails. */
+failing: Array<"broker" | "metadata_read" | "control_plane" | "replica_floor" | "active_segments">;
+};
+
 export type StreamError = {
 /** A translation key. */
 type: string;
+serving?: Serving;
 };
 
 /** Events this client missed; a snapshot follows. */
@@ -1484,19 +1493,22 @@ dropped: Int | null;
 reason: "expired" | "unknown";
 };
 
-/** What changed since the event before. */
+/** What changed since the event before. `serving` is there only when it changed, here as in an `error`. */
 export type StreamOverview = {
 system: SystemSeries;
 topics: {
 changed: Array<Topic>;
 removed: Array<string>;
 };
+serving?: Serving;
 };
 
 export type StreamSnapshot = {
 system: SystemSeries;
 topics: Array<Topic>;
 available: boolean;
+/** Null until the node first found out, which an event tells. */
+serving: Serving | null;
 };
 
 /** The latest value of each history series. */
