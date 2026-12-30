@@ -108,7 +108,7 @@ on:
         type: string
         default: '7'
       record_scan_ab:
-        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes, as console_parts, which part of those tabs costs it, and as console_50k, those tabs over 50,000 segments; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15; or, as ttl, what per-message TTL costs produce, consume and recovery against a baseline_ref from before it (one choice for them all: a dispatch takes 25 inputs).'
+        description: 'What a record search costs produce and consume: searches at their budget against none, and the routes against baseline_ref (about an hour). Or, as group_lag, what the consumer group lag worker costs them; or, as console, what open tabs of the console cost them, and the routes, as console_parts, which part of those tabs costs it, and as console_50k, those tabs over 50,000 segments; or, as heal_pass, what a heal pass over healthy active segments costs against baseline_ref; or, as batch_format, what the batch_format cluster flag changes, off and on, against a baseline_ref from before it, 7 repetitions per arm or 15; or, as ttl, what per-message TTL costs produce, consume and recovery against a baseline_ref from before it; or, as audit_read, what a console audit page costs one node over a million audit events (one choice for them all: a dispatch takes 25 inputs).'
         type: choice
         options:
           - 'no'
@@ -121,6 +121,7 @@ on:
           - batch_format
           - batch_format_15_reps
           - ttl
+          - audit_read
         default: 'no'
       verbatim_replication_ab:
         description: 'Verbatim replication against baseline_ref: RF 3 produce in four arms, and a timed backfill. Two to three hours.'
@@ -889,3 +890,54 @@ jobs:
           name: rate-limit-ab
           path: ${{ runner.temp }}/rate-limit-ab
           if-no-files-found: warn
+
+  # What one node's part of a console audit page costs (benchmark/audit_read.exs): the first page at 50 and 200, a
+  # failure filtered page, a filter that walks the whole scan cap, and the bytes of a page and of each index entry, over
+  # a log of a million events. Nothing it measures is on the produce or consume path, so it has no baseline.
+  audit-read:
+    name: Console audit read cost
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'audit_read' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MIX_ENV: dev
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Elixir
+        id: beam
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          version-file: .github/beam-versions
+          version-type: strict
+
+      - name: Install dependencies
+        run: |
+          # Retry: the Hex registry occasionally drops the connection mid-fetch.
+          for i in 1 2 3; do
+            mix deps.get && exit 0
+            echo "mix deps.get failed (attempt $i/3)"
+            if [ "$i" -lt 3 ]; then sleep 5; fi
+          done
+          exit 1
+
+      # --no-start: the script starts the audit log alone, not the node's supervision tree.
+      - name: Measure the audit read
+        env:
+          AUDIT_BENCH_OUT: ${{ runner.temp }}/audit-read.json
+        run: mix run --no-start benchmark/audit_read.exs
+
+      - name: Upload the measurement
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-read
+          path: ${{ runner.temp }}/audit-read.json
+          if-no-files-found: error

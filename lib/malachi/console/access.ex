@@ -186,6 +186,9 @@ defmodule Malachi.Console.Access do
             {"GET", ["api", "v1", "lockouts"], :admin},
             # What a manual seal would give up, for the people who may order one.
             {"GET", ["api", "v1", "ranges", "blocked"], :admin},
+            # The audit trail of console changes names who changed what, from where.
+            {"GET", ["api", "v1", "audit"], :admin},
+            {"GET", ["api", "v1", "audit", :param], :admin},
             # Reads of the cluster's operational state.
             {"GET", ["metrics"], :viewer},
             {"GET", ["topic"], :viewer},

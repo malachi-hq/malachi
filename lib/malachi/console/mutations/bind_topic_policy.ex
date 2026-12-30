@@ -103,4 +103,12 @@ defmodule Malachi.Console.Mutations.BindTopicPolicy do
 
   @impl true
   def stale?(reason), do: reason in [:binding_changed, :no_such_topic]
+
+  # The same topic (its root unchanged) now bound to the policy asked for is what the bind asked for: the refusal may
+  # be its own command, sent again to another member after the first committed it.
+  @impl true
+  def reached?(%{policy: name}, plan, {:ok, fresh}),
+    do: fresh.command.root == plan.command.root and fresh.command.policy == name
+
+  def reached?(_request, _plan, _replan), do: false
 end

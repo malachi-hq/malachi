@@ -23,11 +23,13 @@ defmodule Malachi.Console.Api do
   Who the console is talking to, so the shell renders by role instead of discovering a 403 after a click
   (section 6.1 of `docs/design/operator-interfaces.md`, row 2 of table 10.3). It requires a valid session
   or API token and no role: an account with only wire permissions is answered with `role: null` and no capabilities,
-  which is what lets the shell say why it shows nothing.
+  which is what lets the shell say why it shows nothing. `read_only` is true for an API token, which no mutation
+  accepts whatever its owner's role, so the shell offers none.
 
       {
         "username": "alice",
         "authenticated": true,
+        "read_only": false,
         "role": "viewer",
         "capabilities": ["read_cluster"],
         "permissions": ["produce"],
@@ -172,7 +174,9 @@ defmodule Malachi.Console.Api do
   ## `GET /api/v1/policies` and `GET /api/v1/topics/:topic/policy`
 
   The storage policies by name, each with the fields it sets, and the policy one topic is under with every field in
-  effect and where it comes from (`Malachi.Console.PoliciesView`), at the `viewer` role.
+  effect and where it comes from (`Malachi.Console.PoliciesView`), at the `viewer` role. The listing also carries
+  `fields`, every field a policy can set with its type, the machine version that introduced it and the smallest
+  value a bound accepts, which is what a form defining a policy is built from.
 
   ## `GET /api/v1/signals`
 
@@ -201,6 +205,21 @@ defmodule Malachi.Console.Api do
   address, whether the session is bound to it, when it was created, last used and expires, and the node
   that holds it. A session is named by its digest (`Malachi.Console.Access.session_digest/1`), the same
   value the API rate limit's audit events record, and never by any part of its token. Paged oldest first.
+
+  ## `GET /api/v1/audit` and `GET /api/v1/audit/:audit_id`
+
+  The console's changes (Access > Audit, section 6.10), at the `admin` role: every dry run and apply of a mutation,
+  refused ones included, newest first across every alive node (`Malachi.Console.AuditRead`). A row says who asked,
+  from where, what, and its `outcome`: `failure` when it was refused or an outcome linked to it failed, with the
+  problem type the client got as `reason` and `outcome_unknown` when the change may have been applied all the same.
+  Filters: `mutation`, `kind` (`dry_run`, `apply`), `outcome` (`success`, `failure`) and `actor`; anything else is a
+  400. Paged as `Malachi.Console.Page` describes, at most 200 rows a page; a page can be empty and carry a token,
+  when every node walked its bound without a match.
+
+  `GET /api/v1/audit/:audit_id` is one request with every outcome linked to it, from every node, with the entry's
+  `details` (`Malachi.Console.AuditView.json_safe/1`); a 404 when no node holds it. A row whose
+  `outcomes_elsewhere` is true has outcomes written on another node (the one holding a session, a vnode's leader),
+  which only this route gathers.
 
   ## `GET /api/v1/lockouts`
 
@@ -279,6 +298,7 @@ defmodule Malachi.Console.Api do
   alias Malachi.Console.Access
   alias Malachi.Console.AccessView
   alias Malachi.Console.Admission
+  alias Malachi.Console.AuditRead
   alias Malachi.Console.BlockedListing
   alias Malachi.Console.ClusterView
   alias Malachi.Console.Fanout
@@ -389,6 +409,7 @@ defmodule Malachi.Console.Api do
     json(conn, 200, %{
       "username" => subject.username,
       "authenticated" => subject.authenticated,
+      "read_only" => Access.read_only?(subject),
       "role" => role_string(subject.role),
       "capabilities" => Enum.map(Access.capabilities(subject.role), &Atom.to_string/1),
       "permissions" => Enum.map(subject.permissions, &Atom.to_string/1),
@@ -558,6 +579,35 @@ defmodule Malachi.Console.Api do
     end
   end
 
+  defp serve(conn, ["audit"], _subject) do
+    case AuditRead.request(conn.query_params, conn.query_string) do
+      {:ok, query} ->
+        fanout = Fanout.call(:audit, &[AuditRead.node_query(query, &1)], fanout_opts())
+
+        fanout
+        |> AuditRead.page(query, Fanout.partial?(fanout))
+        |> Map.merge(Fanout.members(fanout))
+        |> then(&json(conn, 200, &1))
+
+      :error ->
+        problem(conn, :invalid_request)
+    end
+  end
+
+  defp serve(conn, ["audit", raw_id], _subject) do
+    with {:ok, audit_id} <- Admission.decode_segment(raw_id),
+         true <- AuditRead.audit_id?(audit_id) do
+      fanout = Fanout.call(:audit_linked, [audit_id], fanout_opts())
+
+      case AuditRead.detail(fanout) do
+        {:ok, detail} -> json(conn, 200, Map.merge(detail, Fanout.members(fanout)))
+        :not_found -> not_held(conn, fanout)
+      end
+    else
+      _malformed -> problem(conn, :invalid_request)
+    end
+  end
+
   defp serve(conn, ["lockouts"], _subject) do
     with {:ok, request} <- page_request(conn, lockouts_listing()),
          {:ok, lockouts, sample_members} <- sampled(Samples.lockouts(), :lockouts_unavailable) do
@@ -580,7 +630,7 @@ defmodule Malachi.Console.Api do
 
   defp serve(conn, ["policies"], _subject) do
     case PoliciesView.list() do
-      {:ok, policies} -> json(conn, 200, %{"policies" => policies})
+      {:ok, policies} -> json(conn, 200, %{"policies" => policies, "fields" => PoliciesView.catalogue()})
       {:error, reason} -> problem(conn, reason)
     end
   end
@@ -987,6 +1037,13 @@ defmodule Malachi.Console.Api do
 
   # A test narrows the fan-out to chosen nodes and a stand-in call (`:console_fanout` in the app env).
   defp fanout_opts, do: Application.get_env(:malachi, :console_fanout, [])
+
+  # No node that answered holds it: not there, unless a node that did not answer may.
+  defp not_held(conn, fanout) do
+    if Fanout.partial?(fanout),
+      do: problem(conn, {:unavailable, Fanout.members(fanout)}),
+      else: problem(conn, :not_found)
+  end
 
   # A test points the stream at a hub of its own (`:console_stream` in the app env).
   defp stream_opts, do: Application.get_env(:malachi, :console_stream, [])

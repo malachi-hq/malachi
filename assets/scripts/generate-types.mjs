@@ -1,5 +1,5 @@
-// Generates src/generated/api.ts from docs/api/openapi.json: one type per component schema, and the path, query and
-// answer of every operation. With --check it writes nothing and fails when the file is not current.
+// Generates src/generated/api.ts from docs/api/openapi.json: one type per component schema, the path, query and
+// answer of every read, and the parameters, dry run body, plan and result of every mutation. With --check it writes nothing and fails when the file is not current.
 //
 // It covers the part of JSON Schema the document uses and throws on anything else, so a keyword it does not know
 // stops the build instead of quietly becoming `unknown`.
@@ -92,6 +92,21 @@ export function generate({ components, paths }) {
   lines.push("/** Every GET: what it takes in the query and what it answers. */", "export type Reads = {");
   for (const [path, { get }] of Object.entries(paths)) {
     if (get) lines.push(`"${path}": { query: ${queryOf(get, components.parameters)}; answer: ${answerOf(get)} };`);
+  }
+  lines.push("};", "");
+  lines.push(
+    "/** Every mutation, by its apply's path: its path parameters, the body of its dry run, the plan and the result. */",
+    "export type Mutations = {",
+  );
+  for (const [path, { post }] of Object.entries(paths)) {
+    const preview = paths[`${path}/dry_run`]?.post;
+    if (!post || !preview) continue;
+    const names = [...path.matchAll(/\{(\w+)\}/g)].map(([, name]) => JSON.stringify(name));
+    const body = preview.requestBody?.content?.["application/json"]?.schema;
+    lines.push(
+      `"${path}": { params: ${names.join(" | ") || "never"}; body: ${body ? typeOf(body) : "{ [name: string]: never }"}; ` +
+        `plan: ${answerOf(preview)}; result: ${answerOf(post)} };`,
+    );
   }
   lines.push("};", "");
   return lines.join("\n");

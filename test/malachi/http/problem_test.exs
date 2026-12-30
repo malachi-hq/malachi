@@ -88,6 +88,10 @@ defmodule Malachi.HTTP.ProblemTest do
       end
     end
 
+    test "a console change that failed while checking what changed" do
+      assert {500, "errors.http.internal", %{}} = Problem.from_error(:internal_error)
+    end
+
     test "session and role refusals" do
       assert {401, "errors.auth.unauthenticated", %{}} = Problem.from_error(:authentication_required)
       assert {401, "errors.auth.invalid_credentials", _} = Problem.from_error(:invalid_credentials)

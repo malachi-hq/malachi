@@ -38,5 +38,26 @@ defmodule Malachi.Console.PoliciesView do
     end
   end
 
+  @doc """
+  Every field a policy can set (`Malachi.Cluster.Policy.fields/0`), for a form that defines one: its flat `name`,
+  `type`, the machine version that introduced it (`since`), the smallest value a bound accepts other than `null`
+  (`min`, `null` for a field that is not a bound), whether the cluster has no global value for it
+  (`policy_only`) and the fields it needs set beside it (`requires`). Never the field's path in the policy map,
+  which is the server's own.
+  """
+  @spec catalogue() :: [map()]
+  def catalogue do
+    for field <- Policy.fields() do
+      %{
+        "name" => field.name,
+        "type" => Atom.to_string(field.type),
+        "since" => field.since,
+        "min" => if(field.type == :bound, do: Map.get(field, :min, 0)),
+        "policy_only" => Map.get(field, :policy_only, false),
+        "requires" => Map.get(field, :requires, [])
+      }
+    end
+  end
+
   defp fields(policy), do: Map.new(Policy.to_pairs(policy))
 end

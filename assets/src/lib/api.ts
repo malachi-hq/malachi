@@ -44,10 +44,31 @@ export function readUrl<P extends ReadPath>(path: P, { params, query }: ReadOpti
   return search.size > 0 ? `${filled}?${search}` : filled;
 }
 
+/** A change that was never sent, because the session had ended first: nothing was applied. */
+export class NotSentError extends Error {
+  constructor() {
+    super("the session ended before the change was sent");
+    this.name = "NotSentError";
+  }
+}
+
 // One session per page. When it ends, every request in flight and every one asked for afterwards stops before it
 // is sent: the node charges each expired credential to the address, out of the budget the next login needs.
 let live = new AbortController();
 let onEnd: (problem: Problem) => void = () => {};
+const enders = new Set<() => void>();
+
+/** Calls `listener` every time the session ends, by a logout or a 401; answers how to stop listening. */
+export function whenSessionEnds(listener: () => void): () => void {
+  enders.add(listener);
+  return () => enders.delete(listener);
+}
+
+function end(session: AbortController) {
+  if (session.signal.aborted) return;
+  session.abort();
+  for (const listener of enders) listener();
+}
 
 /** Calls `handler` the first time a request finds the session over. */
 export function onSessionEnd(handler: (problem: Problem) => void) {
@@ -61,7 +82,7 @@ export function startSession() {
 
 /** Stops everything the session was doing. */
 export function endSession() {
-  live.abort();
+  end(live);
 }
 
 /** Sends a request of the session: throws `ApiError` for a refusal and `UnreachableError` for no answer. */
@@ -71,12 +92,29 @@ export async function request(url: string, init: RequestInit = {}): Promise<Resp
   const response = await send(url, { ...init, signal });
   if (response.ok) return response;
 
+  throw await refusal(session, response);
+}
+
+/**
+ * Sends a change. It is never sent once the session has ended (`NotSentError`), and once sent it is never stopped:
+ * neither a logout nor a 401 on another request cuts it off, since the node may already be applying it.
+ */
+export async function applyRequest(url: string, init: RequestInit = {}): Promise<Response> {
+  const session = live;
+  if (session.signal.aborted) throw new NotSentError();
+  const { signal: _ignored, ...unstoppable } = init;
+  const response = await send(url, unstoppable);
+  if (response.ok) return response;
+  throw await refusal(session, response);
+}
+
+async function refusal(session: AbortController, response: Response) {
   const problem = await readProblem(response);
   if (problem.status === 401 && !session.signal.aborted) {
-    session.abort();
+    end(session);
     onEnd(problem);
   }
-  throw new ApiError(problem);
+  return new ApiError(problem);
 }
 
 /** Reads `path` of the API. */

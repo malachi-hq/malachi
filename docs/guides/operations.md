@@ -70,6 +70,18 @@ routes scripts use (`/topic`, `/rate_limits`, `/users`, `/policies`).
 - **Who may read what.** The pages hold no data and need no login; the `/api/v1` routes do, with
   `Authorization: Bearer` or the `malachi_token` cookie a login sets. Each route requires a console role
   ([console roles](authentication.md#console-roles)), and `GET /api/v1/me` says who the session is.
+- **What the console changed.** `GET /api/v1/audit`, at the `admin` role, lists every dry run and apply of a
+  console change across the cluster, newest first, refused ones included, filtered by `mutation`, `kind`,
+  `outcome` and `actor`, at most 200 a page. `GET /api/v1/audit/<audit_id>` is one of them with what it did on
+  every node; the `audit_id` is the one every answer of a change carries. A refused apply is listed as a
+  `failure` with the problem it was answered with, and `outcome_unknown: true` when it may have been applied all
+  the same: look at the object before you try again. Each node keeps its own 30 days, in memory, so a node that
+  restarted lists nothing older; an audit file, when one is configured, keeps every entry. With authentication disabled anyone who
+  reaches the port reads it, as the sessions list.
+- **Two answers every change can give.** A change whose code fails while it is applied answers
+  `503 errors.cluster.control_plane_unavailable` with `reason: outcome_unknown`, since it may have been applied
+  first: look at the object again. One whose code fails while it works out what changed after a refusal answers
+  `500 errors.http.internal`, and nothing was applied. Both carry the `audit_id`, and the node's log has the error.
 - **Producers.** `GET /api/v1/producers`, at the `viewer` role, lists the producer streams open on the
   node that answers, oldest first: each stream's topic, range, segment and primary, the label the client
   opened it with, the client's address, its window, its next and acknowledged sequences and what it has
@@ -1392,6 +1404,7 @@ What can answer instead of a change:
 | the floor was not accepted | 409 `errors.flags.floor_not_accepted` | the accepted release is missing or is not the floor. The answer names it |
 | the flag is no longer in the state you saw | 409 `errors.mutations.state_changed` | someone else changed it. Look again before repeating the command |
 | the change cannot be audited | 503 `errors.mutations.audit_unavailable` | the audit file cannot be written. Fix it (`MALACHI_AUDIT_LOG_FILE`) |
+| the server failed while it checked what changed | 500 `errors.http.internal` | nothing was applied. The node's log has the error, with the `audit_id` of the answer |
 
 A metadata group that is behind, such as one a split has just created, gets record segments until it catches up, and no
 produce stops for it.

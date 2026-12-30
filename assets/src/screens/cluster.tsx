@@ -180,6 +180,7 @@ function Machines() {
 }
 
 const flagsOf = ({ flags }: Flags) => flags;
+const flagsKey = ["read", "/api/v1/flags"];
 
 const flagColumns = ({ t }: Translator): Column<Flag>[] => [
   { id: "flag", header: t("flag.label"), value: ({ name }) => name, mono: true },
@@ -202,13 +203,36 @@ const flagColumns = ({ t }: Translator): Column<Flag>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
-    cell: ({ state, pausable }) =>
+    cell: ({ name, state, pausable, accept_floor }) =>
       state !== "on" ? (
-        <MutationButton size="xs" needs="admin">
+        <MutationButton
+          size="xs"
+          needs="admin"
+          title={t("flag.enable_what", { flag: name })}
+          change={{
+            path: "/api/v1/flags/{flag}/enable",
+            params: { flag: name },
+            // The floor it needs is accepted here, where the dialog says what it means, never left to a default.
+            body: accept_floor ? { accept_floor } : {},
+            label: t("flag.enable_what", { flag: name }),
+            invalidates: [flagsKey],
+          }}
+        >
           {t("flag.enable")}
         </MutationButton>
       ) : pausable ? (
-        <MutationButton size="xs" needs="admin">
+        <MutationButton
+          size="xs"
+          needs="admin"
+          title={t("flag.pause_what", { flag: name })}
+          change={{
+            path: "/api/v1/flags/{flag}/pause",
+            params: { flag: name },
+            body: {},
+            label: t("flag.pause_what", { flag: name }),
+            invalidates: [flagsKey],
+          }}
+        >
           {t("flag.pause")}
         </MutationButton>
       ) : null,

@@ -92,6 +92,15 @@ defmodule Malachi.Console.ApiMeTest do
       on_exit(fn -> Application.put_env(:malachi, :dashboard_auth_enabled, true) end)
 
       assert %{status: 200, json: %{"username" => nil, "authenticated" => false, "role" => "admin"}} = me(nil)
+      assert %{json: %{"read_only" => false}} = me(nil)
+    end
+
+    test "an API token is read only whatever its owner's role, and a session is not" do
+      session = AccessHelper.account!("me_token_owner", [], :admin)
+      assert %{status: 200, json: %{"read_only" => false, "role" => "admin"}} = me(session)
+
+      token = AccessHelper.api_token!("me_token_owner")
+      assert %{status: 200, json: %{"read_only" => true, "username" => "me_token_owner"}} = me(token)
     end
 
     test "it spends the session's API budget" do
