@@ -80,10 +80,10 @@ impl Theme {
         Style::new().add_modifier(Modifier::BOLD)
     }
 
-    /// The row the keys act on.
+    /// The row the keys act on. One pair of colours for all of it: each colour reversed on its own would leave patches.
     #[must_use]
     pub fn selected(&self) -> Style {
-        Style::new().add_modifier(Modifier::REVERSED)
+        self.base().remove_modifier(Modifier::DIM).add_modifier(Modifier::REVERSED)
     }
 
     /// A state's shape. Its word stays in the colour of the text.

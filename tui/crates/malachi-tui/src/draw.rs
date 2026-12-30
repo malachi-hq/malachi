@@ -172,7 +172,9 @@ impl Painter<'_> {
         Block::new().borders(Borders::ALL).border_set(self.marks.border).border_style(border).render(area, self.buffer);
         let room = usize::from(area.width).saturating_sub(6);
         let corner_room = corner.width().min(room);
-        let style = if focused { self.theme.accent().add_modifier(Modifier::BOLD) } else { self.theme.title() };
+        // the name is text, and lies on the border: without a colour of its own it would keep the border's faint one
+        let name = if focused { self.theme.accent() } else { self.theme.base().remove_modifier(Modifier::DIM) };
+        let style = name.patch(self.theme.title());
         if !title.is_empty() {
             let title = format!(" {} ", cut(title, room.saturating_sub(corner_room + 3).max(1), self.marks));
             self.put(area.x + 1, area.y, room + 2, &title, style);
@@ -312,6 +314,7 @@ impl Painter<'_> {
         for (at, row) in held.shown.iter().enumerate().skip(first).take(held.height) {
             let Some(row) = table.rows.get(*row) else { continue };
             let line = Rect { x: area.x, y, width: area.width, height: 1 };
+            let mut bars: Vec<Rect> = Vec::new();
             match row.cells.as_slice() {
                 [only] if table.columns.len() > 1 => {
                     self.cell(area.x + 2, y, usize::from(area.width).saturating_sub(2), only, false);
@@ -322,6 +325,9 @@ impl Painter<'_> {
                         let right = table.columns.get(*column).is_some_and(|column| column.right);
                         if let Some(cell) = cells.get(*column) {
                             self.cell(x, y, *width, cell, right);
+                            if cell.bar.is_some() {
+                                bars.push(Rect { x, y, width: columns(*width), height: 1 });
+                            }
                         }
                         x += columns(width + GAP);
                     }
@@ -329,7 +335,16 @@ impl Painter<'_> {
             }
             if focused && at == held.at() {
                 self.put(area.x, y, 1, self.marks.selected, Style::new());
-                self.buffer.set_style(line, self.theme.selected());
+                let selected = self.theme.selected();
+                for place in line.positions() {
+                    let Some(cell) = self.buffer.cell_mut(place) else { continue };
+                    // reversed, what is full of a bar would look empty
+                    let block =
+                        !cell.symbol().is_ascii() && [self.marks.full, self.marks.empty].contains(&cell.symbol());
+                    if !block && !bars.iter().any(|bar| bar.contains(place)) {
+                        cell.set_style(selected);
+                    }
+                }
             }
             self.hits.add(line, Target::Row { panel: spot, row: at });
             y += 1;
@@ -608,9 +623,11 @@ fn places(fields: &[Field], width: usize) -> Vec<Part> {
 
 #[cfg(test)]
 mod tests {
-    use malachi_tui_core::state::Glyphs;
+    use malachi_tui_core::state::{Glyphs, State};
+    use malachi_tui_core::theme::{Depth, Scheme};
 
     use super::*;
+    use crate::page::{Column, Row};
 
     #[test]
     fn text_is_broken_between_words_and_long_words_within() {
@@ -643,12 +660,7 @@ mod tests {
     #[test]
     fn a_chart_never_draws_a_measure_as_a_hole() {
         let marks = Marks::of(Glyphs::Unicode);
-        let theme = Theme::new(
-            malachi_tui_core::theme::Depth::None,
-            malachi_tui_core::theme::Scheme::Dark,
-            false,
-            Glyphs::Unicode,
-        );
+        let theme = Theme::new(Depth::None, Scheme::Dark, false, Glyphs::Unicode);
         let one = |points| Series { label: SafeText::new("a"), points, last: SafeText::new("9") };
         let drawn = |points: Vec<Option<f64>>, rows| -> Vec<String> {
             chart(&[one(points)], 9, rows, &theme, marks).iter().map(ToString::to_string).collect()
@@ -656,6 +668,59 @@ mod tests {
         assert_eq!(drawn(vec![Some(0.0), None, Some(1.0), Some(8.0)], 1), ["a ▁ ▁█  9"]);
         assert_eq!(drawn(vec![Some(0.0), Some(8.0)], 2), ["a   ██  9", "  ▁▁██   "]);
         assert_eq!(drawn(vec![Some(0.0); 4], 1), ["a ▁▁▁▁  9"], "nothing at all is still a measure");
+    }
+
+    #[test]
+    fn the_name_of_a_panel_is_as_plain_as_text_and_the_row_the_keys_act_on_is_one_colour_but_for_its_bar() {
+        let marks = Marks::of(Glyphs::Unicode);
+        for depth in [Depth::Truecolor, Depth::Ansi256, Depth::Ansi16, Depth::None] {
+            for scheme in [Scheme::Dark, Scheme::Light] {
+                let theme = Theme::new(depth, scheme, true, Glyphs::Unicode);
+                let row = vec![
+                    Cell::state(State::Active, SafeText::new("on")),
+                    Cell::muted(SafeText::new("m")),
+                    Cell::bar(1.0),
+                ];
+                let table = Table {
+                    columns: vec![Column::default(), Column::default(), Column::default()],
+                    rows: vec![Row { cells: row, ..Row::default() }],
+                };
+                let keys = SafeText::new(&format!("{}{} 0x00", marks.full, marks.empty));
+                let ranges = Table {
+                    columns: vec![Column::default()],
+                    rows: vec![Row { cells: vec![Cell::text(keys)], ..Row::default() }],
+                };
+                let mut held = Held::default();
+                held.arrange(&table);
+                let area = Rect { x: 0, y: 0, width: 40, height: 4 };
+                let (mut buffer, mut hits) = (Buffer::empty(area), Hits::default());
+                buffer.set_style(area, theme.base());
+                let mut painter = Painter { buffer: &mut buffer, hits: &mut hits, theme: &theme, marks };
+                painter.frame(area, "Nodes", "", false);
+                painter.table(Rect { y: 1, height: 1, ..area }, &table, &mut held, 0, true, "");
+                painter.table(Rect { y: 2, height: 1, ..area }, &ranges, &mut held, 0, true, "");
+                let turned = |x| buffer[(x, 2)].modifier.contains(Modifier::REVERSED);
+                assert_eq!([turned(2), turned(3), turned(4), turned(5)], [false, false, true, true]);
+
+                let plain = theme.base().fg;
+                assert_eq!(buffer[(2, 0)].symbol(), "N");
+                assert_eq!(buffer[(2, 0)].style().fg, plain, "{depth:?} {scheme:?}");
+                assert!(!buffer[(2, 0)].modifier.contains(Modifier::DIM));
+                assert_eq!(buffer[(0, 0)].style().fg, theme.border().fg);
+
+                let line: Vec<_> = (0..40).map(|x| buffer[(x, 1)].clone()).collect();
+                let (bar, rest): (Vec<_>, Vec<_>) = line.into_iter().partition(|cell| cell.symbol() == marks.full);
+                assert_ne!(bar.len(), 0);
+                assert!(bar.iter().all(|cell| {
+                    cell.style().fg == theme.series(0).fg && !cell.modifier.contains(Modifier::REVERSED)
+                }));
+                assert!(rest.iter().all(|cell| {
+                    cell.style().fg == plain
+                        && cell.modifier.contains(Modifier::REVERSED)
+                        && !cell.modifier.contains(Modifier::DIM)
+                }));
+            }
+        }
     }
 
     #[test]
