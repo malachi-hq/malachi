@@ -37,6 +37,7 @@ pub struct Reply {
     // declares more than it sends, as a connection that breaks half way
     cut: bool,
     held: bool,
+    late: Duration,
     silent: bool,
     headers: Vec<(&'static str, String)>,
 }
@@ -46,12 +47,26 @@ impl Reply {
         Self::file("application/json", body.to_string().into_bytes()).with_status(status)
     }
 
+    /// The session a code is worth.
+    pub fn session() -> Self {
+        Self::json(200, &json!({ "s": "ok", "token": TOKEN }))
+    }
+
     pub fn refusal(status: u16, kind: &str) -> Self {
         Self::json(status, &json!({ "type": kind, "status": status }))
     }
 
     pub fn file(kind: &'static str, body: Vec<u8>) -> Self {
-        Self { status: 200, kind, body, cut: false, held: false, silent: false, headers: Vec::new() }
+        Self {
+            status: 200,
+            kind,
+            body,
+            cut: false,
+            held: false,
+            late: Duration::ZERO,
+            silent: false,
+            headers: Vec::new(),
+        }
     }
 
     /// Events, after which the connection closes.
@@ -71,6 +86,12 @@ impl Reply {
     /// Keeps the connection open after what it says, until the client leaves.
     pub fn held(mut self) -> Self {
         self.held = true;
+        self
+    }
+
+    /// Says it only after a while.
+    pub fn late(mut self, by: Duration) -> Self {
+        self.late = by;
         self
     }
 
@@ -188,12 +209,16 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     } else if !reply.held && reply.status != 204 {
         head.push(format!("content-length: {}", reply.body.len()));
     }
+    std::thread::sleep(reply.late);
+    if reply.held {
+        // before a word is said: who heard it counts on it being open
+        lock(state).open += 1;
+    }
     if !reply.silent {
         let _ = stream.write_all((head.join("\r\n") + "\r\n\r\n").as_bytes());
         let _ = stream.write_all(&reply.body);
     }
     if reply.held {
-        lock(state).open += 1;
         // nothing more is sent, so a read ends only when the client leaves
         let _ = stream.read(&mut [0; 1]);
         lock(state).open -= 1;
@@ -230,7 +255,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Seen> {
 
 fn default_reply(seen: &Seen) -> Reply {
     match (seen.method.as_str(), seen.path.as_str()) {
-        ("POST", "/cli/token") => return Reply::json(200, &json!({ "s": "ok", "token": TOKEN })),
+        ("POST", "/cli/token") => return Reply::session(),
         ("POST", "/logout") => return Reply::json(200, &json!({ "s": "ok" })),
         ("GET", _) => {}
         _ => return Reply::refusal(405, "errors.http.method_not_allowed"),

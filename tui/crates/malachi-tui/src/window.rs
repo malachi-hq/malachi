@@ -409,6 +409,8 @@ fn over(console: &mut Console, painter: &mut Painter<'_>, area: Rect) {
                 painter.put(inner.x, inner.y + 1, inner.width.into(), no_match, painter.theme.muted());
             }
             let at = place_of(chosen.as_ref(), &picks);
+            // what enter is on is what is seen marked
+            *chosen = picks.get(at).map(|pick| pick.does.clone());
             let top = (at + 1).saturating_sub(rows.into());
             console.offered = picks.iter().map(|pick| pick.does.clone()).collect();
             let kinds = picks.iter().map(|pick| pick.kind.width()).max().unwrap_or(0);

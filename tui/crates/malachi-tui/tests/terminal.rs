@@ -596,17 +596,22 @@ fn a_session_is_ended_even_when_the_login_stops_half_way() {
 }
 
 #[test]
-fn a_session_the_node_may_have_opened_is_waited_for_and_said() {
-    let node = FakeNode::start();
-    node.always("/cli/token", Reply::silence());
-    let mut tty = Tty::open(&[&node.origin()], &[]);
-    tty.sign_in();
-    tty.wait_until("the code sent", |_| node.seen_at("/cli/token").len() == 1);
-    tty.keys("\x03");
-    let (well, raw) = tty.end();
-    assert!(well);
-    assert_given_back(&raw);
-    assert!(raw.contains("lasts there until it expires"), "{raw}");
+fn a_session_the_node_may_have_opened_is_waited_for_and_ended_or_said() {
+    // whether the node says it opened one, after the operator left
+    for answers in [true, false] {
+        let node = FakeNode::start();
+        let reply = if answers { Reply::session().late(Duration::from_millis(500)) } else { Reply::silence() };
+        node.always("/cli/token", reply);
+        let mut tty = Tty::open(&[&node.origin()], &[]);
+        tty.sign_in();
+        tty.wait_until("the code sent", |_| node.seen_at("/cli/token").len() == 1);
+        tty.keys("\x03");
+        let (well, raw) = tty.end();
+        assert!(well);
+        assert_given_back(&raw);
+        assert_eq!(node.seen_at("/logout").len(), usize::from(answers));
+        assert_eq!(raw.contains("lasts there until it expires"), !answers, "{raw}");
+    }
 }
 
 #[test]

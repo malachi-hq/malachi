@@ -546,9 +546,8 @@ impl Console {
             (Modal::Pick { .. }, Key::Up) => self.choose_pick(-1),
             (Modal::Pick { .. }, Key::Down | Key::Tab) => self.choose_pick(1),
             (Modal::Pick { chosen, .. }, Key::Enter) => {
-                let marked = chosen.take().or_else(|| self.offered.first().cloned());
-                // one that went away since it was drawn is not another: the next frame shows what is left
-                let still = marked.filter(|does| self.picks().iter().any(|pick| pick.does == *does));
+                // one that went away since it was drawn is not another: the next frame chooses of what is left
+                let still = chosen.take().filter(|does| self.picks().iter().any(|pick| pick.does == *does));
                 self.pick(still, effects);
             }
             (Modal::Pick { line, chosen, .. }, key) => {

@@ -882,11 +882,31 @@ fn enter_does_nothing_when_what_it_is_on_went_away() {
     stage.send(Event::Key(Key::Enter));
     assert!(stage.console.nav.modal().is_some(), "the list stays, to choose again");
     assert_eq!(stage.done.len(), before);
-    // what is drawn now is what the next one is on
+    // what is drawn now is what the next one is on, whatever arrives before it
     stage.draw();
+    stage.told(and_topic("a-new-one"));
     stage.press([Key::Enter]);
     assert!(stage.console.nav.modal().is_none());
     assert_eq!(topic(&mut stage), shown);
+}
+
+#[test]
+fn enter_is_on_what_is_marked_after_what_was_chosen_went_away() {
+    let mut stage = console(NARROW);
+    stage.keys("6t");
+    let offered = stage.console.offered.clone();
+    stage.press(vec![Key::Down; offered.len() - 1]);
+    let [crate::overlay::Does::About(first), .., crate::overlay::Does::About(gone)] = offered.as_slice() else {
+        panic!("two topics are offered")
+    };
+    let mut without = crate::stage::fake_node::snapshot();
+    without["topics"].as_array_mut().unwrap().retain(|topic| topic["name"] != gone.as_str());
+    stage.told(without);
+    stage.draw();
+    stage.press([Key::Enter]);
+    assert!(stage.console.nav.modal().is_none());
+    let text = stage.text();
+    assert!(text.lines().any(|line| line.contains("Topic ") && line.contains(first.as_str())), "{text}");
 }
 
 #[test]
