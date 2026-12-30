@@ -174,9 +174,14 @@ defmodule Malachi.Broker.SealedReadsTest do
       SealedReads.close(:k)
       refute_received {:sealed_read_due, _key, _due}
 
-      assert {:ok, [_record]} = read(:k, segment, 0, 1)
-      %{due: due} = Process.get({SealedReads, :k})
-      assert {_streams, []} = ConsumeStreams.handle_message(ConsumeStreams.new(), {:sealed_read_due, :k, due})
+      # The message is the one the timer was set with, 30 seconds ahead, and not one written here.
+      test = self()
+      timer = {:erlang, :send_after, 3}
+      calls = CallTrace.calls([timer], fn -> assert {:ok, [_record]} = read(:k, segment, 0, 1) end)
+      assert [due] = for({:erlang, :send_after, [30_000, ^test, message]} <- calls, do: message)
+      assert Process.read_timer(Process.get({SealedReads, :k}).timer) in 1..30_000
+
+      assert {_streams, []} = ConsumeStreams.handle_message(ConsumeStreams.new(), due)
       assert ConsumeLimits.in_use().sealed_files == 0
     end
 

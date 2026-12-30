@@ -2,6 +2,8 @@ defmodule Malachi.ConsumeLimitsTest do
   # async: false: two tests read the application environment, and one the process the application started.
   use ExUnit.Case, async: false
 
+  import Malachi.Test.PollingHelper
+
   alias Malachi.ConsumeLimits
 
   @mib 1024 * 1024
@@ -32,6 +34,9 @@ defmodule Malachi.ConsumeLimitsTest do
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
   end
+
+  # The limits are told of a death by a message of their own, in no order with the one `kill/1` waits for.
+  defp comes_to_hold(limits, held), do: wait_until!(fn -> ConsumeLimits.in_use(limits) == held end)
 
   describe "settings/3" do
     test "the defaults, whose quota follows the largest batch" do
@@ -151,7 +156,7 @@ defmodule Malachi.ConsumeLimitsTest do
       assert ConsumeLimits.in_use(limits) == %{sealed_files: 1, large_frame_bytes: 50}
 
       kill(pid)
-      assert ConsumeLimits.in_use(limits) == %{sealed_files: 0, large_frame_bytes: 20}
+      comes_to_hold(limits, %{sealed_files: 0, large_frame_bytes: 20})
     end
 
     test "giving back does not leave the holder's death to give it back again" do
@@ -166,7 +171,7 @@ defmodule Malachi.ConsumeLimitsTest do
 
       assert ConsumeLimits.in_use(limits).large_frame_bytes == 10
       kill(pid)
-      assert ConsumeLimits.in_use(limits).large_frame_bytes == 0
+      comes_to_hold(limits, %{sealed_files: 0, large_frame_bytes: 0})
     end
 
     test "a process that is gone or does not answer refuses, and what it grants too late is given back" do
