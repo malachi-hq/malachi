@@ -1,0 +1,31 @@
+[workspace]
+members = ["crates/malachi-client", "crates/malachi-tui-core", "crates/malachi-tui"]
+resolver = "3"
+
+[workspace.package]
+# The release's tag names the version of the binary (MALACHI_TUI_VERSION); nothing here is published.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101.0"
+license = "MIT"
+repository = "https://github.com/malachi-hq/malachi"
+publish = false
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+await_holding_lock = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
