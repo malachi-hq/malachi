@@ -259,6 +259,10 @@ defmodule GrowChaosTest do
       logs)
         [ "$2" = "malachi-cluster-${STUB_REFUSED:-}" ] && echo "REFUSING TO START (exit 78): stub"
         [ "$2" = malachi-cluster-1 ] && shrunk && echo "Shrinking a cluster to one node in place is not supported"
+        # What a node logs after it. A reader that leaves early fails the command here, as it does the real one.
+        for n in $(seq 1 2000); do
+          echo "$n: a line long enough that all of them together do not fit in the buffer of a pipe" 2>/dev/null || exit 1
+        done
         exit 0 ;;
       exec)
         case "$*" in
