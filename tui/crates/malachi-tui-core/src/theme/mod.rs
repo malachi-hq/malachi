@@ -10,7 +10,7 @@ mod detect;
 mod generated;
 pub mod probe;
 
-pub use detect::{ColorMode, Depth, Environment, Scheme, SchemeMode};
+pub use detect::{Background, ColorMode, Depth, Environment, Scheme, SchemeMode};
 pub use generated::{Palette, Surface};
 use ratatui::style::{Modifier, Style};
 
@@ -30,10 +30,9 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// The theme of a depth and a scheme. `painted` paints the background and the foreground, which are otherwise the
-    /// terminal's own.
+    /// The theme of a depth and a scheme.
     #[must_use]
-    pub const fn new(depth: Depth, scheme: Scheme, painted: bool, glyphs: Glyphs) -> Self {
+    pub const fn new(depth: Depth, scheme: Scheme, background: Background, glyphs: Glyphs) -> Self {
         let (palette, surface) = match (depth, scheme) {
             (Depth::Truecolor, Scheme::Light) => (generated::TRUECOLOR_LIGHT, Some(generated::PAINTED_TRUECOLOR_LIGHT)),
             (Depth::Truecolor, Scheme::Dark) => (generated::TRUECOLOR_DARK, Some(generated::PAINTED_TRUECOLOR_DARK)),
@@ -43,7 +42,11 @@ impl Theme {
             (Depth::Ansi16, Scheme::Dark) => (generated::ANSI16, Some(generated::PAINTED_ANSI16_DARK)),
             (Depth::None, _) => (generated::NONE, None),
         };
-        Self { depth, scheme, glyphs, palette, surface: if painted { surface } else { None } }
+        let surface = match background {
+            Background::Terminal => None,
+            Background::Painted => surface,
+        };
+        Self { depth, scheme, glyphs, palette, surface }
     }
 
     /// What everything lies on.
@@ -130,7 +133,7 @@ mod tests {
     const DEPTHS: [Depth; 4] = [Depth::Truecolor, Depth::Ansi256, Depth::Ansi16, Depth::None];
 
     fn theme(depth: Depth, scheme: Scheme) -> Theme {
-        Theme::new(depth, scheme, false, Glyphs::Unicode)
+        Theme::new(depth, scheme, Background::Terminal, Glyphs::Unicode)
     }
 
     /// What the token file says a token is, in the words ratatui writes a colour with.
@@ -177,7 +180,7 @@ mod tests {
             for scheme in [Scheme::Light, Scheme::Dark] {
                 let own = theme(depth, scheme).base();
                 assert_eq!(format!("{:?}{:?}", own.bg.unwrap(), own.fg.unwrap()), "ResetReset");
-                let painted = Theme::new(depth, scheme, true, Glyphs::Unicode).base();
+                let painted = Theme::new(depth, scheme, Background::Painted, Glyphs::Unicode).base();
                 assert_eq!(own == painted, depth == Depth::None);
                 assert_eq!(painted.bg == painted.fg, depth == Depth::None);
             }

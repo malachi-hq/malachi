@@ -21,8 +21,9 @@ mod version;
 mod window;
 
 use std::error::Error;
+use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{Command, ExitCode, Stdio};
@@ -30,10 +31,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::EventStream;
-use malachi_client::api::{GetMe, Me, Problem};
+use malachi_client::api::{GetMe, Me};
 use malachi_client::catalog::{Catalog, Locale};
-use malachi_client::failure::Failure;
-use malachi_client::http::{BadAddress, Node, Origin, Session};
+use malachi_client::http::{BadAddress, Node, Origin, Plaintext, Session};
 use malachi_client::login::{Callback, Login};
 use malachi_tui_core::run;
 use malachi_tui_core::terminal::{Clicks, Out, Screen};
@@ -85,9 +85,9 @@ fn main() -> ExitCode {
 }
 
 fn start(args: &Args) -> Result<(), Box<dyn Error>> {
-    let origin = origin_of(&args.address, args)?;
+    let origin = origin_of("the address", &args.address, args.plaintext)?;
     let seen_at = match &args.login_url {
-        Some(address) => origin_of(address, args)?,
+        Some(address) => origin_of("--login-url", address, args.plaintext)?,
         None => origin.clone(),
     };
     let agent = format!("malachi-tui/{}", version::version());
@@ -104,21 +104,47 @@ fn start(args: &Args) -> Result<(), Box<dyn Error>> {
     // a terminal that does not answer is one that does not say
     let answer =
         if environment.can_be_asked() { probe::ask(probe::WAIT).unwrap_or_default() } else { probe::Answer::default() };
-    let around = Surroundings { environment, answer, language: language(variable), kept_in: kept_in(&file, variable) };
-    let local = args.browser && has_browser(variable, |path| Path::new(path).exists());
+    let around = Surroundings {
+        environment,
+        answer,
+        language: language(variable),
+        zone: args.zone.clone(),
+        kept_in: kept_in(&file, variable),
+    };
+    let local = opens_browser(args, variable, |path| Path::new(path).exists());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let app = Whole { nodes, local, file, readable, prefs, saved, around, screen };
     let ended = runtime.block_on(app.run());
     // whatever still runs is not worth waiting for
     runtime.shutdown_background();
-    ended
+    if let Some(words) = ended? {
+        // a terminal that went away hears nothing, and there is nobody left to tell
+        let _ = writeln!(io::stderr(), "malachi-tui: {words}");
+    }
+    Ok(())
 }
 
-fn origin_of(address: &str, args: &Args) -> Result<Origin, String> {
-    Origin::new(address, args.allow_plaintext).map_err(|error| match error {
-        BadAddress::Plaintext => format!("{error}: use https, or --allow-plaintext to accept that"),
-        _ => error.to_string(),
-    })
+/// Which address cannot be used, and why. It never shows the address: there may be a password in it.
+#[derive(Debug)]
+struct WrongAddress {
+    called: &'static str,
+    why: BadAddress,
+}
+
+impl fmt::Display for WrongAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.called, self.why)?;
+        if self.why == BadAddress::Plaintext {
+            f.write_str(": use https, or --allow-plaintext to accept that")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for WrongAddress {}
+
+fn origin_of(called: &'static str, address: &str, plaintext: Plaintext) -> Result<Origin, WrongAddress> {
+    Origin::new(address, plaintext).map_err(|why| WrongAddress { called, why })
 }
 
 /// The language the system is in, as POSIX has it told.
@@ -135,6 +161,11 @@ fn kept_in(file: &File, variable: impl Fn(&str) -> Option<String>) -> Option<Str
     let path = file.path()?;
     let short = variable("HOME").and_then(|home| Some(Path::new("~").join(path.strip_prefix(home).ok()?)));
     Some(short.as_deref().unwrap_or(path).display().to_string())
+}
+
+/// Whether the login opens a browser: there is one to see, and the operator did not ask for none.
+fn opens_browser(args: &Args, variable: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> bool {
+    args.browser && has_browser(variable, exists)
 }
 
 /// Whether a browser this program opens shows where the operator is, and reaches a port of this machine.
@@ -163,10 +194,13 @@ type Stop = Pin<Box<dyn Future<Output = ()>>>;
 
 fn stopped() -> io::Result<Stop> {
     let (mut ended, mut hung_up) = (signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
+    // the keys are read as they are typed, so this is not control and C: another program sent it
+    let mut interrupted = signal(SignalKind::interrupt())?;
     Ok(Box::pin(async move {
         tokio::select! {
             _ = ended.recv() => {}
             _ = hung_up.recv() => {}
+            _ = interrupted.recv() => {}
         }
     }))
 }
@@ -183,44 +217,68 @@ struct Whole {
     screen: Screen,
 }
 
+/// Whether the node heard that a session is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Goodbye {
+    Heard,
+    /// It could not be told, so the session lasts there until it expires.
+    Unheard,
+}
+
+async fn leave(session: &Session) -> Goodbye {
+    match tokio::time::timeout(GOODBYE, session.logout()).await {
+        Ok(Ok(())) => Goodbye::Heard,
+        Ok(Err(_)) | Err(_) => Goodbye::Unheard,
+    }
+}
+
 impl Whole {
-    async fn run(mut self) -> Result<(), Box<dyn Error>> {
+    /// Answers what is left to say once the terminal is given back.
+    async fn run(mut self) -> Result<Option<&'static str>, Box<dyn Error>> {
         let mut stop = stopped()?;
-        let mut window = self.screen.open(self.around.colored(self.prefs), false)?;
-        let mut ended = None;
-        while let Some((session, me)) = self.sign_in(&mut window, &mut stop, ended.as_ref()).await? {
+        let mut window = self.screen.open(self.around.colored(self.prefs), Clicks(false))?;
+        let mut last = None;
+        let goodbye = loop {
+            let (session, me) = match self.sign_in(&mut window, &mut stop, last.as_ref()).await? {
+                Ok(signed_in) => signed_in,
+                Err(goodbye) => break goodbye,
+            };
             let end = self.console(&mut window, &mut stop, &session, me).await;
             // unless the node ended it, it is told, so that nothing is left for anybody to find
-            let _ = tokio::time::timeout(GOODBYE, session.logout()).await;
+            let goodbye = leave(&session).await;
             match end? {
-                Some(End::Session(why)) => ended = Some(why),
-                Some(End::Quit) | None => break,
+                Some(ended @ End::Session(_)) => last = Some(ended),
+                Some(End::Quit) | None => break goodbye,
             }
-        }
-        Ok(())
+        };
+        let locale = Locale::resolve(self.prefs.locale, None, &self.around.language);
+        Ok((goodbye == Goodbye::Unheard).then(|| Catalog::of(locale).text("tui.goodbye.unheard")))
     }
 
+    /// Answers who signed in, or how it was left when the operator gave up.
     async fn sign_in(
         &self,
         window: &mut Window,
         stop: &mut Stop,
-        ended: Option<&Option<Box<Problem>>>,
-    ) -> Result<Option<(Session, Me)>, Box<dyn Error>> {
+        last: Option<&End>,
+    ) -> Result<Result<(Session, Me), Goodbye>, Box<dyn Error>> {
         crossterm::execute!(window.backend_mut(), Clicks(false))?;
         let (node, seen_at) = &self.nodes;
         let catalog = Catalog::of(Locale::resolve(self.prefs.locale, None, &self.around.language));
         let theme = self.around.theme(self.prefs);
         let origins = (node.origin().clone(), seen_at.clone());
         let mut app = Signin::new(origins, self.local, catalog, theme, Rc::new(Instant::now));
-        if let Some(why) = ended {
+        if let Some(End::Session(why)) = last {
             app = app.after(why.as_deref());
         }
         let (messages, arrives) = mpsc::channel(4);
-        let mut work = JoinSet::new();
-        login(signin::Effect::Try, node, &messages, &mut work, catalog);
-        let perform = |effect, _: &mut Window| login(effect, node, &messages, &mut work, catalog);
-        run(&mut app, window, EventStream::new(), arrives, stop, perform).await?;
-        Ok(app.done.map(|done| *done))
+        let mut work = Work::new(node.clone(), messages, catalog);
+        work.perform(signin::Effect::Try);
+        run(&mut app, window, EventStream::new(), arrives, stop, |effect, _: &mut Window| work.perform(effect)).await?;
+        Ok(match app.done {
+            Some(signed_in) => Ok(*signed_in),
+            None => Err(work.give_back().await),
+        })
     }
 
     async fn console(
@@ -257,38 +315,87 @@ impl Whole {
     }
 }
 
-/// Starts what the login says and answers at once.
-fn login(
-    effect: signin::Effect,
-    node: &Node,
-    messages: &mpsc::Sender<signin::Message>,
-    work: &mut JoinSet<()>,
+/// What is under way for a login. Dropping it stops all of it.
+struct Work {
+    node: Node,
+    messages: mpsc::Sender<signin::Message>,
     catalog: &'static Catalog,
-) {
-    let (node, messages) = (node.clone(), messages.clone());
-    match effect {
-        signin::Effect::Try => {
-            work.spawn(async move {
-                let _ = messages.send(signin::Message::In(who(node.without_login()).await)).await;
-            });
+    asking: JoinSet<()>,
+    /// Each answers the session it opened, or how that was left when there is none any more.
+    opening: JoinSet<Result<Session, Goodbye>>,
+}
+
+impl Work {
+    fn new(node: Node, messages: mpsc::Sender<signin::Message>, catalog: &'static Catalog) -> Self {
+        Self { node, messages, catalog, asking: JoinSet::new(), opening: JoinSet::new() }
+    }
+
+    /// Starts what the login says and answers at once.
+    fn perform(&mut self, effect: signin::Effect) {
+        let (node, messages) = (self.node.clone(), self.messages.clone());
+        match effect {
+            signin::Effect::Try => {
+                self.asking.spawn(async move {
+                    let session = node.without_login();
+                    let me = session.read(&GetMe).await;
+                    let _ = messages.send(signin::Message::In(me.map(|me| Box::new((session, me))))).await;
+                });
+            }
+            signin::Effect::Listen(login) => {
+                self.asking.spawn(listen(login, messages, self.catalog.text("cli_login.returning")));
+            }
+            signin::Effect::Browse(page) => browse(&page),
+            signin::Effect::Redeem(login, code) => {
+                self.opening.spawn(async move { open(&node, &login, &code, messages).await });
+            }
+            signin::Effect::Stop => self.asking.abort_all(),
         }
-        signin::Effect::Listen(login) => {
-            work.spawn(listen(login, messages, catalog.text("cli_login.returning")));
-        }
-        signin::Effect::Browse(page) => browse(&page),
-        signin::Effect::Redeem(login, code) => {
-            work.spawn(async move {
-                let session = async { who(node.redeem(&code, login.verifier()).await?).await };
-                let _ = messages.send(signin::Message::In(session.await)).await;
-            });
-        }
-        signin::Effect::Stop => work.abort_all(),
+    }
+
+    /// Ends the session of a login that was left half way. The node may have opened it already, so its answer is
+    /// waited for.
+    async fn give_back(mut self) -> Goodbye {
+        let all = async {
+            let mut goodbye = Goodbye::Heard;
+            while let Some(opened) = self.opening.join_next().await {
+                let left = match opened {
+                    Ok(Ok(session)) => leave(&session).await,
+                    Ok(Err(left)) => left,
+                    Err(_) => Goodbye::Unheard,
+                };
+                if left == Goodbye::Unheard {
+                    goodbye = left;
+                }
+            }
+            goodbye
+        };
+        tokio::time::timeout(GOODBYE, all).await.unwrap_or(Goodbye::Unheard)
     }
 }
 
-async fn who(session: Session) -> Result<Box<(Session, Me)>, Failure> {
-    let me = session.read(&GetMe).await?;
-    Ok(Box::new((session, me)))
+/// Buys a session with `code` and tells whose it is.
+async fn open(
+    node: &Node,
+    login: &Login,
+    code: &str,
+    messages: mpsc::Sender<signin::Message>,
+) -> Result<Session, Goodbye> {
+    let session = match node.redeem(code, login.verifier()).await {
+        Ok(session) => session,
+        Err(failure) => {
+            let _ = messages.send(signin::Message::In(Err(failure))).await;
+            return Err(Goodbye::Heard);
+        }
+    };
+    let me = tokio::select! {
+        me = session.read(&GetMe) => me,
+        // the operator left
+        () = messages.closed() => return Ok(session),
+    };
+    // when it is not known whose it is, the next try opens another, and nobody would end this one
+    let opened = if me.is_ok() { Ok(session.clone()) } else { Err(leave(&session).await) };
+    let _ = messages.send(signin::Message::In(me.map(|me| Box::new((session, me))))).await;
+    opened
 }
 
 async fn listen(login: std::sync::Arc<Login>, messages: mpsc::Sender<signin::Message>, said: &'static str) {
@@ -304,6 +411,13 @@ async fn listen(login: std::sync::Arc<Login>, messages: mpsc::Sender<signin::Mes
 mod own_tests {
     use super::*;
 
+    fn args(arguments: &str) -> Args {
+        let Ok(Asked::Run(args)) = args::read(arguments.split_whitespace().map(Into::into)) else {
+            panic!("{arguments}")
+        };
+        args
+    }
+
     fn among(set: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> + Copy {
         move |name| set.iter().find(|(known, _)| *known == name).map(|(_, value)| (*value).to_owned())
     }
@@ -315,6 +429,34 @@ mod own_tests {
         assert!(!has_browser(among(&[]), |_| false));
         assert!(!has_browser(among(&[("DISPLAY", ":0"), ("SSH_CONNECTION", "10.0.0.1 1 10.0.0.2 22")]), |_| false));
         assert!(!has_browser(among(&[("DISPLAY", ":0")]), |path| path == "/.dockerenv"));
+        let on_a_desktop = |arguments| opens_browser(&args(arguments), among(&[("DISPLAY", ":0")]), |_| false);
+        assert!(on_a_desktop("") && !on_a_desktop("--no-browser"));
+    }
+
+    #[test]
+    fn a_wrong_address_is_named_and_not_repeated() {
+        let said = |called, address| origin_of(called, address, Plaintext::ThisMachine).unwrap_err().to_string();
+        let error = said("--login-url", "https://ana:secret@node");
+        assert_eq!(error, "--login-url: an address must not carry credentials");
+        assert!(said("the address", "http://node").contains("--allow-plaintext"));
+    }
+
+    #[tokio::test]
+    async fn the_port_closes_when_a_code_is_to_be_pasted() {
+        let (messages, mut arrives) = mpsc::channel(4);
+        let node = Node::new(Origin::new("http://localhost:4041", Plaintext::ThisMachine).unwrap(), "test").unwrap();
+        let mut work = Work::new(node, messages, Catalog::of(Locale::EnUs));
+        work.perform(signin::Effect::Listen(std::sync::Arc::new(Login::new().unwrap())));
+        let Some(signin::Message::Listening(Some(port))) = arrives.recv().await else { panic!("no port") };
+        let connect = || tokio::net::TcpStream::connect(("127.0.0.1", port));
+        connect().await.unwrap();
+        work.perform(signin::Effect::Stop);
+        let closed = async {
+            while connect().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), closed).await.unwrap();
     }
 
     #[tokio::test]
@@ -323,7 +465,7 @@ mod own_tests {
 
         let (messages, mut arrives) = mpsc::channel(4);
         let login = std::sync::Arc::new(Login::new().unwrap());
-        let page = login.page(&Origin::new("http://localhost:4041", false).unwrap(), Some(1));
+        let page = login.page(&Origin::new("http://localhost:4041", Plaintext::ThisMachine).unwrap(), Some(1));
         let (_, state) = page.split_once("state=").unwrap();
         let state = state.split('&').next().unwrap().to_owned();
         let listening = tokio::spawn(listen(login, messages, "You can close this page."));

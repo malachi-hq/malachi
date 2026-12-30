@@ -3,7 +3,7 @@
 
 use jiff::Timestamp;
 use jiff::civil::DateTime;
-use jiff::tz::TimeZone;
+use jiff::tz::{TimeZone, TimeZoneDatabase};
 
 use crate::api::Total;
 use crate::wire::Int;
@@ -97,48 +97,58 @@ pub fn duration(ms: f64) -> String {
     }
 }
 
-/// Where the times shown are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Zone {
-    /// Universal time.
-    #[default]
-    Utc,
-    /// The time of this machine.
-    Local,
+/// Where the times shown are: universal time, unless the operator names another place. What the machine is set to says
+/// nothing about who reads it, and is never asked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Zone(TimeZone);
+
+impl Default for Zone {
+    fn default() -> Self {
+        Self(TimeZone::UTC)
+    }
+}
+
+impl Zone {
+    /// The zone called `name`, as in `America/Sao_Paulo`. The names and their rules come with the program, so they are
+    /// the same on every host.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("utc") {
+            return Some(Self::default());
+        }
+        TimeZoneDatabase::bundled().get(name).ok().map(Self)
+    }
+
+    /// Its name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.iana_name().unwrap_or("UTC")
+    }
 }
 
 /// An RFC 3339 time to the second. What is not a time is left as it is.
 #[must_use]
-pub fn time(written: &str, zone: Zone) -> String {
-    written.parse::<Timestamp>().map_or_else(|_| written.to_owned(), |at| at_second(at, &zone.rules()))
+pub fn time(written: &str, zone: &Zone) -> String {
+    written.parse::<Timestamp>().map_or_else(|_| written.to_owned(), |at| at_second(at, &zone.0))
 }
 
 /// The same, from the milliseconds since 1970 a producer wrote; nothing when no calendar reaches that far.
 #[must_use]
-pub fn time_ms(ms: Int, zone: Zone) -> Option<String> {
+pub fn time_ms(ms: Int, zone: &Zone) -> Option<String> {
     let at = Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
-    Some(at_second(at, &zone.rules()))
+    Some(at_second(at, &zone.0))
 }
 
 /// A moment as a person writes one, `2026-12-28 12:00` or with the seconds, as RFC 3339. One with an offset of its own
 /// keeps it. Nothing when it is not a moment.
 #[must_use]
-pub fn moment(written: &str, zone: Zone) -> Option<String> {
+pub fn moment(written: &str, zone: &Zone) -> Option<String> {
     let written = written.trim();
     let at = written.parse::<Timestamp>().ok().or_else(|| {
         let local: DateTime = written.parse().ok()?;
-        zone.rules().to_timestamp(local).ok()
+        zone.0.to_timestamp(local).ok()
     })?;
     Some(at_second(at, &TimeZone::UTC))
-}
-
-impl Zone {
-    fn rules(self) -> TimeZone {
-        match self {
-            Self::Utc => TimeZone::UTC,
-            Self::Local => TimeZone::system(),
-        }
-    }
 }
 
 fn at_second(at: Timestamp, zone: &TimeZone) -> String {
@@ -205,13 +215,26 @@ mod tests {
 
     #[test]
     fn times_are_to_the_second_where_the_reader_wants_them() {
-        assert_eq!(time("2026-12-28T12:00:00.123Z", Zone::Utc), "2026-12-28T12:00:00Z");
-        assert_eq!(time("yesterday", Zone::Utc), "yesterday");
-        let sao_paulo = TimeZone::fixed(jiff::tz::offset(-3));
-        assert_eq!(at_second("2026-12-28T01:00:00Z".parse().unwrap(), &sao_paulo), "2026-12-27T22:00:00-03:00");
-        assert_eq!(time_ms(1_798_459_200_000, Zone::Utc).as_deref(), Some("2026-12-28T12:00:00Z"));
-        assert_eq!(time_ms(i128::from(u64::MAX), Zone::Utc), None);
-        assert!(time_ms(0, Zone::Local).is_some());
+        let (utc, sao_paulo) = (Zone::default(), Zone::named("America/Sao_Paulo").unwrap());
+        assert_eq!(time("2026-12-28T12:00:00.123Z", &utc), "2026-12-28T12:00:00Z");
+        assert_eq!(time("yesterday", &utc), "yesterday");
+        assert_eq!(time("2026-12-28T01:00:00Z", &sao_paulo), "2026-12-27T22:00:00-03:00");
+        assert_eq!(time_ms(1_798_459_200_000, &utc).as_deref(), Some("2026-12-28T12:00:00Z"));
+        assert_eq!(time_ms(i128::from(u64::MAX), &utc), None);
+    }
+
+    #[test]
+    fn a_zone_is_one_of_the_database_and_never_the_machine_s() {
+        assert_eq!(Zone::named("utc"), Some(Zone::default()));
+        assert_eq!(Zone::default().name(), "UTC");
+        assert_eq!(Zone::named("America/Sao_Paulo").unwrap().name(), "America/Sao_Paulo");
+        // an hour ahead in the summer, by the rules of the place and not by one offset
+        let new_york = Zone::named("America/New_York").unwrap();
+        assert_eq!(time("2026-07-01T12:00:00Z", &new_york), "2026-07-01T08:00:00-04:00");
+        assert_eq!(time("2026-12-28T12:00:00Z", &new_york), "2026-12-28T07:00:00-05:00");
+        for wrong in ["", "local", "Sao_Paulo", "-03", "/etc/localtime", "../UTC"] {
+            assert_eq!(Zone::named(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -225,7 +248,10 @@ mod tests {
             ("yesterday", None),
             ("", None),
         ] {
-            assert_eq!(moment(written, Zone::Utc).as_deref(), read, "{written}");
+            assert_eq!(moment(written, &Zone::default()).as_deref(), read, "{written}");
         }
+        let sao_paulo = Zone::named("America/Sao_Paulo").unwrap();
+        assert_eq!(moment("2026-12-28 12:00", &sao_paulo).as_deref(), Some("2026-12-28T15:00:00Z"));
+        assert_eq!(moment("2026-12-28T12:00:00Z", &sao_paulo).as_deref(), Some("2026-12-28T12:00:00Z"));
     }
 }

@@ -10,8 +10,8 @@ source: crates/malachi-tui/src/tests.rs
 │   Shapes       [unicode] nerd  ascii                                         │
 │   Mouse        [On] Off                                                      │
 │   Language     [Automatic] English  Português                                │
-│   Times        [UTC] local                                                   │
 └──────────────────────────────────────────────────────────────────────────────┘
+
 
 
 

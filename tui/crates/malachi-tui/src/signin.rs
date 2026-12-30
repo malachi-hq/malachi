@@ -357,9 +357,9 @@ mod tests {
     use std::cell::Cell;
 
     use malachi_client::catalog::Locale;
-    use malachi_client::http::Node;
+    use malachi_client::http::{Node, Plaintext};
     use malachi_tui_core::state::Glyphs;
-    use malachi_tui_core::theme::{Depth, Scheme};
+    use malachi_tui_core::theme::{Background, Depth, Scheme};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -380,14 +380,14 @@ mod tests {
         fn new(local: bool) -> Self {
             let clock = Rc::new(Cell::new(Instant::now()));
             let now = Rc::clone(&clock);
-            let at = |address| Origin::new(address, true).unwrap();
+            let at = |address| Origin::new(address, Plaintext::Anywhere).unwrap();
             let origins = (at("http://10.0.0.1:4041"), at("http://localhost:9000"));
             let catalog = Catalog::of(Locale::EnUs);
             let signin = Signin::new(
                 origins,
                 local,
                 catalog,
-                Theme::new(Depth::Ansi256, Scheme::Dark, false, Glyphs::Unicode),
+                Theme::new(Depth::Ansi256, Scheme::Dark, Background::Terminal, Glyphs::Unicode),
                 Rc::new(move || now.get()),
             );
             Self { signin, clock, size: (80, 24) }
@@ -439,7 +439,7 @@ mod tests {
     fn a_node_that_asks_for_no_login_is_entered_at_once() {
         let node = FakeNode::start();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let client = Node::new(Origin::new(&node.origin(), false).unwrap(), "test").unwrap();
+        let client = Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test").unwrap();
         let session = runtime.block_on(async { client.without_login() });
         let mut desk = Desk::new(true);
         assert!(desk.text().contains("Asking http://10.0.0.1:4041"), "{}", desk.text());

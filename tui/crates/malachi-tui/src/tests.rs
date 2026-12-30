@@ -690,7 +690,9 @@ fn the_palette_runs_commands_and_goes_to_what_it_names() {
         let before = stage.console.prefs.at(choice);
         run(&mut stage, Catalog::of(Locale::EnUs).text(command.label()));
         assert_ne!(stage.console.prefs.at(choice), before, "{command:?}");
-        assert!(stage.text().contains(choice.name()), "{}", stage.text());
+        let after = choice.options()[stage.console.prefs.at(choice)];
+        let said = crate::screens::chosen_option(Catalog::of(Locale::EnUs), choice, after);
+        assert!(stage.text().contains(&*said), "{}", stage.text());
     }
     run(&mut stage, "payments");
     assert_eq!(stage.console.nav.screen().place, Place::Topic("payments".to_owned()));
@@ -792,7 +794,118 @@ fn a_time_is_read_where_the_operator_says_it_is() {
     stage.press([Key::Enter]);
     let query = &stage.node.seen_at("/api/v1/records")[0].query;
     assert!(query.contains("seek=timestamp") && query.contains("at=2026-12-28T12%3A00%3A00Z"), "{query}");
-    assert!(says(&stage.text(), "records.at_utc"), "{}", stage.text());
+    assert!(stage.text().contains("From, in UTC"), "{}", stage.text());
+
+    let mut stage = console(WIDE);
+    stage.console.around.zone = malachi_client::format::Zone::named("America/Sao_Paulo").unwrap();
+    stage.keys("6");
+    stage.press([Key::Right, Key::Right, Key::Tab]);
+    stage.keys("2026-12-28 12:00");
+    stage.press([Key::Enter]);
+    let query = &stage.node.seen_at("/api/v1/records")[0].query;
+    assert!(query.contains("at=2026-12-28T15%3A00%3A00Z"), "{query}");
+    let shown = stage.text();
+    assert!(shown.contains("From, in America/Sao_Paulo") && shown.contains("-03:00"), "{shown}");
+    stage.keys("\u{1b}0");
+    stage.press([Key::Esc]);
+    stage.keys("0");
+    assert!(stage.text().contains("America/Sao_Paulo"), "{}", stage.text());
+}
+
+/// The live view with one more topic, called `name`.
+fn and_topic(name: &str) -> Value {
+    let mut snapshot = crate::stage::fake_node::snapshot();
+    let mut topic = snapshot["topics"][0].clone();
+    topic["name"] = name.into();
+    snapshot["topics"].as_array_mut().unwrap().push(topic);
+    snapshot
+}
+
+#[test]
+fn a_topic_that_comes_to_be_the_first_is_not_taken_for_the_one_shown() {
+    let mut stage = console(NARROW);
+    stage.keys("6");
+    let shown = stage.text().lines().find(|line| line.contains("Topic ")).unwrap().to_owned();
+    stage.press([Key::Enter, Key::BackTab]);
+    stage.told(and_topic("a-new-one"));
+    assert!(stage.text().contains(shown.trim()), "{}", stage.text());
+    stage.keys("w");
+    stage.press([Key::Enter]);
+    let Some(Effect::Save { topic, .. }) = stage.done.last() else { panic!("nothing is saved") };
+    assert!(shown.contains(topic.as_str()), "{topic} is not of {shown}");
+    // and so in the two other sections about one topic
+    stage.keys("3");
+    assert!(stage.text().contains(shown.trim()), "{}", stage.text());
+}
+
+#[test]
+fn what_arrives_does_not_change_what_a_click_or_a_choice_is_on() {
+    let mut stage = console(NARROW);
+    stage.keys("2");
+    let (column, row) = stage.place_of("orders");
+    stage.click("orders");
+    stage.told(and_topic("a-new-one"));
+    // the frame on the screen is still the one from before
+    stage.send(Event::Click { column, row });
+    assert_eq!(stage.console.nav.screen().place, Place::Topic("orders".to_owned()));
+
+    let payments = Place::Topic("payments".to_owned());
+    stage.keys(":pay");
+    stage.told(and_topic("pay"));
+    stage.press([Key::Enter]);
+    assert_eq!(stage.console.nav.screen().place, payments);
+
+    stage.keys("2:pay");
+    let (column, row) = stage.place_of("payments");
+    stage.told(and_topic("a-new-pay"));
+    stage.send(Event::Click { column, row });
+    assert_eq!(stage.console.nav.screen().place, payments);
+}
+
+#[test]
+fn what_is_pasted_goes_only_to_a_field_that_shows() {
+    let mut stage = console(NARROW);
+    stage.keys("0");
+    stage.press([Key::Tab, Key::Tab]);
+    stage.send(Event::Paste("pasted".to_owned()));
+    stage.keys("6");
+    assert!(!stage.text().contains("pasted"), "{}", stage.text());
+    stage.press([Key::Tab, Key::Tab]);
+    stage.send(Event::Paste("pasted".to_owned()));
+    assert!(stage.text().contains("pasted"), "{}", stage.text());
+}
+
+#[test]
+fn a_search_stops_when_it_is_told_to_or_left_and_nothing_of_it_comes_after() {
+    use malachi_client::scan::Change;
+
+    let begin = |stage: &mut Stage| {
+        let effects = stage.only(Event::Key(Key::Enter));
+        let run = effects.iter().find_map(|effect| match effect {
+            Effect::Scan { run, .. } => Some(*run),
+            _ => None,
+        });
+        run.expect("a search")
+    };
+    let stops = |stage: &Stage| stage.done.iter().filter(|effect| **effect == Effect::StopScan).count();
+    let mut stage = console(NARROW);
+    stage.keys("6");
+    let first = begin(&mut stage);
+    stage.keys("x");
+    assert_eq!(stops(&stage), 1);
+    let second = begin(&mut stage);
+    assert_ne!(first, second);
+    let records = json!({ "records": [record(0, "0.1", &Value::Null, &Value::Null)] });
+    let found = || {
+        let event = malachi_client::wire::Event::parse("data", &records.to_string()).unwrap().unwrap();
+        Change::Event(Some("e.1".to_owned()), event)
+    };
+    stage.hear(Message::Scan { run: first, change: found() });
+    assert_eq!(stage.console.records.scan.rows.len(), 0);
+    stage.hear(Message::Scan { run: second, change: found() });
+    assert_eq!(stage.console.records.scan.rows.len(), 1);
+    stage.keys("2");
+    assert_eq!(stops(&stage), 2);
 }
 
 fn event() -> impl Strategy<Value = Event<Message>> {

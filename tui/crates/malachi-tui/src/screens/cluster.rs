@@ -106,8 +106,9 @@ fn alike<'a>(nodes: &'a [ClusterNode]) -> Vec<Machines<'a>> {
     let all = nodes.iter().flat_map(|node| node.machine_versions.iter().flatten().map(move |version| (node, version)));
     for (node, version) in all {
         let same = |row: &&mut Machines<'_>| {
-            let key = |of: &MachineVersion| (of.machine.clone(), of.effective, of.supported, of.stuck);
-            key(row.version) == key(version)
+            let known = row.version;
+            (&known.machine, known.effective, known.supported, known.stuck)
+                == (&version.machine, version.effective, version.supported, version.stuck)
         };
         match rows.iter_mut().find(same) {
             Some(row) => {

@@ -85,8 +85,9 @@ zero, which was indistinguishable from "nobody hit the limit".
 The [terminal interface](https://github.com/malachi-hq/malachi/blob/main/docs/guides/terminal-ui.md) is a client of the
 console like a browser tab: its requests spend the `:dashboard_api` budget of its own session, and its live stream is
 one of the 8 its user may hold on a node. Exchanging a code for that session (`POST /cli/token`) spends an attempt of
-the address's `:dashboard_auth` budget, before the code is looked at, as `POST /login` does. It waits as long as a 429
-says, and asks again at most twice.
+the address's `:dashboard_auth` budget, before the code is looked at, as `POST /login` does. A read or a search that
+gets a 429 waits as long as it says and asks again at most twice. The live stream waits 30 seconds, or longer when told
+to, and asks again for as long as the program runs.
 
 ### Mutations on the console
 

@@ -25,6 +25,7 @@ use malachi_tui_core::state::{self, State};
 
 pub(crate) use self::consumers::asked_by;
 pub(crate) use self::records::{Find, Kept, Shown, value_of};
+pub(crate) use self::settings::chosen as chosen_option;
 use crate::marks::Marks;
 use crate::page::{Ask, Body, Cell, Column, Figure, Page, Panel, Place, Row, Table};
 use crate::prefs::Prefs;
@@ -37,6 +38,8 @@ pub(crate) struct Ctx<'a> {
     pub live: &'a Live,
     pub store: &'a Store,
     pub prefs: &'a Prefs,
+    /// Where the times are.
+    pub zone: &'a Zone,
     pub records: &'a Kept,
     pub keymap: &'a Keymap,
     /// The topic asked for, when the operator chose one.
@@ -119,10 +122,6 @@ impl Ctx<'_> {
         Marks::of(self.prefs.glyphs)
     }
 
-    fn zone(&self) -> Zone {
-        self.prefs.zone()
-    }
-
     /// Several words of the node's as the state of the worst of them.
     fn state<'w>(&self, words: impl IntoIterator<Item = &'w str> + Clone) -> Cell {
         let said: Vec<String> = words.clone().into_iter().map(|word| state::word(self.catalog, word).into()).collect();
@@ -139,7 +138,7 @@ impl Ctx<'_> {
     }
 
     fn time(&self, at: &Text) -> Cell {
-        Cell::plain(&format::time(at.raw(), self.zone()))
+        Cell::plain(&format::time(at.raw(), self.zone))
     }
 
     fn figure(&self, label: &str, value: &str) -> Figure {
@@ -244,7 +243,7 @@ fn left_out(ctx: &Ctx<'_>, coverage: Option<&Coverage>) -> Vec<SafeText> {
             said.push(ctx.t("coverage.membership"));
         }
         if coverage.stale {
-            let at = coverage.sampled_at.as_ref().map(|at| format!(" {}", format::time(at.raw(), ctx.zone())));
+            let at = coverage.sampled_at.as_ref().map(|at| format!(" {}", format::time(at.raw(), ctx.zone)));
             said.push(SafeText::new(&format!("{}{}", ctx.t("coverage.stale"), at.unwrap_or_default())));
         }
         if !coverage.complete && coverage.unanswered_nodes.is_empty() && coverage.unsupported_nodes.is_empty() {

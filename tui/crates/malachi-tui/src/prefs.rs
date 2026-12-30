@@ -6,9 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use malachi_client::catalog::Locale;
-use malachi_client::format::Zone;
 use malachi_tui_core::state::Glyphs;
-use malachi_tui_core::theme::{ColorMode, SchemeMode};
+use malachi_tui_core::theme::{Background, ColorMode, SchemeMode};
 
 /// One thing there is to choose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,12 +18,11 @@ pub(crate) enum Choice {
     Glyphs,
     Mouse,
     Locale,
-    Timezone,
 }
 
 impl Choice {
-    pub(crate) const ALL: [Self; 7] =
-        [Self::Theme, Self::Background, Self::Color, Self::Glyphs, Self::Mouse, Self::Locale, Self::Timezone];
+    pub(crate) const ALL: [Self; 6] =
+        [Self::Theme, Self::Background, Self::Color, Self::Glyphs, Self::Mouse, Self::Locale];
 
     /// Its name in the file.
     pub(crate) const fn name(self) -> &'static str {
@@ -35,7 +33,6 @@ impl Choice {
             Self::Glyphs => "glyphs",
             Self::Mouse => "mouse",
             Self::Locale => "locale",
-            Self::Timezone => "timezone",
         }
     }
 
@@ -43,12 +40,11 @@ impl Choice {
     pub(crate) fn options(self) -> Vec<&'static str> {
         match self {
             Self::Theme => SchemeMode::ALL.map(SchemeMode::name).into(),
-            Self::Background => vec!["terminal", "painted"],
+            Self::Background => Background::ALL.map(Background::name).into(),
             Self::Color => ColorMode::ALL.map(ColorMode::name).into(),
             Self::Glyphs => Glyphs::ALL.map(Glyphs::name).into(),
             Self::Mouse => vec!["on", "off"],
             Self::Locale => std::iter::once("auto").chain(Locale::ALL.map(Locale::name)).collect(),
-            Self::Timezone => vec!["utc", "local"],
         }
     }
 }
@@ -57,13 +53,11 @@ impl Choice {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Prefs {
     pub theme: SchemeMode,
-    /// Whether the background is painted, or the terminal's own.
-    pub painted: bool,
+    pub background: Background,
     pub color: ColorMode,
     pub glyphs: Glyphs,
     pub mouse_off: bool,
     pub locale: Option<Locale>,
-    pub local_time: bool,
 }
 
 impl Prefs {
@@ -72,12 +66,11 @@ impl Prefs {
         let place = |found: Option<usize>| found.unwrap_or(0);
         match choice {
             Choice::Theme => place(SchemeMode::ALL.iter().position(|one| *one == self.theme)),
-            Choice::Background => usize::from(self.painted),
+            Choice::Background => place(Background::ALL.iter().position(|one| *one == self.background)),
             Choice::Color => place(ColorMode::ALL.iter().position(|one| *one == self.color)),
             Choice::Glyphs => place(Glyphs::ALL.iter().position(|one| *one == self.glyphs)),
             Choice::Mouse => usize::from(self.mouse_off),
             Choice::Locale => place(Locale::ALL.iter().position(|one| Some(*one) == self.locale).map(|at| at + 1)),
-            Choice::Timezone => usize::from(self.local_time),
         }
     }
 
@@ -85,12 +78,11 @@ impl Prefs {
     pub(crate) fn set(&mut self, choice: Choice, at: usize) {
         match choice {
             Choice::Theme => self.theme = SchemeMode::ALL.get(at).copied().unwrap_or(self.theme),
-            Choice::Background => self.painted = at == 1,
+            Choice::Background => self.background = Background::ALL.get(at).copied().unwrap_or(self.background),
             Choice::Color => self.color = ColorMode::ALL.get(at).copied().unwrap_or(self.color),
             Choice::Glyphs => self.glyphs = Glyphs::ALL.get(at).copied().unwrap_or(self.glyphs),
             Choice::Mouse => self.mouse_off = at == 1,
             Choice::Locale => self.locale = at.checked_sub(1).and_then(|at| Locale::ALL.get(at)).copied(),
-            Choice::Timezone => self.local_time = at == 1,
         }
     }
 
@@ -98,10 +90,6 @@ impl Prefs {
     pub(crate) fn set_named(&mut self, choice: Choice, name: &str) -> bool {
         let at = choice.options().iter().position(|option| *option == name);
         at.map(|at| self.set(choice, at)).is_some()
-    }
-
-    pub(crate) const fn zone(self) -> Zone {
-        if self.local_time { Zone::Local } else { Zone::Utc }
     }
 
     fn read(text: &str) -> Option<Self> {
@@ -180,7 +168,6 @@ mod tests {
             assert!(!prefs.set_named(choice, "mauve"));
             assert_eq!(prefs, Prefs::default());
         }
-        assert_eq!(Prefs { local_time: true, ..Prefs::default() }.zone(), Zone::Local);
     }
 
     #[test]
@@ -212,7 +199,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("malachi-tui-prefs-{}", std::process::id()));
         let file = File::find(|name| (name == "HOME").then(|| home.display().to_string()));
         assert_eq!(file.load(), (Prefs::default(), true), "none was saved yet");
-        let prefs = Prefs { painted: true, locale: Some(Locale::PtBr), ..Prefs::default() };
+        let prefs = Prefs { background: Background::Painted, locale: Some(Locale::PtBr), ..Prefs::default() };
         file.save(prefs).unwrap();
         assert_eq!(file.load(), (prefs, true));
         fs::write(file.path().unwrap(), "{").unwrap();

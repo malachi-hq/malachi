@@ -81,6 +81,8 @@ fn channel(text: &str) -> Option<f64> {
 mod tests {
     use std::os::unix::net::UnixStream;
 
+    use proptest::prelude::*;
+
     use super::*;
 
     const ANSWERED: &str = "\x1b]11;rgb:fafa/fafa/fafa\x1b\\\x1b]4;255;rgb:eeee/eeee/eeee\x07\x1b[?62;4c";
@@ -118,6 +120,22 @@ mod tests {
     fn what_is_not_a_colour_is_not_taken_for_one() {
         for text in ["]11;rgb:", "]11;rgb:ff/ff", "]11;rgb:zz/ff/ff", "]11;rgb:123456789/0/0", "]11;white"] {
             assert_eq!(understand(text), Answer::default(), "{text}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_background_is_as_light_as_it_is_however_it_is_written(level in 0_u32..=0xffff, noise in "[ -~\\x1b]{0,40}") {
+            // grey, so that how much each channel weighs says nothing
+            let written = [format!("{level:04x}"), format!("{:02x}", level >> 8), format!("{:x}", level >> 12)];
+            for (digits, most) in written.iter().zip([0xffff_u32, 0xff, 0xf]) {
+                let shown = u32::from_str_radix(digits, 16).unwrap();
+                let light = f64::from(shown) / f64::from(most) > 0.5;
+                let heard = format!("\x1b]11;rgb:{digits}/{digits}/{digits}\x1b\\");
+                prop_assert_eq!(understand(&heard), Answer { light: Some(light), indexed: false });
+            }
+            // whatever comes, it is read to its end
+            understand(&noise);
         }
     }
 }

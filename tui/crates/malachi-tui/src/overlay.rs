@@ -9,8 +9,9 @@ use crate::page::Go;
 /// Something over the screen, which hears the keys until it closes.
 #[derive(Clone, Debug)]
 pub(crate) enum Modal {
-    /// A list narrowed by typing.
-    Pick { what: Picks, line: Line, at: usize },
+    /// A list narrowed by typing. What is chosen is known by what it does: what arrives while the list is open moves
+    /// the places.
+    Pick { what: Picks, line: Line, chosen: Option<Does> },
     /// The keys that work here, from this line on.
     Help { top: usize },
     /// The filter of the table in focus.
@@ -43,6 +44,11 @@ pub(crate) enum Does {
     Go(Go),
     /// Has the sections about one topic be about this one.
     About(String),
+}
+
+/// Where the chosen one is among `picks`, or the first when there is none.
+pub(crate) fn place_of(chosen: Option<&Does>, picks: &[Pick]) -> usize {
+    chosen.and_then(|chosen| picks.iter().position(|pick| pick.does == *chosen)).unwrap_or(0)
 }
 
 /// The picks that match what was typed, the best first, and among equals in the order given.

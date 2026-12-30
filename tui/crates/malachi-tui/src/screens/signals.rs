@@ -110,9 +110,14 @@ fn place(resource: &Resource) -> String {
         (Some(release), Some(floor)) => Some(format!("{release} < {floor}")),
         (release, _) => release.as_ref().map(ToString::to_string),
     };
-    let named = |text: &Option<malachi_client::text::Text>| text.as_ref().map(ToString::to_string);
-    let parts =
-        [Some(of_topic.join(":")), named(&resource.node), named(&resource.machine), named(&resource.member), below];
+    let named = |text: Option<&malachi_client::text::Text>| text.map(ToString::to_string);
+    let parts = [
+        Some(of_topic.join(":")),
+        named(resource.node.as_ref()),
+        named(resource.machine.as_ref()),
+        named(resource.member.as_ref()),
+        below,
+    ];
     parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 

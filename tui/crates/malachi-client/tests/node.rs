@@ -16,7 +16,7 @@ use std::time::Duration;
 use fake_node::{FakeNode, Reply, TOKEN};
 use malachi_client::api;
 use malachi_client::failure::Failure;
-use malachi_client::http::{BadAddress, Node, Origin, Session};
+use malachi_client::http::{BadAddress, Node, Origin, Plaintext, Session};
 use malachi_client::live::{self, Live, Status};
 use malachi_client::scan::{self, Row, Scan};
 use malachi_client::wire::{Covered as _, Request as _};
@@ -38,7 +38,7 @@ async fn until_node(node: &FakeNode, what: &str, done: impl Fn(&FakeNode) -> boo
 }
 
 fn anonymous(node: &FakeNode) -> Node {
-    Node::new(Origin::new(&node.origin(), false).unwrap(), "malachi-tui/test").unwrap()
+    Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "malachi-tui/test").unwrap()
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn a_node_is_named_by_its_origin_and_never_reached_in_the_clear_by_accident() {
         ("http://[::1]:4041", "http://[::1]:4041"),
         ("https://node.example.com", "https://node.example.com"),
     ] {
-        assert_eq!(Origin::new(address, false).unwrap().to_string(), taken);
+        assert_eq!(Origin::new(address, Plaintext::ThisMachine).unwrap().to_string(), taken);
     }
     for (address, why) in [
         ("http://10.0.0.1:4041", BadAddress::Plaintext),
@@ -62,9 +62,9 @@ fn a_node_is_named_by_its_origin_and_never_reached_in_the_clear_by_accident() {
         ("node:4041", BadAddress::NotANode),
         ("", BadAddress::NotANode),
     ] {
-        assert_eq!(Origin::new(address, false), Err(why), "{address}");
+        assert_eq!(Origin::new(address, Plaintext::ThisMachine), Err(why), "{address}");
     }
-    assert_eq!(Origin::new("http://10.0.0.1:4041", true).unwrap().at("/x"), "http://10.0.0.1:4041/x");
+    assert_eq!(Origin::new("http://10.0.0.1:4041", Plaintext::Anywhere).unwrap().at("/x"), "http://10.0.0.1:4041/x");
 }
 
 #[tokio::test]
@@ -225,7 +225,7 @@ async fn what_is_not_an_answer_of_the_api_is_told_apart() {
     // a redirect is not followed: the session would go with it
     assert_eq!(node.seen_at("/api/v1/me").len(), 4);
 
-    let nowhere = Node::new(Origin::new("http://127.0.0.1:1", false).unwrap(), "test").unwrap();
+    let nowhere = Node::new(Origin::new("http://127.0.0.1:1", Plaintext::ThisMachine).unwrap(), "test").unwrap();
     let Err(Failure::Unreachable(why)) = nowhere.redeem("a", "b").await else { panic!() };
     assert!(why.to_lowercase().contains("refused"), "{why}");
 }
@@ -352,33 +352,42 @@ async fn the_live_view_is_taken_up_again_from_its_last_event() {
     following.await.unwrap();
 }
 
-/// Every status the live view goes through until it ends, or for a little while.
-async fn statuses(session: Session) -> Vec<Status> {
+/// Whether the live view gives up, or waits to ask again.
+#[derive(Debug, PartialEq)]
+enum Then {
+    Ends,
+    Waits,
+}
+
+/// Every status the live view goes through in a little while, and whether it had ended by then.
+async fn statuses(session: Session) -> (Vec<Status>, Then) {
     let (_pause, paused) = watch::channel(false);
     let (send, mut changes) = mpsc::channel(8);
-    let _ = tokio::time::timeout(Duration::from_secs(1), live::follow(session, paused, send)).await;
+    let ended = tokio::time::timeout(Duration::from_secs(1), live::follow(session, paused, send)).await;
     let mut statuses = Vec::new();
     while let Some(change) = changes.recv().await {
         let live::Change::Status(status) = change else { panic!("{change:?}") };
         statuses.push(status);
     }
-    statuses
+    (statuses, if ended.is_ok() { Then::Ends } else { Then::Waits })
 }
 
 #[tokio::test]
 async fn a_refused_role_is_final_and_a_full_node_is_not_asked_again_at_once() {
     let node = FakeNode::start();
     let session = signed_in(&node).await;
-    for refusal in
-        [Reply::refusal(403, "errors.auth.missing_role"), Reply::refusal(429, "errors.streams.limit_reached")]
-    {
+    let refused = || vec![Status::Connecting, Status::Disconnected];
+    for (refusal, then) in [
+        (Reply::refusal(403, "errors.auth.missing_role"), Then::Ends),
+        (Reply::refusal(429, "errors.streams.limit_reached"), Then::Waits),
+    ] {
         node.next("/api/v1/stream", [refusal]);
-        assert_eq!(statuses(session.clone()).await, [Status::Connecting, Status::Disconnected]);
+        assert_eq!(statuses(session.clone()).await, (refused(), then));
     }
     assert_eq!(node.seen_at("/api/v1/stream").len(), 2);
     drop(node);
     session.logout().await.unwrap_or_default();
-    assert_eq!(statuses(session).await, [Status::Connecting, Status::Disconnected]);
+    assert_eq!(statuses(session).await, (refused(), Then::Ends));
 }
 
 #[test]
@@ -613,4 +622,40 @@ async fn a_live_view_nobody_watches_ends() {
     drop(changes);
     live::follow(session, paused, send).await;
     assert_eq!(node.seen_at("/api/v1/stream").len(), 0);
+}
+
+/// Lets the clock run ahead once `path` was asked `times` times: from then on only the clock can end the wait.
+async fn skip_ahead_after(node: &FakeNode, path: &str, times: usize) {
+    until_node(node, "the request arrived", |node| node.seen_at(path).len() == times).await;
+    tokio::time::pause();
+}
+
+#[tokio::test]
+async fn a_search_the_node_goes_silent_on_is_asked_again_and_then_given_up() {
+    // before its first word, and after it
+    for silent in [Reply::silence(), Reply::events(&[("b.2", "data", data(&["1"]))]).held()] {
+        let node = FakeNode::start();
+        let session = signed_in(&node).await;
+        node.always(RECORDS, silent);
+        let mut scan = Scan::start(query());
+        let ((), attempts) = tokio::join!(skip_ahead_after(&node, RECORDS, 1), search(&session, &mut scan));
+        assert_eq!(attempts, 3);
+        assert!(matches!(scan.status, scan::Status::Failed(scan::Trouble::Failure(Failure::Unreachable(_)))));
+        tokio::time::resume();
+        until_node(&node, "no connection is left", |node| node.open() == 0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_stops_coming_is_given_up() {
+    let path = "/api/v1/topics/a/records/c/value";
+    let request = api::GetRecordValue { topic: "a".into(), cursor: "c".into() };
+    for silent in [Reply::silence(), Reply::file("application/octet-stream", b"half".to_vec()).held()] {
+        let node = FakeNode::start();
+        let session = signed_in(&node).await;
+        node.always(path, silent);
+        let ((), read) = tokio::join!(skip_ahead_after(&node, path, 1), session.download(&request, 100));
+        tokio::time::resume();
+        assert!(matches!(read, Err(Failure::Unreachable(_))), "{read:?}");
+    }
 }

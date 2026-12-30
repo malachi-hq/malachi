@@ -15,13 +15,52 @@ use crate::line::Line;
 use crate::page::{Ask, Body, Cell, Entry, Field, Go, Page, Panel, Row, Table};
 use crate::store::Question;
 
-const SEEKS: [SearchRecordsSeek; 5] = [
-    SearchRecordsSeek::Latest,
-    SearchRecordsSeek::Earliest,
-    SearchRecordsSeek::Timestamp,
-    SearchRecordsSeek::AtCursor,
-    SearchRecordsSeek::AfterCursor,
-];
+/// Where a search starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Seek {
+    #[default]
+    Latest,
+    Earliest,
+    Timestamp,
+    AtCursor,
+    AfterCursor,
+}
+
+impl Seek {
+    /// Every one, in the order offered.
+    const ALL: [Self; 5] = [Self::Latest, Self::Earliest, Self::Timestamp, Self::AtCursor, Self::AfterCursor];
+
+    /// As the node is asked for it.
+    const fn asked(self) -> SearchRecordsSeek {
+        match self {
+            Self::Latest => SearchRecordsSeek::Latest,
+            Self::Earliest => SearchRecordsSeek::Earliest,
+            Self::Timestamp => SearchRecordsSeek::Timestamp,
+            Self::AtCursor => SearchRecordsSeek::AtCursor,
+            Self::AfterCursor => SearchRecordsSeek::AfterCursor,
+        }
+    }
+}
+
+/// What a form lacks to be a search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lacks {
+    Time,
+    Cursor,
+    Range,
+}
+
+impl Lacks {
+    /// What says so: a key of the catalogue.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Time => "tui.records.time_needed",
+            Self::Cursor => "tui.records.cursor_needed",
+            Self::Range => "tui.records.range_needed",
+        }
+    }
+}
+
 const LIMITS: [u32; 3] = [50, 100, 500];
 /// How much of a value that is not text is dumped.
 const DUMPED: usize = 4096;
@@ -31,14 +70,13 @@ const DUMPED: usize = 4096;
 pub(crate) struct Kept {
     pub find: Find,
     pub scan: Scan,
-    /// What the form lacks, as a key of the catalogue.
-    pub lacks: Option<&'static str>,
+    pub lacks: Option<Lacks>,
 }
 
 /// What the form of Records holds.
 #[derive(Clone, Debug)]
 pub(crate) struct Find {
-    seek: usize,
+    seek: Seek,
     at: Line,
     cursor: Line,
     prefix: bool,
@@ -51,7 +89,7 @@ pub(crate) struct Find {
 impl Default for Find {
     fn default() -> Self {
         Self {
-            seek: 0,
+            seek: Seek::default(),
             at: Line::default(),
             cursor: Line::default(),
             prefix: false,
@@ -78,14 +116,14 @@ enum Slot {
 impl Find {
     /// A form that starts at `cursor`.
     pub(crate) fn at_cursor(cursor: &str) -> Self {
-        Self { seek: 3, cursor: Line::new(cursor), ..Self::default() }
+        Self { seek: Seek::AtCursor, cursor: Line::new(cursor), ..Self::default() }
     }
 
     fn slots(&self) -> Vec<Slot> {
         let start = match self.seek {
-            2 => Some(Slot::At),
-            3 | 4 => Some(Slot::Cursor),
-            _ => None,
+            Seek::Timestamp => Some(Slot::At),
+            Seek::AtCursor | Seek::AfterCursor => Some(Slot::Cursor),
+            Seek::Latest | Seek::Earliest => None,
         };
         let rest = [Slot::Match, Slot::Key, Slot::Encoding, Slot::Range, Slot::Limit];
         std::iter::once(Slot::Seek).chain(start).chain(rest).collect()
@@ -105,7 +143,7 @@ impl Find {
     /// Takes an option of the field `at`.
     pub(crate) fn choose(&mut self, at: usize, option: usize) {
         match self.slots().get(at) {
-            Some(Slot::Seek) => self.seek = option.min(SEEKS.len() - 1),
+            Some(Slot::Seek) => self.seek = Seek::ALL.get(option).copied().unwrap_or(self.seek),
             Some(Slot::Match) => self.prefix = option == 1,
             Some(Slot::Encoding) => self.base64 = option == 1,
             Some(Slot::Limit) => self.limit = option.min(LIMITS.len() - 1),
@@ -113,12 +151,12 @@ impl Find {
         }
     }
 
-    /// What to ask the node, or what is missing: a key of the catalogue.
-    pub(crate) fn query(&self, topic: &str, zone: Zone) -> Result<SearchRecords, &'static str> {
+    /// What to ask the node, or what is missing.
+    pub(crate) fn query(&self, topic: &str, zone: &Zone) -> Result<SearchRecords, Lacks> {
         let typed = |line: &Line| Some(line.text().to_owned()).filter(|text| !text.is_empty());
         let slots = self.slots();
         let at = if slots.contains(&Slot::At) {
-            Some(format::moment(self.at.text(), zone).ok_or("tui.records.time_needed")?)
+            Some(format::moment(self.at.text(), zone).ok_or(Lacks::Time)?)
         } else {
             None
         };
@@ -126,19 +164,19 @@ impl Find {
             Some(self.cursor.text().trim().to_owned())
                 .filter(|cursor| !cursor.is_empty())
                 .map(Some)
-                .ok_or("tui.records.cursor_needed")?
+                .ok_or(Lacks::Cursor)?
         } else {
             None
         };
         let range = match self.range.text().trim() {
             "" => None,
-            range => Some(range.parse().map_err(|_| "tui.records.range_needed")?),
+            range => Some(range.parse().map_err(|_| Lacks::Range)?),
         };
         let (key, key_prefix) = if self.prefix { (None, typed(&self.key)) } else { (typed(&self.key), None) };
         let encoded = self.base64 && !self.key.text().is_empty();
         Ok(SearchRecords {
             topic: topic.to_owned(),
-            seek: SEEKS.get(self.seek).cloned(),
+            seek: Some(self.seek.asked()),
             at,
             cursor,
             key,
@@ -162,14 +200,10 @@ impl Find {
             };
             let (label, entry) = match slot {
                 Slot::Seek => {
-                    let options = SEEKS.iter().map(|seek| ctx.t(&format!("records.seek_{}", seek.word()))).collect();
-                    ("records.seek", choice(options, self.seek))
+                    let options = Seek::ALL.map(|seek| ctx.t(&format!("records.seek_{}", seek.asked().word()))).into();
+                    ("records.seek", choice(options, Seek::ALL.iter().position(|seek| *seek == self.seek).unwrap_or(0)))
                 }
-                Slot::At => {
-                    let utc = ctx.zone() == Zone::Utc;
-                    let label = if utc { "records.at_utc" } else { "records.at_browser" };
-                    (label, text(&self.at, "tui.records.time_shape"))
-                }
+                Slot::At => ("tui.records.at", text(&self.at, "tui.records.time_shape")),
                 Slot::Cursor => ("cursor.label", text(&self.cursor, "")),
                 Slot::Match => {
                     let options = vec![ctx.t("records.key_exact"), ctx.t("records.key_prefix")];
@@ -187,7 +221,7 @@ impl Find {
                 }
             };
             Field {
-                label: ctx.t(label),
+                label: ctx.fill(label, &[("zone", &ctx.zone.name())]),
                 entry,
                 first: matches!(slot, Slot::Seek | Slot::At | Slot::Cursor | Slot::Match),
             }
@@ -205,7 +239,7 @@ pub(super) fn page(ctx: &Ctx<'_>) -> Page {
                 title: ctx.t("records.find"),
                 corner: ctx.t("tui.records.enter"),
                 body: Body::Form(ctx.records.find.fields(ctx)),
-                notices: ctx.records.lacks.iter().map(|lack| (State::Damaged, ctx.t(lack))).collect(),
+                notices: ctx.records.lacks.iter().map(|lack| (State::Damaged, ctx.t(lack.key()))).collect(),
                 ..Panel::default()
             };
             page.rows = vec![vec![find], vec![results(ctx, &ctx.records.scan)]];
@@ -355,7 +389,7 @@ fn preview(ctx: &Ctx<'_>, bytes: Option<&Bytes>, none: &str) -> Cell {
 // When the producer says it wrote the record: a date, or the bare number when no calendar holds it.
 fn written(ctx: &Ctx<'_>, at: Option<&Text>, ms: Int, short: bool) -> Cell {
     let Some(at) = at else { return Cell::number(ms, &format!("{} ms", format::int(ms))) };
-    let time = format::time(at.raw(), ctx.zone());
+    let time = format::time(at.raw(), ctx.zone);
     // without the year and the offset, which the open record shows
     let part = if short { time.get(5..19).map(|part| part.replace('T', " ")) } else { None };
     Cell::number(ms, &part.unwrap_or(time))
@@ -373,9 +407,11 @@ pub(crate) enum Shown {
 }
 
 impl Shown {
-    fn of(bytes: &Bytes) -> Vec<Self> {
-        let json = bytes.text().and_then(indent_json).map(|_| Self::Json);
-        json.into_iter().chain(bytes.text().map(|_| Self::Text)).chain([Self::Hex]).collect()
+    /// The forms that fit `bytes`, and the JSON laid out when it is JSON.
+    fn of(bytes: &Bytes) -> (Vec<Self>, Option<String>) {
+        let json = bytes.text().and_then(indent_json);
+        let forms = json.iter().map(|_| Self::Json).chain(bytes.text().map(|_| Self::Text)).chain([Self::Hex]);
+        (forms.collect(), json)
     }
 
     const fn label(self) -> &'static str {
@@ -392,7 +428,7 @@ impl Shown {
 
     /// The form before or after this one, of those that fit `bytes`.
     pub(crate) fn turned(self, bytes: &Bytes, back: bool) -> Self {
-        let forms = Self::of(bytes);
+        let (forms, _) = Self::of(bytes);
         let step = if back { forms.len() - 1 } else { 1 };
         forms.get((self.at(&forms) + step) % forms.len()).copied().unwrap_or(self)
     }
@@ -495,7 +531,7 @@ fn payload(ctx: &Ctx<'_>, bytes: &Bytes, form: Shown) -> Panel {
     if bytes.data.is_empty() {
         return Panel { body: Body::Said(vec![Cell::muted(ctx.t("payload.empty"))]), ..Panel::default() };
     }
-    let forms = Shown::of(bytes);
+    let (forms, json) = Shown::of(bytes);
     let at = form.at(&forms);
     let named = forms.iter().enumerate().map(|(one, form)| {
         let label = ctx.t(form.label());
@@ -505,7 +541,7 @@ fn payload(ctx: &Ctx<'_>, bytes: &Bytes, form: Shown) -> Panel {
     let text = bytes.text().unwrap_or_default();
     let mut notes = Vec::new();
     let lines = match forms.get(at) {
-        Some(Shown::Json) => SafeText::lines(&indent_json(text).unwrap_or_default()),
+        Some(Shown::Json) => SafeText::lines(&json.unwrap_or_default()),
         Some(Shown::Text) => SafeText::lines(text),
         _ => {
             let all = bytes.bytes();
@@ -526,8 +562,8 @@ mod tests {
 
     use super::*;
 
-    fn asked(find: &Find) -> Result<SearchRecords, &'static str> {
-        find.query("orders", Zone::Utc)
+    fn asked(find: &Find) -> Result<SearchRecords, Lacks> {
+        find.query("orders", &Zone::default())
     }
 
     #[test]
@@ -541,13 +577,13 @@ mod tests {
     fn a_form_asks_for_what_was_typed() {
         let mut find = Find::default();
         find.choose(0, 2);
-        assert_eq!(asked(&find), Err("tui.records.time_needed"));
+        assert_eq!(asked(&find), Err(Lacks::Time));
         find.line(1).unwrap().insert("2026-12-28 12:00:00");
         find.choose(2, 1);
         find.line(3).unwrap().insert("b3JkZXI=");
         find.choose(4, 1);
         find.line(5).unwrap().insert("x");
-        assert_eq!(asked(&find), Err("tui.records.range_needed"));
+        assert_eq!(asked(&find), Err(Lacks::Range));
         find.line(5).unwrap().press(malachi_tui_core::Key::Backspace);
         find.line(5).unwrap().insert("3");
         find.choose(6, 2);
@@ -562,7 +598,7 @@ mod tests {
     fn a_form_filled_from_a_position_starts_there() {
         let query = asked(&Find::at_cursor("3.7fB9")).unwrap();
         assert_eq!((query.seek, query.cursor.as_deref()), (Some(SearchRecordsSeek::AtCursor), Some("3.7fB9")));
-        assert_eq!(asked(&Find::at_cursor(" ")), Err("tui.records.cursor_needed"));
+        assert_eq!(asked(&Find::at_cursor(" ")), Err(Lacks::Cursor));
         let mut find = Find::default();
         assert!(find.line(0).is_none() && find.line(99).is_none());
     }
@@ -571,12 +607,12 @@ mod tests {
     fn a_value_is_offered_only_in_the_forms_it_has() {
         let bytes = |encoding, data: &str| Bytes { encoding, data: data.into() };
         let json = bytes(BytesEncoding::Utf8, "{\"a\":1}");
-        assert_eq!(Shown::of(&json), [Shown::Json, Shown::Text, Shown::Hex]);
+        assert_eq!(Shown::of(&json).0, [Shown::Json, Shown::Text, Shown::Hex]);
         assert_eq!(Shown::Fitting.turned(&json, false), Shown::Text);
         assert_eq!(Shown::Fitting.turned(&json, true), Shown::Hex);
         assert_eq!(Shown::Hex.turned(&json, false), Shown::Json);
         let raw = bytes(BytesEncoding::Base64, "AP8=");
-        assert_eq!(Shown::of(&raw), [Shown::Hex]);
+        assert_eq!(Shown::of(&raw).0, [Shown::Hex]);
         assert_eq!(Shown::Json.turned(&raw, false), Shown::Hex);
     }
 }

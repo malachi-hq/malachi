@@ -178,7 +178,10 @@ fn code_in(head: &str, state: &str) -> Option<Zeroizing<String>> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::http::Plaintext;
 
     const CODE: &str = "a-code_of-forty-three-characters-0123456789";
 
@@ -195,7 +198,7 @@ mod tests {
     fn the_page_carries_the_hash_of_the_verifier_and_never_the_verifier() {
         let login =
             Login { verifier: Zeroizing::new("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into()), state: "s".into() };
-        let origin = Origin::new("https://node.test:4041", false).unwrap();
+        let origin = Origin::new("https://node.test:4041", Plaintext::ThisMachine).unwrap();
         // the example of RFC 7636, appendix B
         let page = "https://node.test:4041/authorize-cli?challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&state=s";
         assert_eq!(login.page(&origin, None), page);
@@ -247,5 +250,22 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(answer.ends_with("\r\n\r\nFeito, volte ao terminal."));
         assert!(!answer.contains(CODE));
+    }
+
+    proptest! {
+        #[test]
+        fn a_code_comes_only_with_its_state(
+            state in "[A-Za-z0-9_-]{43}",
+            stated in prop_oneof!["[A-Za-z0-9_-]{0,43}", "[ -~]{0,20}"],
+            line in "\\PC{0,60}",
+        ) {
+            let with = |stated: &str| format!("GET /callback?code={CODE}&state={stated} HTTP/1.1\r\nhost: a\r\n\r\n");
+            let code = code_in(&with(&state), &state);
+            prop_assert_eq!(code.as_ref().map(|code| code.as_str()), Some(CODE));
+            prop_assert_eq!(code_in(&with(&stated), &state).is_some(), stated == state);
+            prop_assert!(code_in(&line, &state).is_none());
+            let asked = format!("GET /callback?{line} HTTP/1.1\r\n\r\n");
+            prop_assert!(code_in(&asked, &state).is_none());
+        }
     }
 }

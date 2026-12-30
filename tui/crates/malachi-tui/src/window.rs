@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthStr as _;
 use crate::app::{Console, OVER, Open};
 use crate::draw::{Laid, Painter, columns, cut, flow, wrap};
 use crate::marks::Marks;
-use crate::overlay::{Modal, Picks};
+use crate::overlay::{Modal, Picks, place_of};
 use crate::page::{Figure, Page, Place, Spot};
 use crate::store::Question;
 
@@ -398,7 +398,7 @@ fn over(console: &mut Console, painter: &mut Painter<'_>, area: Rect) {
     let [go_to, topic, helps, save, no_match] = &titles;
     match console.nav.modal_mut() {
         None | Some(Modal::Filter { .. }) => {}
-        Some(Modal::Pick { what, line, at }) => {
+        Some(Modal::Pick { what, line, chosen }) => {
             let title = if *what == Picks::Everything { go_to } else { topic };
             let rows = columns(picks.len().max(1)).min(area.height.saturating_sub(8)).min(16);
             let inner = window(painter, area, 60, rows + 3, title);
@@ -408,8 +408,9 @@ fn over(console: &mut Console, painter: &mut Painter<'_>, area: Rect) {
             if picks.is_empty() {
                 painter.put(inner.x, inner.y + 1, inner.width.into(), no_match, painter.theme.muted());
             }
-            *at = (*at).min(picks.len().saturating_sub(1));
-            let top = (*at + 1).saturating_sub(rows.into());
+            let at = place_of(chosen.as_ref(), &picks);
+            let top = (at + 1).saturating_sub(rows.into());
+            console.offered = picks.iter().map(|pick| pick.does.clone()).collect();
             let kinds = picks.iter().map(|pick| pick.kind.width()).max().unwrap_or(0);
             for (y, (row, pick)) in (inner.y + 1..inner.bottom()).zip(picks.iter().enumerate().skip(top)) {
                 let place = Rect { y, height: 1, ..inner };
@@ -419,7 +420,7 @@ fn over(console: &mut Console, painter: &mut Painter<'_>, area: Rect) {
                 let room = usize::from((inner.right() - name).saturating_sub(key + 1));
                 painter.put(name, y, room, &pick.name, painter.theme.base());
                 painter.put(inner.right() - key, y, key.into(), &pick.key, painter.theme.accent());
-                if row == *at {
+                if row == at {
                     painter.put(inner.x, y, 1, painter.marks.selected, painter.theme.base());
                     painter.buffer.set_style(place, painter.theme.selected());
                 }

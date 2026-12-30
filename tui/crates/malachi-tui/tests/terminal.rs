@@ -42,6 +42,16 @@ struct Tty {
     keys: Box<dyn std::io::Write + Send>,
     shown: Arc<Mutex<Shown>>,
     home: PathBuf,
+    /// How the terminal treats keys and lines, before the program has it.
+    settings: String,
+}
+
+/// How the terminal treats keys and lines: whether it echoes, waits for enter, and makes a signal of control and C.
+fn settings(terminal: &dyn MasterPty) -> String {
+    let all = terminal.get_termios().expect("the settings of the terminal");
+    // the keys that mean something, of which Linux has 19: what is past them in the array was never written
+    let keys = &all.control_chars[..19];
+    format!("{:?} {:?} {:?} {:?} {keys:?}", all.input_flags, all.output_flags, all.control_flags, all.local_flags)
 }
 
 /// A home of its own for each run, so that none finds what another kept.
@@ -59,6 +69,15 @@ impl Tty {
     }
 
     fn at(home: PathBuf, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
+        Self::start(home, "", arguments, environment)
+    }
+
+    /// In a terminal that answers what it is asked with `answers`.
+    fn answering(answers: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
+        Self::start(new_home(), answers, arguments, environment)
+    }
+
+    fn start(home: PathBuf, answers: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
         let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).unwrap();
         // To build a command and to start it both ask getpwuid for the shell, which answers in memory that every thread
@@ -76,11 +95,13 @@ impl Tty {
         for (name, value) in environment {
             command.env(name, value);
         }
+        let settings = settings(&*pair.master);
         let child = pair.slave.spawn_command(command).unwrap();
         drop(one_at_a_time);
         drop(pair.slave);
         let shown = Arc::new(Mutex::new(Shown { screen: vt100::Parser::new(24, 80, 0), raw: Vec::new() }));
-        let (mut from, keys) = (pair.master.try_clone_reader().unwrap(), pair.master.take_writer().unwrap());
+        let (mut from, mut keys) = (pair.master.try_clone_reader().unwrap(), pair.master.take_writer().unwrap());
+        keys.write_all(answers.as_bytes()).unwrap();
         let writes = Arc::clone(&shown);
         std::thread::spawn(move || {
             let mut part = [0; 4096];
@@ -90,7 +111,7 @@ impl Tty {
                 shown.raw.extend_from_slice(&part[..count]);
             }
         });
-        Self { child, master: pair.master, keys, shown, home }
+        Self { child, master: pair.master, keys, shown, home, settings }
     }
 
     /// The program signed in to `node`, with the first section on the screen.
@@ -157,7 +178,8 @@ impl Tty {
         assert!(Command::new("kill").args(["-s", name, &id]).status().unwrap().success());
     }
 
-    /// Waits for the program to end, and answers whether it ended well and everything it wrote.
+    /// Waits for the program to end, and answers whether it ended well and everything it wrote. However it ends, the
+    /// terminal treats keys as before.
     fn end(mut self) -> (bool, String) {
         let started = Instant::now();
         let status = loop {
@@ -169,6 +191,7 @@ impl Tty {
         };
         // what it wrote last may still be on its way
         std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(settings(&*self.master), self.settings);
         (status.success(), self.raw())
     }
 }
@@ -307,7 +330,7 @@ fn shapes_need_no_font_and_ascii_needs_nothing() {
 
 #[test]
 fn however_it_is_stopped_it_gives_the_terminal_and_the_session_back() {
-    for stop in ["\x03", "TERM", "HUP"] {
+    for stop in ["\x03", "TERM", "HUP", "INT"] {
         let node = FakeNode::start();
         let mut tty = Tty::signed_in(&node, &[], &[]);
         if stop.len() == 1 {
@@ -473,14 +496,15 @@ fn a_choice_is_there_the_next_time_and_a_broken_file_is_said() {
 #[test]
 fn the_terminal_is_asked_what_it_is_and_nothing_it_answers_is_a_key() {
     let node = FakeNode::start();
-    let mut tty = Tty::open(&[&node.origin()], &[("TERM", "xterm")]);
+    // there before the question, so that no slow machine takes the answer for late
+    let mut tty = Tty::answering(ANSWERS, &[&node.origin()], &[("TERM", "xterm")]);
     tty.wait_until("the question", |tty| tty.raw().contains("\x1b[c"));
-    tty.keys(ANSWERS);
     tty.sign_in();
     tty.wait_for("1 Overview");
     tty.keys("q");
     let looks = looks(&tty.end().1).join(" ");
-    assert!(looks.contains("38;5;"), "it said it has the 256: {looks}");
+    // the accent of the 256 colours. The first 16 are written the same way, so any other would prove nothing
+    assert!(looks.contains("38;5;214"), "it said it has the 256: {looks}");
 }
 
 fn run(arguments: &[&str]) -> Output {
@@ -498,6 +522,8 @@ fn what_cannot_start_says_why() {
         (&["--color", "mauve"], 2, "truecolor"),
         (&["http://10.0.0.1:4041"], 1, "--allow-plaintext"),
         (&["http://ana:secret@localhost:4041"], 1, "malachi-tui: "),
+        (&["http://localhost:4041", "--login-url", "https://ana:secret@node"], 1, "--login-url: "),
+        (&["--timezone", "Mars/Base"], 2, "time zone database"),
         (&["http://localhost:4041"], 1, "not a terminal"),
     ] {
         let output = run(arguments);
@@ -506,6 +532,85 @@ fn what_cannot_start_says_why() {
         assert!(error.contains(said) && !error.contains("secret"), "{error}");
         assert!(output.stdout.is_empty(), "{arguments:?}");
     }
+}
+
+#[test]
+fn a_machine_without_certificates_reaches_a_node_that_needs_none() {
+    let with = |address: &str| {
+        let mut command = Command::new(PROGRAM);
+        for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            command.env(name, "/nowhere");
+        }
+        let output = command.arg(address).stdin(Stdio::null()).output().unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(with("https://localhost:4041").contains("the certificates this machine trusts"));
+    assert!(with("http://localhost:4041").contains("not a terminal"));
+}
+
+#[test]
+fn no_proxy_is_handed_the_session() {
+    let (node, proxy) = (FakeNode::start(), FakeNode::start());
+    let through = proxy.origin();
+    let names = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+    let mut tty = Tty::signed_in(&node, &[], &names.map(|name| (name, through.as_str())));
+    tty.keys("q");
+    assert!(tty.end().0);
+    assert_eq!(proxy.seen(), []);
+}
+
+#[test]
+fn a_session_is_ended_even_when_the_login_stops_half_way() {
+    // whose it is cannot be read: the next try opens another
+    for (answer, heard) in
+        [(Reply::json(200, &serde_json::json!({})), true), (Reply::refusal(503, "errors.http.unavailable"), false)]
+    {
+        let node = FakeNode::start();
+        node.next(
+            "/api/v1/me",
+            [Reply::refusal(401, "errors.auth.unauthenticated"), Reply::refusal(404, "errors.http.not_found")],
+        );
+        node.always("/logout", answer);
+        let mut tty = Tty::open(&[&node.origin()], &[]);
+        tty.sign_in();
+        tty.wait_until("why", |tty| tty.text().contains("HTTP 404"));
+        assert_eq!(node.seen_at("/logout").len(), 1);
+        tty.keys("\x03");
+        let (well, raw) = tty.end();
+        assert!(well);
+        assert_eq!(!raw.contains("lasts there until it expires"), heard);
+        assert_eq!(node.seen_at("/logout").len(), 1);
+    }
+
+    // the operator leaves before it is read
+    let node = FakeNode::start();
+    node.next("/api/v1/me", [Reply::refusal(401, "errors.auth.unauthenticated"), Reply::silence()]);
+    let mut tty = Tty::open(&[&node.origin()], &[]);
+    tty.sign_in();
+    tty.wait_until("the session opened", |_| node.seen_at("/api/v1/me").len() == 2);
+    tty.keys("\x03");
+    let (well, raw) = tty.end();
+    assert!(well);
+    assert_given_back(&raw);
+    assert_eq!(node.seen_at("/logout").len(), 1);
+}
+
+#[test]
+fn a_session_that_lasts_on_the_node_is_said_once_the_terminal_is_back() {
+    for deaf in [Reply::refusal(503, "errors.http.unavailable"), Reply::silence()] {
+        let node = FakeNode::start();
+        node.always("/logout", deaf);
+        let mut tty = Tty::signed_in(&node, &[], &[]);
+        tty.keys("q");
+        let (well, raw) = tty.end();
+        assert!(well);
+        let (_, after) = raw.rsplit_once("?1049l").unwrap();
+        assert!(after.contains("lasts there until it expires"), "{after}");
+    }
+    let node = FakeNode::start();
+    let mut tty = Tty::signed_in(&node, &[], &[]);
+    tty.keys("q");
+    assert!(!tty.end().1.contains("until it expires"));
 }
 
 #[test]

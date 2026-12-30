@@ -37,6 +37,7 @@ pub struct Reply {
     // declares more than it sends, as a connection that breaks half way
     cut: bool,
     held: bool,
+    silent: bool,
     headers: Vec<(&'static str, String)>,
 }
 
@@ -50,7 +51,7 @@ impl Reply {
     }
 
     pub fn file(kind: &'static str, body: Vec<u8>) -> Self {
-        Self { status: 200, kind, body, cut: false, held: false, headers: Vec::new() }
+        Self { status: 200, kind, body, cut: false, held: false, silent: false, headers: Vec::new() }
     }
 
     /// Events, after which the connection closes.
@@ -60,6 +61,11 @@ impl Reply {
             write!(text, "id: {id}\nevent: {name}\ndata: {data}\n\n").unwrap();
         }
         Self::file("text/event-stream", text)
+    }
+
+    /// Not a word, on a connection that stays open.
+    pub fn silence() -> Self {
+        Self { silent: true, ..Self::file("", Vec::new()).held() }
     }
 
     /// Keeps the connection open after what it says, until the client leaves.
@@ -182,8 +188,10 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     } else if !reply.held && reply.status != 204 {
         head.push(format!("content-length: {}", reply.body.len()));
     }
-    let _ = stream.write_all((head.join("\r\n") + "\r\n\r\n").as_bytes());
-    let _ = stream.write_all(&reply.body);
+    if !reply.silent {
+        let _ = stream.write_all((head.join("\r\n") + "\r\n\r\n").as_bytes());
+        let _ = stream.write_all(&reply.body);
+    }
     if reply.held {
         lock(state).open += 1;
         // nothing more is sent, so a read ends only when the client leaves

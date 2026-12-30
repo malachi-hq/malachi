@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use malachi_client::api::{Group, Me, MeCapability, Problem, Record};
 use malachi_client::catalog::{Catalog, Locale};
 use malachi_client::failure::Failure;
+use malachi_client::format::Zone;
 use malachi_client::listing::Listing;
 use malachi_client::live::{self, Live};
 use malachi_client::payload::indent_json;
@@ -21,7 +22,7 @@ use malachi_tui_core::{App, Command, Event, Hits, Key, Keymap, State, Target, Th
 use ratatui::Frame;
 
 use crate::line::Line;
-use crate::overlay::{Does, Modal, Pick, Picks, matching};
+use crate::overlay::{Does, Modal, Pick, Picks, matching, place_of};
 use crate::page::{Ask, Entry, Go, Page, Place, Row, Spot};
 use crate::prefs::{Choice, Prefs};
 use crate::screens::{self, Ctx, Find, Kept, Part, Shown, topic_names, value_of};
@@ -106,6 +107,8 @@ pub(crate) struct Surroundings {
     pub answer: Probed,
     /// The language of the system.
     pub language: String,
+    /// Where the times are.
+    pub zone: Zone,
     /// The file the choices are kept in, as it shows.
     pub kept_in: Option<String>,
 }
@@ -113,7 +116,7 @@ pub(crate) struct Surroundings {
 impl Surroundings {
     pub(crate) fn theme(&self, prefs: Prefs) -> Theme {
         let depth = self.environment.depth(prefs.color, &self.answer);
-        Theme::new(depth, self.environment.scheme(prefs.theme, &self.answer), prefs.painted, prefs.glyphs)
+        Theme::new(depth, self.environment.scheme(prefs.theme, &self.answer), prefs.background, prefs.glyphs)
     }
 
     pub(crate) fn colored(&self, prefs: Prefs) -> bool {
@@ -177,6 +180,8 @@ pub(crate) struct Console {
     pub stale: bool,
     pub wide: bool,
     pub hits: Hits,
+    /// What the list over the screen offers, as it was drawn.
+    pub offered: Vec<Does>,
     pub said: Option<(State, SafeText, Instant)>,
     paused: bool,
     pub over: Option<End>,
@@ -207,6 +212,7 @@ impl Console {
             stale: true,
             wide: false,
             hits: Hits::default(),
+            offered: Vec::new(),
             said: None,
             paused: false,
             over: None,
@@ -258,6 +264,7 @@ impl Console {
             live: &self.live,
             store: &self.store,
             prefs: &self.prefs,
+            zone: &self.around.zone,
             records: &self.records,
             keymap: &self.keymap,
             topic: topic.as_deref(),
@@ -265,6 +272,10 @@ impl Console {
             wide: self.wide,
         };
         let mut page = screens::page(&ctx, &open.place, Part { view: open.view, shown: open.shown });
+        if page.about_topic {
+            // once shown it stays: a topic that comes to be the first is not the one the operator looks at
+            self.topic = topic;
+        }
         let reads_cluster = self.me.capabilities.contains(&MeCapability::ReadCluster);
         if reads_cluster && page.asks.iter().all(|ask| ask.question != Question::Cluster) {
             // the last line tells how many nodes answered, of how many
@@ -286,7 +297,7 @@ impl Console {
         self.page = page;
     }
 
-    /// The topic that three sections are about: the one chosen, or the first there is.
+    /// The topic that three sections are about: the one chosen or shown before, or the first there is.
     fn about(&self) -> Option<String> {
         let first = || Some(topic_names(&self.live, &self.store)?.first()?.raw().to_owned());
         self.topic.clone().or_else(first)
@@ -467,7 +478,7 @@ impl Console {
 
     fn search(&mut self, effects: &mut Vec<Effect>) {
         let Some(topic) = self.about() else { return };
-        match self.records.find.query(&topic, self.prefs.zone()) {
+        match self.records.find.query(&topic, &self.around.zone) {
             Ok(query) => {
                 self.records.lacks = None;
                 self.records.scan = Scan::start(query);
@@ -495,7 +506,7 @@ impl Console {
             self.press_over(key, effects);
             return;
         }
-        if self.typing() && self.type_in(|line| line.press(key)) {
+        if self.type_in(|line| line.press(key)) {
             return;
         }
         match key {
@@ -513,6 +524,9 @@ impl Console {
 
     /// Changes the line of the text field in focus. False when `edit` had no use for the key.
     fn type_in(&mut self, edit: impl FnOnce(&mut Line) -> bool) -> bool {
+        if !self.typing() {
+            return false;
+        }
         let Some(Spot::Field { field, .. }) = self.spot() else { return false };
         let done = self.records.find.line(field).is_some_and(edit);
         self.stale |= done;
@@ -520,7 +534,6 @@ impl Console {
     }
 
     fn press_over(&mut self, key: Key, effects: &mut Vec<Effect>) {
-        let picks = self.picks().len();
         let Some(modal) = self.nav.modal_mut() else { return };
         match (modal, key) {
             (Modal::Filter { .. }, Key::Esc) => {
@@ -530,15 +543,18 @@ impl Console {
             (_, Key::Esc) | (Modal::Filter { .. }, Key::Enter) => {
                 self.nav.back();
             }
-            (Modal::Pick { at, .. }, Key::Up) => *at = at.saturating_sub(1),
-            (Modal::Pick { at, .. }, Key::Down | Key::Tab) => *at = (*at + 1).min(picks.saturating_sub(1)),
-            (Modal::Pick { at, .. }, Key::Enter) => {
-                let at = *at;
-                self.pick(at, effects);
+            (Modal::Pick { .. }, Key::Up) => self.choose_pick(-1),
+            (Modal::Pick { .. }, Key::Down | Key::Tab) => self.choose_pick(1),
+            (Modal::Pick { chosen, .. }, Key::Enter) => {
+                let chosen = chosen.take();
+                let picks = self.picks();
+                let at = place_of(chosen.as_ref(), &picks);
+                self.pick(picks.into_iter().nth(at).map(|pick| pick.does), effects);
             }
-            (Modal::Pick { line, at, .. }, key) => {
+            (Modal::Pick { line, chosen, .. }, key) => {
                 if line.press(key) {
-                    *at = 0;
+                    *chosen = None;
+                    self.choose_pick(0);
                 }
             }
             (Modal::Filter { line }, key) => {
@@ -622,10 +638,18 @@ impl Console {
         matching(picks, line.text())
     }
 
-    fn pick(&mut self, at: usize, effects: &mut Vec<Effect>) {
-        let Some(pick) = self.picks().into_iter().nth(at) else { return };
+    /// Chooses the one so many places from the chosen one, which with nothing chosen is the first.
+    fn choose_pick(&mut self, by: isize) {
+        let picks = self.picks();
+        let Some(Modal::Pick { chosen, .. }) = self.nav.modal_mut() else { return };
+        let at = place_of(chosen.as_ref(), &picks).saturating_add_signed(by).min(picks.len().saturating_sub(1));
+        *chosen = picks.into_iter().nth(at).map(|pick| pick.does);
+    }
+
+    fn pick(&mut self, does: Option<Does>, effects: &mut Vec<Effect>) {
+        let Some(does) = does else { return };
         self.nav.back();
-        match pick.does {
+        match does {
             Does::Run(command) => self.run(command, effects),
             Does::About(topic) => self.be_about(topic, effects),
             Does::Go(Go::Inside(place)) => {
@@ -752,7 +776,8 @@ impl Console {
     }
 
     fn pick_from(&mut self, what: Picks) {
-        self.nav.push(Modal::Pick { what, line: Line::default(), at: 0 });
+        self.nav.push(Modal::Pick { what, line: Line::default(), chosen: None });
+        self.choose_pick(0);
     }
 
     fn ask_name(&mut self) {
@@ -822,7 +847,7 @@ impl Console {
         let at = (self.prefs.at(choice) + 1) % options.len();
         self.prefer(choice, at, effects);
         let name = options.get(at).copied().unwrap_or_default();
-        self.say(State::Active, SafeText::new(&format!("{}: {name}", choice.name())));
+        self.say(State::Active, screens::chosen_option(self.catalog, choice, name));
     }
 
     fn prefer(&mut self, choice: Choice, option: usize, effects: &mut Vec<Effect>) {
@@ -868,7 +893,7 @@ impl Console {
             }
             Target::View(view) => self.show(view),
             Target::Panel(spot) => self.nav.screen_mut().focus.set(spot),
-            Target::Row { panel: OVER, row } => self.pick(row, effects),
+            Target::Row { panel: OVER, row } => self.pick(self.offered.get(row).cloned(), effects),
             Target::Row { panel, row } => {
                 let focused = self.nav.screen().focus.is(panel);
                 self.nav.screen_mut().focus.set(panel);
@@ -899,10 +924,9 @@ impl Console {
 
     fn wheel(&mut self, target: Option<Target>, down: bool) {
         let by = if down { NOTCH } else { -NOTCH };
-        let picks = self.picks().len();
         match self.nav.modal_mut() {
             Some(Modal::Help { top }) => *top = top.saturating_add_signed(by),
-            Some(Modal::Pick { at, .. }) => *at = at.saturating_add_signed(by).min(picks.saturating_sub(1)),
+            Some(Modal::Pick { .. }) => self.choose_pick(by),
             Some(_) => {}
             None => {
                 if let Some(Target::Panel(panel) | Target::Row { panel, .. } | Target::Column { panel, .. }) = target
@@ -917,9 +941,10 @@ impl Console {
 
     fn paste(&mut self, text: &str) {
         match self.nav.modal_mut() {
-            Some(Modal::Pick { line, at, .. }) => {
+            Some(Modal::Pick { line, chosen, .. }) => {
                 line.insert(text);
-                *at = 0;
+                *chosen = None;
+                self.choose_pick(0);
             }
             Some(Modal::Save { line, .. }) => line.insert(text),
             Some(Modal::Filter { line }) => {
@@ -944,7 +969,8 @@ impl App for Console {
 
     fn update(&mut self, event: Event<Message>) -> Vec<Effect> {
         let mut effects = Vec::new();
-        self.settle();
+        // The page is still the one on the screen, whatever arrived since: a key or a click is on what the operator
+        // sees, and only then is it made again.
         match event {
             // what arrives is shown with the next frame, and what is due is asked with the next tick
             Event::Message(message) => {

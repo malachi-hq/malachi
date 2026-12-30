@@ -10,8 +10,6 @@ use crate::failure::Failure;
 use crate::http::{Came, Session};
 use crate::text::Text;
 
-/// The node says something at least this often, a heartbeat when there is nothing else.
-const HEARTBEAT: Duration = Duration::from_secs(15);
 /// How long to wait before asking a node that already has as many streams as it takes.
 const FULL_WAIT: Duration = Duration::from_secs(30);
 
@@ -176,16 +174,12 @@ impl Follower {
     }
 
     async fn receive(&mut self) -> Result<(), Stop> {
-        // Three heartbeats with nothing at all: the connection is dead, whatever the system thinks.
-        let silence = 3 * HEARTBEAT;
-        let dead = || Failure::Unreachable("the stream went silent".to_owned());
-        let opening = tokio::time::timeout(silence, self.session.open(&OpenStream, self.last.as_deref()));
-        let Some(mut events) = opening.await.map_err(|_| dead())?? else {
+        let Some(mut events) = self.session.open(&OpenStream, self.last.as_deref()).await? else {
             return Ok(());
         };
         self.connected = true;
         self.say(Status::Live).await?;
-        while let Some(came) = tokio::time::timeout(silence, events.next()).await.map_err(|_| dead())?? {
+        while let Some(came) = events.next().await? {
             match came {
                 Came::Retry(wait) => self.retry = wait,
                 Came::Nothing => {}

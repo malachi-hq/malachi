@@ -125,7 +125,40 @@ pub fn hex_dump(bytes: &[u8]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use serde_json::Value;
+
     use super::*;
+
+    fn json() -> impl Strategy<Value = Value> {
+        let one = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            "[ -~é\\n\\t]{0,12}".prop_map(Value::from),
+        ];
+        one.prop_recursive(5, 40, 6, |inner| {
+            let name = "[a-z\"\\\\{}\\[\\]:, ]{0,6}";
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(Value::from),
+                prop::collection::btree_map(name, inner, 0..6).prop_map(|map| Value::Object(map.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn laying_json_out_changes_nothing_it_says(value in json(), text in "[\\[\\]{}:,\"\\\\ a1é]{0,30}") {
+            for written in [value.to_string(), serde_json::to_string_pretty(&value).unwrap()] {
+                let laid_out = indent_json(&written).unwrap();
+                prop_assert_eq!(&serde_json::from_str::<Value>(&laid_out).unwrap(), &value);
+                let again = indent_json(&laid_out);
+                prop_assert_eq!(again, Some(laid_out));
+            }
+            let is_json = serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok();
+            prop_assert_eq!(indent_json(&text).is_some(), is_json);
+        }
+    }
 
     fn utf8(data: &str) -> Bytes {
         Bytes { encoding: BytesEncoding::Utf8, data: data.into() }

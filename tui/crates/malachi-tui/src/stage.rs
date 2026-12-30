@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use malachi_client::api::Me;
-use malachi_client::http::{Node, Origin, Session};
+use malachi_client::http::{Node, Origin, Plaintext, Session};
 use malachi_client::scan;
 use malachi_tui_core::theme::Environment;
 use malachi_tui_core::{App as _, Event, Key};
@@ -68,7 +68,7 @@ pub(crate) fn shown(terminal: &Terminal<TestBackend>) -> String {
 impl Stage {
     pub(crate) fn of(node: FakeNode, role: Option<&str>, size: (u16, u16)) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let client = Node::new(Origin::new(&node.origin(), false).unwrap(), "test").unwrap();
+        let client = Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test").unwrap();
         let session = runtime.block_on(client.redeem("a-code-of-a-test", "a-verifier")).unwrap();
         let clock = Rc::new(Cell::new(Instant::now()));
         let now = Rc::clone(&clock);
@@ -161,6 +161,11 @@ impl Stage {
         self.terminal.draw(|frame| console.render(frame)).unwrap();
     }
 
+    /// Has the console take `event`, and does nothing of what it asks for: that is left under way.
+    pub(crate) fn only(&mut self, event: Event<Message>) -> Vec<Effect> {
+        self.console.update(event)
+    }
+
     /// The window as text.
     pub(crate) fn text(&mut self) -> String {
         self.draw();
@@ -169,13 +174,19 @@ impl Stage {
 
     /// Clicks on the first place that says `text`.
     pub(crate) fn click(&mut self, text: &str) {
+        let (column, row) = self.place_of(text);
+        self.send(Event::Click { column, row });
+        self.draw();
+    }
+
+    /// The first place that says `text`.
+    pub(crate) fn place_of(&mut self, text: &str) -> (u16, u16) {
         let shown = self.text();
         let found = shown
             .lines()
             .enumerate()
             .find_map(|(row, line)| Some((row, line.find(text).map(|at| line[..at].chars().count())?)));
         let Some((row, column)) = found else { panic!("{text} is not in\n{shown}") };
-        self.send(Event::Click { column: u16::try_from(column).unwrap(), row: u16::try_from(row).unwrap() });
-        self.draw();
+        (u16::try_from(column).unwrap(), u16::try_from(row).unwrap())
     }
 }

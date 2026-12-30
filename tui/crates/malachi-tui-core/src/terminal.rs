@@ -57,7 +57,7 @@ impl Screen {
     ///
     /// # Errors
     /// When the terminal cannot be written to.
-    pub fn open(&self, colored: bool, clicks: bool) -> io::Result<Terminal<CrosstermBackend<Out<io::Stdout>>>> {
+    pub fn open(&self, colored: bool, clicks: Clicks) -> io::Result<Terminal<CrosstermBackend<Out<io::Stdout>>>> {
         // the depth was settled from the environment already, so crossterm is not to look at it again
         crossterm::style::force_color_output(true);
         self.set_colored(colored);
@@ -84,10 +84,10 @@ fn restore() {
     let _ = disable_raw_mode();
 }
 
-fn begin(out: &mut impl Write, clicks: bool) -> io::Result<()> {
+fn begin(out: &mut impl Write, clicks: Clicks) -> io::Result<()> {
     queue!(out, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
-    if clicks {
-        queue!(out, Clicks(true))?;
+    if clicks.0 {
+        queue!(out, clicks)?;
     }
     out.flush()
 }
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn the_terminal_is_given_back_as_it_was() {
         let (mut taken, mut given) = (Vec::new(), Vec::new());
-        begin(&mut taken, true).unwrap();
+        begin(&mut taken, Clicks(true)).unwrap();
         end(&mut given).unwrap();
         let modes = |bytes: Vec<u8>, last: char| {
             let text = String::from_utf8(bytes).unwrap();
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(set, ["1000", "1006", "1049", "2004"]);
         assert_eq!(modes(given, 'l'), set);
         let mut quiet = Vec::new();
-        begin(&mut quiet, false).unwrap();
+        begin(&mut quiet, Clicks(false)).unwrap();
         assert!(!String::from_utf8(quiet).unwrap().contains("1000"));
     }
 

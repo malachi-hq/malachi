@@ -1,8 +1,8 @@
 # The terminal interface
 
 `malachi-tui` is the web console in a terminal: the same ten sections, in the same order and under the same numbers,
-for whoever reaches a node over SSH and has no browser there. It is one static binary, which needs neither Erlang nor
-anything else on the host, and runs on Linux, amd64 and arm64.
+for whoever reaches a node over SSH and has no browser there. It is one static binary for Linux, amd64 and arm64. It
+needs neither Erlang nor any library on the host, and only an `https` address needs the certificates the host trusts.
 
 It only reads. Nothing in it changes the cluster, and reading records commits no consumer position.
 
@@ -53,8 +53,9 @@ A code works once, for 120 seconds, and only in the program that asked for it. A
 yourself, and never send a code to anyone.
 
 The session lasts as long as one of the console (`MALACHI_SESSION_TIMEOUT_SEC`, an hour by default), has the console
-role of whoever approved it, and can read and nothing else. It lives in the program's memory, never in a file, and
-ends when you quit. An administrator sees it in Access like any other, and can revoke it.
+role of whoever approved it, and can read and nothing else. It lives in the program's memory, never in a file. Quitting
+ends it. If the node cannot be told, the program says so as it leaves, and the session lasts there until it expires. An
+administrator sees it in Access like any other, and can revoke it.
 
 **Point it at one node, not at a load balancer.** The code and the session live in the memory of one node, so the
 program and the browser have to reach the same one. When the browser needs another address for it, pass that address as
@@ -67,7 +68,7 @@ the program refuses unless `--allow-plaintext` is given. Put the console behind 
 ssh -L 4041:127.0.0.1:4041 malachi-1.example.com     # then: malachi-tui http://localhost:4041
 ```
 
-It uses the certificates the host trusts and ignores `HTTP_PROXY` and its relatives.
+Over `https` it uses the certificates the host trusts, and says so when it finds none. It ignores `HTTP_PROXY` and its relatives.
 
 ## Keys
 
@@ -110,9 +111,9 @@ can show, and every guess can be overruled:
 | `--background` | `terminal`, `painted` | `terminal` keeps the terminal's own background and its transparency |
 | `--glyphs` | `unicode`, `nerd`, `ascii` | `nerd` needs a Nerd Font, version 3; `ascii` is for a font or a serial console without the rest |
 | `--locale` | `auto`, `en_US`, `pt_BR` | |
-| `--timezone` | `utc`, `local` | |
+| `--timezone` | a name of the time zone database, as in `America/Sao_Paulo` | `UTC` without it, whatever the host's own is |
 
-An option holds for that run. What you choose in Settings (`0`) is kept in `~/.config/malachi/tui.json`, or under
+An option holds for that run. What you choose in Settings (`0`), which has all of these but the time zone, is kept in `~/.config/malachi/tui.json`, or under
 `$XDG_CONFIG_HOME`. That file has no address and no secret in it.
 
 ## What to expect of it
@@ -133,7 +134,7 @@ An option holds for that run. What you choose in Settings (`0`) is kept in `~/.c
 |---|---|
 | The code is refused | It is older than 120 seconds or was used, the browser session that approved it has ended, or the browser and the program reached different nodes |
 | `plain HTTP reaches another machine in the clear` | See [Signing in](#signing-in) |
-| The login page answers 404 | The node runs with `MALACHI_CONSOLE_ENABLED=false`, which turns off the API this reads as well |
+| `Nothing is served at this address.` and `HTTP 404` | The node runs with `MALACHI_CONSOLE_ENABLED=false`, which turns off the API this reads as well |
 | Colors are wrong or missing | The terminal says less about itself than it can do, often inside `tmux` or `screen`. Try `--color 256` or `--color truecolor` |
 | Boxes or question marks instead of shapes | The font lacks them: `--glyphs ascii` |
 | The terminal is odd after the program was killed with `SIGKILL` | Nothing can clean up after that signal. Run `reset` |

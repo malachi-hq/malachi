@@ -1,5 +1,5 @@
 use malachi_client::api::{Cluster, MeCapability};
-use malachi_client::catalog::Locale;
+use malachi_client::catalog::{Catalog, Locale};
 use malachi_client::text::SafeText;
 use malachi_tui_core::Command;
 
@@ -34,7 +34,7 @@ fn appearance(ctx: &Ctx<'_>) -> Panel {
     let field = |choice: Choice| Field {
         label: ctx.t(label(choice)),
         entry: Entry::Choice {
-            options: choice.options().into_iter().map(|option| named(ctx, choice, option)).collect(),
+            options: choice.options().into_iter().map(|option| named(ctx.catalog, choice, option)).collect(),
             at: ctx.prefs.at(choice),
         },
         first: true,
@@ -51,11 +51,15 @@ const fn label(choice: Choice) -> &'static str {
         Choice::Glyphs => "tui.settings.glyphs",
         Choice::Mouse => "tui.settings.mouse",
         Choice::Locale => "settings.language",
-        Choice::Timezone => "settings.timezone",
     }
 }
 
-fn named(ctx: &Ctx<'_>, choice: Choice, option: &str) -> SafeText {
+/// What was chosen, as the panel names it.
+pub(crate) fn chosen(catalog: &Catalog, choice: Choice, option: &str) -> SafeText {
+    SafeText::new(&format!("{}: {}", catalog.text(label(choice)), named(catalog, choice, option)))
+}
+
+fn named(catalog: &Catalog, choice: Choice, option: &str) -> SafeText {
     if let Some(locale) = Locale::named(option) {
         return SafeText::new(match locale {
             Locale::EnUs => "English",
@@ -67,11 +71,10 @@ fn named(ctx: &Ctx<'_>, choice: Choice, option: &str) -> SafeText {
         Choice::Locale => "settings.language.auto".to_owned(),
         Choice::Mouse => format!("settings.shortcuts.{option}"),
         Choice::Background => format!("tui.settings.background_{option}"),
-        Choice::Timezone => format!("tui.settings.timezone_{option}"),
         // the names are those of the command line
         Choice::Color | Choice::Glyphs => return SafeText::new(option),
     };
-    ctx.t(&key)
+    SafeText::new(catalog.text(&key))
 }
 
 fn about(ctx: &Ctx<'_>) -> Panel {
@@ -92,6 +95,7 @@ fn about(ctx: &Ctx<'_>) -> Panel {
             ctx.t("settings.about.permissions"),
             if permissions.is_empty() { Cell::plain("-") } else { Cell::text(permissions) },
         ),
+        (ctx.t("settings.timezone"), Cell::plain(ctx.zone.name())),
         (ctx.t("settings.about.release"), ctx.known(releases, |releases| Cell::plain(&releases))),
         (SafeText::new("malachi-tui"), Cell::plain(version())),
         (ctx.t("settings.about.source"), Cell::plain("github.com/malachi-hq/malachi")),

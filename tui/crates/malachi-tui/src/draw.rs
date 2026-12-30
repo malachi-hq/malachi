@@ -412,10 +412,13 @@ impl Painter<'_> {
         let shown: Vec<char> = SafeText::new(value).chars().collect();
         let width = |chars: &[char]| chars.iter().map(|char| char.width().unwrap_or(0)).sum::<usize>();
         let before = shown.get(..caret).unwrap_or(&shown);
-        let mut from = 0;
-        while width(before.get(from..).unwrap_or(&[])) + 1 > room {
-            from += 1;
-        }
+        // as much before the caret as fits with it
+        let mut taken = 1;
+        let fits = |char: &&char| {
+            taken += char.width().unwrap_or(0);
+            taken <= room
+        };
+        let from = before.len() - before.iter().rev().take_while(fits).count();
         let part: String = shown.iter().skip(from).collect();
         self.buffer.set_stringn(area.x, area.y, part, room, Style::new());
         if focused {
@@ -624,7 +627,7 @@ fn places(fields: &[Field], width: usize) -> Vec<Part> {
 #[cfg(test)]
 mod tests {
     use malachi_tui_core::state::{Glyphs, State};
-    use malachi_tui_core::theme::{Depth, Scheme};
+    use malachi_tui_core::theme::{Background, Depth, Scheme};
 
     use super::*;
     use crate::page::{Column, Row};
@@ -660,7 +663,7 @@ mod tests {
     #[test]
     fn a_chart_never_draws_a_measure_as_a_hole() {
         let marks = Marks::of(Glyphs::Unicode);
-        let theme = Theme::new(Depth::None, Scheme::Dark, false, Glyphs::Unicode);
+        let theme = Theme::new(Depth::None, Scheme::Dark, Background::Terminal, Glyphs::Unicode);
         let one = |points| Series { label: SafeText::new("a"), points, last: SafeText::new("9") };
         let drawn = |points: Vec<Option<f64>>, rows| -> Vec<String> {
             chart(&[one(points)], 9, rows, &theme, marks).iter().map(ToString::to_string).collect()
@@ -675,7 +678,7 @@ mod tests {
         let marks = Marks::of(Glyphs::Unicode);
         for depth in [Depth::Truecolor, Depth::Ansi256, Depth::Ansi16, Depth::None] {
             for scheme in [Scheme::Dark, Scheme::Light] {
-                let theme = Theme::new(depth, scheme, true, Glyphs::Unicode);
+                let theme = Theme::new(depth, scheme, Background::Painted, Glyphs::Unicode);
                 let row = vec![
                     Cell::state(State::Active, SafeText::new("on")),
                     Cell::muted(SafeText::new("m")),

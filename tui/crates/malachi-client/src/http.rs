@@ -24,6 +24,9 @@ use crate::wire::{Download, Event, Read, Request, Stream};
 const LONGEST_ANSWER: usize = 32 * 1024 * 1024;
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+/// How long a connection can have nothing at all on it. A node says something every fifteen seconds, if only that it is
+/// there, so after three of those the connection is dead, whatever the system thinks.
+const SILENCE: Duration = Duration::from_secs(45);
 
 /// Why an address cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -39,16 +42,30 @@ pub enum BadAddress {
     Plaintext,
 }
 
+/// Which machines plain HTTP may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plaintext {
+    /// This one alone, where nothing crosses a network.
+    ThisMachine,
+    /// Any, though the network can then read the session.
+    Anywhere,
+}
+
+/// A secure connection cannot be made from this machine.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("https needs the certificates this machine trusts, and they cannot be read: {0}")]
+pub struct NoCertificates(String);
+
 /// Where a node's console answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin(Url);
 
 impl Origin {
-    /// Reads `address`. Plain HTTP is taken only for this machine, unless `allow_plaintext`.
+    /// Reads `address`. Plain HTTP is taken only for the machines `plaintext` says.
     ///
     /// # Errors
     /// When it is not the address of a node, carries credentials, or would send the session in the clear.
-    pub fn new(address: &str, allow_plaintext: bool) -> Result<Self, BadAddress> {
+    pub fn new(address: &str, plaintext: Plaintext) -> Result<Self, BadAddress> {
         let url = Url::parse(address).map_err(|_| BadAddress::NotANode)?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(BadAddress::Credentials);
@@ -57,7 +74,7 @@ impl Origin {
         let bare = url.path() == "/" && url.query().is_none() && url.fragment().is_none();
         match url.scheme() {
             "http" | "https" if !bare => Err(BadAddress::NotANode),
-            "http" if !(allow_plaintext || is_this_machine(host)) => Err(BadAddress::Plaintext),
+            "http" if plaintext == Plaintext::ThisMachine && !is_this_machine(host) => Err(BadAddress::Plaintext),
             "http" | "https" => Ok(Self(url)),
             _ => Err(BadAddress::NotANode),
         }
@@ -92,17 +109,18 @@ impl Node {
     /// A client of the node at `origin`. `agent` is what the node's list of sessions shows it as.
     ///
     /// # Errors
-    /// When the TLS library cannot start.
-    pub fn new(origin: Origin, agent: &str) -> Result<Self, Failure> {
-        let http = Client::builder()
+    /// When the origin is `https` and this machine has no certificates to know the node by.
+    pub fn new(origin: Origin, agent: &str) -> Result<Self, NoCertificates> {
+        let builder = Client::builder()
             .user_agent(agent)
             .connect_timeout(CONNECT_WITHIN)
             // a proxy or a redirect would be handed the session
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .build()
-            .map_err(|error| Failure::Unreachable(reason(&error)))?;
+            .referer(false);
+        // a machine without certificates still reaches a node that needs none. Trusting nobody asks for none
+        let builder = if origin.0.scheme() == "https" { builder } else { builder.tls_certs_only([]) };
+        let http = builder.build().map_err(|error| NoCertificates(reason(&error)))?;
         Ok(Self { http, origin })
     }
 
@@ -216,7 +234,7 @@ impl Session {
     /// See [`Failure`].
     pub async fn download<R: Download>(&self, request: &R, longest: usize) -> Result<Vec<u8>, Failure> {
         let request = self.get(request);
-        self.unless_over(async { gathered(answered(request).await?, longest).await }).await
+        self.unless_over(async { gathered(unless_silent(answered(request)).await?, longest).await }).await
     }
 
     /// Opens a stream, after the event `last` when there is one. `None` when the node says nothing follows it.
@@ -228,7 +246,7 @@ impl Session {
         if let Some(last) = last {
             request = request.header("last-event-id", last);
         }
-        let answer = self.unless_over(answered(request)).await?;
+        let answer = self.unless_over(unless_silent(answered(request))).await?;
         Ok((answer.status() != StatusCode::NO_CONTENT).then(|| Events {
             session: self.clone(),
             bytes: Box::pin(answer.bytes_stream().map(|part| part.map(Into::into))),
@@ -326,7 +344,7 @@ impl<E: Event> Events<E> {
                     let part = tokio::select! {
                         biased;
                         () = self.session.over.token.cancelled() => return Err(Failure::Ended),
-                        part = self.bytes.next() => part,
+                        part = unless_silent(async { Ok(self.bytes.next().await) }) => part?,
                     };
                     let Some(part) = part else { return Ok(None) };
                     self.parser.feed(&part.map_err(|error| Failure::Unreachable(reason(&error)))?);
@@ -350,13 +368,24 @@ async fn answered(request: RequestBuilder) -> Result<Response, Failure> {
     Err(said.map_or_else(|| Failure::status_only(status), |problem| Failure::Refused(Box::new(problem))))
 }
 
+/// Ends `work` when nothing comes of it in [`SILENCE`]. It is for one step of an answer and not for all of it: a slow one
+/// that goes on is not cut.
+async fn unless_silent<T>(work: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    let silent = |_| Failure::Unreachable(format!("the node said nothing for {} s", SILENCE.as_secs()));
+    tokio::time::timeout(SILENCE, work).await.map_err(silent)?
+}
+
 async fn whole(answer: Response) -> Result<Vec<u8>, Failure> {
     gathered(answer, LONGEST_ANSWER).await
 }
 
 async fn gathered(mut answer: Response, longest: usize) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
-    while let Some(part) = answer.chunk().await.map_err(|error| Failure::Unreachable(reason(&error)))? {
+    let mut next = async || {
+        let part = answer.chunk().await;
+        part.map_err(|error| Failure::Unreachable(reason(&error)))
+    };
+    while let Some(part) = unless_silent(next()).await? {
         if body.len() + part.len() > longest {
             return Err(Failure::TooLong(longest));
         }

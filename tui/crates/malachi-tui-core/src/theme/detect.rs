@@ -68,6 +68,30 @@ impl SchemeMode {
     }
 }
 
+/// What everything lies on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    /// The terminal's own, with its transparency.
+    #[default]
+    Terminal,
+    /// The theme's, and the theme's foreground with it.
+    Painted,
+}
+
+impl Background {
+    /// Both, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::Terminal, Self::Painted];
+
+    /// The name it goes by in the settings and on the command line.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Painted => "painted",
+        }
+    }
+}
+
 /// A theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(missing_docs, reason = "each is named by its theme")]
@@ -214,5 +238,6 @@ mod tests {
     fn every_name_is_its_own() {
         assert_eq!(ColorMode::ALL.map(ColorMode::name), ["auto", "truecolor", "256", "16", "none"]);
         assert_eq!(SchemeMode::ALL.map(SchemeMode::name), ["auto", "light", "dark"]);
+        assert_eq!(Background::ALL.map(Background::name), ["terminal", "painted"]);
     }
 }

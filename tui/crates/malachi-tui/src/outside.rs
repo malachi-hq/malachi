@@ -1,11 +1,12 @@
 //! What the console has done outside: requests, files, and the terminal's own settings.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use malachi_client::api::GetRecordValue;
 use malachi_client::http::Session;
@@ -123,7 +124,9 @@ impl Outside {
             Effect::Keep(prefs) => {
                 // few bytes, and in order: two at once could leave the older choice in the file
                 if let Err(error) = self.file.save(prefs) {
-                    let _ = messages.try_send(Message::NotKept(error.to_string()));
+                    self.work.spawn(async move {
+                        let _ = messages.send(Message::NotKept(error.to_string())).await;
+                    });
                 }
             }
             Effect::Look { .. } => {}
@@ -145,17 +148,33 @@ async fn forward<T>(mut from: mpsc::Receiver<T>, to: mpsc::Sender<Message>, told
     }
 }
 
-/// Writes `value` to a file that was not there, which only its owner reads.
+/// Writes `value` to a file that was not there, which only its owner reads. It has its name once it is whole, so one that
+/// is cut short, even by the machine going down, is never taken for the value.
 fn write_new(path: &Path, value: &[u8]) -> Result<(), NotSaved> {
-    let refused = |error: io::Error| match error.kind() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let failed = |error: io::Error| NotSaved::Failed(error.to_string());
+    let part = format!(".malachi-tui.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let part = path.with_file_name(part);
+    write_private(&part, value).map_err(failed)?;
+    let named = fs::hard_link(&part, path);
+    // whatever came of it, this name is not for anybody
+    let _ = fs::remove_file(&part);
+    let written = named.or_else(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => Err(error),
+        // a file system without links, as a memory card's: what is left is to write in place
+        _ => write_private(path, value),
+    });
+    written.map_err(|error| match error.kind() {
         io::ErrorKind::AlreadyExists => NotSaved::Exists,
-        _ => NotSaved::Failed(error.to_string()),
-    };
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(refused)?;
-    file.write_all(value).and_then(|()| file.sync_all()).map_err(|error| {
+        _ => failed(error),
+    })
+}
+
+fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(value).and_then(|()| file.sync_all()).inspect_err(|_| {
         // half a value would be taken for one
-        let _ = std::fs::remove_file(path);
-        NotSaved::Failed(error.to_string())
+        let _ = fs::remove_file(path);
     })
 }
 
@@ -166,7 +185,7 @@ mod tests {
     use std::time::Duration;
 
     use malachi_client::api::{OpenStreamEvent, SearchRecords};
-    use malachi_client::http::{Node, Origin};
+    use malachi_client::http::{Node, Origin, Plaintext};
     use malachi_client::live::Change;
     use malachi_client::scan::Scan;
     use serde_json::json;
@@ -182,7 +201,7 @@ mod tests {
     }
 
     async fn outside(node: &FakeNode, home: &Path) -> (Outside, Arrives) {
-        let client = Node::new(Origin::new(&node.origin(), false).unwrap(), "test").unwrap();
+        let client = Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test").unwrap();
         let session = client.redeem("a-code-of-a-test", "a-verifier").await.unwrap();
         let home = home.display().to_string();
         Outside::new(session, File::find(|name| (name == "XDG_CONFIG_HOME").then(|| home.clone())))
@@ -322,8 +341,8 @@ mod tests {
             matches!(results.as_slice(), [Ok(()), Err(NotSaved::Exists), Err(NotSaved::NotRead(_))]),
             "{results:?}"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), value);
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), value);
+        fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -334,29 +353,49 @@ mod tests {
         let mut prefs = Prefs::default();
         prefs.set_named(Choice::Theme, "dark");
         kept.perform(Effect::Keep(prefs));
-        assert!(std::fs::read_to_string(home.join("malachi/tui.json")).unwrap().contains("dark"));
-        std::fs::remove_dir_all(&home).unwrap();
-        std::fs::write(&home, "a file where a directory should be").unwrap();
+        assert!(fs::read_to_string(home.join("malachi/tui.json")).unwrap().contains("dark"));
+        fs::remove_dir_all(&home).unwrap();
+        fs::write(&home, "a file where a directory should be").unwrap();
         let (mut refused, mut arrives) = outside(&node, &home).await;
         refused.perform(Effect::Keep(prefs));
         heard(&mut arrives, |message| matches!(message, Message::NotKept(_)).then_some(())).await;
-        std::fs::remove_file(home).unwrap();
+        fs::remove_file(home).unwrap();
     }
 
     #[test]
     fn a_value_goes_to_a_new_file_of_its_owner_and_never_over_another() {
-        let path = std::env::temp_dir().join(format!("malachi-tui-value-{}", std::process::id()));
+        let home = place("value");
+        fs::create_dir(&home).unwrap();
+        let path = home.join("value");
         write_new(&path, b"\0one").unwrap();
         assert!(matches!(write_new(&path, b"two"), Err(NotSaved::Exists)));
-        assert_eq!(std::fs::read(&path).unwrap(), b"\0one");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&path).unwrap(), b"\0one");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         // nor through a link to one that is not there yet
         let link = path.with_extension("link");
         std::os::unix::fs::symlink(path.with_extension("target"), &link).unwrap();
         assert!(matches!(write_new(&link, b"two"), Err(NotSaved::Exists)));
         assert!(matches!(write_new(&path.join("in"), b""), Err(NotSaved::Failed(_))));
-        for path in [path, link] {
-            std::fs::remove_file(path).unwrap();
-        }
+        let mut left: Vec<_> =
+            fs::read_dir(&home).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["value", "value.link"], "nothing is left beside it");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn it_says_that_choices_are_not_kept_however_much_waits_to_be_shown() {
+        let node = FakeNode::start();
+        let home = place("busy");
+        fs::write(&home, "a file where a directory should be").unwrap();
+        let (mut outside, mut arrives) = outside(&node, &home).await;
+        while outside.messages.try_send(Message::NotKept("filler".to_owned())).is_ok() {}
+        outside.perform(Effect::Keep(Prefs::default()));
+        heard(&mut arrives, |message| match message {
+            Message::NotKept(why) => (why != "filler").then_some(()),
+            _ => None,
+        })
+        .await;
+        fs::remove_file(home).unwrap();
     }
 }

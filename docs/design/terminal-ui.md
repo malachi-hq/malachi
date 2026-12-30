@@ -633,7 +633,6 @@ offers none of the actions the console has here.
 │   Shapes       nerd [unicode] ascii                                          │
 │   Mouse        [on] off                                                      │
 │   Language     [auto] English  Português                                     │
-│   Times        [UTC] local                                                   │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 
@@ -651,13 +650,14 @@ offers none of the actions the console has here.
  5 Consumers  │   Shapes       nerd [unicode] ascii                                  │ │ p        Pause or resume the live view                                │
  6 Records    │   Mouse        [on] off                                              │ │ [ ]      Previous view, next view                                     │
  7 Cluster    │   Language     [auto] English  Português                             │ │ t        Choose the topic                                             │
- 8 Signals    │   Times        [UTC] local                                           │ │ s S      Sort by the next column, reverse                             │
+ 8 Signals    │                                                                      │ │ s S      Sort by the next column, reverse                             │
  9 Access     └──────────────────────────────────────────────────────────────────────┘ │ m        Load more                                                    │
 ▸0 Settings   ┌ About ───────────────────────────────────────────────────────────────┐ │ x        Stop or continue the search                                  │
               │ Signed in as      ana                                                │ │ w        Save the value to a file                                     │
               │ Console role      admin                                              │ │ :        Commands                                                     │
               │ Wire permissions  admin produce consume                              │ │ ?        Help                                                         │
-              │ Release           0.30.0 (malachi@node-1)                            │ │ q        Quit                                                         │
+              │ Times             UTC                                                │ │ q        Quit                                                         │
+              │ Release           0.30.0 (malachi@node-1)                            │ │                                                                       │
               │ malachi-tui       0.30.0                                             │ │                                                                       │
               └──────────────────────────────────────────────────────────────────────┘ └───────────────────────────────────────────────────────────────────────┘
 

@@ -6,10 +6,10 @@ source: crates/malachi-tui/src/tests.rs
  2 Topics     │ ▸ Theme        [Follow the system] Light  Dark                       │ │ Signed in as      ana                                                 │
  3 Ranges     │   Background   [terminal] painted                                    │ │ Console role      admin                                               │
  4 Segments   │   Color depth  [auto] truecolor  256  16  none                       │ │ Wire permissions  admin                                               │
- 5 Consumers  │   Shapes       [unicode] nerd  ascii                                 │ │ Release           0.30.0 (malachi@node-1), 0.30.0 (malachi@node-2)    │
- 6 Records    │   Mouse        [On] Off                                              │ │ malachi-tui       dev                                                 │
- 7 Cluster    │   Language     [Automatic] English  Português                        │ │ Source code       github.com/malachi-hq/malachi                       │
- 8 Signals    │   Times        [UTC] local                                           │ │                                                                       │
+ 5 Consumers  │   Shapes       [unicode] nerd  ascii                                 │ │ Times             UTC                                                 │
+ 6 Records    │   Mouse        [On] Off                                              │ │ Release           0.30.0 (malachi@node-1), 0.30.0 (malachi@node-2)    │
+ 7 Cluster    │   Language     [Automatic] English  Português                        │ │ malachi-tui       dev                                                 │
+ 8 Signals    │                                                                      │ │ Source code       github.com/malachi-hq/malachi                       │
  9 Access     └──────────────────────────────────────────────────────────────────────┘ └───────────────────────────────────────────────────────────────────────┘
 ▸0 Settings   ┌ Keyboard ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
               │   Key        Action                                                                                                                            │
