@@ -1,30 +1,76 @@
+import type { ReactNode } from "react";
+import { useState } from "react";
 import type { Role } from "../../generated/api";
 import { useI18n } from "../../lib/i18n";
-import { useMe } from "../../lib/me";
+import { useMutationAccess } from "../../lib/mutation-access";
+import type { Change } from "../../lib/mutation-flow";
+import type { MutationPath } from "../../lib/mutations";
+import { Button } from "../ui/button";
 import { InertButton } from "./inert-button";
-
-const ranks: Record<Role, number> = { viewer: 1, editor: 2, admin: 3 };
+import { MutationDialog } from "./mutation/mutation-dialog";
 
 /**
- * A change the API already takes and the console does not make yet. It says which of the two keeps it from being
- * pressed: the role that is missing, or the console.
+ * Where a change starts. Nothing for an API token, which no change accepts; an inert button naming the role for an
+ * account below `needs`; otherwise a button that opens the change's dialog.
  */
-export function MutationButton({
+export function MutationButton<P extends MutationPath>({
   needs,
   size = "sm",
+  variant = "outline",
   children,
+  change,
+  title,
+  description,
+  form,
+  ready,
+  onOpen,
 }: {
   needs: Role;
   size?: "xs" | "sm";
+  variant?: "outline" | "destructive";
   children: string;
+  change: Change<P>;
+  title?: string;
+  description?: string;
+  form?: ReactNode;
+  ready?: boolean;
+  /** Called when the dialog opens, as for a form that starts from what is there. */
+  onOpen?: () => void;
 }) {
   const { t } = useI18n();
-  const { role } = useMe();
-  const allowed = role !== null && ranks[role] >= ranks[needs];
-  const reason = allowed ? t("mutation.not_here_yet") : t("mutation.needs_role", { required_role: needs });
+  const access = useMutationAccess(needs);
+  const [open, setOpen] = useState(false);
+  if (access.kind === "hidden") return null;
+  if (access.kind === "denied") {
+    return (
+      <InertButton size={size} variant="outline" reason={t("mutation.needs_role", { required_role: access.needs })}>
+        {children}
+      </InertButton>
+    );
+  }
   return (
-    <InertButton size={size} variant="outline" reason={reason}>
-      {children}
-    </InertButton>
+    <>
+      <Button
+        size={size}
+        variant={variant}
+        onClick={() => {
+          onOpen?.();
+          setOpen(true);
+        }}
+      >
+        {children}
+      </Button>
+      {open ? (
+        <MutationDialog
+          open={open}
+          onOpenChange={setOpen}
+          change={change}
+          title={title ?? children}
+          {...(description ? { description } : {})}
+          {...(form ? { form } : {})}
+          {...(ready !== undefined ? { ready } : {})}
+        />
+      ) : null}
+    </>
   );
 }

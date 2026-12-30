@@ -14,7 +14,7 @@ defmodule Malachi.Scripts.ServeBatchesAbTest do
     job = WorkflowText.jobs(text)["serve-batches-ab"]
     assert job =~ "github.event_name == 'workflow_dispatch' && inputs.record_scan_ab == 'serve_batches'"
     assert job =~ "ref: ${{ inputs.baseline_ref }}"
-    assert text =~ ~r/          - ttl\n          - serve_batches\n/
+    assert text =~ ~r/          - audit_read\n          - serve_batches\n/
 
     harness = File.read!(Path.join(@root, "benchmark/serve_batches_ab.exs"))
     cases = names(harness, ~r/^    "((?:hist|live)_\w+)" =>/m)

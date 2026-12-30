@@ -37,8 +37,14 @@ defmodule Malachi.Test.SealMutation do
 
   def plan(%{range: range, offset: offset}) do
     Process.put({__MODULE__, :planned_at}, Process.info(self(), :priority))
-    %{accepted: accepted, reachable: reachable} = state()
+    %{accepted: accepted, reachable: reachable} = state = state()
+    plan_for(state, range, offset, accepted, reachable)
+  end
 
+  # A state that says the plan is refused, as a re-plan after a stale apply can be.
+  defp plan_for(%{plan_error: reason}, _range, _offset, _accepted, _reachable), do: {:error, reason}
+
+  defp plan_for(_state, range, offset, accepted, reachable) do
     {:ok,
      %{
        target: %{"range" => range, "offset" => offset},

@@ -6,13 +6,21 @@ import { UrlTabs } from "../components/malachi/url-tabs";
 import type { AclGrant, Lockout, Session, User } from "../generated/api";
 import { formatDuration } from "../lib/format";
 import { type Translator, useI18n } from "../lib/i18n";
+import { useMe } from "../lib/me";
 import { type ListingQuery, useListing } from "../lib/queries";
+import { AuditTab } from "./audit-tab";
 import { known, timeCell, useColumns } from "./columns";
 
 const page = { query: { page_size: 1000 }, every: 15_000 };
 
+// What a change of this screen makes stale: the listings it shows, every page and query of them.
+const usersKey = ["listing", "/api/v1/users"];
+const sessionsKey = ["listing", "/api/v1/sessions"];
+const lockoutsKey = ["listing", "/api/v1/lockouts"];
+
 export function AccessScreen() {
   const { t } = useI18n();
+  const me = useMe();
   return (
     <Page title={t("nav.access")}>
       <UrlTabs
@@ -22,6 +30,7 @@ export function AccessScreen() {
           { id: "grants", label: t("access.grants"), content: <Grants /> },
           { id: "sessions", label: t("access.sessions"), content: <Sessions /> },
           { id: "lockouts", label: t("access.lockouts"), content: <Lockouts /> },
+          ...(me.role === "admin" ? [{ id: "audit", label: t("access.audit"), content: <AuditTab /> }] : []),
         ]}
       />
     </Page>
@@ -56,8 +65,19 @@ const userColumns = ({ t }: Translator): Column<User>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
-    cell: () => (
-      <MutationButton size="xs" needs="admin">
+    cell: ({ username }) => (
+      <MutationButton
+        size="xs"
+        needs="admin"
+        title={t("user.revoke_what", { username })}
+        change={{
+          path: "/api/v1/users/{username}/sessions/revoke",
+          params: { username },
+          body: {},
+          label: t("user.revoke_what", { username }),
+          invalidates: [sessionsKey, usersKey],
+        }}
+      >
         {t("access.revoke_all")}
       </MutationButton>
     ),
@@ -136,8 +156,19 @@ const sessionColumns = ({ t }: Translator): Column<Session>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
-    cell: () => (
-      <MutationButton size="xs" needs="admin">
+    cell: ({ session, username }) => (
+      <MutationButton
+        size="xs"
+        needs="admin"
+        title={t("session.revoke_what", { username: username ?? "-" })}
+        change={{
+          path: "/api/v1/sessions/{session}/revoke",
+          params: { session },
+          body: {},
+          label: t("session.revoke_what", { username: username ?? "-" }),
+          invalidates: [sessionsKey],
+        }}
+      >
         {t("access.revoke")}
       </MutationButton>
     ),
@@ -178,8 +209,20 @@ const lockoutColumns = ({ t }: Translator): Column<Lockout>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
-    cell: () => (
-      <MutationButton size="xs" needs="admin">
+    cell: ({ username, ip }) => (
+      <MutationButton
+        size="xs"
+        needs="admin"
+        title={t("lockout.clear_what", { username })}
+        description={ip}
+        change={{
+          path: "/api/v1/lockouts/{username}/clear",
+          params: { username },
+          body: { ip },
+          label: t("lockout.clear_what", { username }),
+          invalidates: [lockoutsKey],
+        }}
+      >
         {t("access.clear")}
       </MutationButton>
     ),
