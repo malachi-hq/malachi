@@ -83,10 +83,10 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
   end
 
   describe "a seal with no descriptor left" do
-    # The range takes no write until its segment is closed, and only a copy out of service has the heal pass close it
-    # on another replica.
-    test "takes the copy out of service, whoever asked for the seal" do
-      for seal <- [:seal, :seal_async, :seal_at] do
+    # A roll: the range takes no write until its segment is closed, and only a copy out of service has the heal pass
+    # close it on another replica. A settled copy is of a segment already sealed, and is replaced.
+    test "takes the copy out of service when it is a roll or settles a sealed segment" do
+      for seal <- [:seal_async, :seal_at] do
         {server, directory} = start_server([])
         {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a", "b"]))
         FaultySegmentStore.fail(directory, :seal, {:error, :emfile})
@@ -99,7 +99,22 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
       end
     end
 
-    defp sealed_by(:seal, server), do: ReplicationServer.seal(server, @segment, 0)
+    # The heal pass fences the replicas left by a dead primary with this one, and seals only on a quorum of them: one
+    # latched would keep the range closed after its descriptors came back.
+    test "leaves a copy a failover fences in service, to be measured and fenced again by the next pass" do
+      {server, directory} = start_server([])
+      {:ok, 1} = ReplicationServer.replicate(server, @segment, [server], 0, records(["a", "b"]))
+      FaultySegmentStore.fail(directory, :seal, {:error, :emfile})
+
+      assert ReplicationServer.seal(server, @segment, 0) == {:error, {:storage, :emfile}}
+      assert in_service?(server)
+
+      FaultySegmentStore.clear(directory)
+      assert {:ok, 2, sizes} = ReplicationServer.durable_stats(server, @segment, 0)
+      assert {:ok, 2, ^sizes} = ReplicationServer.seal(server, @segment, 0)
+      assert values(server) == ["a", "b"]
+    end
+
     defp sealed_by(:seal_at, server), do: ReplicationServer.seal_at(server, @segment, 0, 2)
 
     defp sealed_by(:seal_async, server) do
