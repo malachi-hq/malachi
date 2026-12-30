@@ -91,6 +91,9 @@ defmodule Malachi.Cluster.Scrubber do
   ## Options
 
     * `:metadata_source` - `(-> Malachi.Metadata.t())`, the current metadata (required);
+    * `:segments_source` - `([Malachi.Metadata.segment_id()] -> [Malachi.Metadata.segment_meta()])`, what the control
+      plane says of the segments with open copies, asked every minute. By default they are picked out of
+      `:metadata_source`, which copies every other segment too;
     * `:local_ref` - this node's replication server reference, or a `(-> ref)` resolved per pass
       (required). A single-node broker owns an unnamed replication server, so its reference is a pid
       that a broker restart replaces: passing a function keeps the scrub from silently matching
@@ -216,6 +219,7 @@ defmodule Malachi.Cluster.Scrubber do
     state =
       Map.merge(PeriodicWorker.new(opts, :scrubber, @default_interval, :scrub_interval_ms), %{
         metadata_source: Keyword.fetch!(opts, :metadata_source),
+        segments_source: Keyword.get(opts, :segments_source, picked_from(Keyword.fetch!(opts, :metadata_source))),
         local_ref: Keyword.fetch!(opts, :local_ref),
         directory: Keyword.fetch!(opts, :directory),
         apply_command: Keyword.fetch!(opts, :apply_command),
@@ -321,6 +325,8 @@ defmodule Malachi.Cluster.Scrubber do
 
   # --- internals ---
 
+  defp picked_from(metadata_source), do: fn ids -> metadata_source.().segments |> Map.take(ids) |> Map.values() end
+
   defp resolve_ref(local_ref) when is_function(local_ref, 0), do: local_ref.()
   defp resolve_ref(local_ref), do: local_ref
 
@@ -334,12 +340,12 @@ defmodule Malachi.Cluster.Scrubber do
     state
   end
 
-  # The segments whose copy the server `ref` still has open though the control plane sealed them. The metadata is asked
-  # for only when it has any copy open. Whatever cannot be read now is looked at again by the next pass.
+  # The segments whose copy the server `ref` still has open though the control plane sealed them. The control plane is
+  # asked, about those alone, only when there is any. Whatever cannot be read now is looked at again by the next pass.
   defp open_copies(state, ref) do
     with {:ok, [_ | _] = open} <- ReplicationServer.unsealed_segments(ref),
-         {:ok, metadata} <- PeriodicWorker.ask(state.metadata_source) do
-      metadata.segments |> Map.take(open) |> Map.values() |> Enum.filter(&sealable?(&1, ref)) |> Enum.sort_by(& &1.id)
+         {:ok, segments} <- PeriodicWorker.ask(fn -> state.segments_source.(open) end) do
+      segments |> Enum.filter(&sealable?(&1, ref)) |> Enum.sort_by(& &1.id)
     else
       _none_or_unanswered -> []
     end

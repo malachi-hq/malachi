@@ -485,6 +485,10 @@ defmodule Malachi.BrokerServer do
   @spec metadata(GenServer.server()) :: Malachi.Metadata.t()
   def metadata(server), do: GenServer.call(server, :metadata)
 
+  @doc "The segments of `ids` the control plane knows (`Malachi.Broker.segments_named/2`), copying no other."
+  @spec segments_named(GenServer.server(), [Malachi.Metadata.segment_id()]) :: [Malachi.Metadata.segment_meta()]
+  def segments_named(server, ids), do: GenServer.call(server, {:segments_named, ids})
+
   @doc """
   What changed in the metadata since the version `since`, which an earlier call answered: the version of now, and the
   changes to apply (`Malachi.Cluster.DSRSM.apply_changes/2`), `nil` when there are none. From any other `since`, the
@@ -1024,6 +1028,10 @@ defmodule Malachi.BrokerServer do
 
   def handle_call(:metadata, _from, state) do
     {:reply, Broker.metadata(state.broker), state}
+  end
+
+  def handle_call({:segments_named, ids}, _from, state) do
+    {:reply, Broker.segments_named(state.broker, ids), state}
   end
 
   def handle_call({:metadata_changes, since}, _from, state) do

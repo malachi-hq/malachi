@@ -8,6 +8,7 @@ defmodule Malachi.Cluster.ScrubberSealTest do
 
   import ExUnit.CaptureLog
 
+  alias Malachi.BrokerServer
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.Scrubber
   alias Malachi.Log
@@ -153,12 +154,49 @@ defmodule Malachi.Cluster.ScrubberSealTest do
     test "runs by itself, one copy at a time, until none is left", %{tmp_dir: directory, ref: ref} do
       for n <- 0..2, do: follow(ref, n, ~w(a b c))
       segments = for n <- 0..2, do: segment(ref, n)
-      start_scrubber(directory, ref, segments, seal_interval: 20, seal_pace_ms: 5)
+      known = start_supervised!({Agent, fn -> segments end})
+
+      start_scrubber(directory, ref, [],
+        metadata_source: fn -> known |> Agent.get(& &1) |> metadata() end,
+        seal_interval: 20,
+        seal_pace_ms: 5
+      )
+
       wait_until(fn -> Enum.all?(segments, &readable?(directory, &1)) end)
 
       # And goes on: a copy opened since is sealed by a later pass.
       follow(ref, 3, ~w(a b c))
-      assert ReplicationServer.unsealed_segments(ref) == {:ok, [id(3)]}
+      later = segment(ref, 3)
+      refute readable?(directory, later)
+      Agent.update(known, &[later | &1])
+      wait_until(fn -> readable?(directory, later) end)
+      assert ReplicationServer.unsealed_segments(ref) == {:ok, []}
+    end
+
+    test "asks the control plane about the open copies alone", %{tmp_dir: directory, ref: ref} do
+      for n <- 0..1, do: follow(ref, n, ~w(a b c))
+      segment = segment(ref, 0)
+      test = self()
+
+      asked = fn ids ->
+        send(test, {:asked, Enum.sort(ids)})
+        [segment]
+      end
+
+      scrubber = start_scrubber(directory, ref, [], segments_source: asked)
+      assert Scrubber.seal_open_now(scrubber) == [id(0)]
+      assert_received {:asked, ids}
+      assert ids == [id(0), id(1)]
+      refute_received :metadata_read
+    end
+
+    test "is wired in the node to a question about those copies, not to the whole metadata" do
+      %{segments_source: source} = :sys.get_state(Malachi.LogScrubber)
+      asked = [{BrokerServer, :segments_named, 2}, {BrokerServer, :metadata, 1}]
+      no_such_segment = {{"scrub_seal_no_such_topic", 0}, 0}
+
+      assert [{BrokerServer, :segments_named, [_broker, [^no_such_segment]]}] =
+               CallTrace.calls(asked, fn -> assert source.([no_such_segment]) == [] end)
     end
 
     test "waits its pace before each seal", %{tmp_dir: directory, ref: ref} do

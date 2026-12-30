@@ -1854,7 +1854,7 @@ defmodule Malachi.Application do
   defp scrubber_children do
     scrubber_child(
       Malachi.LogScrubber,
-      fn -> BrokerServer.metadata(Malachi.LogBroker) end,
+      Malachi.LogBroker,
       {Malachi.LogReplication, node()},
       log_data_dir()
     )
@@ -1867,7 +1867,7 @@ defmodule Malachi.Application do
   defp scrubber_children(broker_name, directory) do
     scrubber_child(
       :"#{broker_name}Scrubber",
-      fn -> BrokerServer.metadata(broker_name) end,
+      broker_name,
       fn -> BrokerServer.replication_ref(broker_name) end,
       directory
     )
@@ -2073,11 +2073,12 @@ defmodule Malachi.Application do
     RingTopology.new(ring, %{cluster => nodes})
   end
 
-  defp scrubber_child(name, metadata_source, local_ref, directory) do
+  defp scrubber_child(name, broker, local_ref, directory) do
     if Application.get_env(:malachi, :scrub_enabled, true) do
       opts = [
         name: name,
-        metadata_source: metadata_source,
+        metadata_source: fn -> BrokerServer.metadata(broker) end,
+        segments_source: fn ids -> BrokerServer.segments_named(broker, ids) end,
         local_ref: local_ref,
         directory: directory,
         apply_command: fn command -> BrokerServer.apply_heal(Malachi.LogBroker, [command]) end,

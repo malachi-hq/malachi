@@ -342,6 +342,17 @@ defmodule Malachi.BrokerServerTest do
   end
 
   describe "operations" do
+    test "segments_named/2 answers the segments asked for that exist, and no other", %{tmp_dir: directory} do
+      {server, root_id} = with_topic(directory)
+      {:ok, _other} = BrokerServer.create_topic(server, "other", 4)
+      for topic <- ["events", "other"], do: {:ok, _} = BrokerServer.produce(server, topic, [record("v", "k")])
+
+      [segment] = server |> BrokerServer.metadata() |> Metadata.segments_of_range(root_id)
+      asked = [segment.id, {root_id, 99}, {{"no_such_topic", 0}, 0}]
+      assert BrokerServer.segments_named(server, asked) == [segment]
+      assert BrokerServer.segments_named(server, []) == []
+    end
+
     test "split, produce and read through the server", %{tmp_dir: directory} do
       {server, root_id} = with_topic(directory)
       {:ok, left_id, right_id} = BrokerServer.split_range(server, root_id)

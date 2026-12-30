@@ -1554,6 +1554,15 @@ defmodule Malachi.Broker do
   @spec metadata(t()) :: Metadata.t()
   def metadata(%__MODULE__{} = broker), do: DSRSM.merged_metadata(broker.dsrsm)
 
+  @doc """
+  The segments of `ids` this broker knows, in no order, without merging the vnodes: for a caller that asks about a few
+  segments again and again.
+  """
+  @spec segments_named(t(), [Metadata.segment_id()]) :: [Metadata.segment_meta()]
+  def segments_named(%__MODULE__{} = broker, ids) do
+    for {{topic, _seq}, _n} = id <- ids, segment = DSRSM.get_segment(broker.dsrsm, topic, id), do: segment
+  end
+
   @doc "The metadata of each vnode as this broker has it, for a caller that compares two moments of it."
   @spec vnodes(t()) :: %{DSRSM.vnode_id() => Metadata.t()}
   def vnodes(%__MODULE__{} = broker), do: broker.dsrsm.vnodes
