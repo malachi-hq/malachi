@@ -27,6 +27,7 @@ defmodule Malachi.Broker.StoredRead do
   alias Malachi.Log.Frames
   alias Malachi.Log.Record
   alias Malachi.Metadata
+  alias Malachi.Metrics.ConsumeCounters
 
   # What one read of a file here takes at most, unless one batch is larger, as the server takes for one it answers.
   @read_bytes 262_144
@@ -64,7 +65,7 @@ defmodule Malachi.Broker.StoredRead do
   @doc """
   Reads the segment of `offer` from `offset`, about `max_records` records, from the files of this node's own copy when
   it is sealed and they can be read here (`Malachi.Broker.SealedReads`, under `key`), and from the server `copy`
-  otherwise.
+  otherwise. On a node with no file descriptor left, only a `copy` on another node is asked.
 
   Whole batches come from the one that holds `offset` on. The first of a page comes whatever `max_records` says; the
   others only when they fit in it.
@@ -89,13 +90,21 @@ defmodule Malachi.Broker.StoredRead do
       {:large_frame, bytes} ->
         {:error, {:large_batch, bytes}}
 
+      # This node has no descriptor left, which a server here would need too, and one on another node would not.
       {:error, _reason} = error ->
-        error
+        if here?(copy) do
+          error
+        else
+          ConsumeCounters.add({:sealed_read, :server})
+          read_server(offer, copy, offset, max_records, limits, read_limits)
+        end
 
       :server ->
         read_server(offer, copy, offset, max_records, limits, read_limits)
     end
   end
+
+  defp here?(copy), do: ReplicationServer.directory(copy) != :error
 
   defp tell_served(key, {:stored, [_ | _] = batches}),
     do: SealedReads.served(key, BatchFrame.end_offset(List.last(batches)) - 1)

@@ -18,7 +18,8 @@ defmodule Malachi.Broker.SealedReads do
   `:server` tells the caller to ask the segment's copies through their servers, as for a segment still being written:
   this node holds no copy, the copy does not qualify, no slot is left (`Malachi.ConsumeLimits.open_file/1`), or a read
   of it failed. A failed read is logged, and that stream does not try the segment again. Running out of descriptors is
-  the one failure answered as an error: the server would need one too.
+  the one failure answered as an error: a server on this node would need one too, and only one on another node is worth
+  asking.
   """
 
   alias Malachi.Cluster.ReplicationServer

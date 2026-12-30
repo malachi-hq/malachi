@@ -184,7 +184,8 @@ defmodule Malachi.Broker.SealedReadsTest do
       [segment | _] = ctx.sealed
       {pid, monitor} = spawn_monitor(fn -> {:ok, [_]} = read(:k, segment, 0, 1) end)
       assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
-      assert ConsumeLimits.in_use().sealed_files == 0
+      # The limits are told of it by a message of their own, in no order with the one above.
+      wait_until!(fn -> ConsumeLimits.in_use().sealed_files == 0 end)
     end
   end
 
@@ -350,7 +351,7 @@ defmodule Malachi.Broker.SealedReadsTest do
     assert {:ok, %{next: {0, 4}, expired: 2}, 2} = page(ctx, 0)
   end
 
-  test "a node out of descriptors fails the read without asking the server, and without giving up", ctx do
+  test "a node out of descriptors asks only the server of another node, and does not give up on its copy", ctx do
     [segment | _] = ctx.sealed
     peer = DescriptorLimit.start_peer()
     segment = %{segment | replica_set: [:replication]}
@@ -363,6 +364,17 @@ defmodule Malachi.Broker.SealedReadsTest do
         do: assert({spare, {:error, {:storage, :emfile}}} == {spare, DescriptorLimit.apply_with(peer, spare, read)})
 
     assert {:ok, %{first: 0, last: 1}} = DescriptorLimit.apply_with(peer, 2, read)
+
+    # The server of a copy on this node would need a descriptor too. One elsewhere is asked: this one answers nothing.
+    limits = Map.put(@limits, :accept, [:none])
+
+    page = fn copy ->
+      offer = whole_offer(segment, :any)
+      DescriptorLimit.apply_with(peer, 0, {StoredRead, :read_segment, [:page, offer, copy, 0, 1, limits]})
+    end
+
+    assert page.(:replication) == {:error, {:storage, :emfile}}
+    assert page.({:replication, :"other@127.0.0.1"}) == {:error, :unreachable}
   end
 
   test "the directory of a server is known for one on this node only", ctx do
