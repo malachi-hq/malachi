@@ -16,6 +16,10 @@ import {
 } from "./mutations";
 import { type DropReason, defer, undo } from "./pending";
 
+// The notice of a deferred change is followed by its id until the change is answered: a count, unique in this tab,
+// since nothing outside the tab ever reads it.
+let deferredNotices = 0;
+
 /**
  * Where a change stands, from the dialog's point of view. A dry run is only ever asked for by Preview; an apply,
  * once sent, is never stopped, and its outcome is said by a notice even after the dialog is gone.
@@ -221,7 +225,7 @@ export function useMutationFlow<P extends MutationPath>(i18n: Translator, userna
       const { dry, confirmation } = state;
 
       if (confirmation.undo) {
-        const notice = `mutation-${Date.now()}-${Math.random()}`;
+        const notice = `mutation-deferred-${++deferredNotices}`;
         const id = defer({
           label: change.label,
           send: async () => {
