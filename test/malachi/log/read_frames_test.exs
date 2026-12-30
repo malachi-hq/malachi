@@ -5,6 +5,7 @@ defmodule Malachi.Log.ReadFramesTest do
   use ExUnitProperties
 
   alias Malachi.BatchCodec
+  alias Malachi.Broker.StoredRead
   alias Malachi.Log
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
@@ -281,6 +282,115 @@ defmodule Malachi.Log.ReadFramesTest do
       for offset <- [0, 5] do
         assert {:error, reason} = ElixirStore.read_frames(store, offset, 10, @big)
         assert is_atom(reason)
+      end
+    end
+  end
+
+  describe "read_batches/4, for a consumer" do
+    @limits %{max_bytes: @big, max_frame: @big}
+
+    test "starts at the batch holding the offset and answers it whole, however few records were asked for",
+         %{tmp_dir: dir} do
+      store = seed(dir, :batch, [~w(a b c), ~w(d e), ~w(f)], index_interval: 1)
+
+      assert {:ok, %{first: 0, last: 2, count: 3, stamped: 0}} = ElixirStore.read_batches(store, 0, 1, @limits)
+      assert {:ok, %{first: 0, last: 2}} = ElixirStore.read_batches(store, 1, 3, @limits)
+      assert {:ok, %{first: 0, last: 4}} = ElixirStore.read_batches(store, 1, 4, @limits)
+      assert {:ok, %{first: 3, last: 5}} = ElixirStore.read_batches(store, 4, 100, @limits)
+      assert {:ok, %{first: 0, last: 2}} = ElixirStore.read_batches(store, 2, 100, %{@limits | max_bytes: 1})
+      assert ElixirStore.read_batches(store, 6, 1, @limits) == :eof
+    end
+
+    test "a record segment answers the records asked for", %{tmp_dir: dir} do
+      store = seed(dir, :record, [~w(a b c d)], base_offset: 10)
+      assert {:ok, %{format: :record, first: 11, last: 12}} = ElixirStore.read_batches(store, 11, 2, @limits)
+      assert ElixirStore.read_batches(store, 9, 2, @limits) == {:error, :out_of_range}
+    end
+
+    test "a frame above the limit is answered with its size, wherever it is on the way", %{tmp_dir: dir} do
+      large = String.duplicate("x", 300_000)
+
+      for {format, id} <- [record: "r", batch: "b"] do
+        store = seed(Path.join(dir, id), format, [["a"], [large], ["c"]], index_interval: 10_000_000)
+        limits = %{max_bytes: 1_000, max_frame: 100_000}
+        [_a, {1, _position, size}, _c] = frames(format, File.read!(path(Path.join(dir, id))))
+
+        assert {:ok, %{first: 0, last: 0}} = ElixirStore.read_batches(store, 0, 3, limits)
+        assert ElixirStore.read_batches(store, 1, 1, limits) == {:large_frame, size}
+        assert ElixirStore.read_batches(store, 2, 1, limits) == {:large_frame, size}
+        assert {:ok, %{first: 1, last: 1}} = ElixirStore.read_batches(store, 1, 3, %{limits | max_frame: size})
+        assert {:ok, %{first: 2}} = ElixirStore.read_batches(store, 2, 1, %{limits | max_frame: size})
+      end
+    end
+
+    test "a header that is damaged is reported when the read reaches it, after what comes before", %{tmp_dir: dir} do
+      store = seed(dir, :batch, [~w(a b), ~w(c d), ~w(e)], index_interval: 1)
+      {2, position, _size} = dir |> path() |> File.read!() |> then(&frames(:batch, &1)) |> Enum.at(1)
+      flip(path(dir), position)
+
+      assert {:ok, %{first: 0, last: 1}} = ElixirStore.read_batches(store, 0, 9, @limits)
+      assert ElixirStore.read_batches(store, 3, 9, @limits) == {:error, {:damaged, 2, :bad_magic}}
+      assert {:ok, %{first: 4}} = ElixirStore.read_batches(store, 4, 9, @limits)
+    end
+
+    test "damage only a CRC shows is left to the reader, who takes nothing from that frame on", %{tmp_dir: dir} do
+      for {format, id} <- [record: "r", batch: "b"] do
+        store = seed(Path.join(dir, id), format, [~w(a b), ~w(c), ~w(d)], index_interval: 1)
+        file = path(Path.join(dir, id))
+        {2, position, size} = file |> File.read!() |> then(&frames(format, &1)) |> Enum.find(&(elem(&1, 0) == 2))
+        flip(file, position + size - 1)
+
+        assert {:ok, %{first: 0, last: 3, bytes: bytes}} = ElixirStore.read_batches(store, 0, 9, @limits)
+        assert {:ok, read} = StoredRead.records(format, bytes, 0, 9, @big)
+        assert Enum.map(read, & &1.value) == ~w(a b)
+
+        assert {:ok, %{first: 2, bytes: bytes}} = ElixirStore.read_batches(store, 2, 9, @limits)
+        assert StoredRead.records(format, bytes, 2, 9, @big) in [{:ok, []}, {:error, :bad_crc}]
+      end
+    end
+
+    test "the walk to the frame and the run are one read, and the run is as long as asked for", %{tmp_dir: dir} do
+      values = for i <- 1..400, do: "#{i}" <> String.duplicate("x", 60)
+
+      for {format, id} <- [record: "r", batch: "b"] do
+        store = seed(Path.join(dir, id), format, Enum.map(values, &[&1]), [])
+        stored = File.read!(path(Path.join(dir, id)))
+        frames = frames(format, stored)
+
+        for offset <- [0, 1, 39, 200, 399], max_bytes <- [1, 500, 5_000, @big] do
+          {:ok, run} = ElixirStore.read_batches(store, offset, 1_000, %{@limits | max_bytes: max_bytes})
+          {^offset, position, size} = Enum.at(frames, offset)
+          assert run.first == offset
+          assert run.bytes == binary_part(stored, position, byte_size(run.bytes))
+          # no frame that would still have fit was left out
+          assert byte_size(run.bytes) + size > max_bytes or run.last == 399
+          assert byte_size(run.bytes) <= max(max_bytes, size)
+        end
+      end
+    end
+
+    test "a declared hole is stepped over, and never entered", %{tmp_dir: dir} do
+      store = seed(dir, :batch, [~w(a b), ~w(c d), ~w(e)], index_interval: 1)
+      [_first, {2, position, size}, _last] = dir |> path() |> File.read!() |> then(&frames(:batch, &1))
+      holed = %{store | holes: [{2, 2, :exact, position + size}]}
+
+      assert {:ok, %{first: 0, last: 1}} = ElixirStore.read_batches(holed, 1, 9, @limits)
+      assert {:ok, %{first: 4, last: 4}} = ElixirStore.read_batches(holed, 3, 9, @limits)
+      # A batch that says it goes on into the hole, and a hole that takes the rest of the file.
+      assert ElixirStore.read_batches(%{store | holes: [{1, 3, :exact, position + size}]}, 0, 9, @limits) ==
+               {:error, {:damaged, 0, :past_the_readable_end}}
+
+      assert ElixirStore.read_batches(%{store | holes: [{2, 3, :exact, position + size}]}, 2, 9, @limits) ==
+               {:error, {:offset_gap, 2, 5}}
+    end
+
+    test "an index that lies costs a walk from the start, never another answer", %{tmp_dir: dir} do
+      store = seed(dir, :batch, [~w(a b), ~w(c d), ~w(e)], index_interval: 1)
+      expected = ElixirStore.read_batches(store, 3, 9, @limits)
+      {4, last, _size} = dir |> path() |> File.read!() |> then(&frames(:batch, &1)) |> List.last()
+
+      for wrong <- [last, last + 3, 1_000_000] do
+        assert ElixirStore.read_batches(%{store | index: :array.from_list([{2, wrong}])}, 3, 9, @limits) == expected
       end
     end
   end

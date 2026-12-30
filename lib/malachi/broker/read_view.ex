@@ -22,11 +22,13 @@ defmodule Malachi.Broker.ReadView do
 
   alias Malachi.Broker
   alias Malachi.Cluster.DSRSM
+  alias Malachi.Keyspace
   alias Malachi.Log.Expiry
   alias Malachi.Metadata
 
   @type t :: %__MODULE__{
           ranges: %{Metadata.range_id() => Metadata.range_meta()},
+          slices: %{Metadata.range_id() => Keyspace.slice()},
           segments: %{Metadata.range_id() => [Metadata.segment_meta()]},
           ends: %{Metadata.range_id() => non_neg_integer()},
           starts: %{Metadata.range_id() => non_neg_integer()},
@@ -38,6 +40,7 @@ defmodule Malachi.Broker.ReadView do
         }
 
   defstruct ranges: %{},
+            slices: %{},
             segments: %{},
             ends: %{},
             starts: %{},
@@ -65,6 +68,7 @@ defmodule Malachi.Broker.ReadView do
 
     %__MODULE__{
       ranges: ranges,
+      slices: for(id <- touched, slice = slice_of(cached_range(broker, id)), into: %{}, do: {id, slice}),
       segments: Map.new(touched, &{&1, DSRSM.segments_of_range(broker.dsrsm, topic_of(&1), &1)}),
       ends: Map.take(broker.offsets, touched),
       starts: Map.new(touched, &{&1, range_logical_start(broker, &1)}),
@@ -83,6 +87,13 @@ defmodule Malachi.Broker.ReadView do
   @doc "The metadata of `range_id`, or `nil` if the view does not hold it."
   @spec range(t(), Metadata.range_id()) :: Metadata.range_meta() | nil
   def range(%__MODULE__{ranges: ranges}, range_id), do: Map.get(ranges, range_id)
+
+  @doc """
+  The keys `range_id` covers (the range or one of its ancestors), or `nil` when the view does not know: an ancestor
+  whose metadata the broker does not hold.
+  """
+  @spec slice(t(), Metadata.range_id()) :: Keyspace.slice() | nil
+  def slice(%__MODULE__{slices: slices}, range_id), do: Map.get(slices, range_id)
 
   @doc "The segments of `range_id` (the range or one of its ancestors), `[]` if it has none or is unknown."
   @spec segments(t(), Metadata.range_id()) :: [Metadata.segment_meta()]
@@ -145,6 +156,11 @@ defmodule Malachi.Broker.ReadView do
   # An ancestor the cache does not hold (yet) reads as never purged, like a range no operator purged.
   defp range_logical_start(broker, range_id),
     do: Metadata.logical_start(cached_range(broker, range_id))
+
+  defp slice_of(%{key_start: _, key_end: _, keyspace_size: _} = range),
+    do: Map.take(range, [:key_start, :key_end, :keyspace_size])
+
+  defp slice_of(_unknown), do: nil
 
   defp cached_range(broker, range_id), do: DSRSM.get_range(broker.dsrsm, topic_of(range_id), range_id) || %{}
 end

@@ -387,6 +387,17 @@ defmodule Malachi.Metadata do
   end
 
   @doc """
+  `cache` with `group` seen committing on `topic` at `at_ms`, its positions left as they are: for a commit the log took
+  whose positions the cache holds already. The time only moves forward, since it is what keeps a group's unread segments
+  from expiring (`group_active_at/3`).
+  """
+  @spec follow_commit(t(), group(), topic_name(), non_neg_integer()) :: t()
+  def follow_commit(%__MODULE__{} = cache, group, topic, at_ms) do
+    fence = cache |> group_fence(group, topic) |> Map.update(:last_commit_at, at_ms, &max(&1, at_ms))
+    %{cache | group_fences: Map.put(cache.group_fences, {group, topic}, fence)}
+  end
+
+  @doc """
   The seq of a topic's root range, from all its `ranges` (`nil` for none): what tells a topic from any other
   that had its name, before or after it.
 

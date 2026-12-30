@@ -90,8 +90,18 @@ defmodule Malachi.Cluster.ReplicationServer do
   retries such a batch may store its records twice, as with a retried `:no_quorum`. A batch still queued
   behind the replication window was never pushed, so for it the error is definite.
 
-  One failure does not latch on the first answer, and for it the open IS repeated on each later request: a
-  directory or seal marker that a read cannot list or stat is refused and never latched, since it may come back.
+  Two failures do not latch on the first answer, and for them the open IS repeated on each later request: a
+  directory or seal marker that a read cannot list or stat, and a node with no file descriptor left
+  (`Malachi.Storage.Descriptors`) when it opens a copy or reads it. Both are refused, since they may pass. A write
+  that meets the second latches like any other failed write: an append, a flush, the cut of a copy down to its
+  segment's end, and two of the seals. `seal_async/5` is a produce roll, whose primary would hold its range without
+  writes for as long as it cannot seal: latched, the heal pass seals the segment on the other replicas, where they reach
+  the seal quorum (`Malachi.Cluster.Failover.seal_quorum/1`). With a replication factor of 1 there is no other, and the
+  range waits for this server to restart. `seal_at/5` settles a copy of a segment the control plane has sealed already,
+  so no write waits for it: latched, the copy is replaced from another replica, where there is one to copy from.
+  `seal/4` and `seal_if/5` refuse there without latching, and their callers ask again or fail what they were doing: a
+  failover fences the very replicas that have to close the segment, and one of them latched could leave the range
+  short of that quorum for good.
   A seal marker whose directory fsync fails latches at once, and is never fsynced again: the failed fsync is the one the
   paragraph above rules out retrying. Every other failure of the bytes latches at once too, except the SETTLED
   marker: a failed write or sync of it answers its error and never latches, because the copy is only selected again.
@@ -135,9 +145,11 @@ defmodule Malachi.Cluster.ReplicationServer do
   alias Malachi.Log.Expiry
   alias Malachi.Log.FrameRun
   alias Malachi.Log.Frames
+  alias Malachi.Storage.Descriptors
   alias Malachi.Storage.Directory
   alias Malachi.Storage.FormatMarker
   alias Malachi.Storage.Layout
+  alias Malachi.Storage.SegmentStore
   alias Malachi.Telemetry
   alias Malachi.UnexpectedMessage
   alias OpenTelemetry.Ctx
@@ -366,6 +378,37 @@ defmodule Malachi.Cluster.ReplicationServer do
           {:ok, FrameRun.run()} | :eof | {:inside, non_neg_integer()} | {:error, term()}
   def read_frames(ref, segment_id, offset, to_offset, timeout \\ 5_000) do
     GenServer.call(ref, {:read_frames, segment_id, offset, to_offset}, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
+  The data directory of the server `ref`, as a replica set names it, when it runs on this node: for a reader of its
+  sealed files (`Malachi.Log.SealedReader`). Answered from what the server published as it started, without asking it.
+  """
+  @spec directory(term()) :: {:ok, Path.t()} | :error
+  def directory({name, server_node}) when is_atom(name) and server_node == node(), do: published_directory(name)
+  def directory(ref) when is_atom(ref) or is_pid(ref), do: published_directory(ref)
+  def directory(_on_another_node), do: :error
+
+  defp published_directory(key) do
+    case :persistent_term.get({__MODULE__, :directory, key}, nil) do
+      nil -> :error
+      directory -> {:ok, directory}
+    end
+  end
+
+  @doc """
+  Reads committed frames of `segment_id` for a consumer, as this server stores them: the answers of
+  `c:Malachi.Storage.SegmentStore.read_batches/4`, at most #{div(@read_frames_bytes, 1024)} KiB at a time unless the
+  first frame is larger. The records are decoded by the caller (`Malachi.Broker.StoredRead`), not in this process,
+  which also serves the writes of every segment. As `read_frames/5`, damage is only reported. A server of a release
+  without this call answers `{:error, :unknown_call}`.
+  """
+  @spec read_batches(term(), term(), non_neg_integer(), pos_integer(), SegmentStore.read_limits(), timeout()) ::
+          {:ok, FrameRun.run()} | :eof | {:large_frame, pos_integer()} | {:error, term()}
+  def read_batches(ref, segment_id, offset, max_records, limits, timeout \\ 5_000) do
+    GenServer.call(ref, {:read_batches, segment_id, offset, max_records, limits}, timeout)
   catch
     :exit, _reason -> {:error, :unreachable}
   end
@@ -715,10 +758,23 @@ defmodule Malachi.Cluster.ReplicationServer do
   @type seal_condition :: {:exactly, non_neg_integer()} | {:down_to, non_neg_integer()}
 
   @doc """
+  The segments whose copy this server has open with a file `Malachi.Log.seal/1` has not closed: the ones being written,
+  and the followers' copies of segments sealed since, which no message tells a follower about
+  (`Malachi.Cluster.Scrubber`).
+  """
+  @spec unsealed_segments(term(), timeout()) :: {:ok, [term()]} | {:error, term()}
+  def unsealed_segments(ref, timeout \\ 5_000) do
+    GenServer.call(ref, :unsealed_segments, timeout)
+  catch
+    :exit, _reason -> {:error, :unreachable}
+  end
+
+  @doc """
   Fences this server's copy of `segment_id` only while it still holds what `condition` says, comparing and closing in
   one call so no append can land in between: `{:ok, end_offset, sizes, dropped}`, or a refusal that fenced and cut
   nothing. For the seal an operator orders (`Malachi.Cluster.BlockedRange`), where a fence nobody can undo must not
-  close a copy that is no longer the one the operator was shown.
+  close a copy that is no longer the one the operator was shown, and for the copies the scrub seals once the control
+  plane has sealed their segment (`Malachi.Cluster.Scrubber`), which it must not cut, nor create when they are gone.
 
     * `{:exactly, end_offset}` closes a copy that ends there;
     * `{:down_to, end_offset}` also takes a copy that ends past it, provided nothing at or past it was acknowledged
@@ -761,6 +817,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   different shape of question from `durable_stats/4`'s: that one is asked about a handful of failover
   candidates and pays an open plus a flush per segment, and paying that for every active segment of a
   cluster would put descriptors and I/O on a poll where there is none today.
+
+  A fenced segment this server cannot measure for want of a file descriptor is absent too: the caller records the sizes
+  it is given, once, and asks again on its next pass.
 
   A segment that is not fenced is simply absent from the answer and costs a map lookup, or a stat of the seal
   marker when this server has not opened it since booting (the same test `replicate/5` itself
@@ -870,6 +929,7 @@ defmodule Malachi.Cluster.ReplicationServer do
 
     directory = Keyword.fetch!(opts, :directory)
     File.mkdir_p!(directory)
+    :persistent_term.put({__MODULE__, :directory, Keyword.get(opts, :name) || self()}, directory)
 
     state = %{
       ref: ref,
@@ -1106,6 +1166,16 @@ defmodule Malachi.Cluster.ReplicationServer do
       when is_integer(offset) and is_integer(to_offset),
       do: read_segment(state, segment_id, &Log.read_frames(&1, offset, to_offset, @read_frames_bytes))
 
+  def handle_call(
+        {:read_batches, segment_id, offset, max_records, %{max_bytes: _, max_frame: _} = limits},
+        _from,
+        state
+      )
+      when is_integer(offset) and is_integer(max_records) and max_records > 0 do
+    limits = %{limits | max_bytes: min(limits.max_bytes, @read_frames_bytes)}
+    read_segment(state, segment_id, &Log.read_batches(&1, offset, max_records, limits))
+  end
+
   def handle_call({:fail_copy, segment_id, reason}, _from, state) do
     {:reply, :ok, fail_segment(state, segment_id, reason)}
   end
@@ -1183,8 +1253,7 @@ defmodule Malachi.Cluster.ReplicationServer do
     # committed ones, so answering unflushed would seal a segment at a length its own replicas cannot
     # serve: the metadata would promise records that read as :eof and the range's reads would stop dead.
     #
-    # The sealed log goes back into the state (inside `run_log/4`) BEFORE the byte count is taken: the
-    # count comes from the open log rather than from stat, and the copy that was in the state is the
+    # The byte count is taken from the SEALED log, never from the one that was in the state: that is the
     # pre-seal one, whose committed byte count predates the flush that sealing just did.
     {reply, state} = seal_segment(state, segment_id, base_offset, :whole, node(caller), :seal)
     {:reply, without_dropped(reply), state}
@@ -1199,6 +1268,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     {reply, state} = seal_segment(state, segment_id, base_offset, end_offset, node(caller), :seal_at)
     {:reply, reply, state}
   end
+
+  def handle_call(:unsealed_segments, _from, state),
+    do: {:reply, {:ok, for({segment_id, log} <- state.logs, Log.sealable?(log), do: segment_id)}, state}
 
   def handle_call({:seal_if, segment_id, base_offset, condition}, {caller, _tag}, state) do
     with :ok <- copy_present(state, segment_id),
@@ -1224,17 +1296,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     # failed segment is `failed_segments/3`'s to report, where the heal pass seals it on the intact copies.
     {state, fenced} =
       Enum.reduce(segments, {state, %{}}, fn {segment_id, base_offset}, {acc_state, acc} ->
-        if not Map.has_key?(acc_state.failed, segment_id) and fenced?(acc_state, segment_id) do
-          case fenced_end(acc_state, segment_id, base_offset) do
-            {:ok, acc_state, end_offset} ->
-              {acc_state, Map.put(acc, segment_id, {end_offset, segment_sizes(acc_state, segment_id, base_offset)})}
-
-            {:error, _reason, acc_state} ->
-              {acc_state, acc}
-          end
-        else
-          {acc_state, acc}
-        end
+        if not Map.has_key?(acc_state.failed, segment_id) and fenced?(acc_state, segment_id),
+          do: report_fence(acc_state, acc, segment_id, base_offset),
+          else: {acc_state, acc}
       end)
 
     {:reply, {:ok, fenced}, state}
@@ -1913,8 +1977,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   #
   # An OPEN log is asked rather than stat'd, because a store may size the active segment's file ahead of what
   # it has written (`Malachi.Storage.Preallocation`) and stat would then report the room instead of the
-  # records. Every caller that needs the numbers to be exact (`:seal`, `:durable_stats`, `:fenced_segments`)
-  # opens the log first.
+  # records. Every caller that needs the numbers to be exact opens the log first, and one whose numbers are recorded
+  # (a seal, `:fenced_segments`) asks `fenced_sizes/2`.
   #
   # `expiry` is what the seal records of the messages' TTL (`t:Malachi.Log.Expiry.segment/0`), over every offset from
   # `base_offset` to where the log ends: a copy that holds fewer records than that does not vouch for them all.
@@ -1924,8 +1988,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   defp segment_sizes(state, segment_id, base_offset) do
     case Map.fetch(state.logs, segment_id) do
       {:ok, log} ->
-        expiry = Expiry.segment(Log.expiry(log), log.next_offset - base_offset)
-        sizes(Log.format(log), Log.logical_bytes(log), Log.stored_bytes(log), expiry)
+        log_sizes(log, base_offset, Log.logical_bytes(log), Log.stored_bytes(log))
 
       :error ->
         directory = segment_directory(state.directory, segment_id)
@@ -1937,6 +2000,39 @@ defmodule Malachi.Cluster.ReplicationServer do
           :some
         )
     end
+  end
+
+  # The sizes a fence answers. The control plane records them once, so a node that could not open a file to measure
+  # it refuses instead of answering 0: the fence stands, and the request that asks again measures it.
+  defp fenced_sizes(log, base_offset) do
+    with {:ok, logical} <- log |> Log.listed_logical_bytes() |> zero_unless_exhausted(),
+         {:ok, stored} <- log |> Log.listed_stored_bytes() |> zero_unless_exhausted(),
+         do: {:ok, log_sizes(log, base_offset, logical, stored)}
+  end
+
+  defp zero_unless_exhausted({:ok, _bytes} = measured), do: measured
+
+  defp zero_unless_exhausted({:error, reason}),
+    do: if(Descriptors.exhausted?(reason), do: {:error, {:storage, reason}}, else: {:ok, 0})
+
+  # What a fenced copy answers the heal pass (`:fenced_segments`), which seals the segment with it. One that cannot be
+  # opened, or measured, is left out, and the next pass asks again.
+  defp report_fence(state, fenced, segment_id, base_offset) do
+    case vouching_segment(state, segment_id, base_offset) do
+      {:ok, state, log} ->
+        case fenced_sizes(log, base_offset) do
+          {:ok, sizes} -> {state, Map.put(fenced, segment_id, {log.next_offset, sizes})}
+          {:error, _no_descriptor} -> {state, fenced}
+        end
+
+      {:error, _reason, state} ->
+        {state, fenced}
+    end
+  end
+
+  defp log_sizes(log, base_offset, logical, stored) do
+    expiry = Expiry.segment(Log.expiry(log), log.next_offset - base_offset)
+    sizes(Log.format(log), logical, stored, expiry)
   end
 
   defp sizes(:batch, logical, stored, expiry), do: %{logical: logical, stored: stored, expiry: expiry}
@@ -2104,7 +2200,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   # fence logs: a fence that never reaches the control plane leaves the range refusing writes until a heal
   # pass reconciles it, and this line is what says who closed it. The requests have one caller kind
   # each but one: `:seal_async` is a produce roll, `:seal_at` a copy trimmed to its segment's length, `:seal_if` an
-  # operator's seal of a blocked segment, and
+  # operator's seal of a blocked segment or the scrub's of a copy of one already sealed, and
   # `:seal` a failover, a split or merge, or a scrubbed copy, which those callers name in their own lines.
   # A fence of a segment already fenced logs nothing.
   defp seal_segment(state, segment_id, base_offset, target, requester, via) do
@@ -2112,7 +2208,7 @@ defmodule Malachi.Cluster.ReplicationServer do
          was_fenced = Log.sealed?(log),
          held = log.next_offset,
          {:ok, state, log} <- trim_copy(state, segment_id, log, target, held, base_offset),
-         {:ok, state, log} <- run_log(state, segment_id, log, &Log.seal/1) do
+         {:ok, state, log} <- seal_log(state, segment_id, log, via) do
       unless was_fenced do
         Logger.info(
           I18n.t(:segment_fenced,
@@ -2124,7 +2220,10 @@ defmodule Malachi.Cluster.ReplicationServer do
         )
       end
 
-      {{:ok, log.next_offset, segment_sizes(state, segment_id, base_offset), max(held - log.next_offset, 0)}, state}
+      case fenced_sizes(log, base_offset) do
+        {:ok, sizes} -> {{:ok, log.next_offset, sizes, max(held - log.next_offset, 0)}, state}
+        {:error, _no_descriptor} = error -> {error, state}
+      end
     else
       {:error, reason, state} -> {{:error, reason}, state}
     end
@@ -2264,6 +2363,27 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
+  # Running out of descriptors is refused by `:seal` and `:seal_if`, and the copy stays in service (the moduledoc says
+  # why the other two latch): the buffered records are made durable first, and what comes after only writes the files
+  # that close the log, so nothing is lost. The handle may have been closed half way, so it leaves the cache, but only
+  # once the batches it holds durably are acknowledged: with no log in the state their acknowledgement would never
+  # come, and producers would send again what is already stored. Any other failure latches, whoever asked.
+  defp seal_log(state, segment_id, log, via) when via in [:seal, :seal_if] do
+    with {:ok, state, log} <- run_log(state, segment_id, log, &Log.flush/1) do
+      case Log.seal(log) do
+        {:ok, log} ->
+          {:ok, put_log(state, segment_id, log), log}
+
+        {:error, reason} ->
+          if Descriptors.exhausted?(reason),
+            do: {:error, {:storage, reason}, segment_id |> self_ack_durable_end(state) |> forget_log(segment_id)},
+            else: {:error, {:storage, reason}, fail_segment(state, segment_id, reason)}
+      end
+    end
+  end
+
+  defp seal_log(state, segment_id, log, _via), do: run_log(state, segment_id, log, &Log.seal/1)
+
   defp notify_seal({pid, tag}, reply), do: send(pid, {:seal_result, tag, reply})
 
   # The end a refused writer should seat itself at, so its retry opens the successor where this segment
@@ -2327,9 +2447,10 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
-  # A read that cannot list or stat a directory or seal marker is refused, and never latched: it may come back by the
-  # next request. Every other open failure is a finding about the bytes, a failed fsync included, and latches at once:
-  # the copy is taken out of service, and the heal path seals the segment away from its replicas.
+  # A read that cannot list or stat a directory or seal marker, or that ran out of file descriptors, is
+  # refused, and never latched: it may come back by the next request. Every other open failure is a finding
+  # about the bytes, a failed fsync included, and latches at once: the copy is taken out of service, and the
+  # heal path seals the segment away from its replicas.
   defp open_failed(state, segment_id, reason) do
     if unreadable?(reason) do
       {:error, {:storage, reason}, state}
@@ -2340,7 +2461,7 @@ defmodule Malachi.Cluster.ReplicationServer do
 
   defp unreadable?({:segments_unreadable, _reason}), do: true
   defp unreadable?({:seal_marker_unreadable, _reason}), do: true
-  defp unreadable?(_reason), do: false
+  defp unreadable?(reason), do: Descriptors.exhausted?(reason)
 
   defp storage_error(state, segment_id), do: {:error, {:storage, Map.fetch!(state.failed, segment_id)}}
 
@@ -2480,7 +2601,7 @@ defmodule Malachi.Cluster.ReplicationServer do
     end
   end
 
-  # Runs one whole-log `operation` (`Log.sync/1`, `Log.seal/1`) on `segment_id`'s open log and records the
+  # Runs one whole-log `operation` (`Log.sync/1`, `Log.flush/1`) on `segment_id`'s open log and records the
   # result, failing the segment when it fails.
   defp run_log(state, segment_id, log, operation) do
     case operation.(log) do
@@ -2632,8 +2753,10 @@ defmodule Malachi.Cluster.ReplicationServer do
       {:error, {reason, _offset, _what}} = found when reason in [:damaged, :offset_gap] ->
         {:reply, found, state}
 
+      # A sealed file is opened for each read, so a node out of descriptors fails the read and says nothing of the copy.
       {:error, reason} ->
-        {:reply, {:error, {:storage, reason}}, fail_segment(state, segment_id, reason)}
+        state = if Descriptors.exhausted?(reason), do: state, else: fail_segment(state, segment_id, reason)
+        {:reply, {:error, {:storage, reason}}, state}
 
       records_or_eof ->
         {:reply, records_or_eof, state}

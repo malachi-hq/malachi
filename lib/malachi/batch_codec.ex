@@ -184,6 +184,36 @@ defmodule Malachi.BatchCodec do
     end
   end
 
+  @doc """
+  The entries of a stored payload from position `skip` on, at most `take` of them, with the refusals of `decode/6`.
+  The ones before are walked over without being built, and the ones after are not looked at: a reader that takes part
+  of a batch pays for that part. The inflated bytes must hash to `entries_crc`, which is not computed for a payload
+  stored as it is: the CRC of its frame already covers it.
+  """
+  @spec slice(map(), non_neg_integer(), non_neg_integer(), pos_integer()) :: {:ok, [plain()]} | {:error, error()}
+  def slice(%{codec: codec, count: count, inflated_size: inflated_size} = stored, cap, skip, take) do
+    with :ok <- within(inflated_size, cap),
+         {:ok, inflated} <- inflate(codec, stored.payload, inflated_size),
+         :ok <- hashes_to(codec, inflated, stored.entries_crc) do
+      slice_entries(inflated, min(skip, count), min(take, max(0, count - skip)))
+    end
+  end
+
+  defp hashes_to(:none, _inflated, _crc), do: :ok
+
+  defp hashes_to(_codec, inflated, crc),
+    do: if(:erlang.crc32(inflated) == crc, do: :ok, else: {:error, :malformed_batch})
+
+  defp slice_entries(inflated, skip, take) do
+    {entries, _unread} = inflated |> skip_entries(skip) |> take_entries(take, :plain, [])
+    {:ok, entries}
+  rescue
+    _malformed in [MatchError, FunctionClauseError, CaseClauseError] -> {:error, :malformed_batch}
+  end
+
+  defp skip_entries(rest, 0), do: rest
+  defp skip_entries(<<_flags::8, rest::binary>>, n), do: rest |> Wire.skip_record() |> skip_entries(n - 1)
+
   defp validated(codec, payload, inflated, entries) do
     {count, first, max, logical} =
       Enum.reduce(entries, {0, nil, 0, 0}, fn {%Record{timestamp: ts} = record, _tombstone}, {n, first, max, bytes} ->
@@ -318,8 +348,9 @@ defmodule Malachi.BatchCodec do
   defp encode_entry({%Record{} = record, tombstone}, :plain), do: flagged(record, tombstone)
 
   defp encode_entry({{source, offset}, %Record{} = record, tombstone}, :positioned),
-    do: <<source::16, offset::64, flagged(record, tombstone)::binary>>
+    do: [<<source::16, offset::64>> | flagged(record, tombstone)]
 
+  # Not joined here: a page is built for every consumer, and each record joined on its own is a copy more of its value.
   defp flagged(record, tombstone) when is_boolean(tombstone),
-    do: <<if(tombstone, do: 1, else: 0)::8, Wire.encode_record(record)::binary>>
+    do: [if(tombstone, do: 1, else: 0) | Wire.record_iodata(record)]
 end

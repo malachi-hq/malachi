@@ -8,6 +8,7 @@ defmodule Malachi.MessageTtlTest do
   import Malachi.Test.TeardownHelper
 
   alias Malachi.Broker
+  alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
   alias Malachi.BrokerServer
   alias Malachi.BrokerServer.TtlDefaults
@@ -21,7 +22,6 @@ defmodule Malachi.MessageTtlTest do
   alias Malachi.Metadata
   alias Malachi.Test.UnfenceablePrimary
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @moduletag :tmp_dir
 
@@ -305,7 +305,7 @@ defmodule Malachi.MessageTtlTest do
         ReplicationServer.read(copy, segment, offset, count)
       end
 
-      {:ok, page} = Broker.read_consume_page(view, range_id, cursor, max, read)
+      {:ok, page} = ConsumePage.read(view, range_id, cursor, max, read)
       {page, view}
     end
 
@@ -339,7 +339,6 @@ defmodule Malachi.MessageTtlTest do
       advance(ctx, 1)
       assert {:ok, left, {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)
       assert Enum.map(left, & &1.value) == ["c", "d"]
-      assert {:ok, [%{value: "c"}, %{value: "d"}], {0, 4}} = BrokerServer.stream_history(server, root)
 
       advance(ctx, 10_000_000)
       assert {:ok, [%{value: "c"}], {0, 4}, []} = BrokerServer.read_consume(server, root, :start, 10)
@@ -438,7 +437,7 @@ defmodule Malachi.MessageTtlTest do
       {page, view} = page(server, root, :start, 10)
 
       assert %{records: [{{0, 1}, _b}], next: {0, 2}, more?: true, skips: [], dropped: [{{0, 0}, 1}]} =
-               Broker.cut_consume_page(view, root, page, 1)
+               ConsumePage.cut(view, root, page, 1)
 
       assert {:ok, %{next: {0, 2}, more?: true, moved: true}, 1} =
                ConsumeStreams.read_page(view, root, {0, 0}, 10, 1, nil)
@@ -466,6 +465,7 @@ defmodule Malachi.MessageTtlTest do
           window: 1,
           max: 1,
           max_bytes: 1_048_576,
+          accept: [:none],
           allowed: fn -> :ok end
         })
 
@@ -495,8 +495,7 @@ defmodule Malachi.MessageTtlTest do
       {:ok, body, <<>>} = Wire.decode_frame(frame)
       {20, 0, payload} = Wire.decode_response(body)
       {:records, page} = Wire.decode_push(payload)
-      {%{count: count}, _rest} = Batch.split(page.batch)
-      seen = seen ++ [%{records: count, ack: page.ack}]
+      seen = seen ++ [%{records: Wire.page_count(page), ack: page.ack}]
 
       if page.ack == last do
         seen

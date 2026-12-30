@@ -3,6 +3,7 @@ defmodule Malachi.Console.SamplerTest do
   use ExUnit.Case, async: false
 
   alias Malachi.Console.Sampler
+  alias Malachi.Test.PollingHelper
 
   setup do
     Sampler.clear()
@@ -146,6 +147,9 @@ defmodule Malachi.Console.SamplerTest do
       assert Sampler.fetch(:never_taken, fn -> {:ok, :new} end, timeout_ms: 10) == {:error, :unavailable}
     after
       :sys.resume(Sampler)
+      # The reads it was asked for while suspended run now, and would store their samples after the next test has
+      # cleared the table.
+      PollingHelper.wait_until!(fn -> :sys.get_state(Sampler).inflight == %{} end)
     end
   end
 

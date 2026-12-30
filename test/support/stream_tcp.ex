@@ -8,6 +8,7 @@ defmodule Malachi.Test.StreamTCP do
 
   alias Malachi.Log.Record
   alias Malachi.Position
+  alias Malachi.Test.Pages
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
   alias Malachi.Wire.Batch
@@ -127,10 +128,7 @@ defmodule Malachi.Test.StreamTCP do
   end
 
   # The values and positions of a page's records.
-  def page_records(%{batch: batch}) do
-    {:ok, entries} = Batch.decode(batch, max_inflated_bytes: 64 * 1_048_576, layout: :positioned)
-    Enum.map(entries, fn {position, record, _tombstone} -> {position, record.value} end)
-  end
+  def page_records(page), do: Pages.values(page)
 
   # Reads pushes until every append up to `sequence` is answered (an ack's `acked_sequence` is the next one
   # not yet answered), returning every error seen on the way.

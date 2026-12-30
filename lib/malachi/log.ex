@@ -47,6 +47,7 @@ defmodule Malachi.Log do
   alias Malachi.Log.Holes
   alias Malachi.Log.Manifest
   alias Malachi.Log.SegmentFiles
+  alias Malachi.Storage.Descriptors
   alias Malachi.Storage.Directory
   alias Malachi.Storage.ElixirStore
   alias Malachi.Storage.FileFormat
@@ -224,9 +225,18 @@ defmodule Malachi.Log do
   def sync(%__MODULE__{active: nil} = log), do: {:ok, log}
 
   def sync(%__MODULE__{} = log) do
-    with {:ok, active} <- log.store.sync(log.active) do
-      maybe_roll(%{log | active: active})
-    end
+    with {:ok, log} <- flush(log), do: maybe_roll(log)
+  end
+
+  @doc """
+  Makes every buffered record durable and nothing else: `sync/1` without the roll that may follow it, so an error
+  is always the records' own and never that of a file the roll could not write.
+  """
+  @spec flush(t()) :: {:ok, t()} | {:error, term()}
+  def flush(%__MODULE__{active: nil} = log), do: {:ok, log}
+
+  def flush(%__MODULE__{} = log) do
+    with {:ok, active} <- log.store.sync(log.active), do: {:ok, %{log | active: active}}
   end
 
   @doc """
@@ -242,7 +252,7 @@ defmodule Malachi.Log do
   Seals the whole log: flushes and fsyncs, seals and closes whatever segment file is still open, and
   records the seal on disk so a reopened log comes back sealed. Idempotent. An open file that holds no record is
   closed without a seal marker of its own (see `roll/1`), and a file a repair writes after the seal carries none
-  until it rolls: the log's marker is the fence, not the marker of any one file.
+  until it rolls or the log is sealed again: the log's marker is the fence, not the marker of any one file.
 
   The flag is the durable RECORD of the seal, not its enforcement. `Malachi.Cluster.ReplicationServer`
   is what refuses a write to a sealed segment, because repair must still be able to write into one:
@@ -257,17 +267,57 @@ defmodule Malachi.Log do
     if damaged?(log), do: {:error, :damaged_tail}, else: seal_undamaged(log)
   end
 
+  # A copy fenced early and completed by a repair after it has a file open whose records nothing sealed.
   defp seal_undamaged(%__MODULE__{sealed?: true} = log) do
-    with :ok <- Directory.sync(log.directory), do: {:ok, log}
+    with {:ok, log} <- if(open_records?(log), do: seal_open_file(log), else: {:ok, log}),
+         :ok <- Directory.sync(log.directory),
+         do: {:ok, log}
   end
 
   defp seal_undamaged(%__MODULE__{} = log) do
-    with {:ok, log} <- sync(log),
-         {:ok, log} <- roll(log),
+    with {:ok, log} <- seal_open_file(log),
          :ok <- write_seal_marker(log.directory) do
       {:ok, %{log | sealed?: true}}
     end
   end
+
+  defp seal_open_file(log) do
+    with {:ok, log} <- sync(log), do: roll(log)
+  end
+
+  @doc """
+  Whether the log has a file open that `seal/1` would close: any file in a log not sealed, and in a sealed one a file
+  that holds records.
+  """
+  @spec sealable?(t()) :: boolean()
+  def sealable?(%__MODULE__{sealed?: true} = log), do: open_records?(log)
+  def sealable?(%__MODULE__{active: active}), do: active != nil
+
+  defp open_records?(%__MODULE__{active: nil}), do: false
+  defp open_records?(%__MODULE__{} = log), do: log.next_offset > log.active_base_offset
+
+  @doc """
+  What a copy whose records are all there still misses on disk to be read without its server
+  (`Malachi.Log.SealedReader`): `:unsealed` when the log, or a file with records, has no seal marker, which `seal/1`
+  writes; `:undescribed` when only an index or a manifest is missing, which `rebuild_index/2` writes; `:complete`
+  otherwise.
+  """
+  @spec seal_state(Path.t()) :: {:ok, :unsealed | :undescribed | :complete} | {:error, term()}
+  def seal_state(directory) do
+    with {:ok, marked?} <- seal_marker_visible(directory),
+         {:ok, base_offsets} <- segment_offsets(directory) do
+      ids = for base <- base_offsets, id = segment_id_for(base), has_bytes?(directory, id), do: id
+      has? = fn id, kind -> File.exists?(SegmentFiles.path(directory, id, kind)) end
+
+      cond do
+        not marked? or not Enum.all?(ids, &has?.(&1, :seal_marker)) -> {:ok, :unsealed}
+        Enum.all?(ids, &(has?.(&1, :index) and has?.(&1, :manifest))) -> {:ok, :complete}
+        true -> {:ok, :undescribed}
+      end
+    end
+  end
+
+  defp has_bytes?(directory, id), do: not match?({:ok, %{size: 0}}, File.stat(SegmentFiles.path(directory, id, :log)))
 
   defp write_seal_marker(directory) do
     # Written after the fsync above, so a marker on disk always means the records it closes over are
@@ -365,8 +415,7 @@ defmodule Malachi.Log do
         cond do
           base_offsets == [] -> {:error, :below_base_offset}
           end_offset < hd(base_offsets) -> {:error, :below_base_offset}
-          declares_holes?(log.directory, base_offsets) -> {:error, :declared_holes}
-          true -> do_truncate_to(log, end_offset, base_offsets)
+          true -> cut_unless_holed(log, end_offset, base_offsets)
         end
       end
     end
@@ -392,6 +441,16 @@ defmodule Malachi.Log do
   def read_frames(%__MODULE__{} = log, offset, to_offset, max_bytes)
       when is_integer(offset) and is_integer(to_offset) and is_integer(max_bytes) and max_bytes > 0,
       do: read_file(log, offset, &log.store.read_frames(&1, offset, to_offset, max_bytes))
+
+  @doc """
+  Reads committed frames for a consumer, the first one holding `offset`: the answers of
+  `c:Malachi.Storage.SegmentStore.read_batches/4`, from one file as `read_frames/4`.
+  """
+  @spec read_batches(t(), non_neg_integer(), pos_integer(), Malachi.Storage.SegmentStore.read_limits()) ::
+          {:ok, FrameRun.run()} | :eof | {:large_frame, pos_integer()} | {:error, term()}
+  def read_batches(%__MODULE__{} = log, offset, max_records, %{max_bytes: _, max_frame: _} = limits)
+      when is_integer(offset) and is_integer(max_records) and max_records > 0,
+      do: read_file(log, offset, &log.store.read_batches(&1, offset, max_records, limits))
 
   # Runs `read` on the one file that holds `offset`, opened for it when it is not the active one.
   defp read_file(log, offset, read) do
@@ -460,12 +519,17 @@ defmodule Malachi.Log do
   """
   @spec stored_bytes(t()) :: non_neg_integer()
   def stored_bytes(%__MODULE__{} = log) do
-    active_bytes = if log.active, do: log.store.stored_bytes(log.active), else: 0
-
-    case sum_files(log.directory, log.active_base_offset, active_bytes, &file_size(log.directory, &1)) do
+    case listed_stored_bytes(log) do
       {:ok, bytes} -> bytes
       {:error, _reason} -> 0
     end
+  end
+
+  @doc "`stored_bytes/1`, but a directory that cannot be listed, or a file that cannot be sized, is an error."
+  @spec listed_stored_bytes(t()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def listed_stored_bytes(%__MODULE__{} = log) do
+    active_bytes = if log.active, do: log.store.stored_bytes(log.active), else: 0
+    sum_files(log.directory, log.active_base_offset, active_bytes, &file_size(log.directory, &1))
   end
 
   @doc "`stored_bytes/1` for a log nobody has open: the size of every segment file in `directory`."
@@ -528,6 +592,7 @@ defmodule Malachi.Log do
     case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log)) do
       {:ok, manifest} -> {:ok, manifest.expiry}
       :untrusted -> {:ok, :unknown}
+      {:error, _no_descriptor} = error -> error
     end
   end
 
@@ -567,6 +632,7 @@ defmodule Malachi.Log do
     case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), log_path) do
       {:ok, manifest} -> {:ok, manifest.logical_bytes}
       :untrusted -> scanned_logical_bytes(directory, base_offset, log, log_path)
+      {:error, _no_descriptor} = error -> error
     end
   end
 
@@ -584,11 +650,8 @@ defmodule Malachi.Log do
               _ = cache_manifest(directory, base_offset, log_path, counts)
               {:ok, bytes}
 
-            {:error, :enoent} ->
-              {:ok, 0}
-
-            {:error, _damage} ->
-              {:ok, 0}
+            {:error, verdict} ->
+              unscanned_bytes(verdict)
           end
 
         _record_or_unknown ->
@@ -596,6 +659,17 @@ defmodule Malachi.Log do
       end
     end
   end
+
+  # A scan that could not open the file, or the index or manifest beside it, says nothing about it: not a copy that
+  # holds nothing. The verdict carries the refusal as its reason, or as its detail for the files beside.
+  defp unscanned_bytes(%{reason: reason} = verdict) do
+    case Enum.find([reason, Map.get(verdict, :detail)], &Descriptors.exhausted?/1) do
+      nil -> {:ok, 0}
+      no_descriptor -> {:error, no_descriptor}
+    end
+  end
+
+  defp unscanned_bytes(_gone), do: {:ok, 0}
 
   # A clean scan's numbers, kept as the file's manifest so the next question about it is a stat instead of a
   # scan: a follower's copy is never sealed by its own store, so without this every probe of it after a restart
@@ -843,17 +917,23 @@ defmodule Malachi.Log do
 
   # --- internals ---
 
-  # Whether a file of the log declares lost stretches in a manifest that is believed: what a seal declared lost
-  # never changes after it, so such a log is never cut.
-  defp declares_holes?(directory, base_offsets) do
-    Enum.any?(base_offsets, fn base_offset ->
-      id = segment_id_for(base_offset)
+  # What a seal declared lost never changes after it, so a log with a file that declares lost stretches in a
+  # manifest that is believed is never cut. One whose manifests cannot be opened is not cut either.
+  defp cut_unless_holed(log, end_offset, base_offsets) do
+    case Enum.find_value(base_offsets, &uncuttable(log.directory, &1)) do
+      nil -> do_truncate_to(log, end_offset, base_offsets)
+      reason -> {:error, reason}
+    end
+  end
 
-      match?(
-        {:ok, %Manifest{holes: [_ | _]}},
-        Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log))
-      )
-    end)
+  defp uncuttable(directory, base_offset) do
+    id = segment_id_for(base_offset)
+
+    case Manifest.trusted(SegmentFiles.path(directory, id, :manifest), SegmentFiles.path(directory, id, :log)) do
+      {:ok, %Manifest{holes: [_ | _]}} -> :declared_holes
+      {:error, reason} -> {:segments_unreadable, reason}
+      _nothing_declared -> nil
+    end
   end
 
   # Each file's options: its base offset and, for every file but the last, where the next one starts, which

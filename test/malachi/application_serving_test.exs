@@ -84,13 +84,15 @@ defmodule Malachi.ApplicationServingTest do
 
   describe "warn_single_replica_cluster/2" do
     test "warns for a factor of 1 on more than one node, and only then" do
+      warning = "MALACHI_LOG_REPLICATION_FACTOR=1 "
       log = capture_log(fn -> assert Malachi.Application.warn_single_replica_cluster(1, 3) == :warned end)
-      assert log =~ "MALACHI_LOG_REPLICATION_FACTOR"
+      assert log =~ warning
 
-      assert capture_log(fn ->
+      # not an empty log: it also holds what the tests running beside this one say
+      refute capture_log(fn ->
                assert Malachi.Application.warn_single_replica_cluster(1, 1) == :ok
                assert Malachi.Application.warn_single_replica_cluster(3, 3) == :ok
-             end) == ""
+             end) =~ warning
     end
   end
 end

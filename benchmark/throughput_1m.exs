@@ -2,7 +2,7 @@
 #
 # Produces and consumes 1_000_000 records through the actual produce -> disk (ReplicationServer) ->
 # consume path of the BrokerServer (a range read as a `fetch_range` serves it: `BrokerServer.fetch_range/4`
-# hands a view, `Malachi.ConsumeStreams.read_page/6` reads a page through it), measuring throughput, per-batch latency, BEAM memory, on-disk bytes,
+# hands a view, `Malachi.ConsumeStreams.read_page/7` reads a page through it), measuring throughput, per-batch latency, BEAM memory, on-disk bytes,
 # and CPU (reductions). This is the SYSTEM baseline the streaming alternatives are judged against; it is
 # a standalone script and does not modify lib/.
 #

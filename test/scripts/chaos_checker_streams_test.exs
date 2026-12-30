@@ -6,11 +6,14 @@ defmodule ChaosCheckerStreamsTest do
   alias Malachi.BrokerServer
   alias Malachi.DataPlaneRouter
   alias Malachi.Loadtest.Conn
+  alias Malachi.Loadtest.Fetcher
   alias Malachi.Loadtest.Router
+  alias Malachi.Log.Record
   alias Malachi.TCPAcceptorPool
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.StreamStub
   alias Malachi.Wire
+  alias Malachi.Wire.Batch
 
   setup_all do
     Code.require_file("scripts/chaos_checker.exs")
@@ -89,6 +92,58 @@ defmodule ChaosCheckerStreamsTest do
            )
 
     assert MapSet.subset?(MapSet.new(acked), read)
+  end
+
+  # A page as the releases before 0.30.0 answered a fetch_range: the batch right after the fields.
+  defp older_page(next, ack, skip, values, backlog \\ 0) do
+    entries = for {value, i} <- Enum.with_index(values), do: {{0, i}, Record.new(value), false}
+    batch = Batch.encode(entries, :none, :positioned)
+    {source, offset} = ack
+    <<byte_size(next)::8, next::binary, source::16, offset::64, skip::32, backlog::64, 3::64, 1::8, batch::binary>>
+  end
+
+  test "a page of an older release reads as one of this tree's, empty or not" do
+    next = Malachi.Position.encode({"t", 0}, {0, 3})
+    page = older_page(next, {0, 3}, 1, ~w(a b c), 7) |> ChaosChecker.page_of_older_release() |> Wire.decode_page()
+    assert %{next: ^next, ack: {0, 3}, skip: 1, backlog: 7, expired: 3, expired_exact: true} = page
+    assert {:ok, [{{0, 1}, %{value: "b"}, false}, {{0, 2}, %{value: "c"}, false}]} = Wire.page_entries(page, 1_000)
+
+    page = older_page(next, {0, 3}, 0, []) |> ChaosChecker.page_of_older_release() |> Wire.decode_page()
+    assert {:ok, []} = Wire.page_entries(page, 1_000)
+  end
+
+  test "a topic is read from a node that knows only the older fetch_range key" do
+    next = Malachi.Position.encode({"t", 0}, {0, 2})
+
+    stub =
+      start_stub(%{
+        Wire.fetch_range_key() => {:error, "unknown_api_key"},
+        31 =>
+          {:after, 1, {:payload, older_page(next, {0, 2}, 0, ~w(c-1 c-2))},
+           {:payload, older_page(next, {0, 2}, 2, ~w(c-1 c-2))}}
+      })
+
+    {read, _router, scan} = ChaosChecker.read_topic(stub_router(stub), "t", now() + 30_000)
+    assert scan.status == :settled
+    assert read == MapSet.new(~w(c-1 c-2))
+  end
+
+  test "a read refused on both keys, or refused for another reason, is a refusal" do
+    reader = fn overrides ->
+      Fetcher.new(stub_router(start_stub(overrides)), [user: "admin", pass: "admin123"],
+        older: {31, &ChaosChecker.page_of_older_release/1}
+      )
+    end
+
+    unknown = {:error, "unknown_api_key"}
+
+    for {overrides, reason} <- [
+          {%{40 => unknown, 31 => unknown}, "unknown_api_key"},
+          {%{40 => {:error, "permission_denied"}, 31 => {:payload, <<>>}}, "permission_denied"}
+        ] do
+      assert {fetcher, {:error, ^reason}} = Fetcher.fetch(reader.(overrides), "t", now())
+      Fetcher.close(fetcher)
+    end
   end
 
   test "appends still in flight when the window ends are waited for, and their values written" do

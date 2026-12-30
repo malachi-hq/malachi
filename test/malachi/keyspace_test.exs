@@ -67,6 +67,17 @@ defmodule Malachi.KeyspaceTest do
     end
   end
 
+  test "contains?/2 compares slices of one keyspace only" do
+    whole = %{key_start: 0, key_end: 16, keyspace_size: 16}
+    left = %{whole | key_end: 8}
+
+    assert Keyspace.contains?(whole, whole)
+    assert Keyspace.contains?(whole, left)
+    refute Keyspace.contains?(left, whole)
+    refute Keyspace.contains?(left, %{whole | key_start: 8})
+    refute Keyspace.contains?(whole, %{left | keyspace_size: 32})
+  end
+
   test "owns?/2 tells whether a key hashes into a range's slice" do
     left = %{keyspace_size: 2, key_start: 0, key_end: 1}
     right = %{left | key_start: 1, key_end: 2}

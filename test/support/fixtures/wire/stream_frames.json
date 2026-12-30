@@ -190,58 +190,6 @@
           ]
         }
       ]
-    },
-    {
-      "codec": "push",
-      "hex": "02000000091301e52ffdee00000000000000000000000000030000000000000000000300000000000000000000007800000000000000000100000000020000004600000046000000000000000000010001000000026b310000000276310000019b76daa80000000000000000000000000000020101000000026b31000000000000019b76daa80000000000",
-      "name": "a page of records with a tombstone",
-      "value": [
-        "records",
-        {
-          "ack": [
-            0,
-            3
-          ],
-          "backlog": 120,
-          "batch": {
-            "codec": "none",
-            "layout": "positioned",
-            "records": [
-              {
-                "position": [
-                  0,
-                  1
-                ],
-                "record": {
-                  "headers": [],
-                  "key": "k1",
-                  "timestamp": 1767225600000,
-                  "value": "v1"
-                },
-                "tombstone": false
-              },
-              {
-                "position": [
-                  0,
-                  2
-                ],
-                "record": {
-                  "headers": [],
-                  "key": "k1",
-                  "timestamp": 1767225600000,
-                  "value": ""
-                },
-                "tombstone": true
-              }
-            ]
-          },
-          "expired": 0,
-          "expired_exact": true,
-          "next": "01e52ffdee0000000000000000000000000003",
-          "skip": 0,
-          "stream_id": 9
-        }
-      ]
     }
   ]
 }

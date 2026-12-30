@@ -336,7 +336,7 @@ different things to a client:
 | `rate_limit_exceeded` | the auth handshake, per IP | stop reconnecting; the connection was never established |
 | `rate_limited` | a stream `append`, an `open_consume` or a `fetch_range`, per authenticated user | back off until the window rolls over |
 | `quota_too_small` | a stream `append` bigger than a whole window of a publish quota | send smaller batches |
-| `overloaded` | a stream `append`, when the broker is saturated | back off briefly and retry |
+| `overloaded` | a stream `append`, when the broker is saturated; a `fetch_range` whose batch is above 1 MiB, when the node had no memory left for it for a second (`MALACHI_CONSUME_LARGE_FRAME_BYTES`) | back off briefly and retry |
 | `backlog_full` | a stream `append` to a topic over its policy's backlog quota | back off for seconds and retry |
 
 An append can also be refused for reasons that are no limit, `invalid_ttl` and `policy_unavailable`: see

@@ -15,6 +15,7 @@ defmodule Malachi.Metrics do
   alias Malachi.Cluster.{DistBuffer, StallMonitor}
   alias Malachi.Histogram
   alias Malachi.I18n
+  alias Malachi.Metrics.ConsumeCounters
   alias Malachi.Telemetry.MetricsReporter
   alias Malachi.Text
   alias Malachi.UnexpectedMessage
@@ -1105,6 +1106,7 @@ defmodule Malachi.Metrics do
     # reset a percentile an operator is watching.
     put_new_histogram(@storage_flush_key, %{totals: :atomics.new(2, signed: false)})
     put_new_histogram(@retention_sweep_key, %{})
+    :ok = ConsumeCounters.create()
 
     # Fold the telemetry hot-path events into these counters. Attached here so the ETS table exists
     # first; idempotent, so a Metrics restart re-attaches cleanly.

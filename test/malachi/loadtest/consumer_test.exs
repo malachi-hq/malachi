@@ -27,7 +27,6 @@ defmodule Malachi.Loadtest.ConsumerTest do
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.StreamStub
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   setup do
     :ok = RouterTopology.clear()
@@ -193,7 +192,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
     test "pages pushed while the streams are still opening come back from subscribe, counted" do
       # each open is answered and followed at once by a page: the first range's page comes before the
       # second range's answer, so subscribe has read it before it returns
-      stub = StreamStub.start(%{29 => {:push_on_open, ["a", "b", "c"]}})
+      stub = StreamStub.start(%{39 => {:push_on_open, ["a", "b", "c"]}})
       on_exit(fn -> StreamStub.stop(stub) end)
       StreamStub.set_routes(stub, 1, [{0, 0, 128}, {1, 128, 256}])
       opts = [port: stub.port, user: "u", pass: "p"]
@@ -566,7 +565,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "a range redirected time after time backs off from the fifth redirect" do
-      stub = start_stub(%{29 => {:error, "moved"}})
+      stub = start_stub(%{39 => {:error, "moved"}})
       assert {:error, "open_timeout", c} = Consumer.subscribe(stub_consumer(stub), "t", 400)
       assert %{redirects: redirects} = Consumer.stats(c)
       # five at once, then 50, 100, 150 ms apart: a handful, not one per round trip
@@ -582,14 +581,14 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "an open answered by the broker closing the connection drops it and opens again, until the timeout" do
-      stub = start_stub(%{29 => :close})
+      stub = start_stub(%{39 => :close})
       assert {:error, "open_timeout", c} = Consumer.subscribe(stub_consumer(stub), "t", 500)
       assert %{dropped: dropped} = Consumer.stats(c)
       assert dropped >= 2
     end
 
     test "an open nobody answers is a timeout" do
-      stub = start_stub(%{29 => :silent})
+      stub = start_stub(%{39 => :silent})
       assert {:error, "open_timeout", _c} = Consumer.subscribe(stub_consumer(stub), "t", 200)
     end
 
@@ -606,7 +605,9 @@ defmodule Malachi.Loadtest.ConsumerTest do
         backlog: 0,
         expired: 0,
         expired_exact: true,
-        batch: Batch.encode([], :none)
+        source: 0,
+        layout: :positioned,
+        batches: []
       }
 
       ack = %{stream_id: 99, acked_sequence: 1, window_appends: 1, window_bytes: 1, errors: []}
@@ -625,7 +626,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "a moved reads the routes again over the stream's own connection, and opens no other" do
-      stub = start_stub(%{29 => {:push_on_open, ["a"]}})
+      stub = start_stub(%{39 => {:push_on_open, ["a"]}})
       # the routes already read, as every load generator worker starts with them
       {router, conn_opts} = stub_router(stub)
       {:ok, conn} = Conn.connect(conn_opts)
@@ -650,7 +651,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "a stream the broker closes with a refusal fails its range, which opens again from where it read" do
-      stub = start_stub(%{29 => {:push_on_open, ["a", "b", "c"]}})
+      stub = start_stub(%{39 => {:push_on_open, ["a", "b", "c"]}})
       {:ok, c, early} = Consumer.subscribe(stub_consumer(stub), "t", 2_000)
       {c, rest} = read_all(c, 3 - records(early), 2_000)
       assert records(early) + rest == 3
@@ -670,7 +671,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "with on_refusal: :stop a refused range is reported once and not read again; the others read on" do
-      stub = start_stub(%{29 => {:push_on_open, ["a"]}})
+      stub = start_stub(%{39 => {:push_on_open, ["a"]}})
       StreamStub.set_routes(stub, 1, [{0, 0, 128}, {1, 128, 256}])
       {:ok, c, early} = Consumer.subscribe(stub_consumer(stub, on_refusal: :stop), "t", 2_000)
       {c, rest} = read_all(c, 2 - records(early), 2_000)
@@ -689,14 +690,14 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "with on_refusal: :stop an open refused at once fails subscribe, without waiting out its time" do
-      stub = start_stub(%{29 => {:error, "permission_denied"}})
+      stub = start_stub(%{39 => {:error, "permission_denied"}})
       t0 = now()
       assert {:error, "permission_denied", _c} = Consumer.subscribe(stub_consumer(stub, on_refusal: :stop), "t", 5_000)
       assert now() - t0 < 2_000
     end
 
     test "start sends the opens and waits for none of them" do
-      stub = start_stub(%{29 => {:delay, 300, :default}})
+      stub = start_stub(%{39 => {:delay, 300, :default}})
       {c, []} = Consumer.start(stub_consumer(stub), "t", now())
       assert c.streams == %{}
       assert map_size(c.opening) == 1
@@ -794,7 +795,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
     end
 
     test "a range a split makes of a stopped one is stopped too, and nothing opens on it" do
-      stub = start_stub(%{29 => {:error, "permission_denied"}})
+      stub = start_stub(%{39 => {:error, "permission_denied"}})
       {c, []} = Consumer.start(stub_consumer(stub, on_refusal: :stop), "t", now())
       {c, events, :timeout} = Consumer.await(c, 300, fn _ -> false end)
       assert [{:failed, {"t", 0}, "permission_denied"}] = events
@@ -803,7 +804,7 @@ defmodule Malachi.Loadtest.ConsumerTest do
       # the range splits, and the routes are read again
       StreamStub.set_routes(stub, 2, [{1, 0, 128}, {2, 128, 256}])
       c = %{c | router: Router.forget(c.router, "t")}
-      StreamStub.set_override(stub, 29, :default)
+      StreamStub.set_override(stub, 39, :default)
       {c, []} = Consumer.tick(c, now())
       assert %{stream: :stopped} = c.lanes[{"t", 1}]
       assert %{stream: :stopped} = c.lanes[{"t", 2}]

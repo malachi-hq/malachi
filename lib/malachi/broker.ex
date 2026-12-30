@@ -35,7 +35,9 @@ defmodule Malachi.Broker do
 
   require Logger
 
+  alias Malachi.Broker.ConsumePage
   alias Malachi.Broker.ReadView
+  alias Malachi.Broker.SegmentRead
   alias Malachi.Broker.Skip
   alias Malachi.Cluster.DSRSM
   alias Malachi.Cluster.MachineVersion
@@ -62,17 +64,6 @@ defmodule Malachi.Broker do
 
   # How many registrations one produce may try for a range whose opening other frontends keep winning.
   @open_attempts 3
-
-  # When one consume read stops once it meets an expired record (`read_consume_page/5`): after the read of a copy that
-  # takes it to this many records, or ten times what was asked for when that is more, or to this many bytes; and the
-  # most records it asks a copy for at a time to get across.
-  @scan_records 10_000
-  @scan_bytes 16 * 1024 * 1024
-  @scan_chunk 1_000
-
-  # How many whole expired segments one consume page passes unread. Each costs a walk over the range's segments, so a
-  # range that kept thousands of them (a legal hold on a short TTL) would hold a reader for seconds.
-  @scan_segments 100
 
   @typedoc "The broker's view of the open (unsealed) segment of a range."
   @type active_segment :: %{
@@ -206,7 +197,7 @@ defmodule Malachi.Broker do
             # frontend does not know where their durable data ends. Until a recovery or a produce learns
             # it, a consume of one (`read_consume/5`, the path every consumer takes) refuses instead of
             # serving a page clamped at a guessed horizon: an empty page there is a successful wrong
-            # answer. The offset reads (`read/5`, `stream_history/5`) are not gated: no consumer reaches
+            # answer. The offset read (`read/5`) is not gated: no consumer reaches
             # them. See `seed_unrecovered_range/3`.
             unrecovered: %{},
             # Where each range's records are known to be durable: the offset after the last record of a
@@ -901,7 +892,7 @@ defmodule Malachi.Broker do
         committed =
           opened
           |> reserve_offsets(range_id, count)
-          |> tally_bytes(range_id, batch_bytes(records))
+          |> tally_bytes(range_id, Record.encoded_size_all(records))
 
         dispatch = %{
           range_id: range_id,
@@ -927,135 +918,15 @@ defmodule Malachi.Broker do
 
   This is a PHYSICAL read: it serves what is stored at `offset` and is not clamped by the range's
   logical start, so it returns records a purge (#198) removed from every consumer, and those whose TTL has
-  passed. No client request reaches it; consumers read through `read_consume/5` and `stream_history/5`, which are clamped.
+  passed. No client request reaches it; consumers read through `read_consume/5`, which is clamped.
   """
   @spec read(t(), Metadata.range_id(), non_neg_integer(), pos_integer(), read_fun()) ::
           {:ok, [Record.t()]} | :eof | {:error, term()}
   def read(%__MODULE__{} = broker, range_id, offset, max_records, read_fun) do
-    case read_located(ReadView.new(broker, [range_id]), range_id, offset, max_records, read_fun) do
+    case SegmentRead.read_located(ReadView.new(broker, [range_id]), range_id, offset, max_records, read_fun) do
       {:ok, records, _start} -> {:ok, records}
       other -> other
     end
-  end
-
-  # The read behind `read/5`, also answering the offset it really started at, which is above `offset`
-  # when `locate_segment/3` stepped over a hole. The consume path subtracts the two to learn how much
-  # it skipped: from segment boundaries, never from the gaps between record offsets, which a segment may
-  # have by design.
-  defp read_located(view, range_id, offset, max_records, read_fun) do
-    case locate_segment(view, range_id, offset) do
-      :eof ->
-        :eof
-
-      {:ok, segment} ->
-        read_in(view, range_id, segment, offset, max_records, read_fun)
-    end
-  end
-
-  # `read_located/5` in the segment it located.
-  defp read_in(view, range_id, segment, offset, max_records, read_fun) do
-    # Never below the segment's base: `locate_segment/3` steps up when the requested offset falls
-    # in a hole, and asking a segment for an offset it never held is not a question it can answer.
-    start = max(offset, segment.start_offset)
-
-    case read_budget(view, range_id, segment, start, max_records) do
-      :eof -> :eof
-      budget -> segment |> read_segment(start, budget, read_fun) |> with_start(start)
-    end
-  end
-
-  # A sealed segment holds every offset below its sealed end, and the read only asks for those (see
-  # `read_budget/5`). So nothing from one is not the end of anything: it is a copy that is gone (retention
-  # or a heal deleted it after the view that routed this read was taken) or short (a damaged replica). It
-  # fails the read rather than answering :eof, because the consume path takes :eof from an ancestor as
-  # "drained" and moves the reader to the next source, past whatever the ancestor's later segments still
-  # hold, and nothing reports it. Failed, nothing moves; the next read rebuilds its view, and a segment
-  # really deleted is then stepped over and reported as a skip. An active segment answering nothing is the
-  # ordinary tail (records not yet durable are not served), and stays :eof.
-  #
-  # A sealed segment takes no more appends, so every copy that holds an offset holds the same record there:
-  # the read goes to the head of the replica set and, when that copy does not serve it (its broker died, and
-  # this segment is not the one a failover moved a live copy to the head of; or it is cut short, damaged or
-  # gone), to the next copy in turn. A copy with records answers the read. Without one, a copy that refused
-  # fails it (nothing moves, and the next read asks again), so a copy that could not answer never passes for
-  # a drained one; an empty page stands when a copy answered one and none refused, and when every copy asked
-  # answered :eof the read is failed as unreadable.
-  #
-  # The copies after the head are asked only on a node this one is connected to (or its own): a call to a
-  # node it is not connected to costs a connect attempt and a call timeout, on the loop that serves reads,
-  # for a copy that cannot answer. The head is asked whatever its node, as it always was.
-  defp read_segment(%{length: length} = segment, start, budget, read_fun) when is_integer(length) do
-    copies = readable_copies(segment.replica_set)
-    read_sealed(copies, segment.id, start, budget, read_fun, %{empty: false, refused: nil})
-  end
-
-  defp read_segment(segment, start, budget, read_fun), do: read_fun.(primary(segment), segment.id, start, budget)
-
-  @doc """
-  The copies a read of a sealed segment asks, in order, from its replica set: the head whatever its node, then
-  the others on a node this one is connected to, since asking one on a node it is not connected to costs a
-  connect attempt and a call timeout for a copy that cannot answer. A record search reorders the replica set
-  before reading, and asks this which copy is its last chance.
-  """
-  @spec readable_copies([Metadata.broker()]) :: [Metadata.broker()]
-  def readable_copies([head | others]), do: [head | Enum.filter(others, &connected?/1)]
-
-  defp connected?({_name, node}) when is_atom(node), do: node == node() or node in Node.list()
-  defp connected?(_local_ref), do: true
-
-  defp read_sealed([], _segment_id, _start, _budget, _read_fun, %{refused: {:error, _reason} = refused}), do: refused
-  defp read_sealed([], _segment_id, _start, _budget, _read_fun, %{empty: true}), do: {:ok, []}
-  defp read_sealed([], _segment_id, _start, _budget, _read_fun, _seen), do: {:error, :sealed_segment_unreadable}
-
-  defp read_sealed([copy | others], segment_id, start, budget, read_fun, seen) do
-    case read_fun.(copy, segment_id, start, budget) do
-      {:ok, [_ | _]} = read ->
-        read
-
-      {:ok, []} ->
-        read_sealed(others, segment_id, start, budget, read_fun, %{seen | empty: true})
-
-      {:error, _reason} = refused ->
-        read_sealed(others, segment_id, start, budget, read_fun, %{seen | refused: refused})
-
-      :eof ->
-        read_sealed(others, segment_id, start, budget, read_fun, seen)
-    end
-  end
-
-  defp with_start({:ok, records}, start), do: {:ok, records, start}
-  defp with_start(other, _start), do: other
-
-  # How many records a read starting at `start` may take from `segment`.
-  #
-  # An active segment is the write head: nothing above its start belongs to anyone else, so the
-  # caller's budget stands. A sealed segment's length is the control plane's truth about it, and the
-  # store can hold more: a stale frontend keeps appending through a primary that never heard of the
-  # seal, so the log grows past the offset where the NEXT segment was opened. Serving that surplus
-  # hands out offsets the next segment owns, and since the consume cursor moves to the last offset
-  # served plus one, it lands past the next segment's head without ever delivering it. The surplus
-  # itself sits at the top of the page, where the cursor never comes back for it. So the read is
-  # capped at the sealed edge: records a store holds beyond the sealed length are, by contract, not
-  # part of the log, and the fence on the write side is what keeps them from being acknowledged.
-  defp read_budget(_view, _range_id, %{length: length} = segment, start, max_records) when is_integer(length) do
-    remaining = sealed_end(segment) - start
-
-    # A non-positive remainder means the read starts at or above the sealed edge, which for a segment
-    # `locate_segment/3` handed back can only be a zero-length seal reached through
-    # `next_segment_above/2` (which steps over a hole without asking `serves?/2`). An ordinary outcome:
-    # a split or a failover can close a segment that was registered and never written. Kept as :eof
-    # rather than a zero or negative budget, because a read_fun given one would answer with whatever it
-    # holds and undo the cap.
-    if remaining > 0, do: min(max_records, remaining), else: :eof
-  end
-
-  # An active segment is capped at where the range ends in the view. Records produced after the view was
-  # taken are read by the next push (a produce wakes it), so the cap loses nothing; what it rules out is
-  # reading through a view taken before a seal reached it, which still shows the segment as active and
-  # would otherwise read past the sealed edge into the surplus described above.
-  defp read_budget(view, range_id, _active_segment, start, max_records) do
-    remaining = view_end(view, range_id) - start
-    if remaining > 0, do: min(max_records, remaining), else: :eof
   end
 
   @doc """
@@ -1683,6 +1554,15 @@ defmodule Malachi.Broker do
   @spec metadata(t()) :: Metadata.t()
   def metadata(%__MODULE__{} = broker), do: DSRSM.merged_metadata(broker.dsrsm)
 
+  @doc """
+  The segments of `ids` this broker knows, in no order, without merging the vnodes: for a caller that asks about a few
+  segments again and again.
+  """
+  @spec segments_named(t(), [Metadata.segment_id()]) :: [Metadata.segment_meta()]
+  def segments_named(%__MODULE__{} = broker, ids) do
+    for {{topic, _seq}, _n} = id <- ids, segment = DSRSM.get_segment(broker.dsrsm, topic, id), do: segment
+  end
+
   @doc "The metadata of each vnode as this broker has it, for a caller that compares two moments of it."
   @spec vnodes(t()) :: %{DSRSM.vnode_id() => Metadata.t()}
   def vnodes(%__MODULE__{} = broker), do: broker.dsrsm.vnodes
@@ -1987,16 +1867,23 @@ defmodule Malachi.Broker do
   # fence still holds: a read that already carries a higher generation for one of its ranges refuses the
   # commit, which leaves the read as it was.
   #
+  # A read that already holds the positions at this generation keeps them as they are. It may have been taken
+  # after more than the commit: over a read that also holds the split that retired the range, applying it
+  # again would prune the position the log keeps until the group's next commit. Only the time moves: the read
+  # may as well come from before the commit, when a group commits a position again, and the group's unread
+  # segments are kept by when it last did. Timed at the replay, that errs on keeping them longer.
+  #
   # The cost is narrow and self-correcting: a deliberate backwards seek made inside the same window is
   # held back by one refresh, after which the log's own value (the seek) is what the cache reads.
   defp replay_apply(metadata, {:commit_offset, group, topic, offsets, generation}) do
-    merged =
-      metadata
-      |> Metadata.committed_offsets(group, topic)
-      |> Map.take(Map.keys(offsets))
-      |> Map.merge(offsets, fn _range_id, read, journaled -> max(read, journaled) end)
+    read = metadata |> Metadata.committed_offsets(group, topic) |> Map.take(Map.keys(offsets))
+    merged = Map.merge(read, offsets, fn _range_id, read, journaled -> max(read, journaled) end)
+    generations = Metadata.group_fence(metadata, group, topic).generations
+    now = System.system_time(:millisecond)
 
-    Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, System.system_time(:millisecond))
+    if merged == read and Enum.all?(offsets, fn {range_id, _at} -> generations[range_id] == generation end),
+      do: {Metadata.follow_commit(metadata, group, topic, now), :ok},
+      else: Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, now)
   end
 
   # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read
@@ -2013,62 +1900,18 @@ defmodule Malachi.Broker do
   # applied it (`Malachi.Cluster.ReplicatedMetadata`); the next re-seed installs the replicated value.
   defp replay_apply(metadata, command), do: Metadata.apply(metadata, command, System.system_time(:millisecond))
 
-  @typedoc "Opaque cursor for `stream_history/5`: `:start`, an internal position, or `:done`."
-  @type history_cursor :: :start | {non_neg_integer(), non_neg_integer()} | :done
-
   @typedoc """
   Opaque per-range consume position for `read_consume/5`: `:start`, or an internal
-  `{source_index, source_offset}`. Unlike `history_cursor`, it has no `:done`: the active range is
-  tailed, so consumption never terminates.
+  `{source_index, source_offset}`. It has no end: the active range is tailed, so consumption never
+  terminates.
   """
   @type consume_cursor :: :start | {non_neg_integer(), non_neg_integer()}
 
   @doc """
-  Streams one bounded page of a range's **cross-epoch** history: records its sealed ancestors
-  hold for this range's keyspace slice (oldest first, in happens-before order), then the range's
-  own records. The lineage comes from the control plane (`Metadata` `parents`); ancestor records
-  are filtered to the range's slice via `Keyspace`, and segments are read through `read_fun`.
-
-  Returns `{:ok, records, next_cursor}`; call again with `next_cursor` until it is `:done`. A page
-  may be empty while `next_cursor` is not `:done`. `{:error, :no_such_range}` if the range is
-  unknown.
-  """
-  @spec stream_history(t(), Metadata.range_id(), history_cursor(), pos_integer(), read_fun()) ::
-          {:ok, [Record.t()], history_cursor()} | {:error, term()}
-  def stream_history(broker, range_id, cursor, max_records, read_fun)
-
-  def stream_history(%__MODULE__{}, _range_id, :done, _max_records, _read_fun), do: {:ok, [], :done}
-
-  def stream_history(%__MODULE__{} = broker, range_id, cursor, max_records, read_fun)
-      when is_integer(max_records) and max_records > 0 do
-    case DSRSM.get_range(broker.dsrsm, topic_of_range(range_id), range_id) do
-      nil ->
-        {:error, :no_such_range}
-
-      range ->
-        sources = history_sources(range_id, range)
-        {source_index, source_offset} = RangeHistory.normalize(cursor)
-        view = ReadView.new(broker, [range_id])
-        read_history_page(view, sources, source_index, source_offset, max_records, read_fun)
-    end
-  end
-
-  @doc """
-  Convenience that pages `stream_history/5` to the end and returns every record as one ordered
-  list. Loads the whole history into memory, for bounded/administrative use.
-  """
-  @spec read_history(t(), Metadata.range_id(), read_fun()) ::
-          {:ok, [Record.t()]} | {:error, term()}
-  def read_history(%__MODULE__{} = broker, range_id, read_fun) do
-    drain_history(broker, range_id, :start, [], read_fun)
-  end
-
-  @doc """
   Reads up to `max_records` of `range_id`'s **cross-epoch** stream for live consumption: first the
   records its sealed ancestors hold for this range's keyspace slice (oldest first, in
-  happens-before order), then the range's own records, and it **tails** the active range. Unlike
-  `stream_history/5`, the self source never terminates: when the range is caught up it returns an
-  empty page whose cursor stays on the self source, so records produced later are delivered on a
+  happens-before order), then the range's own records, and it **tails** the active range: the self
+  source never terminates, and when the range is caught up it returns an empty page whose cursor stays on the self source, so records produced later are delivered on a
   later call. This is what lets a consumer drain a range's full history across splits/merges (the
   pre-split records live in the now-sealed parent's segments) without ever seeing partition/offset.
 
@@ -2083,7 +1926,7 @@ defmodule Malachi.Broker do
   past it: a page that stepped over a hole and then read nothing leaves the cursor where it was, and the
   page that finally delivers reports it.
 
-  Records whose TTL has passed are left out (`read_consume_page/5`), so an empty page whose cursor moved is not the
+  Records whose TTL has passed are left out (`Malachi.Broker.ConsumePage.read/5`), so an empty page whose cursor moved is not the
   end of anything: only one that leaves the cursor where it was has caught up.
   """
   @spec read_consume(t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
@@ -2112,88 +1955,8 @@ defmodule Malachi.Broker do
   @spec read_consume_positioned(ReadView.t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
           {:ok, [{Metadata.position(), Record.t()}], consume_cursor(), [Skip.t()]} | {:error, term()}
   def read_consume_positioned(%ReadView{} = view, range_id, cursor, max_records, read_fun) do
-    with {:ok, page} <- read_consume_page(view, range_id, cursor, max_records, read_fun),
+    with {:ok, page} <- ConsumePage.read(view, range_id, cursor, max_records, read_fun),
          do: {:ok, page.records, page.next, page.skips}
-  end
-
-  @typedoc """
-  A page `read_consume_page/5` read: its records with their positions, where the next page starts, what it skipped,
-  and
-
-    * `more?` - whether the view may still hold records past `next`. A page with none can have stopped only because it
-      had walked over enough expired ones; the reader goes on from `next` instead of waiting for a produce.
-    * `dropped` - the expired records it left out, newest first, as `{position, how_many}` from that position on.
-  """
-  @type consume_page :: %{
-          records: [{Metadata.position(), Record.t()}],
-          next: consume_cursor(),
-          skips: [Skip.t()],
-          more?: boolean(),
-          dropped: [{Metadata.position(), pos_integer()}]
-        }
-
-  @doc """
-  The page behind `read_consume_positioned/5`.
-
-  A record whose TTL has passed (`Malachi.Log.Expiry`, by the clock of the view) is left out and the page goes on past
-  it. A sealed segment whose records have all expired is passed without being read, and one with no TTL in it is not
-  looked at. From the first expired record on, a call stops once it has walked over ten times `max_records` records (at
-  least #{@scan_records}) or #{div(@scan_bytes, 1_048_576)} MiB, and it passes at most #{@scan_segments} whole segments,
-  so a long expired stretch costs several short pages, with `next` moved, rather than one long read.
-
-  Both limits are looked at between reads of a copy, so the last read can pass them. One read asks for up to
-  #{@scan_chunk} records (or `max_records`, when that is more), fewer when records of the size met so far would pass
-  the byte limit: large records right after small expired ones are read, and mostly dropped, past it.
-  """
-  @spec read_consume_page(ReadView.t(), Metadata.range_id(), consume_cursor(), pos_integer(), read_fun()) ::
-          {:ok, consume_page()} | {:error, term()}
-  def read_consume_page(%ReadView{} = view, range_id, cursor, max_records, read_fun)
-      when is_integer(max_records) and max_records > 0 do
-    range = ReadView.range(view, range_id)
-
-    cond do
-      is_nil(range) ->
-        {:error, :no_such_range}
-
-      ReadView.unrecovered?(view, range_id) or ReadView.horizon_pending?(view, range_id) ->
-        {:error, :metadata_unavailable}
-
-      true ->
-        {index, offset} = RangeHistory.normalize(cursor)
-
-        page = %{
-          view: view,
-          range_id: range_id,
-          sources: history_sources(range_id, range),
-          max_records: max_records,
-          read_fun: read_fun,
-          origin: cursor_origin(cursor),
-          now_ms: ReadView.now_ms(view)
-        }
-
-        read = %{acc: [], count: 0, skips: [], dropped: [], chunk: max_records, walked: nil, passed: 0}
-        consume_page(page, index, offset, read)
-    end
-  end
-
-  @doc """
-  `page` of `range_id` cut to its first `keep` records: it ends right after the last one kept, and says only what the
-  reader passed on the way there. The rest is the next page's to say.
-  """
-  @spec cut_consume_page(ReadView.t(), Metadata.range_id(), consume_page(), pos_integer()) :: consume_page()
-  def cut_consume_page(%ReadView{} = view, range_id, page, keep) do
-    records = Enum.take(page.records, keep)
-    {{index, offset} = last, _record} = List.last(records)
-    sources = view |> ReadView.range(range_id) |> RangeHistory.sources()
-    source_index = fn skip -> Enum.find_index(sources, &(&1 == skip.source_range_id)) end
-
-    %{
-      records: records,
-      next: {index, offset + 1},
-      skips: Enum.filter(page.skips, &({source_index.(&1), &1.from} < last)),
-      more?: true,
-      dropped: Enum.filter(page.dropped, fn {position, _count} -> position < last end)
-    }
   end
 
   @typedoc """
@@ -2229,46 +1992,46 @@ defmodule Malachi.Broker do
       when is_integer(offset) and offset >= 0 and is_integer(max_records) and max_records > 0 do
     with {:ok, range} <- source_range(view, range_id) do
       page = %{range_id: range_id, origin: :cursor}
-      stored = clamp_to_stored(view, range_id, offset)
-      gone = gone(view, range_id)
+      stored = SegmentRead.clamp_to_stored(view, range_id, offset)
+      gone = SegmentRead.gone(view, range_id)
       range_end = source_end(view, range_id, range)
 
-      case locate_source(view, range_id, stored) do
+      case SegmentRead.locate_source(view, range_id, stored) do
         # The stretch holding `stored` was declared lost when its segment sealed: the page steps over exactly
         # that stretch and says so, as a consume read does, and the next page reads the records past it.
         {:lost, past, bound} ->
           skips =
             []
-            |> add_step_skips(page, range_id, :self, offset, stored, gone)
-            |> add_skip(page, range_id, :self, stored, past - stored, :lost, bound)
+            |> SegmentRead.add_step_skips(page, range_id, :self, offset, stored, gone)
+            |> SegmentRead.add_skip(page, range_id, :self, stored, past - stored, :lost, bound)
             |> Enum.reverse()
 
           {:ok, %{records: [], next: past, skips: skips, status: source_status(range, past, range_end)}}
 
         {:ok, segment} ->
           start = max(stored, segment.start_offset)
-          skips = [] |> add_step_skips(page, range_id, :self, offset, start, gone) |> Enum.reverse()
+          skips = [] |> SegmentRead.add_step_skips(page, range_id, :self, offset, start, gone) |> Enum.reverse()
           read_source_segment(view, range, segment, start, max_records, read_fun, range_end, skips)
 
         :eof ->
           # Nothing at or past the floor: the range is read to its end. A retired range whose tail is gone
           # owed what lies between the floor and its end, as a consume read reports it.
           to = if range.state == :active, do: stored, else: max(stored, range_end)
-          skips = [] |> add_step_skips(page, range_id, :self, offset, to, gone) |> Enum.reverse()
+          skips = [] |> SegmentRead.add_step_skips(page, range_id, :self, offset, to, gone) |> Enum.reverse()
           {:ok, %{records: [], next: to, skips: skips, status: source_status(range, to, range_end)}}
       end
     end
   end
 
   defp read_source_segment(view, range, segment, start, max_records, read_fun, range_end, skips) do
-    case read_budget(view, range.id, segment, start, max_records) do
+    case SegmentRead.read_budget(view, range.id, segment, start, max_records) do
       :eof ->
         {:ok, %{records: [], next: start, skips: skips, status: source_status(range, start, range_end)}}
 
       budget ->
-        case read_segment(segment, start, budget, read_fun) do
+        case SegmentRead.read_segment(segment, start, budget, read_fun) do
           {:ok, [_ | _] = records} ->
-            next = last_offset(records, start) + 1
+            next = SegmentRead.last_offset(records, start) + 1
             {:ok, %{records: records, next: next, skips: skips, status: source_status(range, next, range_end)}}
 
           {:ok, []} when is_integer(segment.length) ->
@@ -2297,7 +2060,7 @@ defmodule Malachi.Broker do
   def read_source_before(%ReadView{} = view, range_id, before, max_records, read_fun)
       when is_integer(before) and before >= 0 and is_integer(max_records) and max_records > 0 do
     with {:ok, range} <- source_range(view, range_id) do
-      floor = earliest_offset(view, range_id)
+      floor = SegmentRead.earliest_offset(view, range_id)
       top = min(before, source_end(view, range_id, range))
 
       if top <= floor do
@@ -2310,7 +2073,7 @@ defmodule Malachi.Broker do
   end
 
   defp read_source_below(range, segments, floor, top, max_records, read_fun) do
-    case Enum.find(segments, &(&1.start_offset < top and serves?(&1, top - 1))) do
+    case Enum.find(segments, &(&1.start_offset < top and SegmentRead.serves?(&1, top - 1))) do
       nil ->
         step_down_hole(range, segments, floor, top)
 
@@ -2331,7 +2094,10 @@ defmodule Malachi.Broker do
   # (or the floor, if retention reached into it) and say so, as a forward read does.
   defp step_down_lost(range, floor, top, from, bound) do
     to = max(from, floor)
-    skips = add_skip([], %{range_id: range.id, origin: :cursor}, range.id, :self, to, top - to, :lost, bound)
+
+    skips =
+      SegmentRead.add_skip([], %{range_id: range.id, origin: :cursor}, range.id, :self, to, top - to, :lost, bound)
+
     {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
   end
 
@@ -2342,12 +2108,12 @@ defmodule Malachi.Broker do
     below =
       segments
       |> Enum.filter(&(&1.start_offset < top and is_integer(&1.length)))
-      |> Enum.map(&sealed_end/1)
+      |> Enum.map(&SegmentRead.sealed_end/1)
       |> Enum.max()
 
     to = max(below, floor)
     page = %{range_id: range.id, origin: :cursor}
-    skips = add_gone_skips([], page, range.id, :self, to, top, Metadata.ttl_span(range))
+    skips = SegmentRead.add_gone_skips([], page, range.id, :self, to, top, Metadata.ttl_span(range))
     {:ok, %{records: [], next: to, skips: skips, status: below_status(to, floor)}}
   end
 
@@ -2384,7 +2150,7 @@ defmodule Malachi.Broker do
   defp read_span(_segment, from, top, _read_fun, acc) when from >= top, do: {:ok, acc}
 
   defp read_span(segment, from, top, read_fun, acc) do
-    case read_segment(segment, from, top - from, read_fun) do
+    case SegmentRead.read_segment(segment, from, top - from, read_fun) do
       {:ok, records} ->
         case Enum.filter(records, &(&1.offset < top)) do
           [] -> {:ok, acc}
@@ -2417,17 +2183,17 @@ defmodule Malachi.Broker do
 
   # Where a range's records end: the view's end for it, and for a retired range at least its sealed end,
   # which the control plane recorded when it sealed the range.
-  defp source_end(view, range_id, %{state: :active}), do: view_end(view, range_id)
+  defp source_end(view, range_id, %{state: :active}), do: SegmentRead.view_end(view, range_id)
 
   defp source_end(view, range_id, _retired) do
     sealed =
       view
       |> ReadView.segments(range_id)
       |> Enum.filter(&is_integer(&1.length))
-      |> Enum.map(&sealed_end/1)
+      |> Enum.map(&SegmentRead.sealed_end/1)
       |> Enum.max(fn -> 0 end)
 
-    max(view_end(view, range_id), sealed)
+    max(SegmentRead.view_end(view, range_id), sealed)
   end
 
   defp source_status(%{state: :active}, next, range_end) when next >= range_end, do: :caught_up
@@ -2583,7 +2349,7 @@ defmodule Malachi.Broker do
   # The offsets of `source_id` from `from` to its end that a reader will still be served: the stretches its
   # sealed segments declared lost are never read, so they are not backlog.
   defp unread_in(view, source_id, from) do
-    to = view_end(view, source_id)
+    to = SegmentRead.view_end(view, source_id)
 
     lost =
       view
@@ -2694,7 +2460,7 @@ defmodule Malachi.Broker do
         committed =
           opened
           |> adopt_offsets(range_id, segment.id, actual)
-          |> tally_bytes(range_id, batch_bytes(records))
+          |> tally_bytes(range_id, Record.encoded_size_all(records))
 
         {:cont, {committed, Map.put(placements, range_id, {actual - count + 1, actual})}}
 
@@ -3119,490 +2885,9 @@ defmodule Malachi.Broker do
 
   defp next_offset(broker, range_id), do: Map.get(broker.offsets, range_id, 0)
 
-  # `next_offset/2` as the view saw it: where the range ends, 0 when the frontend never learned an end.
-  defp view_end(view, range_id) do
-    case ReadView.fetch_end(view, range_id) do
-      {:ok, range_end} -> range_end
-      :error -> 0
-    end
-  end
-
-  # The earliest offset a range still serves: the higher of the smallest segment start_offset (0 if none)
-  # and the range's logical start (#198).
-  #
-  # Retention deletes the oldest segments: a contiguous prefix - so a consumer positioned below the first
-  # stored segment has had its data expired. An operator's purge moves the logical start, which can sit
-  # inside a segment that is still stored, and a consumer below it is moved past records that are on
-  # disk but no longer served. Read callers clamp up to this floor (`clamp_to_stored/3`), and the consume
-  # path reports the difference as `Malachi.Broker.Skip`s, split at the logical start
-  # (`add_step_skips/7`).
-  defp earliest_offset(view, range_id) do
-    stored =
-      view
-      |> ReadView.segments(range_id)
-      |> Enum.map(& &1.start_offset)
-      |> Enum.min(fn -> 0 end)
-
-    max(stored, ReadView.logical_start(view, range_id))
-  end
-
   defp primary(%{replica_set: [primary | _]}), do: primary
 
   # The format the active segment was registered with; a cache entry built before formats existed is a
   # record segment.
   defp segment_format(segment), do: Map.get(segment, :format, :record)
-
-  defp batch_bytes(records), do: Enum.reduce(records, 0, fn record, acc -> acc + Record.encoded_size(record) end)
-
-  # The segment of `range_id` serving `offset` (range-relative), or `:eof` past the range's end.
-  #
-  # Segments are meant to tile the offset space, and the control plane enforces it on registration, so
-  # normally this is just the last segment starting at or below `offset`. It does not assume it,
-  # because a hole can appear after the fact: retention expires by `sealed_at`, and clocks that
-  # disagree across nodes can expire a segment while its neighbours on both sides survive; an operator
-  # can delete one directly. Landing in a hole and answering with the segment BEFORE it would return
-  # :eof, and the consume cursor stops on :eof rather than advancing, so a single hole wedges every
-  # consumer of the range permanently. Stepping up to the next segment instead loses only what is
-  # already gone. Callers read the records' own offsets rather than counting from the one they asked
-  # for, so a step forward stays consistent.
-  defp locate_segment(view, range_id, offset) do
-    if offset < 0 or offset >= view_end(view, range_id) do
-      :eof
-    else
-      segments = ReadView.segments(view, range_id)
-
-      below =
-        segments
-        |> Enum.filter(&(&1.start_offset <= offset))
-        |> Enum.sort_by(& &1.start_offset, :desc)
-
-      # Among the segments starting at or below `offset`, the one that actually SERVES it. Checking only
-      # the greatest start misses a zero-length seal sharing a start with its successor: the zero-length
-      # one can win the sort, serves nothing, and `next_segment_above/2` (strictly greater) cannot see
-      # the successor, so the read answers :eof and the range's consumers wedge there permanently.
-      case Enum.find(below, &serves?(&1, offset)) do
-        nil -> next_segment_above(segments, offset)
-        segment -> {:ok, segment}
-      end
-    end
-  end
-
-  # One offset past the last one a sealed segment owns. The read budget and `serves?/2` both fence
-  # on this edge, so they share the arithmetic rather than each encoding it.
-  defp sealed_end(%{start_offset: start, length: length}) when is_integer(length), do: start + length
-
-  # Whether a segment's own extent covers `offset`. An active segment has no recorded length: it is
-  # the write head, so everything from its start upward is its to serve.
-  defp serves?(%{length: length} = segment, offset) when is_integer(length) do
-    offset < sealed_end(segment)
-  end
-
-  defp serves?(_active_segment, _offset), do: true
-
-  # The last record's assigned offset, falling back to counting from `start` when the store did not
-  # assign them (a test store, or any reader that predates the assignment). `start` must be where the
-  # read began, which is above the offset asked for when the read stepped over a hole: counting from the
-  # offset asked for puts the cursor back inside the hole.
-  defp last_offset(records, start) do
-    case List.last(records) do
-      %{offset: offset} when is_integer(offset) -> offset
-      _unassigned -> start + length(records) - 1
-    end
-  end
-
-  # The nearest segment starting above `offset`, for a read that landed in a hole (or below the
-  # earliest segment still stored, after retention dropped the front of the range).
-  defp next_segment_above(segments, offset) do
-    case segments |> Enum.filter(&(&1.start_offset > offset)) |> Enum.min_by(& &1.start_offset, fn -> nil end) do
-      nil -> :eof
-      segment -> {:ok, segment}
-    end
-  end
-
-  # --- cross-epoch history ---
-
-  # The ordered sources for a range's history: each sealed ancestor (its records filtered to the
-  # target range's slice), then the range itself (no filter).
-  defp history_sources(range_id, range) do
-    Enum.map(RangeHistory.sources(range), fn
-      ^range_id -> {range_id, nil}
-      ancestor_id -> {ancestor_id, range}
-    end)
-  end
-
-  # Whether a reader began without a position (`:start`: a new group, or a child range after a split,
-  # which starts over its ancestors) or resumed from one it held. `RangeHistory.normalize/1` erases the
-  # difference, and only the second kind of reader can have fallen behind retention.
-  defp cursor_origin(:start), do: :start
-  defp cursor_origin({_source_index, _source_offset}), do: :cursor
-
-  # Never read below the earliest offset a source still serves. Retention deletes the oldest segments and
-  # a purge moves the logical start, so a position under that floor points at data that is gone or no
-  # longer served; both readers clamp through here, and the consume path reports the difference as
-  # skipped.
-  defp clamp_to_stored(view, range_id, offset), do: max(offset, earliest_offset(view, range_id))
-
-  defp read_history_page(view, sources, source_index, source_offset, max_records, read_fun) do
-    case Enum.at(sources, source_index) do
-      nil ->
-        {:ok, [], :done}
-
-      {source_range_id, filter_range} ->
-        source_offset = clamp_to_stored(view, source_range_id, source_offset)
-        now_ms = ReadView.now_ms(view)
-
-        # The history read keeps its shape: it has no production caller that could act on a skip, so
-        # it steps over missing data exactly as the consume path does and says nothing about it.
-        case read_located(view, source_range_id, source_offset, max_records, read_fun) do
-          {:ok, [_ | _] = records, start} ->
-            # From the records' own offsets, not from the offset asked for, mirroring `consume_page/6`.
-            # The read can start ABOVE the request when `locate_segment/3` steps over a hole (a segment
-            # dropped by retention or by an operator), and counting from the request puts the cursor
-            # behind where the read ended, so records already returned are delivered again. A store that
-            # assigns no offsets is counted from `start`, where the read began, for the same reason.
-            next = {source_index, last_offset(records, start) + 1}
-            {:ok, Enum.filter(records, &(in_page?(&1, filter_range) and not Expiry.expired?(&1, now_ms))), next}
-
-          # Before the catch-all, or a read error is silently taken for the end of a source: a failed
-          # read is not an empty log, which is the mistake this whole area has already made once.
-          {:error, _reason} = error ->
-            error
-
-          # `:eof` and an empty page are the same thing here: this source has nothing more to give at
-          # this position. The empty case used to fall into the first clause, which returned the cursor
-          # unchanged, and `drain_history/5` then asked the identical question forever. The trade is
-          # explicit: an administrative history read now ends early on a transient empty page rather
-          # than hanging, which is the same choice `:eof` already made beside it.
-          _eof_or_empty ->
-            read_history_page(view, sources, source_index + 1, 0, max_records, read_fun)
-        end
-    end
-  end
-
-  defp in_slice?(record, range), do: Keyspace.owns?(range, record.key)
-
-  # What a page takes from one read: the records in the slice (`filter_range`, nil for a range's own
-  # records) that have not expired at `now_ms` (nil for a segment with no TTL in it), at most `room` of them, the
-  # expired ones left out on the way, and where the cursor goes next. When the read held more records to take
-  # than the page has room for, the cursor stops right after the last one taken, so the rest
-  # are the next page's. Otherwise it moves past everything the read returned, from the records' own
-  # offsets, not from the offset that was asked for: the read can start ABOVE the request when it steps
-  # over a hole left by retention or an operator, and counting from the request would put the cursor
-  # back inside that hole, re-delivering what was already returned and never getting past it. `start` is
-  # where the read began, which a store that assigns no offsets counts from.
-  defp take_page(records, filter_range, now_ms, room, start) do
-    in_slice = for {record, index} <- Enum.with_index(records), in_page?(record, filter_range), do: {record, index}
-    {expired, live} = if any_expired?(records, now_ms), do: split_expired(in_slice, now_ms), else: {[], in_slice}
-
-    with_offsets = fn kept ->
-      Enum.map(kept, fn {record, index} -> {record, record_offset(record, start, index)} end)
-    end
-
-    if length(live) > room do
-      taken = Enum.take(live, room)
-      {last, last_index} = List.last(taken)
-      passed = Enum.take_while(expired, fn {_record, index} -> index < last_index end)
-      {with_offsets.(taken), with_offsets.(passed), record_offset(last, start, last_index) + 1}
-    else
-      {with_offsets.(live), with_offsets.(expired), last_offset(records, start) + 1}
-    end
-  end
-
-  # Most pages hold nothing expired, and are handed on as they are.
-  defp any_expired?(_records, nil), do: false
-  defp any_expired?([], _now_ms), do: false
-  defp any_expired?([%{headers: []} | rest], now_ms), do: any_expired?(rest, now_ms)
-  defp any_expired?([record | rest], now_ms), do: Expiry.expired?(record, now_ms) or any_expired?(rest, now_ms)
-
-  defp split_expired(indexed, now_ms),
-    do: Enum.split_with(indexed, fn {record, _index} -> Expiry.expired?(record, now_ms) end)
-
-  defp locate_source(view, range_id, stored) do
-    case declared_lost(view, range_id, stored) do
-      nil -> locate_segment(view, range_id, stored)
-      {past, bound} -> {:lost, past, bound}
-    end
-  end
-
-  defp in_page?(_record, nil), do: true
-  defp in_page?(record, range), do: in_slice?(record, range)
-
-  # A record's assigned offset, or, from a store that assigns none, its position counted from where the
-  # read began (the same fallback `last_offset/2` uses).
-  defp record_offset(%{offset: offset}, _start, _index) when is_integer(offset), do: offset
-  defp record_offset(_record, start, index), do: start + index
-
-  # Like `read_history_page`, but accumulates across sources up to `max_records` and tails the self
-  # source (the last one): when self yields :eof it pauses there (no `:done`), so a later produce is
-  # picked up on the next call. Ancestors (filtered to the target slice) are drained then skipped.
-  # A cursor's source_index past the end (e.g. a forged/stale client cursor) has nothing to read:
-  # pause here rather than crash, mirroring how an out-of-range offset yields :eof gracefully.
-  #
-  # `page` holds what is fixed for the whole call (the read view, sources, budget, read_fun, the clock's reading, and
-  # the consumed range and the reader's origin, which label the skips). `read` is what the call gathered so far: the
-  # records (`acc`), the skips and the expired records left out (`dropped`), all newest first, the `count` of the
-  # records, how many the next read asks for (`chunk`), what was walked over since the first expired record (`walked`,
-  # nil before it) and how many whole segments were passed unread (`passed`).
-  defp consume_page(%{sources: sources}, index, offset, read) when index >= length(sources),
-    do: consumed(read, {index, offset}, false)
-
-  defp consume_page(page, index, offset, read) do
-    last_index = length(page.sources) - 1
-    {source_range_id, filter_range} = Enum.at(page.sources, index)
-    # Skip data retention expired: never read below the range's earliest available offset, so a
-    # consumer whose position was deleted advances to the earliest data still stored (at-least-once).
-    stored = clamp_to_stored(page.view, source_range_id, offset)
-
-    at = %{
-      index: index,
-      id: source_range_id,
-      slice: filter_range,
-      source: if(index == last_index, do: :self, else: :ancestor),
-      offset: offset,
-      stored: stored,
-      gone: gone(page.view, source_range_id)
-    }
-
-    case declared_lost(page.view, source_range_id, stored) do
-      nil ->
-        consume_stored(page, at, read)
-
-      # The stretch holding `stored` was declared lost when its segment sealed: nothing there can be read, so the
-      # reader steps over exactly that stretch and is told so, and goes on reading the records past it.
-      {past, bound} ->
-        read = stepped(read, page, at, stored)
-        skips = add_skip(read.skips, page, source_range_id, at.source, stored, past - stored, :lost, bound)
-        consume_page(page, index, past, %{read | skips: skips})
-    end
-  end
-
-  defp consumed(read, next, more?) do
-    {:ok,
-     %{
-       records: Enum.reverse(read.acc),
-       next: next,
-       skips: Enum.reverse(read.skips),
-       more?: more?,
-       dropped: read.dropped
-     }}
-  end
-
-  # The skips of the reader moved from where it asked to read (`at.offset`) to `to`.
-  defp stepped(read, page, at, to),
-    do: %{read | skips: add_step_skips(read.skips, page, at.id, at.source, at.offset, to, at.gone)}
-
-  defp consume_stored(page, at, read) do
-    case locate_segment(page.view, at.id, at.stored) do
-      :eof ->
-        consume_drained(page, at, read)
-
-      {:ok, segment} ->
-        if all_expired?(segment, page.now_ms),
-          do: pass_segment(page, at, read, segment),
-          else: consume_segment(page, at, read, segment)
-    end
-  end
-
-  defp all_expired?(segment, now_ms) do
-    case Metadata.expiry(segment) do
-      {:all, latest} -> latest <= now_ms
-      _some_or_none -> false
-    end
-  end
-
-  # Every record of `segment` has expired, by what its seal says: the reader goes on past it and it is never opened.
-  defp pass_segment(page, at, read, segment) do
-    start = max(at.stored, segment.start_offset)
-    past = sealed_end(segment)
-    read = stepped(read, page, at, start)
-    read = %{read | dropped: [{{at.index, start}, past - start} | read.dropped], passed: read.passed + 1}
-
-    if read.passed >= @scan_segments,
-      do: consumed(read, {at.index, past}, true),
-      else: consume_page(page, at.index, past, read)
-  end
-
-  # Every read asks for a whole page, not for what is left of this one: on an ancestor most of what a
-  # read returns can belong to the sibling slice, and asking for the remainder made each read smaller
-  # as the page filled, down to one record per call (a call that can go to a remote primary, and runs
-  # in the broker loop for a fetch). What the page takes is cut to what is left of it below.
-  defp consume_segment(page, at, read, segment) do
-    case read_in(page.view, at.id, segment, at.stored, read.chunk, page.read_fun) do
-      {:ok, [_ | _] = records, start} ->
-        # `start` is where the read really began: above `offset` by the clamp and by any hole
-        # `locate_segment/3` stepped over, both of them missing segments.
-        read = stepped(read, page, at, start)
-        now_ms = if Metadata.expiry(segment) == :none, do: nil, else: page.now_ms
-        {kept, expired, next_offset} = take_page(records, at.slice, now_ms, page.max_records - read.count, start)
-        read = read |> took(at.index, kept, expired) |> walked(page, records, length(kept), expired)
-
-        if read.count >= page.max_records or walked_enough?(read.walked, page),
-          do: consumed(read, {at.index, next_offset}, true),
-          else: consume_page(page, at.index, next_offset, read)
-
-      {:error, _reason} = error ->
-        error
-
-      _eof_or_empty ->
-        consume_drained(page, at, read)
-    end
-  end
-
-  defp took(read, index, kept, expired) do
-    %{
-      read
-      | acc: Enum.reverse(Enum.map(kept, fn {record, offset} -> {{index, offset}, record} end)) ++ read.acc,
-        count: read.count + length(kept),
-        dropped: Enum.reduce(expired, read.dropped, fn {_record, offset}, all -> [{{index, offset}, 1} | all] end)
-    }
-  end
-
-  # Nothing is measured until a page meets an expired record. From there on, a read that brought nothing to keep makes
-  # the next one twice as large, up to `@scan_chunk` records and to what is left of the byte limit by the size of the
-  # records met so far (an estimate: the ones ahead can be larger): a page of one record must not cross an expired
-  # stretch one read at a time.
-  defp walked(%{walked: nil} = read, _page, _records, _kept, []), do: read
-
-  defp walked(read, page, records, kept, _expired) do
-    before = read.walked || %{records: 0, bytes: 0}
-    walked = %{records: before.records + length(records), bytes: before.bytes + batch_bytes(records)}
-    wanted = if kept > 0, do: page.max_records, else: max(read.chunk, min(read.chunk * 2, @scan_chunk))
-    average = max(1, div(walked.bytes, walked.records))
-    %{read | walked: walked, chunk: max(1, min(wanted, div(@scan_bytes - walked.bytes, average)))}
-  end
-
-  defp walked_enough?(nil, _page), do: false
-
-  defp walked_enough?(walked, page),
-    do: walked.records >= max(10 * page.max_records, @scan_records) or walked.bytes >= @scan_bytes
-
-  # :eof, or a defensive empty page: this source is drained. Advance to the next ancestor, or
-  # pause on the self source so records produced later tail in on a subsequent call.
-  #
-  # A purge can put an ancestor's floor at its very end, so the clamp itself is a skip here too;
-  # what the ancestor still owed past the floor is counted from it.
-  defp consume_drained(page, %{source: :ancestor, stored: stored} = at, read) do
-    read =
-      case unread_remainder(page.view, at.id, stored) do
-        :unknown ->
-          read = stepped(read, page, at, stored)
-          %{read | skips: add_skip(read.skips, page, at.id, at.source, stored, :unknown, :expired)}
-
-        remainder ->
-          stepped(read, page, at, stored + remainder)
-      end
-
-    consume_page(page, at.index + 1, 0, read)
-  end
-
-  # The pause cursor carries the clamp, so a reader whose position expired has moved past it
-  # even on a page with no records, and that is a skip it was handed.
-  defp consume_drained(page, %{source: :self, stored: stored} = at, read),
-    do: read |> stepped(page, at, stored) |> consumed({at.index, stored}, false)
-
-  # What tells why offsets of `range_id` are no longer served: where its operator purged it to, and the stretch
-  # retention removed because every message in it was past its TTL.
-  defp gone(view, range_id),
-    do: %{logical: ReadView.logical_start(view, range_id), ttl_span: ReadView.ttl_span(view, range_id)}
-
-  # The skips for a reader moved from `from` to `to`, split at the source's logical start: what
-  # lies below the start is `:purged`, what lies at or above it is `:ttl` or `:expired`
-  # (`add_gone_skips/7`). The rule is by position, not by which floor moved the reader: below the
-  # start the purge is the cause reported even where retention had already deleted the segments, since
-  # the operator purged past them anyway, and a purged stretch stays `:purged` after retention reclaims
-  # its segments and the stored floor rises to meet the start. With no purge (a start of 0) and no TTL the
-  # whole step is one expired skip, as it always was.
-  defp add_step_skips(skips, page, source_range_id, source, from, to, %{logical: logical, ttl_span: ttl_span}) do
-    purged_to = min(max(from, logical), to)
-
-    skips
-    |> add_skip(page, source_range_id, source, from, purged_to - from, :purged)
-    |> add_gone_skips(page, source_range_id, source, purged_to, to, ttl_span)
-  end
-
-  # The skips over offsets nothing stores any more: `:ttl` inside the stretch removed for its messages' TTL, and
-  # `:expired` around it (data retention or an operator removed, or a hole).
-  defp add_gone_skips(skips, page, source_range_id, source, from, to, nil),
-    do: add_skip(skips, page, source_range_id, source, from, to - from, :expired)
-
-  defp add_gone_skips(skips, page, source_range_id, source, from, to, {ttl_from, ttl_to}) do
-    ttl_from = ttl_from |> max(from) |> min(to)
-    ttl_to = ttl_to |> max(ttl_from) |> min(to)
-
-    skips
-    |> add_skip(page, source_range_id, source, from, ttl_from - from, :expired)
-    |> add_skip(page, source_range_id, source, ttl_from, ttl_to - ttl_from, :ttl)
-    |> add_skip(page, source_range_id, source, ttl_to, to - ttl_to, :expired)
-  end
-
-  defp add_skip(skips, page, source_range_id, source, from, offsets, cause, bound \\ :exact)
-
-  defp add_skip(skips, _page, _source_range_id, _source, _from, 0, _cause, _bound), do: skips
-
-  defp add_skip(skips, page, source_range_id, source, from, offsets, cause, bound) do
-    skip = %Skip{
-      range_id: page.range_id,
-      source_range_id: source_range_id,
-      from: from,
-      offsets: offsets,
-      origin: page.origin,
-      source: source,
-      cause: cause,
-      bound: bound
-    }
-
-    [skip | skips]
-  end
-
-  # The end of the stretch a sealed segment of `range_id` declared lost around `offset`, and whether its size is
-  # exact, or `nil` when `offset` is not in one.
-  defp declared_lost(view, range_id, offset) do
-    Enum.find_value(ReadView.segments(view, range_id), fn segment ->
-      Enum.find_value(Metadata.lost(segment), fn
-        {from, count, bound} when offset >= from and offset < from + count -> {from + count, bound}
-        _elsewhere -> nil
-      end)
-    end)
-  end
-
-  # What an exhausted ancestor still owed a reader positioned at `offset`: the offsets between the end
-  # of what is stored and the ancestor's end. Zero for an ancestor read to its end, which is how a reader
-  # normally leaves one; positive when retention removed its tail or all of it, the way data is skipped
-  # that neither clamp sees, because with nothing stored there is no floor to clamp to.
-  #
-  # The ancestor's end is this frontend's `offsets` entry. After a restart it is seeded from the stored
-  # segments, so an ancestor with none left has no entry: a reader that held a position inside it may
-  # have lost what was past that position, and `:unknown` says so. A reader starting from offset 0 held
-  # no position, and an ancestor that never held a record looks exactly the same, so that is 0. An ancestor whose
-  # last segments went for their messages' TTL still says where it ended: nothing else was removed past that stretch,
-  # or the control plane would have forgotten it.
-  defp unread_remainder(view, range_id, offset) do
-    segments = ReadView.segments(view, range_id)
-
-    case ReadView.fetch_end(view, range_id) do
-      {:ok, range_end} ->
-        # Every segment of an ancestor is sealed: a split or a merge is refused while the range still
-        # has an active segment, so each one here has the length its end is computed from.
-        stored_end = segments |> Enum.map(&sealed_end/1) |> Enum.max(fn -> 0 end)
-        max(0, range_end - max(offset, stored_end))
-
-      :error when segments == [] ->
-        case ReadView.ttl_span(view, range_id) do
-          {_from, range_end} -> max(0, range_end - offset)
-          nil when offset > 0 -> :unknown
-          nil -> 0
-        end
-
-      :error ->
-        0
-    end
-  end
-
-  defp drain_history(broker, range_id, cursor, pages, read_fun) do
-    case stream_history(broker, range_id, cursor, 1000, read_fun) do
-      {:ok, records, :done} -> {:ok, [records | pages] |> Enum.reverse() |> List.flatten()}
-      {:ok, records, next_cursor} -> drain_history(broker, range_id, next_cursor, [records | pages], read_fun)
-      {:error, _reason} = error -> error
-    end
-  end
 end

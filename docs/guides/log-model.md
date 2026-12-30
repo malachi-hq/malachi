@@ -96,7 +96,9 @@ flowchart TD
   [what an acknowledgement covers](../ARCHITECTURE.md#what-an-acknowledgement-covers)).
 
 Reads never expose segments or replicas: a reader names a range and a position in its history, and gets
-back records with the position of each (`fetch_range` and consume streams, see `Malachi.Wire`).
+back records with the position of each (`fetch_range` and consume streams, see `Malachi.Wire`). They may come in the
+batches they are stored in, which can begin before the position asked for: the page says how many records to skip, and
+the clients in the repository do it.
 
 ## Consumer groups
 

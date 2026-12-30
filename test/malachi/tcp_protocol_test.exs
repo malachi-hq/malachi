@@ -19,9 +19,9 @@ defmodule Malachi.TCPProtocolTest do
   alias Malachi.Log.Record
   alias Malachi.TCPProtocol
   alias Malachi.Test.EchoTransport
+  alias Malachi.Test.Pages
   alias Malachi.Test.RouterTopology
   alias Malachi.Wire
-  alias Malachi.Wire.Batch
 
   @session %{username: "protocol_test_user", permissions: [:produce, :consume, :admin]}
 
@@ -91,11 +91,7 @@ defmodule Malachi.TCPProtocolTest do
 
   defp fetched({_corr, code, payload}) do
     assert code == Wire.ok_code()
-
-    {:ok, entries} =
-      Batch.decode(Wire.decode_page(payload).batch, max_inflated_bytes: 64 * 1_048_576, layout: :positioned)
-
-    entries
+    payload |> Wire.decode_page() |> Pages.records()
   end
 
   defp new_topic(prefix) do
@@ -137,8 +133,9 @@ defmodule Malachi.TCPProtocolTest do
       assert reason(response) == "unknown_api_key"
     end
 
-    test "the retired data keys 2 to 6 are unknown keys, whatever their payload" do
-      for api_key <- 2..6, payload <- [<<>>, <<"anything">>] do
+    test "the retired keys are unknown keys, whatever their payload" do
+      # the last payload is what a client of an older release sends on them
+      for api_key <- [2, 3, 4, 5, 6, 29, 31], payload <- [<<>>, <<"anything">>, fetch_range_req("events", 1)] do
         response = process(api_key, 40 + api_key, payload)
 
         assert error?(response)

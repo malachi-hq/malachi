@@ -3,7 +3,7 @@ defmodule Malachi.BrokerServer do
   A `GenServer` that owns a `Malachi.Broker` (the control-plane router) and a local
   `Malachi.Cluster.ReplicationServer` (segment storage/replication), serializing concurrent
   access. It wires the broker's injected effect functions to the replication server:
-  `produce` replicates through it and `read`/`stream_history` read segments from it.
+  `produce` replicates through it and `read`/`read_consume` read segments from it.
 
   Writes are durable on return: by default each batch is fsynced on a quorum by the replication
   server before it commits, so there is no buffering. With group commit enabled (`:group_commit`,
@@ -355,7 +355,7 @@ defmodule Malachi.BrokerServer do
   def scan_view(server, topic, timeout \\ 5_000), do: GenServer.call(server, {:scan_view, topic}, timeout)
 
   @doc """
-  The read of one page of `range_id` from `start` (`fetch_range`, wire key 31), served where the range is
+  The read of one page of `range_id` from `start` (`fetch_range`, wire key 40), served where the range is
   read, as `open_consume/4` is: `{:ok, position, view, skip_reporter}` once the range holds records past
   `position`, or after `wait_ms` without any (the read then finds none), for the caller to read through
   `view`. `{:moved, reason, targets}` or `{:error, reason}` as `open_consume/4` answers.
@@ -433,12 +433,6 @@ defmodule Malachi.BrokerServer do
   def read_consume(server, range_id, cursor, max_records),
     do: GenServer.call(server, {:read_consume, range_id, cursor, max_records})
 
-  @doc "Streams one bounded page of a range's cross-epoch history (see `Malachi.Broker.stream_history/5`)."
-  @spec stream_history(GenServer.server(), Malachi.Metadata.range_id(), Broker.history_cursor(), pos_integer()) ::
-          {:ok, [Malachi.Log.Record.t()], Broker.history_cursor()} | {:error, term()}
-  def stream_history(server, range_id, cursor \\ :start, max_records \\ 1000),
-    do: GenServer.call(server, {:stream_history, range_id, cursor, max_records})
-
   @doc """
   Whether this broker has read every metadata vnode at least once since boot. Until it has, a topic
   whose vnode is still silent is represented by an empty placeholder in the local cache, and every read
@@ -490,6 +484,10 @@ defmodule Malachi.BrokerServer do
   @doc "The current control-plane metadata (e.g. for a healing coordinator to inspect)."
   @spec metadata(GenServer.server()) :: Malachi.Metadata.t()
   def metadata(server), do: GenServer.call(server, :metadata)
+
+  @doc "The segments of `ids` the control plane knows (`Malachi.Broker.segments_named/2`), copying no other."
+  @spec segments_named(GenServer.server(), [Malachi.Metadata.segment_id()]) :: [Malachi.Metadata.segment_meta()]
+  def segments_named(server, ids), do: GenServer.call(server, {:segments_named, ids})
 
   @doc """
   What changed in the metadata since the version `since`, which an earlier call answered: the version of now, and the
@@ -989,11 +987,6 @@ defmodule Malachi.BrokerServer do
     {:reply, Broker.read_consume(state.broker, range_id, cursor, max_records, &read_replica/4), state}
   end
 
-  def handle_call({:stream_history, range_id, cursor, max_records}, _from, state) do
-    reply = Broker.stream_history(state.broker, range_id, cursor, max_records, &read_replica/4)
-    {:reply, reply, state}
-  end
-
   def handle_call(:sync, _from, state) do
     {:reply, :ok, state}
   end
@@ -1035,6 +1028,10 @@ defmodule Malachi.BrokerServer do
 
   def handle_call(:metadata, _from, state) do
     {:reply, Broker.metadata(state.broker), state}
+  end
+
+  def handle_call({:segments_named, ids}, _from, state) do
+    {:reply, Broker.segments_named(state.broker, ids), state}
   end
 
   def handle_call({:metadata_changes, since}, _from, state) do

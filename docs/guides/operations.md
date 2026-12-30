@@ -410,6 +410,13 @@ active segment after a crash. Those bytes were never acknowledged, so recovering
 routine, and counting it would make an ordinary restart look like corruption at rest. It is still
 logged. Rot in an active segment, and anything at all in a sealed one, is counted.
 
+The scrub also seals on disk the copies nobody sealed. A segment is sealed on its primary, and the followers' copies
+stay open until something closes them, so consumers connected to those nodes cannot read them from the files. Every
+minute a light pass, which reads no segment, seals the copies the node still has open, two a second at most; the
+others are sealed as the scrub verifies them, one per pass at most. With `MALACHI_SCRUB_ENABLED=false` neither
+happens, and those consumers go on being served by the replication servers
+(`malachi_consume_sealed_reads_total{path="server"}`).
+
 A single-node deployment scrubs too, and there the distinction matters more: with no replica there
 is nothing to repair from, so every finding lands in the unrepairable path with a loud log. That is
 still the difference between knowing and not knowing that data at rest went bad, and because
@@ -745,6 +752,25 @@ Messages with a [TTL](per-topic-retention.md#message-ttl):
   was the reader's. A steady rate means consumers spend reads on expired data: they run behind the TTL, or
   start over a history that is mostly expired.
 
+How consumers are served:
+
+- **`malachi_consume_pages_total{mode,reason}`**: pages with records. `stored` ones carry batches as they are on
+  disk, which costs the node no work per record. `inflated` ones were opened and built record by record, and
+  `reason` says why: `record_format` (the segment was written with the batch format off), `ttl` (some record of it
+  expires, or the copy cannot tell), `foreign_keys` (history of the range before a split), `boundary` (a purge or the
+  end of what is durable falls inside a batch), `lost`, `codec` (the client does not accept the batch's), `budget` (a
+  batch larger than the client's `max_bytes`), `rewrite` or `unknown` (the copy's server is of an older release, or
+  the batch did not read).
+- **`malachi_consume_sealed_reads_total{path}`**: `local` is a read of this node's own copy, made by the
+  consumer's connection from the files; `server` is one a replication server answered, on this node or another,
+  in the process that also takes the writes. A share of `server` that stays high means the node serving the
+  consumers often holds no copy of what they read, or holds copies not sealed on its own disk yet.
+
+Each consume stream keeps at most one sealed segment open, for up to 30 seconds, so a segment that retention removed
+can hold its disk space, and still be read by a consumer already inside it, for that long. A purge does not wait for
+that: the node that ran it serves nothing below the new start from then on, and every other node from its next metadata
+refresh, one second by default ([Purging a topic](purging-a-topic.md)).
+
 The consumer groups a policy lists ([Per-topic retention](per-topic-retention.md#waiting-for-consumer-groups)),
 from the latest completed sweep of the same node:
 
@@ -791,7 +817,10 @@ The readers:
   moved past data no longer served. `cause="expired"` is data retention expired or an operator deleted;
   `cause="purged"` is a stretch below the range's logical start, which an operator's purge removed from
   every reader on purpose (see [Purging a topic](purging-a-topic.md)); `cause="lost"` is a stretch a
-  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets));
+  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets)), or
+  the rest of a segment of a parent range, read by a range a split or a merge made of it, from a record on that no copy
+  that answered could read. A replica on a node that is down or disconnected is not asked, so its copy may hold those
+  records whole: the reader is moved past them all the same, and does not come back when the node does;
   `cause="ttl"` is messages the sweep removed after their TTL, which no reader would have been given. Each range
   remembers its latest such stretch: an older one can be reported as `expired`, never the other way around.
   Each distinct skip is counted once, however often a group re-reads it before committing. `reader` says which kind of reader
@@ -1159,6 +1188,13 @@ before rolling a release back.
 Every node with peers needs `MALACHI_ADVERTISED_HOST` set before it starts: without it the node exits 78,
 so set it on every node before rolling any of them.
 
+**Consumers of 0.30.0 are not consumers of the releases before it.** `open_consume` and `fetch_range` changed their page
+and their keys (39 and 40; 29 and 31 are retired). A client of an older release is answered `unknown_api_key` by a node of
+0.30.0, and a client of 0.30.0 by an older node, so while an upgrade rolls each consumer reads only from the nodes of its
+own release. Producers and groups are not affected, and no position changes meaning: update the consumers with the
+cluster, and they go on from their checkpoints. Plan for consumption to pause, and size
+[retention](#retention) so that what waits is not deleted meanwhile.
+
 ### The on-disk format
 
 The root of the log data directory (`MALACHI_LOG_DATA_DIR`) holds a small text file, `malachi.format`:
@@ -1414,6 +1450,9 @@ record segments itself, and tries again on its next pass. That covers only the s
 adopted the flag can place a batch segment on it, and it refuses to write one until its marker rises. Where it is a
 follower, the segment has one acknowledging replica fewer. Where it is the primary, the produce fails, and so does every
 later one to that segment until the heal pass seals it. Fix the volume when the log line appears.
+
+Only batch segments can be sent to consumers as they are stored
+([serving consumers](../ARCHITECTURE.md#serving-consumers)); a record segment is decoded and encoded again for each one.
 
 **To stop writing batches**, `mix malachi.flag pause batch_format`. New segments are record segments again within about
 30 seconds; the batch segments stay, and are read as before. The floor stays too. `enable`, with the same acceptance,

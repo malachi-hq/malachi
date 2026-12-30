@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * A fetching client, as the Elixir load generator's Malachi.Loadtest.Fetcher is: one `fetch_range` (key 31)
+ * A fetching client, as the Elixir load generator's Malachi.Loadtest.Fetcher is: one `fetch_range` (key 40)
  * at a time, a closed loop, over every active range of a topic in turn, each request to the broker the
  * routes say serves the range. Where a range's next fetch starts moves past each page it reads. What a page
  * that brings nothing new does is the `atTail` option: 'restart' (the default, the load generator's) sends
@@ -90,7 +90,7 @@ class Fetcher {
       const answer = this._kept(await this._next(topic, now ?? monoMs()));
       if (answer.kind !== 'fetched') return answer;
       const { key, lane, page, latencyUs } = answer;
-      const count = Math.max(0, wire.batchHeader(page.batch).count - page.skip);
+      const count = wire.pageCount(page);
       this._advance(key, lane, page, count > 0);
       return { kind: 'ok', count, latencyUs };
     });
@@ -105,8 +105,7 @@ class Fetcher {
       if (answer.kind !== 'fetched') return answer;
       const { key, lane, shape, page } = answer;
       // the broker sends at least one whole batch per page, so a page can pass MAX_BYTES
-      const entries = wire.decodeBatch(page.batch, { maxInflatedBytes: wire.MAX_FRAME_BYTES, layout: 'positioned' });
-      const records = entries.slice(page.skip).map((e) => e.record);
+      const records = wire.pageEntries(page, { maxInflatedBytes: wire.MAX_FRAME_BYTES }).map((e) => e.record);
       const values = records.map((r) => r.value);
       const [, range] = readLanes.splitKey(key);
       const fetched = { range, active: shape.active, block: lane.block, size: shape.size, from: lane.start, to: page.next, backlog: page.backlog, values, records };

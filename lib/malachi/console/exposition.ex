@@ -19,6 +19,7 @@ defmodule Malachi.Console.Exposition do
   alias Malachi.Console.Samples
   alias Malachi.Metadata
   alias Malachi.Metrics
+  alias Malachi.Metrics.ConsumeCounters
   alias Malachi.Metrics.Prometheus
   alias Malachi.RateLimiter
 
@@ -84,7 +85,8 @@ defmodule Malachi.Console.Exposition do
       Metrics.retention_snapshot(),
       Reads.machine_versions(),
       Metrics.group_lag_snapshot(),
-      Metrics.blocked_ranges()
+      Metrics.blocked_ranges(),
+      ConsumeCounters.snapshot()
     )
     |> IO.iodata_to_binary()
   end
