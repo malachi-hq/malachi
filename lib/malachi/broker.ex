@@ -1910,14 +1910,16 @@ defmodule Malachi.Broker do
   end
 
   @typedoc """
-  One command in the journal. A create and a delete of a topic carry which topic it was, by its root range: the
-  name alone may stand for another topic in the read they are replayed over.
+  One command in the journal. A create and a delete of a topic carry which topic it was, by its root range, and the
+  opening of a group the epoch the log gave it: the name alone may stand for another topic in the read they are
+  replayed over.
   """
   @type journal_entry ::
           Metadata.command()
           | {:created, Metadata.command(), Metadata.range_id()}
           | {:retired, Metadata.topic_name(), root_seq :: non_neg_integer()}
           | {:learned, Metadata.topic_name(), [Metadata.segment_meta()]}
+          | {:opened, Metadata.group(), Metadata.topic_name(), epoch :: pos_integer()}
 
   @doc """
   Turns the command journal on, so `take_journal/1` can report what this broker applied locally.
@@ -1977,6 +1979,7 @@ defmodule Malachi.Broker do
   defp entry_topic({:created, command, _root_id}), do: Metadata.command_target_topic(command)
   defp entry_topic({:retired, topic, _root_seq}), do: topic
   defp entry_topic({:learned, topic, _segments}), do: topic
+  defp entry_topic({:opened, _group, topic, _epoch}), do: topic
   defp entry_topic(command), do: Metadata.command_target_topic(command)
 
   # `commit_offset` merges per range in the machine, last write winning, which is correct for the Raft log,
@@ -2002,11 +2005,14 @@ defmodule Malachi.Broker do
   # A read that knows the group is left as it is: opening it again would hand the cache an epoch the log never gave
   # anyone, and the epoch is only read from the log's own reply. One taken before the group's first opening does not
   # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. Opened there
-  # once, its epoch is at most the one the log gave. A topic the read does not hold is gone, and its groups with it.
-  defp replay_apply(metadata, {:open_group, group, topic} = command) do
-    if is_map_key(metadata.topics, topic) and not Metadata.group_known?(metadata, group, topic),
-      do: Metadata.apply(metadata, command, System.system_time(:millisecond)),
-      else: {metadata, :ok}
+  # once, its epoch is at most the one the log gave. A topic the read does not hold is gone, and its groups with it. So
+  # is the topic the group was opened of when another has its name: a delete leaves the floor above every epoch of the
+  # topic's groups, and an opening is always above the floor it found.
+  defp replay_apply(metadata, {:opened, group, topic, epoch}) do
+    if is_map_key(metadata.topics, topic) and metadata.group_epoch_floor < epoch and
+         not Metadata.group_known?(metadata, group, topic),
+       do: Metadata.apply(metadata, {:open_group, group, topic}, System.system_time(:millisecond)),
+       else: {metadata, :ok}
   end
 
   defp replay_apply(metadata, {:created, command, root_id}),
@@ -3076,6 +3082,9 @@ defmodule Malachi.Broker do
 
   defp journal_put(journal, {:create_topic, _name, _bits} = command, {:ok, root_id}, _applied, _previous),
     do: [{:created, command, root_id} | journal]
+
+  defp journal_put(journal, {:open_group, group, topic}, {:ok, epoch}, _applied, _previous),
+    do: [{:opened, group, topic, epoch} | journal]
 
   # What a refused registration put in the cache is what the log has, not the segment asked for.
   defp journal_put(journal, command, {:error, {:range_ahead, _reason, segments}}, _applied, _previous),

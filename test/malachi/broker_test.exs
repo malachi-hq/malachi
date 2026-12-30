@@ -3734,6 +3734,13 @@ defmodule Malachi.BrokerTest do
       {gone, :ok} = delete_topic(broker, "events")
 
       refute reseed(broker, gone.dsrsm).dsrsm |> DSRSM.merged_metadata() |> Metadata.group_known?("billing", "events")
+
+      # and created again there: the group was of the one before
+      {another, {:ok, _root}} = Broker.create_topic(gone, "events", 4)
+
+      refute reseed(broker, another.dsrsm).dsrsm
+             |> DSRSM.merged_metadata()
+             |> Metadata.group_known?("billing", "events")
     end
 
     test "a command the control plane refused or never answered is not journaled" do
