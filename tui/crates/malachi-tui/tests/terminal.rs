@@ -28,6 +28,8 @@ const ESC: &str = "\x1b";
 /// A terminal with 256 colours on a dark background.
 const ANSWERS: &str = "\x1b]11;rgb:1010/1010/1010\x1b\\\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\\x1b[?62;4c";
 
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// What the terminal has on its screen, and everything it was ever sent.
 struct Shown {
     screen: vt100::Parser,
@@ -59,6 +61,9 @@ impl Tty {
     fn at(home: PathBuf, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
         let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).unwrap();
+        // To build a command and to start it both ask getpwuid for the shell, which answers in memory that every thread
+        // shares: two tests at once would take the whole process down.
+        let one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         let mut command = CommandBuilder::new(PROGRAM);
         command.args(arguments);
         command.env_clear();
@@ -72,6 +77,7 @@ impl Tty {
             command.env(name, value);
         }
         let child = pair.slave.spawn_command(command).unwrap();
+        drop(one_at_a_time);
         drop(pair.slave);
         let shown = Arc::new(Mutex::new(Shown { screen: vt100::Parser::new(24, 80, 0), raw: Vec::new() }));
         let (mut from, keys) = (pair.master.try_clone_reader().unwrap(), pair.master.take_writer().unwrap());
