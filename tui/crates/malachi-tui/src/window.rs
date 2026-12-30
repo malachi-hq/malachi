@@ -10,6 +10,7 @@ use malachi_client::text::{SafeText, Text};
 use malachi_tui_core::{Command, Hits, Key, State, Target, Theme};
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
@@ -72,6 +73,8 @@ fn section(place: &Place) -> Option<Section> {
 fn header(console: &Console, painter: &mut Painter<'_>, area: Rect) {
     let live = &console.live;
     let (state, key) = match live.status {
+        Status::Live if live.serving.is_none() => (State::Unknown, "live.connecting"),
+        Status::Live if live.down().is_some() => (State::Damaged, "live.down"),
         Status::Connecting => (State::Unknown, "live.connecting"),
         Status::Live => (State::Active, "live.live"),
         Status::Reconnecting => (State::Behind, "live.reconnecting"),
@@ -87,7 +90,11 @@ fn header(console: &Console, painter: &mut Painter<'_>, area: Rect) {
     let user = cut(&user, 30, painter.marks);
     let width = columns(word.width() + user.width() + 5);
     let x = area.right().saturating_sub(width);
-    painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(state));
+    // the word stays still, and so does every shape but the one that says the node serves
+    let dim = state == State::Active && console.beats % 2 == 1;
+    let shape = painter.theme.state(state);
+    let shape = if dim { shape.add_modifier(Modifier::DIM) } else { shape };
+    painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), shape);
     painter.put(x + 2, area.y, word.width(), &word, painter.theme.base());
     painter.put(x + 4 + columns(word.width()), area.y, user.width(), &user, painter.theme.base());
     painter.hits.add(Rect { x, width: columns(word.width()) + 2, ..area }, Target::Command(Command::Pause));
@@ -349,6 +356,12 @@ fn status(console: &Console, painter: &mut Painter<'_>, area: Rect) {
     if let Some((state, text, _)) = console.said.as_ref().filter(|_| !filtering) {
         painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(*state));
         painter.put(x + 2, area.y, room.saturating_sub(2), text, painter.theme.base());
+        return;
+    }
+    if let Some((serving, check)) = console.live.down().filter(|_| !filtering) {
+        let key = if serving.reads { "live.down_writes" } else { "live.down_both" };
+        let reason = console.t(&format!("live.check.{}", check.word()));
+        painter.put(x, area.y, room, &console.catalog.fill(key, &[("reason", &reason)]), painter.theme.base());
         return;
     }
     let asked = || console.page.asks.iter().map(|ask| &ask.question);

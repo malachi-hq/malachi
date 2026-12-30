@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use crate::api::{OpenStream, OpenStreamEvent, StreamGap, SystemSeries, Topic};
+use crate::api::{OpenStream, OpenStreamEvent, Serving, ServingFailing, StreamGap, SystemSeries, Topic};
 use crate::failure::Failure;
 use crate::http::{Came, Session};
 use crate::text::Text;
@@ -42,6 +42,8 @@ pub struct Live {
     pub loaded: bool,
     /// False while the node cannot read its own overview: what is here is the last it could.
     pub available: bool,
+    /// Whether the node takes reads and writes, once it has told.
+    pub serving: Option<Serving>,
     /// The last stretch of events missed, until the next clean connection.
     pub gap: Option<StreamGap>,
     /// When something last arrived.
@@ -56,6 +58,7 @@ impl Default for Live {
             topics: BTreeMap::new(),
             loaded: false,
             available: true,
+            serving: None,
             gap: None,
             updated_at: None,
         }
@@ -85,6 +88,7 @@ impl Live {
                 // a node that cannot read its overview and names no topic has not said there are none
                 self.loaded = snapshot.available || !snapshot.topics.is_empty();
                 self.available = snapshot.available;
+                self.serving = snapshot.serving;
                 self.system = snapshot.system;
                 self.topics = named(snapshot.topics).collect();
                 self.updated_at = Some(now);
@@ -96,11 +100,30 @@ impl Live {
                 }
                 self.topics.extend(named(overview.topics.changed));
                 (self.available, self.loaded) = (true, true);
+                self.told(overview.serving);
                 self.updated_at = Some(now);
             }
             Change::Event(OpenStreamEvent::Gap(gap)) => self.gap = Some(gap),
-            Change::Event(OpenStreamEvent::Error(_)) => self.available = false,
+            Change::Event(OpenStreamEvent::Error(error)) => {
+                self.available = false;
+                self.told(error.serving);
+            }
         }
+    }
+
+    // It is told again only when it changed.
+    fn told(&mut self, serving: Option<Serving>) {
+        if serving.is_some() {
+            self.serving = serving;
+        }
+    }
+
+    /// Why the node is down, the check that explains the most first. `None` while it takes reads and writes, and while
+    /// nobody knows: without an open stream, and until the node has told.
+    #[must_use]
+    pub fn down(&self) -> Option<(&Serving, &ServingFailing)> {
+        let serving = self.serving.as_ref().filter(|_| self.status == Status::Live)?;
+        serving.failing.first().map(|check| (serving, check))
     }
 }
 

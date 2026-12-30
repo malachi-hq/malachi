@@ -406,6 +406,39 @@ fn a_node_that_could_not_read_its_topics_has_not_said_there_are_none() {
     assert!(!live.available);
 }
 
+#[test]
+fn a_node_is_down_only_while_its_stream_is_open_and_it_says_so() {
+    let event = |name: &str, data: Value| {
+        use malachi_client::wire::Event as _;
+        live::Change::Event(api::OpenStreamEvent::parse(name, &data.to_string()).unwrap().unwrap())
+    };
+    let with = |mut data: Value, failing: &[&str]| {
+        data["serving"] = fake_node::serving(failing);
+        data
+    };
+    let nothing = || overview(&json!([]), &json!([]));
+    let error = || json!({ "type": "errors.http.unavailable" });
+    let now = std::time::Instant::now();
+    let mut live = Live::default();
+    live.apply(live::Change::Status(Status::Live), now);
+    live.apply(event("snapshot", json!({ "system": {}, "topics": [], "available": true, "serving": null })), now);
+    assert!(live.serving.is_none() && live.down().is_none());
+    for (change, down) in [
+        (event("overview", with(nothing(), &[])), None),
+        (event("error", error()), None),
+        (event("error", with(error(), &["broker", "control_plane"])), Some("broker")),
+        // what it does not say again still stands
+        (event("error", error()), Some("broker")),
+        (event("overview", nothing()), Some("broker")),
+        (event("overview", with(nothing(), &["active_segments"])), Some("active_segments")),
+    ] {
+        live.apply(change, now);
+        assert_eq!(live.down().map(|(_, check)| check.word()), down);
+    }
+    live.apply(live::Change::Status(Status::Reconnecting), now);
+    assert!(live.down().is_none());
+}
+
 fn data(cursors: &[&str]) -> Value {
     let record = |cursor: &&str| json!({ "range": 0, "cursor": cursor, "timestamp": null, "timestamp_ms": u64::MAX, "key": null, "headers": [], "size": 1, "value": null, "too_large": false });
     json!({ "records": cursors.iter().map(record).collect::<Vec<_>>() })

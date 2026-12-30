@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  1 Overview                                ✗ down  ana (admin)
+ Nodes alive 2/3 ✗ a node is not alive   Topics 3   Active ranges 5/6
+ Sealed bytes 11 GB   Produced 31,560 records/s   Consumed 21,080 records/s
+┌ Throughput ────────────────────────────────────────────────────── last 5 min ┐
+│ Produced ▆▆▇▇▇▇▇███ ▆▇▇▇▇    ▅▆▇▇▇▇▇███ ▆▆▇▇▇▇▇██ ▆▆▇▇▇▇▇█  31,560 records/s │
+│ Consumed ▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅  21,080 records/s │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Sealed bytes by topic ──────────────┐ ┌ Signals ─────────────────────────────┐
+│ ▸ orders    ██████████████  9.66 GB │ │ ◌ malachi@node-3 did not answer, so  │
+│   payments  ██              1.29 GB │ │   what it holds is missing here.     │
+│   audit     █               73.4 MB │ │   ✗ error  A range does not acce…  1 │
+│                                     │ │   ✗ error  A segment was fenced …  2 │
+│                                     │ │                                      │
+│                                     │ │ Not measured: 2. Nobody could say    │
+│                                     │ │ whether these are well.              │
+└─────────────────────────────────────┘ └──────────────────────────────────────┘
+┌ Nodes now ───────────────────────────────────────────────────────────────────┐
+│   Node            Run queue   Memory  flush p50  flush p99  flush p999       │
+│   malachi@node-1          2  1.09 GB    4.21 ms    4.21 ms     4.21 ms       │
+│   malachi@node-2          2  1.09 GB    4.21 ms    4.21 ms     4.21 ms       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+ 1-0 section  enter open  tab panel  p pause  : command  ? help  q quit
+ Down, writes: this node cannot reach a quorum of the control plane.

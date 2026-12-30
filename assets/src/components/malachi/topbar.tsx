@@ -17,7 +17,7 @@ import { Fragment } from "react";
 import { Link, useNavigate } from "react-router";
 import { logout } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
-import { type LiveStatus, live, setLivePaused } from "../../lib/live";
+import { live, setLivePaused, standing } from "../../lib/live";
 import { useMe } from "../../lib/me";
 import { setPreference, usePreferences } from "../../lib/preferences";
 import { useStore } from "../../lib/store";
@@ -41,9 +41,10 @@ import { Segmented } from "./segmented";
 import { type State, StateShape } from "./state";
 import { notify } from "./toaster";
 
-const liveStates: Record<LiveStatus, State> = {
+const liveStates: Record<ReturnType<typeof standing>, State> = {
   connecting: "unknown",
   live: "active",
+  down: "damaged",
   reconnecting: "behind",
   paused: "sealed",
   disconnected: "damaged",
@@ -150,17 +151,23 @@ function Breadcrumb() {
 
 function LiveControl() {
   const { t, tServer } = useI18n();
-  const { status, available } = useStore(live);
-  const paused = status === "paused";
+  const state = useStore(live);
+  const now = standing(state);
+  const paused = now === "paused";
+  const [failing] = state.serving?.failing ?? [];
+  const reason =
+    now === "down"
+      ? t(state.serving?.reads ? "live.down_writes" : "live.down_both", { reason: tServer(`live.check.${failing}`) })
+      : undefined;
   return (
     <div className="flex items-center gap-1">
       <span
         role="status"
         className="inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium"
-        title={available ? undefined : t("live.unavailable")}
+        title={reason}
       >
-        <StateShape state={available ? liveStates[status] : "behind"} />
-        {tServer(`live.${status}`)}
+        <StateShape state={liveStates[now]} className={now === "live" ? "live-pulse" : undefined} />
+        {t(`live.${now}`)}
       </span>
       <Button
         variant="ghost"

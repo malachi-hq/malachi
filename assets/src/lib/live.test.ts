@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Topic } from "../generated/api";
 import { streamOf, streams } from "../test/api";
-import { applyEvent, followLive, live, setLivePaused } from "./live";
+import { applyEvent, followLive, type Live, live, setLivePaused, standing } from "./live";
 
 const topic = (name: string, bytes = 0) => ({ name, bytes }) as Topic;
-const snapshot = { system: { run_queue: 1 }, topics: [topic("b"), topic("a")], available: true };
+const snapshot = { system: { run_queue: 1 }, topics: [topic("b"), topic("a")], available: true, serving: null };
 const names = () => live.get().topics.map(({ name }) => name);
 
 let stop: () => void = () => {};
@@ -46,6 +46,28 @@ test("a snapshot, then what changed", () => {
   expect(next.system).toEqual({ run_queue: 1, process_count: 9 });
   expect(applyEvent(next, { event: "error", id: "e.3", data: {} }, 3).available).toBe(false);
   expect(applyEvent(next, { event: "of the future", id: "e.4", data: {} }, 4)).toBe(next);
+});
+
+test("live is an open stream of a node that takes reads and writes, and down one that does not take both", () => {
+  const serving = (...failing: string[]) => ({ reads: true, writes: failing.length === 0, failing });
+  const nothing = { system: {}, topics: { changed: [], removed: [] } };
+  let state: Live = { ...live.get(), status: "live" };
+  const told = (event: string, data: unknown) => {
+    state = applyEvent(state, { event, id: "e.1", data }, 1);
+    return standing(state);
+  };
+  expect(told("snapshot", snapshot)).toBe("connecting");
+  expect(told("snapshot", { ...snapshot, serving: undefined })).toBe("connecting");
+  expect(told("overview", { ...nothing, serving: serving() })).toBe("live");
+  expect(told("error", {})).toBe("live");
+  expect(told("error", { serving: serving("broker") })).toBe("down");
+  // what it does not say again still stands
+  expect(told("overview", nothing)).toBe("down");
+  expect(told("snapshot", { ...snapshot, serving: serving() })).toBe("live");
+  for (const status of ["connecting", "reconnecting", "paused", "disconnected"] as const) {
+    expect(standing({ ...state, status })).toBe(status);
+    expect(standing({ ...state, status, serving: serving("broker") as Live["serving"] })).toBe(status);
+  }
 });
 
 test("a node that could not read its topics has not said there are none", () => {

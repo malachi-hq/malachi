@@ -278,5 +278,11 @@ pub fn matches(template: &str, path: &str) -> bool {
 /// The live view's first event: the topics of the listing's example.
 pub fn snapshot() -> Value {
     let topics = examples().into_iter().find(|(path, _)| path == "/api/v1/topics").unwrap().1["topics"].clone();
-    json!({ "system": { "run_queue": 0, "process_count": 812 }, "topics": topics, "available": true })
+    json!({ "system": { "run_queue": 0, "process_count": 812 }, "topics": topics, "available": true, "serving": serving(&[]) })
+}
+
+/// What the node says of itself when the checks `failing` fail. The first two stop reads too.
+pub fn serving(failing: &[&str]) -> Value {
+    let reads = !failing.iter().any(|check| ["broker", "metadata_read"].contains(check));
+    json!({ "reads": reads, "writes": failing.is_empty(), "failing": failing })
 }

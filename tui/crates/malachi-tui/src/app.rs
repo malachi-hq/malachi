@@ -187,6 +187,8 @@ pub(crate) struct Console {
     /// What the list over the screen offers, as it was drawn.
     pub offered: Vec<Does>,
     pub said: Option<(State, SafeText, Instant)>,
+    /// How many seconds were drawn, for what is strong and dim in turn.
+    pub beats: u32,
     paused: bool,
     pub over: Option<End>,
     clock: Rc<dyn Fn() -> Instant>,
@@ -218,6 +220,7 @@ impl Console {
             hits: Hits::default(),
             offered: Vec::new(),
             said: None,
+            beats: 0,
             paused: false,
             over: None,
             me,
@@ -1021,6 +1024,7 @@ impl App for Console {
             // nothing is where it was, so a click before the next frame is on nothing
             Event::Resized => self.hits.clear(),
             Event::Tick => {
+                self.beats = self.beats.wrapping_add(1);
                 let now = self.now();
                 self.said = self.said.take().filter(|(.., at)| now.saturating_duration_since(*at) < SAID_FOR);
                 // the page stays the one on the screen until the next frame, which is not drawn at once

@@ -523,7 +523,7 @@ fn with(node: &FakeNode, path: &str, change: impl FnOnce(&mut Value)) {
 
 /// The live view of a cluster without a topic.
 fn no_topics() -> Value {
-    json!({ "system": { "run_queue": 0, "process_count": 1 }, "topics": [], "available": true })
+    json!({ "system": { "run_queue": 0, "process_count": 1 }, "topics": [], "available": true, "serving": null })
 }
 
 /// The words of the catalogue as they show in a narrow panel: as much of them as is sure to be on one line.
@@ -718,6 +718,80 @@ fn a_filter_is_cleared_by_going_back() {
     stage.keys("/pay");
     stage.press([Key::Esc]);
     assert!(stage.text().contains("audit"));
+}
+
+/// The live view of a node that fails the checks `failing`.
+fn failing(failing: &[&str]) -> Value {
+    let mut snapshot = crate::stage::fake_node::snapshot();
+    snapshot["serving"] = crate::stage::fake_node::serving(failing);
+    snapshot
+}
+
+#[test]
+fn an_open_stream_is_live_only_while_the_node_takes_reads_and_writes() {
+    let mut stage = console(NARROW);
+    let header = |stage: &mut Stage| stage.text().lines().next().unwrap().to_owned();
+    let mut unknown = crate::stage::fake_node::snapshot();
+    unknown["serving"] = Value::Null;
+    stage.told(unknown);
+    assert!(header(&mut stage).contains("◌ connecting"), "{}", header(&mut stage));
+
+    stage.told(failing(&["control_plane", "replica_floor"]));
+    assert!(header(&mut stage).contains("✗ down"), "{}", header(&mut stage));
+    shows!("down", stage);
+    for check in ["broker", "metadata_read", "control_plane", "replica_floor", "active_segments"] {
+        stage.told(failing(&[check]));
+        let reads =
+            if ["broker", "metadata_read"].contains(&check) { "Down, reads and writes: " } else { "Down, writes: " };
+        let why = format!("{reads}{}", Catalog::of(Locale::EnUs).text(&format!("live.check.{check}")));
+        assert!(stage.text().contains(&why), "{why}\n{}", stage.text());
+        for locale in [Locale::EnUs, Locale::PtBr] {
+            let whole =
+                Catalog::of(locale).text(if reads.contains("reads") { "live.down_both" } else { "live.down_writes" });
+            let whole = whole.replace("%{reason}", Catalog::of(locale).text(&format!("live.check.{check}")));
+            assert!(whole.chars().count() <= 78, "does not fit in a narrow terminal: {whole}");
+        }
+    }
+    // a filter being typed keeps its line
+    stage.keys("2/pay");
+    assert!(!stage.text().contains("Down, "), "{}", stage.text());
+    stage.press([Key::Esc]);
+
+    stage.live();
+    assert!(header(&mut stage).contains("● live"), "{}", header(&mut stage));
+    assert!(!stage.text().contains("Down, "), "{}", stage.text());
+}
+
+#[test]
+fn only_the_shape_of_a_node_that_serves_moves_and_on_the_second() {
+    use malachi_client::live::{Change, Status};
+    use ratatui::style::Modifier;
+
+    // what is dim in the header, second by second
+    let beats = |stage: &mut Stage| -> Vec<String> {
+        let mut dim = || {
+            stage.wait(1);
+            let buffer = stage.terminal.backend().buffer();
+            let cells = (0..buffer.area.width).map(|x| &buffer[(x, 0)]);
+            cells.filter(|cell| cell.modifier.contains(Modifier::DIM)).map(|cell| cell.symbol().to_owned()).collect()
+        };
+        vec![dim(), dim(), dim()]
+    };
+    let mut stage = console(NARROW);
+    stage.live();
+    let mut seen = beats(&mut stage);
+    assert_eq!(seen[0], seen[2]);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen, ["", "●"]);
+
+    stage.told(failing(&["broker"]));
+    assert_eq!(beats(&mut stage), ["", "", ""]);
+    for status in [Status::Paused, Status::Reconnecting, Status::Connecting, Status::Disconnected] {
+        stage.live();
+        stage.hear(Message::Live(Change::Status(status)));
+        assert_eq!(beats(&mut stage), ["", "", ""], "{status:?}");
+    }
 }
 
 #[test]
