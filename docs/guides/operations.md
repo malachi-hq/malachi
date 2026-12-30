@@ -754,9 +754,10 @@ How consumers are served:
   in the process that also takes the writes. A share of `server` that stays high means the node serving the
   consumers often holds no copy of what they read, or holds copies not sealed on its own disk yet.
 
-A connection keeps at most one sealed segment open, for up to 30 seconds, so a segment that retention removed
-can hold its disk space, and still be read by a consumer already inside it, for that long. A purge takes effect
-at once.
+Each consume stream keeps at most one sealed segment open, for up to 30 seconds, so a segment that retention removed
+can hold its disk space, and still be read by a consumer already inside it, for that long. A purge does not wait for
+that: the node that ran it serves nothing below the new start from then on, and every other node from its next metadata
+refresh, one second by default ([Purging a topic](purging-a-topic.md)).
 
 The consumer groups a policy lists ([Per-topic retention](per-topic-retention.md#waiting-for-consumer-groups)),
 from the latest completed sweep of the same node:
@@ -804,7 +805,9 @@ The readers:
   moved past data no longer served. `cause="expired"` is data retention expired or an operator deleted;
   `cause="purged"` is a stretch below the range's logical start, which an operator's purge removed from
   every reader on purpose (see [Purging a topic](purging-a-topic.md)); `cause="lost"` is a stretch a
-  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets));
+  single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets)), or
+  the rest of a parent range, read by a range a split or a merge made of it, from a record on that no copy that
+  answered could read;
   `cause="ttl"` is messages the sweep removed after their TTL, which no reader would have been given. Each range
   remembers its latest such stretch: an older one can be reported as `expired`, never the other way around.
   Each distinct skip is counted once, however often a group re-reads it before committing. `reader` says which kind of reader

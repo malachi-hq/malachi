@@ -16,7 +16,8 @@ defmodule Malachi.Log.SealedReader do
   The manifest says how long the data file was; the descriptor that was opened must be that long, and nothing past it
   is read. The index is only a hint, searched on disk without being loaded, and the frame it leads to must start at
   exactly the offset the entry names, since a batch frame's base offset is outside its checksum. Every frame after it
-  must follow the one before, and every checksum is verified. A read that does not hold up is an error, never an end of
+  must follow the one before. Checksums are the caller's to verify, as it opens each frame (`Malachi.Broker.StoredRead`):
+  this module does not look inside them. A read that does not hold up is an error, never an end of
   the data and never a second search: the caller asks the server.
 
   A reader keeps one file open at a time, two descriptors with its index. They belong to the process that opened them,
