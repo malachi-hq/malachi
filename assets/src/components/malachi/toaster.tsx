@@ -47,7 +47,7 @@ export function Toaster() {
   return (
     <Toast.Provider toastManager={manager}>
       <Toast.Portal>
-        <Toast.Viewport className="fixed right-4 bottom-4 z-50 grid w-80 gap-2">
+        <Toast.Viewport className="fixed right-4 bottom-4 z-60 grid w-80 gap-2">
           <Notices />
         </Toast.Viewport>
       </Toast.Portal>

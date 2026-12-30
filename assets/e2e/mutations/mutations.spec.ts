@@ -6,8 +6,16 @@ import { expect, password, session, signIn, test } from "../fixtures";
 // asks, applied or refused, and found again in Access > Audit. They change the seeded data, so they run after every
 // screen was looked at.
 
-const refusals = [/status of 409/, /status of 401/];
-test.use({ storageState: session("admin"), allowed: refusals });
+// One pattern: Playwright reads a two element array given to an option as [value, options].
+test.use({
+  storageState: session("admin"),
+  allowed: [/^console: Failed to load resource: the server responded with a status of (401|409)/],
+});
+
+// A notice's title, in the notifications region: Base UI also repeats it for screen readers in an alert, and hides
+// the region's own toasts from the accessibility tree while it announces one, so the text is matched, not the role.
+const notice = (page: Page, title: string) =>
+  page.getByRole("region", { name: "Notifications" }).getByText(title, { exact: true });
 
 async function look(page: Page, dialog: Locator, name: string, theme = "light") {
   await page.screenshot({ path: `test-results/screens/${theme}-${name}.png` });
@@ -92,18 +100,23 @@ test("a topic is deleted only on its exact name, and its entry is found from the
   await expect(apply).toBeDisabled();
   await dialog.getByLabel("Type e2e-doomed to confirm").fill("e2e-doomed");
   await apply.click();
-  await expect(page.getByText("Delete the topic e2e-doomed: applied")).toBeVisible();
+  await expect(notice(page, "Delete the topic e2e-doomed: applied")).toBeVisible();
   const auditId = await noticeAuditId(page);
   await page.getByRole("button", { name: "Open in Audit" }).click();
 
   const sheet = page.getByRole("dialog", { name: auditId });
-  await expect(sheet.getByText("topics.delete")).toBeVisible();
+  await expect(sheet.getByRole("region", { name: "Request" }).getByText("topics.delete")).toBeVisible();
   // Outcomes are written after the answer; the sheet reads them again every 15 seconds while it is open.
   await expect
     .poll(async () => sheet.getByText("Recorded by the change").count(), { timeout: 20_000 })
     .toBeGreaterThan(0);
-  const topics = await page.request.get("/api/v1/topics?page_size=1000");
-  expect((await topics.json()).topics.map(({ name }: { name: string }) => name)).not.toContain("e2e-doomed");
+  // The topic list is a view that catches up within the second the preview stated.
+  await expect
+    .poll(async () => {
+      const topics = await page.request.get("/api/v1/topics?page_size=1000");
+      return (await topics.json()).topics.map(({ name }: { name: string }) => name);
+    })
+    .not.toContain("e2e-doomed");
 });
 
 test("a state that moved behind the preview is refused, named, and nothing is applied", async ({ page, context }) => {
@@ -125,12 +138,12 @@ test("a state that moved behind the preview is refused, named, and nothing is ap
   await define.getByRole("textbox", { name: "retention.max_age_ms" }).fill("7200000");
   await preview(define);
   await define.getByRole("button", { name: "Apply" }).click();
-  await expect(other.getByText("Define the policy e2e-scratch: applied")).toBeVisible({ timeout: 15_000 });
+  await expect(notice(other, "Define the policy e2e-scratch: applied")).toBeVisible({ timeout: 15_000 });
   await other.close();
 
   await stale.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Delete the policy e2e-scratch: applying in a few seconds")).toBeVisible();
-  await expect(page.getByText("Delete the policy e2e-scratch: not applied, the state changed")).toBeVisible({
+  await expect(notice(page, "Delete the policy e2e-scratch: applying in a few seconds")).toBeVisible();
+  await expect(notice(page, "Delete the policy e2e-scratch: not applied, the state changed")).toBeVisible({
     timeout: 15_000,
   });
   await page.screenshot({ path: "test-results/screens/light-stale-notice.png" });
@@ -172,7 +185,7 @@ test("a pause undone is never applied, and a pause then an enable round trip", a
   await preview(dialog);
   await dialog.getByRole("button", { name: "Apply" }).click();
   await page.getByRole("button", { name: "Undo" }).click();
-  await expect(page.getByText("Pause batch_format: undone, nothing was applied")).toBeVisible();
+  await expect(notice(page, "Pause batch_format: undone, nothing was applied")).toBeVisible();
   await page.waitForTimeout(6_000);
   expect(await flagState()).toBe("on");
 
@@ -180,7 +193,7 @@ test("a pause undone is never applied, and a pause then an enable round trip", a
   dialog = page.getByRole("dialog", { name: "Pause batch_format" });
   await preview(dialog);
   await dialog.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Pause batch_format: applied")).toBeVisible({ timeout: 15_000 });
+  await expect(notice(page, "Pause batch_format: applied")).toBeVisible({ timeout: 15_000 });
   await expect.poll(flagState).toBe("paused");
 
   await row.getByRole("button", { name: "Enable" }).click();
@@ -192,7 +205,7 @@ test("a pause undone is never applied, and a pause then an enable round trip", a
   const gate = enable.getByLabel("Type batch_format to confirm");
   if (await gate.isVisible()) await gate.fill("batch_format");
   await enable.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Enable batch_format: applied")).toBeVisible({ timeout: 15_000 });
+  await expect(notice(page, "Enable batch_format: applied")).toBeVisible({ timeout: 15_000 });
   await expect.poll(flagState).toBe("on");
 });
 
@@ -212,7 +225,7 @@ test("revoking every session of an account signs it out at once", async ({ page,
   await preview(dialog);
   await expect(dialog.getByText(/Ends 1 session/)).toBeVisible();
   await dialog.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Revoke every session of e2e-revokee: applied")).toBeVisible();
+  await expect(notice(page, "Revoke every session of e2e-revokee: applied")).toBeVisible();
 
   await theirs.goto("/topics");
   await expect(theirs.getByRole("heading", { name: "Sign in" })).toBeVisible();
@@ -227,6 +240,6 @@ test("a lockout is cleared after its undo window", async ({ page }) => {
   await preview(dialog);
   await expect(dialog.getByText("Clears 1 lockout")).toBeVisible();
   await dialog.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText("Clear the lockout of e2e-locked: applied")).toBeVisible({ timeout: 15_000 });
+  await expect(notice(page, "Clear the lockout of e2e-locked: applied")).toBeVisible({ timeout: 15_000 });
   await expect(row).toHaveCount(0);
 });

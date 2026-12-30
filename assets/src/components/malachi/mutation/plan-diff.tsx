@@ -29,10 +29,10 @@ export function PlanDiff({
                 {object} · {field}
               </span>
               <span className="break-all">
-                <del className="text-state-damaged no-underline">{shown(from)}</del>
+                <del className="text-muted-foreground">{shown(from)}</del>
                 <span aria-hidden="true"> → </span>
                 <span className="sr-only">{t("mutation.becomes")}</span>
-                <ins className="text-state-active no-underline">{shown(to)}</ins>
+                <ins className="font-medium text-foreground no-underline">{shown(to)}</ins>
               </span>
             </li>
           ))}
