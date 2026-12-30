@@ -133,6 +133,30 @@ defmodule Malachi.Console.CliLoginTest do
       assert failures("cli_ended") == ["approval_ended"]
     end
 
+    test "looks at the session that approved it last, so that one ended meanwhile opens nothing" do
+      {approver, _token} = operator("cli_order")
+      {verifier, challenge} = pkce()
+      {:ok, %{code: code}} = CliLogin.approve(challenge, approver)
+
+      reads = [{Malachi.Auth.UserStore, :created_at, 1}, {SessionManager, :live_session, 2}]
+      for read <- reads, do: :erlang.trace_pattern(read, true, [])
+      on_exit(fn -> for read <- reads, do: :erlang.trace_pattern(read, false, []) end)
+
+      redeeming =
+        Task.async(fn ->
+          receive do: (:go -> CliLogin.redeem(code, verifier, @client))
+        end)
+
+      :erlang.trace(redeeming.pid, true, [:call])
+      send(redeeming.pid, :go)
+      assert {:ok, _token} = Task.await(redeeming)
+
+      called = for _read <- reads, do: assert_receive({:trace, _pid, :call, {_module, _function, _arguments}})
+
+      assert [:created_at, :live_session] =
+               for({:trace, _pid, :call, {_module, function, _arguments}} <- called, do: function)
+    end
+
     test "is refused when the user was removed, or replaced by another of the same name" do
       {verifier, challenge} = pkce()
 

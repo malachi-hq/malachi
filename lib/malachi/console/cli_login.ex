@@ -114,8 +114,10 @@ defmodule Malachi.Console.CliLogin do
   defp check(approval, verifier) do
     with :ok <- if(approval.expires_at > now(), do: :ok, else: {:error, :expired_code}),
          :ok <- check_verifier(approval.challenge, verifier),
+         {:ok, created_at} <- created_at(approval.username),
+         # the last thing read: a logout or a revocation while the accounts were being read is not missed
          {:ok, session} <- approving_session(approval),
-         :ok <- same_user(approval.username, session.user_created_at),
+         :ok <- same_user(created_at, session.user_created_at),
          do: {:ok, session.user_created_at}
   end
 
@@ -132,14 +134,17 @@ defmodule Malachi.Console.CliLogin do
     end
   end
 
-  # The user may be gone, or be another of the same name, before the node has ended the sessions of the first.
-  defp same_user(username, user_created_at) do
+  # `nil` for a user that is gone.
+  defp created_at(username) do
     case UserStore.created_at([username]) do
-      {:ok, %{^username => ^user_created_at}} -> :ok
-      {:ok, _gone_or_another} -> {:error, :user_changed}
+      {:ok, created_at} -> {:ok, created_at[username]}
       {:error, _unreadable} -> {:error, :principal_unavailable}
     end
   end
+
+  # The user may be gone, or be another of the same name, before the node has ended the sessions of the first.
+  defp same_user(created_at, created_at) when created_at != nil, do: :ok
+  defp same_user(_gone_or_another, _of_the_session), do: {:error, :user_changed}
 
   defp open(approval, user_created_at, client) do
     {:ok, token} =
