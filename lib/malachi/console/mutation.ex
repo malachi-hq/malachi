@@ -17,7 +17,8 @@ defmodule Malachi.Console.Mutation do
   2. **Body.** `Malachi.Console.RequestBody.read_json/1`: a JSON object of at most #{64 * 1024} bytes, with its
      length stated, read against one deadline. `413 errors.http.payload_too_large`,
      `411 errors.http.length_required` and `408 errors.http.request_timeout` close the connection.
-  3. **Parse, then plan.** The mutation validates the request and plans it against fresh state, read the
+  3. **Parse, authorize, then plan.** The mutation validates the request, asks for whatever it needs beyond its
+     route's role (`c:authorize/2`, before anything about the object is read) and plans it against fresh state, read the
      way the change will be checked (linearizably, never from a cache). A plan the change would be refused
      with is refused here too, so the dry run of a refused change is the refusal.
   4. **Audit.** An entry is written out before anything is acted on: `:mutation_dry_run` for a dry run,
@@ -176,7 +177,14 @@ defmodule Malachi.Console.Mutation do
   """
   @callback reached?(request :: term(), plan(), replan :: {:ok, plan()} | {:error, term()}) :: boolean()
 
-  @optional_callbacks audit_refusal: 1, audit_request: 1, with_caller: 2, reached?: 3
+  @doc """
+  Whether `subject` may ask for this very request, for a mutation that needs more than its route's role (such as a
+  topic's produce permission). It runs before anything about the object is read, and before an apply is told it lacks
+  its `expected`, so a refusal says nothing of the object. Optional: the role is enough by default.
+  """
+  @callback authorize(request :: term(), Access.subject()) :: :ok | {:error, term()}
+
+  @optional_callbacks audit_refusal: 1, audit_request: 1, with_caller: 2, reached?: 3, authorize: 2
 
   @doc """
   Serves the request `conn` for `module`'s mutation, with the path's `params`, as a dry run or an apply, for
@@ -196,7 +204,12 @@ defmodule Malachi.Console.Mutation do
          {:ok, body, conn} <- RequestBody.read_json(conn),
          {:ok, expected, body} <- take_expected(body, mode),
          {:ok, request} <- module.parse(params, body) do
-      planned(conn, context, with_caller(module, request, subject), expected)
+      request = with_caller(module, request, subject)
+
+      case authorize(module, request, subject) do
+        :ok -> planned(conn, context, request, expected)
+        {:error, reason} -> refuse_audited(conn, context, request, reason)
+      end
     else
       {:error, reason, %Plug.Conn{} = conn} -> refuse_early(conn, context, reason)
       {:error, reason} -> refuse_early(conn, context, reason)
@@ -497,6 +510,9 @@ defmodule Malachi.Console.Mutation do
 
   defp with_caller(module, request, subject),
     do: if(implements?(module, :with_caller, 2), do: module.with_caller(request, subject), else: request)
+
+  defp authorize(module, request, subject),
+    do: if(implements?(module, :authorize, 2), do: module.authorize(request, subject), else: :ok)
 
   defp implements?(module, callback, arity) do
     Code.ensure_loaded(module)

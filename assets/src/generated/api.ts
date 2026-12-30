@@ -961,7 +961,7 @@ export type PolicyValue = Int | string | Array<string> | null;
 
 /** RFC 9457. `type` is a translation key; the members beside it are its data and depend on it. */
 export type Problem = {
-type: "errors.acls.invalid" | "errors.acls.invalid_operation" | "errors.auth.cli_code_invalid" | "errors.auth.csrf_rejected" | "errors.auth.host_rejected" | "errors.auth.invalid_credentials" | "errors.auth.missing_role" | "errors.auth.terminal_cannot_approve" | "errors.auth.read_only_token" | "errors.auth.session_expired" | "errors.auth.session_invalid" | "errors.auth.session_rejected" | "errors.auth.token_expired" | "errors.auth.token_invalid" | "errors.auth.unauthenticated" | "errors.auth.unavailable" | "errors.cluster.control_plane_unavailable" | "errors.cluster.upgrade_pending" | "errors.flags.floor_not_accepted" | "errors.flags.not_enabled" | "errors.flags.not_found" | "errors.flags.not_pausable" | "errors.flags.unsupported_nodes" | "errors.groups.not_found" | "errors.http.header_fields_too_large" | "errors.http.internal" | "errors.http.invalid_request" | "errors.http.length_required" | "errors.http.method_not_allowed" | "errors.http.not_found" | "errors.http.payload_too_large" | "errors.http.rate_limited" | "errors.http.request_timeout" | "errors.http.unavailable" | "errors.http.unsupported_media_type" | "errors.mutations.audit_unavailable" | "errors.mutations.expected_required" | "errors.mutations.state_changed" | "errors.policies.bindings_unavailable" | "errors.policies.duplicate_policy_field" | "errors.policies.invalid_policy" | "errors.policies.invalid_policy_field" | "errors.policies.invalid_policy_name" | "errors.policies.invalid_topic" | "errors.policies.missing_policy_field" | "errors.policies.no_such_policy" | "errors.policies.no_such_topic" | "errors.policies.policy_in_use" | "errors.policies.timeout" | "errors.policies.unavailable" | "errors.policies.unknown_policy_field" | "errors.policies.unsupported_policy_field" | "errors.ranges.insufficient_domains" | "errors.ranges.insufficient_replicas" | "errors.ranges.loss_not_accepted" | "errors.ranges.no_survivor" | "errors.ranges.not_blocked" | "errors.ranges.not_found" | "errors.ranges.offset_not_accepted" | "errors.ranges.seal_interrupted" | "errors.records.audit_unavailable" | "errors.records.busy" | "errors.records.forbidden" | "errors.records.gone" | "errors.records.invalid_cursor" | "errors.records.invalid_next" | "errors.records.invalid_parameter" | "errors.records.node_unavailable" | "errors.records.not_found" | "errors.records.read_failed" | "errors.records.too_many_ranges" | "errors.records.unavailable" | "errors.records.unknown_range" | "errors.records.unsupported_node" | "errors.sessions.node_unavailable" | "errors.streams.limit_reached" | "errors.topics.legal_hold" | "errors.topics.not_found" | "errors.users.exists" | "errors.users.invalid_permissions" | "errors.users.invalid_role" | "errors.users.not_found" | "errors.users.persist_failed";
+type: "errors.acls.invalid" | "errors.acls.invalid_operation" | "errors.auth.cli_code_invalid" | "errors.auth.csrf_rejected" | "errors.auth.host_rejected" | "errors.auth.invalid_credentials" | "errors.auth.missing_role" | "errors.auth.read_only_token" | "errors.auth.session_expired" | "errors.auth.session_invalid" | "errors.auth.session_rejected" | "errors.auth.terminal_cannot_approve" | "errors.auth.token_expired" | "errors.auth.token_invalid" | "errors.auth.unauthenticated" | "errors.auth.unavailable" | "errors.cluster.control_plane_unavailable" | "errors.cluster.upgrade_pending" | "errors.flags.floor_not_accepted" | "errors.flags.not_enabled" | "errors.flags.not_found" | "errors.flags.not_pausable" | "errors.flags.unsupported_nodes" | "errors.groups.not_found" | "errors.http.header_fields_too_large" | "errors.http.internal" | "errors.http.invalid_request" | "errors.http.length_required" | "errors.http.method_not_allowed" | "errors.http.not_found" | "errors.http.payload_too_large" | "errors.http.rate_limited" | "errors.http.request_timeout" | "errors.http.unavailable" | "errors.http.unsupported_media_type" | "errors.mutations.audit_unavailable" | "errors.mutations.expected_required" | "errors.mutations.state_changed" | "errors.policies.bindings_unavailable" | "errors.policies.duplicate_policy_field" | "errors.policies.invalid_policy" | "errors.policies.invalid_policy_field" | "errors.policies.invalid_policy_name" | "errors.policies.invalid_topic" | "errors.policies.missing_policy_field" | "errors.policies.no_such_policy" | "errors.policies.no_such_topic" | "errors.policies.policy_in_use" | "errors.policies.timeout" | "errors.policies.unavailable" | "errors.policies.unknown_policy_field" | "errors.policies.unsupported_policy_field" | "errors.ranges.insufficient_domains" | "errors.ranges.insufficient_replicas" | "errors.ranges.loss_not_accepted" | "errors.ranges.no_survivor" | "errors.ranges.not_blocked" | "errors.ranges.not_found" | "errors.ranges.offset_not_accepted" | "errors.ranges.seal_interrupted" | "errors.records.audit_unavailable" | "errors.records.backlog_full" | "errors.records.busy" | "errors.records.forbidden" | "errors.records.gone" | "errors.records.invalid_cursor" | "errors.records.invalid_next" | "errors.records.invalid_parameter" | "errors.records.node_unavailable" | "errors.records.not_found" | "errors.records.not_stored" | "errors.records.produce_forbidden" | "errors.records.publish_rate_limited" | "errors.records.quota_too_small" | "errors.records.read_failed" | "errors.records.send_unknown" | "errors.records.too_many_ranges" | "errors.records.unavailable" | "errors.records.unknown_range" | "errors.records.unsupported_node" | "errors.sessions.node_unavailable" | "errors.streams.limit_reached" | "errors.topics.legal_hold" | "errors.topics.not_found" | "errors.users.exists" | "errors.users.invalid_permissions" | "errors.users.invalid_role" | "errors.users.not_found" | "errors.users.persist_failed";
 status: number;
 /** The audit entry of a refused mutation. */
 audit_id?: string;
@@ -1406,6 +1406,88 @@ state: "unavailable";
 };
 };
 
+/** A record, its parts as a record is read. The whole body holds at most 64 KiB. The header `malachi-ttl-ms` asks for a lifetime; `malachi-expires-at-ms` is the broker's and is refused. */
+export type SendRecordDryRunRequest = {
+/** Null, or left out, is a record without a key. */
+key?: Bytes | null;
+value: Bytes;
+headers?: Array<{
+name: Bytes;
+value: Bytes;
+}>;
+};
+
+export type SendRecordExpected = {
+topic: {
+root: Int;
+};
+};
+
+export type SendRecordPlan = {
+mutation: "topics.records.send";
+target: {
+topic: string;
+};
+expected: SendRecordExpected;
+plan: {
+state_machines: Array<string>;
+changes: Array<Change>;
+segments_sealed: Array<{
+topic: string;
+range: Int;
+segment: Int;
+offset: Int;
+}>;
+copies_fenced: Array<string>;
+cursors_moved: Array<unknown>;
+topics: {
+count: Int;
+names: Array<string>;
+} | null;
+records: Total | null;
+record: {
+/** Where it would go now; a range that splits meanwhile changes it. */
+range: Int;
+/** Null for a record without a key. */
+key_bytes: Int | null;
+value_bytes: Int;
+headers: Int;
+headers_bytes: Int;
+/** How long it would live, or null for as long as retention keeps it. */
+ttl_ms: Int | null;
+};
+};
+audit_id: string;
+};
+
+/** `expected` is what the dry run answered, unchanged. */
+export type SendRecordRequest = {
+/** Null, or left out, is a record without a key. */
+key?: Bytes | null;
+value: Bytes;
+headers?: Array<{
+name: Bytes;
+value: Bytes;
+}>;
+expected: SendRecordExpected;
+};
+
+export type SendRecordResult = {
+mutation: "topics.records.send";
+target: {
+topic: string;
+};
+result: {
+topic: string;
+range: Int;
+offset: Int;
+/** Names the record, for `/api/v1/topics/{topic}/records/{cursor}`. */
+cursor: string;
+timestamp_ms: Int;
+};
+audit_id: string;
+};
+
 export type Session = {
 /** The session's digest, never any part of its token. */
 session: string;
@@ -1650,6 +1732,7 @@ export type Reads = {
 export type Mutations = {
 "/api/v1/policies/{policy}/define": { params: "policy"; body: DefinePolicyDryRunRequest; plan: DefinePolicyPlan; result: DefinePolicyResult };
 "/api/v1/policies/{policy}/delete": { params: "policy"; body: DeletePolicyDryRunRequest; plan: DeletePolicyPlan; result: DeletePolicyResult };
+"/api/v1/topics/{topic}/records/send": { params: "topic"; body: SendRecordDryRunRequest; plan: SendRecordPlan; result: SendRecordResult };
 "/api/v1/topics/{topic}/policy/bind": { params: "topic"; body: BindTopicPolicyDryRunRequest; plan: BindTopicPolicyPlan; result: BindTopicPolicyResult };
 "/api/v1/topics/{topic}/ranges/{range}/seal": { params: "topic" | "range"; body: SealRangeDryRunRequest; plan: SealRangePlan; result: SealRangeResult };
 "/api/v1/topics/{topic}/delete": { params: "topic"; body: DeleteTopicDryRunRequest; plan: DeleteTopicPlan; result: DeleteTopicResult };

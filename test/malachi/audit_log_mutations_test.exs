@@ -124,7 +124,8 @@ defmodule Malachi.AuditLogMutationsTest do
         :range_seal_started,
         :cluster_flag_changed,
         :session_revoked,
-        :account_unlocked
+        :account_unlocked,
+        :record_sent
       ]
 
       for type <- types, do: outcome(type, apply, :success)

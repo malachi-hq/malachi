@@ -58,6 +58,18 @@ const defaults: Omit<Plans, "/api/v1/topics/{topic}/ranges/{range}/seal"> = {
     audit_id: auditId,
     sampled_at: null,
   },
+  "/api/v1/topics/{topic}/records/send": {
+    mutation: "topics.records.send",
+    target: { topic: "orders" },
+    expected: { topic: { root: 0 } },
+    plan: {
+      ...base,
+      topics: { count: 1, names: ["orders"] },
+      records: eq(0),
+      record: { range: 3, key_bytes: 7, value_bytes: 42, headers: 1, headers_bytes: 13, ttl_ms: null },
+    },
+    audit_id: auditId,
+  },
   "/api/v1/topics/{topic}/delete": {
     mutation: "topics.delete",
     target: { topic: "orders" },

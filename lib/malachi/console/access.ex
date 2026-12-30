@@ -145,6 +145,9 @@ defmodule Malachi.Console.Access do
     {["api", "v1", "policies", :param, "define"], :editor, Malachi.Console.Mutations.DefinePolicy},
     {["api", "v1", "policies", :param, "delete"], :editor, Malachi.Console.Mutations.DeletePolicy},
     {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy},
+    # Writes the producers' data: an editor or above, and the topic's produce permission on top, which the mutation
+    # checks itself.
+    {["api", "v1", "topics", :param, "records", "send"], :editor, Malachi.Console.Mutations.SendRecord},
     # Gives up data for good, so it is an administrator's.
     {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange},
     # As irreversible, for a whole topic.

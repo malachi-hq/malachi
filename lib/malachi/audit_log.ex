@@ -60,6 +60,8 @@ defmodule Malachi.AuditLog do
   - `:topic_hold_set` - An administrator placed a legal hold on a topic (`Malachi.LegalHold`), recorded with
     its reason
   - `:topic_hold_released` - An administrator released a topic's legal hold
+  - `:record_sent` - A person sent a record to a topic from the console (`Malachi.TopicSend`): the topic as `target`, the
+    range and the offset it was stored at. Its request's entry has the sizes; no entry has the record
   - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/4`); a topic under a legal
     hold is refused, and the refusal is recorded like any other
   - `:user_created` - An administrator created a user (`Malachi.Auth.add_user/5`): the account as `target`, its wire
@@ -100,7 +102,7 @@ defmodule Malachi.AuditLog do
     so a page walks it with `:ets.next/2`, and filters on the object alone, never copying an entry's metadata;
   - every outcome entry that repeats a request's `audit_id` (`:mutation_failed`, `:policy_defined`,
     `:policy_deleted`, `:topic_policy_bound`, `:topic_deleted`, `:range_sealed`, `:range_seal_started`,
-    `:cluster_flag_changed`, `:session_revoked` and `:account_unlocked`), as
+    `:cluster_flag_changed`, `:session_revoked`, `:account_unlocked` and `:record_sent`), as
     `{{audit_id, event_id}, timestamp, status, event_type}`, so a request's outcomes and whether any failed
     are one range read.
 
@@ -130,7 +132,8 @@ defmodule Malachi.AuditLog do
     :range_seal_started,
     :cluster_flag_changed,
     :session_revoked,
-    :account_unlocked
+    :account_unlocked,
+    :record_sent
   ]
   @retention_days 30
   # Buffer flush interval for file/stdout output (1 second)

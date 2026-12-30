@@ -57,8 +57,16 @@ defmodule Malachi.TopicSend do
 
   @refusals [:overloaded, :insufficient_replicas, :policy_unavailable, :invalid_ttl, :no_such_topic]
 
-  @typedoc "Where a record goes: the topic's root (`Malachi.Metadata.root_seq/1`), the range that owns the key, its leader."
-  @type route :: %{root: non_neg_integer(), range: Metadata.range_meta(), node: node()}
+  @typedoc """
+  Where a record goes: the topic's root (`Malachi.Metadata.root_seq/1`), the range that owns the key, its leader, and the
+  policy the topic is bound to.
+  """
+  @type route :: %{
+          root: non_neg_integer(),
+          range: Metadata.range_meta(),
+          node: node(),
+          policy: Metadata.policy_name() | nil
+        }
 
   @typedoc "Why nothing was stored."
   @type refusal ::
@@ -80,6 +88,8 @@ defmodule Malachi.TopicSend do
   """
   @spec inspect(Metadata.topic_name(), Record.t(), keyword()) :: {:ok, route()} | {:error, refusal()}
   def inspect(topic, %Record{} = record, opts \\ []) do
+    opts = seams(opts)
+
     with {:ok, route} <- route(topic, record.key, opts),
          :ok <- BacklogQuota.check(topic),
          :ok <- PublishQuota.fits(1, charged_bytes(record)),
@@ -88,13 +98,15 @@ defmodule Malachi.TopicSend do
 
   @doc """
   Stores `record` in `topic` for `username`, if the topic is still the one whose root is `root`. Answers the range it
-  is in and its offset there. Options, for tests: `:read` (the topic's metadata), `:append` and `:pause_ms`.
+  is in and its offset there. Options, for tests, which the application env `:topic_sends` gives too: `:read` (the
+  topic's metadata), `:append` and `:pause_ms`.
   """
   @spec send(String.t(), Metadata.topic_name(), non_neg_integer(), Record.t(), keyword()) ::
           {:ok, %{range: Metadata.range_meta(), offset: non_neg_integer()}}
           | {:error, refusal()}
           | {:unknown, atom()}
   def send(username, topic, root, %Record{} = record, opts \\ []) do
+    opts = seams(opts)
     span = Tracer.start_span("malachi.console.send", %{attributes: %{"malachi.topic" => topic, "malachi.records" => 1}})
     previous = Tracer.set_current_span(span)
 
@@ -115,6 +127,8 @@ defmodule Malachi.TopicSend do
     {%{inflated_size: size}, <<>>} = [{record, false}] |> Batch.encode(:none) |> Batch.split()
     size
   end
+
+  defp seams(opts), do: Keyword.merge(Application.get_env(:malachi, :topic_sends, []), opts)
 
   defp checked(username, topic, root, record, opts) do
     give_up_at = now_ms() + @start_within_ms
@@ -171,18 +185,20 @@ defmodule Malachi.TopicSend do
     read = Keyword.get(opts, :read, &Routing.read_topic_metadata/1)
 
     case read.(topic) do
-      {:ok, metadata} -> metadata |> Metadata.ranges_of_topic(topic) |> route_in(metadata, key)
+      {:ok, metadata} -> metadata |> Metadata.get_topic(topic) |> route_in(metadata, key)
       {:error, _reason} -> {:error, :unavailable}
     end
   end
 
-  defp route_in([], _metadata, _key), do: {:error, :no_such_topic}
+  defp route_in(nil, _metadata, _key), do: {:error, :no_such_topic}
 
-  defp route_in(ranges, metadata, key) do
+  defp route_in(%{name: topic, policy: policy}, metadata, key) do
+    ranges = Metadata.ranges_of_topic(metadata, topic)
+
     case Scope.owner(ranges, key) do
       # the active ranges of a topic cover its keyspace, but for one being deleted
       nil -> {:error, :no_such_topic}
-      range -> {:ok, %{root: Metadata.root_seq(ranges), range: range, node: leader(metadata, range)}}
+      range -> {:ok, %{root: Metadata.root_seq(ranges), range: range, node: leader(metadata, range), policy: policy}}
     end
   end
 

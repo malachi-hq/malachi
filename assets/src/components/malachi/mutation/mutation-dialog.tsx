@@ -190,6 +190,7 @@ const names: Record<MutationPath, string> = {
   "/api/v1/policies/{policy}/define": "policies.define",
   "/api/v1/policies/{policy}/delete": "policies.delete",
   "/api/v1/topics/{topic}/policy/bind": "topics.policy.bind",
+  "/api/v1/topics/{topic}/records/send": "topics.records.send",
   "/api/v1/topics/{topic}/ranges/{range}/seal": "ranges.seal",
   "/api/v1/topics/{topic}/delete": "topics.delete",
   "/api/v1/flags/{flag}/enable": "flags.enable",

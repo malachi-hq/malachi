@@ -154,6 +154,7 @@ defmodule Malachi.Console.AccessMatrixTest do
     "/api/v1/policies/matrix_absent/define",
     "/api/v1/policies/matrix_absent/delete",
     "/api/v1/topics/matrix_absent/policy/bind",
+    "/api/v1/topics/matrix_absent/records/send",
     "/api/v1/topics/matrix_absent/ranges/matrix_absent/seal",
     "/api/v1/topics/matrix_absent/delete",
     "/api/v1/sessions/matrix_absent/revoke",
@@ -216,7 +217,7 @@ defmodule Malachi.Console.AccessMatrixTest do
   end
 
   defp records?(["api", "v1", "records" | _rest]), do: true
-  defp records?(["api", "v1", "topics", :param, "records" | _rest]), do: true
+  defp records?(["api", "v1", "topics", :param, "records", :param | _rest]), do: true
   defp records?(_pattern), do: false
 
   defp reads_topics?(%{permissions: permissions}), do: :consume in permissions or :admin in permissions
