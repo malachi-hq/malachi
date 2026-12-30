@@ -12,9 +12,12 @@ defmodule Malachi.ConsumeStreamsTest do
   import Malachi.Test.StreamTCP
 
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.ClusterFlagsCache
   alias Malachi.ConsumeLimits
   alias Malachi.DataPlaneRouter
   alias Malachi.Log.Record
+  alias Malachi.Test.ClusterFlagsPause
+  alias Malachi.Test.CompressedCopy
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.TCPHelper
   alias Malachi.Wire
@@ -135,6 +138,26 @@ defmodule Malachi.ConsumeStreamsTest do
   end
 
   describe "compression and history" do
+    test "a batch stored compressed goes as it is to a client that takes its codec, and opened to one that does not",
+         ctx do
+      :ok = ClusterFlagsPause.pause()
+      ClusterFlagsCache.put([:batch_format])
+      on_exit(fn -> ClusterFlagsCache.put([]) end)
+      CompressedCopy.produce(DataPlaneRouter.shard_for(ctx.topic), ctx.topic, ["a", "b"])
+
+      for {accept, layout, codec} <- [{[:none, :zstd], :stored, :zstd}, {[:none], :positioned, :none}] do
+        {:ok, fetched} = fetch_range(ctx.consumer, ctx.topic, accept: accept)
+        {:ok, _resp} = open_consume(stream = connect(), ctx.topic, accept: accept)
+
+        for page <- [fetched, records_push(stream)] do
+          assert page.layout == layout
+          assert [{_base_offset, <<code, _rest::binary>>}] = page.batches
+          assert code == Wire.Batch.codec_code(codec)
+          assert page_records(page) == [{{0, 0}, "a"}, {{0, 1}, "b"}]
+        end
+      end
+    end
+
     test "a child range reads its share of its parent first, then its own records", ctx do
       broker = DataPlaneRouter.shard_for(ctx.topic)
 

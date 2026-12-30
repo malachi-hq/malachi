@@ -11,6 +11,8 @@ defmodule Malachi.ConsumeLargeBatchesTest do
   alias Malachi.ConsumeLimits
   alias Malachi.ConsumeStreams
   alias Malachi.Log.Record
+  alias Malachi.Test.CompressedCopy
+  alias Malachi.Test.Pages
 
   @moduletag :tmp_dir
   @large 1_500_000
@@ -48,6 +50,21 @@ defmodule Malachi.ConsumeLargeBatchesTest do
   test "it is read by a reader that asked for fewer bytes than it holds", ctx do
     produce(ctx.server, [String.duplicate("x", @large)])
     assert {:ok, %{next: {0, 1}}, 1} = page(ctx.server, ctx.root, 0, 10)
+  end
+
+  test "one that inflates past its stored size is asked for again with the room its records need", %{tmp_dir: directory} do
+    # The first answer names the 1.2 MB stored, and only a frame that was read says it holds 2 MB.
+    {:ok, server} = BrokerServer.start_link(Path.join(directory, "batches"), segment_format: fn -> :batch end)
+    on_exit(fn -> stop_quietly(server) end)
+    {:ok, root} = BrokerServer.create_topic(server, "events", 4)
+    value = :crypto.strong_rand_bytes(1_200_000) <> String.duplicate("x", 800_000)
+    stored = CompressedCopy.produce(server, "events", [value])
+    assert stored > ConsumeLimits.large_frame_bytes() and stored < byte_size(value)
+
+    # Opened by the node, for a reader that takes no zstd.
+    assert {:ok, %{layout: :positioned, next: {0, 1}} = page, 1} = page(server, root, 0, 16_777_216)
+    assert Pages.values(page) == [{{0, 0}, value}]
+    assert ConsumeLimits.in_use().large_frame_bytes == 0
   end
 
   test "ordinary batches are read without the quota, and a large one is refused while it is full", ctx do
