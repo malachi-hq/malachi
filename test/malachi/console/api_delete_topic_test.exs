@@ -277,13 +277,20 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
         end
       )
 
-      assert %{status: 409, json: %{"changes" => [%{"path" => ["root"]}], "audit_id" => audit_id}} =
-               delete(ctx, expected)
+      # The refusal cannot be told from the delete's own command sent again after its first try deleted the topic
+      # and the name was created again: the topic it was for is gone, so it may have applied.
+      assert %{
+               status: 503,
+               json: %{
+                 "type" => "errors.cluster.control_plane_unavailable",
+                 "reason" => "outcome_unknown",
+                 "audit_id" => audit_id
+               }
+             } = delete(ctx, expected)
 
       assert topics(ctx) == ["orders"]
       assert %{status: :failure, metadata: %{reason: "topic_changed: " <> _}} = outcome(audit_id)
-      # Another topic under the name is not what the delete asked for: nothing of it was committed.
-      assert %{metadata: %{outcome_unknown: false}} = outcome(audit_id, :mutation_failed)
+      assert %{metadata: %{outcome_unknown: true}} = outcome(audit_id, :mutation_failed)
     end
 
     # The command sent again to another member after the first committed it: the second finds the topic gone. That is

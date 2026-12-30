@@ -41,11 +41,12 @@ defmodule Malachi.Console.Mutation do
      and the commit: the plan is computed again to name what moved, and the answer is the same `409`, with
      `reason: "changed_and_restored"` and no changes when it has moved back since. That refusal may also be
      the request's own command sent again: `ra` sends it to the next member when the one it asked goes down,
-     and the first may have committed. So when the state found is the one the request asked for
-     (`c:reached?/3`), the answer is `503 errors.cluster.control_plane_unavailable` with
-     `reason: "outcome_unknown"` instead. An apply that crashes is answered the same, since it may have
-     committed first; a re-plan that crashes after a refusal is answered `500 errors.http.internal`, and nothing
-     was applied. Both are logged with their stack trace. An apply refused with an error that may follow a
+     and the first may have committed. So for a change whose command can be sent again (one that implements
+     `c:reached?/3`), the answer is `503 errors.cluster.control_plane_unavailable` with
+     `reason: "outcome_unknown"` instead when the state found is the one the request asked for, and equally when
+     the re-plan cannot say (it fails or crashes). An apply that crashes is answered the same, since it may have
+     committed first. For any other change a refusal proves nothing was committed, and a re-plan that crashes
+     after it is answered `500 errors.http.internal`. Every crash is logged with its stack trace. An apply refused with an error that may follow a
      commit (a timeout, a node or broker lost mid-call) keeps its own problem type and carries
      `reason: "outcome_unknown"` beside it.
   7. **Its answer, recorded.** Every refusal after the `:mutation_requested` entry is written (steps 6 on) is
@@ -298,20 +299,32 @@ defmodule Malachi.Console.Mutation do
   end
 
   # The compare and set refused: the state moved between the check and the commit. Planned again to name what
-  # moved; when nothing differs any more, it moved and came back. When what it finds is what the request asked
-  # for, the refusal may be the request's own command sent again after its first try committed, so the outcome
-  # is not known; otherwise the refusal proves nothing of this request was committed.
+  # moved; when nothing differs any more, it moved and came back. For a change whose command `ra` may send again
+  # to another member (one that implements `c:reached?/3`), the refusal may be the request's own command after its
+  # first try committed: the outcome is not known when the re-plan finds what the request asked for, or cannot say
+  # (it fails or crashes). For any other change the refusal proves nothing of this request was committed.
   defp moved(conn, context, request, plan, audit_id) do
+    resent? = implements?(context.module, :reached?, 3)
+
     case replanned(context, request, audit_id) do
+      :crashed when resent? ->
+        outcome_unknown(conn, context, audit_id)
+
       :crashed ->
         failed(conn, context, :internal_error, audit_id, false)
 
+      {:error, _reason} when resent? ->
+        outcome_unknown(conn, context, audit_id)
+
       replan ->
-        if reached?(context.module, request, plan, replan),
-          do: failed(conn, context, {:control_plane_unavailable, :outcome_unknown}, audit_id, true),
+        if resent? and context.module.reached?(request, plan, replan),
+          do: outcome_unknown(conn, context, audit_id),
           else: refused_as_moved(conn, context, plan, replan, audit_id)
     end
   end
+
+  defp outcome_unknown(conn, context, audit_id),
+    do: failed(conn, context, {:control_plane_unavailable, :outcome_unknown}, audit_id, true)
 
   defp refused_as_moved(conn, context, plan, replan, audit_id) do
     case replan do
@@ -328,9 +341,6 @@ defmodule Malachi.Console.Mutation do
         failed(conn, context, reason, audit_id, false)
     end
   end
-
-  defp reached?(module, request, plan, replan),
-    do: implements?(module, :reached?, 3) and module.reached?(request, plan, replan)
 
   # Only the module's apply is caught here; what runs after it (a re-plan) has its own catch, so one failure is
   # never recorded twice.
@@ -381,9 +391,12 @@ defmodule Malachi.Console.Mutation do
 
   # A call that timed out, a broker that went away mid-call, or a leader whose node went down or shut down after
   # the command reached it may still have committed (`Malachi.AdminCall`, `Malachi.RaCluster`, and a vnode's
-  # `{:raft, reason}`). A member that was not running (`:noproc`, `:system_not_started`) took nothing. Every
-  # other apply that cannot tell maps it to `outcome_unknown` itself.
-  defp unknown_outcome?(reason) when reason in [:timeout, :nodedown, :shutdown], do: true
+  # `{:raft, reason}`). So may one answered `:noproc` or `:system_not_started`: that is only the last server
+  # `Malachi.RaCluster` tried, after earlier members (a leader that took the command and went down among them)
+  # were passed over. Every other apply that cannot tell maps it to `outcome_unknown` itself.
+  defp unknown_outcome?(reason) when reason in [:timeout, :nodedown, :shutdown, :noproc, :system_not_started],
+    do: true
+
   defp unknown_outcome?({:broker_unavailable, _reason}), do: true
   defp unknown_outcome?({:raft, reason}), do: unknown_outcome?(reason)
   defp unknown_outcome?(_reason), do: false

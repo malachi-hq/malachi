@@ -20,7 +20,8 @@ defmodule Malachi.Console.MutationTest do
   @subject %{authenticated: true, username: "seal_tester", role: :editor, api_token: nil}
 
   defmodule Reached do
-    # `Malachi.Test.SealMutation`, whose stale refusals always find the state the request asked for.
+    # `Malachi.Test.SealMutation` as a change whose command `ra` may send again: its stale refusals find the state
+    # the request asked for unless the test says otherwise.
     @behaviour Mutation
     alias Malachi.Test.SealMutation
 
@@ -38,10 +39,11 @@ defmodule Malachi.Console.MutationTest do
     @impl true
     def reached?(request, plan, replan) do
       Process.put({__MODULE__, :asked}, {request, plan, replan})
-      true
+      Process.get({__MODULE__, :answer}, true)
     end
 
     def asked, do: Process.get({__MODULE__, :asked})
+    def answer(reached?), do: Process.put({__MODULE__, :answer}, reached?)
   end
 
   setup do
@@ -335,7 +337,7 @@ defmodule Malachi.Console.MutationTest do
       end
     end
 
-    test "a re-plan refused after a stale apply records its own refusal, and nothing may have applied" do
+    test "a re-plan refused after a stale apply of a change never sent again records its own refusal" do
       for reason <- [:no_such_topic, :timeout] do
         assert {_status, %{"audit_id" => id} = problem, _response} =
                  apply_previewed(fn state -> {{:error, :range_changed}, Map.put(state, :plan_error, reason)} end)
@@ -358,7 +360,12 @@ defmodule Malachi.Console.MutationTest do
             :shutdown,
             {:raft, :timeout},
             {:raft, :nodedown},
-            {:raft, :shutdown}
+            {:raft, :shutdown},
+            # The last server tried, after the members before it were passed over: the leader among them may have
+            # taken the command and gone down.
+            :noproc,
+            :system_not_started,
+            {:raft, :noproc}
           ] do
         assert {503, %{"reason" => "outcome_unknown", "audit_id" => id}, _response} =
                  apply_previewed(fn state -> {{:error, reason}, state} end)
@@ -378,15 +385,6 @@ defmodule Malachi.Console.MutationTest do
 
       refute Map.has_key?(problem, "reason")
       assert [%{metadata: %{reason: "errors.ranges.no_survivor", outcome_unknown: false}}] = answered(id)
-
-      # A member that was not running took nothing.
-      for reason <- [:noproc, :system_not_started, {:raft, :noproc}] do
-        assert {_status, %{"audit_id" => id} = problem, _response} =
-                 apply_previewed(fn state -> {{:error, reason}, state} end)
-
-        refute Map.has_key?(problem, "reason"), inspect(reason)
-        assert [%{metadata: %{outcome_unknown: false}}] = answered(id)
-      end
     end
 
     test "a stale refusal that finds what the request asked for may be its own command sent again" do
@@ -406,6 +404,51 @@ defmodule Malachi.Console.MutationTest do
       assert response.status == 503
       assert [%{metadata: %{reason: "errors.cluster.control_plane_unavailable", outcome_unknown: true}}] = answered(id)
       assert {%{range: "r1", offset: 100}, %{expected: _}, {:ok, %{command: 150}}} = Reached.asked()
+    end
+
+    test "a stale refusal of a change that may be sent again is not known when the re-plan cannot say" do
+      Reached.answer(false)
+      %{"expected" => expected} = preview()
+      body = encode(%{"offset" => 100, "expected" => expected})
+
+      # A re-plan that is refused, times out, or crashes after the refusal.
+      for after_refusal <- [&Map.put(&1, :plan_error, :no_such_topic), &Map.put(&1, :plan_error, :timeout)] do
+        SealMutation.put_state(%{accepted: 120, reachable: false})
+        SealMutation.on_apply(fn state -> {{:error, :range_changed}, after_refusal.(state)} end)
+        response = Mutation.run(request(body), Reached, ["r1"], @subject, :apply)
+
+        assert response.status == 503
+        assert %{"reason" => "outcome_unknown", "audit_id" => id} = Jason.decode!(response.resp_body)
+
+        assert [%{metadata: %{reason: "errors.cluster.control_plane_unavailable", outcome_unknown: true}}] =
+                 answered(id)
+      end
+
+      log =
+        capture_log(fn ->
+          SealMutation.put_state(%{accepted: 120, reachable: false})
+          SealMutation.on_apply(fn _state -> {{:error, :range_changed}, %{accepted: :not_a_number}} end)
+          response = Mutation.run(request(body), Reached, ["r1"], @subject, :apply)
+
+          assert response.status == 503
+          assert %{"reason" => "outcome_unknown", "audit_id" => id} = Jason.decode!(response.resp_body)
+          assert [%{metadata: %{outcome_unknown: true}}] = answered(id)
+        end)
+
+      assert log =~ "crashed in plan"
+    end
+
+    test "a stale refusal of a change that may be sent again, whose re-plan finds another state, is a 409" do
+      Reached.answer(false)
+      %{"expected" => expected} = preview()
+      SealMutation.on_apply(fn state -> {{:error, :range_changed}, %{state | accepted: 150}} end)
+
+      response =
+        Mutation.run(request(encode(%{"offset" => 100, "expected" => expected})), Reached, ["r1"], @subject, :apply)
+
+      assert response.status == 409
+      assert %{"reason" => "changed", "audit_id" => id} = Jason.decode!(response.resp_body)
+      assert [%{metadata: %{outcome_unknown: false}}] = answered(id)
     end
 
     test "an apply that raises, exits or throws may have committed: answered so, logged with its trace" do
@@ -439,7 +482,7 @@ defmodule Malachi.Console.MutationTest do
       end
     end
 
-    test "a re-plan that raises after a stale apply is a 500, recorded once, and nothing applied" do
+    test "a re-plan that raises after a stale apply of a change never sent again is a 500, recorded once" do
       log =
         capture_log(fn ->
           assert {500, %{"type" => "errors.http.internal", "audit_id" => id}, _response} =

@@ -1424,17 +1424,20 @@ linearizably from the state machine that owns each object, never from a cache:
   between the check and the commit, answered with the same `409`, or with `changes: []` and
   `reason: "changed_and_restored"` when it has moved back since. It may also be the request's own command:
   `ra` sends it again to the next member of a vnode when the one it asked goes down, and the first may have
-  committed it. So when the state found is the one the request asked for (a deleted topic that is gone, a topic
-  bound to the policy asked for under the same root), the answer is `503 errors.cluster.control_plane_unavailable`
-  with `reason: "outcome_unknown"` instead;
+  committed it. So for a delete or a bind, whose commands go to a vnode, the answer is
+  `503 errors.cluster.control_plane_unavailable` with `reason: "outcome_unknown"` instead when planning again finds
+  what the request asked for (the topic it deleted gone, or another topic created under its name since; the topic
+  bound to the policy asked for under the same root), and equally when planning again fails or crashes, since it
+  then cannot tell;
 * a refusal that may follow a commit (a timeout, a broker or a leader lost mid-call, its node down or shut down,
-  directly or behind a vnode) keeps its own problem type and carries `reason: "outcome_unknown"` beside it; a member
-  that was not running (`noproc`) took nothing and says nothing more;
+  directly or behind a vnode) keeps its own problem type and carries `reason: "outcome_unknown"` beside it. So does a
+  member that was not running (`noproc`, `system_not_started`): that answer is only the last server tried, after the
+  members before it, a leader that took the command and went down among them, were passed over;
 * a crash of the apply itself (a raise, an exit or a throw) is `503 errors.cluster.control_plane_unavailable`
   with `reason: "outcome_unknown"` and the `audit_id`, since the change may have been made before it; the crash is
   logged with its trace;
-* a raise while planning again after a refusal is `500 errors.http.internal` with the `audit_id`: the apply had
-  already refused, so nothing was applied.
+* a raise while planning again after a refusal of any other change is `500 errors.http.internal` with the
+  `audit_id`: its command is never sent again, so the refusal proves nothing was applied.
 
 An index would refuse an apply for any change anywhere in the cluster; the object's own state refuses it
 only for a change that matters to it, and a value that moved and came back leaves the plan exact. A
@@ -1505,8 +1508,9 @@ sent only sizes and counts.
 
 Every error answer after the request entry also writes a `:mutation_failed` outcome on the node that served
 it, with the problem the client got and `outcome_unknown` exactly when that answer carries
-`reason: "outcome_unknown"`: a crash, a refusal that may follow a commit, or a stale refusal that finds what the
-request asked for. Any other stale refusal proves nothing of the request was committed. Most
+`reason: "outcome_unknown"`: a crash, a refusal that may follow a commit, or a stale refusal of a delete or a bind
+whose new plan finds what the request asked for or cannot say. Any other stale refusal proves nothing of the request
+was committed. Most
 changes write their own failure outcome as well; the two are told apart, the answer the client got and what the
 change recorded. A stale refusal found before the apply (`409` at the check) writes none: its request entry is
 already the failure.

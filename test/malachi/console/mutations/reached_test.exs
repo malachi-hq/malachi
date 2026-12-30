@@ -8,14 +8,17 @@ defmodule Malachi.Console.Mutations.ReachedTest do
   alias Malachi.Console.Mutations.DeleteTopic
 
   describe "a topic delete" do
-    test "reached when the topic is gone" do
-      assert DeleteTopic.reached?(%{topic: "orders"}, %{}, {:error, {:topic_not_found, "orders"}})
+    @plan %{command: %{root: 1}}
+
+    test "reached when the topic is gone, or another was created under its name since" do
+      assert DeleteTopic.reached?(%{topic: "orders"}, @plan, {:error, {:topic_not_found, "orders"}})
+      assert DeleteTopic.reached?(%{topic: "orders"}, @plan, {:ok, %{command: %{root: 2}}})
     end
 
-    test "not reached when the topic is there, under the same root or another, or the read failed" do
-      refute DeleteTopic.reached?(%{topic: "orders"}, %{}, {:ok, %{command: %{root: 1}}})
-      refute DeleteTopic.reached?(%{topic: "orders"}, %{}, {:error, {:topic_not_found, "other"}})
-      refute DeleteTopic.reached?(%{topic: "orders"}, %{}, {:error, :timeout})
+    test "not reached when the topic is still there under its root, or the read failed" do
+      refute DeleteTopic.reached?(%{topic: "orders"}, @plan, {:ok, %{command: %{root: 1}}})
+      refute DeleteTopic.reached?(%{topic: "orders"}, @plan, {:error, {:topic_not_found, "other"}})
+      refute DeleteTopic.reached?(%{topic: "orders"}, @plan, {:error, :timeout})
     end
   end
 
