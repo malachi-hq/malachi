@@ -257,7 +257,7 @@
     "/cli/token": {
       "post": {
         "operationId": "redeemCli",
-        "summary": "Exchange an approved code for a terminal's read-only session",
+        "summary": "Exchange an approved code for a terminal's session",
         "tags": [
           "session"
         ],
@@ -2292,6 +2292,7 @@
                       "node": "malachi@node-1",
                       "username": "ana",
                       "ip": "192.0.2.10",
+                      "via": "terminal",
                       "ip_binding": true,
                       "created_at": "2026-12-28T11:00:00Z",
                       "last_activity": "2026-12-28T11:59:58Z",
@@ -7873,7 +7874,7 @@
           },
           "read_only": {
             "type": "boolean",
-            "description": "True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role."
+            "description": "True for an API token, which no mutation accepts whatever its owner's role."
           },
           "role": {
             "anyOf": [
@@ -8517,7 +8518,7 @@
               "errors.auth.host_rejected",
               "errors.auth.invalid_credentials",
               "errors.auth.missing_role",
-              "errors.auth.read_only_session",
+              "errors.auth.terminal_cannot_approve",
               "errors.auth.read_only_token",
               "errors.auth.session_expired",
               "errors.auth.session_invalid",
@@ -10573,6 +10574,14 @@
           "ip": {
             "type": "string"
           },
+          "via": {
+            "type": "string",
+            "description": "How it was opened: by a login, or by a terminal whose login was approved in the browser.",
+            "enum": [
+              "login",
+              "terminal"
+            ]
+          },
           "ip_binding": {
             "type": "boolean"
           },
@@ -10594,6 +10603,7 @@
           "node",
           "username",
           "ip",
+          "via",
           "ip_binding",
           "created_at",
           "last_activity",

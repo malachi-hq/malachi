@@ -764,7 +764,10 @@ describe("Access", () => {
     await userEvent.click(screen.getByRole("tab", { name: "Grants" }));
     expect(within(await table("Grants")).getByRole("row", { name: /billing/ })).toHaveTextContent("orders");
     await userEvent.click(screen.getByRole("tab", { name: "Sessions" }));
-    expect(await table("Sessions")).toHaveTextContent("192.0.2.10");
+    const sessions = await table("Sessions");
+    expect(sessions).toHaveTextContent("192.0.2.10");
+    expect(within(sessions).getByRole("columnheader", { name: /Opened by/ })).toBeInTheDocument();
+    expect(within(sessions).getByRole("cell", { name: "terminal" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: "Lockouts" }));
     expect(await table("Lockouts")).toHaveTextContent("15 min");
   });

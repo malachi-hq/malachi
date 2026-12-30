@@ -1803,9 +1803,9 @@ defmodule Malachi.I18n do
       "en_US" =>
         "This code has expired, was used, or belongs to another node. Start the login again in the terminal, with the browser and the terminal on the same node."
     },
-    "errors.auth.read_only_session" => %{
-      "pt_BR" => "Uma sessão de terminal só lê: ela não pode mudar nada.",
-      "en_US" => "A terminal session only reads: it cannot change anything."
+    "errors.auth.terminal_cannot_approve" => %{
+      "pt_BR" => "Um terminal não pode aprovar o login de outro. Aprove em um navegador.",
+      "en_US" => "A terminal cannot approve another one's login. Approve it in a browser."
     },
     "errors.auth.csrf_rejected" => %{
       "pt_BR" => "Este login não veio da página de login do console. Recarregue a página e entre de novo.",

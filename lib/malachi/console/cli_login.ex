@@ -12,9 +12,10 @@ defmodule Malachi.Console.CliLogin do
   is 32 random bytes, kept here only as its SHA-256, lives two minutes and is spent by the first attempt to use
   it, right or wrong.
 
-  The session it buys only reads (`Malachi.Console.Access.read_only?/1`), whoever approved it: a person talked into
-  approving someone else's terminal gives away what they may see, and nothing they may change. It is refused if the
-  session that approved it has ended since, or if the user has been removed.
+  The session it buys does what whoever approved it may do, but approve another terminal (`Malachi.Console.Access`).
+  So a person talked into approving someone else's terminal gives away all of it, and what stands against that is the
+  page that asks them, the audit log, and an administrator who can end the session. It is refused if the session that
+  approved it has ended since, or if the user has been removed.
 
   What is pending lives in this node's memory, like the sessions, so a code is redeemed on the node that issued it. A
   restart forgets the pending ones.

@@ -284,11 +284,19 @@ The [terminal interface](terminal-ui.md) takes no password. It shows the web con
 and the node gives it a session of its own in exchange for a code (the authorization code flow of OAuth, with PKCE):
 
 - The code works once, for 120 seconds, on the node that gave it, and only with the secret of the program that asked.
-- The session **can only read**, whatever the account may do: it has no wire permission, every request but `GET` and
-  `HEAD` is refused, the wire protocol does not take it, and it cannot approve another login.
+- The session **does what the account may do** over HTTP: whoever holds it reads and changes everything you can. It
+  has no use on the wire protocol, and it cannot approve another login, which is refused with
+  `errors.auth.terminal_cannot_approve`.
 - It is not given if the browser session that approved it has ended by then, or the account was removed or created
   again. Once given it is a session of its own: signing out in the browser does not end it, revoking the user's does.
 - An API token cannot approve a login.
+
+So approve only a terminal you opened yourself. If you approved another's, revoke its session in Access > Sessions,
+where `Opened by` says which are terminals', and read in the audit log what it did: every entry of a request made with a
+session carries the session's digest and `via`, on every route. Revoking ends the session and undoes nothing. A terminal
+of an administrator can create accounts, change passwords and grant permissions like the administrator, and whoever
+made an account with it can sign in with that account, and approve a terminal from there. So that a terminal approves
+no other one limits a session that leaked, and does not contain an administrator's.
 
 It is audited as `cli_login_approved`, `cli_login_success` and `cli_login_failure`, with the digests of both sessions
 and both addresses, never the code. The routes are `POST /cli/authorize` and `POST /cli/token`; the second one spends

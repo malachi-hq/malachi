@@ -521,6 +521,14 @@ fn with(node: &FakeNode, path: &str, change: impl FnOnce(&mut Value)) {
     node.always(&path, Reply::json(200, &answer));
 }
 
+#[test]
+fn a_session_says_that_a_terminal_opened_it() {
+    let mut stage = console(NARROW);
+    stage.keys("9]]");
+    let text = stage.text();
+    assert!(text.contains("Opened by") && text.contains(" terminal "), "{text}");
+}
+
 /// The live view of a cluster without a topic.
 fn no_topics() -> Value {
     json!({ "system": { "run_queue": 0, "process_count": 1 }, "topics": [], "available": true, "serving": null })

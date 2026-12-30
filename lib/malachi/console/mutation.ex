@@ -184,7 +184,13 @@ defmodule Malachi.Console.Mutation do
   """
   @spec run(Plug.Conn.t(), module(), [String.t()], Access.subject(), :dry_run | :apply) :: Plug.Conn.t()
   def run(conn, module, params, subject, mode) do
-    context = %{module: module, mode: mode, actor: Access.actor(subject), ip: IPAddress.format(conn.remote_ip)}
+    context = %{
+      module: module,
+      mode: mode,
+      actor: Access.actor(subject),
+      ip: IPAddress.format(conn.remote_ip),
+      credential: Access.credential(subject)
+    }
 
     with :ok <- RequestGuard.check(conn, subject),
          {:ok, body, conn} <- RequestBody.read_json(conn),
@@ -454,10 +460,15 @@ defmodule Malachi.Console.Mutation do
   # Refused before any work: recorded without the wait, which a caller with no credential that counts could
   # otherwise make every request pay.
   defp refuse_early(conn, context, reason) do
-    AuditLog.log_event(event(context.mode), %{username: context.actor, ip: context.ip}, action(context), :failure, %{
-      mutation: context.module.name(),
-      reason: problem_type(reason)
-    })
+    metadata = Map.merge(context.credential, %{mutation: context.module.name(), reason: problem_type(reason)})
+
+    AuditLog.log_event(
+      event(context.mode),
+      %{username: context.actor, ip: context.ip},
+      action(context),
+      :failure,
+      metadata
+    )
 
     problem(conn, reason, nil)
   end
@@ -468,7 +479,7 @@ defmodule Malachi.Console.Mutation do
       context.actor,
       action(context),
       result,
-      Map.put(metadata, :mutation, context.module.name()),
+      metadata |> Map.merge(context.credential) |> Map.put(:mutation, context.module.name()),
       ip: context.ip,
       render: &problem_type/1
     )

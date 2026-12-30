@@ -68,7 +68,7 @@ fn a_node_is_named_by_its_origin_and_never_reached_in_the_clear_by_accident() {
 }
 
 #[tokio::test]
-async fn a_code_buys_a_session_that_only_reads_and_ends_with_a_logout() {
+async fn a_code_buys_a_session_that_ends_with_a_logout() {
     let node = FakeNode::start();
     let session = signed_in(&node).await;
     let me = session.read(&api::GetMe).await.unwrap();

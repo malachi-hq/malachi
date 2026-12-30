@@ -465,7 +465,7 @@ pub struct Me {
     pub username: Option<Text>,
     /// False while authentication is disabled.
     pub authenticated: bool,
-    /// True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role.
+    /// True for an API token, which no mutation accepts whatever its owner's role.
     pub read_only: bool,
     pub role: Option<Role>,
     pub capabilities: Vec<MeCapability>,
@@ -970,6 +970,8 @@ pub struct Session {
     pub node: Text,
     pub username: Option<Text>,
     pub ip: Text,
+    /// How it was opened: by a login, or by a terminal whose login was approved in the browser.
+    pub via: SessionVia,
     pub ip_binding: bool,
     pub created_at: Text,
     pub last_activity: Text,
@@ -990,6 +992,14 @@ pub struct SessionPage {
     pub unsupported_nodes: Vec<Text>,
     /// Present only when the membership could not be read, so the other nodes were not asked.
     pub membership: Option<Membership>,
+}
+
+words! {
+    /// How it was opened: by a login, or by a terminal whose login was approved in the browser.
+    SessionVia {
+        Login = "login",
+        Terminal = "terminal",
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

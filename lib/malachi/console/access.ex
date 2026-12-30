@@ -60,12 +60,15 @@ defmodule Malachi.Console.Access do
   has applied it; a node cut off from the leader goes on admitting a revoked token until it rejoins, and
   only an expiry, or that cutoff when one is set, bounds that.
 
-  ## Terminal sessions are read-only
+  ## Terminal sessions
 
-  A session a terminal got through the browser (`Malachi.Console.CliLogin`) has the role of the user who
-  approved it, and changes nothing: `admit/3` refuses it every method but `GET` and `HEAD` as
-  `{:error, :read_only_session}`, whichever route it is for. So neither can approve another terminal, which is
-  what `POST /cli/authorize` does, and one that leaks is not renewed by whoever has it.
+  A session a terminal got through the browser (`Malachi.Console.CliLogin`) does what the user who approved it may
+  do, with one exception: it does not approve another terminal, which is what `POST /cli/authorize` does, and is
+  refused there as `{:error, :terminal_cannot_approve}`. So whoever holds one that leaked cannot renew it by itself.
+  That bounds a session and not an administrator, who can create an account and sign in as it.
+
+  What a request is recorded with says which session made it, by its digest, and `via` whether it was a terminal's,
+  on every route.
 
   ## Rate limits
 
@@ -104,7 +107,7 @@ defmodule Malachi.Console.Access do
   @typedoc """
   Who is asking. `session` is the digest of the credential (`session_digest/1`), a session's or an API
   token's; `api_token` is set only for the latter. `via` is how a session was opened, and `nil` without one.
-  An API token and a terminal's session make the subject read-only (`read_only?/1`).
+  An API token makes the subject read-only (`read_only?/1`).
   """
   @type subject :: %{
           username: String.t() | nil,
@@ -376,12 +379,10 @@ defmodule Malachi.Console.Access do
   end
 
   @doc """
-  Whether `subject` came in with an API token or a terminal's session, and so may change nothing, whoever
-  owns it. `admit/3` refuses it before the role is looked at, and a surface that changes something on a path
+  Whether `subject` came in with an API token, and so may change nothing, whoever owns it. `admit/3` refuses it before the role is looked at, and a surface that changes something on a path
   `admit/3` lets an API token reach asks here too.
   """
   @spec read_only?(subject()) :: boolean()
-  def read_only?(%{via: :terminal}), do: true
   def read_only?(%{api_token: api_token}), do: api_token != nil
 
   @doc """
@@ -468,7 +469,7 @@ defmodule Malachi.Console.Access do
           {:ok, subject()}
           | resolve_error()
           | {:error, {:missing_role, ConsoleRole.t(), ConsoleRole.t() | nil}}
-          | {:error, :read_only_token | :read_only_session}
+          | {:error, :read_only_token | :terminal_cannot_approve}
   def admit(token, level, request) do
     if auth_enabled?() do
       outcome =
@@ -484,11 +485,10 @@ defmodule Malachi.Console.Access do
     end
   end
 
-  # Neither changes anything, whatever role its owner holds: refused before the role is read, so the answer names
-  # the credential, not a role it would lack anyway. The other writes an API token could name need a role above its
-  # ceiling, while a terminal's session has its user's.
+  # Refused before the role is read, so the answer names the credential, not a role it would lack anyway. The other
+  # writes an API token could name need a role above its ceiling.
   defp writable(%{via: :terminal}, request),
-    do: if(to_string(request.method) in ["GET", "HEAD"], do: :ok, else: {:error, :read_only_session})
+    do: if(approves_terminal?(request.path), do: {:error, :terminal_cannot_approve}, else: :ok)
 
   defp writable(%{api_token: nil}, _request), do: :ok
 
@@ -504,29 +504,35 @@ defmodule Malachi.Console.Access do
 
   defp refused_by({:error, missing} = refusal, subject, request) do
     Metrics.increment_dashboard_auth_failed()
-    metadata = Map.merge(%{reason: missing}, token_metadata(subject))
+    metadata = Map.merge(%{reason: missing}, credential(subject))
     audit(:dashboard_auth_failure, subject.username, request, :failure, metadata)
     refusal
   end
 
-  # What an event says of the API token behind it. A session says nothing here, as before.
-  defp token_metadata(%{api_token: %{name: name}, session: digest}), do: %{token_name: name, token_digest: digest}
-  defp token_metadata(%{api_token: nil}), do: %{}
+  @doc """
+  What an audit entry says of the credential `subject` came with: an API token's name and digest, or a session's
+  digest and `via`, how it was opened. Never the credential. Nothing with authentication disabled.
+  """
+  @spec credential(subject() | map()) :: map()
+  def credential(%{api_token: %{name: name}, session: digest}), do: %{token_name: name, token_digest: digest}
+  def credential(%{session: digest, via: via}) when is_binary(digest), do: %{session: digest, via: via}
+  def credential(_anonymous), do: %{}
 
+  # The same of a credential that named nobody: only an API token's digest is worth following.
   defp token_metadata(credential) when is_binary(credential),
     do: if(ApiToken.api_token?(credential), do: %{token_digest: session_digest(credential)}, else: %{})
 
   defp record({:ok, subject} = admitted, request, _token) do
-    metadata = Map.merge(%{method: request.method}, token_metadata(subject))
+    metadata = Map.merge(%{method: request.method}, credential(subject))
     audit(:dashboard_access, subject.username, request, :success, metadata)
     admitted
   end
 
-  # A role refusal, and a read-only token's on a mutation, were recorded where they happened, with the user
+  # A role refusal, and one that names the credential, were recorded where they happened, with the user
   # they belong to.
   defp record({:error, {:missing_role, _required, _role}} = refusal, _request, _token), do: refusal
   defp record({:error, :read_only_token} = refusal, _request, _token), do: refusal
-  defp record({:error, :read_only_session} = refusal, _request, _token), do: refusal
+  defp record({:error, :terminal_cannot_approve} = refusal, _request, _token), do: refusal
   defp record({:error, :authentication_required} = refusal, _request, _token), do: refusal
 
   defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request, token) do

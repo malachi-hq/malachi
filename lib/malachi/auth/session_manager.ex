@@ -62,7 +62,7 @@ defmodule Malachi.Auth.SessionManager do
   - `user_created_at` - When the user who logged in was created, read before their credentials were checked. It tells
     them from another user given the same name later (`Malachi.Auth.RemovedUsers`), which ends a session without it
   - `via` - How it was opened: `:login`, or `:terminal` for one a terminal got through the browser
-    (`Malachi.Console.CliLogin`), which only reads (`Malachi.Console.Access.read_only?/1`)
+    (`Malachi.Console.CliLogin`), which approves no other terminal (`Malachi.Console.Access`)
 
   ## Returns
 
@@ -457,6 +457,7 @@ defmodule Malachi.Auth.SessionManager do
       created_at: session_data.created_at,
       expires_at: session_data.expires_at,
       last_activity: session_data.last_activity,
+      via: session_data.via,
       ip_binding_disabled: Map.get(session_data, :ip_binding_disabled, false),
       time_until_expiry: session_data.expires_at - now
     }
