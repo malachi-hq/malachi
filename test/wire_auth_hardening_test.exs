@@ -12,6 +12,7 @@ defmodule Malachi.WireAuthHardeningTest do
 
   alias Malachi.Auth
   alias Malachi.Auth.LockoutManager
+  alias Malachi.Auth.SessionManager
   alias Malachi.RateLimiter
   alias Malachi.TCPAcceptorPool
   alias Malachi.Test.BackgroundWrites
@@ -84,6 +85,16 @@ defmodule Malachi.WireAuthHardeningTest do
     {code, payload} = TCPHelper.request(socket, Wire.token_auth_key(), 1, Wire.encode_token_auth_req(jwt))
     :gen_tcp.close(socket)
     {code == Wire.ok_code(), Wire.decode_auth_resp(payload)}
+  end
+
+  # Turns token logins on, for tokens signed with the key it answers.
+  defp accept_tokens! do
+    {sign, verify} = JwtFixtures.rs256_keypair()
+    Application.put_env(:malachi, :oidc_auth, true)
+    Application.put_env(:malachi, :oidc_public_key, verify.jwk |> JOSE.JWK.to_pem() |> elem(1))
+    Application.put_env(:malachi, :oidc_issuer, @issuer)
+    Application.put_env(:malachi, :oidc_audience, @audience)
+    sign
   end
 
   # One password handshake on a fresh connection: `:ok` or `{:error, reason}`.
@@ -192,14 +203,23 @@ defmodule Malachi.WireAuthHardeningTest do
       :gen_tcp.close(socket)
     end
 
+    # A console session is a bearer token of the HTTP side, and one a terminal obtained is read only: neither is a
+    # credential here, as a token or as a password, so it never produces and never commits a position.
+    test "the token of a console session opens no connection" do
+      accept_tokens!()
+      username = user!([:produce, :consume])
+
+      for via <- [:login, :terminal] do
+        {:ok, session} = SessionManager.create_session(username, [], "127.0.0.1", "test", nil, via)
+        assert {false, "invalid_credentials"} = token_login(session)
+        assert login(username, session) == {:error, "invalid_credentials"}
+      end
+    end
+
     # A token handshake is refused before its token is checked once the limit is spent, so it never reaches
     # the identity provider's key; the limit is the address's, shared with the password handshakes.
     test "the limit counts token handshakes too, in the same bucket as passwords" do
-      {sign, verify} = JwtFixtures.rs256_keypair()
-      Application.put_env(:malachi, :oidc_auth, true)
-      Application.put_env(:malachi, :oidc_public_key, verify.jwk |> JOSE.JWK.to_pem() |> elem(1))
-      Application.put_env(:malachi, :oidc_issuer, @issuer)
-      Application.put_env(:malachi, :oidc_audience, @audience)
+      sign = accept_tokens!()
       username = user!([:produce])
       claims = %{"iss" => @issuer, "aud" => @audience, "sub" => username, "exp" => System.system_time(:second) + 300}
       jwt = JwtFixtures.sign(sign, claims)
