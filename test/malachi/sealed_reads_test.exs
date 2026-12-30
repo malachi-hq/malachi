@@ -358,6 +358,8 @@ defmodule Malachi.Broker.SealedReadsTest do
     :ok = :peer.call(peer, :persistent_term, :put, [{ReplicationServer, :directory, :replication}, ctx.tmp_dir])
     settings = %{sealed_files: 5, large_frame_bytes: 1}
     {:ok, _pid} = :peer.call(peer, GenServer, :start, [ConsumeLimits, [settings: settings], [name: ConsumeLimits]])
+    :peer.call(peer, ConsumeCounters, :create, [])
+    server_reads = fn -> :peer.call(peer, ConsumeCounters, :snapshot, [])[{:sealed_read, :server}] end
     read = {SealedReads, :read, [:k, segment, 0, 1, @limits]}
 
     for spare <- 0..1,
@@ -374,7 +376,9 @@ defmodule Malachi.Broker.SealedReadsTest do
     end
 
     assert page.(:replication) == {:error, {:storage, :emfile}}
+    assert server_reads.() == 0
     assert page.({:replication, :"other@127.0.0.1"}) == {:error, :unreachable}
+    assert server_reads.() == 1
   end
 
   test "the directory of a server is known for one on this node only", ctx do
