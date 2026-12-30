@@ -21,6 +21,8 @@ defmodule Malachi.Auth do
   alias Malachi.Telemetry
 
   @sessions_table :malachi_sessions
+  # Who a change is recorded as made by when the caller does not say.
+  @local_actor "local call"
 
   @doc "Starts the auth server, which owns the in-memory user and session ETS tables."
   def start_link(_) do
@@ -204,12 +206,13 @@ defmodule Malachi.Auth do
   a version refusal (`Malachi.Cluster.MachineVersion.refusal?/1`) when a role is given on a cluster still
   below machine version 5, or `{:error, :persist_failed}`. A username `Malachi.AdminCall.name?/1` does not
   take, or a password that is not a string, is `{:error, :invalid_request}`: checked here, in the caller, so
-  no surface that takes them from a client has to.
+  no surface that takes them from a client has to. Any other outcome is audited as `user_created` under `actor`,
+  never with the password.
   """
-  @spec add_user(String.t(), String.t(), [atom()], ConsoleRole.t() | nil) :: :ok | {:error, term()}
-  def add_user(username, password, permissions \\ [:produce, :consume], role \\ nil) do
+  @spec add_user(String.t(), String.t(), [atom()], ConsoleRole.t() | nil, String.t()) :: :ok | {:error, term()}
+  def add_user(username, password, permissions \\ [:produce, :consume], role \\ nil, actor \\ @local_actor) do
     if AdminCall.name?(username) and is_binary(password),
-      do: GenServer.call(__MODULE__, {:add_user, username, password, permissions, role}),
+      do: GenServer.call(__MODULE__, {:add_user, username, password, permissions, role, actor}),
       else: {:error, :invalid_request}
   end
 
@@ -303,18 +306,21 @@ defmodule Malachi.Auth do
   `actor`, whatever the outcome.
   """
   @spec remove_user(String.t(), String.t()) :: :ok | {:error, :persist_failed}
-  def remove_user(username, actor \\ "local call") do
+  def remove_user(username, actor \\ @local_actor) do
     GenServer.call(__MODULE__, {:remove_user, username, actor})
   end
 
   @doc """
-  Changes user password. A username or a password that is not a string is `{:error, :invalid_request}`.
+  Changes user password. A username or a password that is not a string is `{:error, :invalid_request}`. Any other
+  outcome is audited as `password_changed` under `actor`, never with the password.
   """
-  @spec change_password(String.t(), String.t()) :: :ok | {:error, term()}
-  def change_password(username, new_password) when is_binary(username) and is_binary(new_password),
-    do: GenServer.call(__MODULE__, {:change_password, username, new_password})
+  @spec change_password(String.t(), String.t(), String.t()) :: :ok | {:error, term()}
+  def change_password(username, new_password, actor \\ @local_actor)
 
-  def change_password(_username, _new_password), do: {:error, :invalid_request}
+  def change_password(username, new_password, actor) when is_binary(username) and is_binary(new_password),
+    do: GenServer.call(__MODULE__, {:change_password, username, new_password, actor})
+
+  def change_password(_username, _new_password, _actor), do: {:error, :invalid_request}
 
   @doc """
   Lists all users (without passwords).
@@ -326,24 +332,50 @@ defmodule Malachi.Auth do
   @doc """
   Grants `username` a per-topic ACL: `operation` (`:produce`/`:consume`) on `pattern` (an exact topic, or a
   `*`-suffixed prefix like `\"orders.*\"`). Returns `:ok`, or `{:error, :invalid_acl}` for a bad
-  operation, or a pattern that is not text (`Malachi.AdminCall.name?/1`).
+  operation, or a pattern that is not text (`Malachi.AdminCall.name?/1`). Any other outcome is audited as
+  `acl_granted` under `actor`.
   """
-  @spec grant_acl(String.t(), atom(), String.t()) :: :ok | {:error, term()}
-  def grant_acl(username, operation, pattern) when operation in @acl_operations and is_binary(pattern) do
+  @spec grant_acl(String.t(), atom(), String.t(), String.t()) :: :ok | {:error, term()}
+  def grant_acl(username, operation, pattern, actor \\ @local_actor)
+
+  def grant_acl(username, operation, pattern, actor) when operation in @acl_operations and is_binary(pattern) do
     if AdminCall.name?(pattern),
-      do: AclStore.grant(username, operation, AclRegistry.parse_resource(pattern)),
+      do:
+        username
+        |> AclStore.grant(operation, AclRegistry.parse_resource(pattern))
+        |> acl_outcome(:acl_granted, "grant_acl", username, operation, pattern, actor),
       else: {:error, :invalid_acl}
   end
 
-  def grant_acl(_username, _operation, _pattern), do: {:error, :invalid_acl}
+  def grant_acl(_username, _operation, _pattern, _actor), do: {:error, :invalid_acl}
 
-  @doc "Revokes a per-topic ACL grant (idempotent). Returns `:ok` or `{:error, reason}`."
-  @spec revoke_acl(String.t(), atom(), String.t()) :: :ok | {:error, term()}
-  def revoke_acl(username, operation, pattern) when operation in @acl_operations and is_binary(pattern) do
-    AclStore.revoke(username, operation, AclRegistry.parse_resource(pattern))
+  @doc """
+  Revokes a per-topic ACL grant (idempotent). Returns `:ok` or `{:error, reason}`. Audited as `acl_revoked` under
+  `actor`, but for a bad operation or pattern.
+  """
+  @spec revoke_acl(String.t(), atom(), String.t(), String.t()) :: :ok | {:error, term()}
+  def revoke_acl(username, operation, pattern, actor \\ @local_actor)
+
+  def revoke_acl(username, operation, pattern, actor) when operation in @acl_operations and is_binary(pattern) do
+    username
+    |> AclStore.revoke(operation, AclRegistry.parse_resource(pattern))
+    |> acl_outcome(:acl_revoked, "revoke_acl", username, operation, pattern, actor)
   end
 
-  def revoke_acl(_username, _operation, _pattern), do: {:error, :invalid_acl}
+  def revoke_acl(_username, _operation, _pattern, _actor), do: {:error, :invalid_acl}
+
+  defp acl_outcome(result, event, action, username, operation, pattern, actor),
+    do: audited(result, event, action, actor, %{target: username, operation: operation, resource: pattern})
+
+  # Audits a change of an account by its outcome, and answers with it. For what runs in the loop it is called there,
+  # rather than by the caller: the write is bounded below the caller's timeout (`Malachi.Auth.UserServer`), so the
+  # event is written for every outcome, a timeout included.
+  defp audited(result, event, action, actor, metadata) do
+    status = if result == :ok, do: :success, else: :failure
+    entry = Map.put(metadata, :result, inspect(result))
+    Malachi.AuditLog.log_event(event, %{username: actor}, action, status, entry)
+    result
+  end
 
   @doc "Lists `username`'s ACL grants as `%{operation, resource}` maps (resource rendered as its pattern string)."
   @spec list_acls(String.t()) :: [%{operation: atom(), resource: String.t()}]
@@ -434,10 +466,13 @@ defmodule Malachi.Auth do
   end
 
   @impl true
-  def handle_call({:add_user, username, password, permissions, role}, _from, state) do
+  def handle_call({:add_user, username, password, permissions, role, actor}, _from, state) do
     hash = hash_password(password)
+    granted = %{target: username, permissions: permissions, role: role}
 
-    case UserStore.insert_user(username, hash, permissions, role) do
+    case username
+         |> UserStore.insert_user(hash, permissions, role)
+         |> audited(:user_created, "add_user", actor, granted) do
       :ok ->
         Logger.info(I18n.t(:user_created, username: username))
         {:reply, :ok, state}
@@ -465,17 +500,7 @@ defmodule Malachi.Auth do
           store_failure(error)
       end
 
-    # Audited here, in the loop, rather than by the caller: the write is bounded below the caller's
-    # timeout (`Malachi.Auth.UserServer`), so the event is written for every outcome, a timeout included.
-    Malachi.AuditLog.log_event(
-      :user_role_changed,
-      %{username: actor},
-      "set_role",
-      if(result == :ok, do: :success, else: :failure),
-      %{target: username, role: role, result: inspect(result)}
-    )
-
-    {:reply, result, state}
+    {:reply, audited(result, :user_role_changed, "set_role", actor, %{target: username, role: role}), state}
   end
 
   @impl true
@@ -494,16 +519,8 @@ defmodule Malachi.Auth do
   def handle_call({:remove_user, username, actor}, {caller, _tag}, state) do
     result = UserStore.delete_user(username)
 
-    # In the loop, as `set_role` is, and before the sessions end, so the entries read in the order of what happened.
-    Malachi.AuditLog.log_event(
-      :user_removed,
-      %{username: actor},
-      "remove_user",
-      if(result == :ok, do: :success, else: :failure),
-      %{target: username, result: inspect(result)}
-    )
-
-    case result do
+    # Before the sessions end, so the entries read in the order of what happened.
+    case audited(result, :user_removed, "remove_user", actor, %{target: username}) do
       :ok ->
         RemovedUsers.removed(username, actor, caller)
         # Drop the user's per-topic ACL grants too, so a deleted username leaves no dangling authorization
@@ -519,10 +536,12 @@ defmodule Malachi.Auth do
   end
 
   @impl true
-  def handle_call({:change_password, username, new_password}, _from, state) do
+  def handle_call({:change_password, username, new_password, actor}, _from, state) do
     new_hash = hash_password(new_password)
 
-    case UserStore.update_password(username, new_hash) do
+    case username
+         |> UserStore.update_password(new_hash)
+         |> audited(:password_changed, "change_password", actor, %{target: username}) do
       :ok ->
         Logger.info(I18n.t(:password_changed, username: username))
         {:reply, :ok, state}
@@ -542,15 +561,7 @@ defmodule Malachi.Auth do
     result = token_failure(result)
     if result == :ok, do: Logger.info(I18n.t(event, username: owner, name: name))
 
-    Malachi.AuditLog.log_event(
-      event,
-      %{username: actor},
-      Atom.to_string(event),
-      if(result == :ok, do: :success, else: :failure),
-      Map.merge(metadata, %{target: owner, name: name, result: inspect(result)})
-    )
-
-    result
+    audited(result, event, Atom.to_string(event), actor, Map.merge(metadata, %{target: owner, name: name}))
   end
 
   @doc false

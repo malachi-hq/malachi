@@ -58,11 +58,11 @@ defmodule Malachi.Console.Users do
 
   @doc "Applies a write: `method` on the segments after `/users`, with the decoded `body`, as `actor`."
   @spec write(String.t(), [String.t()], term(), String.t()) :: result()
-  def write("POST", [], body, _actor), do: create(body)
+  def write("POST", [], body, actor), do: create(body, actor)
   def write("DELETE", [username], _body, actor), do: username |> Auth.remove_user(actor) |> done()
 
-  def write("PUT", [username, "password"], %{"password" => password}, _actor),
-    do: username |> Auth.change_password(password) |> done()
+  def write("PUT", [username, "password"], %{"password" => password}, actor),
+    do: username |> Auth.change_password(password, actor) |> done()
 
   def write("PUT", [username, "role"], %{"role" => raw}, actor) do
     case ConsoleRole.parse(raw) do
@@ -71,27 +71,27 @@ defmodule Malachi.Console.Users do
     end
   end
 
-  def write("POST", [username, "acls"], body, _actor),
-    do: with_acl(body, &(username |> Auth.grant_acl(&1, &2) |> done(201)))
+  def write("POST", [username, "acls"], body, actor),
+    do: with_acl(body, &(username |> Auth.grant_acl(&1, &2, actor) |> done(201)))
 
-  def write("DELETE", [username, "acls"], body, _actor),
-    do: with_acl(body, &(username |> Auth.revoke_acl(&1, &2) |> done()))
+  def write("DELETE", [username, "acls"], body, actor),
+    do: with_acl(body, &(username |> Auth.revoke_acl(&1, &2, actor) |> done()))
 
   def write(_method, _path, _body, _actor), do: {:error, :invalid_request}
 
-  defp create(%{"username" => username, "password" => password} = body)
+  defp create(%{"username" => username, "password" => password} = body, actor)
        when is_binary(username) and is_binary(password) do
     with {:permissions, {:ok, permissions}} <-
            {:permissions, Auth.parse_permissions(Map.get(body, "permissions", ["produce", "consume"]))},
          {:role, {:ok, role}} <- {:role, ConsoleRole.parse(Map.get(body, "role"))} do
-      username |> Auth.add_user(password, permissions, role) |> done(201)
+      username |> Auth.add_user(password, permissions, role, actor) |> done(201)
     else
       {:permissions, :error} -> {:error, :invalid_permissions}
       {:role, :error} -> {:error, :invalid_role}
     end
   end
 
-  defp create(_malformed), do: {:error, :invalid_request}
+  defp create(_malformed, _actor), do: {:error, :invalid_request}
 
   defp with_acl(%{"operation" => operation, "pattern" => pattern}, fun) when is_binary(pattern) do
     case Auth.parse_acl_operation(operation) do

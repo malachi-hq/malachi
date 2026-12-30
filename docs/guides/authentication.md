@@ -172,7 +172,8 @@ MALACHI_DEFAULT_USERS="admin:pw:admin;ops:pw2::viewer"         # user:password:p
 ```
 
 Managing roles is user management, so it takes the console `admin` role over HTTP and the wire `admin`
-permission over the binary protocol. Every change is audited as `user_role_changed`, with who made it.
+permission over the binary protocol. Every change is audited as `user_role_changed`, with who made it, and so are the
+others: `user_created`, `password_changed`, `user_removed`, `acl_granted` and `acl_revoked`. No entry has a password.
 
 A role change takes effect on the user's **next request** on each node, as soon as that node's replica of
 the user store has applied it: the session only proves who the user is, and the role is read on each

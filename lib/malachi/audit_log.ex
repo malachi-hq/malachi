@@ -62,6 +62,12 @@ defmodule Malachi.AuditLog do
   - `:topic_hold_released` - An administrator released a topic's legal hold
   - `:topic_deleted` - An administrator deleted a topic (`Malachi.Topics.delete/4`); a topic under a legal
     hold is refused, and the refusal is recorded like any other
+  - `:user_created` - An administrator created a user (`Malachi.Auth.add_user/5`): the account as `target`, its wire
+    permissions and its console role, never the password. The users a node creates from its configuration get none
+  - `:password_changed` - An administrator changed a user's password (`Malachi.Auth.change_password/3`), the account
+    as `target`, never the password
+  - `:acl_granted`, `:acl_revoked` - An administrator granted or revoked a topic permission
+    (`Malachi.Auth.grant_acl/4`, `Malachi.Auth.revoke_acl/4`): the account as `target`, the operation and the resource
   - `:user_removed` - An administrator removed a user (`Malachi.Auth.remove_user/2`), the account as `target`
   - `:user_role_changed` - An administrator set or removed a user's console role (`Malachi.Auth.set_role/3`)
   - `:api_token_created` - An administrator created a read-only API token (`Malachi.Auth.create_api_token/4`),

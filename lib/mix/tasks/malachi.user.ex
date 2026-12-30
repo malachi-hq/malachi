@@ -108,8 +108,10 @@ defmodule Mix.Tasks.Malachi.User do
   def execute(["create", username, password], opts, call) do
     with {:perms, {:ok, perms}} <- {:perms, Malachi.Auth.parse_permissions(permissions(opts))},
          {:role, {:ok, role}} <- {:role, ConsoleRole.parse(opts[:role])} do
-      args = if role, do: [username, password, perms, role], else: [username, password, perms]
-      finish(call.(Malachi.Auth, :add_user, args), "created user #{username} #{inspect(perms)}#{role_note(role)}")
+      finish(
+        call.(Malachi.Auth, :add_user, [username, password, perms, role, @actor]),
+        "created user #{username} #{inspect(perms)}#{role_note(role)}"
+      )
     else
       {:perms, :error} -> {:error, "invalid permissions (allowed: admin, produce, consume)"}
       {:role, :error} -> {:error, @invalid_role}
@@ -131,7 +133,7 @@ defmodule Mix.Tasks.Malachi.User do
 
   def execute(["passwd", username, new_password], _opts, call) do
     finish(
-      call.(Malachi.Auth, :change_password, [username, new_password]),
+      call.(Malachi.Auth, :change_password, [username, new_password, @actor]),
       "changed password for #{username} (any API tokens they own still work: see token list #{username})"
     )
   end

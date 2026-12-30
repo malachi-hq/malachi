@@ -31,6 +31,8 @@ defmodule Mix.Tasks.Malachi.Acl do
 
   @switches [node: :string, cookie: :string]
 
+  @actor "mix malachi.acl"
+
   @impl Mix.Task
   def run(argv) do
     case Options.parse(argv, @switches) do
@@ -84,7 +86,7 @@ defmodule Mix.Tasks.Malachi.Acl do
   # Parses the operation string locally (atom-safe), then runs the Auth ACL call through the seam.
   defp acl_command(call, fun, username, operation, pattern, message) do
     case Malachi.Auth.parse_acl_operation(operation) do
-      {:ok, op} -> finish(call.(Malachi.Auth, fun, [username, op, pattern]), message)
+      {:ok, op} -> finish(call.(Malachi.Auth, fun, [username, op, pattern, @actor]), message)
       :error -> {:error, "invalid operation (allowed: produce, consume)"}
     end
   end

@@ -727,8 +727,12 @@ defmodule Malachi.TCPProtocol do
       {username, password, perm_strings} = Wire.decode_create_user_req(payload)
 
       case Malachi.Auth.parse_permissions(perm_strings) do
-        {:ok, permissions} -> ok_or_error(correlation_id, Malachi.Auth.add_user(username, password, permissions), <<>>)
-        :error -> Wire.encode_error(correlation_id, :invalid_permissions)
+        {:ok, permissions} ->
+          created = Malachi.Auth.add_user(username, password, permissions, nil, session.username)
+          ok_or_error(correlation_id, created, <<>>)
+
+        :error ->
+          Wire.encode_error(correlation_id, :invalid_permissions)
       end
     end)
   end
@@ -743,7 +747,7 @@ defmodule Malachi.TCPProtocol do
   defp change_password(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       {username, new_password} = Wire.decode_change_password_req(payload)
-      ok_or_error(correlation_id, Malachi.Auth.change_password(username, new_password), <<>>)
+      ok_or_error(correlation_id, Malachi.Auth.change_password(username, new_password, session.username), <<>>)
     end)
   end
 
@@ -778,14 +782,14 @@ defmodule Malachi.TCPProtocol do
   defp grant_acl(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       {username, operation, pattern} = Wire.decode_acl_req(payload)
-      apply_acl(correlation_id, operation, &Malachi.Auth.grant_acl(username, &1, pattern))
+      apply_acl(correlation_id, operation, &Malachi.Auth.grant_acl(username, &1, pattern, session.username))
     end)
   end
 
   defp revoke_acl(correlation_id, payload, session) do
     with_permission(session, :admin, correlation_id, fn ->
       {username, operation, pattern} = Wire.decode_acl_req(payload)
-      apply_acl(correlation_id, operation, &Malachi.Auth.revoke_acl(username, &1, pattern))
+      apply_acl(correlation_id, operation, &Malachi.Auth.revoke_acl(username, &1, pattern, session.username))
     end)
   end
 
