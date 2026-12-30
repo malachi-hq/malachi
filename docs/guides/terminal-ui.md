@@ -54,8 +54,9 @@ yourself, and never send a code to anyone.
 
 The session lasts as long as one of the console (`MALACHI_SESSION_TIMEOUT_SEC`, an hour by default), has the console
 role of whoever approved it, and can read and nothing else. It lives in the program's memory, never in a file. Quitting
-ends it. If the node cannot be told, the program says so as it leaves, and the session lasts there until it expires. An
-administrator sees it in Access like any other, and can revoke it.
+ends the session you are in. If the node cannot be told, the program says so as it leaves, and the session lasts there
+until it expires. So does one that a login opened and lost the connection to, which the program may not know of. An
+administrator sees each in Access like any other, and can revoke it.
 
 **Point it at one node, not at a load balancer.** The code and the session live in the memory of one node, so the
 program and the browser have to reach the same one. When the browser needs another address for it, pass that address as

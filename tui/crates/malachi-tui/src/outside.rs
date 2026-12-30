@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -148,15 +148,17 @@ async fn forward<T>(mut from: mpsc::Receiver<T>, to: mpsc::Sender<Message>, told
     }
 }
 
-/// Writes `value` to a file that was not there, which only its owner reads. It has its name once it is whole, so one that
-/// is cut short, even by the machine going down, is never taken for the value.
+/// Writes `value` to a file that was not there, which only its owner reads. Where the file system has links it has its
+/// name once it is whole, so one that is cut short is never taken for the value. What a program that is over leaves of
+/// one is a hidden file whose name ends in `.part`.
 fn write_new(path: &Path, value: &[u8]) -> Result<(), NotSaved> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    write_and_name(path, value, |part, path| fs::hard_link(part, path))
+}
+
+fn write_and_name(path: &Path, value: &[u8], name: impl Fn(&Path, &Path) -> io::Result<()>) -> Result<(), NotSaved> {
     let failed = |error: io::Error| NotSaved::Failed(error.to_string());
-    let part = format!(".malachi-tui.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    let part = path.with_file_name(part);
-    write_private(&part, value).map_err(failed)?;
-    let named = fs::hard_link(&part, path);
+    let part = write_part(path, value).map_err(failed)?;
+    let named = name(&part, path);
     // whatever came of it, this name is not for anybody
     let _ = fs::remove_file(&part);
     let written = named.or_else(|error| match error.kind() {
@@ -168,6 +170,20 @@ fn write_new(path: &Path, value: &[u8]) -> Result<(), NotSaved> {
         io::ErrorKind::AlreadyExists => NotSaved::Exists,
         _ => failed(error),
     })
+}
+
+/// Writes `value` beside `path`, under a name nothing has.
+fn write_part(path: &Path, value: &[u8]) -> io::Result<PathBuf> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let name = format!(".malachi-tui.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let part = path.with_file_name(name);
+        match write_private(&part, value) {
+            // left by a program that had this number before
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            written => return written.map(|()| part),
+        }
+    }
 }
 
 fn write_private(path: &Path, value: &[u8]) -> io::Result<()> {
@@ -196,7 +212,7 @@ mod tests {
 
     type Arrives = mpsc::Receiver<Message>;
 
-    fn place(name: &str) -> std::path::PathBuf {
+    fn place(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("malachi-tui-{name}-{}", std::process::id()))
     }
 
@@ -380,6 +396,42 @@ mod tests {
             fs::read_dir(&home).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["value", "value.link"], "nothing is left beside it");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_value_has_its_name_once_it_is_whole() {
+        let home = place("whole");
+        fs::create_dir(&home).unwrap();
+        let path = home.join("value");
+        let named = write_and_name(&path, b"all of it", |part, to| {
+            assert_eq!((to, fs::read(part).unwrap().as_slice()), (path.as_path(), b"all of it".as_slice()));
+            assert!(!to.exists());
+            fs::hard_link(part, to)
+        });
+        named.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"all of it");
+
+        // where there are no links it is written all the same, and never over another
+        let card = home.join("card");
+        let no_links = |_: &Path, _: &Path| Err(io::ErrorKind::PermissionDenied.into());
+        write_and_name(&card, b"one", no_links).unwrap();
+        assert!(matches!(write_and_name(&card, b"two", no_links), Err(NotSaved::Exists)));
+        assert_eq!(fs::read(&card).unwrap(), b"one");
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 2, "nothing is left beside them");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn what_an_earlier_program_left_is_not_in_the_way() {
+        let home = place("left");
+        fs::create_dir(&home).unwrap();
+        for number in 0..100 {
+            fs::write(home.join(format!(".malachi-tui.{}.{number}.part", std::process::id())), "left").unwrap();
+        }
+        write_new(&home.join("value"), b"one").unwrap();
+        assert_eq!(fs::read(home.join("value")).unwrap(), b"one");
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 101, "what was there stays");
         fs::remove_dir_all(home).unwrap();
     }
 

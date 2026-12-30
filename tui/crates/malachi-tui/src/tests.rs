@@ -845,7 +845,8 @@ fn what_arrives_does_not_change_what_a_click_or_a_choice_is_on() {
     let (column, row) = stage.place_of("orders");
     stage.click("orders");
     stage.told(and_topic("a-new-one"));
-    // the frame on the screen is still the one from before
+    // the frame on the screen is still the one from before, whatever the clock says
+    stage.send(Event::Tick);
     stage.send(Event::Click { column, row });
     assert_eq!(stage.console.nav.screen().place, Place::Topic("orders".to_owned()));
 
@@ -860,6 +861,52 @@ fn what_arrives_does_not_change_what_a_click_or_a_choice_is_on() {
     stage.told(and_topic("a-new-pay"));
     stage.send(Event::Click { column, row });
     assert_eq!(stage.console.nav.screen().place, payments);
+}
+
+#[test]
+fn enter_does_nothing_when_what_it_is_on_went_away() {
+    let mut stage = console(NARROW);
+    let topic = |stage: &mut Stage| stage.text().lines().find(|line| line.contains("Topic ")).unwrap().to_owned();
+    stage.keys("6");
+    let shown = topic(&mut stage);
+    stage.keys("t");
+    let last = stage.console.offered.len() - 1;
+    stage.press(vec![Key::Down; last]);
+    let Some(crate::overlay::Does::About(gone)) = stage.console.offered.last().cloned() else {
+        panic!("no topic is offered")
+    };
+    let mut without = crate::stage::fake_node::snapshot();
+    without["topics"].as_array_mut().unwrap().retain(|topic| topic["name"] != gone.as_str());
+    stage.told(without);
+    let before = stage.done.len();
+    stage.send(Event::Key(Key::Enter));
+    assert!(stage.console.nav.modal().is_some(), "the list stays, to choose again");
+    assert_eq!(stage.done.len(), before);
+    // what is drawn now is what the next one is on
+    stage.draw();
+    stage.press([Key::Enter]);
+    assert!(stage.console.nav.modal().is_none());
+    assert_eq!(topic(&mut stage), shown);
+}
+
+#[test]
+fn the_arrows_and_the_wheel_move_the_choice_in_the_palette() {
+    let mut stage = console(NARROW);
+    let wheel = |down| Event::Wheel { column: 0, row: 0, down };
+    let mut goes_to = |moves: Vec<Event<Message>>| {
+        stage.keys(":");
+        for event in moves {
+            stage.send(event);
+            stage.draw();
+        }
+        stage.press([Key::Enter]);
+        stage.console.nav.screen().place.clone()
+    };
+    let key = Event::Key;
+    assert_eq!(goes_to(vec![key(Key::Down), key(Key::Tab)]), Place::Section(Section::Ranges));
+    assert_eq!(goes_to(vec![key(Key::Down), key(Key::Down), key(Key::Up)]), Place::Section(Section::Topics));
+    assert_eq!(goes_to(vec![wheel(true)]), Place::Section(Section::Segments));
+    assert_eq!(goes_to(vec![wheel(true), wheel(false), key(Key::Down)]), Place::Section(Section::Topics));
 }
 
 #[test]

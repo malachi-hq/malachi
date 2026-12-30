@@ -142,9 +142,10 @@ impl Stage {
         self.press(typed.chars().map(|typed| if typed == '\n' { Key::Enter } else { Key::Char(typed) }));
     }
 
-    /// Lets time go by, a second at a time.
+    /// Lets time go by, a second at a time. What arrived is drawn long before each is over.
     pub(crate) fn wait(&mut self, seconds: u64) {
         for _ in 0..seconds {
+            self.draw();
             self.clock.set(self.clock.get() + Duration::from_secs(1));
             self.send(Event::Tick);
         }

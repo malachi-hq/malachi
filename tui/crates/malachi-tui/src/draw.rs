@@ -643,6 +643,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_longer_than_its_place_shows_the_part_around_the_caret() {
+        let theme = Theme::new(Depth::Ansi16, Scheme::Dark, Background::Terminal, Glyphs::Unicode);
+        let marks = Marks::of(Glyphs::Unicode);
+        // what is shown, and where the caret is
+        let typed = |value: &str, caret| {
+            let area = Rect { x: 0, y: 0, width: 5, height: 1 };
+            let (mut buffer, mut hits) = (Buffer::empty(area), Hits::default());
+            Painter { buffer: &mut buffer, hits: &mut hits, theme: &theme, marks }.typed(area, value, caret, "", true);
+            let shown: String = (0..5).map(|x| buffer[(x, 0)].symbol()).collect();
+            let mut plain = Buffer::empty(area);
+            plain.set_style(area, theme.selected());
+            let looks = plain[(0, 0)].modifier;
+            (shown, (0..5).filter(|x| buffer[(*x, 0)].modifier.contains(looks)).collect::<Vec<u16>>())
+        };
+        assert_eq!(typed("abc", 3), ("abc__".to_owned(), vec![3]));
+        assert_eq!(typed("abcdefgh", 8), ("efgh_".to_owned(), vec![4]));
+        assert_eq!(typed("abcdefgh", 6), ("cdefg".to_owned(), vec![4]));
+        assert_eq!(typed("abcdefgh", 0), ("abcde".to_owned(), vec![0]));
+        // two columns each, and none is cut in half
+        assert_eq!(typed("記録記録", 4).1, [4]);
+        assert_eq!(typed("a記録記", 4).1, [4]);
+    }
+
+    #[test]
     fn a_cut_shows() {
         let marks = Marks::of(Glyphs::Unicode);
         assert_eq!(cut("orders", 6, marks), "orders");

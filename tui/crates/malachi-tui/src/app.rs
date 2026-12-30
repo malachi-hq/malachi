@@ -546,10 +546,10 @@ impl Console {
             (Modal::Pick { .. }, Key::Up) => self.choose_pick(-1),
             (Modal::Pick { .. }, Key::Down | Key::Tab) => self.choose_pick(1),
             (Modal::Pick { chosen, .. }, Key::Enter) => {
-                let chosen = chosen.take();
-                let picks = self.picks();
-                let at = place_of(chosen.as_ref(), &picks);
-                self.pick(picks.into_iter().nth(at).map(|pick| pick.does), effects);
+                let marked = chosen.take().or_else(|| self.offered.first().cloned());
+                // one that went away since it was drawn is not another: the next frame shows what is left
+                let still = marked.filter(|does| self.picks().iter().any(|pick| pick.does == *does));
+                self.pick(still, effects);
             }
             (Modal::Pick { line, chosen, .. }, key) => {
                 if line.press(key) {
@@ -990,6 +990,9 @@ impl App for Console {
             Event::Tick => {
                 let now = self.now();
                 self.said = self.said.take().filter(|(.., at)| now.saturating_duration_since(*at) < SAID_FOR);
+                // the page stays the one on the screen until the next frame, which is not drawn at once
+                self.ask(&mut effects);
+                return effects;
             }
         }
         self.settle();

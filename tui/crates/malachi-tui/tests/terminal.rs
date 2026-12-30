@@ -596,6 +596,20 @@ fn a_session_is_ended_even_when_the_login_stops_half_way() {
 }
 
 #[test]
+fn a_session_the_node_may_have_opened_is_waited_for_and_said() {
+    let node = FakeNode::start();
+    node.always("/cli/token", Reply::silence());
+    let mut tty = Tty::open(&[&node.origin()], &[]);
+    tty.sign_in();
+    tty.wait_until("the code sent", |_| node.seen_at("/cli/token").len() == 1);
+    tty.keys("\x03");
+    let (well, raw) = tty.end();
+    assert!(well);
+    assert_given_back(&raw);
+    assert!(raw.contains("lasts there until it expires"), "{raw}");
+}
+
+#[test]
 fn a_session_that_lasts_on_the_node_is_said_once_the_terminal_is_back() {
     for deaf in [Reply::refusal(503, "errors.http.unavailable"), Reply::silence()] {
         let node = FakeNode::start();
