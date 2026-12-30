@@ -82,7 +82,7 @@ A reader moved past purged data reports it as a skip with cause `purged`, logged
 retention causes. The cause is decided by position: everything below the logical start is `purged`, even
 where retention had already deleted it, since the purge removed it from every reader anyway. At or above
 the start the cause is `ttl` where every message had passed its [TTL](per-topic-retention.md#message-ttl)
-before its segment went, `lost` where a seal declared the data lost or a parent range's data can be read from no copy, and `expired` for what retention deleted.
+before its segment went, `lost` where a seal declared the data lost or no copy that answered could read a parent range's data, and `expired` for what retention deleted.
 So a consumer that lost data to retention above the start can still be told from one an operator purged. The
 retention skip metrics carry the cause as a label ([Operations](operations.md#retention-metrics)), and the
 `expired` count a consume stream carries on the wire leaves purged stretches out, so a client alerting on it

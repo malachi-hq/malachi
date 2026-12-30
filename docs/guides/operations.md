@@ -818,8 +818,9 @@ The readers:
   `cause="purged"` is a stretch below the range's logical start, which an operator's purge removed from
   every reader on purpose (see [Purging a topic](purging-a-topic.md)); `cause="lost"` is a stretch a
   single-copy seal declared lost (see [A segment sealed with lost offsets](#a-segment-sealed-with-lost-offsets)), or
-  the rest of a parent range, read by a range a split or a merge made of it, from a record on that no copy that
-  answered could read;
+  the rest of a segment of a parent range, read by a range a split or a merge made of it, from a record on that no copy
+  that answered could read. A replica on a node that is down or disconnected is not asked, so its copy may hold those
+  records whole: the reader is moved past them all the same, and does not come back when the node does;
   `cause="ttl"` is messages the sweep removed after their TTL, which no reader would have been given. Each range
   remembers its latest such stretch: an older one can be reported as `expired`, never the other way around.
   Each distinct skip is counted once, however often a group re-reads it before committing. `reader` says which kind of reader

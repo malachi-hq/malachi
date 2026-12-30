@@ -377,7 +377,9 @@ defmodule Malachi.Metrics.Prometheus do
         :counter,
         "Times a consumer was moved past data no longer served, counted once per distinct skip; " <>
           "cause=expired is data retention or an operator removed, cause=purged a stretch below the range's " <>
-          "logical start (an operator's purge), cause=lost a stretch a seal declared lost or an ancestor's no copy could read, cause=ttl messages removed after their TTL; origin=cursor is a reader that fell behind, origin=start one " <>
+          "logical start (an operator's purge), cause=lost a stretch a seal declared lost or an ancestor's no copy " <>
+          "that answered could read, cause=ttl messages removed after their TTL; origin=cursor is a reader that fell " <>
+          "behind, origin=start one " <>
           "that had no position; " <>
           "reader=group names the group, reader=none is a fetch outside a group and reader=other a group " <>
           "folded by the label cap (both with an empty group)",
