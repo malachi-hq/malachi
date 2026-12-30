@@ -12,6 +12,13 @@ defmodule Malachi.Console.Login do
     * `POST /logout` ends the session the request carries, if any, and clears the cookie. It needs no valid
       session, since an expired one is the usual reason to leave, and takes the same headers as a login, so
       another site cannot sign an operator out.
+
+  A terminal signs in through the browser instead (`Malachi.Console.CliLogin`):
+
+    * `POST /cli/authorize`, sent by the console's page with the operator's session, answers the code for the
+      challenge the terminal showed. Nothing is approved while authentication is disabled, since no terminal needs it.
+    * `POST /cli/token` is the terminal's: the code and the verifier for the Bearer token of a session that only
+      reads. It spends the address's login budget, as a password does.
   """
 
   import Plug.Conn
@@ -21,6 +28,7 @@ defmodule Malachi.Console.Login do
   alias Malachi.Auth.Isolation
   alias Malachi.Console.Access
   alias Malachi.Console.Admission
+  alias Malachi.Console.CliLogin
   alias Malachi.Console.RequestBody
   alias Malachi.Console.RequestGuard
   alias Malachi.Console.Response
@@ -68,6 +76,38 @@ defmodule Malachi.Console.Login do
 
       {:error, reason} ->
         Response.problem(conn, reason)
+    end
+  end
+
+  @doc "Answers `POST /cli/authorize` for `subject`, who the request was admitted as."
+  @spec authorize_cli(Plug.Conn.t(), Access.subject()) :: Plug.Conn.t()
+  def authorize_cli(conn, subject) do
+    with :ok <- RequestGuard.check(conn, subject),
+         :ok <- if(subject.authenticated, do: :ok, else: {:error, :invalid_request}),
+         {:ok, body, conn} <- RequestBody.read_json(conn),
+         approver = %{username: subject.username, session: subject.session, ip: Admission.origin(conn).ip},
+         {:ok, %{code: code, expires_in_ms: expires_in_ms}} <- CliLogin.approve(body["challenge"], approver) do
+      Response.json(conn, 200, %{"s" => "ok", "code" => code, "expires_in_ms" => expires_in_ms})
+    else
+      {:error, reason, %Plug.Conn{} = conn} -> Response.problem(conn, reason)
+      {:error, reason} -> Response.problem(conn, reason)
+    end
+  end
+
+  @doc "Answers `POST /cli/token`."
+  @spec redeem_cli(Plug.Conn.t()) :: Plug.Conn.t()
+  def redeem_cli(conn) do
+    headers = RequestGuard.headers(conn)
+    client = %{ip: IPAddress.format(conn.remote_ip), user_agent: Map.get(headers, "user-agent", "")}
+
+    with :ok <- check_headers(headers, :token),
+         {:ok, body, conn} <- RequestBody.read_json(conn),
+         :ok <- spend_bucket(client.ip),
+         {:ok, token} <- CliLogin.redeem(body["code"], body["verifier"], client) do
+      signed_in(conn, token, headers, :token)
+    else
+      {:error, reason, %Plug.Conn{} = conn} -> Response.problem(conn, reason)
+      {:error, reason} -> conn |> refused(headers, reason) |> Response.problem(reason)
     end
   end
 

@@ -24,7 +24,8 @@ defmodule Malachi.Console.ApiContractTest do
     test "lists the API's routes and the login's, each with the role it takes, and no other" do
       served =
         for {method, path, level} <- Access.routes(),
-            match?(["api", "v1" | _rest], path) or path in [["login"], ["token"], ["logout"], ["csrf"]],
+            match?(["api", "v1" | _rest], path) or
+              path in [["login"], ["token"], ["logout"], ["csrf"], ["cli", "authorize"], ["cli", "token"]],
             do: {method, Enum.map(path, &if(&1 == :param, do: "{}", else: &1)), Atom.to_string(level)}
 
       documented =

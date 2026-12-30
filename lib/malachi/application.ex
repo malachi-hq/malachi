@@ -277,7 +277,8 @@ defmodule Malachi.Application do
 
   @doc """
   What answers the console's reads on this node, started whether or not this node serves the console: the
-  count of open streams and connections (`Malachi.Console.Slots`), the sampler its costly reads go through
+  count of open streams and connections (`Malachi.Console.Slots`), the terminal logins waiting for their terminal
+  (`Malachi.Console.CliLogin`), the sampler its costly reads go through
   (`Malachi.Console.Sampler`, with the tasks each read runs in), the copy of the broker's metadata
   (`Malachi.Console.MetadataMirror`) and the stream hub (`Malachi.Console.StreamHub`). A console on another node asks every alive node for its part
   (`Malachi.Console.Fanout`), so a node with `MALACHI_CONSOLE_ENABLED=false` still has to answer. The
@@ -290,6 +291,7 @@ defmodule Malachi.Application do
   def console_read_children do
     [
       Malachi.Console.Slots,
+      Malachi.Console.CliLogin,
       {Task.Supervisor, name: Malachi.Console.SamplerTasks},
       Malachi.Console.MetadataMirror,
       Malachi.Console.Sampler,

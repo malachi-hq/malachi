@@ -1781,6 +1781,16 @@ defmodule Malachi.I18n do
       "pt_BR" => "Não foi possível ler sua conta agora. Tente de novo em instantes.",
       "en_US" => "Your account could not be read right now. Try again shortly."
     },
+    "errors.auth.cli_code_invalid" => %{
+      "pt_BR" =>
+        "Este código não vale mais, foi usado ou é de outro nó. Comece o login de novo no terminal, com o navegador e o terminal no mesmo nó.",
+      "en_US" =>
+        "This code has expired, was used, or belongs to another node. Start the login again in the terminal, with the browser and the terminal on the same node."
+    },
+    "errors.auth.read_only_session" => %{
+      "pt_BR" => "Uma sessão de terminal só lê: ela não pode mudar nada.",
+      "en_US" => "A terminal session only reads: it cannot change anything."
+    },
     "errors.auth.csrf_rejected" => %{
       "pt_BR" => "Este login não veio da página de login do console. Recarregue a página e entre de novo.",
       "en_US" => "This login did not come from the console's login page. Reload the page and sign in again."

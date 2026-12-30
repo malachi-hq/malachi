@@ -28,6 +28,12 @@ defmodule Malachi.AuditLog do
   - `:dashboard_access` - Dashboard HTTP endpoint accessed
   - `:dashboard_login_success` - Successful dashboard login
   - `:dashboard_auth_failure` - Failed dashboard authentication
+  - `:cli_login_approved` - A user approved a terminal's login in the browser (`Malachi.Console.CliLogin`), with the
+    digest of the session they approved it with; never the code
+  - `:cli_login_success` - The terminal exchanged that code for a session: its digest as `session`, and the one that
+    approved it as `approved_by`, with its address as `approved_from`
+  - `:cli_login_failure` - An approval refused for having too many pending, or a code refused: `reason` says why,
+    which the client is not told
   - `:dashboard_api_rate_limited` - An authenticated dashboard session or API token spent its request budget
   - `:policy_defined` - An administrator defined or replaced a storage policy (`Malachi.Policies`)
   - `:policy_deleted` - An administrator deleted a storage policy

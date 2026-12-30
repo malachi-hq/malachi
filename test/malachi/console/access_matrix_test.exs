@@ -127,8 +127,8 @@ defmodule Malachi.Console.AccessMatrixTest do
           refute response.status == 401, "#{kind} token #{method} #{path}: not authenticated"
 
           cond do
-            Access.mutation(method, path) != nil ->
-              # Every mutation, before the role: the credential is what refuses it.
+            Access.mutation(method, path) != nil or path == "/cli/authorize" ->
+              # Every mutation, and approving a terminal, before the role: the credential is what refuses it.
               assert %{status: 403, json: %{"type" => "errors.auth.read_only_token"}} = response, "#{method} #{path}"
               nil
 

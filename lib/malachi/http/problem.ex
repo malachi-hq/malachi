@@ -37,6 +37,9 @@ defmodule Malachi.HTTP.Problem do
     "errors.auth.missing_role" => 403,
     "errors.auth.csrf_rejected" => 403,
     "errors.auth.unavailable" => 503,
+    # A terminal's login (`Malachi.Console.CliLogin`).
+    "errors.auth.cli_code_invalid" => 401,
+    "errors.auth.read_only_session" => 403,
     "errors.http.invalid_request" => 400,
     "errors.http.not_found" => 404,
     "errors.http.method_not_allowed" => 405,
@@ -170,6 +173,8 @@ defmodule Malachi.HTTP.Problem do
   defp classify(:invalid_api_token), do: {"errors.auth.token_invalid", %{}}
   defp classify(:api_token_expired), do: {"errors.auth.token_expired", %{}}
   defp classify(:principal_unavailable), do: {"errors.auth.unavailable", %{}}
+  defp classify(:cli_code_invalid), do: {"errors.auth.cli_code_invalid", %{}}
+  defp classify(:read_only_session), do: {"errors.auth.read_only_session", %{}}
 
   defp classify({:missing_role, required, actual}),
     do: {"errors.auth.missing_role", %{"required_role" => role_string(required), "role" => role_string(actual)}}

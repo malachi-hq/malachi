@@ -21,6 +21,7 @@ defmodule Malachi.Console.AccessTest do
             {"POST", "/login"},
             {"POST", "/token"},
             {"POST", "/logout"},
+            {"POST", "/cli/token"},
             {"GET", "/health"},
             {"GET", "/ready"},
             {"OPTIONS", "/metrics"},
@@ -44,6 +45,7 @@ defmodule Malachi.Console.AccessTest do
       assert Access.required_role("PUT", "/users/alice/role") == :admin
       assert Access.required_role("DELETE", "/users/alice/acls") == :admin
       assert Access.required_role("GET", "/api/v1/me") == :authenticated
+      assert Access.required_role("POST", "/cli/authorize") == :authenticated
     end
 
     test "a path no row matches requires admin, so a forgotten row denies" do

@@ -195,6 +195,122 @@
         }
       }
     },
+    "/cli/authorize": {
+      "post": {
+        "operationId": "authorizeCli",
+        "summary": "Approve a terminal's login",
+        "tags": [
+          "session"
+        ],
+        "x-required-role": "authenticated",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CliAuthorizeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CliCode"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "411": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/cli/token": {
+      "post": {
+        "operationId": "redeemCli",
+        "summary": "Exchange an approved code for a terminal's read-only session",
+        "tags": [
+          "session"
+        ],
+        "x-required-role": "public",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CliTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BearerToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "411": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/me": {
       "get": {
         "operationId": "getMe",
@@ -227,6 +343,7 @@
                     "admin"
                   ],
                   "locale": "en_US",
+                  "node": "malachi@10.0.0.1",
                   "cluster": {
                     "name": "staging",
                     "color": "#2563eb",
@@ -4894,6 +5011,60 @@
           "audit_id"
         ]
       },
+      "CliAuthorizeRequest": {
+        "type": "object",
+        "properties": {
+          "challenge": {
+            "type": "string",
+            "description": "The SHA-256 of the terminal's verifier, in base64url without padding (RFC 7636, S256)."
+          }
+        },
+        "required": [
+          "challenge"
+        ]
+      },
+      "CliCode": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "code": {
+            "type": "string",
+            "description": "Good for one use, on the node that answered, by the terminal that holds the verifier."
+          },
+          "expires_in_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "s",
+          "code",
+          "expires_in_ms"
+        ]
+      },
+      "CliTokenRequest": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "verifier": {
+            "type": "string",
+            "format": "password",
+            "description": "43 to 128 characters, as RFC 7636 has them."
+          }
+        },
+        "required": [
+          "code",
+          "verifier"
+        ]
+      },
       "Cluster": {
         "type": "object",
         "properties": {
@@ -7141,6 +7312,10 @@
           "locale": {
             "type": "string"
           },
+          "node": {
+            "type": "string",
+            "description": "The node that answered, where the session lives."
+          },
           "cluster": {
             "type": "object",
             "properties": {
@@ -7178,6 +7353,7 @@
           "capabilities",
           "permissions",
           "locale",
+          "node",
           "cluster"
         ]
       },
@@ -7680,10 +7856,12 @@
             "enum": [
               "errors.acls.invalid",
               "errors.acls.invalid_operation",
+              "errors.auth.cli_code_invalid",
               "errors.auth.csrf_rejected",
               "errors.auth.host_rejected",
               "errors.auth.invalid_credentials",
               "errors.auth.missing_role",
+              "errors.auth.read_only_session",
               "errors.auth.read_only_token",
               "errors.auth.session_expired",
               "errors.auth.session_invalid",
