@@ -7,12 +7,14 @@ import { accountLocale, useI18n } from "../../lib/i18n";
 import { applyFavicon } from "../../lib/identity";
 import { followLive, live, setLivePaused } from "../../lib/live";
 import { MeProvider, useMe } from "../../lib/me";
+import { dropAll } from "../../lib/pending";
 import { usePreferences } from "../../lib/preferences";
 import { useRead } from "../../lib/queries";
 import { type Capability, type SectionId, sectionsFor, to } from "../../sections";
 import { LinesSkeleton } from "./answer";
 import { Denied, EmptyState, InlineError } from "./notices";
 import { Sidebar } from "./sidebar";
+import { setNoticeNavigation } from "./toaster";
 import { Topbar } from "./topbar";
 
 // Fetched when first opened: most visits never search.
@@ -37,7 +39,20 @@ export function Shell() {
     return () => onSessionEnd(() => {});
   }, [client, navigate]);
 
+  useEffect(() => {
+    setNoticeNavigation((path) => navigate(path));
+    return () => setNoticeNavigation((path) => window.location.assign(path));
+  }, [navigate]);
+
   const me = useRead("/api/v1/me", { every: 60_000 });
+  // Another account in this browser: nothing confirmed by the one before is sent on its cookie.
+  const username = me.data?.username;
+  const signedIn = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (username === undefined) return;
+    if (signedIn.current !== undefined && signedIn.current !== username) dropAll("account_changed");
+    signedIn.current = username;
+  }, [username]);
   const locale = me.data?.locale ?? null;
   const color = me.data?.cluster.color ?? null;
   useEffect(() => accountLocale.set(locale), [locale]);

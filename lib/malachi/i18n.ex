@@ -1489,6 +1489,10 @@ defmodule Malachi.I18n do
       "pt_BR" => "Saída de auditoria em stdout habilitada",
       "en_US" => "Audit log stdout output enabled"
     },
+    console_mutation_crashed: %{
+      "pt_BR" => "A mutação %{mutation} do console falhou em %{step} (audit_id %{audit_id}): %{error}",
+      "en_US" => "Console mutation %{mutation} crashed in %{step} (audit_id %{audit_id}): %{error}"
+    },
     audit_log_cleanup: %{
       "pt_BR" => "Limpeza de auditoria: %{count} eventos antigos removidos",
       "en_US" => "Audit log cleanup: removed %{count} old events"
@@ -2003,6 +2007,10 @@ defmodule Malachi.I18n do
     "errors.mutations.audit_unavailable" => %{
       "pt_BR" => "A mudança não pôde ser auditada, então nada foi feito.",
       "en_US" => "The change could not be audited, so nothing was done."
+    },
+    "errors.http.internal" => %{
+      "pt_BR" => "O servidor falhou ao conferir o que mudou, e nada foi aplicado. O log do nó traz o erro.",
+      "en_US" => "The server failed while checking what changed, and nothing was applied. The node's log has the error."
     },
     "errors.policies.bindings_unavailable" => %{
       "pt_BR" => "Nem todos os vnodes responderam quais tópicos usam esta política. Tente de novo em instantes.",

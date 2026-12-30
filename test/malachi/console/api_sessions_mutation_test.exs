@@ -63,6 +63,16 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
     {request, outcomes}
   end
 
+  # The rows of the audit listing with the id `audit_id`, filtered by `query` too.
+  defp audit_rows(admin, audit_id, query) do
+    _ = :sys.get_state(AuditLog)
+
+    %{status: 200, json: %{"entries" => entries}} =
+      AccessHelper.call("GET", "/api/v1/audit?actor=sessions_admin&" <> query, admin)
+
+    Enum.filter(entries, &(&1["audit_id"] == audit_id))
+  end
+
   defp refute_secret(term, token) do
     text = inspect(term, limit: :infinity, printable_limit: :infinity)
     refute text =~ String.slice(token, 0, 8), "part of the token is in #{text}"
@@ -144,9 +154,19 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
       assert %{status: 409, json: json} = post(session_path(ctx.token), ctx.admin, %{"expected" => expected})
       assert %{"type" => "errors.mutations.state_changed", "changes" => [%{"actual" => nil}]} = json
 
-      {_request, [outcome]} = entries(json["audit_id"])
-      assert %{event_type: :session_revoked, status: :failure} = outcome
+      {_request, outcomes} = entries(json["audit_id"])
+      assert [outcome] = Enum.filter(outcomes, &(&1.event_type == :session_revoked))
+      assert %{status: :failure} = outcome
       assert outcome.metadata.reason =~ "session_changed"
+
+      # The answer the client got is its own entry: a stale refusal, so nothing may have applied.
+      assert [answered] = Enum.filter(outcomes, &(&1.event_type == :mutation_failed))
+      assert %{reason: "errors.mutations.state_changed", outcome_unknown: false} = answered.metadata
+
+      Application.delete_env(:malachi, :console_fanout)
+      assert [row] = audit_rows(ctx.admin, json["audit_id"], "outcome=failure&mutation=sessions.revoke")
+      assert %{"reason" => "errors.mutations.state_changed", "outcome_unknown" => false} = row
+      assert audit_rows(ctx.admin, json["audit_id"], "outcome=success") == []
     end
 
     test "one no node has changes nothing and is 200", ctx do
@@ -216,9 +236,13 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
       node = Atom.to_string(node())
       assert %{"type" => "errors.sessions.node_unavailable", "node" => ^node, "reason" => "outcome_unknown"} = json
 
-      {_request, [outcome]} = entries(json["audit_id"])
-      assert %{event_type: :session_revoked, status: :failure, metadata: %{node: ^node}} = outcome
+      {_request, outcomes} = entries(json["audit_id"])
+      assert [outcome] = Enum.filter(outcomes, &(&1.event_type == :session_revoked))
+      assert %{status: :failure, metadata: %{node: ^node}} = outcome
       refute_secret(outcome, ctx.token)
+
+      assert [answered] = Enum.filter(outcomes, &(&1.event_type == :mutation_failed))
+      assert %{reason: "errors.sessions.node_unavailable", outcome_unknown: true} = answered.metadata
     end
   end
 
@@ -314,6 +338,26 @@ defmodule Malachi.Console.ApiSessionsMutationTest do
       node = Atom.to_string(node())
       assert %{"complete" => false, "unreached_nodes" => [^node], "sessions_revoked" => 0} = applied["result"]
       assert {_request, [%{event_type: :session_revoked, status: :failure}]} = entries(applied["audit_id"])
+
+      # Answered 200, yet its row is a failure that may have applied, as a single revoke's is.
+      Application.delete_env(:malachi, :console_fanout)
+      assert [row] = audit_rows(ctx.admin, applied["audit_id"], "outcome=failure")
+      assert %{"reason" => "errors.sessions.node_unavailable", "outcome_unknown" => true} = row
+    end
+
+    test "a node already silent at the plan writes no outcome: its row succeeds, the node in its details", ctx do
+      with_silent_node()
+      %{json: %{"expected" => expected}} = post(@path <> "/dry_run", ctx.admin)
+      assert %{status: 200, json: applied} = post(@path, ctx.admin, %{"expected" => expected})
+      Application.delete_env(:malachi, :console_fanout)
+
+      assert [%{"outcome" => "success", "reason" => nil}] =
+               audit_rows(ctx.admin, applied["audit_id"], "outcome=success")
+
+      assert %{status: 200, json: %{"request" => %{"details" => details}}} =
+               AccessHelper.call("GET", "/api/v1/audit/#{applied["audit_id"]}", ctx.admin)
+
+      assert inspect(details) =~ "silent@sessions.test"
     end
 
     test "a name no user can have, and a body with anything in it, are refused", ctx do

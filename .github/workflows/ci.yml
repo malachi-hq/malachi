@@ -399,6 +399,11 @@ jobs:
           # The terminal interface the image ships, in a terminal that script(1) opens: its login is approved in the
           # same browser, and its ten sections show this node's data.
           export E2E_TUI='script -qec "stty cols 120 rows 40; docker exec -it malachi-test malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041" /dev/null'
+          # The seed's API token of the admin account, for the test of a read-only credential: read from the file the
+          # seed wrote, masked before anything can print it, and handed over in the environment, never an argument.
+          E2E_TOKEN="$(docker exec malachi-test sh -c 'cat "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/e2e-token"')"
+          echo "::add-mask::${E2E_TOKEN}"
+          export E2E_TOKEN
           if ! (cd assets && E2E_URL="$DASHBOARD_URL" npx playwright test); then
             echo "📋 Container logs:"
             docker logs malachi-test
@@ -410,8 +415,9 @@ jobs:
           docker stop malachi-test
           echo "✅ All tests passed!"
 
-      # Every screen in light and in dark, to look at beside the design, and the report of a run that failed. The
-      # sessions the suite saves are under test-results/.auth and stay here.
+      # Every screen and mutation dialog in light and in dark, to look at beside the design, and the report of a run
+      # that failed, which may hold the throwaway session cookies of the seeded accounts. The sessions the suite saves
+      # are under test-results/.auth and stay here; the API token's test keeps no trace.
       - name: 🖼️ Upload the console's screenshots and report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -19,6 +19,33 @@ defmodule Malachi.Console.MutationTest do
 
   @subject %{authenticated: true, username: "seal_tester", role: :editor, api_token: nil}
 
+  defmodule Reached do
+    # `Malachi.Test.SealMutation` as a change whose command `ra` may send again: its stale refusals find the state
+    # the request asked for unless the test says otherwise.
+    @behaviour Mutation
+    alias Malachi.Test.SealMutation
+
+    @impl true
+    defdelegate name, to: SealMutation
+    @impl true
+    defdelegate parse(params, body), to: SealMutation
+    @impl true
+    defdelegate plan(request), to: SealMutation
+    @impl true
+    defdelegate apply(request, plan, actor, audit_id), to: SealMutation
+    @impl true
+    defdelegate stale?(reason), to: SealMutation
+
+    @impl true
+    def reached?(request, plan, replan) do
+      Process.put({__MODULE__, :asked}, {request, plan, replan})
+      Process.get({__MODULE__, :answer}, true)
+    end
+
+    def asked, do: Process.get({__MODULE__, :asked})
+    def answer(reached?), do: Process.put({__MODULE__, :answer}, reached?)
+  end
+
   setup do
     SealMutation.put_state(%{accepted: 120, reachable: false})
     :ok
@@ -273,6 +300,216 @@ defmodule Malachi.Console.MutationTest do
                  &1
                )
              )
+    end
+  end
+
+  describe "the answer of a refused apply, recorded" do
+    import ExUnit.CaptureLog
+
+    # The `:mutation_failed` entries linked to the request `audit_id`.
+    defp answered(audit_id) do
+      _ = :sys.get_state(AuditLog)
+      {_request, outcomes, _truncated} = AuditLog.linked(audit_id, 100)
+      Enum.filter(outcomes, &(&1.event_type == :mutation_failed))
+    end
+
+    defp apply_previewed(on_apply) do
+      SealMutation.put_state(%{accepted: 120, reachable: false})
+      %{"expected" => expected} = preview()
+      SealMutation.on_apply(on_apply)
+      run(%{"offset" => 100, "expected" => expected}, :apply)
+    end
+
+    test "a stale refusal records the answer the client got, never the change's own reason" do
+      for {to, reason} <- [{150, "changed"}, {120, "changed_and_restored"}] do
+        assert {409, %{"reason" => ^reason, "audit_id" => id}, _response} =
+                 apply_previewed(fn state -> {{:error, :range_changed}, %{state | accepted: to}} end)
+
+        assert [entry] = answered(id)
+        assert %{status: :failure, username: "seal_tester", ip: "127.0.0.1"} = entry
+
+        assert entry.metadata == %{
+                 audit_id: id,
+                 mutation: "ranges.seal",
+                 reason: "errors.mutations.state_changed",
+                 outcome_unknown: false
+               }
+      end
+    end
+
+    test "a re-plan refused after a stale apply of a change never sent again records its own refusal" do
+      for reason <- [:no_such_topic, :timeout] do
+        assert {_status, %{"audit_id" => id} = problem, _response} =
+                 apply_previewed(fn state -> {{:error, :range_changed}, Map.put(state, :plan_error, reason)} end)
+
+        assert [%{metadata: %{reason: type, outcome_unknown: false}}] = answered(id)
+        assert type == problem["type"]
+      end
+    end
+
+    test "a refusal that may have committed says so, to the client too, and keeps its own type" do
+      assert {503, %{"type" => "errors.policies.timeout", "reason" => "outcome_unknown", "audit_id" => id}, _response} =
+               apply_previewed(fn state -> {{:error, :timeout}, state} end)
+
+      assert [%{metadata: %{reason: "errors.policies.timeout", outcome_unknown: true}}] = answered(id)
+
+      # A leader that took the command and then went down, shut down or timed out, directly or behind a vnode.
+      for reason <- [
+            {:broker_unavailable, :noproc},
+            :nodedown,
+            :shutdown,
+            {:raft, :timeout},
+            {:raft, :nodedown},
+            {:raft, :shutdown},
+            # The last server tried, after the members before it were passed over: the leader among them may have
+            # taken the command and gone down.
+            :noproc,
+            :system_not_started,
+            {:raft, :noproc}
+          ] do
+        assert {503, %{"reason" => "outcome_unknown", "audit_id" => id}, _response} =
+                 apply_previewed(fn state -> {{:error, reason}, state} end)
+
+        assert [%{metadata: %{outcome_unknown: true}}] = answered(id), inspect(reason)
+      end
+
+      assert {503, %{"reason" => "outcome_unknown", "audit_id" => id}, _response} =
+               apply_previewed(fn state -> {{:error, {:control_plane_unavailable, :outcome_unknown}}, state} end)
+
+      assert [%{metadata: %{outcome_unknown: true}}] = answered(id)
+    end
+
+    test "a refusal that proves nothing committed does not say it may have" do
+      assert {409, %{"type" => "errors.ranges.no_survivor", "audit_id" => id} = problem, _response} =
+               apply_previewed(fn state -> {{:error, :no_survivor}, state} end)
+
+      refute Map.has_key?(problem, "reason")
+      assert [%{metadata: %{reason: "errors.ranges.no_survivor", outcome_unknown: false}}] = answered(id)
+    end
+
+    test "a stale refusal that finds what the request asked for may be its own command sent again" do
+      SealMutation.put_state(%{accepted: 120, reachable: false})
+      %{"expected" => expected} = preview()
+      SealMutation.on_apply(fn state -> {{:error, :range_changed}, %{state | accepted: 150}} end)
+
+      response =
+        Mutation.run(request(encode(%{"offset" => 100, "expected" => expected})), Reached, ["r1"], @subject, :apply)
+
+      assert %{
+               "type" => "errors.cluster.control_plane_unavailable",
+               "reason" => "outcome_unknown",
+               "audit_id" => id
+             } = Jason.decode!(response.resp_body)
+
+      assert response.status == 503
+      assert [%{metadata: %{reason: "errors.cluster.control_plane_unavailable", outcome_unknown: true}}] = answered(id)
+      assert {%{range: "r1", offset: 100}, %{expected: _}, {:ok, %{command: 150}}} = Reached.asked()
+    end
+
+    test "a stale refusal of a change that may be sent again is not known when the re-plan cannot say" do
+      Reached.answer(false)
+      %{"expected" => expected} = preview()
+      body = encode(%{"offset" => 100, "expected" => expected})
+
+      # A re-plan that is refused, times out, or crashes after the refusal.
+      for after_refusal <- [&Map.put(&1, :plan_error, :no_such_topic), &Map.put(&1, :plan_error, :timeout)] do
+        SealMutation.put_state(%{accepted: 120, reachable: false})
+        SealMutation.on_apply(fn state -> {{:error, :range_changed}, after_refusal.(state)} end)
+        response = Mutation.run(request(body), Reached, ["r1"], @subject, :apply)
+
+        assert response.status == 503
+        assert %{"reason" => "outcome_unknown", "audit_id" => id} = Jason.decode!(response.resp_body)
+
+        assert [%{metadata: %{reason: "errors.cluster.control_plane_unavailable", outcome_unknown: true}}] =
+                 answered(id)
+      end
+
+      log =
+        capture_log(fn ->
+          SealMutation.put_state(%{accepted: 120, reachable: false})
+          SealMutation.on_apply(fn _state -> {{:error, :range_changed}, %{accepted: :not_a_number}} end)
+          response = Mutation.run(request(body), Reached, ["r1"], @subject, :apply)
+
+          assert response.status == 503
+          assert %{"reason" => "outcome_unknown", "audit_id" => id} = Jason.decode!(response.resp_body)
+          assert [%{metadata: %{outcome_unknown: true}}] = answered(id)
+        end)
+
+      assert log =~ "crashed in plan"
+    end
+
+    test "a stale refusal of a change that may be sent again, whose re-plan finds another state, is a 409" do
+      Reached.answer(false)
+      %{"expected" => expected} = preview()
+      SealMutation.on_apply(fn state -> {{:error, :range_changed}, %{state | accepted: 150}} end)
+
+      response =
+        Mutation.run(request(encode(%{"offset" => 100, "expected" => expected})), Reached, ["r1"], @subject, :apply)
+
+      assert response.status == 409
+      assert %{"reason" => "changed", "audit_id" => id} = Jason.decode!(response.resp_body)
+      assert [%{metadata: %{outcome_unknown: false}}] = answered(id)
+    end
+
+    test "an apply that raises, exits or throws may have committed: answered so, logged with its trace" do
+      crashes = [
+        fn _state -> raise ArgumentError, "apply blew up" end,
+        fn _state -> exit(:apply_exited) end,
+        fn _state -> throw(:apply_threw) end
+      ]
+
+      for {crash, trace} <- Enum.zip(crashes, ["apply blew up", "apply_exited", "apply_threw"]) do
+        log =
+          capture_log(fn ->
+            assert {503, problem, _response} = apply_previewed(crash)
+
+            assert %{
+                     "type" => "errors.cluster.control_plane_unavailable",
+                     "reason" => "outcome_unknown",
+                     "audit_id" => id
+                   } = problem
+
+            assert [%{metadata: %{reason: "errors.cluster.control_plane_unavailable", outcome_unknown: true}}] =
+                     answered(id)
+
+            send(self(), {:audit_id, id})
+          end)
+
+        assert_received {:audit_id, id}
+        assert log =~ "ranges.seal"
+        assert log =~ id
+        assert log =~ trace
+      end
+    end
+
+    test "a re-plan that raises after a stale apply of a change never sent again is a 500, recorded once" do
+      log =
+        capture_log(fn ->
+          assert {500, %{"type" => "errors.http.internal", "audit_id" => id}, _response} =
+                   apply_previewed(fn _state -> {{:error, :range_changed}, %{accepted: :not_a_number}} end)
+
+          assert [%{metadata: %{reason: "errors.http.internal", outcome_unknown: false}}] = answered(id)
+          send(self(), {:audit_id, id})
+        end)
+
+      assert_received {:audit_id, id}
+      assert log =~ id
+      assert log =~ "crashed in plan"
+      assert log =~ "MatchError"
+    end
+
+    test "a change found stale before the apply writes no answer of its own: the request entry says it" do
+      %{"expected" => expected} = preview()
+      SealMutation.put_state(%{accepted: 140, reachable: false})
+
+      assert {409, %{"audit_id" => id}, _response} = run(%{"offset" => 100, "expected" => expected}, :apply)
+      assert %{status: :failure} = event(id)
+      assert answered(id) == []
+    end
+
+    test "an apply that succeeds writes no answer of its own" do
+      assert {200, %{"audit_id" => id}, _response} = apply_previewed(fn state -> {:ok, state} end)
+      assert answered(id) == []
     end
   end
 

@@ -6,6 +6,7 @@ defmodule Malachi.Console.ApiContractTest do
   # async: false. The endpoint, the broker and the samples are the node's.
   use ExUnit.Case, async: false
 
+  alias Malachi.AuditLog
   alias Malachi.BrokerServer
   alias Malachi.Console.Access
   alias Malachi.Console.Reads
@@ -112,6 +113,22 @@ defmodule Malachi.Console.ApiContractTest do
       %{token: AccessHelper.account!("contract_admin", [:admin], nil)}
     end
 
+    @no_entry String.duplicate("A", 22)
+
+    # A console request in the audit log, with an outcome linked to it, whose id names it.
+    defp mutation_entry! do
+      admin = %{username: "contract_admin"}
+      apply = %{mutation: "policies.define"}
+
+      {:ok, audit_id} =
+        AuditLog.log_event_durably(:mutation_requested, admin, "policies.define.apply", :success, apply)
+
+      {:ok, _outcome} =
+        AuditLog.log_event_durably(:policy_defined, admin, "define_policy", :failure, %{audit_id: audit_id})
+
+      audit_id
+    end
+
     # The JSON reads of the document, with their parameters filled in. `AccessHelper` holds each answer against it.
     defp read_all(token, params) do
       for {"GET", path, op} <- ApiContract.operations(),
@@ -124,13 +141,15 @@ defmodule Malachi.Console.ApiContractTest do
     end
 
     test "answers as documented on a node with a topic and a consumer group", ctx do
+      audit_id = mutation_entry!()
       topic = "contract_#{System.unique_integer([:positive])}"
       {:ok, _root} = BrokerServer.create_topic(Malachi.LogBroker, topic, 4)
       {:ok, _placements} = BrokerServer.produce(Malachi.LogBroker, topic, [Record.new("v", key: "k")])
       {:ok, _joined} = GroupCoordinator.join_group(Malachi.LogGroupCoordinator, "contract_group", topic, "member-1")
       on_exit(fn -> GroupCoordinator.leave(Malachi.LogGroupCoordinator, "contract_group", topic, "member-1") end)
 
-      for {path, status} <- read_all(ctx.token, %{"topic" => topic, "group" => "contract_group"}) do
+      for {path, status} <-
+            read_all(ctx.token, %{"topic" => topic, "group" => "contract_group", "audit_id" => audit_id}) do
         assert {path, status} == {path, 200}
       end
     end
@@ -139,8 +158,9 @@ defmodule Malachi.Console.ApiContractTest do
       SamplerHelper.seed!(:metadata, Metadata.new())
       Application.put_env(:malachi, :console_sample_ms, 600_000)
 
-      statuses = Map.new(read_all(ctx.token, %{"topic" => "nothing", "group" => "nobody"}))
+      statuses = Map.new(read_all(ctx.token, %{"topic" => "nothing", "group" => "nobody", "audit_id" => @no_entry}))
       assert statuses["/api/v1/topics"] == 200
+      assert statuses["/api/v1/audit/{audit_id}"] == 404
       assert statuses["/api/v1/topics/{topic}/ranges"] == 404
       assert statuses["/api/v1/groups/{group}"] == 404
     end
@@ -153,15 +173,16 @@ defmodule Malachi.Console.ApiContractTest do
       assert answer.json["unanswered_nodes"] == ["gone@127.0.0.1"]
       assert answer.json["complete"] == false
 
-      for {path, status} <- read_all(ctx.token, %{"topic" => "nothing", "group" => "nobody"}) do
-        # a group nobody here knows may be one the silent node coordinates
-        expected = %{"/api/v1/groups/{group}" => 503}
+      for {path, status} <- read_all(ctx.token, %{"topic" => "nothing", "group" => "nobody", "audit_id" => @no_entry}) do
+        # a group nobody here knows may be one the silent node coordinates, and an entry one it holds
+        expected = %{"/api/v1/groups/{group}" => 503, "/api/v1/audit/{audit_id}" => 503}
         assert {path, status} == {path, Map.get(expected, path, if(path =~ "{topic}", do: 404, else: 200))}
       end
     end
 
     test "answers as documented without credentials", _ctx do
-      for {path, status} <- read_all(nil, %{"topic" => "t", "group" => "g"}), path != "/csrf" do
+      for {path, status} <- read_all(nil, %{"topic" => "t", "group" => "g", "audit_id" => @no_entry}),
+          path != "/csrf" do
         assert {path, status} == {path, 401}
       end
     end

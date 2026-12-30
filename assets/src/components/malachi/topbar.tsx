@@ -3,6 +3,7 @@ import {
   ChevronRightIcon,
   CircleUserIcon,
   LanguagesIcon,
+  LockIcon,
   MonitorIcon,
   MoonIcon,
   PanelLeftIcon,
@@ -21,6 +22,7 @@ import { useMe } from "../../lib/me";
 import { setPreference, usePreferences } from "../../lib/preferences";
 import { useStore } from "../../lib/store";
 import { to } from "../../sections";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   DropdownMenu,
@@ -51,7 +53,9 @@ export function Topbar({ onSearch }: { onSearch: () => void }) {
   const { t } = useI18n();
   const { sidebar, theme } = usePreferences();
   const client = useQueryClient();
-  const reads = useMe().capabilities.includes("read_cluster");
+  const me = useMe();
+  const reads = me.capabilities.includes("read_cluster");
+  const readOnly = me.read_only;
   const refreshing = useIsFetching() > 0;
   return (
     <header className="relative flex min-h-(--topbar-h) flex-wrap items-center gap-x-3 gap-y-1 border-b bg-background px-3 py-1">
@@ -67,6 +71,12 @@ export function Topbar({ onSearch }: { onSearch: () => void }) {
       </Button>
       <Breadcrumb />
       <div className="ml-auto flex flex-wrap items-center gap-2">
+        {readOnly ? (
+          <Badge variant="outline" title={t("mutation.read_only_hint")}>
+            <LockIcon aria-hidden="true" />
+            {t("mutation.read_only")}
+          </Badge>
+        ) : null}
         {reads ? <LiveControl /> : null}
         <Button
           variant="ghost"

@@ -465,6 +465,8 @@ pub struct Me {
     pub username: Option<Text>,
     /// False while authentication is disabled.
     pub authenticated: bool,
+    /// True for an API token, which no mutation accepts whatever its owner's role.
+    pub read_only: bool,
     pub role: Option<Role>,
     pub capabilities: Vec<MeCapability>,
     pub permissions: Vec<Permission>,
@@ -540,12 +542,41 @@ pub type Permission = Text;
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Policies {
     pub policies: Vec<Policy>,
+    /// Every field a policy can set, for a form that defines one.
+    pub fields: Vec<PolicyField>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Policy {
     pub name: Text,
     pub fields: PolicyFields,
+}
+
+/// A field a policy can set.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PolicyField {
+    /// The flat field name, as a policy's `fields` key.
+    pub name: Text,
+    /// A `bound` is a non-negative integer, an `attribute` a non-empty string, `names` a list of 1 to 64 names; each may be `null`.
+    #[serde(rename = "type")]
+    pub kind: PolicyFieldType,
+    /// The machine version that introduced it: a policy machine below it refuses the field.
+    pub since: Int,
+    /// The smallest value a bound accepts other than `null`; `null` for a field that is not a bound.
+    pub min: Option<Int>,
+    /// The cluster has no global value for it: a policy that leaves it out turns it off.
+    pub policy_only: bool,
+    /// The fields a policy that sets this one must set too.
+    pub requires: Vec<Text>,
+}
+
+words! {
+    /// A `bound` is a non-negative integer, an `attribute` a non-empty string, `names` a list of 1 to 64 names; each may be `null`.
+    PolicyFieldType {
+        Bound = "bound",
+        Attribute = "attribute",
+        Names = "names",
+    }
 }
 
 /// By field name. A field left out inherits the global value.

@@ -88,12 +88,12 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
     expected
   end
 
-  defp outcome(audit_id) do
+  defp outcome(audit_id, type \\ :topic_deleted) do
     _ = :sys.get_state(AuditLog)
 
     "delete_admin"
     |> AuditLog.get_events_by_user()
-    |> Enum.find(&(&1.event_type == :topic_deleted and &1.metadata.audit_id == audit_id))
+    |> Enum.find(&(&1.event_type == type and &1.metadata.audit_id == audit_id))
   end
 
   describe "a dry run and the apply of its expected" do
@@ -277,14 +277,25 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
         end
       )
 
-      assert %{status: 409, json: %{"changes" => [%{"path" => ["root"]}], "audit_id" => audit_id}} =
-               delete(ctx, expected)
+      # The refusal cannot be told from the delete's own command sent again after its first try deleted the topic
+      # and the name was created again: the topic it was for is gone, so it may have applied.
+      assert %{
+               status: 503,
+               json: %{
+                 "type" => "errors.cluster.control_plane_unavailable",
+                 "reason" => "outcome_unknown",
+                 "audit_id" => audit_id
+               }
+             } = delete(ctx, expected)
 
       assert topics(ctx) == ["orders"]
       assert %{status: :failure, metadata: %{reason: "topic_changed: " <> _}} = outcome(audit_id)
+      assert %{metadata: %{outcome_unknown: true}} = outcome(audit_id, :mutation_failed)
     end
 
-    test "as not found when it was gone at the commit", ctx do
+    # The command sent again to another member after the first committed it: the second finds the topic gone. That is
+    # what the delete asked for, so the answer cannot say it was refused.
+    test "as possibly applied when it was gone at the commit", ctx do
       expected = expected!(ctx)
 
       use_vnode(ctx,
@@ -294,10 +305,18 @@ defmodule Malachi.Console.ApiDeleteTopicTest do
         end
       )
 
-      assert %{status: 404, json: %{"type" => "errors.topics.not_found", "audit_id" => audit_id}} =
-               delete(ctx, expected)
+      assert %{
+               status: 503,
+               json: %{
+                 "type" => "errors.cluster.control_plane_unavailable",
+                 "reason" => "outcome_unknown",
+                 "audit_id" => audit_id
+               }
+             } = delete(ctx, expected)
 
       assert %{metadata: %{reason: "no_such_topic: " <> _}} = outcome(audit_id)
+      assert %{metadata: %{outcome_unknown: true}} = outcome(audit_id, :mutation_failed)
+      assert topics(ctx) == []
     end
   end
 

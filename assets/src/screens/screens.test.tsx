@@ -270,13 +270,30 @@ describe("Topics", () => {
     expect(within(sheet).queryByRole("link", { name: "Records" })).not.toBeInTheDocument();
   });
 
-  test("whoever has the role is told the console is what is missing", async () => {
+  test("whoever has the role can start the change, and a role below it is told the one it takes", async () => {
+    open("/topics/orders");
+    const sheet = await screen.findByRole("dialog", { name: "orders" });
+    expect(within(sheet).getByRole("button", { name: "Delete the topic" })).not.toHaveAttribute("aria-disabled");
+    expect(within(sheet).getByRole("link", { name: "Records" })).toHaveAttribute("href", "/records?topic=orders");
+  });
+
+  test("an editor binds a policy but is told deleting the topic takes an admin", async () => {
+    server.use(answers("/api/v1/me", account({ role: "editor" })));
     open("/topics/orders");
     const sheet = await screen.findByRole("dialog", { name: "orders" });
     expect(within(sheet).getByRole("button", { name: "Delete the topic" })).toHaveAccessibleDescription(
-      /cannot do this yet/,
+      /Requires the admin role/,
     );
-    expect(within(sheet).getByRole("link", { name: "Records" })).toHaveAttribute("href", "/records?topic=orders");
+    expect(within(sheet).getByRole("button", { name: "Bind a policy" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  test("an API token is offered no change at all", async () => {
+    server.use(answers("/api/v1/me", account({ read_only: true })));
+    open("/topics/orders");
+    const sheet = await screen.findByRole("dialog", { name: "orders" });
+    expect(within(sheet).queryByRole("button", { name: "Delete the topic" })).not.toBeInTheDocument();
+    expect(within(sheet).queryByRole("button", { name: "Bind a policy" })).not.toBeInTheDocument();
+    expect(screen.getByText("Read-only credential")).toBeInTheDocument();
   });
 
   test("a topic that is not there is said to be gone, once every page is read", async () => {
@@ -618,7 +635,7 @@ describe("Cluster", () => {
     );
     open("/cluster?tab=compatibility");
     const list = await table("Feature flags");
-    expect(within(list).getByRole("button", { name: "Pause" })).toHaveAttribute("aria-disabled", "true");
+    expect(within(list).getByRole("button", { name: "Pause" })).not.toHaveAttribute("aria-disabled");
     expect(within(within(list).getByRole("row", { name: /next/ })).getByRole("button")).toHaveTextContent("Enable");
     expect(within(within(list).getByRole("row", { name: /fixed/ })).queryByRole("button")).not.toBeInTheDocument();
     expect(screen.getAllByText("not measured")).toHaveLength(2);
@@ -756,7 +773,7 @@ describe("Access", () => {
     open("/access?tab=sessions");
     const sessions = await table("Sessions");
     for (const button of within(sessions).getAllByRole("button", { name: /Revoke/ })) {
-      expect(button).toHaveAttribute("aria-disabled", "true");
+      expect(button).not.toHaveAttribute("aria-disabled");
     }
   });
 

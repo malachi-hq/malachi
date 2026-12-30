@@ -8,6 +8,7 @@ defmodule Malachi.Console.ApiTopicsTest do
 
   alias Malachi.Broker
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.Policy
   alias Malachi.Console.Sampler
   alias Malachi.Console.Samples
   alias Malachi.Log.Record
@@ -172,8 +173,23 @@ defmodule Malachi.Console.ApiTopicsTest do
   end
 
   test "the policies, and the one a topic is under, are read under the API too", %{token: token} do
-    assert %{status: 200, json: %{"policies" => policies}} = get("/api/v1/policies", token)
+    assert %{status: 200, json: %{"policies" => policies, "fields" => fields}} = get("/api/v1/policies", token)
     assert policies == get("/policies", token).json["policies"]
+
+    # Every field a policy can set, as a form needs it, and never its path in the policy map.
+    assert Enum.map(fields, & &1["name"]) == Enum.map(Policy.fields(), & &1.name)
+
+    assert %{"type" => "bound", "min" => 0, "since" => 3, "policy_only" => false, "requires" => []} =
+             Enum.find(fields, &(&1["name"] == "retention.max_age_ms"))
+
+    assert %{"type" => "attribute", "min" => nil} = Enum.find(fields, &(&1["name"] == "spread_by"))
+    assert Enum.all?(fields, &(Map.keys(&1) |> Enum.sort() == ~w(min name policy_only requires since type)))
+
+    for field <- Policy.fields(), json = Enum.find(fields, &(&1["name"] == field.name)) do
+      assert json["requires"] == Map.get(field, :requires, [])
+      assert json["policy_only"] == Map.get(field, :policy_only, false)
+      if field.type == :bound, do: assert(json["min"] == Map.get(field, :min, 0))
+    end
 
     assert %{status: 404, json: %{"type" => "errors.policies.no_such_topic"}} =
              get("/api/v1/topics/absent_topic/policy", token)

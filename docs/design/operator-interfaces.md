@@ -923,6 +923,13 @@ counter with the liveness of `result="verified"`.
 Users with their permissions and ACL grants; ACLs with pattern scoping; sessions with the ability to
 revoke one; lockouts with the ability to clear one; and the audit log.
 
+The **Audit** tab, at `admin`, lists what `GET /api/v1/audit` answers: every preview and apply of a console
+change, with when, which change, who, its outcome (and "may have been applied" when it may) and the reason in the
+reader's language. Its filters (kind, outcome, change, who) are in the address, so the link a notice gives opens
+the entry itself, in a sheet with the request, its details without credentials, and every outcome linked to it
+from every node, the answer the client got told apart from what the change recorded. It refreshes every 15
+seconds while it is open, and less often once more pages are loaded, since a refresh reads each of them again.
+
 One screen answers a question the guides currently make an operator answer by hand, one user at a
 time: **who would lose access if strict ACL mode were enabled now**. `per-topic-acls.md` describes
 that rollout as a per user loop with no aggregate view.
@@ -1423,7 +1430,22 @@ linearizably from the state machine that owns each object, never from a cache:
 * the same: the change is submitted with the server's own expectation, which the owning state machine
   checks in the same command that changes it (machine version 17). A refusal there means the state moved
   between the check and the commit, answered with the same `409`, or with `changes: []` and
-  `reason: "changed_and_restored"` when it has moved back since.
+  `reason: "changed_and_restored"` when it has moved back since. It may also be the request's own command:
+  `ra` sends it again to the next member of a vnode when the one it asked goes down, and the first may have
+  committed it. So for a delete or a bind, whose commands go to a vnode, the answer is
+  `503 errors.cluster.control_plane_unavailable` with `reason: "outcome_unknown"` instead when planning again finds
+  what the request asked for (the topic it deleted gone, or another topic created under its name since; the topic
+  bound to the policy asked for under the same root), and equally when planning again fails or crashes, since it
+  then cannot tell;
+* a refusal that may follow a commit (a timeout, a broker or a leader lost mid-call, its node down or shut down,
+  directly or behind a vnode) keeps its own problem type and carries `reason: "outcome_unknown"` beside it. So does a
+  member that was not running (`noproc`, `system_not_started`): that answer is only the last server tried, after the
+  members before it, a leader that took the command and went down among them, were passed over;
+* a crash of the apply itself (a raise, an exit or a throw) is `503 errors.cluster.control_plane_unavailable`
+  with `reason: "outcome_unknown"` and the `audit_id`, since the change may have been made before it; the crash is
+  logged with its trace;
+* a raise while planning again after a refusal of any other change is `500 errors.http.internal` with the
+  `audit_id`: its command is never sent again, so the refusal proves nothing was applied.
 
 An index would refuse an apply for any change anywhere in the cluster; the object's own state refuses it
 only for a change that matters to it, and a value that moved and came back leaves the plan exact. A
@@ -1491,6 +1513,49 @@ toast's copyable id), and the outcome entry of the change (such as `:policy_defi
 id. Refusals before any work (origin, body, malformed request) are recorded without the wait. What an
 entry records is the server's: names checked as audit text, the server's values, and of what a client
 sent only sizes and counts.
+
+Every error answer after the request entry also writes a `:mutation_failed` outcome on the node that served
+it, with the problem the client got and `outcome_unknown` exactly when that answer carries
+`reason: "outcome_unknown"`: a crash, a refusal that may follow a commit, or a stale refusal of a delete or a bind
+whose new plan finds what the request asked for or cannot say. Any other stale refusal proves nothing of the request
+was committed. Most
+changes write their own failure outcome as well; the two are told apart, the answer the client got and what the
+change recorded. A stale refusal found before the apply (`409` at the check) writes none: its request entry is
+already the failure.
+
+**Reading the audit.** `GET /api/v1/audit` (at `admin`) lists the dry runs and applies, newest first, gathered
+from every node and merged on `{timestamp, node, audit_id}`. It filters by `mutation`, `kind` (`dry_run`,
+`apply`), `outcome` (`success`, `failure`) and `actor`; any other value, or a parameter given twice, is `400`. A
+page is at most 200 rows (the console asks 50), and each node walks at most 10,000 entries of its index for it,
+so a page can come back empty with a `next_page_token`: the console continues it only when asked. `total` is
+`eq` only for a first page every node finished. A row's `outcome` is `failure` when its request was refused or an
+outcome linked to it on the same node failed, `success` otherwise, so the two filters split the list.
+`outcomes_elsewhere` marks the mutations whose outcomes are written on other nodes (a session's holding node,
+a seal's vnode leader), which only `GET /api/v1/audit/{audit_id}` gathers: the filter cannot see a failure
+written only there, the one blind spot of `outcome=failure`. A revoke of every session whose nodes were already
+unreached at plan time is a `success`, with `unreached_nodes` in its details. With authentication disabled the
+anonymous subject is admin, so the audit is open, as the sessions listing is.
+
+**The console's side.** No dry run is sent until Preview, and the dialog confirms as the plan's blast radius
+asks, never as a fixed list of dangerous verbs:
+
+| Rung | Mutations | Confirmation |
+|---|---|---|
+| Light | `flags.pause`, `lockouts.clear`, `flags.enable` with no rollback floor | Apply, then 5 seconds to undo before it is sent |
+| Credential | `sessions.revoke`, `users.revoke_sessions` | Apply, sent at once: a closed tab must never leave a session alive |
+| Consequence | `policies.define`, `policies.delete`, `topics.policy.bind` | What it does, from the plan, and 5 seconds to undo; the name typed when it discards records, when the count is a floor or unavailable, or when a delete leaves bound topics |
+| Irreversible | `topics.delete`, `flags.enable` with a rollback floor | An alert dialog, the name typed exactly, no undo |
+
+A change waiting out its undo window is the browser's only: leaving the page asks first, and a logout, a `401` or
+another account signing in drops it, unsent, saying so. Before it is sent, `/api/v1/me` is read and it goes only
+while the same account answers; the milliseconds between that answer and the apply are the one gap left. The
+server plans again and compares `expected` when it arrives, so nothing stale applies, but an estimate outside
+`expected` (`records_kept`, `segments_expiring`) may have moved: the notice shows the apply's own result. An apply
+once sent is never aborted, not by a logout either; its outcome is said by a notice that carries the `audit_id`,
+copyable and linked to its entry in Access > Audit, even when the dialog is gone. A `409` names what moved, by the
+path of `expected`, and offers Preview again; an answer that may have applied says to look again and offers a
+reload, never a retry. An API token is offered no change at all (`/api/v1/me` says `read_only`), and the top bar
+says the credential is read only.
 
 **Who.** An API token is read only: every mutation refuses it before its role is looked at,
 `403 errors.auth.read_only_token`, whoever owns it. A mutation takes `application/json` only and refuses

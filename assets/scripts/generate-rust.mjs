@@ -9,6 +9,8 @@ const REF = "#/components/schemas/";
 const REFUSAL = "Problem";
 // A translation key, of which a newer node may have more, and which is only ever looked up in the catalogue.
 const TEXTS = new Set(["Problem.type"]);
+// Reads the terminal interface has no use for: the token of a browser's form, and the audit the web console lists.
+const UNREAD = new Set(["/csrf", "/api/v1/audit", "/api/v1/audit/{audit_id}"]);
 // Names the generated file already uses for something else.
 const TAKEN = new Set(["Address", "Coverage", "Event", "Members", "Node", "Page", "Request", "Stream", "Text"]);
 const KEYWORDS = { type: "kind" };
@@ -219,8 +221,7 @@ export function generateRust({ components, paths }) {
   const requests = [];
   const answers = new Set();
   for (const [path, { get }] of Object.entries(paths)) {
-    // the token a browser's form needs; a terminal has no form
-    if (!get || path === "/csrf") continue;
+    if (!get || UNREAD.has(path)) continue;
     const { lines, answer } = request(path, get, components.parameters, types);
     requests.push(...lines);
     if (answer) answers.add(answer);
