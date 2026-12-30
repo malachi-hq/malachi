@@ -1451,7 +1451,7 @@ adopted the flag can place a batch segment on it, and it refuses to write one un
 follower, the segment has one acknowledging replica fewer. Where it is the primary, the produce fails, and so does every
 later one to that segment until the heal pass seals it. Fix the volume when the log line appears.
 
-**Consumers gain the most from it.** Only batch segments can be sent to consumers as they are stored
+Only batch segments can be sent to consumers as they are stored
 ([serving consumers](../ARCHITECTURE.md#serving-consumers)); a record segment is decoded and encoded again for each one.
 
 **To stop writing batches**, `mix malachi.flag pause batch_format`. New segments are record segments again within about

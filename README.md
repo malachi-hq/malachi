@@ -375,7 +375,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_STREAM_INFLIGHT_SOFT` / `_HARD` | 50000 / 200000 | Records a range may have in flight before its streams' windows shrink, and where they reach 0 |
 | `MALACHI_MAX_INFLATED_BATCH_BYTES` | 16777216 | Most one append's batch may inflate to |
 | `MALACHI_CONSUME_SEALED_FILES` | 1024 | Sealed segment files a node keeps open for its consumers, never more than an eighth of the file descriptors it may open |
-| `MALACHI_CONSUME_LARGE_FRAME_BYTES` | 268435456 | Memory a node gives to the frames above 1 MiB its consumers are reading; at least 4 times `MALACHI_MAX_INFLATED_BATCH_BYTES`, which the default follows |
+| `MALACHI_CONSUME_LARGE_FRAME_BYTES` | 268435456 | Memory a node gives to reading and opening the frames above 1 MiB for its consumers; at least 4 times `MALACHI_MAX_INFLATED_BATCH_BYTES`, which the default follows |
 | `MALACHI_GROUP_SESSION_MS` | 30000 | How long a group member may go without a heartbeat or a commit before it is evicted, within a third of the session more (at most 10 s); a positive count below 2^32 |
 | `MALACHI_DASHBOARD_PORT` | 4041 | HTTP port: the web console and its API, health checks and metrics |
 | `MALACHI_CONSOLE_ENABLED` | true | `false` serves no console pages, no `/api/v1` and no browser login; the rest of the HTTP port stays |

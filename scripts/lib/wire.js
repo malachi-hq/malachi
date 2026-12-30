@@ -484,7 +484,7 @@ function decodeTopicPolicyResp(payload) {
   return { topic, policy, resolution, definition, effective };
 }
 
-// ---- streams, routing and groups (keys 24 to 34, see lib/malachi/wire.ex) ----
+// ---- streams, routing and groups (keys 24 to 34, 39 and 40, see lib/malachi/wire.ex) ----
 
 const zlib = require('zlib');
 

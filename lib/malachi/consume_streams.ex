@@ -351,8 +351,9 @@ defmodule Malachi.ConsumeStreams do
     end
   end
 
-  # What the batch was read into is garbage once the page is encoded, and is collected before the room is given back:
-  # the page is written to the socket after, holding none of it. A batch that turns out larger than it claimed
+  # The room covers reading a batch and opening it. What opening one built is garbage once the page is encoded, and is
+  # collected before the room is given back. The page itself, which for a batch sent as it is stored is what was read,
+  # is written to the socket after that, outside the quota. A batch that turns out larger than it claimed
   # (its records inflate past its stored size) is asked for again with the room it needs.
   defp read_large(read, bytes) do
     case ConsumeLimits.reserve(bytes) do

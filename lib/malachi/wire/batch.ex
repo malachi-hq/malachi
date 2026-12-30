@@ -1,6 +1,6 @@
 defmodule Malachi.Wire.Batch do
   @moduledoc """
-  A batch of records on the stream keys (`Malachi.Wire`, keys 24 to 34): the unit a producer appends and
+  A batch of records on the stream keys (`Malachi.Wire`, keys 24 to 34, 39 and 40): the unit a producer appends and
   a consumer is pushed.
 
       <<codec::8, count::32, inflated_size::32, size::32, payload::binary-size(size)>>

@@ -1,6 +1,6 @@
 defmodule Malachi.Test.WireStreamJson do
   @moduledoc """
-  The golden frames of the stream, consume, group and routing keys (`Malachi.Wire`, keys 24 to 34): how a
+  The golden frames of the stream, consume, group and routing keys (`Malachi.Wire`, keys 24 to 34, 39 and 40): how a
   value is written in their JSON fixtures (`test/support/fixtures/wire/{route,stream,consume,group}_frames.json`)
   and back, and the cases they were first written from.
 

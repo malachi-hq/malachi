@@ -390,7 +390,8 @@ The frames are followed by their headers when they are read, and their CRCs are 
 anything of them is used or sent.
 
 **What bounds it.** A node keeps a limited number of files open for consumers and reserves memory for batches above
-1 MiB (`Malachi.ConsumeLimits`); past the first limit reads go through the server, past the second they wait. A stream
+1 MiB (`Malachi.ConsumeLimits`); past the first limit reads go through the server, past the second they wait. The
+memory is reserved while a batch is read and opened, not while its page is written to the socket. A stream
 keeps one file open, for up to 30 seconds. The bytes still pass through the BEAM: sending a file's pages straight to a
 socket (`:file.sendfile`) is not implemented.
 
@@ -442,9 +443,11 @@ value for such a policy refuses the appends of the topics bound to it, however h
 without TTL pays a check of its records' headers. The TTL a producer asks for can so remove a segment before
 the topic's `max_age_ms`, and past the pin of consumer groups: no reader could be given its messages any more.
 A legal hold still keeps it. **Rule for a read path that serves stored
-bytes as they are**: it may do so only for a segment whose seal says `:none`; no seal, no expiry in it,
-`:some` and `{:all, _}` all go through the filter. The public NorthGuard material describes retention by
-policy over whole segments and says nothing of a TTL, so the headers, the filter and this removal are Malachi's own.
+bytes as they are**: it may do so for a sealed segment only when its seal says `:none`, and for an active one only
+when the copy that supplied those bytes reports, with that same read, that it holds no record with a TTL. Anything
+else goes through the filter: `:some`, `{:all, _}`, a seal with no expiry in it, and a read that came with no count.
+The public NorthGuard material describes retention by policy over whole segments and says nothing of a TTL, so the
+headers, the filter and this removal are Malachi's own.
 
 Placement is **deterministic** (raft-safe: every replica computes the same result, with no randomized
 tie-break). It honors a maximum skew across domains, a minimum number of distinct domains, and a hard

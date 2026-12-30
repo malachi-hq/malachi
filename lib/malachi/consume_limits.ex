@@ -1,7 +1,7 @@
 defmodule Malachi.ConsumeLimits do
   @moduledoc """
   What the consumers of a node may hold at once: the sealed segment files they keep open, and the memory of the
-  large frames they are reading. One process per node hands both out.
+  large frames they are reading and opening. One process per node hands both out.
 
   A connection takes what it needs with `open_file/1` or `reserve/2` and gives it back with `give_back/2`. The
   process monitors the holder, so a connection that dies gives everything back without anyone asking. Nothing
@@ -18,10 +18,11 @@ defmodule Malachi.ConsumeLimits do
   ## Memory
 
   Only a frame above `large_frame_bytes/0` is counted, with what it takes stored or inflated, whichever is held:
-  smaller ones are bounded by the read size and the number of connections. `large_frame_bytes` is the most all of
-  them hold together, by default the higher of 256 MiB and four times the largest batch the node accepts, so that a
-  large batch does not wait behind small ones for good. A frame above the whole quota, written under a higher
-  setting, is let in alone.
+  smaller ones are bounded by the read size and the number of connections. The room is held while a frame is read and
+  opened, and given back once its page is ready: a page on its way to the socket is not counted. `large_frame_bytes`
+  is the most the counted ones take together, by default the higher of 256 MiB and four times the largest batch the
+  node accepts, so that a large batch does not wait behind small ones for good. A frame above the whole quota,
+  written under a higher setting, is let in alone.
 
   | Setting (`:consume_limits`) | Variable | Default |
   |---|---|---|

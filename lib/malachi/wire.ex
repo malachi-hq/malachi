@@ -688,7 +688,7 @@ defmodule Malachi.Wire do
   defp key_of(map, code),
     do: Enum.find_value(map, fn {key, value} -> if value == code, do: key end) || raise(ArgumentError)
 
-  # ---- streams, routing and groups (keys 24 to 34) ----
+  # ---- streams, routing and groups (keys 24 to 34, 39 and 40) ----
 
   @broker_statuses %{alive: 0, suspect: 1, dead: 2}
   # the longest position token a frame carries (`put_token/1`)
