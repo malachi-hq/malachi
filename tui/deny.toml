@@ -1,0 +1,26 @@
+# What the terminal interface may depend on. Checked by cargo deny in CI, for both targets that ship.
+[graph]
+targets = ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]
+all-features = false
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+
+[licenses]
+# The binary is distributed, so only licenses that ask for no more than a notice.
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.95
+unused-allowed-license = "allow"
+private = { ignore = true }
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+# It only runs inside the compiler, so none of it is in the binary. Half of the derive macros still use the old one.
+skip = [{ crate = "syn@2", reason = "used by derive macros at build time only" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

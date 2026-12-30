@@ -278,6 +278,22 @@ What to know about its reach:
 
 A session is for a person: one hour, one node, one address. A machine that reads over HTTP wants an API token.
 
+### Signing in from a terminal
+
+The [terminal interface](terminal-ui.md) takes no password. It shows the web console an address, you approve it there,
+and the node gives it a session of its own in exchange for a code (the authorization code flow of OAuth, with PKCE):
+
+- The code works once, for 120 seconds, on the node that gave it, and only with the secret of the program that asked.
+- The session **can only read**, whatever the account may do: it has no wire permission, every request but `GET` and
+  `HEAD` is refused, the wire protocol does not take it, and it cannot approve another login.
+- It is not given if the browser session that approved it has ended by then, or the account was removed or created
+  again. Once given it is a session of its own: signing out in the browser does not end it, revoking the user's does.
+- An API token cannot approve a login.
+
+It is audited as `cli_login_approved`, `cli_login_success` and `cli_login_failure`, with the digests of both sessions
+and both addresses, never the code. The routes are `POST /cli/authorize` and `POST /cli/token`; the second one spends
+the same attempts per address as `POST /login`.
+
 ### A node cut off from the cluster
 
 A node admits users by its own replica of the user store. Cut off from the majority, it hears of no removal and no

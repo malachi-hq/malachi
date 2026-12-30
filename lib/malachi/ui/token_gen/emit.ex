@@ -9,7 +9,7 @@ defmodule Malachi.UI.TokenGen.Emit do
     * `css/1`, `assets/src/styles/tokens.css`: every web token on `:root`, the themed colors again
       for dark, one class per density mode, the reduced motion overrides, and the Tailwind v4
       `@theme inline` mapping of every color.
-    * `rust/1`, `tui/src/theme/generated.rs`: a `Palette` per color tier and theme over the terminal
+    * `rust/1`, `tui/crates/malachi-tui-core/src/theme/generated.rs`: a `Palette` per color tier and theme over the terminal
       tokens, and the `Surface` that `theme_background` paints.
     * `elixir/1`, `lib/malachi/ui/tokens.ex`: `Malachi.UI.Tokens`, every value resolved.
     * `snapshot/1`, `docs/design/tokens.snapshot.json`: the flat, language neutral view the contract
@@ -108,7 +108,8 @@ defmodule Malachi.UI.TokenGen.Emit do
         // The terminal interface's colors, one palette per color tier and theme (operator-interfaces.md
         // section 8.4). Inherited fields are Color::Reset in every palette, so the terminal's own background
         // and foreground show through; the PAINTED surfaces are what theme_background paints instead, both
-        // from one theme. The 16 color tier is declared by hand in the token file, never computed.
+        // from one theme. The 16 color tier is declared by hand in the token file, never computed. NONE is for
+        // a terminal that shows no color: every state is told by its word and its shape there.
 
         use ratatui::style::Color;
         """,
@@ -126,7 +127,9 @@ defmodule Malachi.UI.TokenGen.Emit do
             pub foreground: Color,
         }
         """
-      ] ++ List.flatten(palettes) ++ [palette("ANSI16", tui, & &1.ansi16.ratatui)] ++ surfaces,
+      ] ++
+        List.flatten(palettes) ++
+        [palette("ANSI16", tui, & &1.ansi16.ratatui), palette("NONE", tui, fn _entry -> "Color::Reset" end)] ++ surfaces,
       "\n"
     )
   end

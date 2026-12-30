@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  8 Signals                                 ● live  ana (admin)
+ Errors firing 2   Warnings firing 0   not measured 2   Well 10
+┌ Signals ───────────────────────────────────────────────────────────────── 14 ┐
+│ ◌ malachi@node-3 did not answer, so what it holds is missing here.           │
+│   Signal                                        State                  Count │
+│ ▸ A range does not accept records               ✗ error                    1 │
+│   A segment was fenced and not sealed right a…  ✗ error                    2 │
+│   A vnode has no group coordinators             ◌ not measured  not measured │
+│   A split is behind the load                    ◌ not measured  not measured │
+│   A segment has fewer copies than it should     ● ok                       0 │
+│   A copy of a segment is damaged                ● ok                       0 │
+│   A damaged copy could not be repaired          ● ok                       0 │
+│   A node failed to write to its storage         ● ok                       0 │
+│   A segment has its copies in too few failure…  ● ok                       0 │
+│   A consumer group lost records to retention    ● ok                       0 │
+│   Retention is not running                      ● ok                       0 │
+│   A state machine cannot move to its new vers…  ● ok                       0 │
+│   A node runs a release below the rollback fl…  ● ok                       0 │
+│   A process received messages it does not know  ● ok                       0 │
+│                                                                              │
+│ Counters are judged over 5 min.                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-0 section  / filter  enter open  s sort  p pause  : command  ? help  q quit
+ read 2 s ago                                                2/3 nodes answered

@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  4 Segments › audit › 1:2                  ● live  ana (admin)
+┌ Segment 1:2 ─────────────────────────────────────────────────────────────────┐
+│ ◌ malachi@node-3 did not answer, so what it holds is missing here.           │
+│ State                  ✗ damaged                                             │
+│ Range                  1                                                     │
+│ Format                 batch                                                 │
+│ Records                9,007,199,254,740,993                                 │
+│ Bytes                  1.07 GB                                               │
+│ Opened                 2026-12-27T08:00:00Z                                  │
+│ Sealed                 2026-12-27T20:00:00Z                                  │
+│ Records declared lost  0                                                     │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Copies ──────────────────────────────────────────────────────────────────────┐
+│   Node            State             Role                                     │
+│ ▸ malachi@node-1  ■ sealed          Primary                                  │
+│   malachi@node-2  ✗ sealed+damaged  replica                                  │
+│   malachi@node-3  ◌ unknown         replica                                  │
+│                                                                              │
+│ A copy is unknown when its node did not answer, and damaged when a check of  │
+│ its contents failed.                                                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+ 1-0 section  / filter  esc back  s sort  p pause  : command  ? help  q quit
+ read 0 s ago                                                2/3 nodes answered

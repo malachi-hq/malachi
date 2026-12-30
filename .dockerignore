@@ -4,3 +4,8 @@ assets/dist
 assets/coverage
 assets/.vitest
 priv/static/console/*
+
+# The terminal interface is built in the image from its sources.
+tui/target
+tui/dist
+.tui-cache

@@ -7,7 +7,7 @@ defmodule Malachi.UI.TokenGen.LintTest do
 
   setup %{tmp_dir: root} do
     File.mkdir_p!(Path.join(root, "assets/src/styles"))
-    File.mkdir_p!(Path.join(root, "tui/src/theme"))
+    File.mkdir_p!(Path.join(root, "tui/crates/malachi-tui-core/src/theme"))
     %{root: root}
   end
 
@@ -18,11 +18,15 @@ defmodule Malachi.UI.TokenGen.LintTest do
   end
 
   defp scan(root),
-    do: Lint.scan(root, ["assets/src", "tui/src"], ["assets/src/styles/tokens.css", "tui/src/theme/generated.rs"])
+    do:
+      Lint.scan(root, ["assets/src", "tui/crates"], [
+        "assets/src/styles/tokens.css",
+        "tui/crates/malachi-tui-core/src/theme/generated.rs"
+      ])
 
   test "a clean tree passes, and the generated files are exempt by exact path", %{root: root} do
     write(root, "assets/src/styles/tokens.css", ":root { --a: oklch(0.5 0.1 20); --b: #ffffff; }\n")
-    write(root, "tui/src/theme/generated.rs", "pub const A: Color = Color::Rgb(1, 2, 3);\n")
+    write(root, "tui/crates/malachi-tui-core/src/theme/generated.rs", "pub const A: Color = Color::Rgb(1, 2, 3);\n")
     write(root, "assets/src/App.tsx", "export const App = () => <div className=\"bg-background\" />;\n")
     assert scan(root) == []
   end
@@ -48,7 +52,7 @@ defmodule Malachi.UI.TokenGen.LintTest do
     .z { color: hsl(0 0% 0%); fill: hsla(0, 0%, 0%, 1); }
     """)
 
-    write(root, "tui/src/ui.rs", """
+    write(root, "tui/crates/ui.rs", """
     let a = Color::Rgb(1, 2, 3);
     let b = Color::Indexed(214);
     let c = Color::Red;
@@ -65,10 +69,10 @@ defmodule Malachi.UI.TokenGen.LintTest do
     assert {"assets/src/badge.css", 2, "RGBA("} in hits
     assert {"assets/src/badge.css", 3, "hsl("} in hits
     assert {"assets/src/badge.css", 3, "hsla("} in hits
-    assert {"tui/src/ui.rs", 1, "Color::Rgb"} in hits
-    assert {"tui/src/ui.rs", 2, "Color::Indexed"} in hits
-    assert {"tui/src/ui.rs", 3, "Color::Red"} in hits
-    assert {"tui/src/ui.rs", 4, "Color::Reset"} in hits
+    assert {"tui/crates/ui.rs", 1, "Color::Rgb"} in hits
+    assert {"tui/crates/ui.rs", 2, "Color::Indexed"} in hits
+    assert {"tui/crates/ui.rs", 3, "Color::Red"} in hits
+    assert {"tui/crates/ui.rs", 4, "Color::Reset"} in hits
   end
 
   test "a hex in any position of a declaration value or of a string is a color", %{root: root} do
@@ -112,14 +116,14 @@ defmodule Malachi.UI.TokenGen.LintTest do
     `;
     """)
 
-    write(root, "tui/src/strings.rs", ~s(let tint = "#ff0000";\n))
+    write(root, "tui/crates/strings.rs", ~s(let tint = "#ff0000";\n))
 
     hits = scan(root)
     assert {"assets/src/shadow.css", 2, "#000"} in hits
     assert {"assets/src/shadow.css", 3, "#fff"} in hits
     assert {"assets/src/shadow.css", 6, "#00ff00"} in hits
     assert {"assets/src/Styled.tsx", 2, "#f00"} in hits
-    assert {"tui/src/strings.rs", 1, "#ff0000"} in hits
+    assert {"tui/crates/strings.rs", 1, "#ff0000"} in hits
   end
 
   test "an apostrophe in a comment or a Rust lifetime does not open a string", %{root: root} do
@@ -131,7 +135,7 @@ defmodule Malachi.UI.TokenGen.LintTest do
     const a = 'ok'; // it's #233 now
     """)
 
-    write(root, "tui/src/life.rs", "fn f<'a>() {} // see #233\nfn g<'a>(x: &'a str) {} // see #231\n")
+    write(root, "tui/crates/life.rs", "fn f<'a>() {} // see #233\nfn g<'a>(x: &'a str) {} // see #231\n")
     assert scan(root) == []
   end
 
@@ -142,8 +146,8 @@ defmodule Malachi.UI.TokenGen.LintTest do
 
   test "a color after a colon in a comment still counts", %{root: root} do
     write(root, "assets/src/Old.tsx", "// was: #ff0000\n")
-    write(root, "tui/src/old.rs", "/* previous tint: #123456 */\n")
-    assert [{"assets/src/Old.tsx", 1, "#ff0000"}, {"tui/src/old.rs", 1, "#123456"}] = scan(root)
+    write(root, "tui/crates/old.rs", "/* previous tint: #123456 */\n")
+    assert [{"assets/src/Old.tsx", 1, "#ff0000"}, {"tui/crates/old.rs", 1, "#123456"}] = scan(root)
   end
 
   test "an escaped hash inside a string is still a color, and does not break the scan", %{root: root} do
@@ -286,24 +290,24 @@ defmodule Malachi.UI.TokenGen.LintTest do
     const label = "Damaged"; // was red before #194
     """)
 
-    write(root, "tui/src/contract.rs", "// The native contract test lands with the TUI project (#231, #233).\n")
+    write(root, "tui/crates/contract.rs", "// The native contract test lands with the TUI project (#231, #233).\n")
 
     write(root, "assets/src/a.css", "#root { display: grid; }\n#app, #add { margin: 0; }\n")
-    write(root, "tui/src/palette.rs", "let mode = theme.palette.background; // Color::from_token\n")
+    write(root, "tui/crates/palette.rs", "let mode = theme.palette.background; // Color::from_token\n")
     assert scan(root) == []
   end
 
   test "a scanned directory that does not exist is an error, not an empty pass", %{root: root} do
-    File.rm_rf!(Path.join(root, "tui/src"))
-    assert [{"tui/src", 0, "missing directory"}] = scan(root)
+    File.rm_rf!(Path.join(root, "tui/crates"))
+    assert [{"tui/crates", 0, "missing directory"}] = scan(root)
   end
 
   test "describes a hit for a person" do
     assert Lint.describe({"assets/src/a.css", 3, "#fff"}) ==
              "assets/src/a.css:3: raw color literal #fff; use a token from docs/design/design-tokens.json"
 
-    assert Lint.describe({"tui/src", 0, "missing directory"}) ==
-             "tui/src: the raw color literal check scans this directory, and it does not exist"
+    assert Lint.describe({"tui/crates", 0, "missing directory"}) ==
+             "tui/crates: the raw color literal check scans this directory, and it does not exist"
 
     assert Lint.describe({"assets/src/a.scss", 0, "unsupported stylesheet dialect"}) ==
              "assets/src/a.scss: a Sass or Less stylesheet, which the raw color literal check does not read; " <>

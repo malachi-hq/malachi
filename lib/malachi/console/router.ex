@@ -8,7 +8,8 @@ defmodule Malachi.Console.Router do
     2. **Security headers.** From `Malachi.HTTP.SecurityHeaders.headers/2`, including the configurable
        CSP. CORS is granted on `/metrics` alone, and only when configured.
     3. **Without the console.** On a node with `MALACHI_CONSOLE_ENABLED=false`, everything under `/api/v1`
-       and the browser login (`GET /csrf`, `POST /login`) is the not found problem. `POST /logout` stays, so
+       and the logins that go through the browser (`GET /csrf`, `POST /login`, and the terminal's
+       `POST /cli/authorize` and `POST /cli/token`) is the not found problem. `POST /logout` stays, so
        that a session opened by `POST /token` can still be ended.
     4. **API.** A path under `/api/v1` goes to `Malachi.Console.Api`, which authorizes it through
        `Malachi.Console.Access` and answers every error as `application/problem+json`. It is matched
@@ -100,7 +101,12 @@ defmodule Malachi.Console.Router do
     end
   end
 
-  @browser_login [{"GET", ["csrf"]}, {"POST", ["login"]}]
+  @browser_login [
+    {"GET", ["csrf"]},
+    {"POST", ["login"]},
+    {"POST", ["cli", "authorize"]},
+    {"POST", ["cli", "token"]}
+  ]
 
   defp console_only?(conn),
     do: Api.api_request?(conn) or {Admission.route_method(conn), conn.path_info} in @browser_login

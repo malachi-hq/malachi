@@ -74,6 +74,31 @@ updates:
           - "minor"
           - "patch"
 
+  # The terminal interface, whose binary is in the image and in the release.
+  - package-ecosystem: "cargo"
+    directory: "/tui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    # A version is taken once it has been public for a week, as the lock file was first written.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    assignees:
+      - "HectorIFC"
+    commit-message:
+      prefix: "chore(deps):"
+      prefix-development: "chore(dev-deps):"
+    groups:
+      tui:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -100,6 +125,7 @@ updates:
     directories:
       - "/"
       - "/benchmark"
+      - "/tui"
     schedule:
       interval: "weekly"
       day: "monday"

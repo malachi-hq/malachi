@@ -23,8 +23,8 @@ defmodule Malachi.Console.Api do
   Who the console is talking to, so the shell renders by role instead of discovering a 403 after a click
   (section 6.1 of `docs/design/operator-interfaces.md`, row 2 of table 10.3). It requires a valid session
   or API token and no role: an account with only wire permissions is answered with `role: null` and no capabilities,
-  which is what lets the shell say why it shows nothing. `read_only` is true for an API token, which no mutation
-  accepts whatever its owner's role, so the shell offers none.
+  which is what lets the shell say why it shows nothing. `read_only` is true for an API token and a
+  terminal's session, which no mutation accepts whatever their owner's role, so the shell offers none.
 
       {
         "username": "alice",
@@ -34,6 +34,7 @@ defmodule Malachi.Console.Api do
         "capabilities": ["read_cluster"],
         "permissions": ["produce"],
         "locale": "en_US",
+        "node": "malachi@10.0.0.1",
         "cluster": {"name": "prod-eu", "color": "#A1B2C3", "icon": "globe"}
       }
 
@@ -286,7 +287,8 @@ defmodule Malachi.Console.Api do
   bytes.
 
   `authenticated` is false, `username` null and `role` `"admin"` while authentication is disabled
-  (`Malachi.Console.Access.anonymous/0`). `locale` is the node's (`Malachi.I18n.locale/0`); `cluster` comes
+  (`Malachi.Console.Access.anonymous/0`). `locale` is the node's (`Malachi.I18n.locale/0`), and
+  `node` the one that answered, where the session lives; `cluster` comes
   from `MALACHI_CLUSTER_DISPLAY_NAME`, `MALACHI_CLUSTER_COLOR` and `MALACHI_CLUSTER_ICON`
   (`Malachi.Config.cluster_identity/3`), each `null` when unset.
   """
@@ -414,6 +416,7 @@ defmodule Malachi.Console.Api do
       "capabilities" => Enum.map(Access.capabilities(subject.role), &Atom.to_string/1),
       "permissions" => Enum.map(subject.permissions, &Atom.to_string/1),
       "locale" => Malachi.I18n.locale(),
+      "node" => Atom.to_string(node()),
       "cluster" => cluster_identity()
     })
   end

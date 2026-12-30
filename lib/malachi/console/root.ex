@@ -71,9 +71,11 @@ defmodule Malachi.Console.Root do
   defp public(conn, "POST", ["login"]), do: Login.login(conn, :browser)
   defp public(conn, "POST", ["token"]), do: Login.login(conn, :token)
   defp public(conn, "POST", ["logout"]), do: Login.logout(conn)
+  defp public(conn, "POST", ["cli", "token"]), do: Login.redeem_cli(conn)
   defp public(conn, "GET", ["health"]), do: Probes.health(conn)
   defp public(conn, "GET", ["ready"]), do: Probes.ready(conn)
 
+  defp serve(conn, "POST", ["cli", "authorize"], subject), do: Login.authorize_cli(conn, subject)
   defp serve(conn, "GET", ["metrics"], _subject), do: Exposition.metrics(conn)
   defp serve(conn, "GET", ["topic"], _subject), do: Exposition.topic(conn)
   defp serve(conn, "GET", ["rate_limits"], _subject), do: Exposition.rate_limits(conn)

@@ -165,7 +165,7 @@ defmodule Malachi.Auth do
   def validate_token(token, client_ip, user_agent \\ "") do
     case SessionManager.validate_session(token, client_ip, user_agent) do
       {:ok, session_data} ->
-        {:ok, %{username: session_data.username, permissions: session_data.permissions}}
+        {:ok, %{username: session_data.username, permissions: session_data.permissions, via: session_data.via}}
 
       {:error, reason} ->
         {:error, reason}

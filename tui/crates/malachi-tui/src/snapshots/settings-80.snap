@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  0 Settings                                ● live  ana (admin)
+ [Appearance]  About   Keyboard
+┌ Appearance ──────────────────────────────────────────────────────────────────┐
+│ ▸ Theme        [Follow the system] Light  Dark                               │
+│   Background   [terminal] painted                                            │
+│   Color depth  [auto] truecolor  256  16  none                               │
+│   Shapes       [unicode] nerd  ascii                                         │
+│   Mouse        [On] Off                                                      │
+│   Language     [Automatic] English  Português                                │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  ← → change  tab field  p pause  : command  ? help  q quit
+ Kept in ~/.config/malachi/tui.json, without any secret.     2/3 nodes answered

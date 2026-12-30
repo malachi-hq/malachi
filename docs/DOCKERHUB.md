@@ -140,6 +140,17 @@ worth knowing before the first run:
 | `MALACHI_LOCALE` | `en_US` | `en_US` or `pt_BR` |
 | `MALACHI_AUDIT_LOG_OUTPUT` | `stdout` | Audit events go to the container's logs. `both` or `file` also writes `MALACHI_AUDIT_LOG_FILE`, which must sit on a writable volume |
 
+## The console in a terminal
+
+The image also carries `malachi-tui`, the web console's sections for a host with no browser:
+
+```bash
+docker exec -it malachi malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041
+```
+
+It shows an address to approve the login at, takes the code the page gives, and only reads. See
+[the guide](https://github.com/malachi-hq/malachi/blob/main/docs/guides/terminal-ui.md).
+
 ## Watching it work
 
 Malachi exports both halves of its own observability natively, and the repository ships a compose

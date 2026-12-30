@@ -1,13 +1,19 @@
 // Generates src/generated/api.ts from docs/api/openapi.json: one type per component schema, the path, query and
-// answer of every read, and the parameters, dry run body, plan and result of every mutation. With --check it writes nothing and fails when the file is not current.
+// answer of every read, and the parameters, dry run body, plan and result of every mutation. The same run writes the
+// terminal interface's Rust types (generate-rust.mjs), so the two clients cannot be generated from different documents.
+// With --check it writes nothing and fails when a file is not current.
 //
 // It covers the part of JSON Schema the document uses and throws on anything else, so a keyword it does not know
 // stops the build instead of quietly becoming `unknown`.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { generateRust } from "./generate-rust.mjs";
 
 const source = new URL("../../docs/api/openapi.json", import.meta.url);
-const target = new URL("../src/generated/api.ts", import.meta.url);
+const targets = [
+  ["src/generated/api.ts", (document) => generate(document)],
+  ["../tui/crates/malachi-client/src/generated/api.rs", generateRust],
+];
 
 const REF = "#/components/schemas/";
 const KNOWN = new Set(
@@ -113,12 +119,16 @@ export function generate({ components, paths }) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const text = generate(JSON.parse(readFileSync(source, "utf8")));
-  if (!process.argv.includes("--check")) {
-    writeFileSync(target, text);
-    console.log("wrote src/generated/api.ts");
-  } else if (readFileSync(target, "utf8") !== text) {
-    console.error("src/generated/api.ts does not match docs/api/openapi.json, run npm run generate");
-    process.exit(1);
+  const document = JSON.parse(readFileSync(source, "utf8"));
+  for (const [path, render] of targets) {
+    const target = new URL(`../${path}`, import.meta.url);
+    const text = render(document);
+    if (!process.argv.includes("--check")) {
+      writeFileSync(target, text);
+      console.log(`wrote ${path}`);
+    } else if (readFileSync(target, "utf8") !== text) {
+      console.error(`${path} does not match docs/api/openapi.json, run npm run generate`);
+      process.exitCode = 1;
+    }
   }
 }

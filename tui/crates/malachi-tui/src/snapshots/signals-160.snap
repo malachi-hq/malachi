@@ -1,0 +1,51 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  8 Signals                                                                                                                 ● live  ana (admin)
+ 1 Overview    Errors firing 2   Warnings firing 0   not measured 2   Well 10
+ 2 Topics     ┌ Signals ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 14 ┐
+ 3 Ranges     │ ◌ malachi@node-3 did not answer, so what it holds is missing here.                                                                             │
+ 4 Segments   │   Signal                                                  State                  Count  Where           Actions                                │
+ 5 Consumers  │ ▸ A range does not accept records                         ✗ error                    1  orders:1:3      Open the ranges, Check the nodes       │
+ 6 Records    │   A segment was fenced and not sealed right away; a hea…  ✗ error                    2  malachi@node-2  Open the segments, Read the node's log │
+ 7 Cluster    │   A vnode has no group coordinators                       ◌ not measured  not measured                  Open the cluster                       │
+▸8 Signals    │   A split is behind the load                              ◌ not measured  not measured                  Open the ranges                        │
+ 9 Access     │   A segment has fewer copies than it should               ● ok                       0                                                         │
+ 0 Settings   │   A copy of a segment is damaged                          ● ok                       0                                                         │
+              │   A damaged copy could not be repaired                    ● ok                       0                                                         │
+              │   A node failed to write to its storage                   ● ok                       0                                                         │
+              │   A segment has its copies in too few failure domains     ● ok                       0                                                         │
+              │   A consumer group lost records to retention              ● ok                       0                                                         │
+              │   Retention is not running                                ● ok                       0                                                         │
+              │   A state machine cannot move to its new version          ● ok                       0                                                         │
+              │   A node runs a release below the rollback floor          ● ok                       0                                                         │
+              │   A process received messages it does not know            ● ok                       0                                                         │
+              │                                                                                                                                                │
+              │ Counters are judged over 5 min.                                                                                                                │
+              └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  / filter  enter open  s sort  p pause  : command  ? help  q quit
+ read 2 s ago                                                                                                                                2/3 nodes answered

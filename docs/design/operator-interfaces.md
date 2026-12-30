@@ -1,8 +1,8 @@
 # Operator interfaces: web console, terminal UI, and workspace
 
 Status: the read API, the mutations and the web console of sections 6 and 10 exist, except where a section says
-otherwise; the keyspace map, the workspace and the terminal UI do not. Section 14 records what the console decided
-differently. Written against `main` at `edbba90` (v0.13.1), and the passages about "today" describe that commit.
+otherwise, and so does the terminal UI of section 8; the keyspace map and the workspace do not. Section 14 records what
+the console decided differently, and section 15 what the terminal UI did. Written against `main` at `edbba90` (v0.13.1), and the passages about "today" describe that commit.
 
 This document specifies three operator interfaces for Malachi and the contract that keeps them one
 product: a **web console**, a **terminal UI**, and a **workspace layout** of the web console that
@@ -330,13 +330,14 @@ consumer from it (`Malachi.UI.TokenGen`). Nothing hand mirrors a palette.
 docs/design/design-tokens.json
         |
         +--> assets/src/styles/tokens.css      :root, .dark, .density-*, reduced motion, @theme inline
-        +--> tui/src/theme/generated.rs        Palette with TRUECOLOR / ANSI256 / ANSI16, painted Surface
+        +--> tui/crates/malachi-tui-core/src/theme/generated.rs
+        |                                      Palette with TRUECOLOR / ANSI256 / ANSI16 / NONE, painted Surface
         +--> lib/malachi/ui/tokens.ex          Malachi.UI.Tokens, for any server rendered fallback
         +--> docs/design/tokens.snapshot.json  flat name -> {web, value, srgb8, alpha, ansi256, platforms}
 ```
 
-The four outputs are generated and committed before their consumers exist: the web console (#231)
-and the terminal interface (#233) start from them rather than inventing a palette first. The Claude
+The four outputs were generated and committed before their consumers existed, so the web console and the terminal
+interface started from them rather than inventing a palette first. The Claude
 Design design system is the visual reference; a value it shows that the token file lacks is added to
 the token file, never hard coded in a component.
 
@@ -359,7 +360,7 @@ that look similar. All four run in `mix malachi.tokens --check`, its own step in
 
 1. Generated files are committed, and the check fails on any output that differs from what the token
    file generates.
-2. A scan of `assets/src` and `tui/src` for raw color literals (a hex color where a color is written,
+2. A scan of `assets/src` and `tui/crates` for raw color literals (a hex color where a color is written,
    `oklch(`, `rgb(`, `rgba(`, `hsl(`, `hsla(`, `Color::Rgb`, `Color::Indexed`, any named `Color::`)
    outside the generated files fails on any hit, on a scanned directory that does not exist, on a
    symbolic link it would not follow, and on a Sass or Less stylesheet, which it does not read.
@@ -369,9 +370,8 @@ that look similar. All four run in `mix malachi.tokens --check`, its own step in
    renderers here and a drifted color is a broken contract rather than a style lapse.
 3. A cross language contract: `tokens.css`, `generated.rs` and `tokens.ex` are each read the way their
    own language reads them and compared with `tokens.snapshot.json` field by field in both
-   directions, so a missing token and an extra token both fail. It runs in ExUnit and in the check
-   today; the web console and the terminal interface add their own native test against the same
-   snapshot when their projects land (#231, #233).
+   directions, so a missing token and an extra token both fail. It runs in ExUnit and in the check,
+   and the terminal interface holds its resolver to the same snapshot in a test of its own.
 4. The generator fails below threshold on every pair in `$contrast`, in both themes, WCAG 2.2 on the
    bytes the screen shows. A pair names its role and the generator fixes the floor, so no pair can be
    given a weaker one: 4.5 for text (1.4.3), including muted foreground on muted and the sidebar
@@ -1131,8 +1131,9 @@ reason to avoid it, but it is a scheduled deliverable rather than a discovery:
 view router, modal stack, keymap registry, help generator, token resolver.
 
 The decisive argument for Rust is not the library. It is that **Tauri's backend is Rust**, so a
-shared `malachi-client` crate (API client, domain types, token resolver, translation catalog, command
-registry) pays for two of the three surfaces.
+shared `malachi-client` crate (API client, domain types, login, live stream, search, translation catalog, shared keys)
+pays for two of the three surfaces. The workspace is `tui/`: `malachi-client` knows nothing of a terminal,
+`malachi-tui-core` holds what ratatui does not give, and `malachi-tui` the screens.
 
 The highest value pattern to port from elsewhere is Bubble Tea's `key` plus `help` pairing: key
 bindings are declared as data and the help footer is **derived** from that data, so help cannot drift
@@ -1162,17 +1163,23 @@ line footer carrying the derived help and the status chip.
 | Key | Action |
 |---|---|
 | `1` to `9`, `0` | Jump to the section of that number in section 5 |
-| `n` / `p` | Next and previous sub view |
+| `[` / `]` | Previous and next sub view |
 | `/` | Filter, on every list |
 | `Enter` | Open detail |
 | `Esc` | Dismiss, one level |
 | `g` / `G` | Top and bottom |
-| `space` | Pause and resume a live view |
+| `p` / `r` | Pause and resume a live view, and read again, as in the web console |
 | `:` | Command palette, same grammar as the web |
 | `?` | Full help, generated from the keymap |
 | `q` | Quit |
 
-Section numbers match the web sidebar order exactly, so the two surfaces teach each other.
+Section numbers match the web sidebar order exactly, so the two surfaces teach each other. The keys both have come from
+`assets/src/keymap.json`, compiled in, and that file rules: a key it takes is given up by the terminal's own, and a test
+fails so that the command gets another.
+
+From 120 columns on, the ten sections are listed in a column of 14 at the left. The mouse is a shortcut and never the
+only way: a click runs the command a key runs. The screens are drawn in [terminal-ui.md](terminal-ui.md), and the
+[guide](../guides/terminal-ui.md) has every key.
 
 ### 8.4 Color, and the degradation that must be written by hand
 
@@ -1228,7 +1235,8 @@ for the state timeline, `Tabs` for sub views, and `Clear` for the pinned tooltip
 not cover the event loop, key handling or terminal setup and teardown, and **asserting with colour is
 not supported**. Since colour token fidelity is the whole point of section 4, token tests are unit
 tests over the palette resolution function, not snapshots over rendered frames. A real PTY harness
-covers the integration layer.
+covers the integration layer: the binary runs against a node that is told what to answer, and a terminal emulator reads
+what it drew. The image's own binary is then run against a real node, its login approved by the browser suite.
 
 ---
 
@@ -1240,10 +1248,10 @@ makes three interfaces one product rather than three that resemble each other.
 | Artifact | Source | Consumers | Gate |
 |---|---|---|---|
 | `docs/design/design-tokens.json` | Hand authored in OKLCH | `tokens.css`, `generated.rs`, `tokens.ex`, `tokens.snapshot.json` | `mix malachi.tokens --check`: stale output; no raw colour literals; cross language contract; contrast, deuteranopia, colors kept apart, gamut and terminal distinctness |
-| `docs/design/keymap.json` | Hand authored | Web registry, kbd hints, cmdk entries, `?` overlay, ratatui dispatcher, native menu | Collision lint per surface |
+| `assets/src/keymap.json` | Hand authored | Web registry, kbd hints, cmdk entries, `?` overlay, ratatui dispatcher, native menu | Collision test per surface |
 | `docs/design/commands.json` | Hand authored | Web palette, TUI palette, workspace context menus, native menu | Every command has both locales and a destructiveness flag |
 | Translation catalog | `lib/malachi/i18n.ex` | Web (`assets/src/generated/i18n/`), TUI, desktop | `mix malachi.console.export --check` |
-| `docs/api/openapi.json` | Hand authored | The web console's types | `Malachi.Console.ApiContractTest`, and every answer the console's tests get: routes, roles, error types, bodies and stream events are the documented ones |
+| `docs/api/openapi.json` | Hand authored | The web console's types and the terminal's (`malachi-client`), by one generator | `Malachi.Console.ApiContractTest`, and every answer the console's tests get: routes, roles, error types, bodies and stream events are the documented ones |
 
 `commands.json` carries, per command: id, parameters, a **destructiveness flag**, and both locales.
 That flag is not decoration: it picks `Dialog` versus `AlertDialog` on the web, the confirmation
@@ -1708,6 +1716,7 @@ different ranges are not comparable.
 | Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self'`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
 | Transport | The console gets TLS. Today it is plain HTTP (#70), which also caps the browser at HTTP/1.1 and its six connections per origin |
 | Auth | `Authorization: Bearer` as the single primary mechanism for all three clients, with SSE consumed through `fetch` rather than the native `EventSource`, which cannot set a header. The cookie remains a browser login convenience |
+| Terminal login | The authorization code flow with PKCE: approved in the console by whoever is signed in there, returned on a loopback port or pasted. No password, token or code is ever a process argument. The session is one of its own and can only read ([authentication](../guides/authentication.md#signing-in-from-a-terminal)) |
 | CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.HTTP.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
 | Static serving | Only from the manifest built at startup, looked up by exact path, never a catch all over `priv/`. `Plug.Static` was measured against this contract and rejected: it serves brotli to `br;q=0`, matches `If-None-Match` only byte for byte, sets one `Cache-Control` for every file, and follows symlinks below its `:only` prefix |
 | Sobelow | Adding Plug wakes `Config.CSP`, `Config.HTTPS`, `XSS.SendResp` and `Traversal.SendDownload`, and `.sobelow-conf` sets `exit: "high"`. The first pull request will break CI for reasons unrelated to the feature unless this is handled first |
@@ -1806,7 +1815,7 @@ Each phase ends with something an operator can use, and each is a separate pull 
 | **2. Read API** | `/api/v1/me`, `/cluster`, `/topics` with its ranges and segments, `/groups`, `/metrics/history`, and the corrected stream. **Delivered by #228 and #230** | The terminal UI could be written against it |
 | **3. Web console** | Sections 6.1 to 6.3, 6.6, 6.8 to 6.11 | It replaces `/` and the legacy page is deleted. **Delivered**, except the keyspace map |
 | **4. Records** | The read by cursor API and section 6.7. **Delivered**, with what 6.7 leaves out | An operator can find a record without writing a consumer |
-| **5. Terminal UI** | `malachi-tui-core`, then the sections in number order | A single static musl binary ships in the release tarball |
+| **5. Terminal UI** | `malachi-tui-core`, then the sections in number order. **Delivered**, as section 15 says | A single static musl binary ships in the release tarball |
 | **6. Mutations** | Dry run, apply with compare and set, audit, and #91, #30, #194 | A blocked range can be resolved from the interface |
 | **7. Keyspace map** | The per range load signal (#29), then section 6.4 | Split activity is visible |
 | **8. Workspace** | Section 7.1 to 7.6, in the browser | Tabs, tree and layout persist |
@@ -1832,6 +1841,20 @@ What was open in this document, or was decided against it, when the web console 
 | Signals are a query, not a state the cluster keeps | Every node says what it measured when somebody asks. What no node measured is "not measured", never well |
 | Initial load at most 250 KiB compressed, screens loaded when opened | The build fails past it |
 | Not served under a path prefix | See 10.6 |
+
+---
+
+## 15. What the terminal UI decided
+
+| Decision | Why |
+|---|---|
+| The login is approved in the browser | An operator's host then holds no password and no API token, and whatever the console's login learns, the terminal has |
+| The terminal's session can only read | A code given away by mistake costs a look and never a change. It offers no mutation, and the server refuses one from it |
+| `p` pauses and `[` `]` change the view | `p` already pauses in the web console, and one key with two meanings across the surfaces teaches the wrong thing |
+| No `commands.json` | The commands are one table in `malachi-tui-core`, which the dispatcher, the help, the hints, the palette and the clicks read. The names come from the catalog both surfaces share. A file for both waits for the workspace, which needs it |
+| A static binary in the image and in each release | `docker exec` is how a container is reached, and a host outside one needs no runtime |
+| No provenance attestation | Its permission (`id-token`) is held by two workflows alone. The archives carry digests |
+| Plain HTTP to another machine is refused by default | The session would cross the network in the clear |
 
 ---
 

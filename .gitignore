@@ -100,3 +100,8 @@ lefthook-local.yml
 
 # Concuerror checkout and escript (built on demand by scripts/concuerror-setup.sh, not a dep)
 /.concuerror/
+
+# The terminal interface: what cargo builds, and the binaries scripts/tui.sh leaves
+/tui/target/
+/tui/dist/
+/.tui-cache/

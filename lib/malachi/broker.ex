@@ -1790,14 +1790,16 @@ defmodule Malachi.Broker do
   end
 
   @typedoc """
-  One command in the journal. A create and a delete of a topic carry which topic it was, by its root range: the
-  name alone may stand for another topic in the read they are replayed over.
+  One command in the journal. A create and a delete of a topic carry which topic it was, by its root range, and the
+  opening of a group the epoch the log gave it: the name alone may stand for another topic in the read they are
+  replayed over.
   """
   @type journal_entry ::
           Metadata.command()
           | {:created, Metadata.command(), Metadata.range_id()}
           | {:retired, Metadata.topic_name(), root_seq :: non_neg_integer()}
           | {:learned, Metadata.topic_name(), [Metadata.segment_meta()]}
+          | {:opened, Metadata.group(), Metadata.topic_name(), epoch :: pos_integer()}
 
   @doc """
   Turns the command journal on, so `take_journal/1` can report what this broker applied locally.
@@ -1836,8 +1838,27 @@ defmodule Malachi.Broker do
   @spec replay_journal(t(), [journal_entry()]) :: t()
   def replay_journal(%__MODULE__{} = broker, []), do: publish_starts(broker)
 
-  def replay_journal(%__MODULE__{} = broker, commands),
-    do: broker |> put_dsrsm(Enum.reduce(commands, broker.dsrsm, &replay_command/2)) |> publish_starts()
+  def replay_journal(%__MODULE__{} = broker, commands) do
+    dsrsm =
+      commands
+      # against the read itself: a delete among the commands raises the floor of the whole vnode
+      |> Enum.reject(&opened_before?(&1, broker.dsrsm))
+      |> Enum.reduce(broker.dsrsm, &replay_command/2)
+
+    broker |> put_dsrsm(dsrsm) |> publish_starts()
+  end
+
+  # Whether a group was opened of a topic that `read` says was deleted since. A delete leaves the floor of its vnode
+  # above every epoch of the topic's groups. A read taken before the group's first opening has a floor below that
+  # opening's epoch, and so below every later one's.
+  defp opened_before?({:opened, _group, topic, epoch}, read) do
+    case DSRSM.vnode_for(read, topic) do
+      {:ok, vnode_id} -> epoch <= Map.fetch!(read.vnodes, vnode_id).group_epoch_floor
+      {:error, :empty} -> false
+    end
+  end
+
+  defp opened_before?(_entry, _read), do: false
 
   defp replay_command(entry, dsrsm) do
     topic = entry_topic(entry)
@@ -1857,6 +1878,7 @@ defmodule Malachi.Broker do
   defp entry_topic({:created, command, _root_id}), do: Metadata.command_target_topic(command)
   defp entry_topic({:retired, topic, _root_seq}), do: topic
   defp entry_topic({:learned, topic, _segments}), do: topic
+  defp entry_topic({:opened, _group, topic, _epoch}), do: topic
   defp entry_topic(command), do: Metadata.command_target_topic(command)
 
   # `commit_offset` merges per range in the machine, last write winning, which is correct for the Raft log,
@@ -1886,9 +1908,17 @@ defmodule Malachi.Broker do
       else: Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, now)
   end
 
-  # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read
-  # from the log's own reply, so the read is left as it is.
-  defp replay_apply(metadata, {:open_group, _group, _topic}), do: {metadata, :ok}
+  # A read that knows the group is left as it is: opening it again would hand the cache an epoch the log never gave
+  # anyone, and the epoch is only read from the log's own reply. One taken before the group's first opening does not
+  # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. It is opened
+  # there at the epoch the log gave: a delete replayed before it may have raised the floor to that epoch or past it. A
+  # topic the read does not hold is gone, and its groups with it; one that another has replaced is left out before this
+  # (`opened_before?/2`).
+  defp replay_apply(metadata, {:opened, group, topic, epoch}) do
+    if is_map_key(metadata.topics, topic) and not Metadata.group_known?(metadata, group, topic),
+      do: {Metadata.follow_open(metadata, group, topic, epoch, System.system_time(:millisecond)), :ok},
+      else: {metadata, :ok}
+  end
 
   defp replay_apply(metadata, {:created, command, root_id}),
     do: {Metadata.follow_create(metadata, command, root_id, System.system_time(:millisecond)), :ok}
@@ -2836,6 +2866,9 @@ defmodule Malachi.Broker do
 
   defp journal_put(journal, {:create_topic, _name, _bits} = command, {:ok, root_id}, _applied, _previous),
     do: [{:created, command, root_id} | journal]
+
+  defp journal_put(journal, {:open_group, group, topic}, {:ok, epoch}, _applied, _previous),
+    do: [{:opened, group, topic, epoch} | journal]
 
   # What a refused registration put in the cache is what the log has, not the segment asked for.
   defp journal_put(journal, command, {:error, {:range_ahead, _reason, segments}}, _applied, _previous),

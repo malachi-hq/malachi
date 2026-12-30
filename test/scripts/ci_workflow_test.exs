@@ -187,7 +187,7 @@ defmodule Malachi.CiWorkflowTest do
       tampered = in_job(@ci, "summary", ~s/if [ "${{ needs.quality.result }}" != "success" ]; then/, "if false; then")
       assert unchecked_jobs(tampered) == [{"quality", :not_checked}]
 
-      tampered = in_job(@ci, "summary", "docker, console, quality,", "docker, console,")
+      tampered = in_job(@ci, "summary", "console, tui, quality,", "console, tui,")
       assert unchecked_jobs(tampered) == [{"quality", :not_needed}]
 
       quality_fails = ~s/echo "❌ Code quality checks failed!"\n            exit 1\n/

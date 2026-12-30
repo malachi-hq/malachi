@@ -1,0 +1,51 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  6 Records                                                                                                                 ● live  ana (admin)
+ 1 Overview    Topic audit
+ 2 Topics     ┌ Find records ────────────────────────────────────────────────────────────────────────────────────────────────────────────────── enter searches ┐
+ 3 Ranges     │ ▸ Start  [Latest] Earliest  At a time  At a cursor  After a cursor                                                                             │
+ 4 Segments   │   Match  [Exact key] Key prefix     Key  any key_________________    Key written as  [Text] Base64     Range  every range_____________         │
+ 5 Consumers  │   Limit   50 [100] 500                                                                                                                         │
+▸6 Records    └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 7 Cluster    ┌ Results ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ 8 Signals    │ Search to see records                                                                                                                          │
+ 9 Access     │ Looking at records never moves a consumer group. Each search is written to the audit log.                                                      │
+ 0 Settings   └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  ← → change  tab field  enter search  t topic  p pause  : command  ? help  q quit
+ Looking at records never moves a consumer group.                                                                                            2/3 nodes answered

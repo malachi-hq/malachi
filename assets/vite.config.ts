@@ -21,7 +21,7 @@ export default defineConfig({
     // step that would let it through, so a change to the description alone would be refused.
     fs: { allow: [".", "../docs/api"] },
     // `npm run dev` against a running node.
-    proxy: Object.fromEntries(["/api", "/login", "/logout", "/csrf"].map((path) => [path, node])),
+    proxy: Object.fromEntries(["/api", "/login", "/logout", "/csrf", "/cli/"].map((path) => [path, node])),
   },
   test: {
     projects: [

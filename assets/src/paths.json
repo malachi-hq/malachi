@@ -12,5 +12,6 @@
   "signals": "/signals",
   "access": "/access",
   "settings": "/settings",
-  "login": "/login"
+  "login": "/login",
+  "authorize_cli": "/authorize-cli"
 }

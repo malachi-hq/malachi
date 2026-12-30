@@ -396,6 +396,9 @@ jobs:
             docker logs malachi-test
             exit 1
           fi
+          # The terminal interface the image ships, in a terminal that script(1) opens: its login is approved in the
+          # same browser, and its ten sections show this node's data.
+          export E2E_TUI='script -qec "stty cols 120 rows 40; docker exec -it malachi-test malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041" /dev/null'
           # The seed's API token of the admin account, for the test of a read-only credential: read from the file the
           # seed wrote, masked before anything can print it, and handed over in the environment, never an argument.
           E2E_TOKEN="$(docker exec malachi-test sh -c 'cat "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/e2e-token"')"
@@ -476,6 +479,56 @@ jobs:
         working-directory: assets
         run: npm run build
 
+  # The terminal interface, checked in the container `make tui-check` uses (tui/Dockerfile), so the runner needs no
+  # Rust. The binary ships for two architectures and runs on hosts with nothing else installed, so both are built here
+  # and each is run in an empty container.
+  tui:
+    name: Terminal Interface
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 🛡️ Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 📦 Cache what cargo downloads and compiles
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .tui-cache
+          key: ${{ runner.os }}-tui-${{ hashFiles('tui/Dockerfile', 'tui/rust-toolchain.toml', 'tui/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-tui-
+
+      - name: 🔎 Format, lints, tests with coverage, docs and dependencies
+        env:
+          TUI_CACHE: ${{ github.workspace }}/.tui-cache
+        run: scripts/tui.sh check
+
+      - name: 🔨 Build the static binaries
+        env:
+          TUI_CACHE: ${{ github.workspace }}/.tui-cache
+        run: |
+          scripts/tui.sh build x86_64-unknown-linux-musl
+          scripts/tui.sh build aarch64-unknown-linux-musl
+
+      - name: 🏗️ Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: 🧪 Run each binary where nothing else is installed
+        run: |
+          scripts/tui-static-check.sh linux/amd64 tui/dist/x86_64-unknown-linux-musl/malachi-tui
+          scripts/tui-static-check.sh linux/arm64 tui/dist/aarch64-unknown-linux-musl/malachi-tui
+
+      # What release.yml does with them, so that a release is not the first to try it.
+      - name: 📦 Pack each binary the way a release does
+        run: |
+          scripts/tui-package.sh 0.0.0 x86_64 tui/dist/release
+          scripts/tui-package.sh 0.0.0 aarch64 tui/dist/release
+
   quality:
     name: Code Quality
     runs-on: ubuntu-latest
@@ -550,7 +603,7 @@ jobs:
       # docs/design/design-tokens.json generates the web stylesheet, the terminal palette, the Elixir
       # module and the snapshot (#227). This fails on an output that was not regenerated and committed,
       # on a committed output that breaks the cross language contract, and on a raw color literal in
-      # assets/src or tui/src. Its own step, so the message is the first thing in the log.
+      # assets/src or tui/crates. Its own step, so the message is the first thing in the log.
       - name: 🎨 Check design tokens
         run: mix malachi.tokens --check
 
@@ -700,7 +753,7 @@ jobs:
   summary:
     name: CI Summary
     runs-on: ubuntu-latest
-    needs: [test, coverage, docker, console, quality, multinode, dialyzer, landing-page, terraform]
+    needs: [test, coverage, docker, console, tui, quality, multinode, dialyzer, landing-page, terraform]
     if: always()
 
     steps:
@@ -714,6 +767,7 @@ jobs:
           echo "Coverage Status: ${{ needs.coverage.result }}"
           echo "Docker Status: ${{ needs.docker.result }}"
           echo "Console Status: ${{ needs.console.result }}"
+          echo "Terminal Interface Status: ${{ needs.tui.result }}"
           echo "Quality Status: ${{ needs.quality.result }}"
           echo "Multinode Status: ${{ needs.multinode.result }}"
           echo "Dialyzer Status: ${{ needs.dialyzer.result }}"
@@ -732,6 +786,11 @@ jobs:
 
           if [ "${{ needs.console.result }}" != "success" ]; then
             echo "❌ Web console checks failed!"
+            exit 1
+          fi
+
+          if [ "${{ needs.tui.result }}" != "success" ]; then
+            echo "❌ Terminal interface checks failed!"
             exit 1
           fi
 

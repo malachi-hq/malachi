@@ -1,4 +1,4 @@
-.PHONY: console build run test docker-build docker-run docker-push clean release docker-buildx docker-buildx-push docker-buildx-setup docker-validate docker-regression-test site-stage site-check site-serve site-jsonld site-motion
+.PHONY: console build run test docker-build docker-run docker-push clean release docker-buildx docker-buildx-push docker-buildx-setup docker-validate docker-regression-test site-stage site-check site-serve site-jsonld site-motion tui-check tui-build
 
 APP_NAME = malachi
 DOCKER_USERNAME ?= hectorcardoso
@@ -15,6 +15,13 @@ console:
 	cd assets && npm ci --no-audit --no-fund && npm run build
 	find priv/static/console -mindepth 1 ! -name .gitignore -delete
 	cp -R assets/dist/. priv/static/console/
+
+# The terminal interface, in its container: the host needs Docker and no Rust. The binary lands under tui/dist.
+tui-check:
+	scripts/tui.sh check
+
+tui-build:
+	scripts/tui.sh build
 
 run:
 	mix run --no-halt

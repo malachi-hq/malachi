@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  2 Topics                                  ● live  ana (admin)
+ [Topics]  Policies
+ Topics 3   Active ranges 5/6   Sealed segments 42   Sealed bytes 11 GB
+┌ Topics ─────────────────────────────────────────────────────────────────── 3 ┐
+│   Topic     State     Policy    Ranges active  Sealed bytes  Consumers       │
+│ ▸ audit     ● active  global              1/1       73.4 MB          0       │
+│   orders    ● active  standard            2/3       9.66 GB          2       │
+│   payments  ● active  standard            2/2       1.29 GB          1       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1-0 section  [ ] view  / filter  enter open  : command  ? help  q quit
+ read 2 s ago                                                2/3 nodes answered

@@ -304,6 +304,24 @@ lockouts_cleared: Int;
 audit_id: string;
 };
 
+export type CliAuthorizeRequest = {
+/** The SHA-256 of the terminal's verifier, in base64url without padding (RFC 7636, S256). */
+challenge: string;
+};
+
+export type CliCode = {
+s: "ok";
+/** Good for one use, on the node that answered, by the terminal that holds the verifier. */
+code: string;
+expires_in_ms: Int;
+};
+
+export type CliTokenRequest = {
+code: string;
+/** 43 to 128 characters, as RFC 7636 has them. */
+verifier: string;
+};
+
 export type Cluster = {
 node: string;
 nodes: Array<ClusterNode>;
@@ -795,12 +813,14 @@ export type Me = {
 username: string | null;
 /** False while authentication is disabled. */
 authenticated: boolean;
-/** True for an API token, which no mutation accepts whatever its owner's role. */
+/** True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role. */
 read_only: boolean;
 role: Role | null;
 capabilities: Array<"read_cluster" | "manage_policies" | "inspect_records" | "manage_users" | "manage_acls" | "diagnostics">;
 permissions: Array<Permission>;
 locale: string;
+/** The node that answered, where the session lives. */
+node: string;
 /** How this cluster is told from others. */
 cluster: {
 name: string | null;
@@ -941,7 +961,7 @@ export type PolicyValue = Int | string | Array<string> | null;
 
 /** RFC 9457. `type` is a translation key; the members beside it are its data and depend on it. */
 export type Problem = {
-type: "errors.acls.invalid" | "errors.acls.invalid_operation" | "errors.auth.csrf_rejected" | "errors.auth.host_rejected" | "errors.auth.invalid_credentials" | "errors.auth.missing_role" | "errors.auth.read_only_token" | "errors.auth.session_expired" | "errors.auth.session_invalid" | "errors.auth.session_rejected" | "errors.auth.token_expired" | "errors.auth.token_invalid" | "errors.auth.unauthenticated" | "errors.auth.unavailable" | "errors.cluster.control_plane_unavailable" | "errors.cluster.upgrade_pending" | "errors.flags.floor_not_accepted" | "errors.flags.not_enabled" | "errors.flags.not_found" | "errors.flags.not_pausable" | "errors.flags.unsupported_nodes" | "errors.groups.not_found" | "errors.http.header_fields_too_large" | "errors.http.internal" | "errors.http.invalid_request" | "errors.http.length_required" | "errors.http.method_not_allowed" | "errors.http.not_found" | "errors.http.payload_too_large" | "errors.http.rate_limited" | "errors.http.request_timeout" | "errors.http.unavailable" | "errors.http.unsupported_media_type" | "errors.mutations.audit_unavailable" | "errors.mutations.expected_required" | "errors.mutations.state_changed" | "errors.policies.bindings_unavailable" | "errors.policies.duplicate_policy_field" | "errors.policies.invalid_policy" | "errors.policies.invalid_policy_field" | "errors.policies.invalid_policy_name" | "errors.policies.invalid_topic" | "errors.policies.missing_policy_field" | "errors.policies.no_such_policy" | "errors.policies.no_such_topic" | "errors.policies.policy_in_use" | "errors.policies.timeout" | "errors.policies.unavailable" | "errors.policies.unknown_policy_field" | "errors.policies.unsupported_policy_field" | "errors.ranges.insufficient_domains" | "errors.ranges.insufficient_replicas" | "errors.ranges.loss_not_accepted" | "errors.ranges.no_survivor" | "errors.ranges.not_blocked" | "errors.ranges.not_found" | "errors.ranges.offset_not_accepted" | "errors.ranges.seal_interrupted" | "errors.records.audit_unavailable" | "errors.records.busy" | "errors.records.forbidden" | "errors.records.gone" | "errors.records.invalid_cursor" | "errors.records.invalid_next" | "errors.records.invalid_parameter" | "errors.records.node_unavailable" | "errors.records.not_found" | "errors.records.read_failed" | "errors.records.too_many_ranges" | "errors.records.unavailable" | "errors.records.unknown_range" | "errors.records.unsupported_node" | "errors.sessions.node_unavailable" | "errors.streams.limit_reached" | "errors.topics.legal_hold" | "errors.topics.not_found" | "errors.users.exists" | "errors.users.invalid_permissions" | "errors.users.invalid_role" | "errors.users.not_found" | "errors.users.persist_failed";
+type: "errors.acls.invalid" | "errors.acls.invalid_operation" | "errors.auth.cli_code_invalid" | "errors.auth.csrf_rejected" | "errors.auth.host_rejected" | "errors.auth.invalid_credentials" | "errors.auth.missing_role" | "errors.auth.read_only_session" | "errors.auth.read_only_token" | "errors.auth.session_expired" | "errors.auth.session_invalid" | "errors.auth.session_rejected" | "errors.auth.token_expired" | "errors.auth.token_invalid" | "errors.auth.unauthenticated" | "errors.auth.unavailable" | "errors.cluster.control_plane_unavailable" | "errors.cluster.upgrade_pending" | "errors.flags.floor_not_accepted" | "errors.flags.not_enabled" | "errors.flags.not_found" | "errors.flags.not_pausable" | "errors.flags.unsupported_nodes" | "errors.groups.not_found" | "errors.http.header_fields_too_large" | "errors.http.internal" | "errors.http.invalid_request" | "errors.http.length_required" | "errors.http.method_not_allowed" | "errors.http.not_found" | "errors.http.payload_too_large" | "errors.http.rate_limited" | "errors.http.request_timeout" | "errors.http.unavailable" | "errors.http.unsupported_media_type" | "errors.mutations.audit_unavailable" | "errors.mutations.expected_required" | "errors.mutations.state_changed" | "errors.policies.bindings_unavailable" | "errors.policies.duplicate_policy_field" | "errors.policies.invalid_policy" | "errors.policies.invalid_policy_field" | "errors.policies.invalid_policy_name" | "errors.policies.invalid_topic" | "errors.policies.missing_policy_field" | "errors.policies.no_such_policy" | "errors.policies.no_such_topic" | "errors.policies.policy_in_use" | "errors.policies.timeout" | "errors.policies.unavailable" | "errors.policies.unknown_policy_field" | "errors.policies.unsupported_policy_field" | "errors.ranges.insufficient_domains" | "errors.ranges.insufficient_replicas" | "errors.ranges.loss_not_accepted" | "errors.ranges.no_survivor" | "errors.ranges.not_blocked" | "errors.ranges.not_found" | "errors.ranges.offset_not_accepted" | "errors.ranges.seal_interrupted" | "errors.records.audit_unavailable" | "errors.records.busy" | "errors.records.forbidden" | "errors.records.gone" | "errors.records.invalid_cursor" | "errors.records.invalid_next" | "errors.records.invalid_parameter" | "errors.records.node_unavailable" | "errors.records.not_found" | "errors.records.read_failed" | "errors.records.too_many_ranges" | "errors.records.unavailable" | "errors.records.unknown_range" | "errors.records.unsupported_node" | "errors.sessions.node_unavailable" | "errors.streams.limit_reached" | "errors.topics.legal_hold" | "errors.topics.not_found" | "errors.users.exists" | "errors.users.invalid_permissions" | "errors.users.invalid_role" | "errors.users.not_found" | "errors.users.persist_failed";
 status: number;
 /** The audit entry of a refused mutation. */
 audit_id?: string;

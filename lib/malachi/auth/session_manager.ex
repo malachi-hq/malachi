@@ -44,6 +44,9 @@ defmodule Malachi.Auth.SessionManager do
 
   @table_sessions :malachi_sessions
 
+  @typedoc "How a session was opened."
+  @type via :: :login | :terminal
+
   ## Client API
 
   @doc """
@@ -58,6 +61,8 @@ defmodule Malachi.Auth.SessionManager do
 
   - `user_created_at` - When the user who logged in was created, read before their credentials were checked. It tells
     them from another user given the same name later (`Malachi.Auth.RemovedUsers`), which ends a session without it
+  - `via` - How it was opened: `:login`, or `:terminal` for one a terminal got through the browser
+    (`Malachi.Console.CliLogin`), which only reads (`Malachi.Console.Access.read_only?/1`)
 
   ## Returns
 
@@ -68,7 +73,8 @@ defmodule Malachi.Auth.SessionManager do
       iex> SessionManager.create_session("admin", [:admin], {192, 168, 1, 1}, "")
       {:ok, "abc123..."}
   """
-  def create_session(username, permissions, client_ip, user_agent \\ "", user_created_at \\ nil) do
+  @spec create_session(String.t(), [atom()], term(), String.t(), integer() | nil, via()) :: {:ok, String.t()}
+  def create_session(username, permissions, client_ip, user_agent \\ "", user_created_at \\ nil, via \\ :login) do
     token = generate_token()
     now = System.system_time(:second)
     timeout = Application.get_env(:malachi, :session_timeout_seconds, 3600)
@@ -80,6 +86,7 @@ defmodule Malachi.Auth.SessionManager do
     session_data = %{
       username: username,
       user_created_at: user_created_at,
+      via: via,
       permissions: permissions,
       ip: client_ip,
       user_agent: user_agent,
@@ -99,6 +106,7 @@ defmodule Malachi.Auth.SessionManager do
       :success,
       %{
         session: Access.session_digest(token),
+        via: via,
         ip_binding_disabled: ip_binding_disabled
       }
     )
@@ -314,6 +322,16 @@ defmodule Malachi.Auth.SessionManager do
       [link | _same_session] -> Map.take(link, [:username, :created_at])
       [] -> nil
     end
+  end
+
+  @doc """
+  The live session of this node that `identify` names `name`, as `%{username, user_created_at}`, or `nil`. Unlike
+  `find_identified/2`, one that has ended is not found, even while a wire connection it opened still works.
+  """
+  @spec live_session((String.t() -> String.t()), String.t()) ::
+          %{username: String.t(), user_created_at: integer() | nil} | nil
+  def live_session(identify, name) when is_function(identify, 1) do
+    with {_token, session} <- find_live(identify, name), do: Map.take(session, [:username, :user_created_at])
   end
 
   @doc """

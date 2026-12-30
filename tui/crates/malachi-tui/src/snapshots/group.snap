@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  5 Consumers › billing                     ● live  ana (admin)
+┌ billing · Consumer group on orders ──────────────────────────────────────────┐
+│ Coordinator  malachi@node-1                                                  │
+│ Generation   4                                                               │
+│ Last commit  1.5 s ago                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Positions ───────────────────────────────────────────────────────────────────┐
+│   Range  Headroom                       Records behind      Time lag         │
+│ ▸     0  ● reserved                                120  not measured         │
+│       1  ▼ extended kept for the group    not measured  not measured         │
+│                                                                              │
+│ Headroom is what stands between the unread data and retention. ~ marks an    │
+│ estimate.                                                                    │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Members ────────────────────────────────────────────────────────────────── 2 ┐
+│   Member     Ranges  Idle for                                                │
+│   billing-1  1         300 ms                                                │
+│   billing-2  2         450 ms                                                │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+ 1-0 section  / filter  enter open  esc back  : command  ? help  q quit
+ read 0 s ago                                                2/3 nodes answered

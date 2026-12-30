@@ -52,6 +52,7 @@ export const routes: RouteObject[] = [
       screen(paths.signals, "read_cluster", async () => (await import("./screens/signals")).SignalsScreen),
       screen(paths.access, "manage_users", async () => (await import("./screens/access")).AccessScreen),
       screen(paths.settings, null, async () => (await import("./screens/settings")).SettingsScreen),
+      screen(paths.authorize_cli, null, async () => (await import("./screens/authorize-cli")).AuthorizeCliScreen),
       { path: "*", Component: NotFound },
     ],
   },

@@ -354,6 +354,8 @@ defmodule Malachi.Console.RouterTest do
       for {method, path} <- [
             {"GET", "/csrf"},
             {"POST", "/login"},
+            {"POST", "/cli/authorize"},
+            {"POST", "/cli/token"},
             {"GET", "/api/v1/me"},
             {"GET", "/api/v1/topics"},
             {"POST", "/api/v1/policies/p/define"}

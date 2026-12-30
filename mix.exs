@@ -180,6 +180,7 @@ defmodule Malachi.MixProject do
       "docs/guides/legal-hold.md": [title: "Legal hold"],
       "docs/guides/clustering-and-resharding.md": [title: "Clustering and re-sharding"],
       "docs/guides/operations.md": [title: "Operations"],
+      "docs/guides/terminal-ui.md": [title: "Terminal interface"],
       "README.md": [title: "Overview"],
       # Written by the release workflow in each version bump commit (scripts/changelog-prepend.sh, #373).
       "CHANGELOG.md": [title: "Changelog"],
@@ -189,6 +190,7 @@ defmodule Malachi.MixProject do
       # markdown, and that file is a build input for the web, terminal and Elixir token generators.
       # The specification links to it by path.
       "docs/design/operator-interfaces.md": [title: "Operator interfaces (spec)"],
+      "docs/design/terminal-ui.md": [title: "Terminal interface (screens)"],
       "SECURITY.md": [title: "Security policy"],
       "docs/SECURITY_DEVELOPMENT.md": [title: "Secure development"],
       "docs/RATE_LIMITING.md": [title: "Rate limiting"],
@@ -234,13 +236,15 @@ defmodule Malachi.MixProject do
         "docs/guides/legal-hold.md",
         "docs/guides/clustering-and-resharding.md",
         "docs/guides/operations.md",
+        "docs/guides/terminal-ui.md",
         "README.md",
         "CHANGELOG.md"
       ],
       Architecture: [
         "docs/ARCHITECTURE.md",
         "docs/AUTH_USER_MANAGEMENT.md",
-        "docs/design/operator-interfaces.md"
+        "docs/design/operator-interfaces.md",
+        "docs/design/terminal-ui.md"
       ],
       Security: ["SECURITY.md", "docs/SECURITY_DEVELOPMENT.md"],
       Operations: [
