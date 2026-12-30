@@ -63,8 +63,8 @@ defmodule Malachi.RecordScan.Scope do
     end
   end
 
-  @doc "The active range of `ranges` that owns `key` now, or `nil` when the topic has none."
-  @spec owner([Metadata.range_meta()], binary()) :: Metadata.range_meta() | nil
+  @doc "The active range of `ranges` that owns `key` now (`nil` for a record without one), or `nil` when the topic has none."
+  @spec owner([Metadata.range_meta()], binary() | nil) :: Metadata.range_meta() | nil
   def owner(ranges, key) do
     Enum.find(ranges, &(&1.state == :active and Keyspace.owns?(&1, key)))
   end

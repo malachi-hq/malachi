@@ -52,6 +52,7 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Consumer.CoordinatorRouter
+  alias Malachi.CrashReport
   alias Malachi.I18n
   alias Malachi.Log.Expiry
   alias Malachi.Metadata
@@ -392,6 +393,23 @@ defmodule Malachi.BrokerServer do
           :gen_server.request_id_collection()
   def send_stream_produce(server, range_id, records, label, reqids, ctx),
     do: :gen_server.send_request(server, {:stream_produce, range_id, records, ctx}, label, reqids)
+
+  @doc """
+  The append of `send_stream_produce/6`, sent without a stream and waited for up to `timeout` ms: `{:ok, placements}`,
+  its refusal, or `{:error, {:no_answer, why}}` when the broker did not answer, which says nothing of whether the
+  records were stored. The exit's own text holds the request, records included, so only its kind is returned. As with
+  `produce/3`, whoever puts a client's records in here must ask the topic's backlog quota first.
+  """
+  @spec append(GenServer.server(), Malachi.Metadata.range_id(), [Malachi.Log.Record.t()], timeout()) ::
+          {:ok, %{Malachi.Metadata.range_id() => {non_neg_integer(), non_neg_integer()}}} | {:error, term()}
+  def append(server, range_id, records, timeout \\ @produce_call_timeout) do
+    {reply, _scale} = GenServer.call(server, {:stream_produce, range_id, records, Ctx.get_current()}, timeout)
+    reply
+  catch
+    :exit, {reason, _call} when reason in [:timeout, :noproc] -> {:error, {:no_answer, reason}}
+    :exit, {{:nodedown, _node}, _call} -> {:error, {:no_answer, :nodedown}}
+    :exit, _reason -> {:error, {:no_answer, :crashed}}
+  end
 
   @doc """
   Routes, replicates and commits records; returns `{:ok, placements}` or an error. The in-process produce
@@ -1388,7 +1406,8 @@ defmodule Malachi.BrokerServer do
           end
         catch
           :exit, reason ->
-            Logger.warning(I18n.t(:group_flush_failed, pipeline: inspect(pipeline), reason: inspect(reason)))
+            reason = inspect(CrashReport.reason(reason))
+            Logger.warning(I18n.t(:group_flush_failed, pipeline: inspect(pipeline), reason: reason))
             false
         end
       end)
@@ -1426,6 +1445,9 @@ defmodule Malachi.BrokerServer do
     if state.replication && Process.alive?(state.replication), do: GenServer.stop(state.replication)
     :ok
   end
+
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status)
 
   # --- internals ---
 

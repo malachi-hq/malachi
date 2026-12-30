@@ -1668,6 +1668,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     :ok
   end
 
+  @impl true
+  def format_status(status), do: Malachi.CrashReport.format_status(status)
+
   # --- internals ---
 
   defp drop_unexpected(state, kind, message) do

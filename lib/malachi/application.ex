@@ -106,6 +106,8 @@ defmodule Malachi.Application do
   @flags_read_timeout_ms 1_000
 
   def start(_type, _args) do
+    :ok = Malachi.CrashReport.install()
+
     # Validate authentication configuration before starting
     # This prevents insecure deployments in production
     ConfigValidator.validate!(Application.get_env(:malachi, :config_env, :prod))
