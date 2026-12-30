@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn one_is_open_to_whoever_has_its_capability() {
-        let me = r#"{"authenticated":true,"username":"a","role":"viewer","capabilities":["read_cluster"],"permissions":[],
+        let me = r#"{"authenticated":true,"read_only":true,"username":"a","role":"viewer","capabilities":["read_cluster"],"permissions":[],
             "locale":"en_US","node":"n","cluster":{"cluster_id":null,"node_count":1}}"#;
         let me = serde_json::from_str::<Me>(me).unwrap_or_else(|error| unreachable!("{error}"));
         let open: Vec<_> = Section::ALL.into_iter().filter(|section| section.open_to(&me)).collect();

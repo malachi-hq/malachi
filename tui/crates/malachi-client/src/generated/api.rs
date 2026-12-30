@@ -465,7 +465,7 @@ pub struct Me {
     pub username: Option<Text>,
     /// False while authentication is disabled.
     pub authenticated: bool,
-    /// True for an API token, which no mutation accepts whatever its owner's role.
+    /// True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role.
     pub read_only: bool,
     pub role: Option<Role>,
     pub capabilities: Vec<MeCapability>,

@@ -813,7 +813,7 @@ export type Me = {
 username: string | null;
 /** False while authentication is disabled. */
 authenticated: boolean;
-/** True for an API token, which no mutation accepts whatever its owner's role. */
+/** True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role. */
 read_only: boolean;
 role: Role | null;
 capabilities: Array<"read_cluster" | "manage_policies" | "inspect_records" | "manage_users" | "manage_acls" | "diagnostics">;

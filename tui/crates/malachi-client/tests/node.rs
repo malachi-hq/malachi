@@ -138,8 +138,9 @@ async fn every_example_of_the_document_reads_into_its_type() {
 
     let seen = node.seen();
     for (path, _) in fake_node::examples() {
-        // the token of a browser's form
-        let read = path == "/csrf" || seen.iter().any(|seen| fake_node::matches(&path, &seen.path));
+        // the token of a browser's form, and the audit, which only the web console lists
+        let unread = path == "/csrf" || path.starts_with("/api/v1/audit");
+        let read = unread || seen.iter().any(|seen| fake_node::matches(&path, &seen.path));
         assert!(read, "this client has no type for {path}, or nothing here reads it");
     }
 }

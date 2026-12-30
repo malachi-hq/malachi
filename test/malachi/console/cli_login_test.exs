@@ -234,7 +234,7 @@ defmodule Malachi.Console.CliLoginTest do
       assert AccessHelper.header(response, "set-cookie") == nil
 
       assert %{status: 200, json: me} = AccessHelper.call("GET", "/api/v1/me", terminal)
-      assert %{"username" => "cli_http", "role" => "editor", "permissions" => ["consume"]} = me
+      assert %{"username" => "cli_http", "role" => "editor", "permissions" => ["consume"], "read_only" => true} = me
       assert me["node"] == Atom.to_string(node())
 
       audited = events("cli_http")

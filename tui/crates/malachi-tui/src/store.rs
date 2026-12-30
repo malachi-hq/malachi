@@ -305,7 +305,7 @@ mod tests {
     }
 
     fn policies() -> Answer {
-        Answer::Policies(Policies { policies: Vec::new() })
+        Answer::Policies(Policies { policies: Vec::new(), fields: Vec::new() })
     }
 
     #[test]

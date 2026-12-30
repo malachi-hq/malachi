@@ -7873,7 +7873,7 @@
           },
           "read_only": {
             "type": "boolean",
-            "description": "True for an API token, which no mutation accepts whatever its owner's role."
+            "description": "True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role."
           },
           "role": {
             "anyOf": [
