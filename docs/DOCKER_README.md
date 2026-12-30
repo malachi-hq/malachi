@@ -12,6 +12,7 @@
 - 🚀 **Append-only log on disk** - CRC-checked segments, sharded into ranges the broker restripes online
 - 🔐 **TLS/SSL Support** - Secure connections with certificate-based auth
 - 📊 **Web Console** - Topics, ranges, segments, consumers, records and signals in the browser
+- ⌨️ **Terminal Interface** - The same sections over SSH, with `malachi-tui`, which the image carries
 - 🔄 **Consumer groups and streaming** - Server-committed positions, plus server-push with credit-based flow control
 - 🌐 **Multi-language Support** - i18n support (en_US, pt_BR)
 - 🐳 **Production Ready** - Alpine-based image for minimal attack surface
@@ -56,6 +57,12 @@ your machine cannot resolve.
 ### Open the web console
 
 Open [http://localhost:4041](http://localhost:4041) in your browser.
+
+Or stay in the terminal. This shows an address to approve the login at, and takes the code the page gives:
+
+```bash
+docker exec -it malachi malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041
+```
 
 ---
 

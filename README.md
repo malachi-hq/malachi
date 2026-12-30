@@ -208,7 +208,9 @@ cd malachi
 docker-compose up -d
 ```
 
-Open the web console at: http://localhost:4041
+Open the web console at: http://localhost:4041, or the same console in a terminal with
+`docker compose exec malachi malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041`
+([guide](docs/guides/terminal-ui.md)).
 
 Every host port the stack publishes can be moved, so two stacks (two checkouts) can run side by side:
 `MALACHI_TCP_PORT` (4040), `MALACHI_DASHBOARD_PORT` (4041), `JAEGER_UI_PORT` (16686), `OTLP_PORT` (4318) and `PROMETHEUS_PORT` (9090), each defaulting to the value in parentheses, plus a `COMPOSE_PROJECT_NAME`
@@ -636,6 +638,11 @@ curl -X POST http://localhost:4041/users \
 answered, checks it against the cookie that came with it, refuses a browser that says the request came from another site
 (`Sec-Fetch-Site`), and answers with the session cookie alone. Scripts and API clients log in on `POST /token`.
 
+#### In a Terminal
+
+`malachi-tui` shows the same sections over SSH, in a single static binary: it is in the image and in each release. Its
+login is approved in the browser, and its session can only read. See [the guide](docs/guides/terminal-ui.md).
+
 #### API Access with Bearer Token
 
 ```bash
@@ -714,7 +721,7 @@ a console `admin`. See [console roles](docs/guides/authentication.md#console-rol
   - **sessions, accounts, lockouts and blocked ranges**: `admin`
 - **Storage policy writes**: `editor`
 - **Users and ACLs**: `admin`
-- **`/csrf`**, **`/login`**, **`/token`**, **`/logout`**, **`/health`**, **`/ready`** and the console's pages: public
+- **`/csrf`**, **`/login`**, **`/token`**, **`/cli/token`**, **`/logout`**, **`/health`**, **`/ready`** and the console's pages: public
 
 ### Security Headers
 

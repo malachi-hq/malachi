@@ -180,6 +180,7 @@ defmodule Malachi.MixProject do
       "docs/guides/legal-hold.md": [title: "Legal hold"],
       "docs/guides/clustering-and-resharding.md": [title: "Clustering and re-sharding"],
       "docs/guides/operations.md": [title: "Operations"],
+      "docs/guides/terminal-ui.md": [title: "Terminal interface"],
       "README.md": [title: "Overview"],
       # Written by the release workflow in each version bump commit (scripts/changelog-prepend.sh, #373).
       "CHANGELOG.md": [title: "Changelog"],
@@ -235,6 +236,7 @@ defmodule Malachi.MixProject do
         "docs/guides/legal-hold.md",
         "docs/guides/clustering-and-resharding.md",
         "docs/guides/operations.md",
+        "docs/guides/terminal-ui.md",
         "README.md",
         "CHANGELOG.md"
       ],

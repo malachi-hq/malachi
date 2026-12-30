@@ -9,7 +9,7 @@ All seven actions are enforced:
 | action | keyed by | applied at | default |
 |---|---|---|---|
 | `:auth` | client IP | the TCP auth handshake | 10 per 60s |
-| `:dashboard_auth` | client IP | `POST /login` and `POST /token`, and sessions and API tokens over HTTP that do not validate | 10 per 60s |
+| `:dashboard_auth` | client IP | `POST /login`, `POST /token` and `POST /cli/token`, and sessions and API tokens over HTTP that do not validate | 10 per 60s |
 | `:dashboard_api` | session (a SHA-256 digest of its token) | every authenticated HTTP request, a stream once when it opens | 300 per 60s (`0` turns it off) |
 | `:api_token` | API token (its digest) | every HTTP request made with an [API token](guides/authentication.md#api-tokens), a stream once when it opens | 300 per 60s (`0` turns it off) |
 | `:publish` | authenticated username | the records of a stream `append` | **off** (limit `0`) |
@@ -79,6 +79,14 @@ that encoding, so carrying a structured retry-after means a new `api_key`. That 
 Prometheus export (a refusal counts under the quota that refused it), and the top
 blocked identifiers under `/rate_limits`. Before this was enforced those counters could only ever read
 zero, which was indistinguishable from "nobody hit the limit".
+
+### The terminal interface
+
+The [terminal interface](https://github.com/malachi-hq/malachi/blob/main/docs/guides/terminal-ui.md) is a client of the
+console like a browser tab: its requests spend the `:dashboard_api` budget of its own session, and its live stream is
+one of the 8 its user may hold on a node. Exchanging a code for that session (`POST /cli/token`) spends an attempt of
+the address's `:dashboard_auth` budget, before the code is looked at, as `POST /login` does. It waits as long as a 429
+says, and asks again at most twice.
 
 ### Mutations on the console
 
