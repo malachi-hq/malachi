@@ -1867,16 +1867,22 @@ defmodule Malachi.Broker do
   # fence still holds: a read that already carries a higher generation for one of its ranges refuses the
   # commit, which leaves the read as it was.
   #
+  # A read that already carries the commit is left as it is too. It may have been taken after more than the
+  # commit: over a read that also holds the split that retired the range, applying it again would prune the
+  # position the log keeps until the group's next commit, and time that commit now.
+  #
   # The cost is narrow and self-correcting: a deliberate backwards seek made inside the same window is
   # held back by one refresh, after which the log's own value (the seek) is what the cache reads.
   defp replay_apply(metadata, {:commit_offset, group, topic, offsets, generation}) do
-    merged =
-      metadata
-      |> Metadata.committed_offsets(group, topic)
-      |> Map.take(Map.keys(offsets))
-      |> Map.merge(offsets, fn _range_id, read, journaled -> max(read, journaled) end)
+    read = metadata |> Metadata.committed_offsets(group, topic) |> Map.take(Map.keys(offsets))
+    merged = Map.merge(read, offsets, fn _range_id, read, journaled -> max(read, journaled) end)
+    generations = Metadata.group_fence(metadata, group, topic).generations
 
-    Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, System.system_time(:millisecond))
+    if merged == read and Enum.all?(offsets, fn {range_id, _at} -> generations[range_id] == generation end) do
+      {metadata, :ok}
+    else
+      Metadata.apply(metadata, {:commit_offset, group, topic, merged, generation}, System.system_time(:millisecond))
+    end
   end
 
   # Opening a group again would hand the cache an epoch the log never gave anyone; the epoch is only read

@@ -3504,6 +3504,24 @@ defmodule Malachi.BrokerTest do
       assert Broker.active_range_ids(Broker.replay_journal(reseeded, commands), "orders") != []
     end
 
+    test "a replayed commit changes nothing in a read that carries it, the split after it included" do
+      {broker, root} = broker_with_topic("events")
+      {before, broker} = {broker.dsrsm, Broker.journal(broker)}
+      {broker, :ok} = Broker.commit_offset(broker, "billing", "events", %{root => {0, 7}}, 0)
+      {broker, {:ok, _left, _right}} = Broker.split_range(broker, root)
+
+      # The log keeps the position in the range that split until the group commits again, and when it committed.
+      assert Broker.committed_offsets(broker, "billing", "events") == %{root => {0, 7}}
+      fence = &(&1.dsrsm |> DSRSM.merged_metadata() |> Metadata.group_fence("billing", "events"))
+      Process.sleep(2)
+      replayed = reseed(broker, broker.dsrsm)
+      assert Broker.committed_offsets(replayed, "billing", "events") == %{root => {0, 7}}
+      assert fence.(replayed) == fence.(broker)
+
+      # and a read from before both takes both
+      assert Broker.committed_offsets(reseed(broker, before), "billing", "events") == %{root => {0, 7}}
+    end
+
     # The topic of that name as this broker knows it, which is what an operator would have been shown.
     defp delete_topic(broker, topic),
       do: Broker.delete_topic(broker, topic, broker.dsrsm |> DSRSM.ranges_of_topic(topic) |> Metadata.root_seq())
