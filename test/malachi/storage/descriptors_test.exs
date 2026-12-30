@@ -10,6 +10,7 @@ defmodule Malachi.Storage.DescriptorsTest do
   alias Malachi.Log.SegmentFiles
   alias Malachi.Storage.Descriptors
   alias Malachi.Test.DescriptorLimit
+  alias Malachi.Test.FaultySegmentStore
 
   describe "exhausted?/1" do
     test "knows both limits, bare or inside the tag of the step that met them" do
@@ -64,11 +65,83 @@ defmodule Malachi.Storage.DescriptorsTest do
       assert DescriptorLimit.apply_with(peer, 1, measure) == {:ok, bytes}
     end
 
+    test "a batch file whose index cannot be opened is not measured as empty", %{tmp_dir: tmp_dir, peer: peer} do
+      directory = unmeasured_batches(tmp_dir)
+      measure = {Log, :directory_logical_bytes, [directory]}
+
+      # The one descriptor left opens the file; the index beside it gets none.
+      assert DescriptorLimit.apply_with(peer, 1, measure) == {:error, :emfile}
+      assert {:ok, bytes} = DescriptorLimit.apply_with(peer, 2, measure)
+      assert bytes > 0
+    end
+
+    # `truncate_to/2` lists the directory first, which needs a descriptor too, so no number of them left fails the
+    # manifest alone. The peer is given a manifest that never opens.
+    test "a log whose manifests cannot be opened is not cut", %{directory: directory, peer: peer} do
+      {:ok, log} = :peer.call(peer, Log, :recover, [directory, [format: :record]])
+      cut = fn -> :peer.call(peer, Log, :truncate_to, [log, 4]) end
+      files = fn -> for path <- Path.wildcard(directory <> "/*"), do: {path, File.read!(path)} end
+      before = files.()
+      assert cut.() == {:error, :declared_holes}
+
+      never_opened = """
+      defmodule Malachi.Log.Manifest do
+        def trusted(_manifest_path, _log_path), do: {:error, :emfile}
+      end
+      """
+
+      {:ok, _started} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
+      :peer.call(peer, Code, :put_compiler_option, [:ignore_module_conflict, true])
+      assert [{Manifest, _beam}] = :peer.call(peer, Code, :compile_string, [never_opened])
+
+      assert cut.() == {:error, {:segments_unreadable, :emfile}}
+      assert files.() == before
+    end
+
     test "a manifest nobody could open is not an untrusted one", %{directory: directory, peer: peer} do
       paths = for kind <- [:manifest, :log], do: SegmentFiles.path(directory, SegmentFiles.id(0), kind)
 
       assert DescriptorLimit.apply_with(peer, 0, {Manifest, :trusted, paths}) == {:error, :emfile}
       assert {:ok, %Manifest{holes: [{2, 1, :exact, _resume}]}} = apply(Manifest, :trusted, paths)
     end
+  end
+
+  describe "what a scan that failed says of the size" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: tmp_dir} do
+      :ok = FaultySegmentStore.start()
+      directory = unmeasured_batches(tmp_dir)
+      on_exit(fn -> FaultySegmentStore.clear(directory) end)
+
+      answer = fn verdict ->
+        FaultySegmentStore.fail(directory, :verify, {:error, verdict})
+        Log.directory_logical_bytes(directory, store: FaultySegmentStore)
+      end
+
+      %{answer: answer}
+    end
+
+    test "nothing, when it had no descriptor for the file or for one beside it", %{answer: answer} do
+      assert answer.(%{reason: :emfile}) == {:error, :emfile}
+      assert answer.(%{reason: :bad_index, detail: :enfile}) == {:error, :enfile}
+    end
+
+    test "zero, when the file is damaged or gone", %{answer: answer} do
+      assert answer.(%{reason: :bad_index, detail: :entry}) == {:ok, 0}
+      assert answer.(%{reason: :bad_crc}) == {:ok, 0}
+      assert answer.(:enoent) == {:ok, 0}
+    end
+  end
+
+  # Three batches in a sealed file with an index and no manifest, which only a scan can measure.
+  defp unmeasured_batches(tmp_dir) do
+    directory = Path.join(tmp_dir, "events-1-0")
+    File.mkdir_p!(directory)
+    write_segment(directory, frames(:batch, 3), 0, SegmentFiles.id(0))
+    :ok = Log.rebuild_index(directory, format: :batch)
+    refute File.exists?(SegmentFiles.path(directory, SegmentFiles.id(0), :manifest))
+    assert File.exists?(SegmentFiles.path(directory, SegmentFiles.id(0), :index))
+    directory
   end
 end

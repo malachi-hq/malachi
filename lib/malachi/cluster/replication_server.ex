@@ -818,6 +818,9 @@ defmodule Malachi.Cluster.ReplicationServer do
   candidates and pays an open plus a flush per segment, and paying that for every active segment of a
   cluster would put descriptors and I/O on a poll where there is none today.
 
+  A fenced segment this server cannot measure for want of a file descriptor is absent too: the caller records the sizes
+  it is given, once, and asks again on its next pass.
+
   A segment that is not fenced is simply absent from the answer and costs a map lookup, or a stat of the seal
   marker when this server has not opened it since booting (the same test `replicate/5` itself
   applies). Only the fenced ones, which is the rare case this exists to find, pay an open, and that open
@@ -1293,17 +1296,9 @@ defmodule Malachi.Cluster.ReplicationServer do
     # failed segment is `failed_segments/3`'s to report, where the heal pass seals it on the intact copies.
     {state, fenced} =
       Enum.reduce(segments, {state, %{}}, fn {segment_id, base_offset}, {acc_state, acc} ->
-        if not Map.has_key?(acc_state.failed, segment_id) and fenced?(acc_state, segment_id) do
-          case fenced_end(acc_state, segment_id, base_offset) do
-            {:ok, acc_state, end_offset} ->
-              {acc_state, Map.put(acc, segment_id, {end_offset, segment_sizes(acc_state, segment_id, base_offset)})}
-
-            {:error, _reason, acc_state} ->
-              {acc_state, acc}
-          end
-        else
-          {acc_state, acc}
-        end
+        if not Map.has_key?(acc_state.failed, segment_id) and fenced?(acc_state, segment_id),
+          do: report_fence(acc_state, acc, segment_id, base_offset),
+          else: {acc_state, acc}
       end)
 
     {:reply, {:ok, fenced}, state}
@@ -1982,8 +1977,8 @@ defmodule Malachi.Cluster.ReplicationServer do
   #
   # An OPEN log is asked rather than stat'd, because a store may size the active segment's file ahead of what
   # it has written (`Malachi.Storage.Preallocation`) and stat would then report the room instead of the
-  # records. Every caller that needs the numbers to be exact (`:seal`, `:durable_stats`, `:fenced_segments`)
-  # opens the log first.
+  # records. Every caller that needs the numbers to be exact opens the log first, and one whose numbers are recorded
+  # (a seal, `:fenced_segments`) asks `fenced_sizes/2`.
   #
   # `expiry` is what the seal records of the messages' TTL (`t:Malachi.Log.Expiry.segment/0`), over every offset from
   # `base_offset` to where the log ends: a copy that holds fewer records than that does not vouch for them all.
@@ -1993,7 +1988,7 @@ defmodule Malachi.Cluster.ReplicationServer do
   defp segment_sizes(state, segment_id, base_offset) do
     case Map.fetch(state.logs, segment_id) do
       {:ok, log} ->
-        log_sizes(log, base_offset, Log.logical_bytes(log))
+        log_sizes(log, base_offset, Log.logical_bytes(log), Log.stored_bytes(log))
 
       :error ->
         directory = segment_directory(state.directory, segment_id)
@@ -2010,20 +2005,34 @@ defmodule Malachi.Cluster.ReplicationServer do
   # The sizes a fence answers. The control plane records them once, so a node that could not open a file to measure
   # it refuses instead of answering 0: the fence stands, and the request that asks again measures it.
   defp fenced_sizes(log, base_offset) do
-    case Log.listed_logical_bytes(log) do
-      {:ok, bytes} ->
-        {:ok, log_sizes(log, base_offset, bytes)}
+    with {:ok, logical} <- log |> Log.listed_logical_bytes() |> zero_unless_exhausted(),
+         {:ok, stored} <- log |> Log.listed_stored_bytes() |> zero_unless_exhausted(),
+         do: {:ok, log_sizes(log, base_offset, logical, stored)}
+  end
 
-      {:error, reason} ->
-        if Descriptors.exhausted?(reason),
-          do: {:error, {:storage, reason}},
-          else: {:ok, log_sizes(log, base_offset, 0)}
+  defp zero_unless_exhausted({:ok, _bytes} = measured), do: measured
+
+  defp zero_unless_exhausted({:error, reason}),
+    do: if(Descriptors.exhausted?(reason), do: {:error, {:storage, reason}}, else: {:ok, 0})
+
+  # What a fenced copy answers the heal pass (`:fenced_segments`), which seals the segment with it. One that cannot be
+  # opened, or measured, is left out, and the next pass asks again.
+  defp report_fence(state, fenced, segment_id, base_offset) do
+    case vouching_segment(state, segment_id, base_offset) do
+      {:ok, state, log} ->
+        case fenced_sizes(log, base_offset) do
+          {:ok, sizes} -> {state, Map.put(fenced, segment_id, {log.next_offset, sizes})}
+          {:error, _no_descriptor} -> {state, fenced}
+        end
+
+      {:error, _reason, state} ->
+        {state, fenced}
     end
   end
 
-  defp log_sizes(log, base_offset, logical_bytes) do
+  defp log_sizes(log, base_offset, logical, stored) do
     expiry = Expiry.segment(Log.expiry(log), log.next_offset - base_offset)
-    sizes(Log.format(log), logical_bytes, Log.stored_bytes(log), expiry)
+    sizes(Log.format(log), logical, stored, expiry)
   end
 
   defp sizes(:batch, logical, stored, expiry), do: %{logical: logical, stored: stored, expiry: expiry}

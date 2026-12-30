@@ -519,12 +519,17 @@ defmodule Malachi.Log do
   """
   @spec stored_bytes(t()) :: non_neg_integer()
   def stored_bytes(%__MODULE__{} = log) do
-    active_bytes = if log.active, do: log.store.stored_bytes(log.active), else: 0
-
-    case sum_files(log.directory, log.active_base_offset, active_bytes, &file_size(log.directory, &1)) do
+    case listed_stored_bytes(log) do
       {:ok, bytes} -> bytes
       {:error, _reason} -> 0
     end
+  end
+
+  @doc "`stored_bytes/1`, but a directory that cannot be listed, or a file that cannot be sized, is an error."
+  @spec listed_stored_bytes(t()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def listed_stored_bytes(%__MODULE__{} = log) do
+    active_bytes = if log.active, do: log.store.stored_bytes(log.active), else: 0
+    sum_files(log.directory, log.active_base_offset, active_bytes, &file_size(log.directory, &1))
   end
 
   @doc "`stored_bytes/1` for a log nobody has open: the size of every segment file in `directory`."
@@ -645,8 +650,8 @@ defmodule Malachi.Log do
               _ = cache_manifest(directory, base_offset, log_path, counts)
               {:ok, bytes}
 
-            {:error, reason} ->
-              unscanned_bytes(reason)
+            {:error, verdict} ->
+              unscanned_bytes(verdict)
           end
 
         _record_or_unknown ->
@@ -655,8 +660,16 @@ defmodule Malachi.Log do
     end
   end
 
-  # A scan that could not open the file says nothing about it: not a copy that holds nothing.
-  defp unscanned_bytes(reason), do: if(Descriptors.exhausted?(reason), do: {:error, reason}, else: {:ok, 0})
+  # A scan that could not open the file, or the index or manifest beside it, says nothing about it: not a copy that
+  # holds nothing. The verdict carries the refusal as its reason, or as its detail for the files beside.
+  defp unscanned_bytes(%{reason: reason} = verdict) do
+    case Enum.find([reason, Map.get(verdict, :detail)], &Descriptors.exhausted?/1) do
+      nil -> {:ok, 0}
+      no_descriptor -> {:error, no_descriptor}
+    end
+  end
+
+  defp unscanned_bytes(_gone), do: {:ok, 0}
 
   # A clean scan's numbers, kept as the file's manifest so the next question about it is a stat instead of a
   # scan: a follower's copy is never sealed by its own store, so without this every probe of it after a restart

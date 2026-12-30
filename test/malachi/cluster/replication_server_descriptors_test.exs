@@ -206,6 +206,12 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
       # Sealed and out of the cache or not, a fence that cannot measure what it closed refuses, and never answers 0.
       assert {:error, {:storage, _reason}} = DescriptorLimit.apply_with(peer, 0, call.(:seal_if, [0, {:exactly, 2}]))
       assert {:ok, 2, %{logical: ^bytes}} = now.(call.(:seal, [0]))
+
+      # The heal pass seals a fenced segment with the sizes it is told, once: a copy it cannot measure is left out.
+      fenced = {ReplicationServer, :fenced_segments, [:limited, [{@segment, 0}]]}
+      assert DescriptorLimit.apply_with(peer, 0, fenced) == {:ok, %{}}
+      assert now.({ReplicationServer, :failed_segments, [:limited, [@segment]]}) == {:ok, MapSet.new()}
+      assert {:ok, %{@segment => {2, %{logical: ^bytes}}}} = now.(fenced)
       assert {:ok, [%{value: "a"}, %{value: "b"}]} = now.(call.(:read, [0, 10]))
       assert Log.seal_marker_visible(Layout.segment_directory(directory, @segment)) == {:ok, true}
     end
