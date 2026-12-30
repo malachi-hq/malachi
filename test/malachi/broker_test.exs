@@ -3743,6 +3743,21 @@ defmodule Malachi.BrokerTest do
              |> Metadata.group_known?("billing", "events")
     end
 
+    test "a group opened after another topic was deleted is still known to a read from before both" do
+      {broker, _root} = broker_with_topic("events")
+      {broker, {:ok, _root}} = Broker.create_topic(broker, "scratch", 4)
+      {broker, {:ok, 1}} = Broker.open_group(broker, "any", "scratch")
+      read = broker.dsrsm
+
+      # opened first through another node, which this broker's journal does not say
+      {broker, {:ok, 1}} = Broker.open_group(broker, "billing", "events")
+      broker = Broker.journal(broker)
+      {broker, :ok} = delete_topic(broker, "scratch")
+      {broker, {:ok, 2}} = Broker.open_group(broker, "billing", "events")
+
+      assert reseed(broker, read).dsrsm |> DSRSM.merged_metadata() |> Metadata.group_known?("billing", "events")
+    end
+
     test "a command the control plane refused or never answered is not journaled" do
       # `ReplicatedMetadata.apply_command/3` returns the cache it was given when the command errored, so
       # a refusal and a transport failure look the same from here: nothing changed. Journaling either

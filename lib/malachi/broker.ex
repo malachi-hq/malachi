@@ -1958,8 +1958,27 @@ defmodule Malachi.Broker do
   @spec replay_journal(t(), [journal_entry()]) :: t()
   def replay_journal(%__MODULE__{} = broker, []), do: publish_starts(broker)
 
-  def replay_journal(%__MODULE__{} = broker, commands),
-    do: broker |> put_dsrsm(Enum.reduce(commands, broker.dsrsm, &replay_command/2)) |> publish_starts()
+  def replay_journal(%__MODULE__{} = broker, commands) do
+    dsrsm =
+      commands
+      # against the read itself: a delete among the commands raises the floor of the whole vnode
+      |> Enum.reject(&opened_before?(&1, broker.dsrsm))
+      |> Enum.reduce(broker.dsrsm, &replay_command/2)
+
+    broker |> put_dsrsm(dsrsm) |> publish_starts()
+  end
+
+  # Whether a group was opened of a topic that `read` says was deleted since. A delete leaves the floor of its vnode
+  # above every epoch of the topic's groups. A read taken before the group's first opening has a floor below that
+  # opening's epoch, and so below every later one's.
+  defp opened_before?({:opened, _group, topic, epoch}, read) do
+    case DSRSM.vnode_for(read, topic) do
+      {:ok, vnode_id} -> epoch <= Map.fetch!(read.vnodes, vnode_id).group_epoch_floor
+      {:error, :empty} -> false
+    end
+  end
+
+  defp opened_before?(_entry, _read), do: false
 
   defp replay_command(entry, dsrsm) do
     topic = entry_topic(entry)
@@ -2005,14 +2024,13 @@ defmodule Malachi.Broker do
   # A read that knows the group is left as it is: opening it again would hand the cache an epoch the log never gave
   # anyone, and the epoch is only read from the log's own reply. One taken before the group's first opening does not
   # know it, and a cache left that way would let a retention sweep expire what the group has yet to read. Opened there
-  # once, its epoch is at most the one the log gave. A topic the read does not hold is gone, and its groups with it. So
-  # is the topic the group was opened of when another has its name: a delete leaves the floor above every epoch of the
-  # topic's groups, and an opening is always above the floor it found.
-  defp replay_apply(metadata, {:opened, group, topic, epoch}) do
-    if is_map_key(metadata.topics, topic) and metadata.group_epoch_floor < epoch and
-         not Metadata.group_known?(metadata, group, topic),
-       do: Metadata.apply(metadata, {:open_group, group, topic}, System.system_time(:millisecond)),
-       else: {metadata, :ok}
+  # once, its epoch is at most the one the log gave, unless a delete replayed before it raised the floor. A topic the
+  # read does not hold is gone, and its groups with it; one that another has replaced is left out before this
+  # (`opened_before?/2`).
+  defp replay_apply(metadata, {:opened, group, topic, _epoch}) do
+    if is_map_key(metadata.topics, topic) and not Metadata.group_known?(metadata, group, topic),
+      do: Metadata.apply(metadata, {:open_group, group, topic}, System.system_time(:millisecond)),
+      else: {metadata, :ok}
   end
 
   defp replay_apply(metadata, {:created, command, root_id}),
