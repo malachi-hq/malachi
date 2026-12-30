@@ -189,6 +189,7 @@ defmodule Malachi.MixProject do
       # markdown, and that file is a build input for the web, terminal and Elixir token generators.
       # The specification links to it by path.
       "docs/design/operator-interfaces.md": [title: "Operator interfaces (spec)"],
+      "docs/design/terminal-ui.md": [title: "Terminal interface (screens)"],
       "SECURITY.md": [title: "Security policy"],
       "docs/SECURITY_DEVELOPMENT.md": [title: "Secure development"],
       "docs/RATE_LIMITING.md": [title: "Rate limiting"],
@@ -240,7 +241,8 @@ defmodule Malachi.MixProject do
       Architecture: [
         "docs/ARCHITECTURE.md",
         "docs/AUTH_USER_MANAGEMENT.md",
-        "docs/design/operator-interfaces.md"
+        "docs/design/operator-interfaces.md",
+        "docs/design/terminal-ui.md"
       ],
       Security: ["SECURITY.md", "docs/SECURITY_DEVELOPMENT.md"],
       Operations: [
