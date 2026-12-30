@@ -34,12 +34,17 @@ defmodule Malachi.Broker.ConsumePage do
   # range that kept thousands of them (a legal hold on a short TTL) would hold a reader for seconds.
   @scan_segments 100
 
+  # How many segments of an ancestor that no copy could read one consume page steps over. Each costs a read of every
+  # copy, some of them on other nodes.
+  @unreadable_segments 10
+
   @typedoc """
   A page `read/5` read: its records with their positions, where the next page starts, what it skipped,
   and
 
     * `more?` - whether the view may still hold records past `next`. A page with none can have stopped only because it
-      had walked over enough expired ones; the reader goes on from `next` instead of waiting for a produce.
+      had walked over enough expired ones, or enough segments no copy could read; the reader goes on from `next` instead
+      of waiting for a produce.
     * `dropped` - the expired records it left out, newest first, as `{position, how_many}` from that position on.
     * `batches` - the whole batches of a page that holds no `records`, all of the source `next` is in; `skip` is how many
       records at the front of the first the reader is already past.
@@ -72,7 +77,9 @@ defmodule Malachi.Broker.ConsumePage do
   it. A sealed segment whose records have all expired is passed without being read, and one with no TTL in it is not
   looked at. From the first expired record on, a call stops once it has walked over ten times `max_records` records (at
   least #{@scan_records}) or #{div(@scan_bytes, 1_048_576)} MiB, and it passes at most #{@scan_segments} whole segments,
-  so a long expired stretch costs several short pages, with `next` moved, rather than one long read.
+  so a long expired stretch costs several short pages, with `next` moved, rather than one long read. The same holds for
+  an ancestor's segments that no copy that answered could read: the page goes on at the next segment, and stops after
+  #{@unreadable_segments} of them.
 
   Both limits are looked at between reads of a copy, so the last read can pass them. One read asks for up to
   #{@scan_chunk} records (or `max_records`, when that is more), fewer when records of the size met so far would pass
@@ -132,7 +139,8 @@ defmodule Malachi.Broker.ConsumePage do
           dropped: [],
           chunk: max_records,
           walked: nil,
-          passed: 0
+          passed: 0,
+          unreadable: 0
         }
 
         consume_page(page, index, offset, read)
@@ -228,8 +236,9 @@ defmodule Malachi.Broker.ConsumePage do
   # records (`acc`), the skips and the expired records left out (`dropped`), all newest first, the `count` of the
   # records and their `bytes` (measured only while the page may read on), how many the next read asks for (`chunk`),
   # what was walked over since the first expired record (`walked`, nil before it) and how many whole segments were
-  # passed unread (`passed`). A page of whole batches gathers them instead (`batches`, newest first, and the `skip` of
-  # the first), and one of records why they are not (`inflated`, from its first read).
+  # passed unread (`passed`) or stepped over because no copy could read them (`unreadable`). A page of whole batches
+  # gathers them instead (`batches`, newest first, and the `skip` of the first), and one of records why they are not
+  # (`inflated`, from its first read).
   defp consume_page(%{sources: sources}, index, offset, read) when index >= length(sources),
     do: consumed(read, {index, offset}, false)
 
@@ -344,8 +353,8 @@ defmodule Malachi.Broker.ConsumePage do
       :eof ->
         consume_drained(page, at, read)
 
-      {:ok, [], _start} ->
-        consume_unreadable(page, at, read)
+      {:ok, [], start} ->
+        consume_unreadable(page, at, read, segment, start)
     end
   end
 
@@ -448,17 +457,22 @@ defmodule Malachi.Broker.ConsumePage do
     do: walked.records >= max(10 * page.max_records, @scan_records) or walked.bytes >= @scan_bytes
 
   # A sealed segment holds the records asked for, and no copy that answered could read them: the frames are damaged in
-  # each. An ancestor is left there, as when it is drained, and the reader is told of all it stored from there on, a
-  # ceiling on what the reader lost. The range's own records are not left behind: the page pauses.
-  defp consume_unreadable(page, %{source: :ancestor, stored: stored} = at, %{batches: []} = read) do
-    stored_end = page.view |> ReadView.segments(at.id) |> stored_end()
-    read = stepped(read, page, at, stored)
-    lost = max(0, stored_end - stored)
-    skips = SegmentRead.add_skip(read.skips, page, at.id, at.source, stored, lost, :lost, :upper_bound)
-    consume_drained(page, %{at | offset: stored + lost, stored: stored + lost}, %{read | skips: skips})
+  # each. In an ancestor the reader goes on at the next segment, and is told of the rest of this one, a ceiling on what
+  # it lost: records past the damage may be intact, and a copy on a node that did not answer may hold them all. The
+  # range's own records are not left behind: the page pauses.
+  defp consume_unreadable(page, %{source: :ancestor} = at, %{batches: []} = read, %{length: length} = segment, start)
+       when is_integer(length) do
+    past = SegmentRead.sealed_end(segment)
+    read = stepped(read, page, at, start)
+    skips = SegmentRead.add_skip(read.skips, page, at.id, at.source, start, past - start, :lost, :upper_bound)
+    read = %{read | skips: skips, unreadable: read.unreadable + 1}
+
+    if read.unreadable >= @unreadable_segments,
+      do: consumed(read, {at.index, past}, true),
+      else: consume_page(page, at.index, past, read)
   end
 
-  defp consume_unreadable(page, at, read), do: consume_drained(page, at, read)
+  defp consume_unreadable(page, at, read, _segment, _start), do: consume_drained(page, at, read)
 
   # :eof, or nothing readable: this source is drained. Advance to the next ancestor, or
   # pause on the self source so records produced later tail in on a subsequent call. A page of whole batches is of one

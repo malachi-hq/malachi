@@ -217,9 +217,11 @@ defmodule Malachi.StoredBatchesTest do
   end
 
   describe "a merged range whose first half has a batch no copy can read" do
-    # The left half holds a good batch, a damaged one and a good one, in one segment; the right half one good batch.
+    # The left half holds a good batch, a damaged one and a good one, in one segment or in one each; the right half one
+    # good batch.
     setup ctx do
-      %{server: server, root: root} = start(ctx)
+      each_apart? = Map.get(ctx, :segment_per_batch, false)
+      %{server: server, root: root} = start(ctx, if(each_apart?, do: [segment_max_bytes: 1], else: []))
       {:ok, left, right} = BrokerServer.split_range(server, root)
       ranges = BrokerServer.metadata(server).ranges
       keys = fn range -> 1..200 |> Enum.map(&"k#{&1}") |> Enum.filter(&Keyspace.owns?(ranges[range], &1)) end
@@ -229,21 +231,32 @@ defmodule Malachi.StoredBatchesTest do
       produce(server, [g, h])
       {:ok, merged} = BrokerServer.merge_ranges(server, left, right)
 
-      [segment] = server |> BrokerServer.metadata() |> Metadata.segments_of_range(left)
+      segments =
+        server |> BrokerServer.metadata() |> Metadata.segments_of_range(left) |> Enum.sort_by(& &1.start_offset)
+
+      case segments do
+        [segment] -> damage(segment, 1)
+        [_first, second, _third] -> damage(second, 0)
+      end
+
+      %{server: server, merged: merged, left: [a, b], after_damage: [e, f], right: [g, h]}
+    end
+
+    # Changes the last byte of the batch behind the first `before` ones of the segment's file.
+    defp damage(segment, before) do
       {:ok, directory} = ReplicationServer.directory(hd(segment.replica_set))
-
-      file =
-        directory
-        |> Layout.segment_directory(segment.id)
-        |> SegmentFiles.path(SegmentFiles.id(0), :log)
-
+      base = SegmentFiles.id(segment.start_offset)
+      file = directory |> Layout.segment_directory(segment.id) |> SegmentFiles.path(base, :log)
       stored = File.read!(file)
-      {:ok, _first, first, _rest} = BatchFrame.split(stored)
-      {:ok, _second, second, _rest} = stored |> binary_part(first, byte_size(stored) - first) |> BatchFrame.split()
-      <<before::binary-size(first + second - 1), last, rest::binary>> = stored
-      File.write!(file, <<before::binary, Bitwise.bxor(last, 1), rest::binary>>)
 
-      %{server: server, merged: merged, left: [a, b], right: [g, h]}
+      ends =
+        Enum.reduce(0..before, 0, fn _batch, at ->
+          {:ok, _header, size, _rest} = stored |> binary_part(at, byte_size(stored) - at) |> BatchFrame.split()
+          at + size
+        end)
+
+      <<head::binary-size(ends - 1), last, rest::binary>> = stored
+      File.write!(file, <<head::binary, Bitwise.bxor(last, 1), rest::binary>>)
     end
 
     # A record served under the wrong half's position would have its reader resume in the wrong place.
@@ -274,6 +287,68 @@ defmodule Malachi.StoredBatchesTest do
                [{{1, 0}, a}, {{1, 1}, b}, {{2, 0}, g}, {{2, 1}, h}]
 
       assert [%{cause: :lost, from: 2, offsets: 4, bound: :upper_bound, source: :ancestor}] = page.skips
+    end
+
+    @tag :segment_per_batch
+    test "goes on at the segment behind the damaged one, and counts that one only as lost", ctx do
+      %{server: server, merged: merged, left: [a, b], after_damage: [e, f], right: [g, h]} = ctx
+
+      {first, second, third} =
+        capture_logged(fn ->
+          first = page(server, merged, {1, 0})
+          second = page(server, merged, first.next)
+          {first, second, page(server, merged, second.next)}
+        end)
+
+      assert Pages.values(first) == [{{1, 0}, a}, {{1, 1}, b}]
+      assert Pages.values(second) == [{{1, 4}, e}, {{1, 5}, f}]
+      assert %{next: {1, 6}, expired: 2, expired_exact: false, skipped: true} = second
+      assert Pages.values(third) == [{{2, 0}, g}, {{2, 1}, h}]
+      assert %{next: {2, 2}, expired: 0} = third
+    end
+
+    @tag :segment_per_batch
+    test "counts a segment missing before the damaged one as expired, not as lost", ctx do
+      %{server: server, merged: merged, after_damage: [e, f], right: [g, h]} = ctx
+      whole = view(server)
+      left = Enum.find_value(whole.segments, fn {id, segments} -> if length(segments) == 3, do: id end)
+      [first, second, third] = Enum.sort_by(whole.segments[left], & &1.start_offset)
+      gone = %{whole | segments: Map.put(whole.segments, left, [first, %{second | start_offset: 3, length: 1}, third])}
+      unreadable = [first.id, second.id]
+
+      read = fn %{segment: %{id: id}} ->
+        if id in unreadable, do: fn _copy, _id, _offset, _max -> {:ok, []} end, else: &ReplicationServer.read/4
+      end
+
+      # Offsets 0 and 1 unreadable, 2 in no segment, 3 unreadable, and 4 and 5 whole.
+      {:ok, page} = ConsumePage.read(gone, merged, {1, 0}, 100, read)
+      assert Enum.map(page.records, fn {_position, record} -> record.value end) == [e, f, g, h]
+
+      assert for(skip <- page.skips, do: {skip.cause, skip.from, skip.offsets}) == [
+               {:lost, 0, 2},
+               {:expired, 2, 1},
+               {:lost, 3, 1}
+             ]
+    end
+
+    test "is a page's end after ten segments no copy could read, and the next page takes it up", ctx do
+      %{server: server, merged: merged, right: [g, h]} = ctx
+      whole = view(server)
+      {left, [segment]} = Enum.find(whole.segments, fn {_id, segments} -> match?([%{length: 6}], segments) end)
+      many = for at <- 0..11, do: %{segment | id: {left, at}, start_offset: at, length: 1}
+      many = %{whole | segments: Map.put(whole.segments, left, many), ends: Map.put(whole.ends, left, 12)}
+
+      read = fn %{segment: %{id: {range, _index}}} ->
+        if range == left, do: fn _copy, _id, _offset, _max -> {:ok, []} end, else: &ReplicationServer.read/4
+      end
+
+      assert {:ok, %{records: [], next: {1, 10}, more?: true, skips: first}} =
+               ConsumePage.read(many, merged, {1, 0}, 100, read)
+
+      assert Enum.map(first, & &1.from) == Enum.to_list(0..9)
+      {:ok, second} = ConsumePage.read(many, merged, {1, 10}, 100, read)
+      assert Enum.map(second.records, fn {_position, record} -> record.value end) == [g, h]
+      assert Enum.map(second.skips, & &1.from) == [10, 11]
     end
 
     defp capture_logged(fun) do
