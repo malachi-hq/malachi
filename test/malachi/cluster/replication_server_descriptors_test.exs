@@ -216,4 +216,28 @@ defmodule Malachi.Cluster.ReplicationServerDescriptorsTest do
       assert Log.seal_marker_visible(Layout.segment_directory(directory, @segment)) == {:ok, true}
     end
   end
+
+  # Measuring what the frames take on disk needs no more descriptors than measuring what they weigh, right before it, so
+  # only something that takes the last ones in between fails it alone: here the manifest the first one is answered from.
+  test "a fenced copy whose size on disk cannot be measured is left out of the fence report" do
+    directory = TmpDir.path("malachi_descriptors_stored")
+    on_exit(fn -> File.rm_rf!(directory) end)
+    peer = DescriptorLimit.start_peer()
+    opts = [name: :limited, directory: directory]
+    {:ok, _pid} = :peer.call(peer, GenServer, :start, [ReplicationServer, opts, [name: :limited]])
+    call = fn function, args -> :peer.call(peer, ReplicationServer, function, [:limited | args]) end
+
+    assert {:ok, 1} = call.(:replicate, [@segment, [:limited], 0, records(["a", "b"]), :batch])
+    assert {:ok, 2, %{logical: logical, stored: stored}} = call.(:seal, [@segment, 0])
+    assert stored > 0 and stored != logical
+    assert {:ok, %{@segment => {2, %{stored: ^stored}}}} = call.(:fenced_segments, [[{@segment, 0}]])
+
+    DescriptorLimit.replace_manifest(peer, """
+    :ok = Malachi.Test.DescriptorLimit.exhaust()
+    {:ok, %{logical_bytes: #{logical}, expiry: :unknown}}
+    """)
+
+    assert call.(:fenced_segments, [[{@segment, 0}]]) == {:ok, %{}}
+    assert call.(:failed_segments, [[@segment]]) == {:ok, MapSet.new()}
+  end
 end

@@ -56,6 +56,29 @@ defmodule Malachi.Test.DescriptorLimit do
     end
   end
 
+  @doc """
+  Gives `peer` a `Malachi.Log.Manifest` whose `trusted/2` runs `body`, Elixir source, for a step that no number of
+  descriptors left can fail alone. The other functions of the module are gone from the peer.
+  """
+  @spec replace_manifest(pid(), String.t()) :: :ok
+  def replace_manifest(peer, body) do
+    source = "defmodule Malachi.Log.Manifest do\ndef trusted(_manifest_path, _log_path) do\n#{body}\nend\nend"
+    {:ok, _started} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
+    :peer.call(peer, Code, :put_compiler_option, [:ignore_module_conflict, true])
+    [{Malachi.Log.Manifest, _beam}] = :peer.call(peer, Code, :compile_string, [source])
+    :ok
+  end
+
+  @doc """
+  Takes every descriptor left to this node, for as long as the calling process lives. They are kept in its dictionary,
+  since a file nothing refers to is closed when it is collected.
+  """
+  @spec exhaust() :: :ok
+  def exhaust do
+    Process.put(__MODULE__, take_all([]))
+    :ok
+  end
+
   defp take_all(taken) do
     case :file.open(~c"/dev/null", [:read, :raw]) do
       {:ok, file} -> take_all([file | taken])

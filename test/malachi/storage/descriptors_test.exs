@@ -84,16 +84,7 @@ defmodule Malachi.Storage.DescriptorsTest do
       before = files.()
       assert cut.() == {:error, :declared_holes}
 
-      never_opened = """
-      defmodule Malachi.Log.Manifest do
-        def trusted(_manifest_path, _log_path), do: {:error, :emfile}
-      end
-      """
-
-      {:ok, _started} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
-      :peer.call(peer, Code, :put_compiler_option, [:ignore_module_conflict, true])
-      assert [{Manifest, _beam}] = :peer.call(peer, Code, :compile_string, [never_opened])
-
+      DescriptorLimit.replace_manifest(peer, "{:error, :emfile}")
       assert cut.() == {:error, {:segments_unreadable, :emfile}}
       assert files.() == before
     end
