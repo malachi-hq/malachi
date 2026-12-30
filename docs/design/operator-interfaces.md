@@ -330,7 +330,8 @@ consumer from it (`Malachi.UI.TokenGen`). Nothing hand mirrors a palette.
 docs/design/design-tokens.json
         |
         +--> assets/src/styles/tokens.css      :root, .dark, .density-*, reduced motion, @theme inline
-        +--> tui/src/theme/generated.rs        Palette with TRUECOLOR / ANSI256 / ANSI16, painted Surface
+        +--> tui/crates/malachi-tui-core/src/theme/generated.rs
+        |                                      Palette with TRUECOLOR / ANSI256 / ANSI16 / NONE, painted Surface
         +--> lib/malachi/ui/tokens.ex          Malachi.UI.Tokens, for any server rendered fallback
         +--> docs/design/tokens.snapshot.json  flat name -> {web, value, srgb8, alpha, ansi256, platforms}
 ```
@@ -359,7 +360,7 @@ that look similar. All four run in `mix malachi.tokens --check`, its own step in
 
 1. Generated files are committed, and the check fails on any output that differs from what the token
    file generates.
-2. A scan of `assets/src` and `tui/src` for raw color literals (a hex color where a color is written,
+2. A scan of `assets/src` and `tui/crates` for raw color literals (a hex color where a color is written,
    `oklch(`, `rgb(`, `rgba(`, `hsl(`, `hsla(`, `Color::Rgb`, `Color::Indexed`, any named `Color::`)
    outside the generated files fails on any hit, on a scanned directory that does not exist, on a
    symbolic link it would not follow, and on a Sass or Less stylesheet, which it does not read.

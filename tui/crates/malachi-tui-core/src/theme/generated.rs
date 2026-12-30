@@ -3,7 +3,8 @@
 // The terminal interface's colors, one palette per color tier and theme (operator-interfaces.md
 // section 8.4). Inherited fields are Color::Reset in every palette, so the terminal's own background
 // and foreground show through; the PAINTED surfaces are what theme_background paints instead, both
-// from one theme. The 16 color tier is declared by hand in the token file, never computed.
+// from one theme. The 16 color tier is declared by hand in the token file, never computed. NONE is for
+// a terminal that shows no color: every state is told by its word and its shape there.
 
 use ratatui::style::Color;
 
@@ -140,6 +141,27 @@ pub const ANSI16: Palette = Palette {
     chart_3: Color::LightMagenta,
     chart_4: Color::LightYellow,
     chart_5: Color::LightGreen,
+};
+
+pub const NONE: Palette = Palette {
+    background: Color::Reset,
+    foreground: Color::Reset,
+    muted_foreground: Color::Reset,
+    border: Color::Reset,
+    brand_accent: Color::Reset,
+    state_active: Color::Reset,
+    state_sealed: Color::Reset,
+    state_fenced: Color::Reset,
+    state_damaged: Color::Reset,
+    state_behind: Color::Reset,
+    state_ahead: Color::Reset,
+    state_blocked: Color::Reset,
+    state_unknown: Color::Reset,
+    chart_1: Color::Reset,
+    chart_2: Color::Reset,
+    chart_3: Color::Reset,
+    chart_4: Color::Reset,
+    chart_5: Color::Reset,
 };
 
 pub const PAINTED_TRUECOLOR_LIGHT: Surface = Surface {

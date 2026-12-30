@@ -588,7 +588,7 @@ jobs:
       # docs/design/design-tokens.json generates the web stylesheet, the terminal palette, the Elixir
       # module and the snapshot (#227). This fails on an output that was not regenerated and committed,
       # on a committed output that breaks the cross language contract, and on a raw color literal in
-      # assets/src or tui/src. Its own step, so the message is the first thing in the log.
+      # assets/src or tui/crates. Its own step, so the message is the first thing in the log.
       - name: 🎨 Check design tokens
         run: mix malachi.tokens --check
 

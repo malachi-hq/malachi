@@ -18,6 +18,8 @@ private = { ignore = true }
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
+# It only runs inside the compiler, so none of it is in the binary. Half of the derive macros still use the old one.
+skip = [{ crate = "syn@2", reason = "used by derive macros at build time only" }]
 
 [sources]
 unknown-registry = "deny"

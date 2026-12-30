@@ -17,6 +17,7 @@ pub mod login;
 pub mod payload;
 pub mod rates;
 pub mod scan;
+pub mod sections;
 mod sse;
 pub mod text;
 pub mod wire;

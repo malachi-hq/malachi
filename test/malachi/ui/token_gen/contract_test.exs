@@ -19,7 +19,7 @@ defmodule Malachi.UI.TokenGen.ContractTest do
 
     %{
       css: outputs["assets/src/styles/tokens.css"],
-      rust: outputs["tui/src/theme/generated.rs"],
+      rust: outputs["tui/crates/malachi-tui-core/src/theme/generated.rs"],
       elixir: outputs["lib/malachi/ui/tokens.ex"],
       snapshot: Jason.decode!(outputs["docs/design/tokens.snapshot.json"])
     }
@@ -80,6 +80,13 @@ defmodule Malachi.UI.TokenGen.ContractTest do
     test "a field the snapshot does not have", %{rust: rust, snapshot: snapshot} do
       rust = String.replace(rust, "pub struct Palette {\n", "pub struct Palette {\n    pub state_extra: Color,\n")
       assert_fails(Contract.rust(rust, snapshot), "generated.rs Palette: state_extra is not a terminal token")
+    end
+
+    test "a color in the palette of a terminal without color", %{rust: rust, snapshot: snapshot} do
+      [before, none] = String.split(rust, "pub const NONE: Palette = Palette {\n")
+      none = String.replace(none, "state_on: Color::Reset", "state_on: Color::Green", global: false)
+      rust = before <> "pub const NONE: Palette = Palette {\n" <> none
+      assert_fails(Contract.rust(rust, snapshot), "generated.rs NONE")
     end
 
     test "a const removed or added", %{rust: rust, snapshot: snapshot} do
@@ -213,7 +220,7 @@ defmodule Malachi.UI.TokenGen.ContractTest do
     test "the committed stylesheet and palette agree with the committed snapshot" do
       snapshot = "docs/design/tokens.snapshot.json" |> File.read!() |> Jason.decode!()
       assert Contract.css(File.read!("assets/src/styles/tokens.css"), snapshot) == :ok
-      assert Contract.rust(File.read!("tui/src/theme/generated.rs"), snapshot) == :ok
+      assert Contract.rust(File.read!("tui/crates/malachi-tui-core/src/theme/generated.rs"), snapshot) == :ok
       assert Contract.elixir(File.read!("lib/malachi/ui/tokens.ex"), snapshot) == :ok
     end
   end

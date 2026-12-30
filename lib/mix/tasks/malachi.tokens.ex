@@ -11,7 +11,7 @@ defmodule Mix.Tasks.Malachi.Tokens do
   server rendered page take a color, a size or a duration from. This task generates, from it:
 
     * `assets/src/styles/tokens.css`, the web console's custom properties;
-    * `tui/src/theme/generated.rs`, the terminal palette in truecolor, 256 and 16 colors;
+    * `tui/crates/malachi-tui-core/src/theme/generated.rs`, the terminal palette in truecolor, 256 and 16 colors;
     * `lib/malachi/ui/tokens.ex`, `Malachi.UI.Tokens`;
     * `docs/design/tokens.snapshot.json`, the flat view the contract tests compare the others against.
 
@@ -20,7 +20,7 @@ defmodule Mix.Tasks.Malachi.Tokens do
 
   `--check` regenerates in memory and fails on any output that is missing or differs from what the
   token file produces, on a committed output that breaks the cross language contract, and on a raw
-  color literal anywhere in `assets/src` or `tui/src` outside the generated files. The fix for the
+  color literal anywhere in `assets/src` or `tui/crates` outside the generated files. The fix for the
   first two is to run the task without `--check` and commit the result; for the third, use a token.
 
   `--root` points the task at another checkout. It exists for the tests, which run it against a

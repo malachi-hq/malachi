@@ -12,12 +12,16 @@ repository = "https://github.com/malachi-hq/malachi"
 publish = false
 
 [workspace.dependencies]
+malachi-client = { path = "crates/malachi-client" }
 base64 = "0.23"
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "event-stream", "events"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tz-system"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+rustix = { version = "1.1", default-features = false, features = ["event", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

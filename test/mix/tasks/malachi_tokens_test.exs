@@ -11,7 +11,7 @@ defmodule Mix.Tasks.Malachi.TokensTest do
 
   @outputs [
     "assets/src/styles/tokens.css",
-    "tui/src/theme/generated.rs",
+    "tui/crates/malachi-tui-core/src/theme/generated.rs",
     "lib/malachi/ui/tokens.ex",
     "docs/design/tokens.snapshot.json"
   ]
@@ -23,7 +23,7 @@ defmodule Mix.Tasks.Malachi.TokensTest do
 
     File.mkdir_p!(Path.join(root, "docs/design"))
     File.mkdir_p!(Path.join(root, "assets/src"))
-    File.mkdir_p!(Path.join(root, "tui/src"))
+    File.mkdir_p!(Path.join(root, "tui/crates"))
     write_tokens(root, minimal())
     %{root: root}
   end
@@ -90,18 +90,18 @@ defmodule Mix.Tasks.Malachi.TokensTest do
 
   test "--check fails when a scanned directory is missing", %{root: root} do
     generate(root)
-    File.rm_rf!(Path.join(root, "tui/src"))
-    assert check_error(root) =~ "tui/src: the raw color literal check scans this directory, and it does not exist"
+    File.rm_rf!(Path.join(root, "tui/crates"))
+    assert check_error(root) =~ "tui/crates: the raw color literal check scans this directory, and it does not exist"
   end
 
   test "--check reports the contract break, not only the stale file, when a token is deleted from the Rust side",
        %{root: root} do
     generate(root)
-    path = Path.join(root, "tui/src/theme/generated.rs")
+    path = Path.join(root, "tui/crates/malachi-tui-core/src/theme/generated.rs")
     File.write!(path, String.replace(File.read!(path), "    pub state_on: Color,\n", ""))
 
     message = check_error(root)
-    assert message =~ "tui/src/theme/generated.rs: differs from"
+    assert message =~ "tui/crates/malachi-tui-core/src/theme/generated.rs: differs from"
     assert message =~ "generated.rs Palette: missing field state_on"
   end
 

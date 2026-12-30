@@ -9,7 +9,7 @@ defmodule Malachi.UI.TokenGen do
   | Output | For |
   |---|---|
   | `assets/src/styles/tokens.css` | The web console (#231) |
-  | `tui/src/theme/generated.rs` | The terminal interface (#233) |
+  | `tui/crates/malachi-tui-core/src/theme/generated.rs` | The terminal interface (#233) |
   | `lib/malachi/ui/tokens.ex` | `Malachi.UI.Tokens`, any server rendered page |
   | `docs/design/tokens.snapshot.json` | The cross language contract tests |
 
@@ -23,14 +23,14 @@ defmodule Malachi.UI.TokenGen do
 
   @source "docs/design/design-tokens.json"
   @css "assets/src/styles/tokens.css"
-  @rust "tui/src/theme/generated.rs"
+  @rust "tui/crates/malachi-tui-core/src/theme/generated.rs"
   @elixir "lib/malachi/ui/tokens.ex"
   @snapshot "docs/design/tokens.snapshot.json"
   @outputs [@css, @rust, @elixir, @snapshot]
 
   # The interface sources the raw color literal gate scans. Both directories exist from this change on,
   # holding the generated file each one consumes, so a missing one is an error rather than a silent pass.
-  @scanned ["assets/src", "tui/src"]
+  @scanned ["assets/src", "tui/crates"]
 
   @doc "The token file, relative to the repository root."
   @spec source() :: String.t()
