@@ -4,10 +4,11 @@ defmodule Malachi.Cluster.ServingGate do
 
   A node that starts every control-plane store it ever ran (a restart) passes at once, and so does a node
   alone: the boot goes on as it always did. A member that holds nothing yet (`:forming`) is no such start: its
-  group may never have elected a leader, so the node waits, as a joiner does, until a leader writes to it. Only a
-  node that never served waits for that: one that did (its ring member was written to, or it holds segment
-  directories) starts as it always did, since what it serves does not depend on a store that never had a
-  leader, and holding it would stop an upgrade at its first node. A **joiner**, a node with peers that lacks a member of one of the
+  group may never have elected a leader, so the node waits, as a joiner does, until a leader writes to it. A node
+  that has served (its ring member was written to, or it holds segment directories) does not wait for that on
+  the stores started before the gate (users, lockouts, ACLs, storage policies, cluster flags): it served without
+  them, and holding it would stop an upgrade at its first node. An empty member of the ring, the unsharded
+  metadata or the lease holds it all the same. A **joiner**, a node with peers that lacks a member of one of the
   stores every clustered node runs (users, lockouts, ACLs, storage policies, cluster flags, and when clustered
   the ring and either the unsharded metadata or the lease), does not serve until a member has added it
   (`Malachi.Cluster.ControlPlaneGrowth`). A node restarted between two admissions is one too, so it never forms
@@ -80,8 +81,8 @@ defmodule Malachi.Cluster.ServingGate do
 
   @doc """
   Whether this node must wait at the gate: it has peers and lacks a voter of a store every clustered node runs.
-  A voter whose log is still empty (`:forming`) does not count, since no leader ever wrote to it, unless this node
-  has served before (see the moduledoc).
+  A voter whose log is still empty (`:forming`) does not count, since no leader ever wrote to it, unless the
+  store is one started before the gate and this node has served before (see the moduledoc).
   A member that runs and has not reported its role yet (`ra`'s `unknown`, right after a restart) counts as one,
   so a restart passes at once.
   """

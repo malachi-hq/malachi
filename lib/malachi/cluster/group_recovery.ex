@@ -26,8 +26,9 @@ defmodule Malachi.Cluster.GroupRecovery do
     * no node holds a segment directory, which would say the cluster had worked before. One case is completed
       even so: a store that owns no segment (the ones `Malachi.Cluster.ControlPlaneGrowth.stores/1` starts before
       the serving gate) with a member on every node lacks only its election, which creates and deletes nothing.
-      A cluster can serve for long with such a store. The ring, the metadata and the lease never take that way:
-      led while empty, they would disown the segments.
+      A cluster can serve for long with such a store. The ring and the metadata never take that way: led
+      while empty, they would disown the segments. Neither does the lease, which knows no segment and is left out
+      only by caution.
 
   A group that never accepted a command has nothing an empty voter could make it forget. Anything that cannot be
   read, or that says otherwise, leaves every member as it is, and **nothing is ever deleted**: a member with data

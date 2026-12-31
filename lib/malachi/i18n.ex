@@ -612,7 +612,7 @@ defmodule Malachi.I18n do
     control_plane_group_not_voter: %{
       "pt_BR" =>
         "o store %{store} do control plane está sem líder e não é completado, porque os membros de %{nodes} ainda " <>
-          "não votam: o grupo que os adicionava não está entre os nós configurados que responderam",
+          "não votam: o grupo que os adicionava não tem líder entre os nós configurados",
       "en_US" =>
         "the control-plane store %{store} has no leader and is not completed, because the members on %{nodes} do " <>
           "not vote yet: the group that was adding them has no leader among the configured nodes"
