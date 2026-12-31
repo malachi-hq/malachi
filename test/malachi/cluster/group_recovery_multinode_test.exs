@@ -223,8 +223,10 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
     assert RaPeers.eventually(fn -> :erpc.call(node, ServingGate, :local_role, [hd(early)]) == :forming end)
     assert held?.()
 
-    # A ring member nobody ever wrote to says nothing.
+    # A ring member nobody ever wrote to says nothing, neither running nor stopped as the boot finds it.
     for member <- ctx.nodes, do: create(member, Malachi.LogRing, ctx.nodes)
+    assert held?.()
+    :ok = :ra.stop_server(:default, {Malachi.LogRing, node})
     assert held?.()
 
     # One that was led does, stopped as it is at that point of the boot.
@@ -237,6 +239,15 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
     without_ring = Enum.at(ctx.nodes, 2)
     :ok = :ra.force_delete_server(:default, {Malachi.LogRing, without_ring})
     assert :erpc.call(without_ring, ServingGate, :joiner?, [nil, ctx.nodes])
+
+    # A data directory that cannot be listed is no proof of one.
+    unreadable = data_dir(ctx.dir, without_ring)
+    File.rm_rf!(unreadable)
+    File.mkdir_p!(Path.dirname(unreadable))
+    File.write!(unreadable, "")
+    assert :erpc.call(without_ring, ServingGate, :joiner?, [nil, ctx.nodes])
+    File.rm!(unreadable)
+
     File.mkdir_p!(Path.join(data_dir(ctx.dir, without_ring), "events-r0-s0"))
     refute :erpc.call(without_ring, ServingGate, :joiner?, [nil, ctx.nodes])
   end
@@ -252,7 +263,8 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
     refute led?(ctx.name, ctx.nodes)
   end
 
-  # Two members of four are no quorum, and only one of them holds an election: the vote is called on that one.
+  # Two members of four are no quorum, and only one of them holds an election: the vote is called on that one. Its
+  # node sorts first of the two, so a choice made by name alone would take the other.
   test "the election is called on the member whose log goes furthest", ctx do
     fourth = RaPeers.start(nil)
 
@@ -261,7 +273,7 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
       File.rm_rf!(fourth.data_dir)
     end)
 
-    [former, behind, ahead, _last] = nodes = Enum.sort([fourth.node | ctx.nodes])
+    [former, ahead, behind, _last] = nodes = Enum.sort([fourth.node | ctx.nodes])
     for node <- nodes, do: configure(node, nodes, ctx.dir)
 
     lone_member(ctx.name, nodes, ahead, false)

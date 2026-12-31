@@ -272,8 +272,8 @@ defmodule Malachi.Cluster.RaClusterTest do
       name = fresh_name()
 
       for {answer, expected} <- [
-            {{:differs, %{zz@nowhere: [:zz@nowhere]}}, "[:zz@nowhere]"},
-            {{:unknown, [:zz@nowhere]}, "zz@nowhere"}
+            {{:differs, %{zz@nowhere: [:zz@nowhere]}}, ["[:zz@nowhere]", "with #{inspect([node()])}"]},
+            {{:unknown, [:zz@nowhere]}, ["zz@nowhere"]}
           ] do
         log =
           capture_log(fn ->
@@ -281,7 +281,7 @@ defmodule Malachi.Cluster.RaClusterTest do
                      {:awaiting, :silent}
           end)
 
-        assert log =~ expected
+        for text <- expected, do: assert(log =~ text)
       end
 
       refute registered?(name)

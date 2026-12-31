@@ -103,8 +103,9 @@ defmodule Malachi.Cluster.GroupRecoveryWorkerTest do
 
     test "a state that lasts, once, from the second pass that sees it" do
       for {answer, text} <- [
-            {{:refuse, :held, [:b@h], [:c@h]}, "holds data on [:b@h]"},
-            {{:refuse, {:segments, [:c@h]}, [:b@h], [:c@h]}, "[:c@h] hold segment directories"},
+            {{:refuse, :held, [:b@h], [:c@h]}, "holds data on [:b@h]; it needs the members of [:c@h] back"},
+            {{:refuse, {:segments, [:d@h]}, [:b@h], [:c@h]},
+             "(members on [:b@h], none on [:c@h]), but [:d@h] hold segment directories"},
             {{:wait, {:silent, [:c@h]}}, "do not answer: [:c@h]"},
             {{:wait, {:not_voter, [:b@h]}}, "the members on [:b@h] do not vote yet"},
             {{:wait, {:unread, %{b@h: {:member, :enoent}}}}, ":enoent"},

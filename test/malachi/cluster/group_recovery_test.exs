@@ -279,7 +279,11 @@ defmodule Malachi.Cluster.GroupRecoveryTest do
       new_id = {new, node()}
       :ok = :ra.start_server(:default, new, new_id, {:module, RingMachine, %{}}, [new_id])
       on_exit(fn -> :ra.force_delete_server(:default, new_id) end)
+
+      # `ra` records the leader it knows, none, while the member recovers: only after that does this record stay.
+      PollingHelper.wait_until!(fn -> :ra.key_metrics(new_id).state == :follower end)
       :ra_leaderboard.record(new, new_id, [new_id])
+      assert :ra_leaderboard.lookup_leader(new) == new_id
       refute GroupRecovery.settled?(new)
     end
 
