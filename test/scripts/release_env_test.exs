@@ -1,7 +1,8 @@
 defmodule ReleaseEnvTest do
   # rel/env.sh.eex (#385), the release's hook before the VM starts: a clustered node refused before it listens on a
   # cookie anyone can read or on plaintext distribution it did not opt into, a single node given a cookie of its own
-  # on every start (the image ships none), and distribution bound to MALACHI_DIST_INTERFACE. The template is rendered
+  # on every start (the image ships none), the cookie handed to the VM in a private file and never in the
+  # environment, and distribution bound to MALACHI_DIST_INTERFACE. The template is rendered
   # as `mix release` renders it, then sourced by sh with the environment each case sets, as bin/malachi sources it.
   # Linux only: the hook reads file owners and modes with GNU/BusyBox stat, and Malachi runs on Linux only.
   use ExUnit.Case, async: true
@@ -18,22 +19,31 @@ defmodule ReleaseEnvTest do
   # Every variable the hook reads, unset unless a case sets it, so the shell running the suite changes nothing.
   @vars ~w(MALACHI_DIST_TLS MALACHI_DIST_TLS_OPTFILE MALACHI_DIST_INTERFACE MALACHI_CLUSTER_STRATEGY MALACHI_LOG_NODES
            RELEASE_COOKIE MALACHI_COOKIE_DIR ELIXIR_ERL_OPTIONS ERL_EPMD_ADDRESS RELEASE_ROOT RELEASE_COMMAND TMPDIR
-           RELEASE_NODE RELEASE_NAME MALACHI_DIST_BUF_BUSY_LIMIT_KB)
+           RELEASE_NODE RELEASE_NAME MALACHI_DIST_BUF_BUSY_LIMIT_KB HOME IEX_HOME)
 
   setup %{tmp_dir: dir} do
     envsh = Path.join(dir, "env.sh")
     File.write!(envsh, EEx.eval_file(@template, []))
-    %{envsh: envsh, cookies: Path.join(dir, "cookies"), root: dir}
+    user_home = Path.join(dir, "user")
+    File.mkdir_p!(user_home)
+    %{envsh: envsh, cookies: Path.join(dir, "cookies"), root: dir, user_home: user_home}
   end
 
-  # Sources the hook as bin/malachi does for `command`, and reads back what it exported: {exported, output, status}.
+  # Sources the hook as bin/malachi does for `command`, and reads back what it left: {exported, output, status}. COOKIE
+  # is the one Erlang would read, from .erlang.cookie under HOME, and VAR whether RELEASE_COOKIE is still set.
   defp source(ctx, command, env) do
-    env = Map.merge(%{"MALACHI_COOKIE_DIR" => ctx.cookies, "RELEASE_ROOT" => ctx.root}, Map.new(env))
-    env = for var <- @vars, do: {var, Map.get(env, var) || Map.get(env, String.to_atom(var))}
+    given = Map.new(env, fn {var, value} -> {to_string(var), value} end)
+
+    env =
+      Map.merge(%{"MALACHI_COOKIE_DIR" => ctx.cookies, "RELEASE_ROOT" => ctx.root, "HOME" => ctx.user_home}, given)
+
+    env = for var <- @vars, do: {var, env[var]}
     env = [{"RELEASE_COMMAND", command} | Enum.reject(env, &(elem(&1, 0) == "RELEASE_COMMAND"))]
 
     script =
-      ~S|. "$0"; printf 'COOKIE=%s\nOPTS=%s\nEPMD=%s\nARG1=%s\n' "$RELEASE_COOKIE" "$ELIXIR_ERL_OPTIONS" "$ERL_EPMD_ADDRESS" "$1"|
+      ~S|set -e; . "$0"; if [ -e "$HOME/.erlang.cookie" ]; then kept="$(cat "$HOME/.erlang.cookie")"; fi; | <>
+        ~S|printf 'COOKIE=%s\nVAR=%s\nHOME=%s\nIEX=%s\nOPTS=%s\nEPMD=%s\nARG1=%s\n' "${kept:-}" "${RELEASE_COOKIE+set}" | <>
+        ~S|"$HOME" "${IEX_HOME:-}" "$ELIXIR_ERL_OPTIONS" "$ERL_EPMD_ADDRESS" "$1"|
 
     {out, status} = System.cmd("sh", ["-c", script, ctx.envsh, command], env: env, stderr_to_stdout: true)
 
@@ -66,7 +76,7 @@ defmodule ReleaseEnvTest do
       assert File.read!(Path.join(ctx.cookies, "COOKIE-malachi")) == cookie
       assert mode(ctx.cookies) == 0o700
       assert mode(Path.join(ctx.cookies, "COOKIE-malachi")) == 0o600
-      assert File.ls!(ctx.cookies) == ["COOKIE-malachi"]
+      assert Enum.sort(File.ls!(ctx.cookies)) == ["COOKIE-malachi", "home-malachi"]
     end
 
     test "a second start keeps the cookie, so it cannot lock rpc out of the node already running", ctx do
@@ -79,14 +89,18 @@ defmodule ReleaseEnvTest do
       {%{"COOKIE" => one}, _out, 0} = source(ctx, "start", RELEASE_NODE: "malachi@a")
       {%{"COOKIE" => two}, _out, 0} = source(ctx, "start", RELEASE_NODE: "malachi@b")
       refute one == two
-      assert Enum.sort(File.ls!(ctx.cookies)) == ["COOKIE-malachi@a", "COOKIE-malachi@b"]
+
+      assert Enum.sort(File.ls!(ctx.cookies)) ==
+               ["COOKIE-malachi@a", "COOKIE-malachi@b", "home-malachi@a", "home-malachi@b"]
+
       assert {%{"COOKIE" => ^one}, _out, 0} = source(ctx, "rpc", RELEASE_NODE: "malachi@a")
       assert {%{"COOKIE" => ^two}, _out, 0} = source(ctx, "rpc", RELEASE_NODE: "malachi@b")
     end
 
     test "a node name with a path in it cannot leave the cookie directory", ctx do
       {_exported, _out, 0} = source(ctx, "start", RELEASE_NODE: "../../evil")
-      assert File.ls!(ctx.cookies) == ["COOKIE-.._.._evil"]
+      assert Enum.sort(File.ls!(ctx.cookies)) == ["COOKIE-.._.._evil", "home-.._.._evil"]
+      refute File.exists?(Path.join(ctx.root, "evil"))
     end
 
     test "a cookie file that holds no cookie this hook wrote is replaced on start", ctx do
@@ -130,7 +144,11 @@ defmodule ReleaseEnvTest do
     test "stop reaches a node a release with a baked cookie started, through releases/COOKIE", ctx do
       File.mkdir_p!(Path.join(ctx.root, "releases"))
       File.write!(Path.join([ctx.root, "releases", "COOKIE"]), "BAKED")
-      assert {%{"COOKIE" => "BAKED"}, _out, 0} = source(ctx, "stop", [])
+
+      # twice: the first command leaves nothing that makes the second look for a node of this hook's
+      for command <- ~w(rpc stop) do
+        assert {%{"COOKIE" => "BAKED"}, _out, 0} = source(ctx, command, [])
+      end
     end
 
     test "rpc, remote and stop reach the running node with the cookie start wrote", ctx do
@@ -176,19 +194,121 @@ defmodule ReleaseEnvTest do
       assert File.ls!(target) == []
     end
 
-    test "eval with no running node gets a random cookie and writes nothing", ctx do
-      {%{"COOKIE" => cookie}, _out, 0} = source(ctx, "eval", [])
-      assert cookie =~ ~r/\A[0-9a-f]{64}\z/
-      refute File.exists?(ctx.cookies)
+    test "eval and version with no running node need no cookie and write nothing", ctx do
+      for command <- ~w(eval version) do
+        assert {%{"COOKIE" => "", "HOME" => home, "VAR" => ""}, _out, 0} = source(ctx, command, [])
+        assert home == ctx.user_home
+        refute File.exists?(ctx.cookies)
+      end
     end
 
-    test "a RELEASE_COOKIE given is kept, and no directory is made", ctx do
+    test "a RELEASE_COOKIE given is the one handed over, and is not kept as the node's own", ctx do
       assert {%{"COOKIE" => @cookie}, _out, 0} = source(ctx, "start", RELEASE_COOKIE: @cookie)
-      refute File.exists?(ctx.cookies)
+      assert File.ls!(ctx.cookies) == ["home-malachi"]
     end
 
     test "the command stays in $1 for bin/malachi after the hook", ctx do
       assert {%{"ARG1" => "start"}, _out, 0} = source(ctx, "start", MALACHI_DIST_INTERFACE: "10.0.0.5")
+    end
+  end
+
+  describe "the cookie handed to the VM" do
+    @reaching ~w(start start_iex daemon daemon_iex rpc remote stop restart pid)
+
+    test "is in a private file under HOME, and in no variable, for every command that starts or reaches a node", ctx do
+      for command <- @reaching do
+        {exported, out, 0} = source(ctx, command, RELEASE_COOKIE: @cookie)
+        assert %{"COOKIE" => @cookie, "VAR" => "", "HOME" => home} = exported
+        assert home == Path.join(ctx.cookies, "home-malachi")
+        assert mode(home) == 0o700
+        assert mode(Path.join(home, ".erlang.cookie")) == 0o600
+        # nothing half written is left behind
+        assert File.ls!(home) == [".erlang.cookie"]
+        # the only time it is printed is this test reading it back
+        assert length(String.split(out, @cookie)) == 2
+      end
+    end
+
+    test "is the one Erlang reads: a VM started with that HOME runs on it", ctx do
+      {%{"HOME" => home}, _out, 0} = source(ctx, "start", RELEASE_COOKIE: @cookie)
+      name = "hook_#{System.unique_integer([:positive])}"
+      print = "io:format(\"~s\", [erlang:get_cookie()]), halt()."
+
+      assert {@cookie, 0} =
+               System.cmd("erl", ["-noshell", "-sname", name, "-eval", print],
+                 env: [{"HOME", home}, {"ERL_FLAGS", nil}]
+               )
+    end
+
+    test "a new cookie replaces the one an earlier start left", ctx do
+      {_exported, _out, 0} = source(ctx, "start", RELEASE_COOKIE: @cookie)
+      other = String.duplicate("d", 32)
+      assert {%{"COOKIE" => ^other}, _out, 0} = source(ctx, "start", RELEASE_COOKIE: other)
+    end
+
+    test "IEx still looks for .iex.exs where the user's own HOME is, unless IEX_HOME says otherwise", ctx do
+      {%{"IEX" => iex}, _out, 0} = source(ctx, "remote", RELEASE_COOKIE: @cookie)
+      assert iex == ctx.user_home
+      assert {%{"IEX" => "/mine"}, _out, 0} = source(ctx, "remote", RELEASE_COOKIE: @cookie, IEX_HOME: "/mine")
+    end
+
+    test "a relative MALACHI_COOKIE_DIR still gives the VM an absolute HOME", ctx do
+      relative = Path.relative_to_cwd(ctx.cookies)
+      assert Path.type(relative) == :relative
+      {%{"HOME" => home}, _out, 0} = source(ctx, "start", RELEASE_COOKIE: @cookie, MALACHI_COOKIE_DIR: relative)
+      assert home == Path.join(ctx.cookies, "home-malachi")
+    end
+
+    test "a directory under a setgid one, as a Kubernetes volume with fsGroup is, is made private all the same", ctx do
+      parent = Path.join(ctx.root, "volume")
+      File.mkdir_p!(parent)
+      File.chmod!(parent, 0o2777)
+      cookies = Path.join(parent, "cookies")
+
+      for _twice <- 1..2 do
+        assert {%{"COOKIE" => @cookie}, _out, 0} =
+                 source(ctx, "start", RELEASE_COOKIE: @cookie, MALACHI_COOKIE_DIR: cookies)
+      end
+    end
+
+    test "a home someone else could enter, or a link, is refused, and nothing is written in it", ctx do
+      home = Path.join(ctx.cookies, "home-malachi")
+      File.mkdir_p!(home)
+      File.chmod!(ctx.cookies, 0o700)
+      File.chmod!(home, 0o755)
+      {_exported, out, 78} = source(ctx, "start", RELEASE_COOKIE: @cookie)
+      assert out =~ "#{home} is not a directory of this user's own with mode 700"
+      refute out =~ @cookie
+      assert File.ls!(home) == []
+
+      File.rmdir!(home)
+      target = Path.join(ctx.root, "elsewhere")
+      File.mkdir_p!(target)
+      File.chmod!(target, 0o700)
+      File.ln_s!(target, home)
+      assert {_exported, _out, 78} = source(ctx, "start", RELEASE_COOKIE: @cookie)
+      assert File.ls!(target) == []
+    end
+
+    test "with nowhere to write it the command refuses and says what to set, and eval still runs", ctx do
+      # under a file, where no user can make a directory, root included
+      blocked = Path.join(ctx.envsh, "cookies")
+      {_exported, out, 78} = source(ctx, "start", RELEASE_COOKIE: @cookie, MALACHI_COOKIE_DIR: blocked)
+      assert out =~ "cannot create the cookie directory #{blocked}: set MALACHI_COOKIE_DIR"
+      refute out =~ @cookie
+
+      for command <- ~w(eval version) do
+        assert {%{"VAR" => ""}, _out, 0} =
+                 source(ctx, command, RELEASE_COOKIE: @cookie, MALACHI_COOKIE_DIR: blocked)
+      end
+    end
+
+    test "a cookie Erlang would refuse to read is refused here, by name", ctx do
+      for bad <- [String.duplicate("a", 20) <> "é", String.duplicate("a", 20) <> "\tb"] do
+        {_exported, out, 78} = source(ctx, "start", RELEASE_COOKIE: bad)
+        assert out =~ "RELEASE_COOKIE has a character other than printable ASCII"
+        refute out =~ bad
+      end
     end
   end
 
@@ -199,7 +319,7 @@ defmodule ReleaseEnvTest do
       conf = verified_conf(ctx)
       {%{"OPTS" => opts, "COOKIE" => @cookie}, _out, 0} = source(ctx, "start", @tls ++ [MALACHI_DIST_TLS_OPTFILE: conf])
       assert opts =~ "-proto_dist inet_tls -ssl_dist_optfile #{conf}"
-      refute File.exists?(ctx.cookies)
+      assert File.ls!(ctx.cookies) == ["home-malachi"]
     end
 
     test "more than one MALACHI_LOG_NODES makes a node clustered, one does not", ctx do

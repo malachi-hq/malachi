@@ -425,7 +425,9 @@ defmodule Malachi.MixProject do
           opentelemetry: :permanent,
           runtime_tools: :permanent
         ],
-        steps: [:assemble, :tar]
+        # The launcher `mix release` writes passes the distribution cookie as an argument of the VM, readable by
+        # every account of the machine. This takes it out (rel/env.sh.eex hands it over in a file).
+        steps: [:assemble, &Malachi.Release.Launcher.without_cookie/1, :tar]
       ]
     ]
   end
