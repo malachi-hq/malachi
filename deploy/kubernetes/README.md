@@ -50,8 +50,21 @@ Segment replicas should span distinct failure domains (zones). Two pieces make t
      --from-literal=app-pass="$(openssl rand -hex 16)"
    ```
 
+   The pods read them from files mounted at `/etc/malachi/secrets`, so none is in the environment of a process.
+
    A clustered node refuses to start on the placeholder cookie of the manifest, or on any cookie shorter than
    20 bytes.
+
+   The pods also need **the certificate they serve with**, in the `malachi-tls` Secret, for the client protocol (4040)
+   and the console (4041) alike. It has to name every host a client dials: the pods in the headless service, the two
+   Services, and the name your operators open the console at. From a certificate of your own:
+
+   ```sh
+   kubectl create secret tls malachi-tls --cert=server.crt --key=server.key
+   ```
+
+   cert-manager can write the same Secret. The pods read it when they start, so a renewed certificate takes a
+   `kubectl rollout restart statefulset/malachi`.
 
    The manifest also runs **inter-node distribution over mutual TLS** (`MALACHI_DIST_TLS`), which a clustered
    node requires. Provide the CA + a CA-signed node cert/key and the `ssl_dist` options file via the
@@ -77,7 +90,8 @@ Segment replicas should span distinct failure domains (zones). Two pieces make t
 
    The same policy keeps the HTTP port (4041) to named clients, because it carries the operator console and an API
    that changes the cluster: the `monitoring` namespace, and pods labelled `malachi-console-client: "true"`. Put
-   the namespace of your own Prometheus there, and that of your ingress controller if it serves the console.
+   the namespace of your own Prometheus there, and that of your ingress controller if it serves the console. Both have
+   to speak HTTPS to it.
 
 4. Apply:
 
@@ -94,16 +108,17 @@ kubectl get pods -l app=malachi
 
 # the cluster's metrics, including the failure-domain gauge
 kubectl port-forward svc/malachi-console 4041:4041
+# ca.crt is the CA of the malachi-tls certificate, which has to name localhost for this; or give curl --connect-to
 # with an account that has a console role: the admin here, a viewer for a scraper
-TOKEN=$(curl -s -H 'Content-Type: application/json' -d '{"username":"admin","password":"<admin-pass>"}' \
-  localhost:4041/token | jq -r .token)
-curl -s -H 'Accept: text/plain' -H "Authorization: Bearer $TOKEN" localhost:4041/metrics | grep malachi_domain_violations
+TOKEN=$(curl -s --cacert ca.crt -H 'Content-Type: application/json' -d '{"username":"admin","password":"<admin-pass>"}' \
+  https://localhost:4041/token | jq -r .token)
+curl -s --cacert ca.crt -H 'Accept: text/plain' -H "Authorization: Bearer $TOKEN" https://localhost:4041/metrics | grep malachi_domain_violations
 
-# the console: http://localhost:4041, on the pod the port-forward picked
+# the console: https://localhost:4041, on the pod the port-forward picked
 
 # drive the log protocol from the reference client against the client Service
 kubectl port-forward svc/malachi 4040:4040
-MALACHI_PORT=4040 node ../../scripts/producer.js orders 100 --create
+MALACHI_PORT=4040 MALACHI_CLIENT_TLS=true MALACHI_CLIENT_TLS_CACERT=ca.crt node ../../scripts/producer.js orders 100 --create
 ```
 
 If nodes are unlabelled (no `topology.kubernetes.io/zone`), the zone is empty, placement falls back to

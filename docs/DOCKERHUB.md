@@ -64,19 +64,24 @@ docker run -d --name malachi \
   --cap-drop ALL \
   -p 4040:4040 -p 4041:4041 \
   -v /etc/malachi/certs:/certs:ro \
+  -v /etc/malachi/secrets:/run/secrets:ro \
   -e MALACHI_TLS_CERTFILE=/certs/server.pem \
   -e MALACHI_TLS_KEYFILE=/certs/server-key.pem \
   -e MALACHI_ADVERTISED_HOST=broker.example.com \
-  -e MALACHI_ADMIN_PASS="$(openssl rand -base64 32)" \
+  -e MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass \
   hectorcardoso/malachi:latest
 ```
+
+Both ports then serve TLS with that certificate: the console is at `https://broker.example.com:4041`, and plain HTTP is
+refused there. The password comes from a file, so `docker inspect` does not show it. The node runs as uid 1000, which has
+to be able to read the three files.
 
 ## Ports
 
 | Port | What |
 |------|------|
 | `4040` | Binary wire protocol: produce, consume, stream |
-| `4041` | Web console (`MALACHI_CONSOLE_ENABLED=false` turns it off), `/health`, `/ready` and Prometheus `/metrics` |
+| `4041` | Web console (`MALACHI_CONSOLE_ENABLED=false` turns it off), `/health`, `/ready` and Prometheus `/metrics`. HTTPS when the node has TLS |
 
 ## Tags
 
@@ -134,8 +139,10 @@ worth knowing before the first run:
 | `MALACHI_TCP_PORT` | `4040` | Wire protocol port |
 | `MALACHI_DASHBOARD_PORT` | `4041` | HTTP port: web console, health and metrics |
 | `MALACHI_ADMIN_PASS` | none | Admin password. Required; weak and default values are refused |
+| `MALACHI_ADMIN_PASS_FILE` | none | A file to read it from instead. Every secret has this form |
 | `MALACHI_REQUIRE_TLS` | `true` in prod | Set `false` only for a local container |
-| `MALACHI_TLS_CERTFILE` / `MALACHI_TLS_KEYFILE` | none | Certificate and key, required when TLS is on |
+| `MALACHI_TLS_CERTFILE` / `MALACHI_TLS_KEYFILE` | none | Certificate and key of both ports, required when TLS is on |
+| `MALACHI_DASHBOARD_TLS` | follows TLS | `false` keeps plain HTTP on 4041, for a proxy that ends TLS in front of it |
 | `MALACHI_LOG_DATA_DIR` | under `/tmp` | Where log segments live |
 | `MALACHI_RA_DATA_DIR` | under `/tmp` | Where the replicated control plane lives |
 | `MALACHI_TRACING_ENABLED` | `false` | Turn OpenTelemetry sampling on |
@@ -228,6 +235,8 @@ stacks.
 livenessProbe:  { httpGet: { path: /health, port: 4041 } }
 readinessProbe: { httpGet: { path: /ready,  port: 4041 } }
 ```
+
+With TLS on, add `scheme: HTTPS` to each `httpGet`.
 
 Note that `/metrics` is authenticated and is not a health probe.
 

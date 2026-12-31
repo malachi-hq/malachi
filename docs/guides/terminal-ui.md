@@ -15,7 +15,8 @@ Each shows first what the node says it would do, and [Operating topics](operatin
 docker exec -it malachi malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041
 ```
 
-`--login-url` is the address at which *your browser* reaches the same node; the other one is how the container does.
+`--login-url` is the address at which *your browser* reaches the same node; the other one is how the container does. When
+the node has TLS both are `https`: see [Over HTTPS](#over-https).
 
 **From a release.** Each [release](https://github.com/malachi-hq/malachi/releases) has an archive for each architecture
 and the digests of both:
@@ -70,7 +71,23 @@ the program refuses unless `--allow-plaintext` is given. Put the console behind 
 ssh -L 4041:127.0.0.1:4041 malachi-1.example.com     # then: malachi-tui http://localhost:4041
 ```
 
-Over `https` it uses the certificates the host trusts, and says so when it finds none. It ignores `HTTP_PROXY` and its relatives.
+### Over HTTPS
+
+It trusts the certificates the host trusts, and says so when it finds none. `--ca-file` adds the certificates of a PEM
+file to them, for a node whose certificate comes from a CA of your own:
+
+```bash
+malachi-tui https://malachi-1.example.com:4041 --ca-file ca.crt
+```
+
+Nothing turns the check off. The address has to be a name the certificate carries, inside a container too: with
+`--add-host malachi-1.example.com:127.0.0.1` on `docker run`, the program in the container reaches the node by that name.
+
+```bash
+docker exec -it malachi malachi-tui https://malachi-1.example.com:4041 --ca-file /certs/ca.crt
+```
+
+It ignores `HTTP_PROXY` and its relatives.
 
 ## Keys
 
@@ -148,6 +165,8 @@ An option holds for that run. What you choose in Settings (`0`), which has all o
 |---|---|
 | The code is refused | It is older than 120 seconds or was used, the browser session that approved it has ended, or the browser and the program reached different nodes |
 | `plain HTTP reaches another machine in the clear` | See [Signing in](#signing-in) |
+| `The certificate of the node is not trusted.` | It has expired, does not name the address you gave, or comes from a CA the host does not know: give that CA's file to `--ca-file` |
+| The node does not answer at an `http` address | It may serve HTTPS alone, which every node with TLS does by default |
 | `Nothing is served at this address.` and `HTTP 404` | The node runs with `MALACHI_CONSOLE_ENABLED=false`, which turns off the API this reads as well |
 | Colors are wrong or missing | The terminal says less about itself than it can do, often inside `tmux` or `screen`. Try `--color 256` or `--color truecolor` |
 | Boxes or question marks instead of shapes | The font lacks them: `--glyphs ascii` |
