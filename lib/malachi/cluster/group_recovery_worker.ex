@@ -92,29 +92,32 @@ defmodule Malachi.Cluster.GroupRecoveryWorker do
   end
 
   defp report_one(state, name, answer) do
-    message = message(name, answer)
+    warning = warning(name, answer)
 
-    if message != nil and state.seen[name] == answer and not MapSet.member?(state.warned, message) do
-      Logger.warning(message)
-      %{state | warned: MapSet.put(state.warned, message)}
+    if warning != nil and state.seen[name] == answer and not MapSet.member?(state.warned, warning) do
+      {key, bindings} = warning
+      Logger.warning(I18n.t(key, bindings))
+      %{state | warned: MapSet.put(state.warned, warning)}
     else
       state
     end
   end
 
-  defp message(name, {:refuse, why, holders, missing}) do
-    key = if why == :held, do: :control_plane_group_held, else: :control_plane_group_segments
-    I18n.t(key, store: inspect(name), nodes: inspect(holders), missing: inspect(missing))
-  end
+  # The message key and its bindings, `nil` for a state that passes by itself.
+  defp warning(name, {:refuse, :held, holders, missing}),
+    do: {:control_plane_group_held, store: inspect(name), nodes: inspect(holders), missing: inspect(missing)}
 
-  defp message(name, {:wait, {:unread, unread}}),
-    do: I18n.t(:control_plane_group_unread, store: inspect(name), reason: inspect(unread))
+  defp warning(name, {:refuse, :segments, holders, missing}),
+    do: {:control_plane_group_segments, store: inspect(name), nodes: inspect(holders), missing: inspect(missing)}
 
-  defp message(name, {:wait, {:group_differs, groups}}),
-    do: I18n.t(:control_plane_group_differs, store: inspect(name), nodes: inspect(groups))
+  defp warning(name, {:wait, {:unread, unread}}),
+    do: {:control_plane_group_unread, store: inspect(name), reason: inspect(unread)}
 
-  defp message(name, {:error, reason}),
-    do: I18n.t(:control_plane_group_not_completed, store: inspect(name), reason: inspect(reason))
+  defp warning(name, {:wait, {:group_differs, groups}}),
+    do: {:control_plane_group_differs, store: inspect(name), nodes: inspect(groups)}
 
-  defp message(_name, _passing), do: nil
+  defp warning(name, {:error, reason}),
+    do: {:control_plane_group_not_completed, store: inspect(name), reason: inspect(reason)}
+
+  defp warning(_name, _passing), do: nil
 end
