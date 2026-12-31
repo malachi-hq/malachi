@@ -1,9 +1,10 @@
 defmodule ReleaseWorkflowTest do
   # main only takes reviewed pull requests. The release workflow is the one writer to main outside a pull
-  # request, through the malachi-release App, and these are the properties that keep that exception narrow: the App's key is reachable only from main (environment plus push
-  # trigger), only the release job mints a token, the token holds contents alone, and the bump cannot release
-  # itself in a loop. A later edit that loses one of them fails here. Text checks, as workflow_hardening_test
-  # does, because the repository has no YAML parser among its test dependencies.
+  # request, through the malachi-release App, and these are the properties that keep that exception narrow: the
+  # App's key is reachable only from main (environment plus push trigger), only the release job mints a token, the
+  # token holds contents alone, and the bump cannot release itself in a loop. A later edit that loses one of them
+  # fails here. Text checks, as workflow_hardening_test does, because the repository has no YAML parser among its
+  # test dependencies.
   use ExUnit.Case, async: true
 
   alias Malachi.Test.WorkflowText
