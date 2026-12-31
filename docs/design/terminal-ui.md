@@ -40,7 +40,7 @@ The word never moves, and the shape changes on the second the screen already dra
 
 ```text
  1-0 section  p pause  r refresh  : command  ? help  q quit
- Down, writes: this node cannot reach a quorum of the control plane.
+ Down, writes: this node cannot reach a quorum of part of the control plane.
 ```
 
 Everything has a key. A click does what a key does: on a section, a view, a row (once to select it, once more to open

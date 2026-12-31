@@ -24,4 +24,4 @@ source: crates/malachi-tui/src/tests.rs
 └──────────────────────────────────────────────────────────────────────────────┘
 
  1-0 section  enter open  tab panel  p pause  : command  ? help  q quit
- Down, writes: this node cannot reach a quorum of the control plane.
+ Down, writes: this node cannot reach a quorum of part of the control plane.

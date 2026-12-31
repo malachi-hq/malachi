@@ -2,6 +2,7 @@ defmodule Malachi.Console.StreamHubTest do
   use ExUnit.Case, async: true
 
   import Malachi.Test.HubHelper, only: [never_answers: 0]
+  import Malachi.Test.PollingHelper, only: [wait_until!: 1]
 
   alias Malachi.Console.Reads
   alias Malachi.Console.Sampler
@@ -256,6 +257,8 @@ defmodule Malachi.Console.StreamHubTest do
       down = down(["broker"], false)
       assert %{event: "error", data: %{"type" => "errors.http.unavailable", "serving" => ^down}} = next_event()
 
+      # a check still on its way would leave the next tick without one
+      wait_until!(fn -> :sys.get_state(hub).checking == nil end)
       set(checks, ["control_plane"])
       tick(hub)
       down = down(["broker", "control_plane"], false)
@@ -424,17 +427,6 @@ defmodule Malachi.Console.StreamHubTest do
       assert {:ok, _overview} = StreamHub.read_overview()
       Process.sleep(Sampler.interval_ms() + 5)
       suspended.(fn -> assert {:stale, %{"topics" => _}} = StreamHub.read_overview() end)
-    end
-
-    test "is an error, and not a node without topics, when the broker is not there" do
-      broker = Process.whereis(Malachi.LogBroker)
-      Process.unregister(Malachi.LogBroker)
-
-      try do
-        assert {:error, :metadata_unavailable} = StreamHub.read_overview()
-      after
-        Process.register(broker, Malachi.LogBroker)
-      end
     end
   end
 

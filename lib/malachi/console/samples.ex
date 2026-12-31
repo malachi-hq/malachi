@@ -351,17 +351,18 @@ defmodule Malachi.Console.Samples do
   end
 
   # Which replicas are on a node that is alive, by this node's membership. With no membership this node is all there is.
+  # An old view is not one: the nodes in it may have died since the membership server stopped answering.
   defp alive do
     case membership() do
-      {:ok, %{value: view}} ->
+      {:ok, %{value: view, stale: false}} ->
         nodes = MapSet.new(Membership.alive_members(view), fn {_name, node} -> node end)
         {:ok, &(local?(&1) or (match?({_name, _node}, &1) and MapSet.member?(nodes, elem(&1, 1))))}
 
       :none ->
         {:ok, &local?/1}
 
-      unavailable ->
-        unavailable
+      _stale_or_unavailable ->
+        {:error, :unavailable}
     end
   end
 

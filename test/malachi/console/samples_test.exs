@@ -8,6 +8,8 @@ defmodule Malachi.Console.SamplesTest do
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Console.Sampler
   alias Malachi.Console.Samples
+  alias Malachi.Console.Serving
+  alias Malachi.Console.StreamHub
   alias Malachi.Console.TopicsView
   alias Malachi.Metadata
   alias Malachi.Test.SamplerHelper
@@ -120,6 +122,37 @@ defmodule Malachi.Console.SamplesTest do
       end
     end
 
+    test "a membership that stopped answering says nothing of who is alive, whatever it said before" do
+      here = {Malachi.LogReplication, node()}
+      other = {Malachi.LogReplication, :"serving1@127.0.0.1"}
+      metadata = with_topic(Metadata.new(), "orders", [here, other])
+      two = Membership.new({Malachi.LogMembership, node()}, peers: [{Malachi.LogMembership, elem(other, 1)}])
+      SamplerHelper.seed!(:membership, two)
+
+      # the view is old by the time the metadata is read, and cannot be read again
+      Application.put_env(:malachi, :console_sample_ms, 1_000)
+      Process.sleep(1_100)
+      :ok = :sys.suspend(Malachi.LogMembership)
+
+      try do
+        SamplerHelper.seed!(:metadata, metadata)
+        # the broker asks the membership too, so it may be late with what it says of itself
+        assert {:ok, %{value: failing}} = Samples.serving()
+        assert "active_segments" in failing
+        assert {:ok, %{value: ^two, stale: true}} = Samples.membership()
+      after
+        :sys.resume(Malachi.LogMembership)
+      end
+    end
+
+    test "the live stream is told the checks that fail, and that all do when they could not be made in time" do
+      Sampler.clear()
+      assert StreamHub.read_serving() == []
+      Sampler.clear()
+      assert {:error, _reason} = Sampler.fetch(:serving, fn -> {:error, :late} end)
+      assert StreamHub.read_serving() == Serving.unread()
+    end
+
     test "a broker that does not answer fails what only it can tell, and is found well again" do
       :ok = :sys.suspend(Malachi.LogBroker)
 
@@ -130,6 +163,18 @@ defmodule Malachi.Console.SamplesTest do
       end
 
       assert failing() == []
+    end
+  end
+
+  test "the overview is an error, and not a node without topics, when the broker is not there" do
+    Sampler.clear()
+    broker = Process.whereis(Malachi.LogBroker)
+    Process.unregister(Malachi.LogBroker)
+
+    try do
+      assert {:error, :metadata_unavailable} = StreamHub.read_overview()
+    after
+      Process.register(broker, Malachi.LogBroker)
     end
   end
 

@@ -306,7 +306,7 @@
   "lease.renewal": "Renewal due",
   "live.check.active_segments": "a segment this node leads cannot take a write.",
   "live.check.broker": "the broker of this node does not answer.",
-  "live.check.control_plane": "this node cannot reach a quorum of the control plane.",
+  "live.check.control_plane": "this node cannot reach a quorum of part of the control plane.",
   "live.check.metadata_read": "this node has not read all its metadata yet.",
   "live.check.replica_floor": "too few nodes are alive to open a segment.",
   "live.connecting": "Connecting",

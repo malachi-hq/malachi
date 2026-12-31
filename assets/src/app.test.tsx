@@ -157,7 +157,7 @@ describe("the shell", () => {
   });
 
   test.each([
-    [["control_plane"], "Down, writes: this node cannot reach a quorum of the control plane."],
+    [["control_plane"], "Down, writes: this node cannot reach a quorum of part of the control plane."],
     [["replica_floor"], "Down, writes: too few nodes are alive to open a segment."],
     [["active_segments"], "Down, writes: a segment this node leads cannot take a write."],
     [["broker", "control_plane"], "Down, reads and writes: the broker of this node does not answer."],

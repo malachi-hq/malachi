@@ -306,7 +306,7 @@
   "lease.renewal": "Renovação até",
   "live.check.active_segments": "um segmento que este nó lidera não aceita escrita.",
   "live.check.broker": "o broker deste nó não responde.",
-  "live.check.control_plane": "este nó não alcança um quórum do control plane.",
+  "live.check.control_plane": "este nó não alcança um quórum de parte do control plane.",
   "live.check.metadata_read": "este nó ainda não leu todos os metadados.",
   "live.check.replica_floor": "há poucos nós vivos para abrir um segmento.",
   "live.connecting": "Conectando",
