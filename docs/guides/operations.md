@@ -1140,6 +1140,53 @@ same data, and refuses to start (exit status 78, one `REFUSING TO START` line) i
 deployment: each shard keeps its metadata in memory, nothing written survives a restart, and it runs no
 orphan sweep. The node logs a warning saying so at boot.
 
+### The first formation of a cluster
+
+Start every node of a new cluster with the same `MALACHI_LOG_NODES`, in any order or all together. **One node
+forms every control-plane store**: the one whose name sorts first in the list. It creates a member on each
+node and asks for an election; the others wait for it (`this node waits for ..., the first node of the
+configured list, to form the control-plane store ...`). It forms a store only when every configured node
+answered, none already runs the store, and all of them were given the same list, whatever its order. So:
+
+- **a node that does not answer holds the formation.** Nobody else takes over from the first node either: a
+  node that cannot see it cannot tell whether it already formed something. Start the missing node;
+- **a different list on one node holds it too**, and the first node logs which node lists what. Correct
+  `MALACHI_LOG_NODES` there and restart that node. The same line names a node that could not be asked, such
+  as one on a release that does not answer this question: a new cluster is formed on one release;
+- **if the first node goes down when only some stores are formed**, the others wait for it, and a node that was
+  already past the first stores stops after `MALACHI_LOG_RING_BOOT_TIMEOUT_MS` (60 seconds by default) and
+  has to be started again, which a supervisor does until the first node is back.
+
+A formation can be cut short by a node going down in the middle, which leaves a store with members and no
+leader. While the stores form, the first node looks at each of them every five seconds and **completes** such a
+group: it creates the members that lack and asks for the election (`the first formation of the control-plane
+store ... had stopped halfway, with nothing written to it: it was completed`). It does that only with proof that
+the store never held anything: every configured node answered, the log of every member was read whole and holds
+no command, and no node holds segment directories. It never deletes a member. Once every store has a leader this
+stops for good, until the node's next start. When it cannot act it says why, once:
+
+| log line | what it means | what to do |
+|---|---|---|
+| `... has no quorum and holds data on ...` | a member holds commands, and the members that would give it a quorum are gone | Bring back the nodes named with their `MALACHI_RA_DATA_DIR`. If those directories are lost for good, what the member holds cannot be served again by this cluster: form a new one under another `MALACHI_LOG_CLUSTER`, `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR`, and keep the old directories |
+| `... never elected a leader ..., but some node holds segment directories` | the store is empty, yet the cluster worked before: something else was lost | Look for the `ra` directory or the node name that changed. If the segments are not wanted, empty `MALACHI_LOG_DATA_DIR` on the nodes that hold them and restart |
+| `... could not be read` | a member or a data directory did not answer or failed to be read | The reason names the node. `:enoent` on a member that is registered means its directory is gone: on a cluster that never served, stop that node, empty its `MALACHI_RA_DATA_DIR` and start it again |
+| `... its members count other nodes than the configured ones` | the store was formed over another list | Give every node the list the store was formed with |
+
+A node whose member of a store never heard from a leader does not serve yet (`this node's member of the
+control-plane store ... never received anything from a leader`), and the broker waits for the metadata's leader
+for up to `MALACHI_LOG_RING_BOOT_TIMEOUT_MS`, then stops naming the store and the reason. On Kubernetes, a
+liveness probe that gives up sooner restarts the pod before that line is logged; read the previous container's
+log (`kubectl logs --previous`), where the waiting lines are.
+
+Two limits:
+
+- if every node that held a store's data lost its disk, and the only member left never received any of it, the
+  group is completed empty: no node that was asked holds anything to protect. Segments on any node prevent it.
+  `MALACHI_ADOPT_ORPHANED_LOG_DIR=true` does not lift that: with a store that never elected a leader, empty the
+  directory rather than adopt it;
+- the vnodes of a sharded control plane are not covered. One whose formation, at first boot or in a split, was
+  cut short can stay without a leader, and the lease holder logs that it is registered and not formed.
+
 ### Growing a single node into a cluster
 
 A single node grows into a cluster in place: no migration, no new cluster name, no client moving the
@@ -1172,7 +1219,7 @@ release cannot be asked and is not admitted; the refusal is logged once per stor
 new node that finds the single node's stores under the same names never forms its own over them, and a
 new node that does not hear from some configured node does not form anything either: silence never
 forms, since the node that did not answer may be the one holding the control plane. The cost is that
-the first formation of a brand new cluster needs every configured node up.
+[the first formation of a brand new cluster](#the-first-formation-of-a-cluster) needs every configured node up.
 
 A restart in the middle is safe, on any node: the single node resumes as it always does, a new node not
 yet added waits again, and one added as a non-voter is reused rather than added a second time. A
