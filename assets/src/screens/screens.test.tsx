@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -283,6 +283,24 @@ describe("Topics", () => {
     }
     expect(policiesRead).toBe(1);
     server.events.removeAllListeners();
+  });
+
+  test("what is typed for a topic stays when a refresh takes its row away", async () => {
+    open("/topics");
+    const row = within(within(await table("Topics")).getByRole("row", { name: /orders/ }));
+    await userEvent.click(row.getByRole("button", { name: "Send a record to orders" }));
+    const dialog = await screen.findByRole("dialog", { name: "Send a record to orders" });
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "Value" }), "typed");
+
+    server.use(
+      answers("/api/v1/topics", {
+        ...example("/api/v1/topics"),
+        topics: topics.filter(({ name }) => name !== "orders"),
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh", hidden: true }));
+    await waitFor(() => expect(screen.queryByRole("row", { name: /orders/, hidden: true })).not.toBeInTheDocument());
+    expect(within(dialog).getByRole("textbox", { name: "Value" })).toHaveValue("typed");
   });
 
   test("a row's actions stay in place for who may not use them, saying what is missing", async () => {

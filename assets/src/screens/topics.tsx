@@ -1,4 +1,5 @@
 import { LayersIcon } from "lucide-react";
+import { type ComponentProps, useCallback } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { Answer } from "../components/malachi/answer";
 import { type Column, DataTable, ListPanel } from "../components/malachi/data-table";
@@ -26,7 +27,7 @@ import {
   useColumns,
 } from "./columns";
 import { DefinePolicy, DeletePolicy } from "./policy-forms";
-import { TopicActions } from "./topic-actions";
+import { TopicActions, useTopicDialog } from "./topic-actions";
 
 const everyMs = 10_000;
 
@@ -51,8 +52,9 @@ export function TopicsScreen() {
 function TopicList({ query, open }: { query: ListingQuery<TopicListing>; open: string | undefined }) {
   const { t } = useI18n();
   const { search } = useLocation();
-  const columns = useColumns(topicColumnsWithActions);
   const { data } = query;
+  const [dialog, act] = useTopicDialog(data?.rows ?? []);
+  const columns = useColumns(useCallback((i18n: Translator) => topicColumnsWithActions(i18n, act), [act]));
   // What the pages not read yet hold is not in these sums, and the figure says so.
   const sum = (part: (topic: TopicListing) => number | bigint) =>
     data ? data.rows.reduce((total, topic) => total + BigInt(part(topic)), 0n) : null;
@@ -87,18 +89,22 @@ function TopicList({ query, open }: { query: ListingQuery<TopicListing>; open: s
         isSelected={({ name }) => name === open}
         empty={<EmptyState icon={LayersIcon} title={t("topics.empty")} description={t("topics.empty_hint")} />}
       />
+      {dialog}
     </>
   );
 }
 
-const topicColumnsWithActions = (i18n: Translator): Column<TopicListing>[] => [
+const topicColumnsWithActions = (
+  i18n: Translator,
+  onAct: ComponentProps<typeof TopicActions>["onAct"],
+): Column<TopicListing>[] => [
   ...topicColumns(i18n),
   {
     id: "actions",
     header: i18n.t("common.actions"),
     value: () => null,
     buttons: true,
-    cell: ({ name, policy }) => <TopicActions inRow topic={name} policy={policy} />,
+    cell: (topic) => <TopicActions inRow topic={topic} onAct={onAct} />,
   },
 ];
 
@@ -142,12 +148,19 @@ function TopicSheet({ name, query }: { name: string; query: ListingQuery<TopicLi
     navigate({ pathname: to("topics"), search: kept.toString() });
   };
   const found = (rows: TopicListing[]) => rows.find((topic) => topic.name === name);
+  const listed = query.data?.rows ?? [];
+  const [dialog, act] = useTopicDialog(listed);
   return (
     <DetailSheet
       title={name}
       description={t("topic.label")}
       onClose={close}
-      footer={<TopicActions topic={name} policy={found(query.data?.rows ?? [])?.policy ?? null} />}
+      footer={
+        <>
+          <TopicActions topic={found(listed) ?? { name, policy: null }} onAct={act} />
+          {dialog}
+        </>
+      }
     >
       <Answer query={query} what={name} coverage={({ coverage }) => coverage}>
         {({ rows, hasMore }) => {

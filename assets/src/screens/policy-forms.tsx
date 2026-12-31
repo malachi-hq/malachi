@@ -1,5 +1,5 @@
-import type { LucideIcon } from "lucide-react";
 import { useId, useState } from "react";
+import { MutationDialog } from "../components/malachi/mutation/mutation-dialog";
 import { MutationButton } from "../components/malachi/mutation-button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -225,17 +225,24 @@ export function DeletePolicy({ policy }: { policy: string }) {
 }
 
 /** Binds a topic to a policy, or back to the global values. */
-export function BindPolicy({ topic, current, icon }: { topic: string; current: string | null; icon?: LucideIcon }) {
+export function BindPolicyDialog({
+  topic,
+  current,
+  onClose,
+}: {
+  topic: string;
+  current: string | null;
+  onClose: () => void;
+}) {
   const { t } = useI18n();
-  const [choice, setChoice] = useState<string>("");
+  const [choice, setChoice] = useState(current ?? "");
   const policy = choice === "" ? null : choice;
   const what = t("policy.bind_what", { topic });
   return (
-    <MutationButton
-      needs="editor"
-      {...(icon ? { icon } : {})}
+    <MutationDialog
+      open
+      onOpenChange={onClose}
       title={what}
-      onOpen={() => setChoice(current ?? "")}
       ready={policy !== current}
       change={{
         path: "/api/v1/topics/{topic}/policy/bind",
@@ -245,9 +252,7 @@ export function BindPolicy({ topic, current, icon }: { topic: string; current: s
         invalidates: policyKeys,
       }}
       form={<PolicyChoice value={choice} onChange={setChoice} />}
-    >
-      {icon ? what : t("policy.bind")}
-    </MutationButton>
+    />
   );
 }
 
