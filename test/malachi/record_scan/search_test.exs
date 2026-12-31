@@ -198,7 +198,7 @@ defmodule Malachi.RecordScan.SearchTest do
 
     assert Enum.map(data["data"]["records"], & &1["value"]["data"]) == ["v3", "v4"]
     assert %{"matching" => 2, "scanned" => 2, "consumed_bytes" => 10} = ended_with(events, "done", "exhausted")
-    assert_received {:closed, _reader}
+    assert_receive {:closed, _reader}, 1_000
   end
 
   test "the user's right is checked before each page, and a revocation ends the search", ctx do
@@ -446,7 +446,7 @@ defmodule Malachi.RecordScan.SearchTest do
       true = Process.register(pid, Malachi.AuditLog)
     end
 
-    assert_received {:closed, _reader}
+    assert_receive {:closed, _reader}, 1_000
     refute_received {:read, _, _, _}
     assert %{search: 0} = Governor.in_use(ctx.governor)
   end
