@@ -357,7 +357,7 @@ mod tests {
     use std::cell::Cell;
 
     use malachi_client::catalog::Locale;
-    use malachi_client::http::{Node, Plaintext};
+    use malachi_client::http::{Authorities, Node, Plaintext};
     use malachi_tui_core::state::Glyphs;
     use malachi_tui_core::theme::{Background, Depth, Scheme};
     use ratatui::Terminal;
@@ -439,7 +439,9 @@ mod tests {
     fn a_node_that_asks_for_no_login_is_entered_at_once() {
         let node = FakeNode::start();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let client = Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test").unwrap();
+        let client =
+            Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test", Authorities::default())
+                .unwrap();
         let session = runtime.block_on(async { client.without_login() });
         let mut desk = Desk::new(true);
         assert!(desk.text().contains("Asking http://10.0.0.1:4041"), "{}", desk.text());

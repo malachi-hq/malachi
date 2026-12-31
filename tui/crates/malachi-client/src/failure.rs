@@ -15,6 +15,9 @@ pub enum Failure {
     /// No answer came: the node is down, or the network is.
     #[error("the node did not answer: {0}")]
     Unreachable(String),
+    /// What answered could not show that it is the node: its certificate is not one this client trusts for the address.
+    #[error("the certificate of the node is not trusted: {0}")]
+    Untrusted(String),
     /// What came is not what the API answers.
     #[error("the answer cannot be read: {0}")]
     Unreadable(String),
@@ -79,6 +82,9 @@ impl Failure {
             Self::Unreachable(why) => {
                 Said { message: SafeText::new(catalog.text("error.unreachable")), detail: Some(SafeText::new(why)) }
             }
+            Self::Untrusted(why) => {
+                Said { message: SafeText::new(catalog.text("tui.untrusted")), detail: Some(SafeText::new(why)) }
+            }
             other => Said {
                 message: SafeText::new(catalog.text("error.unexpected")),
                 detail: Some(SafeText::new(&other.to_string())),
@@ -102,7 +108,7 @@ impl Failure {
         let passing = match self {
             Self::Unreachable(_) => true,
             Self::Refused(problem) => problem.status == 429 || problem.status >= 500,
-            Self::Unreadable(_) | Self::TooLong(_) | Self::Ended => false,
+            Self::Untrusted(_) | Self::Unreadable(_) | Self::TooLong(_) | Self::Ended => false,
         };
         (passing && failures < RETRIES).then(|| self.wait(Duration::from_secs(1 << failures)))
     }
@@ -133,7 +139,9 @@ mod tests {
         assert_eq!(unreachable.retry_after(1), Some(Duration::from_secs(2)));
         assert_eq!(unreachable.retry_after(2), None);
         assert_eq!(refused(503, None).retry_after(0), Some(Duration::from_secs(1)));
-        for lasting in [refused(404, None), Failure::Ended, Failure::TooLong(1), Failure::Unreadable(String::new())] {
+        let unread = Failure::Unreadable(String::new());
+        let untrusted = Failure::Untrusted(String::new());
+        for lasting in [refused(404, None), Failure::Ended, Failure::TooLong(1), unread, untrusted] {
             assert_eq!(lasting.retry_after(0), None, "{lasting}");
         }
     }
@@ -150,6 +158,9 @@ mod tests {
         let unreachable = Failure::Unreachable("connection refused".to_owned()).said(english);
         assert_eq!(&*unreachable.message, english.text("error.unreachable"));
         assert_eq!(unreachable.detail.as_deref(), Some("connection refused"));
+        let untrusted = Failure::Untrusted("UnknownIssuer".to_owned()).said(english);
+        assert!(untrusted.message.contains("--ca-file"), "{untrusted:?}");
+        assert_eq!(untrusted.detail.as_deref(), Some("UnknownIssuer"));
         assert_eq!(&*Failure::TooLong(5).said(english).message, english.text("error.unexpected"));
     }
 

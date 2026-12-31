@@ -16,7 +16,7 @@ use std::time::Duration;
 use fake_node::{FakeNode, Reply, TOKEN};
 use malachi_client::api;
 use malachi_client::failure::{Failure, NotDone};
-use malachi_client::http::{BadAddress, Node, Origin, Plaintext, Session};
+use malachi_client::http::{Authorities, BadAddress, NoAuthority, Node, Origin, Plaintext, Session};
 use malachi_client::live::{self, Live, Status};
 use malachi_client::scan::{self, Row, Scan};
 use malachi_client::wire::{Covered as _, Mutation, Request as _};
@@ -38,7 +38,8 @@ async fn until_node(node: &FakeNode, what: &str, done: impl Fn(&FakeNode) -> boo
 }
 
 fn anonymous(node: &FakeNode) -> Node {
-    Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "malachi-tui/test").unwrap()
+    Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "malachi-tui/test", Authorities::default())
+        .unwrap()
 }
 
 #[test]
@@ -219,7 +220,7 @@ async fn a_change_that_never_left_is_not_unknown() {
     let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = Origin::new(&format!("http://{}", nobody.local_addr().unwrap()), Plaintext::ThisMachine).unwrap();
     drop(nobody);
-    let session = Node::new(origin, "test").unwrap().without_login();
+    let session = Node::new(origin, "test", Authorities::default()).unwrap().without_login();
     let done = session.apply(preview).await;
     assert!(matches!(done, Err(NotDone::Refused(Failure::Unreachable(_)))), "{done:?}");
 }
@@ -355,9 +356,86 @@ async fn what_is_not_an_answer_of_the_api_is_told_apart() {
     // a redirect is not followed: the session would go with it
     assert_eq!(node.seen_at("/api/v1/me").len(), 4);
 
-    let nowhere = Node::new(Origin::new("http://127.0.0.1:1", Plaintext::ThisMachine).unwrap(), "test").unwrap();
+    let nowhere =
+        Node::new(Origin::new("http://127.0.0.1:1", Plaintext::ThisMachine).unwrap(), "test", Authorities::default())
+            .unwrap();
     let Err(Failure::Unreachable(why)) = nowhere.redeem("a", "b").await else { panic!() };
     assert!(why.to_lowercase().contains("refused"), "{why}");
+}
+
+/// A node that serves HTTPS as `localhost`, with a certificate a CA of its own signed: its address, and that CA in PEM.
+fn https_node() -> (String, String) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let authority = params.self_signed(&key).unwrap().pem();
+    let issuer = Issuer::new(params, key);
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).unwrap().signed_by(&key, &issuer).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone()], PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+        .unwrap();
+    let config = Arc::new(config);
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket.unwrap());
+            // a client that does not trust the certificate goes away here
+            if stream.read(&mut [0; 4096]).is_ok_and(|read| read > 0) {
+                let body = json!({ "s": "ok", "token": TOKEN }).to_string();
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n";
+                let _ = write!(stream, "{head}content-length: {}\r\n\r\n{body}", body.len());
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        }
+    });
+    (format!("https://localhost:{port}"), authority)
+}
+
+#[tokio::test]
+async fn a_node_is_known_by_the_authority_given_and_refused_without_it() {
+    let (address, authority) = https_node();
+    let (_, another) = https_node();
+    let redeem = async |address: &str, authorities: Authorities| {
+        let origin = Origin::new(address, Plaintext::ThisMachine).unwrap();
+        Node::new(origin, "test", authorities).unwrap().redeem("a", "b").await
+    };
+    let trusting = |pem: &str| Authorities::from_pem(pem.as_bytes()).unwrap();
+
+    redeem(&address, trusting(&authority)).await.unwrap();
+    // one of several in the file is enough
+    redeem(&address, trusting(&format!("{another}{authority}"))).await.unwrap();
+
+    // a certificate of an authority nobody named, of another one, and for another name
+    let elsewhere = address.replace("localhost", "127.0.0.1");
+    for (address, authorities) in
+        [(&address, Authorities::default()), (&address, trusting(&another)), (&elsewhere, trusting(&authority))]
+    {
+        let refused = redeem(address, authorities).await;
+        assert!(matches!(refused, Err(Failure::Untrusted(_))), "{address}: {refused:?}");
+    }
+}
+
+#[test]
+fn a_file_without_a_certificate_names_no_authority() {
+    let key = "-----BEGIN PRIVATE KEY-----\nMA==\n-----END PRIVATE KEY-----\n";
+    for wrong in ["", "not a certificate", key, "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n"] {
+        assert_eq!(Authorities::from_pem(wrong.as_bytes()).unwrap_err(), NoAuthority, "{wrong}");
+    }
 }
 
 #[tokio::test]

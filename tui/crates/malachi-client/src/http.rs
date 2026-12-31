@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures_util::Stream as Bytes;
 use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{Certificate, Client, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
@@ -72,6 +72,28 @@ pub enum Plaintext {
 #[error("https needs the certificates this machine trusts, and they cannot be read: {0}")]
 pub struct NoCertificates(String);
 
+/// The authorities a node's certificate may come from, besides the ones this machine trusts.
+#[derive(Clone, Debug, Default)]
+pub struct Authorities(Vec<Certificate>);
+
+/// Nothing in what was read is a certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("it holds no certificate in PEM")]
+pub struct NoAuthority;
+
+impl Authorities {
+    /// The certificates of `pem`, which holds one or more.
+    ///
+    /// # Errors
+    /// When it holds none, or one that cannot be read.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, NoAuthority> {
+        match Certificate::from_pem_bundle(pem) {
+            Ok(certificates) if !certificates.is_empty() => Ok(Self(certificates)),
+            _ => Err(NoAuthority),
+        }
+    }
+}
+
 /// Where a node's console answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin(Url);
@@ -122,11 +144,12 @@ pub struct Node {
 }
 
 impl Node {
-    /// A client of the node at `origin`. `agent` is what the node's list of sessions shows it as.
+    /// A client of the node at `origin`, known by a certificate this machine trusts or one of `authorities` signed.
+    /// `agent` is what the node's list of sessions shows it as.
     ///
     /// # Errors
-    /// When the origin is `https` and this machine has no certificates to know the node by.
-    pub fn new(origin: Origin, agent: &str) -> Result<Self, NoCertificates> {
+    /// When the origin is `https` and there are no certificates to know the node by.
+    pub fn new(origin: Origin, agent: &str, authorities: Authorities) -> Result<Self, NoCertificates> {
         let builder = Client::builder()
             .user_agent(agent)
             .connect_timeout(CONNECT_WITHIN)
@@ -135,7 +158,11 @@ impl Node {
             .redirect(reqwest::redirect::Policy::none())
             .referer(false);
         // a machine without certificates still reaches a node that needs none. Trusting nobody asks for none
-        let builder = if origin.0.scheme() == "https" { builder } else { builder.tls_certs_only([]) };
+        let builder = if origin.0.scheme() == "https" {
+            builder.tls_certs_merge(authorities.0)
+        } else {
+            builder.tls_certs_only([])
+        };
         let http = builder.build().map_err(|error| NoCertificates(reason(&error)))?;
         Ok(Self { http, origin })
     }
@@ -306,7 +333,7 @@ impl Session {
         }
         let request = self.authorized(self.node.post(change.address().as_str(), &body));
         let answer = request.send().await.map_err(|error| {
-            let failure = Failure::Unreachable(reason(&error));
+            let failure = unanswered(&error);
             // with no connection nothing left this machine
             if error.is_connect() { NotDone::Refused(failure) } else { NotDone::Unknown(failure) }
         })?;
@@ -428,7 +455,7 @@ impl<E: Event> Events<E> {
                         part = unless_silent(async { Ok(self.bytes.next().await) }) => part?,
                     };
                     let Some(part) = part else { return Ok(None) };
-                    self.parser.feed(&part.map_err(|error| Failure::Unreachable(reason(&error)))?);
+                    self.parser.feed(&part.map_err(|error| unanswered(&error))?);
                     if !self.parser.has_next() {
                         return Ok(Some(Came::Nothing));
                     }
@@ -439,7 +466,7 @@ impl<E: Event> Events<E> {
 }
 
 async fn answered(request: RequestBuilder) -> Result<Response, Failure> {
-    let answer = request.send().await.map_err(|error| Failure::Unreachable(reason(&error)))?;
+    let answer = request.send().await.map_err(|error| unanswered(&error))?;
     if answer.status().is_success() {
         return Ok(answer);
     }
@@ -468,7 +495,7 @@ async fn gathered(mut answer: Response, longest: usize) -> Result<Vec<u8>, Failu
     let mut body = Vec::new();
     let mut next = async || {
         let part = answer.chunk().await;
-        part.map_err(|error| Failure::Unreachable(reason(&error)))
+        part.map_err(|error| unanswered(&error))
     };
     while let Some(part) = unless_silent(next()).await? {
         if body.len() + part.len() > longest {
@@ -481,6 +508,25 @@ async fn gathered(mut answer: Response, longest: usize) -> Result<Vec<u8>, Failu
 
 fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Failure> {
     serde_json::from_slice(body).map_err(|error| Failure::Unreadable(error.to_string()))
+}
+
+// Why nothing came, or why what came was not listened to.
+fn unanswered(error: &reqwest::Error) -> Failure {
+    let why = reason(error);
+    if is_of_the_certificate(error) { Failure::Untrusted(why) } else { Failure::Unreachable(why) }
+}
+
+fn is_of_the_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref() {
+            return matches!(error, rustls::Error::InvalidCertificate(_));
+        }
+        // an I/O error does not count what it carries among its sources, only the sources of that
+        let carried = error.downcast_ref().and_then(std::io::Error::get_ref);
+        cause = carried.map_or_else(|| error.source(), |carried| Some(carried));
+    }
+    false
 }
 
 // The innermost cause says what happened ("connection refused"); the outer ones only where.

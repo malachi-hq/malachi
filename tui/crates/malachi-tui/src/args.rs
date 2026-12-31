@@ -1,6 +1,7 @@
 //! The command line. It takes no user, password, token or code: every program of the machine can read it.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use lexopt::prelude::{Long, Short, Value, ValueExt as _};
 
@@ -22,6 +23,7 @@ Usage: malachi-tui [options] [address]
 Login:
   --no-browser           do not open a browser: show the address, and take the code it gives
   --login-url <address>  the address of the same node for the browser, when it is another one
+  --ca-file <path>       trust the certificates in this PEM file too, as the CA of a node that is your own
   --allow-plaintext      send the session over HTTP to another machine, where the network can read it
 
 Appearance, kept for the next time only when chosen inside:
@@ -52,6 +54,8 @@ pub(crate) struct Args {
     pub address: String,
     pub login_url: Option<String>,
     pub browser: bool,
+    /// The certificates to trust besides this machine's.
+    pub ca_file: Option<PathBuf>,
     pub plaintext: Plaintext,
     pub zone: Zone,
     /// The choices made here, with the name of the option each takes.
@@ -66,6 +70,7 @@ pub(crate) fn read(arguments: impl IntoIterator<Item = OsString>) -> Result<Aske
         address: String::new(),
         login_url: None,
         browser: true,
+        ca_file: None,
         plaintext: Plaintext::ThisMachine,
         zone: Zone::default(),
         choices: Vec::new(),
@@ -76,6 +81,7 @@ pub(crate) fn read(arguments: impl IntoIterator<Item = OsString>) -> Result<Aske
             Short('V') | Long("version") => return Ok(Asked::Version),
             Long("no-browser") => args.browser = false,
             Long("login-url") => args.login_url = Some(parser.value()?.string()?),
+            Long("ca-file") => args.ca_file = Some(parser.value()?.into()),
             Long("allow-plaintext") => args.plaintext = Plaintext::Anywhere,
             Long("timezone") => {
                 let name = parser.value()?.string()?;
@@ -130,6 +136,8 @@ mod tests {
         assert_eq!((args.address.as_str(), args.login_url.as_deref()), ("https://a", Some("https://b")));
         assert_eq!((args.browser, args.plaintext), (false, Plaintext::Anywhere));
         assert_eq!(args.choices, [(Choice::Glyphs, "ascii".to_owned()), (Choice::Mouse, "off".to_owned())]);
+        let ca_file = self::args("--ca-file /etc/ca.pem https://a").ca_file;
+        assert_eq!((ca_file, args.ca_file), (Some(PathBuf::from("/etc/ca.pem")), None));
         for choice in Choice::ALL {
             assert!(HELP.contains(&format!("--{}", choice.name())), "{choice:?} is not in the help");
             for option in choice.options() {
@@ -150,7 +158,7 @@ mod tests {
 
     #[test]
     fn what_is_not_an_option_is_refused_and_a_secret_has_none() {
-        for wrong in ["--token abc", "--password abc", "-u ana", "a b", "--login-url"] {
+        for wrong in ["--token abc", "--password abc", "-u ana", "a b", "--login-url", "--ca-file"] {
             assert!(asked(wrong).is_err(), "{wrong}");
         }
         for wrong in ["local", "Mars/Base"] {

@@ -214,7 +214,7 @@ mod tests {
     use std::time::Duration;
 
     use malachi_client::api::{OpenStreamEvent, SearchRecords};
-    use malachi_client::http::{Node, Origin, Plaintext};
+    use malachi_client::http::{Authorities, Node, Origin, Plaintext};
     use malachi_client::live::Change;
     use malachi_client::scan::Scan;
     use serde_json::json;
@@ -230,7 +230,9 @@ mod tests {
     }
 
     async fn outside(node: &FakeNode, home: &Path) -> (Outside, Arrives) {
-        let client = Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test").unwrap();
+        let client =
+            Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test", Authorities::default())
+                .unwrap();
         let session = client.redeem("a-code-of-a-test", "a-verifier").await.unwrap();
         let home = home.display().to_string();
         Outside::new(session, File::find(|name| (name == "XDG_CONFIG_HOME").then(|| home.clone())))

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use malachi_client::api::Me;
-use malachi_client::http::{Node, Origin, Plaintext, Session};
+use malachi_client::http::{Authorities, Node, Origin, Plaintext, Session};
 use malachi_client::scan;
 use malachi_tui_core::theme::Environment;
 use malachi_tui_core::{App as _, Event, Key};
@@ -68,7 +68,9 @@ pub(crate) fn shown(terminal: &Terminal<TestBackend>) -> String {
 impl Stage {
     pub(crate) fn of(node: FakeNode, role: Option<&str>, size: (u16, u16)) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let client = Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test").unwrap();
+        let client =
+            Node::new(Origin::new(&node.origin(), Plaintext::ThisMachine).unwrap(), "test", Authorities::default())
+                .unwrap();
         let session = runtime.block_on(client.redeem("a-code-of-a-test", "a-verifier")).unwrap();
         let clock = Rc::new(Cell::new(Instant::now()));
         let now = Rc::clone(&clock);

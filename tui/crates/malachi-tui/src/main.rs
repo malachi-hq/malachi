@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::EventStream;
 use malachi_client::api::{GetMe, Me};
 use malachi_client::catalog::{Catalog, Locale};
-use malachi_client::http::{BadAddress, Node, Origin, Plaintext, Session};
+use malachi_client::http::{Authorities, BadAddress, Node, Origin, Plaintext, Session};
 use malachi_client::login::{Callback, Login};
 use malachi_tui_core::run;
 use malachi_tui_core::terminal::{Clicks, Out, Screen};
@@ -93,7 +93,7 @@ fn start(args: &Args) -> Result<(), Box<dyn Error>> {
         None => origin.clone(),
     };
     let agent = format!("malachi-tui/{}", version::version());
-    let nodes = (Node::new(origin, &agent)?, seen_at);
+    let nodes = (Node::new(origin, &agent, authorities(args.ca_file.as_deref())?)?, seen_at);
     let variable = |name: &str| std::env::var(name).ok();
     let file = File::find(variable);
     let (saved, readable) = file.load();
@@ -124,6 +124,14 @@ fn start(args: &Args) -> Result<(), Box<dyn Error>> {
         let _ = writeln!(io::stderr(), "malachi-tui: {words}");
     }
     Ok(())
+}
+
+/// The certificates of `--ca-file`. A file that cannot be used is an error, and never a node nobody can know.
+fn authorities(file: Option<&Path>) -> Result<Authorities, Box<dyn Error>> {
+    let Some(path) = file else { return Ok(Authorities::default()) };
+    let unusable = |why: &dyn fmt::Display| format!("--ca-file {}: {why}", path.display());
+    let pem = std::fs::read(path).map_err(|error| unusable(&error))?;
+    Ok(Authorities::from_pem(&pem).map_err(|error| unusable(&error))?)
 }
 
 /// Which address cannot be used, and why. It never shows the address: there may be a password in it.
@@ -447,10 +455,23 @@ mod own_tests {
         assert!(said("the address", "http://node").contains("--allow-plaintext"));
     }
 
+    #[test]
+    fn a_file_of_certificates_that_cannot_be_used_is_named_with_why() {
+        assert!(authorities(None).is_ok());
+        let said = |path: &str| authorities(Some(Path::new(path))).unwrap_err().to_string();
+        assert!(said("/nonexistent/ca.pem").starts_with("--ca-file /nonexistent/ca.pem: No such file"));
+        assert_eq!(said("Cargo.toml"), "--ca-file Cargo.toml: it holds no certificate in PEM");
+    }
+
     #[tokio::test]
     async fn the_port_closes_when_a_code_is_to_be_pasted() {
         let (messages, mut arrives) = mpsc::channel(4);
-        let node = Node::new(Origin::new("http://localhost:4041", Plaintext::ThisMachine).unwrap(), "test").unwrap();
+        let node = Node::new(
+            Origin::new("http://localhost:4041", Plaintext::ThisMachine).unwrap(),
+            "test",
+            Authorities::default(),
+        )
+        .unwrap();
         let mut work = Work::new(node, messages, Catalog::of(Locale::EnUs));
         work.perform(signin::Effect::Listen(std::sync::Arc::new(Login::new().unwrap())));
         let Some(signin::Message::Listening(Some(port))) = arrives.recv().await else { panic!("no port") };
