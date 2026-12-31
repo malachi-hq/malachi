@@ -65,6 +65,7 @@ const userColumns = ({ t }: Translator): Column<User>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ username }) => (
       <MutationButton
         size="xs"
@@ -130,10 +131,11 @@ function Grants() {
   );
 }
 
-const sessionColumns = ({ t }: Translator): Column<Session>[] => [
+const sessionColumns = ({ t, tServer }: Translator): Column<Session>[] => [
   { id: "user", header: t("access.user"), value: ({ username }) => username, mono: true, facet: true },
   { id: "address", header: t("access.address"), value: ({ ip }) => ip, mono: true },
   { id: "node", header: t("node.label"), value: ({ node }) => node, mono: true, facet: true },
+  { id: "via", header: t("access.via"), value: ({ via }) => tServer(`access.via.${via}`), facet: true },
   {
     id: "started",
     header: t("access.started"),
@@ -156,6 +158,7 @@ const sessionColumns = ({ t }: Translator): Column<Session>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ session, username }) => (
       <MutationButton
         size="xs"
@@ -209,6 +212,7 @@ const lockoutColumns = ({ t }: Translator): Column<Lockout>[] => [
     id: "actions",
     header: t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ username, ip }) => (
       <MutationButton
         size="xs"

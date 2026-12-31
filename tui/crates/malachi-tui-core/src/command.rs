@@ -50,8 +50,18 @@ pub enum Command {
     More,
     /// Choose the topic that the screens about one topic show.
     Topic,
+    /// Send a record to the topic.
+    Send,
+    /// See the records of the topic.
+    Records,
+    /// Bind the topic to a policy.
+    Bind,
+    /// Delete the topic.
+    Delete,
     /// Stop the search, or go on with it.
     Stop,
+    /// Copy the key, the value or the header in focus.
+    Copy,
     /// Save a record's value to a file.
     Save,
     /// Change the theme.
@@ -70,7 +80,7 @@ pub enum Command {
     Quit,
 }
 
-const REST: [(Command, &str, &[Key]); 28] = [
+const REST: [(Command, &str, &[Key]); 33] = [
     (Command::Filter, "settings.keymap.filter", &[]),
     (Command::Refresh, "tui.refresh", &[]),
     (Command::Pause, "settings.keymap.pause", &[]),
@@ -90,7 +100,12 @@ const REST: [(Command, &str, &[Key]); 28] = [
     (Command::Reverse, "tui.sort_reverse", &[Key::Char('S')]),
     (Command::More, "tui.more", &[Key::Char('m')]),
     (Command::Topic, "tui.topic", &[Key::Char('t')]),
+    (Command::Send, "send.record", &[Key::Char('n')]),
+    (Command::Records, "tui.topic.records", &[Key::Char('v')]),
+    (Command::Bind, "policy.bind", &[Key::Char('b')]),
+    (Command::Delete, "topic.delete", &[Key::Char('d')]),
     (Command::Stop, "tui.search_stop", &[Key::Char('x')]),
+    (Command::Copy, "tui.copy", &[Key::Char('y')]),
     (Command::Save, "tui.save", &[Key::Char('w')]),
     (Command::Theme, "tui.command.theme", &[]),
     (Command::Color, "tui.command.color", &[]),

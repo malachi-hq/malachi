@@ -475,10 +475,11 @@
   "motion": {
     "$type": "duration",
     "$prefix": "motion-",
-    "$description": "Nothing above 150 ms, and only on a state the operator caused. Data surfaces do not move by default. Explicitly forbidden: full page spinners, number roll ups, slide in on a tail, and shimmer on a refetch.",
+    "$description": "Nothing above 150 ms, and only on a state the operator caused. Data surfaces do not move by default. The one exception is pulse: the shape of the live indicator fades for as long as the node takes reads and writes, so that one standing still means something. Nothing else may use it. Explicitly forbidden: full page spinners, number roll ups, slide in on a tail, and shimmer on a refetch.",
     "instant": { "$value": "0ms" },
     "fast":    { "$value": "100ms", "$reducedMotion": "0ms" },
-    "base":    { "$value": "150ms", "$reducedMotion": "0ms" }
+    "base":    { "$value": "150ms", "$reducedMotion": "0ms" },
+    "pulse":   { "$value": "2000ms", "$reducedMotion": "0ms" }
   },
 
   "easing": {

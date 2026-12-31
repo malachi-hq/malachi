@@ -397,8 +397,10 @@ jobs:
             exit 1
           fi
           # The terminal interface the image ships, in a terminal that script(1) opens: its login is approved in the
-          # same browser, and its ten sections show this node's data.
+          # same browser, its ten sections show this node's data, and it sends, binds and deletes.
           export E2E_TUI='script -qec "stty cols 120 rows 40; docker exec -it malachi-test malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041" /dev/null'
+          # An expression run inside the node, for the test that stops its broker and looks at what the header says.
+          export E2E_RPC='docker exec malachi-test bin/malachi rpc'
           # The seed's API token of the admin account, for the test of a read-only credential: read from the file the
           # seed wrote, masked before anything can print it, and handed over in the environment, never an argument.
           E2E_TOKEN="$(docker exec malachi-test sh -c 'cat "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/e2e-token"')"

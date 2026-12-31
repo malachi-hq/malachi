@@ -134,6 +134,7 @@
   --motion-instant: 0ms;
   --motion-fast: 100ms;
   --motion-base: 150ms;
+  --motion-pulse: 2000ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 }
 
@@ -223,6 +224,7 @@
   :root {
     --motion-fast: 0ms;
     --motion-base: 0ms;
+    --motion-pulse: 0ms;
   }
 }
 

@@ -154,6 +154,26 @@ defmodule Malachi.DashboardRolesTest do
     end
   end
 
+  test "every write under /users is audited under who made it" do
+    admin = AccessHelper.account!("roles_writer", [], :admin)
+    on_exit(fn -> Malachi.Auth.remove_user("roles_written") end)
+    acl = %{"operation" => "produce", "pattern" => "orders"}
+
+    for {method, path, body, status} <- [
+          {"POST", "/users", %{"username" => "roles_written", "password" => "a-secret"}, 201},
+          {"PUT", "/users/roles_written/password", %{"password" => "b-secret"}, 200},
+          {"POST", "/users/roles_written/acls", acl, 201},
+          {"DELETE", "/users/roles_written/acls", acl, 200}
+        ],
+        do: assert(%{status: ^status} = AccessHelper.call(method, path, admin, body: body), "#{method} #{path}")
+
+    Malachi.AuditLog.flush()
+    events = Malachi.AuditLog.get_events_by_user("roles_writer")
+
+    for type <- [:user_created, :password_changed, :acl_granted, :acl_revoked],
+        do: assert(Enum.any?(events, &(&1.event_type == type and &1.metadata.target == "roles_written")), "#{type}")
+  end
+
   test "a session whose user was removed is answered 401, not served" do
     token = AccessHelper.account!("roles_removed", [], :viewer)
     :ok = UserStore.delete_user("roles_removed")

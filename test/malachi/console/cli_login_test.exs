@@ -246,7 +246,7 @@ defmodule Malachi.Console.CliLoginTest do
   end
 
   describe "over HTTP" do
-    test "the operator approves with their session and the terminal reads as them, with nothing secret audited" do
+    test "the operator approves with their session and the terminal is let in as them, with nothing secret audited" do
       token = AccessHelper.account!("cli_http", [:consume], :editor)
       {verifier, challenge} = pkce()
 
@@ -258,7 +258,7 @@ defmodule Malachi.Console.CliLoginTest do
       assert AccessHelper.header(response, "set-cookie") == nil
 
       assert %{status: 200, json: me} = AccessHelper.call("GET", "/api/v1/me", terminal)
-      assert %{"username" => "cli_http", "role" => "editor", "permissions" => ["consume"], "read_only" => true} = me
+      assert %{"username" => "cli_http", "role" => "editor", "permissions" => ["consume"], "read_only" => false} = me
       assert me["node"] == Atom.to_string(node())
 
       audited = events("cli_http")
@@ -272,30 +272,86 @@ defmodule Malachi.Console.CliLoginTest do
       for secret <- [code, verifier, terminal, token], do: refute(inspect(audited, limit: :infinity) =~ secret)
     end
 
-    test "a terminal's session changes nothing, whoever approved it, and ends with a logout" do
+    # A terminal's session of `username`, approved by the web session `web`.
+    defp terminal!(web) do
       {verifier, challenge} = pkce()
-      admin = AccessHelper.account!("cli_reader", [:admin], :admin)
-      %{json: %{"code" => code}} = call("POST", "/cli/authorize", admin, %{challenge: challenge})
+      %{json: %{"code" => code}} = call("POST", "/cli/authorize", web, %{challenge: challenge})
       %{json: %{"token" => terminal}} = call("POST", "/cli/token", nil, %{code: code, verifier: verifier})
+      terminal
+    end
 
-      for {method, pattern, level} <- Access.routes(), level != :public do
-        path = "/" <> Enum.map_join(pattern, "/", &if(&1 == :param, do: "cli_absent", else: &1))
-        response = AccessHelper.call(method, path, terminal)
+    # What an answer says, but for what is another each time it is asked.
+    defp said(%{status: status, json: json}),
+      do: {status, if(is_map(json), do: Map.take(json, ["type", "required_role"]))}
 
-        if method == "GET" do
-          refute response.status in [401, 403], "#{method} #{path}: #{response.status}"
-        else
-          assert %{status: 403, json: %{"type" => "errors.auth.read_only_session"}} = response, "#{method} #{path}"
+    for role <- [:admin, :editor, :viewer, nil] do
+      test "a terminal's session of a user with the role #{inspect(role)} is answered as their web session, on every route" do
+        Application.put_env(:malachi, :dashboard_api_rate_limit, 10_000)
+        on_exit(fn -> Application.delete_env(:malachi, :dashboard_api_rate_limit) end)
+        web = AccessHelper.account!("cli_same", [], unquote(role))
+        terminal = terminal!(web)
+
+        for {method, pattern, level} <- Access.routes(), level != :public, pattern != ["logout"] do
+          path = "/" <> Enum.map_join(pattern, "/", &if(&1 == :param, do: "cli_absent", else: &1))
+
+          ask = fn token ->
+            if(method == "GET", do: AccessHelper.call(method, path, token), else: call(method, path, token, %{}))
+          end
+
+          answer = ask.(terminal)
+
+          if pattern == ["cli", "authorize"],
+            do: assert(said(answer) == {403, %{"type" => "errors.auth.terminal_cannot_approve"}}),
+            else: assert(said(answer) == said(ask.(web)), "#{method} #{path}")
         end
       end
+    end
 
-      _ = :sys.get_state(AuditLog)
+    test "what a terminal changes is recorded with its session, on every route, and stops when it is revoked" do
+      web = AccessHelper.account!("cli_changer", [], :admin)
+      terminal = terminal!(web)
+      digest = Access.session_digest(terminal)
+      %{json: %{"sessions" => sessions}} = AccessHelper.call("GET", "/api/v1/sessions", web)
+      assert %{"via" => "terminal"} = Enum.find(sessions, &(&1["session"] == digest))
+      assert %{"via" => "login"} = Enum.find(sessions, &(&1["session"] == Access.session_digest(web)))
 
-      assert Enum.any?(
-               AuditLog.get_events_by_user("cli_reader"),
-               &(&1.event_type == :dashboard_auth_failure and to_string(&1.metadata[:reason]) == "read_only_session")
-             )
+      # one that goes through the mutation contract, one that does not, and one that is refused
+      assert %{status: 200} =
+               call("POST", "/api/v1/policies/cli_policy/define/dry_run", terminal, %{
+                 fields: %{"retention.max_age_ms" => 60_000}
+               })
 
+      on_exit(fn -> Malachi.Auth.remove_user("cli_made") end)
+      assert %{status: 201} = call("POST", "/users", terminal, %{username: "cli_made", password: "a-long-password"})
+      assert %{status: 403} = call("POST", "/cli/authorize", terminal, %{})
+
+      audited = events("cli_changer")
+
+      by = fn type, action ->
+        Enum.find(
+          audited,
+          &(&1.event_type == type and &1.action =~ action and &1.metadata[:via] in [:terminal, "terminal"])
+        )
+      end
+
+      assert by.(:mutation_dry_run, "policies.define").metadata.session == digest
+      assert by.(:dashboard_access, "POST_/users").metadata.session == digest
+      # and what it did to the account, not only that it asked
+      assert %{target: "cli_made", session: ^digest} = by.(:user_created, "add_user").metadata
+      refusal = by.(:dashboard_auth_failure, "cli/authorize")
+      assert refusal.metadata.session == digest
+      assert to_string(refusal.metadata.reason) == "terminal_cannot_approve"
+
+      assert %{status: 200} = call("POST", "/api/v1/sessions/#{digest}/revoke", web, %{expected: revoking(web, digest)})
+      assert %{status: 401} = AccessHelper.call("GET", "/api/v1/me", terminal)
+      assert %{status: 200} = AccessHelper.call("GET", "/api/v1/me", web)
+    end
+
+    defp revoking(web, digest),
+      do: call("POST", "/api/v1/sessions/#{digest}/revoke/dry_run", web, %{}).json["expected"]
+
+    test "a terminal's session ends with a logout" do
+      terminal = "cli_leaver" |> AccessHelper.account!([], :viewer) |> terminal!()
       assert %{status: 200} = call("POST", "/logout", terminal, %{})
       assert %{status: 401} = AccessHelper.call("GET", "/api/v1/me", terminal)
     end

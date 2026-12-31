@@ -61,7 +61,7 @@ for (const theme of ["light", "dark"] as const) {
       expect(await (await as("/api/v1/me")).json()).toMatchObject({ username: "e2e-viewer", role: "viewer" });
       const refused = await as("/cli/authorize", "POST");
       expect(refused.status).toBe(403);
-      expect(await refused.json()).toMatchObject({ type: "errors.auth.read_only_session" });
+      expect(await refused.json()).toMatchObject({ type: "errors.auth.terminal_cannot_approve" });
       expect((await as("/logout", "POST")).status).toBe(200);
       expect((await as("/api/v1/me")).status).toBe(401);
     });

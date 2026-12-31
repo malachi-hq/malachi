@@ -23,6 +23,26 @@ The rules every screen keeps:
   its number.
 - The number at the corner of a panel is how many rows there are in all.
 
+How the live view stands, in the header:
+
+| Header | What it says | Moves |
+|---|---|---|
+| `● live` | The node takes reads and writes. | The shape goes strong and dim, a second each. |
+| `✗ down` | The node does not take both. The footer says which check failed. | No |
+| `◌ connecting`, `▼ reconnecting`, `✗ disconnected` | There is no stream, so nobody knows how the node is. | No |
+| `◆ paused` | Stopped with `p`. | No |
+
+The word never moves, and the shape changes on the second the screen already draws on, so it costs no extra clock.
+
+```text
+ malachi  prod-1  1 Overview                                ✗ down  ana (admin)
+```
+
+```text
+ 1-0 section  p pause  r refresh  : command  ? help  q quit
+ Down, writes: this node cannot reach a quorum of part of the control plane.
+```
+
 Everything has a key. A click does what a key does: on a section, a view, a row (once to select it, once more to open
 it), a column's name (to sort by it), a choice of a form, or a key of the footer. The wheel moves through the list under
 the pointer.
@@ -67,6 +87,9 @@ stw-cM&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
 
  enter sign in  esc quit
 ```
+
+The terminal can then read and change everything the account that approved it can, and the page says so before the
+approval. It cannot approve another terminal.
 
 ## 1 Overview
 
@@ -142,7 +165,7 @@ stw-cM&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
 └──────────────────────────────────────────────────────────────────────────────┘
 
 
- 1-0 section  [ ] view  / filter  enter open  : command  ? help  q quit
+ enter open  n send  v records  b policy  d delete  : command  ? help  q quit
  read 4 s ago                                                3/3 nodes answered
 ```
 
@@ -161,7 +184,7 @@ stw-cM&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
               └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 
- 1-0 section  [ ] view  / filter  enter open  : command  ? help  q quit
+ enter open  n send  v records  b policy  d delete  : command  ? help  q quit
  read 4 s ago                                                                                                                                3/3 nodes answered
 ```
 
@@ -184,7 +207,7 @@ The view `Policies` lists each policy and what it sets.
 └──────────────────────────────────────────────────────────────────────────────┘
 
 
- 1-0 section  [ ] view  esc back  : command  ? help  q quit
+ [ ] view  n send  v records  b policy  d delete  esc back  ? help  q quit
  read 4 s ago                                                3/3 nodes answered
 ```
 
@@ -203,12 +226,104 @@ The view `Policies` lists each policy and what it sets.
 
 
 
- 1-0 section  [ ] view  esc back  : command  ? help  q quit
+ [ ] view  n send  v records  b policy  d delete  esc back  ? help  q quit
  read 4 s ago                                                                                                                                3/3 nodes answered
 ```
 
 The other views are the topic's ranges, segments and consumer groups, with the columns of their own sections, and the
 policy in force: field, value, and where the value comes from.
+
+### Acting on a topic
+
+The keys act on the row `▸` marks, or on the topic that is open. The footer, the help and the palette offer only what
+the account may do.
+
+| Key | What it does | Needs |
+|---|---|---|
+| `n` | Send a record | the `editor` role, and `produce` on the topic |
+| `v` | See its records | the `editor` role, and `consume` on the topic |
+| `b` | Bind a policy | the `editor` role |
+| `d` | Delete the topic | the `admin` role |
+
+`n`, `b` and `d` open one dialog, the same for the three: the form, what the node says it would do, and how it ended.
+
+```text
+       ┌ Send a record to orders ───────────────────────────────────────┐
+       │ Key      [Text] Base64  No key                                 │
+       │          order-10_____________________________________________ │
+       │                                                                │
+       │ Value    [Text] Base64                                         │
+       │          {                                                     │
+       │            "id": 10,                                           │
+       │            "total": 99.90                                      │
+       │          }                                                     │
+       │                                                                │
+       │ Headers  [Text] Base64                                         │
+       │          trace-id____________ 4bf92f3577b34da6________________ │
+       │          + Add a header                                        │
+       │                                                                │
+       │                                         [Cancel]    Preview    │
+       └────────────────────────────────────────────────────────────────┘
+
+ tab field  ← → choice  enter new line, or the button  esc cancel
+```
+
+`enter` breaks the line in the value, and text pasted there keeps its lines and tabs. In a field of one line it goes on
+to the next. A header with nothing in it is not sent, and `backspace` takes it out.
+
+```text
+       ┌ Send a record to orders ───────────────────────────────────────┐
+       │ Goes to  range 3                                               │
+       │ Key      8 B                                                   │
+       │ Value    32 B                                                  │
+       │ Headers  1, 24 B                                               │
+       │ Expires  in 7 d, from the policy                               │
+       │                                                                │
+       │ Stored as soon as you send. It cannot be undone.               │
+       │                                                                │
+       │                                    Edit    [Cancel]    Send    │
+       └────────────────────────────────────────────────────────────────┘
+```
+
+The preview stores nothing. Going back to edit it asks for a new one. `Cancel` is what `enter` does until another button
+is chosen, so no single key sends or deletes.
+
+```text
+       ┌ Delete the topic orders ───────────────────────────────────────┐
+       │ - Discards 48,210 records                                      │
+       │ - Deletes 41.2 GB of sealed data                               │
+       │ - Deletes 22 ranges                                            │
+       │ - Deletes 2 consumer groups: billing, fraud                    │
+       │                                                                │
+       │ This cannot be undone.                                         │
+       │                                                                │
+       │ Type orders to confirm  ord____________                        │
+       │                                                                │
+       │                                          [Cancel]    Delete    │
+       └────────────────────────────────────────────────────────────────┘
+```
+
+Binding a policy asks for the name too when the new policy discards records. Then, how it ended:
+
+```text
+       ┌ Send a record to orders ───────────────────────────────────────┐
+       │ ● Sent to range 3                                              │
+       │   Cursor 3.7fB9~c02                                            │
+       │                                                                │
+       │                                        [Close]    Open it      │
+       └────────────────────────────────────────────────────────────────┘
+
+       ┌ Send a record to orders ───────────────────────────────────────┐
+       │ ◌ The record may have been stored                              │
+       │   Look for it before sending it again: a second send could     │
+       │   store it twice.                                              │
+       │                                                                │
+       │                                [Close]    Look in Records      │
+       └────────────────────────────────────────────────────────────────┘
+```
+
+Nothing is ever sent twice on its own. Quitting while a change is on its way says first that nobody will see how it
+ended, and `ctrl+c` again quits. When the session ends meanwhile, the dialog stays until the outcome is read.
 
 ## 3 Ranges
 
@@ -458,7 +573,7 @@ Nothing is read until the operator asks: each search is written to the audit log
 │ ▸ trace-id  4bf92f3577b34da6                                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
 
- [ ] form  tab panel  w save value  esc back  : command  ? help  q quit
+ [ ] form  tab panel  y copy  w save value  esc back  : command  ? help  q quit
  Each read is written to the audit log.
 ```
 
@@ -483,11 +598,24 @@ Nothing is read until the operator asks: each search is written to the audit log
               │ ▸ trace-id  4bf92f3577b34da6                                                                                                                   │
               └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
- [ ] form  tab panel  w save value  esc back  : command  ? help  q quit
+ [ ] form  tab panel  y copy  w save value  esc back  : command  ? help  q quit
  Each read is written to the audit log.
 ```
 
 `w` asks for a file name and writes the whole value to a new file. It never replaces a file.
+
+`y` copies the panel in focus, whole and in the form shown: the key, the value, or the header `▸` marks. The terminal
+does the copying, and it does not say whether it did:
+
+```text
+ Sent the value to the terminal's clipboard, 412 B. Not there? w saves it.
+```
+
+Above 74,994 bytes nothing is sent, since many terminals would drop it:
+
+```text
+ The value is too large to copy, 1.4 MB. w saves it to a file.
+```
 
 ## 7 Cluster
 
@@ -618,8 +746,8 @@ Nothing is read until the operator asks: each search is written to the audit log
  read 4 s ago                                                                                                                                3/3 nodes answered
 ```
 
-The other views are the grants by topic, the open sessions and the lockouts. The terminal interface only reads, so it
-offers none of the actions the console has here.
+The other views are the grants by topic, the open sessions, which say which ones are a terminal's, and the lockouts.
+The terminal interface changes topics and nothing else, so it offers none of the actions the console has here.
 
 ## 0 Settings
 
@@ -654,12 +782,15 @@ offers none of the actions the console has here.
  9 Access     └──────────────────────────────────────────────────────────────────────┘ │ m        Load more                                                    │
 ▸0 Settings   ┌ About ───────────────────────────────────────────────────────────────┐ │ x        Stop or continue the search                                  │
               │ Signed in as      ana                                                │ │ w        Save the value to a file                                     │
-              │ Console role      admin                                              │ │ :        Commands                                                     │
-              │ Wire permissions  admin produce consume                              │ │ ?        Help                                                         │
-              │ Times             UTC                                                │ │ q        Quit                                                         │
-              │ Release           0.30.0 (malachi@node-1)                            │ │                                                                       │
-              │ malachi-tui       0.30.0                                             │ │                                                                       │
-              └──────────────────────────────────────────────────────────────────────┘ └───────────────────────────────────────────────────────────────────────┘
+              │ Console role      admin                                              │ │ y        Copy the panel in focus                                      │
+              │ Wire permissions  admin produce consume                              │ │ n        Send a record to the topic                                   │
+              │ Times             UTC                                                │ │ v        See the topic's records                                      │
+              │ Release           0.30.0 (malachi@node-1)                            │ │ b        Bind a policy to the topic                                   │
+              │ malachi-tui       0.30.0                                             │ │ d        Delete the topic                                             │
+              └──────────────────────────────────────────────────────────────────────┘ │ :        Commands                                                     │
+                                                                                       │ ?        Help                                                         │
+                                                                                       │ q        Quit                                                         │
+                                                                                       └───────────────────────────────────────────────────────────────────────┘
 
  tab next  ← → change  : command  ? help  q quit
  Kept in ~/.config/malachi/tui.json, without any secret.

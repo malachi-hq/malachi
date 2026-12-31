@@ -4,7 +4,8 @@
 for whoever reaches a node over SSH and has no browser there. It is one static binary for Linux, amd64 and arm64. It
 needs neither Erlang nor any library on the host, and only an `https` address needs the certificates the host trusts.
 
-It only reads. Nothing in it changes the cluster, and reading records commits no consumer position.
+It reads everything the web console does, and makes three changes to a topic: send a record, bind a policy and delete it.
+Each shows first what the node says it would do, and [Operating topics](operating-topics.md) tells what each does. Reading records commits no consumer position.
 
 ## Getting it
 
@@ -53,7 +54,7 @@ A code works once, for 120 seconds, and only in the program that asked for it. A
 yourself, and never send a code to anyone.
 
 The session lasts as long as one of the console (`MALACHI_SESSION_TIMEOUT_SEC`, an hour by default), has the console
-role of whoever approved it, and can read and nothing else. It lives in the program's memory, never in a file. Quitting
+role of whoever approved it, and can do everything that role can but approve another terminal. It lives in the program's memory, never in a file. Quitting
 ends the session you are in. If the node cannot be told, the program says so as it leaves, and the session lasts there
 until it expires. So does one that a login opened and lost the connection to, which the program may not know of. An
 administrator sees each in Access like any other, and can revoke it.
@@ -89,8 +90,17 @@ Everything can be done from the keyboard. The bottom line shows the keys of the 
 | `t` | Choose the topic, in the sections about one topic |
 | `p`, `r` | Pause or resume the live view, and read the screen again |
 | `x`, `w` | In Records: stop a search or go on with it, and save the value of a record |
+| `y` | In an open record: copy the key, the value or the header in focus |
+| `n`, `v` | On a topic, open or selected in the list: send a record to it, and see its records |
+| `b`, `d` | On a topic: bind it to a policy, and delete it |
 | `:` | Command palette: sections, topics, groups and every command by name |
 | `?`, `q` | Help, and quit |
+
+`y` copies all of what is in focus, in the form shown, and it reaches the clipboard of the machine you sit at even over
+SSH. The program hands the text to the terminal (OSC 52), and a terminal does not say whether it took it: some do not
+know how, others have it turned off, and in `tmux` it needs `set -g set-clipboard on`. Above 74,994 bytes it is not
+sent. When it does not arrive, `w` saves the value to a file. What a producer wrote is copied as it is, line breaks
+included, so look at it before you paste it into a shell: a line break there runs the line.
 
 The keys the web console also has are the same ones there: both read them from one file.
 
@@ -125,6 +135,9 @@ An option holds for that run. What you choose in Settings (`0`), which has all o
   `disconnected`, and the sections still work.
 - **A search in Records never starts by itself.** It is audited, as in the web console, and needs the `editor` role and
   permission to consume the topic.
+- **`Live` pulses** while the node takes reads and writes, and `Down` says what stopped. See
+  [Live and Down](operating-topics.md#live-and-down).
+- **A change is never sent twice.** When no answer settles whether it was applied, the dialog says so and offers to look.
 - **A saved value** goes to a new file that only you can read. A file that exists is never overwritten.
 - **What no node measured says so.** It is never shown as zero.
 - **A panel that fails** says why and leaves the others alone. The bottom line says how many nodes answered.

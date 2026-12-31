@@ -20,6 +20,15 @@ test("the live view pauses, and goes on from the last event", async ({ page }) =
   expect(resumed).toEqual([undefined, expect.stringMatching(/\S/)]);
 });
 
+test("the indicator moves while the node serves, and stands still for who asked for less motion", async ({ page }) => {
+  await page.goto("/");
+  await expect(status(page)).toHaveText("Live");
+  const shape = status(page).locator(".live-pulse");
+  await expect(shape).toHaveCSS("animation-name", "live-pulse");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(shape).toHaveCSS("animation-name", "none");
+});
+
 test("a seventh tab still works, since a hidden one lets its stream go", async ({ context }) => {
   const pages: Page[] = [];
   for (let tab = 0; tab < 7; tab += 1) {

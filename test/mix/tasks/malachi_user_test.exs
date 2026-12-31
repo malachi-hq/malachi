@@ -24,13 +24,13 @@ defmodule Mix.Tasks.Malachi.UserTest do
       call = recording_call({:ok, :ok})
       assert {:ok, msg} = User.execute(["create", "alice", "pw"], [perms: "produce,consume"], call)
       assert msg =~ "created user alice"
-      assert_received {:called, Malachi.Auth, :add_user, ["alice", "pw", [:produce, :consume]]}
+      assert_received {:called, Malachi.Auth, :add_user, ["alice", "pw", [:produce, :consume], nil, "mix malachi.user"]}
     end
 
     test "create defaults to produce,consume when --perms is omitted" do
       call = recording_call({:ok, :ok})
       assert {:ok, _msg} = User.execute(["create", "bob", "pw"], [], call)
-      assert_received {:called, Malachi.Auth, :add_user, ["bob", "pw", [:produce, :consume]]}
+      assert_received {:called, Malachi.Auth, :add_user, ["bob", "pw", [:produce, :consume], nil, "mix malachi.user"]}
     end
 
     test "create with an unknown permission fails without calling add_user" do
@@ -50,7 +50,7 @@ defmodule Mix.Tasks.Malachi.UserTest do
 
       assert {:ok, msg} = User.execute(["passwd", "alice", "new"], [], call)
       assert msg =~ "changed password for alice"
-      assert_received {:called, Malachi.Auth, :change_password, ["alice", "new"]}
+      assert_received {:called, Malachi.Auth, :change_password, ["alice", "new", "mix malachi.user"]}
 
       assert {:ok, msg} = User.execute(["delete", "alice"], [], call)
       assert msg =~ "deleted user alice"
@@ -68,7 +68,7 @@ defmodule Mix.Tasks.Malachi.UserTest do
       call = recording_call({:ok, :ok})
       assert {:ok, msg} = User.execute(["create", "ops", "pw"], [perms: "", role: "viewer"], call)
       assert msg =~ "with console role viewer"
-      assert_received {:called, Malachi.Auth, :add_user, ["ops", "pw", [], :viewer]}
+      assert_received {:called, Malachi.Auth, :add_user, ["ops", "pw", [], :viewer, "mix malachi.user"]}
     end
 
     test "create with an unknown role fails without calling add_user" do

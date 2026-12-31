@@ -1803,9 +1803,9 @@ defmodule Malachi.I18n do
       "en_US" =>
         "This code has expired, was used, or belongs to another node. Start the login again in the terminal, with the browser and the terminal on the same node."
     },
-    "errors.auth.read_only_session" => %{
-      "pt_BR" => "Uma sessão de terminal só lê: ela não pode mudar nada.",
-      "en_US" => "A terminal session only reads: it cannot change anything."
+    "errors.auth.terminal_cannot_approve" => %{
+      "pt_BR" => "Um terminal não pode aprovar o login de outro. Aprove em um navegador.",
+      "en_US" => "A terminal cannot approve another one's login. Approve it in a browser."
     },
     "errors.auth.csrf_rejected" => %{
       "pt_BR" => "Este login não veio da página de login do console. Recarregue a página e entre de novo.",
@@ -1982,6 +1982,31 @@ defmodule Malachi.I18n do
     "errors.records.unavailable" => %{
       "pt_BR" => "Os registros deste tópico não puderam ser lidos agora. Tente de novo em instantes.",
       "en_US" => "The records of this topic could not be read right now. Try again shortly."
+    },
+    "errors.records.produce_forbidden" => %{
+      "pt_BR" => "Você não tem permissão para produzir neste tópico.",
+      "en_US" => "You are not allowed to produce to this topic."
+    },
+    "errors.records.backlog_full" => %{
+      "pt_BR" => "O tópico passou da cota de backlog e não aceita registros até os consumidores avançarem.",
+      "en_US" => "The topic is over its backlog quota and takes no records until its consumers catch up."
+    },
+    "errors.records.quota_too_small" => %{
+      "pt_BR" => "O registro é maior do que a sua cota de publicação aceita.",
+      "en_US" => "The record is larger than your publish quota ever takes."
+    },
+    "errors.records.publish_rate_limited" => %{
+      "pt_BR" => "Sua cota de publicação acabou por enquanto; o registro não foi gravado.",
+      "en_US" => "Your publish quota is spent for now; the record was not stored."
+    },
+    "errors.records.not_stored" => %{
+      "pt_BR" =>
+        "O registro não foi gravado: o tópico não pôde recebê-lo agora (%{reason}). Tente de novo em instantes.",
+      "en_US" => "The record was not stored: the topic could not take it now (%{reason}). Try again shortly."
+    },
+    "errors.records.send_unknown" => %{
+      "pt_BR" => "O registro pode ter sido gravado: procure por ele em Records antes de enviar de novo.",
+      "en_US" => "The record may have been stored: look for it in Records before sending it again."
     },
     "errors.records.read_failed" => %{
       "pt_BR" => "A leitura do armazenamento falhou.",

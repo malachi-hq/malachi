@@ -115,6 +115,14 @@ impl Stage {
                     }
                 }
                 Effect::Forget(_) => {}
+                Effect::Preview(run, asked) => {
+                    let result = self.runtime.block_on(asked.preview(&self.session));
+                    self.hear(Message::Planned(run, result));
+                }
+                Effect::Make(run, planned) => {
+                    let result = self.runtime.block_on(planned.apply(&self.session));
+                    self.hear(Message::Made(run, result));
+                }
                 other => self.done.push(other),
             }
         }

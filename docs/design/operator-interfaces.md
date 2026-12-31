@@ -534,7 +534,9 @@ summary, and the flush panel's maximum.
 ### 6.3 Topics
 
 List: the standard three layer screen. Columns are name, state, ranges active of total, segments
-sealed of total, bytes, groups, domain violations, and activity.
+sealed of total, bytes, groups, domain violations, and activity. The last column holds what can be done with
+the topic, as icons named after it: send a record, see its records, bind a policy, delete it. The sheet has the
+same four. One the account may not use stays in place, inert, and its tooltip says what is missing.
 
 **There is no message count column.** KafkIO's `# Msgs` and Kafbat's "Number of messages" are both
 `offsetMax - offsetMin`, arithmetic that requires dense integer offsets. Malachi has no cheap count.
@@ -1349,6 +1351,9 @@ Two more members recur, and the client renders both (#230):
   while nobody does. A response from a sample carries `sampled_at`, and `stale: true` when a newer read
   failed and an older sample is all there is. The storage policy of one topic and the view a record search
   opens with are asked of the broker each time.
+  One route is apart: the record a cursor names is found in the metadata read from the vnode that owns the topic, as
+  a send finds its route, because the record may be younger than any sample. It is one read per record someone opens,
+  and the sample answers when the vnode does not.
 
 | # | Endpoint | Unblocks | Note |
 |---|---|---|---|
@@ -1481,6 +1486,25 @@ plan is read on the node that leads it:
   split is moving `503 errors.cluster.control_plane_unavailable` with `migrating` or `split_in_progress`. A commit
   that failed without a refusal of the vnode's is the same `503` with `outcome_unknown`.
 
+**Sending a record** (`POST /api/v1/topics/:t/records/send`, at `editor`) stores one record in the topic, for trying a
+topic out or repairing it by hand. It is no producer: it has no stream, no sequence and no deduplication.
+
+* The body is `key` (`null` or left out for none), `value` and `headers`, each a `{encoding, data}` as the record reads
+  answer them. A `null` value is refused, and so is a `malachi-expires-at-ms` header, which the broker sets itself.
+* It takes the topic's `produce` permission besides the role. That is asked right after the body is read and before
+  anything else, so the refusal is the same whether or not the topic exists. With authentication disabled there is
+  nobody to hold a permission, and it is refused.
+* `expected` is `{"topic": {"root"}}`: a topic created again under the name is another one, while a range that split
+  since the preview only moves the record to the child that owns its key. The plan's `record` says the range it goes to, the
+  sizes and the time to live the broker will stamp.
+* The append goes to the broker that leads the range. A refusal that proves nothing was stored (another leader, a
+  sealed segment) is tried again at most twice, a second apart; anything else ends as
+  `503 errors.records.send_unknown` with `reason: "outcome_unknown"`, and is never tried again: a second append could
+  store the record twice.
+* Only the apply spends the sender's publish quota, the one the wire protocol charges on the same node.
+* The result is the record's range, offset, cursor and time. The audit entries and the logs hold sizes and counts,
+  never the key, the value or a header.
+
 **Sessions and lockouts**, all at `admin`:
 
 | Route | Body | `expected` |
@@ -1545,6 +1569,7 @@ asks, never as a fixed list of dangerous verbs:
 | Credential | `sessions.revoke`, `users.revoke_sessions` | Apply, sent at once: a closed tab must never leave a session alive |
 | Consequence | `policies.define`, `policies.delete`, `topics.policy.bind` | What it does, from the plan, and 5 seconds to undo; the name typed when it discards records, when the count is a floor or unavailable, or when a delete leaves bound topics |
 | Irreversible | `topics.delete`, `flags.enable` with a rollback floor | An alert dialog, the name typed exactly, no undo |
+| Send | `topics.records.send` | Send, at once and with no undo; an outcome nobody knows leads to Records, never to a second send |
 
 A change waiting out its undo window is the browser's only: leaving the page asks first, and a logout, a `401` or
 another account signing in drops it, unsent, saying so. Before it is sent, `/api/v1/me` is read and it goes only
@@ -1607,6 +1632,18 @@ open to a `viewer`, who may not read records. A tail is a record search (`GET /a
 ids. While no
   stream is open the node samples nothing, so a client that returns after a quiet period receives what
   changed during it as one delta.
+- **Whether the node serves travels with the overview.** `serving` says whether this node takes reads and writes, and
+  names the checks that fail: `broker`, `metadata_read`, `control_plane`, `replica_floor` and `active_segments`
+  (`Malachi.Console.Serving` says when each fails). A `snapshot` has it, null until the node first found out, and an
+  `overview` or an `error` only when it changed. The stream being open says nothing of this, which is why the live
+  indicator reads both. It is not readiness: `/ready` answers a load balancer and stays as it was. The checks are made
+  every 15 seconds, once for every tab, and beside the hub, which never waits for them. What follows from that:
+  - a control plane without a quorum is told up to 25 seconds after it lost it, the other failures up to 15, and a
+    recovery up to 15. A broker that stopped is told after two missed reads, about two seconds;
+  - one range that cannot take a write is enough for the node to say it does not take writes, and so is one metadata
+    vnode without a quorum, although the topics of the others still work;
+  - a disk that broke and that nothing has written to yet still looks well;
+  - with more than one data plane shard, only the first one's active segments are looked at.
 - A single sampler broadcasting through `:pg` or a `Registry`, replacing today's per connection
   `GenServer.call` into `Malachi.LogBroker` on every tick. **Delivered (#230)** as
   `Malachi.Console.StreamHub`, one per node, sending each event to its subscribers directly; a subscriber
@@ -1716,7 +1753,7 @@ different ranges are not comparable.
 | Rest of CSP | `default-src 'none'`, `img-src 'self' data:`, `font-src 'self'`, `connect-src 'self'`, `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`, `object-src 'none'` |
 | Transport | The console gets TLS. Today it is plain HTTP (#70), which also caps the browser at HTTP/1.1 and its six connections per origin |
 | Auth | `Authorization: Bearer` as the single primary mechanism for all three clients, with SSE consumed through `fetch` rather than the native `EventSource`, which cannot set a header. The cookie remains a browser login convenience |
-| Terminal login | The authorization code flow with PKCE: approved in the console by whoever is signed in there, returned on a loopback port or pasted. No password, token or code is ever a process argument. The session is one of its own and can only read ([authentication](../guides/authentication.md#signing-in-from-a-terminal)) |
+| Terminal login | The authorization code flow with PKCE: approved in the console by whoever is signed in there, returned on a loopback port or pasted. No password, token or code is ever a process argument. The session is one of its own, with the role of whoever approved it ([authentication](../guides/authentication.md#signing-in-from-a-terminal)) |
 | CSRF | Every mutation takes `application/json` only, which a cross site form cannot send and a cross origin `fetch` cannot send without a preflight the console never grants, and refuses `Sec-Fetch-Site: cross-site` and `same-site`, both before the body is read (`Malachi.HTTP.LoginGuard.check_headers/1`, the login's own check). With the `SameSite=Strict` cookie, three brakes |
 | Static serving | Only from the manifest built at startup, looked up by exact path, never a catch all over `priv/`. `Plug.Static` was measured against this contract and rejected: it serves brotli to `br;q=0`, matches `If-None-Match` only byte for byte, sets one `Cache-Control` for every file, and follows symlinks below its `:only` prefix |
 | Sobelow | Adding Plug wakes `Config.CSP`, `Config.HTTPS`, `XSS.SendResp` and `Traversal.SendDownload`, and `.sobelow-conf` sets `exit: "high"`. The first pull request will break CI for reasons unrelated to the feature unless this is handled first |
@@ -1849,7 +1886,7 @@ What was open in this document, or was decided against it, when the web console 
 | Decision | Why |
 |---|---|
 | The login is approved in the browser | An operator's host then holds no password and no API token, and whatever the console's login learns, the terminal has |
-| The terminal's session can only read | A code given away by mistake costs a look and never a change. It offers no mutation, and the server refuses one from it |
+| The terminal's session has the role of whoever approved it, and approves no other terminal | Whoever is on call over SSH has to act there and not only look. A code given away by mistake then costs all the approver may do: the page that asks says so, the audit entry of each request, of each account or permission it changed and of each record it sent names the session and that it is a terminal's, and an administrator can end it |
 | `p` pauses and `[` `]` change the view | `p` already pauses in the web console, and one key with two meanings across the surfaces teaches the wrong thing |
 | No `commands.json` | The commands are one table in `malachi-tui-core`, which the dispatcher, the help, the hints, the palette and the clicks read. The names come from the catalog both surfaces share. A file for both waits for the workspace, which needs it |
 | A static binary in the image and in each release | `docker exec` is how a container is reached, and a host outside one needs no runtime |

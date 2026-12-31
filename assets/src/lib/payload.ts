@@ -5,6 +5,16 @@ export function toBytes({ encoding, data }: Bytes): Uint8Array {
   return encoding === "utf8" ? new TextEncoder().encode(data) : Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
 }
 
+const base64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/** What a reader typed, as the node takes it; `undefined` while it is not the Base64 they said it is. */
+export function typedBytes(encoding: Bytes["encoding"], text: string): Bytes | undefined {
+  if (encoding === "utf8") return { encoding, data: text };
+  // a Base64 text is often pasted over several lines
+  const data = text.replace(/\s+/g, "");
+  return base64.test(data) ? { encoding, data } : undefined;
+}
+
 const tokens = /"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g;
 const deepest = 64;
 
@@ -56,6 +66,10 @@ export function hexDump(bytes: Uint8Array): string {
 }
 
 const previewed = 160;
+const inHex = (bytes: Uint8Array) => `0x${Array.from(bytes, hex).join("")}`;
+
+/** A whole payload as its preview writes it: its text, or its bytes when they are not text. */
+export const onOneLine = (payload: Bytes) => (payload.encoding === "utf8" ? payload.data : inHex(toBytes(payload)));
 
 /** The start of a payload on one line: its text, or its bytes when they are not text. */
 export function preview(payload: Bytes): string {
@@ -65,5 +79,5 @@ export function preview(payload: Bytes): string {
   }
   // four characters of base64 are three bytes
   const start = toBytes({ encoding: "base64", data: payload.data.slice(0, 44) });
-  return `0x${Array.from(start.subarray(0, 32), hex).join("")}${start.length > 32 ? "…" : ""}`;
+  return `${inHex(start.subarray(0, 32))}${start.length > 32 ? "…" : ""}`;
 }

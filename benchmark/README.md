@@ -536,7 +536,7 @@ nobody connected. The cases and the limit each was given before any number exist
 segments, consumer groups, signals, and `/ready` every second) over 4000 sealed segments and 100 groups, and fails when produce, consume or segment flushes
 get more than 5% slower. One node only: it does not measure the calls between the nodes of a cluster. Only a Linux run
 counts; in CI it is the `record_scan_ab` input of the benchmark workflow (`all`, `group_lag`,
-`console`, `console_parts`, which runs the streams, the lists, the groups in view and `/ready` of those tabs apart, each
+`console`, which also runs `routes`, the publish quotas of `quota` and the header's checks of `serving`, `console_parts`, which runs the streams, the lists, the groups in view and `/ready` of those tabs apart, each
 on a runner of its own, to tell which one a cost comes from, or `console_50k`, the same tabs over 50,000 segments, with
 what the console's mirror of the metadata asks of the broker timed against a copy of all of it). `AB_SEGMENTS` sets the
 number of segments.

@@ -1,6 +1,6 @@
 // The Rust half of generate-types.mjs: the types of what the terminal interface reads, and one request type for every
-// GET. It covers only what a GET or a login answers. The mutations are left out on purpose: a client that cannot name
-// one cannot send it.
+// GET and for each of the few changes in CHANGES. The other mutations are left out on purpose: a client that cannot
+// name one cannot send it.
 //
 // What the generated code stands on (Text, Int, Plain, words!, the traits) is written by hand in
 // tui/crates/malachi-client/src/wire.rs.
@@ -11,8 +11,28 @@ const REFUSAL = "Problem";
 const TEXTS = new Set(["Problem.type"]);
 // Reads the terminal interface has no use for: the token of a browser's form, and the audit the web console lists.
 const UNREAD = new Set(["/csrf", "/api/v1/audit", "/api/v1/audit/{audit_id}"]);
+// The only changes the terminal interface makes.
+const CHANGES = [
+  "/api/v1/topics/{topic}/records/send",
+  "/api/v1/topics/{topic}/policy/bind",
+  "/api/v1/topics/{topic}/delete",
+];
 // Names the generated file already uses for something else.
-const TAKEN = new Set(["Address", "Coverage", "Event", "Members", "Node", "Page", "Request", "Stream", "Text"]);
+const TAKEN = new Set([
+  "Address",
+  "Coverage",
+  "Event",
+  "Members",
+  "Mutation",
+  "Node",
+  "Page",
+  "Plan",
+  "Request",
+  "Result",
+  "Stream",
+  "Text",
+  "Value",
+]);
 const KEYWORDS = { type: "kind" };
 
 const words = (name) => name.split(/[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])/).filter(Boolean);
@@ -29,6 +49,16 @@ class Types {
     this.schemas = schemas;
     this.done = new Map();
     this.shapes = new Map();
+    this.sent = new Set();
+  }
+
+  /** Has the type of `schema`, and of all it holds, be one a request can carry. */
+  send(schema) {
+    if (schema.$ref) return this.send(this.schemas[refName(schema)]);
+    if (schema.type === "object" || schema.enum) this.sent.add(shapeOf(schema));
+    for (const part of [...(schema.anyOf ?? []), ...Object.values(schema.properties ?? {}), schema.items ?? {}]) {
+      if (Object.keys(part).length) this.send(part);
+    }
   }
 
   /** The Rust type of a component, declared the first time it is asked for. */
@@ -60,6 +90,7 @@ class Types {
       return some.length < schema.type.length ? `Option<${type}>` : type;
     }
     if (schema.enum) return this.declare(name, schema);
+    if (Object.keys(schema).every((key) => key === "description")) return "Value";
     switch (schema.type) {
       case "string":
         return "Text";
@@ -86,7 +117,7 @@ class Types {
   // Many answers carry the same small object: one type stands for all of them. It is named after its member alone
   // unless that name is taken.
   inline(name, field, schema) {
-    const shape = JSON.stringify(schema.properties, (key, value) => (key === "description" ? undefined : value));
+    const shape = shapeOf(schema);
     if (!this.shapes.has(shape)) {
       const short = pascal(field);
       const free = !this.schemas[short] && !this.done.has(short) && !TAKEN.has(short);
@@ -108,21 +139,55 @@ class Types {
     }
     if (schema.type !== "object" || !schema.properties) return this.of(schema, name);
     this.done.set(name, "");
+    const sent = this.sent.has(shapeOf(schema));
+    const derived = `Clone, Debug, Deserialize, PartialEq${sent ? ", Serialize" : ""}`;
     const fields = Object.entries(schema.properties).map(([field, inner]) => {
       const type = TEXTS.has(`${name}.${field}`) ? "Text" : this.of(inner, name + pascal(field), field);
       const optional = !(schema.required ?? []).includes(field) && !type.startsWith("Option<");
       const renamed = KEYWORDS[field] ? `    #[serde(rename = "${field}")]\n` : "";
-      return `${doc(inner.description, "    ")}${renamed}    pub ${KEYWORDS[field] ?? field}: ${optional ? `Option<${type}>` : type},\n`;
+      const left = sent && optional ? '    #[serde(skip_serializing_if = "Option::is_none")]\n' : "";
+      return `${doc(inner.description, "    ")}${renamed}${left}    pub ${KEYWORDS[field] ?? field}: ${optional ? `Option<${type}>` : type},\n`;
     });
     if (schema.additionalProperties === true) {
       fields.push("    /// The members that depend on the kind.\n    #[serde(flatten)]\n    pub members: Members,\n");
     }
-    this.done.set(
-      name,
-      `${doc(schema.description)}#[derive(Clone, Debug, Deserialize, PartialEq)]\npub struct ${name} {\n${fields.join("")}}\n`,
-    );
+    this.done.set(name, `${doc(schema.description)}#[derive(${derived})]\npub struct ${name} {\n${fields.join("")}}\n`);
     return name;
   }
+}
+
+/** What two schemas of one type have in common: all but their descriptions. */
+const shapeOf = ({ properties, enum: values }) =>
+  JSON.stringify(properties ?? values ?? {}, (key, value) => (key === "description" ? undefined : value));
+
+/** One change: what it asks for, what its dry run answers but for `expected`, which only goes back, and its result. */
+function change(path, paths, types) {
+  const schemaOf = ({ content }) => content["application/json"].schema;
+  const { post } = paths[path];
+  const dry = paths[`${path}/dry_run`].post;
+  const name = pascal(post.operationId);
+  const body = schemaOf(dry.requestBody);
+  const planned = refName(schemaOf(dry.responses["200"]));
+  const { expected: _back, ...properties } = types.schemas[planned].properties;
+  types.done.set(planned, "");
+  types.declare(planned, { ...types.schemas[planned], properties });
+  const empty = !types.schemas[refName(body)].properties;
+  const steps = path
+    .split(/\{(\w+)\}/)
+    .map((part, index) => (index % 2 ? `.part(&self.${part})` : part && `.literal("${part}")`))
+    .filter(Boolean);
+  const fields = post.parameters.map((one) => `    pub ${one.name}: String,\n`);
+  if (!empty) fields.push(`    pub body: ${types.component(refName(body))},\n`);
+  return [
+    `/// \`POST ${path}\`: ${post.summary}.\n#[derive(Clone, Debug, PartialEq)]\n` +
+      `pub struct ${name} {\n${fields.join("")}}\n`,
+    `impl Mutation for ${name} {\n    type Plan = ${planned};\n` +
+      `    type Done = ${types.of(schemaOf(post.responses["200"]), `${name}Done`)};\n\n` +
+      `    fn address(&self) -> Address {\n        Address::default()\n` +
+      `${steps.map((step) => `            ${step}\n`).join("")}    }\n\n` +
+      "    fn body(&self) -> serde_json::Result<Value> {\n" +
+      `        ${empty ? "Ok(Value::Object(Members::new()))" : "serde_json::to_value(&self.body)"}\n    }\n}\n`,
+  ];
 }
 
 function covered(name, { properties = {} }) {
@@ -217,21 +282,28 @@ function request(path, operation, parameters, types) {
 
 export function generateRust({ components, paths }) {
   const types = new Types(components.schemas);
-  types.component(REFUSAL);
   const requests = [];
   const answers = new Set();
+  // before anything is declared: what a change carries has to be writable wherever else it is read
+  const changes = CHANGES.filter((path) => paths[path]);
+  for (const path of changes) {
+    types.send(paths[`${path}/dry_run`].post.requestBody.content["application/json"].schema);
+  }
   for (const [path, { get }] of Object.entries(paths)) {
     if (!get || UNREAD.has(path)) continue;
     const { lines, answer } = request(path, get, components.parameters, types);
     requests.push(...lines);
     if (answer) answers.add(answer);
   }
+  for (const path of changes) requests.push(...change(path, paths, types));
+  types.component(REFUSAL);
   const declared = [...types.done].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, text]) => text);
   const coverage = [...answers].sort().map((name) => covered(name, components.schemas[name]));
   return [
     "// Generated by assets/scripts/generate-types.mjs from docs/api/openapi.json. Do not edit.\n",
-    "use std::collections::BTreeMap;\n\nuse serde::Deserialize;\n",
-    "use crate::wire::{\n    Address, Covered, Coverage, Download, Event, Int, Members, Page, Paged, Plain, Read, Request, Stream, Text, words,\n};\n",
+    "use std::collections::BTreeMap;\n\nuse serde::{Deserialize, Serialize};\nuse serde_json::Value;\n",
+    "use crate::wire::{\n    Address, Covered, Coverage, Download, Event, Int, Members, Mutation, Page, Paged, Plain, Read, Request, Stream, Text,\n" +
+      "    words,\n};\n",
     ...declared,
     ...coverage,
     ...requests,

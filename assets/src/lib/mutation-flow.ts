@@ -1,6 +1,6 @@
 import { type QueryClient, type QueryKey, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { followNotice, notify } from "../components/malachi/toaster";
+import { followNotice, type NoticeAction, notify } from "../components/malachi/toaster";
 import type { Problem } from "../generated/api";
 import { ApiError, NotSentError, read } from "./api";
 import { type Confirmation, confirmationFor } from "./confirmation";
@@ -51,6 +51,10 @@ export type Change<P extends MutationPath> = {
   label: string;
   /** The reads it changes, refreshed once it is applied. */
   invalidates: QueryKey[];
+  /** What the notice of its success says, for a change whose result is what the reader came for. */
+  done?: (result: MutationResult<P>) => { title: string; description: string; actions: NoticeAction[] };
+  /** What to say, and where to look, when nobody knows whether it happened. */
+  unknown?: { title: string; hint: string; look: { label: string; path: string } };
 };
 
 const auditPath = (auditId: string) => `/access?tab=audit&audit_id=${encodeURIComponent(auditId)}`;
@@ -66,6 +70,18 @@ export function auditActions(auditId: string | undefined, { t }: Translator) {
 
 // `outcome_unknown` on a problem says the change may have been applied: never "nothing was applied" then.
 const mayHaveApplied = (problem: Problem) => problem.reason === "outcome_unknown";
+
+/** How old what the node answers from may be: the broker's copy of the metadata, and the console's sample of it. */
+export const samplesTurnMs = 2_100;
+
+// The read right after a change is answered from before it, and the next one of a list may be 10 seconds away.
+function refresh(client: QueryClient, keys: QueryKey[]) {
+  const read = () => {
+    for (const key of keys) void client.invalidateQueries({ queryKey: key });
+  };
+  read();
+  if (keys.length > 0) setTimeout(read, samplesTurnMs);
+}
 
 /**
  * Sends `change` with the `expected` its dry run answered, and says how it ended in a notice whose id is `notice`.
@@ -97,13 +113,16 @@ export async function commit<P extends MutationPath>(
 
   switch (outcome.kind) {
     case "done": {
-      for (const key of change.invalidates) void client.invalidateQueries({ queryKey: key });
+      refresh(client, change.invalidates);
       const auditId = (outcome.result as { audit_id?: string }).audit_id;
+      const said = change.done?.(outcome.result);
       notify({
         id: notice,
-        title: t("mutation.done", { what }),
-        ...(auditId ? { description: t("mutation.audit_id", { audit_id: auditId }) } : {}),
-        actions: auditActions(auditId, i18n),
+        title: said?.title ?? t("mutation.done", { what }),
+        ...(said || auditId
+          ? { description: said?.description ?? t("mutation.audit_id", { audit_id: auditId ?? "" }) }
+          : {}),
+        actions: [...(said?.actions ?? []), ...auditActions(auditId, i18n)],
         timeout: 10_000,
       });
       break;
@@ -130,16 +149,23 @@ export async function commit<P extends MutationPath>(
       });
       break;
     }
-    case "unknown":
+    case "unknown": {
+      const { unknown } = change;
       notify({
         id: notice,
         title: t("mutation.unknown_title", { what }),
-        description: t("mutation.unknown_hint"),
-        actions: auditActions(outcome.problem?.audit_id as string | undefined, i18n),
+        description: unknown?.hint ?? t("mutation.unknown_hint"),
+        actions: [
+          ...(unknown
+            ? [{ label: unknown.look.label, onClick: () => followNotice(unknown.look.path), closes: true }]
+            : []),
+          ...auditActions(outcome.problem?.audit_id as string | undefined, i18n),
+        ],
         timeout: 0,
         urgent: true,
       });
       break;
+    }
     case "not_sent":
       notify({ id: notice, title: t(`mutation.not_sent.${outcome.why}`, { what }), timeout: 0 });
       break;
@@ -168,7 +194,8 @@ async function send<P extends MutationPath>(
     if (!(error instanceof ApiError)) return { kind: "unknown" };
     const { problem } = error;
     if (problem.type === "errors.mutations.state_changed") return { kind: "stale", problem };
-    if (mayHaveApplied(problem)) return { kind: "unknown", problem };
+    // a proxy that gave up on the node cannot say whether the change was made
+    if (mayHaveApplied(problem) || (!error.explained && problem.status >= 500)) return { kind: "unknown", problem };
     return { kind: "refused", error };
   }
 }

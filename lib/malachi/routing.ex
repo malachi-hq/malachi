@@ -123,8 +123,15 @@ defmodule Malachi.Routing do
   """
   @spec read_topic_routes(Metadata.topic_name()) :: {:ok, map()} | {:error, term()}
   def read_topic_routes(topic) do
-    with {:ok, metadata} <- read_metadata(topic, @route_keys), do: topic_routes(metadata, topic)
+    with {:ok, metadata} <- read_topic_metadata(topic), do: topic_routes(metadata, topic)
   end
+
+  @doc """
+  What `read_topic_routes/1` answers from, read the same way: the topics, ranges and segments of the vnode that owns
+  `topic`. For a caller that needs more of them than a client is told, such as each range's parents.
+  """
+  @spec read_topic_metadata(Metadata.topic_name()) :: {:ok, Metadata.t()} | {:error, term()}
+  def read_topic_metadata(topic), do: read_metadata(topic, @route_keys)
 
   @doc """
   Whether consumer `group` of `topic` exists (`Malachi.Metadata.group_known?/3`), read where

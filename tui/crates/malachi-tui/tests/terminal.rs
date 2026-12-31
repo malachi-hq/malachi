@@ -20,7 +20,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 #[allow(dead_code, unreachable_pub, reason = "each test crate uses the part it needs")]
 mod fake_node;
 
-use fake_node::{FakeNode, Reply, TOKEN, examples, snapshot};
+use fake_node::{FakeNode, Reply, TOKEN, changes, examples, snapshot};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_malachi-tui");
 const CODE: &str = "Zm9vYmFyYmF6cXV4-a-code";
@@ -255,6 +255,9 @@ fn the_ten_sections_with_the_keyboard_alone() {
     tty.keys("/pay\r\r");
     tty.wait_for("› payments");
     tty.keys("?");
+    tty.wait_for("Overview");
+    // the rest of them are further down
+    tty.keys("\x1b[6~");
     tty.wait_for("Commands");
     tty.keys(ESC);
     tty.wait_until("the help closed", |tty| !tty.text().contains("Commands"));
@@ -449,6 +452,72 @@ fn without_the_mouse_the_terminal_keeps_it() {
     tty.keys("q");
     let (_, raw) = tty.end();
     assert!(!raw.contains("?1000h") && !raw.contains("?1006h") && !raw.contains("?1003h"));
+}
+
+#[test]
+fn a_copy_goes_to_the_terminal_and_nothing_a_producer_wrote_does() {
+    // what a record holds is a code for the clipboard as well, of the producer's choosing
+    let hostile = "\x1b]52;c;aG9zdGlsZQ==\x07";
+    let (mut detail, node) = (serde_json::Value::Null, FakeNode::start());
+    for (path, example) in examples() {
+        if path == "/api/v1/topics/{topic}/records/{cursor}" {
+            detail = example;
+        }
+    }
+    detail["key"] = serde_json::json!({ "encoding": "utf8", "data": hostile });
+    let ending = serde_json::json!({
+        "matching": 1, "scanned": 1, "consumed_bytes": 412, "elapsed_ms": 4, "next": "resume-1",
+        "reason": "exhausted", "approximate": false,
+    });
+    let found = [("e.1", "data", serde_json::json!({ "records": [detail] })), ("e.2", "done", ending)];
+    node.always("/api/v1/records", Reply::events(&found));
+    for environment in [&[][..], &[("NO_COLOR", "1")][..]] {
+        let mut tty = Tty::signed_in(&node, &[], environment);
+        tty.keys("6");
+        // a search is about a topic, which is known once the live view tells of one
+        tty.wait_for("Topic audit");
+        tty.keys("\r");
+        tty.wait_for("Reached the end");
+        tty.keys("\x1b[Z\r");
+        tty.wait_for("y copy  w save value");
+        tty.keys("y");
+        tty.wait_for("Sent the key to the terminal's clipboard");
+        tty.keys("q");
+        let (ended, raw) = tty.end();
+        assert!(ended);
+        let copied: Vec<_> = raw.split("\x1b]52;").skip(1).map(|rest| rest.split('\x07').next().unwrap()).collect();
+        assert_eq!(copied, ["c;G101MjtjO2FHOXpkR2xzWlE9PQc="]);
+    }
+}
+
+#[test]
+fn a_record_is_sent_with_the_lines_that_were_pasted_and_shows_as_text_alone() {
+    const SEND: &str = "/api/v1/topics/orders/records/send";
+    let node = FakeNode::start();
+    for (path, answer) in changes("orders") {
+        node.always(&path, Reply::json(200, &answer));
+    }
+    let mut tty = Tty::signed_in(&node, &[], &[]);
+    tty.keys("2");
+    tty.wait_for("payments");
+    tty.keys("/orders\rn");
+    tty.wait_for("Send a record to orders");
+    // a terminal pastes the end of a line as the key that ends one; what it holds may be a code for the clipboard
+    tty.keys("order-10\t\t\x1b[200~{\r\t\"id\": 10\r}\x07]52;c;aG9zdGlsZQ==\x07\x1b[201~");
+    tty.wait_for("\"id\": 10");
+    tty.keys("\t\t\t\r");
+    tty.wait_for("Goes to  range 3");
+    assert_eq!(node.seen_at(SEND), []);
+    tty.keys("\t\r");
+    tty.wait_for("Sent to range 3");
+    let sent: serde_json::Value = serde_json::from_str(&node.seen_at(SEND)[0].body).unwrap();
+    assert_eq!(sent["key"]["data"], "order-10");
+    assert_eq!(sent["value"]["data"], "{\n\t\"id\": 10\n}\x07]52;c;aG9zdGlsZQ==\x07");
+    tty.keys("\r");
+    tty.wait_until("the dialog closed", |tty| !tty.text().contains("Sent to range 3"));
+    tty.keys("q");
+    let (ended, raw) = tty.end();
+    assert!(ended && !raw.contains('\x07'), "what was pasted reached the terminal as it was");
 }
 
 #[test]

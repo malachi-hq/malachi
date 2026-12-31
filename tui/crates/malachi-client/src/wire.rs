@@ -1,9 +1,10 @@
 //! What the generated types stand on: how a value of the API reads, and what a request is.
 
-use std::fmt::{self, Display, Write as _};
+use std::fmt::{self, Debug, Display, Write as _};
 
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, SeqAccess, Visitor};
+use serde_json::Value;
 
 use crate::generated::api::Total;
 pub use crate::text::Text;
@@ -12,7 +13,7 @@ pub use crate::text::Text;
 pub type Int = i128;
 
 /// The members of a problem that depend on its kind.
-pub type Members = serde_json::Map<String, serde_json::Value>;
+pub type Members = serde_json::Map<String, Value>;
 
 /// Declares the words one member can have. A word newer than this client is kept as `Other`, never refused.
 macro_rules! words {
@@ -55,6 +56,12 @@ macro_rules! words {
                     $($word => Self::$variant,)+
                     _ => Self::Other(word),
                 })
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.word())
             }
         }
     };
@@ -192,6 +199,23 @@ pub trait Event: Sized + Send {
     /// # Errors
     /// When `data` is not what such an event carries.
     fn parse(name: &str, data: &str) -> serde_json::Result<Option<Self>>;
+}
+
+/// A change to the cluster. The generated file declares the only ones this client can ask for.
+pub trait Mutation: Clone + Debug + PartialEq + Send + Sync {
+    /// What the node says it would do.
+    type Plan: Clone + Debug + DeserializeOwned + PartialEq + Send;
+    /// What it answers once it did it.
+    type Done: Clone + Debug + DeserializeOwned + PartialEq + Send;
+
+    /// Its path. That of its dry run is under it.
+    fn address(&self) -> Address;
+
+    /// What it sends, without what it was computed against.
+    ///
+    /// # Errors
+    /// When it is not an object, which no change of the API is.
+    fn body(&self) -> serde_json::Result<Value>;
 }
 
 /// A read that answers in pages.

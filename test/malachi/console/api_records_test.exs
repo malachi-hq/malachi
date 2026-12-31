@@ -8,8 +8,12 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.AuditLog
   alias Malachi.Auth.AclStore
   alias Malachi.BrokerServer
+  alias Malachi.Cluster.HashRing
+  alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Sampler
+  alias Malachi.Console.Samples
+  alias Malachi.Consumer.CoordinatorRouter
   alias Malachi.DataPlaneRouter
   alias Malachi.Keyspace
   alias Malachi.Log.Record
@@ -17,6 +21,7 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.Position
   alias Malachi.RecordScan.Events
   alias Malachi.RecordScan.Governor
+  alias Malachi.Routing
   alias Malachi.Test.AccessHelper
   alias Malachi.Test.ApiContract
   alias Malachi.Test.HttpClient
@@ -471,8 +476,13 @@ defmodule Malachi.Console.ApiRecordsTest do
     entries =
       AuditLog.get_events_by_type(:records_inspected, 50) ++ AuditLog.get_events_by_type(:records_inspection_ended, 50)
 
-    assert Enum.any?(entries, &(&1.event_type == :records_inspected and &1.metadata.topic == topic))
-    assert Enum.any?(entries, &(&1.event_type == :records_inspection_ended and &1.metadata.topic == topic))
+    session = Access.session_digest(ctx.token)
+
+    for type <- [:records_inspected, :records_inspection_ended] do
+      assert %{metadata: %{session: ^session, via: :login}} =
+               Enum.find(entries, &(&1.event_type == type and &1.metadata.topic == topic))
+    end
+
     refute inspect(entries) =~ "a-secret-key"
   end
 
@@ -527,6 +537,34 @@ defmodule Malachi.Console.ApiRecordsTest do
       assert value.headers["content-disposition"] == ~s(attachment; filename="record-value.bin")
       assert value.headers["x-content-type-options"] == "nosniff"
       assert value.headers["cache-control"] == "no-store"
+    end
+
+    test "a record stored since the last sample of the metadata opens at once", ctx do
+      Sampler.clear()
+      Application.put_env(:malachi, :console_sample_ms, 60_000)
+      on_exit(&Sampler.clear/0)
+      {:ok, _before} = Samples.metadata()
+      topic = topic_with([Record.new("new", key: "k")])
+      cursor = Events.cursor(%{id: {topic, 0}, parents: []}, 0)
+
+      assert %{status: 200, json: %{"value" => %{"data" => "new"}}} = get(ctx.token, record_path(topic, cursor))
+    end
+
+    test "a record still opens from the sample when the control plane does not answer", ctx do
+      topic = topic_with([Record.new("known", key: "k")])
+      %{"cursor" => cursor} = first_record(ctx.token, topic)
+      # a ring that routes the topic nowhere, as one read while it changes
+      key = {CoordinatorRouter, :topology}
+      original = :persistent_term.get(key, nil)
+
+      on_exit(fn ->
+        if original, do: :persistent_term.put(key, original), else: :persistent_term.erase(key)
+      end)
+
+      :ok = CoordinatorRouter.put_topology(HashRing.new(), %{})
+      assert {:error, :unavailable} = Routing.read_topic_metadata(topic)
+
+      assert %{status: 200, json: %{"value" => %{"data" => "known"}}} = get(ctx.token, record_path(topic, cursor))
     end
 
     test "a value too large to inline has its URL, which serves it byte for byte", ctx do
@@ -625,11 +663,12 @@ defmodule Malachi.Console.ApiRecordsTest do
       %{"cursor" => cursor} = first_record(ctx.token, topic)
 
       assert %{status: 200} = get(ctx.token, record_path(topic, cursor) <> "/value")
+      session = Access.session_digest(ctx.token)
       AuditLog.flush()
 
       assert Enum.any?(
                AuditLog.get_events_by_type(:records_inspected, 50),
-               &(&1.metadata.topic == topic and &1.metadata.mode == "record_value")
+               &match?(%{topic: ^topic, mode: "record_value", session: ^session, via: :login}, &1.metadata)
              )
 
       pid = Process.whereis(Malachi.AuditLog)

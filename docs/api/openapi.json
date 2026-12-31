@@ -257,7 +257,7 @@
     "/cli/token": {
       "post": {
         "operationId": "redeemCli",
-        "summary": "Exchange an approved code for a terminal's read-only session",
+        "summary": "Exchange an approved code for a terminal's session",
         "tags": [
           "session"
         ],
@@ -2292,6 +2292,7 @@
                       "node": "malachi@node-1",
                       "username": "ana",
                       "ip": "192.0.2.10",
+                      "via": "terminal",
                       "ip_binding": true,
                       "created_at": "2026-12-28T11:00:00Z",
                       "last_activity": "2026-12-28T11:59:58Z",
@@ -2889,6 +2890,167 @@
             "$ref": "#/components/responses/Problem"
           }
         }
+      }
+    },
+    "/api/v1/topics/{topic}/records/send/dry_run": {
+      "post": {
+        "operationId": "sendRecordDryRun",
+        "summary": "Send a record to a topic: where it would go",
+        "tags": [
+          "topics"
+        ],
+        "x-required-role": "editor",
+        "parameters": [
+          {
+            "name": "topic",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendRecordDryRunRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendRecordPlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "411": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "description": "Takes the topic's produce permission on top of the role."
+      }
+    },
+    "/api/v1/topics/{topic}/records/send": {
+      "post": {
+        "operationId": "sendRecord",
+        "summary": "Send a record to a topic",
+        "tags": [
+          "topics"
+        ],
+        "x-required-role": "editor",
+        "parameters": [
+          {
+            "name": "topic",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendRecordRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendRecordResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "411": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "428": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "description": "Takes the topic's produce permission on top of the role."
       }
     },
     "/api/v1/topics/{topic}/policy/bind/dry_run": {
@@ -7873,7 +8035,7 @@
           },
           "read_only": {
             "type": "boolean",
-            "description": "True for an API token and for a terminal's session, which no mutation accepts whatever their owner's role."
+            "description": "True for an API token, which no mutation accepts whatever its owner's role."
           },
           "role": {
             "anyOf": [
@@ -8517,11 +8679,11 @@
               "errors.auth.host_rejected",
               "errors.auth.invalid_credentials",
               "errors.auth.missing_role",
-              "errors.auth.read_only_session",
               "errors.auth.read_only_token",
               "errors.auth.session_expired",
               "errors.auth.session_invalid",
               "errors.auth.session_rejected",
+              "errors.auth.terminal_cannot_approve",
               "errors.auth.token_expired",
               "errors.auth.token_invalid",
               "errors.auth.unauthenticated",
@@ -8571,6 +8733,7 @@
               "errors.ranges.offset_not_accepted",
               "errors.ranges.seal_interrupted",
               "errors.records.audit_unavailable",
+              "errors.records.backlog_full",
               "errors.records.busy",
               "errors.records.forbidden",
               "errors.records.gone",
@@ -8579,7 +8742,12 @@
               "errors.records.invalid_parameter",
               "errors.records.node_unavailable",
               "errors.records.not_found",
+              "errors.records.not_stored",
+              "errors.records.produce_forbidden",
+              "errors.records.publish_rate_limited",
+              "errors.records.quota_too_small",
               "errors.records.read_failed",
+              "errors.records.send_unknown",
               "errors.records.too_many_ranges",
               "errors.records.unavailable",
               "errors.records.unknown_range",
@@ -10554,6 +10722,366 @@
           "unsupported_nodes"
         ]
       },
+      "SendRecordDryRunRequest": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Bytes"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null, or left out, is a record without a key."
+          },
+          "value": {
+            "$ref": "#/components/schemas/Bytes"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "$ref": "#/components/schemas/Bytes"
+                },
+                "value": {
+                  "$ref": "#/components/schemas/Bytes"
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ]
+            }
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "description": "A record, its parts as a record is read. The whole body holds at most 64 KiB. The header `malachi-ttl-ms` asks for a lifetime; `malachi-expires-at-ms` is the broker's and is refused."
+      },
+      "SendRecordExpected": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "object",
+            "properties": {
+              "root": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "root"
+            ]
+          }
+        },
+        "required": [
+          "topic"
+        ]
+      },
+      "SendRecordPlan": {
+        "type": "object",
+        "properties": {
+          "mutation": {
+            "type": "string",
+            "enum": [
+              "topics.records.send"
+            ]
+          },
+          "target": {
+            "type": "object",
+            "properties": {
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "topic"
+            ]
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SendRecordExpected"
+          },
+          "plan": {
+            "type": "object",
+            "properties": {
+              "state_machines": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "changes": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Change"
+                }
+              },
+              "segments_sealed": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "topic": {
+                      "type": "string"
+                    },
+                    "range": {
+                      "type": "integer",
+                      "format": "int64",
+                      "minimum": 0
+                    },
+                    "segment": {
+                      "type": "integer",
+                      "format": "int64",
+                      "minimum": 0
+                    },
+                    "offset": {
+                      "type": "integer",
+                      "format": "int64",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "topic",
+                    "range",
+                    "segment",
+                    "offset"
+                  ]
+                }
+              },
+              "copies_fenced": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "cursors_moved": {
+                "type": "array",
+                "items": {}
+              },
+              "topics": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "count": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0
+                  },
+                  "names": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "count",
+                  "names"
+                ]
+              },
+              "records": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Total"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "record": {
+                "type": "object",
+                "properties": {
+                  "range": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0,
+                    "description": "Where it would go now; a range that splits meanwhile changes it."
+                  },
+                  "key_bytes": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "int64",
+                    "minimum": 0,
+                    "description": "Null for a record without a key."
+                  },
+                  "value_bytes": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0
+                  },
+                  "headers": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0
+                  },
+                  "headers_bytes": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0
+                  },
+                  "ttl_ms": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "int64",
+                    "minimum": 0,
+                    "description": "How long it would live, or null for as long as retention keeps it."
+                  }
+                },
+                "required": [
+                  "range",
+                  "key_bytes",
+                  "value_bytes",
+                  "headers",
+                  "headers_bytes",
+                  "ttl_ms"
+                ]
+              }
+            },
+            "required": [
+              "state_machines",
+              "changes",
+              "segments_sealed",
+              "copies_fenced",
+              "cursors_moved",
+              "topics",
+              "records",
+              "record"
+            ]
+          },
+          "audit_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mutation",
+          "target",
+          "expected",
+          "plan",
+          "audit_id"
+        ]
+      },
+      "SendRecordRequest": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Bytes"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null, or left out, is a record without a key."
+          },
+          "value": {
+            "$ref": "#/components/schemas/Bytes"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "$ref": "#/components/schemas/Bytes"
+                },
+                "value": {
+                  "$ref": "#/components/schemas/Bytes"
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ]
+            }
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SendRecordExpected"
+          }
+        },
+        "required": [
+          "value",
+          "expected"
+        ],
+        "description": "`expected` is what the dry run answered, unchanged."
+      },
+      "SendRecordResult": {
+        "type": "object",
+        "properties": {
+          "mutation": {
+            "type": "string",
+            "enum": [
+              "topics.records.send"
+            ]
+          },
+          "target": {
+            "type": "object",
+            "properties": {
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "topic"
+            ]
+          },
+          "result": {
+            "type": "object",
+            "properties": {
+              "topic": {
+                "type": "string"
+              },
+              "range": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "offset": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "cursor": {
+                "type": "string",
+                "description": "Names the record, for `/api/v1/topics/{topic}/records/{cursor}`."
+              },
+              "timestamp_ms": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "topic",
+              "range",
+              "offset",
+              "cursor",
+              "timestamp_ms"
+            ]
+          },
+          "audit_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mutation",
+          "target",
+          "result",
+          "audit_id"
+        ]
+      },
       "Session": {
         "type": "object",
         "properties": {
@@ -10572,6 +11100,14 @@
           },
           "ip": {
             "type": "string"
+          },
+          "via": {
+            "type": "string",
+            "description": "How it was opened: by a login, or by a terminal whose login was approved in the browser.",
+            "enum": [
+              "login",
+              "terminal"
+            ]
           },
           "ip_binding": {
             "type": "boolean"
@@ -10594,6 +11130,7 @@
           "node",
           "username",
           "ip",
+          "via",
           "ip_binding",
           "created_at",
           "last_activity",
@@ -10827,12 +11364,46 @@
           "actual"
         ]
       },
+      "Serving": {
+        "type": "object",
+        "description": "Whether this node takes reads and writes now. It takes both when `failing` is empty.",
+        "properties": {
+          "reads": {
+            "type": "boolean"
+          },
+          "writes": {
+            "type": "boolean"
+          },
+          "failing": {
+            "type": "array",
+            "description": "The checks that fail, the one that explains the most first. A check whose source did not answer fails.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "broker",
+                "metadata_read",
+                "control_plane",
+                "replica_floor",
+                "active_segments"
+              ]
+            }
+          }
+        },
+        "required": [
+          "reads",
+          "writes",
+          "failing"
+        ]
+      },
       "StreamError": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
             "description": "A translation key."
+          },
+          "serving": {
+            "$ref": "#/components/schemas/Serving"
           }
         },
         "required": [
@@ -10905,13 +11476,16 @@
               "changed",
               "removed"
             ]
+          },
+          "serving": {
+            "$ref": "#/components/schemas/Serving"
           }
         },
         "required": [
           "system",
           "topics"
         ],
-        "description": "What changed since the event before."
+        "description": "What changed since the event before. `serving` is there only when it changed, here as in an `error`."
       },
       "StreamSnapshot": {
         "type": "object",
@@ -10927,12 +11501,24 @@
           },
           "available": {
             "type": "boolean"
+          },
+          "serving": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Serving"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null until the node first found out, which an event tells."
           }
         },
         "required": [
           "system",
           "topics",
-          "available"
+          "available",
+          "serving"
         ]
       },
       "SystemSeries": {

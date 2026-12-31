@@ -52,6 +52,7 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Consumer.CoordinatorRouter
+  alias Malachi.CrashReport
   alias Malachi.I18n
   alias Malachi.Log.Expiry
   alias Malachi.Metadata
@@ -394,6 +395,23 @@ defmodule Malachi.BrokerServer do
     do: :gen_server.send_request(server, {:stream_produce, range_id, records, ctx}, label, reqids)
 
   @doc """
+  The append of `send_stream_produce/6`, sent without a stream and waited for up to `timeout` ms: `{:ok, placements}`,
+  its refusal, or `{:error, {:no_answer, why}}` when the broker did not answer, which says nothing of whether the
+  records were stored. The exit's own text holds the request, records included, so only its kind is returned. As with
+  `produce/3`, whoever puts a client's records in here must ask the topic's backlog quota first.
+  """
+  @spec append(GenServer.server(), Malachi.Metadata.range_id(), [Malachi.Log.Record.t()], timeout()) ::
+          {:ok, %{Malachi.Metadata.range_id() => {non_neg_integer(), non_neg_integer()}}} | {:error, term()}
+  def append(server, range_id, records, timeout \\ @produce_call_timeout) do
+    {reply, _scale} = GenServer.call(server, {:stream_produce, range_id, records, Ctx.get_current()}, timeout)
+    reply
+  catch
+    :exit, {reason, _call} when reason in [:timeout, :noproc] -> {:error, {:no_answer, reason}}
+    :exit, {{:nodedown, _node}, _call} -> {:error, {:no_answer, :nodedown}}
+    :exit, _reason -> {:error, {:no_answer, :crashed}}
+  end
+
+  @doc """
   Routes, replicates and commits records; returns `{:ok, placements}` or an error. The in-process produce
   of a whole topic: from any node, each range's records are planned into its active segment wherever that
   segment is led, unlike a producer stream's append (`send_stream_produce/6`), which is refused with
@@ -441,6 +459,17 @@ defmodule Malachi.BrokerServer do
   """
   @spec metadata_ready?(GenServer.server(), timeout()) :: boolean()
   def metadata_ready?(server, timeout \\ 1_000), do: GenServer.call(server, :metadata_ready?, timeout)
+
+  @typedoc """
+  What a broker says of itself: `:metadata`, `:local` with no control plane to read, `:unread` while some vnode was
+  never read, or `{:read, age_ms}` with how long ago the one read longest ago was; and whether the brokers it knows
+  alive are too few for a new segment (`Malachi.Broker.below_replica_floor?/2`).
+  """
+  @type standing :: %{metadata: :local | :unread | {:read, non_neg_integer()}, below_replica_floor: boolean()}
+
+  @doc "What this broker says of itself, from its state alone (`t:standing/0`). It exits when the broker does not answer."
+  @spec standing(GenServer.server(), timeout()) :: standing()
+  def standing(server, timeout \\ 5_000), do: GenServer.call(server, :standing, timeout)
 
   @doc """
   Runs one control plane reconcile **synchronously** and returns once its result has been applied.
@@ -973,6 +1002,12 @@ defmodule Malachi.BrokerServer do
     {:reply, all_vnodes_seen?(state), state}
   end
 
+  def handle_call(:standing, _from, %{broker: broker} = state) do
+    {:reply,
+     %{metadata: metadata_standing(state), below_replica_floor: Broker.below_replica_floor?(broker, broker.brokers)},
+     state}
+  end
+
   def handle_call({:read, range_id, offset, max_records}, _from, state) do
     {:reply, Broker.read(state.broker, range_id, offset, max_records, &read_replica/4), state}
   end
@@ -1371,7 +1406,8 @@ defmodule Malachi.BrokerServer do
           end
         catch
           :exit, reason ->
-            Logger.warning(I18n.t(:group_flush_failed, pipeline: inspect(pipeline), reason: inspect(reason)))
+            reason = inspect(CrashReport.reason(reason))
+            Logger.warning(I18n.t(:group_flush_failed, pipeline: inspect(pipeline), reason: reason))
             false
         end
       end)
@@ -1409,6 +1445,9 @@ defmodule Malachi.BrokerServer do
     if state.replication && Process.alive?(state.replication), do: GenServer.stop(state.replication)
     :ok
   end
+
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status)
 
   # --- internals ---
 
@@ -2420,6 +2459,18 @@ defmodule Malachi.BrokerServer do
 
   defp all_vnodes_seen?(state) do
     state.broker.dsrsm |> DSRSM.vnode_ids() |> Enum.all?(&is_map_key(state.vnodes_read_at, &1))
+  end
+
+  defp metadata_standing(%{metadata_refresh: nil}), do: :local
+
+  defp metadata_standing(state) do
+    if all_vnodes_seen?(state) do
+      vnodes = DSRSM.vnode_ids(state.broker.dsrsm)
+      now = now_ms()
+      {:read, vnodes |> Enum.map(&max(0, now - Map.fetch!(state.vnodes_read_at, &1))) |> Enum.max(fn -> 0 end)}
+    else
+      :unread
+    end
   end
 
   # Whether this broker holds a view of `topic`'s metadata that it is entitled to answer from. Without a

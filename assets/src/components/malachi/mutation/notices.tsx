@@ -71,11 +71,16 @@ export function StaleNotice({
 export function RefusalNotice({
   error,
   unknown = false,
+  heading,
+  hint,
   onPreview,
   onRefresh,
 }: {
   error?: unknown;
   unknown?: boolean;
+  /** What an unknown outcome is called, and what to do about it, when the change has its own words. */
+  heading?: string | undefined;
+  hint?: string | undefined;
   onPreview?: () => void;
   onRefresh?: () => void;
 }) {
@@ -90,10 +95,11 @@ export function RefusalNotice({
       <CircleAlertIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-state-damaged" />
       <div className="min-w-0 flex-1">
         <div className="text-base font-medium">
-          {unknown ? t("mutation.unknown_heading") : t("mutation.refused_heading")}
+          {unknown ? (heading ?? t("mutation.unknown_heading")) : t("mutation.refused_heading")}
         </div>
-        {described ? <div className="mt-0.5 text-sm break-words">{described.message}</div> : null}
-        {unknown ? <div className="mt-0.5 text-sm">{t("mutation.unknown_hint")}</div> : null}
+        {/* The words of a refusal say to try again, which is what must not be done when nobody knows. */}
+        {described && !unknown ? <div className="mt-0.5 text-sm break-words">{described.message}</div> : null}
+        {unknown ? <div className="mt-0.5 text-sm">{hint ?? t("mutation.unknown_hint")}</div> : null}
         {described?.detail ? (
           <div className="mt-0.5 font-mono text-xs break-words text-muted-foreground">{described.detail}</div>
         ) : null}

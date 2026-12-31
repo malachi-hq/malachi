@@ -60,12 +60,16 @@ defmodule Malachi.Console.Access do
   has applied it; a node cut off from the leader goes on admitting a revoked token until it rejoins, and
   only an expiry, or that cutoff when one is set, bounds that.
 
-  ## Terminal sessions are read-only
+  ## Terminal sessions
 
-  A session a terminal got through the browser (`Malachi.Console.CliLogin`) has the role of the user who
-  approved it, and changes nothing: `admit/3` refuses it every method but `GET` and `HEAD` as
-  `{:error, :read_only_session}`, whichever route it is for. So neither can approve another terminal, which is
-  what `POST /cli/authorize` does, and one that leaks is not renewed by whoever has it.
+  A session a terminal got through the browser (`Malachi.Console.CliLogin`) does what the user who approved it may
+  do, with one exception: it does not approve another terminal, which is what `POST /cli/authorize` does, and is
+  refused there as `{:error, :terminal_cannot_approve}`. So whoever holds one that leaked cannot renew it by itself.
+  That bounds a session and not an administrator, who can create an account and sign in as it.
+
+  What a request is recorded with says which session made it, by its digest, and `via` whether it was a terminal's,
+  on every route. So does the entry of a change it made to an account or a permission, of a record it sent, and of
+  records it read. The entry of any other change holds the `audit_id` of the request.
 
   ## Rate limits
 
@@ -104,7 +108,7 @@ defmodule Malachi.Console.Access do
   @typedoc """
   Who is asking. `session` is the digest of the credential (`session_digest/1`), a session's or an API
   token's; `api_token` is set only for the latter. `via` is how a session was opened, and `nil` without one.
-  An API token and a terminal's session make the subject read-only (`read_only?/1`).
+  An API token makes the subject read-only (`read_only?/1`).
   """
   @type subject :: %{
           username: String.t() | nil,
@@ -128,7 +132,8 @@ defmodule Malachi.Console.Access do
           | {:error, :session_expired | :session_hijack_attempt | :invalid_session | :principal_unavailable}
           | {:error, :invalid_api_token | :api_token_expired}
           | {:error, :rate_limit_exceeded, non_neg_integer()}
-          | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t() | nil}
+          | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t() | nil,
+             SessionManager.via() | nil}
 
   @capabilities %{
     viewer: [:read_cluster],
@@ -142,6 +147,9 @@ defmodule Malachi.Console.Access do
     {["api", "v1", "policies", :param, "define"], :editor, Malachi.Console.Mutations.DefinePolicy},
     {["api", "v1", "policies", :param, "delete"], :editor, Malachi.Console.Mutations.DeletePolicy},
     {["api", "v1", "topics", :param, "policy", "bind"], :editor, Malachi.Console.Mutations.BindTopicPolicy},
+    # Writes the producers' data: an editor or above, and the topic's produce permission on top, which the mutation
+    # checks itself.
+    {["api", "v1", "topics", :param, "records", "send"], :editor, Malachi.Console.Mutations.SendRecord},
     # Gives up data for good, so it is an administrator's.
     {["api", "v1", "topics", :param, "ranges", :param, "seal"], :admin, Malachi.Console.Mutations.SealRange},
     # As irreversible, for a whole topic.
@@ -376,12 +384,10 @@ defmodule Malachi.Console.Access do
   end
 
   @doc """
-  Whether `subject` came in with an API token or a terminal's session, and so may change nothing, whoever
-  owns it. `admit/3` refuses it before the role is looked at, and a surface that changes something on a path
+  Whether `subject` came in with an API token, and so may change nothing, whoever owns it. `admit/3` refuses it before the role is looked at, and a surface that changes something on a path
   `admit/3` lets an API token reach asks here too.
   """
   @spec read_only?(subject()) :: boolean()
-  def read_only?(%{via: :terminal}), do: true
   def read_only?(%{api_token: api_token}), do: api_token != nil
 
   @doc """
@@ -398,6 +404,10 @@ defmodule Malachi.Console.Access do
   @spec actor(subject() | map()) :: String.t()
   def actor(%{username: username}) when is_binary(username), do: username
   def actor(_anonymous), do: "dashboard"
+
+  @doc "Who makes a change to an account, for its audit entry: `actor/1`, and `credential/1` of the same subject."
+  @spec caller(subject()) :: Auth.actor()
+  def caller(subject), do: {actor(subject), credential(subject)}
 
   @doc """
   The subject as it is now, if one admitted at `level` still would be, for work that outlives its request
@@ -468,7 +478,7 @@ defmodule Malachi.Console.Access do
           {:ok, subject()}
           | resolve_error()
           | {:error, {:missing_role, ConsoleRole.t(), ConsoleRole.t() | nil}}
-          | {:error, :read_only_token | :read_only_session}
+          | {:error, :read_only_token | :terminal_cannot_approve}
   def admit(token, level, request) do
     if auth_enabled?() do
       outcome =
@@ -484,11 +494,10 @@ defmodule Malachi.Console.Access do
     end
   end
 
-  # Neither changes anything, whatever role its owner holds: refused before the role is read, so the answer names
-  # the credential, not a role it would lack anyway. The other writes an API token could name need a role above its
-  # ceiling, while a terminal's session has its user's.
+  # Refused before the role is read, so the answer names the credential, not a role it would lack anyway. The other
+  # writes an API token could name need a role above its ceiling.
   defp writable(%{via: :terminal}, request),
-    do: if(to_string(request.method) in ["GET", "HEAD"], do: :ok, else: {:error, :read_only_session})
+    do: if(approves_terminal?(request.path), do: {:error, :terminal_cannot_approve}, else: :ok)
 
   defp writable(%{api_token: nil}, _request), do: :ok
 
@@ -504,43 +513,46 @@ defmodule Malachi.Console.Access do
 
   defp refused_by({:error, missing} = refusal, subject, request) do
     Metrics.increment_dashboard_auth_failed()
-    metadata = Map.merge(%{reason: missing}, token_metadata(subject))
+    metadata = Map.merge(%{reason: missing}, credential(subject))
     audit(:dashboard_auth_failure, subject.username, request, :failure, metadata)
     refusal
   end
 
-  # What an event says of the API token behind it. A session says nothing here, as before.
-  defp token_metadata(%{api_token: %{name: name}, session: digest}), do: %{token_name: name, token_digest: digest}
-  defp token_metadata(%{api_token: nil}), do: %{}
+  @doc """
+  What an audit entry says of the credential `subject` came with: an API token's name and digest, or a session's
+  digest and `via`, how it was opened. Never the credential. Nothing with authentication disabled.
+  """
+  @spec credential(subject() | map()) :: map()
+  def credential(%{api_token: %{name: name}, session: digest}), do: %{token_name: name, token_digest: digest}
+  def credential(%{session: digest, via: via}) when is_binary(digest), do: %{session: digest, via: via}
+  def credential(_anonymous), do: %{}
 
+  # The same of a credential that named nobody: only an API token's digest is worth following.
   defp token_metadata(credential) when is_binary(credential),
     do: if(ApiToken.api_token?(credential), do: %{token_digest: session_digest(credential)}, else: %{})
 
   defp record({:ok, subject} = admitted, request, _token) do
-    metadata = Map.merge(%{method: request.method}, token_metadata(subject))
+    metadata = Map.merge(%{method: request.method}, credential(subject))
     audit(:dashboard_access, subject.username, request, :success, metadata)
     admitted
   end
 
-  # A role refusal, and a read-only token's on a mutation, were recorded where they happened, with the user
+  # A role refusal, and one that names the credential, were recorded where they happened, with the user
   # they belong to.
   defp record({:error, {:missing_role, _required, _role}} = refusal, _request, _token), do: refusal
   defp record({:error, :read_only_token} = refusal, _request, _token), do: refusal
-  defp record({:error, :read_only_session} = refusal, _request, _token), do: refusal
+  defp record({:error, :terminal_cannot_approve} = refusal, _request, _token), do: refusal
   defp record({:error, :authentication_required} = refusal, _request, _token), do: refusal
 
-  defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request, token) do
+  defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username, via} = refusal, request, token) do
     # Counted and audited apart from login throttling, so a busy console never reads as a brute force
     # attempt, and recorded under the credential's digest (never the credential) with the user it belongs to,
     # when the registry could be read to tell.
     action = api_bucket(token)
     Metrics.increment_rate_limit_blocked(action)
-    key = if action == :api_token, do: :token_digest, else: :session
-
-    audit(:dashboard_api_rate_limited, username, request, :rate_limited, %{
-      key => digest,
-      retry_after_ms: retry_after_ms
-    })
+    credential = if action == :api_token, do: %{token_digest: digest}, else: %{session: digest, via: via}
+    metadata = Map.put(credential, :retry_after_ms, retry_after_ms)
+    audit(:dashboard_api_rate_limited, username, request, :rate_limited, metadata)
 
     refusal
   end
@@ -590,8 +602,8 @@ defmodule Malachi.Console.Access do
   # lock its address out of logging in, nor stop hearing the 503 that says what is wrong.
   defp resolve_api_token(token, client_ip) do
     case token |> ApiToken.hash() |> api_token_subject() do
-      {:ok, subject} -> within_budget(token, subject.username, fn -> {:ok, subject} end)
-      {:error, :principal_unavailable} = error -> within_budget(token, nil, fn -> error end)
+      {:ok, subject} -> within_budget(token, subject.username, nil, fn -> {:ok, subject} end)
+      {:error, :principal_unavailable} = error -> within_budget(token, nil, nil, fn -> error end)
       {:error, reason} -> with :ok <- check_login_bucket(client_ip), do: {:error, reason}
     end
   end
@@ -639,16 +651,16 @@ defmodule Malachi.Console.Access do
   defp admit({:error, reason}, _token), do: {:error, reason}
 
   defp admit({:ok, %{username: username, via: via}}, token),
-    do: within_budget(token, username, fn -> principal(username, session_digest(token), via) end)
+    do: within_budget(token, username, via, fn -> principal(username, session_digest(token), via) end)
 
   # Spends one unit of the credential's own bucket, then answers with `admitted`.
-  defp within_budget(token, username, admitted) do
+  defp within_budget(token, username, via, admitted) do
     case check_api_bucket(token) do
       :ok ->
         admitted.()
 
       {:error, :rate_limit_exceeded, retry_after_ms} ->
-        {:error, :api_rate_limit_exceeded, retry_after_ms, session_digest(token), username}
+        {:error, :api_rate_limit_exceeded, retry_after_ms, session_digest(token), username, via}
     end
   end
 

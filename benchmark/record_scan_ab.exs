@@ -8,6 +8,8 @@
 #
 #   routes        produce, nobody searching: the release branch (main arms) against this    within the A-A
 #                 tree (branch arm), so the record routes cost nothing while unused        spread
+#   quota         the same with publish quotas on, too high to refuse: every append          the same
+#                 charges its user, by each tree's own code
 #   scan_record   produce and consume while 4 searches read a 64 MiB topic at their        the 95% interval
 #                 budget (branch arm) or nobody does (main arms), record segments          up to 5% slower
 #   scan_batch    the same with batch segments                                             the same
@@ -30,6 +32,10 @@
 #                 over the 4000 segments and 100 groups of group_lag; this tree in
 #                 every arm, on one node, so it says nothing of the calls a cluster's
 #                 nodes make to each other
+#   serving       produce and consume while the header's checks of whether this node       the same
+#                 takes reads and writes are read every second, 15 times as often as
+#                 they ship (branch arm), or never (main arms), with 200 active
+#                 segments led here; this tree in every arm
 #   console_X     one part of what the tabs of console ask, alone, to tell which part a      the same, to
 #                 cost comes from: streams, lists (topics, segments, groups and            find a cost, not
 #                 signals), groups (the standing of those in view) or ready                to pass
@@ -67,9 +73,10 @@ defmodule RecordScanAB do
   @scan_topic "ab-scan"
   @searches 4
   @lag_groups 50
+  @active_topics 200
   @console_parts ~w(streams lists groups ready)
   @console_cases ["console" | Enum.map(@console_parts, &("console_" <> &1))]
-  @produce_cases ~w(routes scan_record scan_batch cold group_lag) ++ @console_cases
+  @produce_cases ~w(routes quota scan_record scan_batch cold group_lag serving) ++ @console_cases
   @tabs 8
   # what the screens ask for while they are open, and how often (assets/src/screens): the lists, the segments of a
   # topic's side sheet, and the standing of the 25 groups in view, which a tab asks for four at a time
@@ -172,6 +179,43 @@ defmodule RecordScanAB do
   def sample("routes", _arm) do
     start_node()
     produce_sample(false)
+  end
+
+  def sample("quota", _arm) do
+    start_node()
+
+    # an append that charged nothing would pass for a charge that costs nothing
+    for action <- [:publish, :publish_bytes] do
+      %{limit: limit} = Malachi.RateLimiter.action_config(action)
+
+      if limit < 1_000_000_000 or not Application.fetch_env!(:malachi, :rate_limit_enabled),
+        do: raise("the #{action} quota is not on")
+    end
+
+    produce_sample(false)
+  end
+
+  def sample("serving", arm) do
+    start_node()
+
+    for i <- 1..@active_topics do
+      {:ok, _root} = BrokerServer.create_topic(@broker, "ab-active-#{i}", 4)
+      {:ok, _placements} = BrokerServer.produce(@broker, "ab-active-#{i}", [Record.new("v", key: "k")])
+    end
+
+    if arm == "branch" do
+      times = :counters.new(1, [])
+      spawn_link(fn -> check_forever(times) end)
+
+      produce_sample(false, fn ->
+        # checks that never ran would pass for checks that cost nothing
+        checks = :counters.get(times, 1)
+        if checks < 5, do: raise("the checks were read #{checks} times")
+        %{checks: checks}
+      end)
+    else
+      produce_sample(false)
+    end
   end
 
   # `extra` is what the case itself adds to the sample, taken once the load is over.
@@ -457,6 +501,16 @@ defmodule RecordScanAB do
     %{tab_events: events, tab_reads: reads}
   end
 
+  # Reads the checks again every second, each time from the node: the sample they are kept in is forgotten first.
+  # The node serves all along, so one that fails ends the run.
+  defp check_forever(times) do
+    :ok = Sampler.clear()
+    {:ok, %{value: []}} = Samples.serving()
+    :counters.add(times, 1, 1)
+    Process.sleep(1_000)
+    check_forever(times)
+  end
+
   # How long every segment flush took, in us, from here until the function it answers is called.
   defp watch_flushes do
     {:ok, durations} = Agent.start_link(fn -> [] end)
@@ -610,7 +664,7 @@ defmodule RecordScanAB do
 
     cases =
       Enum.flat_map(verdicted, fn name ->
-        tolerance = if name == "routes", do: nil, else: @tolerance_pct
+        tolerance = if name in ["routes", "quota"], do: nil, else: @tolerance_pct
 
         [
           {name <> " produce", name, &stats/1, tolerance},

@@ -5,30 +5,36 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use malachi_client::api::{Group, Me, MeCapability, Problem, Record};
+use malachi_client::api::{Group, Me, MeCapability, Policies as PolicyList, Problem, Record, Role, TopicListing};
 use malachi_client::catalog::{Catalog, Locale};
-use malachi_client::failure::Failure;
-use malachi_client::format::Zone;
+use malachi_client::failure::{Failure, NotDone};
+use malachi_client::format::{self, Zone};
 use malachi_client::listing::Listing;
 use malachi_client::live::{self, Live};
 use malachi_client::payload::indent_json;
 use malachi_client::scan::{self, Attempt, Row as Found, Scan};
 use malachi_client::sections::Section;
 use malachi_client::text::{SafeText, Text};
+use malachi_client::wire::Int;
 use malachi_tui_core::nav::{Closed, Focus, Nav};
+use malachi_tui_core::terminal::ToClipboard;
 use malachi_tui_core::theme::probe::Answer as Probed;
 use malachi_tui_core::theme::{Depth, Environment};
 use malachi_tui_core::{App, Command, Event, Hits, Key, Keymap, State, Target, Theme};
 use ratatui::Frame;
 
+use crate::change::{Act, Asked, Dialog, Done, Form, Planned, Policies, Step};
 use crate::line::Line;
 use crate::overlay::{Does, Modal, Pick, Picks, matching, place_of};
 use crate::page::{Ask, Entry, Go, Page, Place, Row, Spot};
 use crate::prefs::{Choice, Prefs};
-use crate::screens::{self, Ctx, Find, Kept, Part, Shown, topic_names, value_of};
+use crate::screens::{self, Ctx, Find, Kept, Part, RecordPart, Shown, topic_names, value_of};
 use crate::store::{Answer, Question, Store};
 use crate::table::Held;
 
+/// How old what the node answers from may be: the broker's copy of the metadata, and the console's sample of it. The
+/// read right after a change is answered from before it.
+const SAMPLES_TURN: Duration = Duration::from_millis(2_100);
 /// Rows of what lies over the screen are of this panel, which no screen has.
 pub(crate) const OVER: usize = usize::MAX;
 /// How long what the interface says of something done stays.
@@ -57,6 +63,12 @@ pub(crate) enum Effect {
         topic: String,
         cursor: String,
     },
+    /// Ask the node what a change would do, for the dialog that knows this number.
+    Preview(u64, Asked),
+    /// Make it.
+    Make(u64, Planned),
+    /// Have the terminal put this on its clipboard.
+    Copy(ToClipboard),
     /// Keep the choices.
     Keep(Prefs),
     /// Have the terminal write colours, and tell clicks.
@@ -76,6 +88,10 @@ pub(crate) enum Message {
         run: u64,
         change: scan::Change,
     },
+    /// What a change would do.
+    Planned(u64, Result<Planned, Failure>),
+    /// How a change ended.
+    Made(u64, Result<Done, NotDone>),
     /// Whether a value was written, and to where.
     Saved(PathBuf, Result<(), NotSaved>),
     /// The choices could not be kept.
@@ -169,6 +185,14 @@ pub(crate) struct Console {
     // what the search under way is known by, so nothing of an older one is taken in
     run: u64,
     topic: Option<String>,
+    // the same for the changes
+    changes: u64,
+    // the record to open once it is read, unless something else is done meanwhile
+    opening: Option<Question>,
+    // how the console is to end once the operator has seen how a change did
+    ending: Option<End>,
+    // the topic of the last change, and when what the node answers is no longer from before it
+    changed: Option<(String, Instant)>,
     pub prefs: Prefs,
     // without what only the command line asked for
     saved: Prefs,
@@ -183,6 +207,8 @@ pub(crate) struct Console {
     /// What the list over the screen offers, as it was drawn.
     pub offered: Vec<Does>,
     pub said: Option<(State, SafeText, Instant)>,
+    /// How many seconds were drawn, for what is strong and dim in turn.
+    pub beats: u32,
     paused: bool,
     pub over: Option<End>,
     clock: Rc<dyn Fn() -> Instant>,
@@ -205,6 +231,10 @@ impl Console {
             records: Kept::default(),
             run: 0,
             topic: None,
+            changes: 0,
+            opening: None,
+            ending: None,
+            changed: None,
             keymap: Keymap::default(),
             catalog: Catalog::of(Locale::resolve(prefs.locale, Some(me.locale.raw()), &around.language)),
             theme: around.theme(prefs),
@@ -214,6 +244,7 @@ impl Console {
             hits: Hits::default(),
             offered: Vec::new(),
             said: None,
+            beats: 0,
             paused: false,
             over: None,
             me,
@@ -312,6 +343,11 @@ impl Console {
         {
             asks.extend([Question::Topics, Question::Groups(None)].map(Ask::once));
         }
+        if let Some(Modal::Change(dialog)) = self.nav.modal()
+            && matches!(dialog.form, Form::Bind(_))
+        {
+            asks.push(Ask::once(Question::Policies));
+        }
         let mut wanted: HashSet<&Question> = self.nav.path().flat_map(|open| &open.asks).collect();
         wanted.extend(asks.iter().map(|ask| &ask.question));
         let standings = self.nav.path().any(|open| open.place == Place::Section(Section::Consumers));
@@ -374,12 +410,173 @@ impl Console {
             }
             Command::More => self.grows().is_some(),
             Command::Topic => self.page.about_topic,
+            Command::Send | Command::Bind => self.has_role(&[Role::Editor, Role::Admin]) && self.acted_on().is_some(),
+            Command::Delete => self.has_role(&[Role::Admin]) && self.acted_on().is_some(),
+            Command::Records => Section::Records.open_to(&self.me) && self.acted_on().is_some(),
             Command::Stop => {
                 let scan = &self.records.scan;
                 self.on_records() && (scan.status == scan::Status::Running || scan.has_more())
             }
+            Command::Copy => self.to_copy().is_some(),
             Command::Save => self.to_save().is_some(),
             _ => true,
+        }
+    }
+
+    fn has_role(&self, roles: &[Role]) -> bool {
+        !self.me.read_only && self.me.role.as_ref().is_some_and(|role| roles.contains(role))
+    }
+
+    /// The topic a command on one acts on: the one that is open, or the one selected in the list of topics.
+    fn acted_on(&self) -> Option<&str> {
+        match &self.nav.screen().place {
+            Place::Topic(topic) => Some(topic),
+            Place::Section(Section::Topics) => match &self.row()?.opens {
+                Some(Go::Inside(Place::Topic(topic))) => Some(topic),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Opens the dialog of a change to the topic in hand.
+    fn change(&mut self, command: Command, effects: &mut Vec<Effect>) {
+        let Some(topic) = self.acted_on().map(str::to_owned) else { return };
+        let (mut dialog, act) = match command {
+            Command::Send => (Dialog::send(topic), None),
+            Command::Bind => {
+                let policy = self.policy_of(&topic);
+                (Dialog::bind(topic, policy), None)
+            }
+            _ => {
+                let mut dialog = Dialog::delete(topic);
+                // there is nothing to fill in
+                let act = dialog.ask();
+                (dialog, act)
+            }
+        };
+        dialog.policies = self.policies();
+        self.nav.push(Modal::Change(Box::new(dialog)));
+        self.act(act, effects);
+    }
+
+    fn policy_of(&self, topic: &str) -> Option<String> {
+        let listed = self.store.look::<Listing<TopicListing>>(&Question::Topics).data;
+        let listed = listed.and_then(|list| list.rows.iter().find(|row| row.name.raw() == topic));
+        let policy = listed.map_or_else(|| self.live.topics.get(topic)?.policy.as_ref(), |row| row.policy.as_ref());
+        policy.map(|policy| policy.raw().to_owned())
+    }
+
+    fn policies(&self) -> Policies {
+        let look = self.store.look::<PolicyList>(&Question::Policies);
+        match (look.data, look.failure) {
+            (Some(list), _) => {
+                Policies::Read(list.policies.iter().map(|policy| policy.name.raw().to_owned()).collect())
+            }
+            (None, Some(failure)) => Policies::Unread(failure.clone()),
+            (None, None) => Policies::Loading,
+        }
+    }
+
+    fn dialog(&mut self) -> Option<&mut Dialog> {
+        match self.nav.modal_mut() {
+            Some(Modal::Change(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    /// The dialog a change is under way for, when it is still the one of number `run`.
+    fn dialog_of(&mut self, run: u64) -> Option<&mut Dialog> {
+        self.dialog().filter(|dialog| dialog.run == run)
+    }
+
+    /// Does what the dialog of a change says.
+    fn act(&mut self, act: Option<Act>, effects: &mut Vec<Effect>) {
+        let Some(act) = act else { return };
+        match act {
+            Act::Ask(_) | Act::Make(_) => {
+                self.changes += 1;
+                let run = self.changes;
+                if let Some(dialog) = self.dialog() {
+                    dialog.run = run;
+                }
+                effects.push(match act {
+                    Act::Ask(asked) => Effect::Preview(run, asked),
+                    Act::Make(planned) => Effect::Make(run, planned),
+                    _ => return,
+                });
+            }
+            Act::Close => {
+                let closed = self.nav.back();
+                if let Closed::Modal(Modal::Change(dialog)) = closed
+                    && matches!(dialog.step, Step::Done(Done::Deleted(_)))
+                {
+                    self.forget_topic(&dialog.topic, effects);
+                }
+            }
+            Act::Open(cursor) => {
+                let Some(topic) = self.close_dialog() else { return };
+                let question = Question::Record { topic, cursor };
+                self.opening = Some(question.clone());
+                effects.push(Effect::Ask(question, 1));
+            }
+            Act::Look(key) => {
+                let Some(topic) = self.close_dialog() else { return };
+                self.leave_for(Section::Records, 0, effects);
+                self.topic = Some(topic);
+                let find =
+                    key.filter(|key| !key.data.is_empty()).map_or_else(Find::default, |key| Find::with_key(&key));
+                self.records = Kept { find, ..Kept::default() };
+            }
+        }
+        self.stale = true;
+        // the end waited for this to be read
+        if self.dialog().is_none()
+            && let Some(ending) = self.ending.take()
+        {
+            self.over = Some(ending);
+        }
+    }
+
+    /// Closes the dialog of a change, and answers the topic it was of.
+    fn close_dialog(&mut self) -> Option<String> {
+        match self.nav.back() {
+            Closed::Modal(Modal::Change(dialog)) => Some(dialog.topic),
+            _ => None,
+        }
+    }
+
+    /// Leaves what is open of a topic that is no more.
+    fn forget_topic(&mut self, topic: &str, effects: &mut Vec<Effect>) {
+        if self.topic.as_deref() == Some(topic) {
+            self.stop_scan(effects);
+            (self.topic, self.records) = (None, Kept::default());
+        }
+        if self.nav.screen().place == Place::Topic(topic.to_owned()) {
+            self.leave_for(Section::Topics, 0, effects);
+        }
+    }
+
+    /// Opens the record that was asked for, now that it was read.
+    fn open_read(&mut self, topic: String, result: Result<Answer, Failure>) {
+        match result {
+            Ok(Answer::Record(read)) => {
+                let record = Record {
+                    range: read.range,
+                    cursor: read.cursor,
+                    timestamp: read.timestamp,
+                    timestamp_ms: read.timestamp_ms,
+                    key: read.key,
+                    headers: read.headers,
+                    size: read.size,
+                    value: read.value,
+                    too_large: read.too_large,
+                    value_url: read.value_url,
+                };
+                self.nav.open(Open::new(Place::Record { topic, record: Box::new(record) }));
+            }
+            Ok(_) => {}
+            Err(failure) => self.say(State::Damaged, failure.said(self.catalog).message),
         }
     }
 
@@ -415,6 +612,34 @@ impl Console {
         row.checked_sub(1).filter(|at| *at < 2)
     }
 
+    /// What of a record is in focus: its key, its value, or the header that is selected.
+    fn to_copy(&self) -> Option<RecordPart> {
+        if let Some(at) = self.payload() {
+            return Some(if at == 0 { RecordPart::Key } else { RecordPart::Value });
+        }
+        let Place::Record { record, .. } = &self.nav.screen().place else { return None };
+        let at: usize = self.row()?.id.parse().ok()?;
+        // an empty one would only clear the clipboard
+        (!record.headers.get(at)?.value.data.is_empty()).then_some(RecordPart::Header(at))
+    }
+
+    fn copy(&mut self, effects: &mut Vec<Effect>) {
+        let (open, part) = (self.nav.screen(), self.to_copy());
+        let (Some(part), Place::Record { topic, record }) = (part, &open.place) else { return };
+        let Some(whole) = part.whole(&self.store, topic, record, open.shown) else { return };
+        let size = format::bytes(whole.len().try_into().unwrap_or(Int::MAX));
+        let (sent, too_large) = part.said();
+        // whether the terminal did it, it does not say
+        let (state, said) = match ToClipboard::new(whole) {
+            Some(copy) => {
+                effects.push(Effect::Copy(copy));
+                (State::Unknown, sent)
+            }
+            None => (State::Fenced, too_large),
+        };
+        self.say(state, self.catalog.fill(said, &[("size", &size)]));
+    }
+
     /// The record whose value there is to save: the open one, or the one selected among the results.
     fn to_save(&self) -> Option<(String, &Record)> {
         match &self.nav.screen().place {
@@ -439,7 +664,34 @@ impl Console {
     fn hear(&mut self, message: Message, effects: &mut Vec<Effect>) {
         self.stale = true;
         match message {
-            Message::Got(question, result) => self.store.put(&question, result, self.now()),
+            Message::Got(question, result) if self.opening.as_ref() == Some(&question) => {
+                self.opening = None;
+                if let Question::Record { topic, .. } = question {
+                    self.open_read(topic, result);
+                }
+            }
+            Message::Got(question, result) => {
+                self.store.put(&question, result, self.now());
+                if question == Question::Policies {
+                    let policies = self.policies();
+                    if let Some(dialog) = self.dialog() {
+                        dialog.policies = policies;
+                    }
+                }
+            }
+            Message::Planned(run, result) => {
+                if let Some(dialog) = self.dialog_of(run) {
+                    dialog.planned(result);
+                }
+            }
+            Message::Made(run, result) => {
+                let Some(dialog) = self.dialog_of(run) else { return };
+                dialog.made(result);
+                let topic = dialog.topic.clone();
+                // whatever came of it, what is on the screen may not be so any more
+                self.store.refresh([Question::Topics, Question::TopicPolicy(topic.clone())].iter());
+                self.changed = Some((topic, self.now() + SAMPLES_TURN));
+            }
             Message::Live(change) => self.live.apply(change, self.now()),
             Message::Scan { run, change } if run == self.run => {
                 if let Some(after) = self.records.scan.apply(change) {
@@ -466,7 +718,15 @@ impl Console {
             Message::NotKept(why) => {
                 self.say(State::Fenced, self.catalog.fill("tui.settings.failed", &[("reason", &why)]));
             }
-            Message::Over(problem) => self.over = Some(End::Session(problem)),
+            Message::Over(problem) => {
+                let end = Some(End::Session(problem));
+                // the session is over, and what came of a change that was sent is still to be read
+                if self.dialog().is_some_and(|dialog| dialog.holds_the_end()) {
+                    self.ending = end;
+                } else {
+                    self.over = end;
+                }
+            }
         }
     }
 
@@ -497,8 +757,14 @@ impl Console {
     }
 
     fn press(&mut self, key: Key, effects: &mut Vec<Effect>) {
+        self.opening = None;
         // whatever is open or being typed, this leaves
         if key == Key::Ctrl('c') {
+            if let Some(Step::Making { leaving: leaving @ false }) = self.dialog().map(|dialog| &mut dialog.step) {
+                // nobody would see how it ended, so that is said first
+                *leaving = true;
+                return;
+            }
             self.over = Some(End::Quit);
             return;
         }
@@ -534,8 +800,14 @@ impl Console {
     }
 
     fn press_over(&mut self, key: Key, effects: &mut Vec<Effect>) {
+        if let Some(dialog) = self.dialog() {
+            let act = dialog.press(key);
+            self.act(act, effects);
+            return;
+        }
         let Some(modal) = self.nav.modal_mut() else { return };
         match (modal, key) {
+            (Modal::Change(_), _) => {}
             (Modal::Filter { .. }, Key::Esc) => {
                 self.nav.back();
                 self.set_filter(String::new());
@@ -754,6 +1026,11 @@ impl Console {
                 }
             }
             Command::Topic => self.pick_from(Picks::Topics),
+            Command::Send | Command::Bind | Command::Delete => self.change(command, effects),
+            Command::Records => {
+                let topic = self.acted_on().map(str::to_owned);
+                self.go(Go::To { section: Section::Records, view: 0, topic }, effects);
+            }
             Command::Stop => {
                 if self.records.scan.status == scan::Status::Running {
                     self.stop_scan(effects);
@@ -762,6 +1039,7 @@ impl Console {
                     self.attempt(Duration::ZERO, effects);
                 }
             }
+            Command::Copy => self.copy(effects),
             Command::Save => self.ask_name(),
             Command::Theme => self.next_of(Choice::Theme, effects),
             Command::Color => self.next_of(Choice::Color, effects),
@@ -883,6 +1161,16 @@ impl Console {
     }
 
     fn click(&mut self, target: Target, effects: &mut Vec<Effect>) {
+        self.opening = None;
+        if let Some(dialog) = self.dialog() {
+            let act = match target {
+                Target::Row { panel: OVER, row } => dialog.click(row, None),
+                Target::Column { panel, column } => dialog.click(panel, Some(column)),
+                _ => None,
+            };
+            self.act(act, effects);
+            return;
+        }
         match target {
             Target::Command(command) => {
                 // a key of the footer is that of what is on top
@@ -945,7 +1233,10 @@ impl Console {
                 *chosen = None;
                 self.choose_pick(0);
             }
-            Some(Modal::Save { line, .. }) => line.insert(text),
+            Some(Modal::Save { line, .. }) => {
+                line.insert(text);
+            }
+            Some(Modal::Change(dialog)) => dialog.paste(text),
             Some(Modal::Filter { line }) => {
                 line.insert(text);
                 let text = line.text().to_owned();
@@ -987,8 +1278,12 @@ impl App for Console {
             // nothing is where it was, so a click before the next frame is on nothing
             Event::Resized => self.hits.clear(),
             Event::Tick => {
+                self.beats = self.beats.wrapping_add(1);
                 let now = self.now();
                 self.said = self.said.take().filter(|(.., at)| now.saturating_duration_since(*at) < SAID_FOR);
+                if let Some((topic, _)) = self.changed.take_if(|(_, at)| *at <= now) {
+                    self.store.refresh([Question::Topics, Question::TopicPolicy(topic)].iter());
+                }
                 // the page stays the one on the screen until the next frame, which is not drawn at once
                 self.ask(&mut effects);
                 return effects;

@@ -10,10 +10,12 @@ use malachi_client::text::{SafeText, Text};
 use malachi_tui_core::{Command, Hits, Key, State, Target, Theme};
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::app::{Console, OVER, Open};
+use crate::change::{Dialog, Form, Step};
 use crate::draw::{Laid, Painter, columns, cut, flow, wrap};
 use crate::marks::Marks;
 use crate::overlay::{Modal, Picks, place_of};
@@ -72,6 +74,8 @@ fn section(place: &Place) -> Option<Section> {
 fn header(console: &Console, painter: &mut Painter<'_>, area: Rect) {
     let live = &console.live;
     let (state, key) = match live.status {
+        Status::Live if live.serving.is_none() => (State::Unknown, "live.connecting"),
+        Status::Live if live.down().is_some() => (State::Damaged, "live.down"),
         Status::Connecting => (State::Unknown, "live.connecting"),
         Status::Live => (State::Active, "live.live"),
         Status::Reconnecting => (State::Behind, "live.reconnecting"),
@@ -87,7 +91,11 @@ fn header(console: &Console, painter: &mut Painter<'_>, area: Rect) {
     let user = cut(&user, 30, painter.marks);
     let width = columns(word.width() + user.width() + 5);
     let x = area.right().saturating_sub(width);
-    painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(state));
+    // the word stays still, and so does every shape but the one that says the node serves
+    let dim = state == State::Active && console.beats % 2 == 1;
+    let shape = painter.theme.state(state);
+    let shape = if dim { shape.add_modifier(Modifier::DIM) } else { shape };
+    painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), shape);
     painter.put(x + 2, area.y, word.width(), &word, painter.theme.base());
     painter.put(x + 4 + columns(word.width()), area.y, user.width(), &user, painter.theme.base());
     painter.hits.add(Rect { x, width: columns(word.width()) + 2, ..area }, Target::Command(Command::Pause));
@@ -268,6 +276,7 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
         Some(Modal::Pick { .. }) => vec![(Key::Enter, "tui.hint.choose"), (Key::Esc, "tui.hint.close")],
         Some(Modal::Filter { .. }) => vec![(Key::Enter, "tui.hint.keep"), (Key::Esc, "tui.hint.clear")],
         Some(Modal::Save { .. }) => vec![(Key::Enter, "tui.hint.save"), (Key::Esc, "tui.hint.close")],
+        Some(Modal::Change(dialog)) => return (Vec::new(), of_change(console, dialog)),
         None => Vec::new(),
     };
     if !over.is_empty() {
@@ -275,7 +284,25 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
     }
     let form = matches!(console.spot(), Some(Spot::Field { .. }));
     let first = format!("{}-{}", keys(Command::Go(Section::Overview)), keys(Command::Go(Section::Settings)));
-    let mut some = vec![(first, console.t("tui.hint.section"), Some(Command::Palette))];
+    let section = (first, console.t("tui.hint.section"), Some(Command::Palette));
+    // an open record has much to do in it, and the way back leads to the sections
+    let in_record = matches!(console.nav.screen().place, Place::Record { .. });
+    // a topic in hand has as much
+    let acts = console.can(Command::Send) || console.can(Command::Records);
+    let in_topic = acts && matches!(console.nav.screen().place, Place::Topic(_));
+    let mut some = if in_record || acts { Vec::new() } else { vec![section] };
+    let on_topic = [
+        (Command::Send, "tui.hint.send"),
+        (Command::Records, "tui.hint.records"),
+        (Command::Bind, "tui.hint.policy"),
+        (Command::Delete, "tui.hint.delete"),
+    ];
+    let on_topic = on_topic.into_iter().filter(|(command, _)| console.can(*command));
+    let on_topic: Vec<_> = on_topic.map(|(command, key)| one(command, key)).collect();
+    if acts && !in_topic {
+        some.push(one(Command::Open, "tui.hint.open"));
+        some.extend(on_topic.iter().cloned());
+    }
     if console.field_options() > 0 {
         let sides = Marks::of(console.prefs.glyphs).sides.to_owned();
         some.push((sides, console.t("tui.hint.change"), None));
@@ -286,8 +313,12 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
         let key = if console.payload().is_some() { "tui.hint.form" } else { "tui.hint.view" };
         some.push((keys, console.t(key), Some(Command::NextView)));
     }
+    if in_topic {
+        some.extend(on_topic);
+        some.push(one(Command::Back, "tui.hint.back"));
+    }
     let mut offer = |command: Command, key: &str| {
-        if console.can(command) {
+        if console.can(command) && !some.iter().any(|(.., offered)| *offered == Some(command)) {
             some.push(one(command, key));
         }
     };
@@ -301,6 +332,7 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
     offer(Command::Open, if form { "tui.hint.search" } else { "tui.hint.open" });
     offer(Command::Topic, "tui.hint.topic");
     offer(Command::Stop, if console.records.scan.has_more() { "tui.hint.next" } else { "tui.hint.stop" });
+    offer(Command::Copy, "tui.hint.copy");
     offer(Command::Save, "tui.hint.save");
     offer(Command::Back, "tui.hint.back");
     offer(Command::More, "tui.hint.more");
@@ -311,7 +343,40 @@ fn offers(console: &Console) -> (Vec<Hint>, Vec<Hint>) {
     offer(Command::Pause, "tui.hint.pause");
     let always =
         [(Command::Palette, "tui.hint.command"), (Command::Help, "tui.hint.help"), (Command::Quit, "tui.hint.quit")];
-    (some, always.map(|(command, key)| one(command, key)).into())
+    // where the way back would not fit beside it, the palette is left to the help
+    let always = always.into_iter().filter(|(command, _)| !in_topic || *command != Command::Palette);
+    (some, always.map(|(command, key)| one(command, key)).collect())
+}
+
+/// What the dialog of a change takes at each step.
+fn of_change(console: &Console, dialog: &Dialog) -> Vec<Hint> {
+    let sides = Marks::of(console.prefs.glyphs).sides.to_owned();
+    let hints = match &dialog.step {
+        Step::Making { .. } => vec![(named(Key::Ctrl('c')), "tui.hint.quit")],
+        Step::Filling(_) if matches!(dialog.form, Form::Send(_)) => vec![
+            (named(Key::Tab), "tui.hint.field"),
+            (sides, "tui.hint.choice"),
+            (named(Key::Enter), "tui.hint.new_line"),
+            (named(Key::Esc), "tui.hint.cancel"),
+        ],
+        Step::Filling(_) => vec![
+            (format!("{} {}", named(Key::Up), named(Key::Down)), "tui.hint.choice"),
+            (named(Key::Tab), "tui.hint.field"),
+            (named(Key::Enter), "tui.hint.choose"),
+            (named(Key::Esc), "tui.hint.cancel"),
+        ],
+        Step::Asking | Step::Planned { .. } => vec![
+            (named(Key::Tab), "tui.hint.field"),
+            (named(Key::Enter), "tui.hint.choose"),
+            (named(Key::Esc), "tui.hint.cancel"),
+        ],
+        _ => vec![
+            (named(Key::Tab), "tui.hint.field"),
+            (named(Key::Enter), "tui.hint.choose"),
+            (named(Key::Esc), "tui.hint.close"),
+        ],
+    };
+    hints.into_iter().map(|(key, text)| (key, console.t(text), None)).collect()
 }
 
 fn hints(console: &Console, painter: &mut Painter<'_>, area: Rect) {
@@ -338,7 +403,21 @@ fn hints(console: &Console, painter: &mut Painter<'_>, area: Rect) {
 }
 
 fn status(console: &Console, painter: &mut Painter<'_>, area: Rect) {
+    let x = area.x + 1;
     let mut room = usize::from(area.width).saturating_sub(2);
+    let filtering = matches!(console.nav.modal(), Some(Modal::Filter { .. }));
+    // for the seconds it stays, what is said of something just done has the whole line
+    if let Some((state, text, _)) = console.said.as_ref().filter(|_| !filtering) {
+        painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(*state));
+        painter.put(x + 2, area.y, room.saturating_sub(2), text, painter.theme.base());
+        return;
+    }
+    if let Some((serving, check)) = console.live.down().filter(|_| !filtering) {
+        let key = if serving.reads { "live.down_writes" } else { "live.down_both" };
+        let reason = console.t(&format!("live.check.{}", check.word()));
+        painter.put(x, area.y, room, &console.catalog.fill(key, &[("reason", &reason)]), painter.theme.base());
+        return;
+    }
     let asked = || console.page.asks.iter().map(|ask| &ask.question);
     if let Some(cluster) = console.store.look::<Cluster>(&Question::Cluster).data {
         let (all, silent) = (cluster.nodes.len(), console.store.silent(asked()).len());
@@ -348,17 +427,11 @@ fn status(console: &Console, painter: &mut Painter<'_>, area: Rect) {
         painter.put(x, area.y, text.width(), &text, painter.theme.muted());
         room = room.saturating_sub(text.width() + 2);
     }
-    let x = area.x + 1;
     if let Some(Modal::Filter { line }) = console.nav.modal() {
         let label = console.t("table.filter");
         let taken = painter.put(x, area.y, room, &label, painter.theme.title()) + 1;
         let place = Rect { x: x + taken, width: columns(room.min(48)).saturating_sub(taken), ..area };
         painter.typed(place, line.text(), line.caret(), "", true);
-        return;
-    }
-    if let Some((state, text, _)) = &console.said {
-        painter.put(x, area.y, 1, &state.shape(painter.theme.glyphs).to_string(), painter.theme.state(*state));
-        painter.put(x + 2, area.y, room.saturating_sub(2), text, painter.theme.base());
         return;
     }
     let text = console.page.note.clone().or_else(|| {
@@ -378,7 +451,7 @@ fn status(console: &Console, painter: &mut Painter<'_>, area: Rect) {
 }
 
 /// A box of `width` by `height` in the middle of `area`, with nothing under it.
-fn window(painter: &mut Painter<'_>, area: Rect, width: u16, height: u16, title: &str) -> Rect {
+pub(crate) fn window(painter: &mut Painter<'_>, area: Rect, width: u16, height: u16, title: &str) -> Rect {
     let (width, height) = (width.min(area.width), height.min(area.height));
     let place = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 3, width, height };
     ratatui::widgets::Widget::render(ratatui::widgets::Clear, place, painter.buffer);
@@ -398,6 +471,7 @@ fn over(console: &mut Console, painter: &mut Painter<'_>, area: Rect) {
     let [go_to, topic, helps, save, no_match] = &titles;
     match console.nav.modal_mut() {
         None | Some(Modal::Filter { .. }) => {}
+        Some(Modal::Change(dialog)) => crate::dialog::draw(painter, area, dialog, console.catalog),
         Some(Modal::Pick { what, line, chosen }) => {
             let title = if *what == Picks::Everything { go_to } else { topic };
             let rows = columns(picks.len().max(1)).min(area.height.saturating_sub(8)).min(16);

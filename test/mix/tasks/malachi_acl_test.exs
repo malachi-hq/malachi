@@ -22,14 +22,14 @@ defmodule Mix.Tasks.Malachi.AclTest do
       call = recording_call({:ok, :ok})
       assert {:ok, msg} = Acl.execute(["grant", "alice", "produce", "orders.*"], [], call)
       assert msg =~ "granted produce on orders.*"
-      assert_received {:called, Malachi.Auth, :grant_acl, ["alice", :produce, "orders.*"]}
+      assert_received {:called, Malachi.Auth, :grant_acl, ["alice", :produce, "orders.*", "mix malachi.acl"]}
     end
 
     test "revoke calls revoke_acl with the parsed operation" do
       call = recording_call({:ok, :ok})
       assert {:ok, msg} = Acl.execute(["revoke", "alice", "consume", "orders.eu"], [], call)
       assert msg =~ "revoked consume on orders.eu"
-      assert_received {:called, Malachi.Auth, :revoke_acl, ["alice", :consume, "orders.eu"]}
+      assert_received {:called, Malachi.Auth, :revoke_acl, ["alice", :consume, "orders.eu", "mix malachi.acl"]}
     end
 
     test "an invalid operation fails without calling the seam" do

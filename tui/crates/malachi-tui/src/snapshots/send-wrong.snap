@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  2 Topics                                  ● live  ana (admin)
+ [Topics]  Policies
+ Topics 3   Active ranges 5/6   Sealed segments 42   Sealed bytes 11 GB
+┌ Topics ────────────────────────────────────────────────────── /orders  1 / 3 ┐
+│   Top┌ Send a record to orders ───────────────────────────────────────┐      │
+│ ▸ ord│ Key       Text  Base64 [No key]                                │      │
+└──────│                                                                │──────┘
+       │ Value     Text [Base64]                                        │
+       │          AP8__________________________________________________ │
+       │                                                                │
+       │ Headers  + Add a header                                        │
+       │                                                                │
+       │ ✗ This is not Base64.                                          │
+       │                                                                │
+       │                                            [Cancel]   Preview  │
+       └────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+ tab field  ← → choice  enter new line, or the button  esc cancel
+ read 0 s ago                                                2/3 nodes answered

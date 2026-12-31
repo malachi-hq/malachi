@@ -12,6 +12,23 @@
   }
 }
 
+/* The one thing that moves on its own: the live indicator, while the node takes reads and writes. */
+@keyframes live-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.live-pulse {
+  animation: live-pulse var(--motion-pulse) ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-pulse {
+    animation: none;
+  }
+}
+
 body {
   background: var(--surface-page);
   color: var(--text-body);

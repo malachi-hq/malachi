@@ -119,6 +119,15 @@ impl Find {
         Self { seek: Seek::AtCursor, cursor: Line::new(cursor), ..Self::default() }
     }
 
+    /// A form that looks among the latest for a record with this key.
+    pub(crate) fn with_key(key: &Bytes) -> Self {
+        Self {
+            key: Line::new(key.data.raw()),
+            base64: key.encoding == malachi_client::api::BytesEncoding::Base64,
+            ..Self::default()
+        }
+    }
+
     fn slots(&self) -> Vec<Slot> {
         let start = match self.seek {
             Seek::Timestamp => Some(Slot::At),
@@ -426,6 +435,16 @@ impl Shown {
         forms.iter().position(|form| *form == self).unwrap_or(0)
     }
 
+    /// All of `bytes` in this form, or in the first that fits them when this one does not.
+    fn whole(self, bytes: &Bytes) -> String {
+        let (forms, json) = Self::of(bytes);
+        match (forms.get(self.at(&forms)), json, bytes.text()) {
+            (Some(Self::Json), Some(json), _) => json,
+            (Some(Self::Text), _, Some(text)) => text.to_owned(),
+            _ => hex_dump(&bytes.bytes()).join("\n"),
+        }
+    }
+
     /// The form before or after this one, of those that fit `bytes`.
     pub(crate) fn turned(self, bytes: &Bytes, back: bool) -> Self {
         let (forms, _) = Self::of(bytes);
@@ -469,6 +488,42 @@ fn question(topic: &str, record: &Record) -> Question {
 pub(crate) fn value_of<'a>(store: &'a crate::store::Store, topic: &str, record: &'a Record) -> [Option<&'a Bytes>; 2] {
     let parts = Parts::of(record, store.look::<RecordDetail>(&question(topic, record)).data);
     [parts.key, parts.value]
+}
+
+/// A part of a record there is to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordPart {
+    Key,
+    Value,
+    /// The value of the header at this place.
+    Header(usize),
+}
+
+impl RecordPart {
+    /// What says that it was sent to the clipboard, and what says that it is too large to be: keys of the catalogue.
+    pub(crate) const fn said(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Key => ("tui.copied.key", "tui.copied.key_too_large"),
+            Self::Value => ("tui.copied.value", "tui.copied.value_too_large"),
+            Self::Header(_) => ("tui.copied.header", "tui.copied.header_too_large"),
+        }
+    }
+
+    /// All of it, in the form it is read in.
+    pub(crate) fn whole(
+        self,
+        store: &crate::store::Store,
+        topic: &str,
+        record: &Record,
+        forms: [Shown; 2],
+    ) -> Option<String> {
+        let [key, value] = value_of(store, topic, record);
+        match self {
+            Self::Key => Some(forms[0].whole(key?)),
+            Self::Value => Some(forms[1].whole(value?)),
+            Self::Header(at) => Some(record.headers.get(at)?.value.whole()),
+        }
+    }
 }
 
 /// One record in full.
@@ -614,5 +669,9 @@ mod tests {
         let raw = bytes(BytesEncoding::Base64, "AP8=");
         assert_eq!(Shown::of(&raw).0, [Shown::Hex]);
         assert_eq!(Shown::Json.turned(&raw, false), Shown::Hex);
+        assert_eq!(Shown::Fitting.whole(&json), "{\n  \"a\": 1\n}");
+        assert_eq!(Shown::Text.whole(&json), "{\"a\":1}");
+        assert_eq!(Shown::Hex.whole(&json), hex_dump(b"{\"a\":1}").join("\n"));
+        assert_eq!(Shown::Json.whole(&raw), hex_dump(&[0, 0xff]).join("\n"));
     }
 }

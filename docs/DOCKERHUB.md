@@ -148,7 +148,8 @@ The image also carries `malachi-tui`, the web console's sections for a host with
 docker exec -it malachi malachi-tui http://127.0.0.1:4041 --login-url http://localhost:4041
 ```
 
-It shows an address to approve the login at, takes the code the page gives, and only reads. See
+It shows an address to approve the login at, takes the code the page gives, and can then do what the
+account that approved it can. See
 [the guide](https://github.com/malachi-hq/malachi/blob/main/docs/guides/terminal-ui.md).
 
 ## Watching it work

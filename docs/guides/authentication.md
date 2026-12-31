@@ -150,7 +150,7 @@ wide and strictly nested, the model Redpanda Console uses:
 | role | adds | capabilities (`GET /api/v1/me`) |
 |---|---|---|
 | `viewer` | every read of the cluster's operational state: the reads of `/api/v1` except those below, `/metrics`, `/topic`, `/rate_limits`, the storage policies | `read_cluster` |
-| `editor` | the mutations that are not security: defining, deleting and binding storage policies; and reading a topic's records, with the topic's consume permission as well | `manage_policies`, `inspect_records` |
+| `editor` | the mutations that are not security: defining, deleting and binding storage policies; reading a topic's records, with the topic's consume permission as well; and [sending one](operating-topics.md#sending-a-record), with its produce permission | `manage_policies`, `inspect_records` |
 | `admin` | users, ACLs and diagnostics: the sessions, accounts, lockouts and blocked ranges of `/api/v1` among them | `manage_users`, `manage_acls`, `diagnostics` |
 
 The two are orthogonal. `produce` and `consume` grant **no** console role, so an account that publishes
@@ -172,7 +172,8 @@ MALACHI_DEFAULT_USERS="admin:pw:admin;ops:pw2::viewer"         # user:password:p
 ```
 
 Managing roles is user management, so it takes the console `admin` role over HTTP and the wire `admin`
-permission over the binary protocol. Every change is audited as `user_role_changed`, with who made it.
+permission over the binary protocol. Every change is audited as `user_role_changed`, with who made it, and so are the
+others: `user_created`, `password_changed`, `user_removed`, `acl_granted` and `acl_revoked`. No entry has a password.
 
 A role change takes effect on the user's **next request** on each node, as soon as that node's replica of
 the user store has applied it: the session only proves who the user is, and the role is read on each
@@ -284,11 +285,21 @@ The [terminal interface](terminal-ui.md) takes no password. It shows the web con
 and the node gives it a session of its own in exchange for a code (the authorization code flow of OAuth, with PKCE):
 
 - The code works once, for 120 seconds, on the node that gave it, and only with the secret of the program that asked.
-- The session **can only read**, whatever the account may do: it has no wire permission, every request but `GET` and
-  `HEAD` is refused, the wire protocol does not take it, and it cannot approve another login.
+- The session **does what the account may do** over HTTP: whoever holds it reads and changes everything you can. It
+  has no use on the wire protocol, and it cannot approve another login, which is refused with
+  `errors.auth.terminal_cannot_approve`.
 - It is not given if the browser session that approved it has ended by then, or the account was removed or created
   again. Once given it is a session of its own: signing out in the browser does not end it, revoking the user's does.
 - An API token cannot approve a login.
+
+So approve only a terminal you opened yourself. If you approved another's, revoke its session in Access > Sessions,
+where `Opened by` says which are terminals', and read in the audit log what it did. The session's digest and `via` are
+in the entry of every request made with it, on every route, and in the entry of each account or permission it changed,
+of each record it sent and of what it read of a topic. The entry of any other change has the `audit_id` of its request.
+Revoking ends the session and undoes nothing. A terminal of an administrator can create accounts, change passwords and
+grant permissions like the administrator, and whoever made an account with it can sign in with that account, and approve
+a terminal from there. So that a terminal approves no other one limits a session that leaked, and does not contain an
+administrator's.
 
 It is audited as `cli_login_approved`, `cli_login_success` and `cli_login_failure`, with the digests of both sessions
 and both addresses, never the code. The routes are `POST /cli/authorize` and `POST /cli/token`; the second one spends

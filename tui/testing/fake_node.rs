@@ -3,6 +3,8 @@
 //!
 //! It runs on threads of its own, so a test with an async runtime and one without use it alike. Each test crate takes
 //! it in with `#[path]`; nothing of it is in the binary.
+//!
+//! The changes a client can make it answers as a node that would make each of them, and has: see [`changes`].
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
@@ -257,17 +259,103 @@ fn default_reply(seen: &Seen) -> Reply {
     match (seen.method.as_str(), seen.path.as_str()) {
         ("POST", "/cli/token") => return Reply::session(),
         ("POST", "/logout") => return Reply::json(200, &json!({ "s": "ok" })),
-        ("GET", _) => {}
+        ("GET" | "POST", _) => {}
         _ => return Reply::refusal(405, "errors.http.method_not_allowed"),
     }
     if seen.headers.get("authorization") != Some(&format!("Bearer {TOKEN}")) {
         return Reply::refusal(401, "errors.auth.unauthenticated");
+    }
+    if seen.method == "POST" {
+        let asked = changes("orders").into_iter().find(|(path, _)| *path == seen.path);
+        return asked.map_or_else(
+            || Reply::refusal(405, "errors.http.method_not_allowed"),
+            |(_, said)| Reply::json(200, &said),
+        );
     }
     if seen.path == "/api/v1/stream" {
         return Reply::events(&[("e.1", "snapshot", snapshot())]).held();
     }
     let example = examples().into_iter().find(|(path, _)| matches(path, &seen.path));
     example.map_or_else(|| Reply::refusal(404, "errors.http.not_found"), |(_, example)| Reply::json(200, &example))
+}
+
+/// What the node answers to each change of `topic`, and to the dry run of each, by path.
+pub fn changes(topic: &str) -> Vec<(String, Value)> {
+    let at = |path: &str| format!("/api/v1/topics/{topic}/{path}");
+    let total = |count: i64| json!({ "count": count, "relation": "eq" });
+    let answer = |mutation: &str, more: Value| {
+        let mut answer = json!({ "mutation": mutation, "target": { "topic": topic }, "audit_id": "f3a9" });
+        answer.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        answer
+    };
+    let plan = |more: Value| {
+        let mut plan = json!({
+            "state_machines": [], "changes": [], "segments_sealed": [], "copies_fenced": [], "cursors_moved": [],
+            "topics": null, "records": null,
+        });
+        plan.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        plan
+    };
+    let record = json!({
+        "range": 3, "key_bytes": 8, "value_bytes": 32, "headers": 1, "headers_bytes": 24, "ttl_ms": 604_800_000,
+    });
+    let bound = json!({
+        "topics": { "count": 1, "names": [topic] }, "records": total(1200), "records_kept": total(88),
+        "segments_expiring": 3,
+        "changes": [{ "object": format!("topic {topic}"), "field": "policy", "from": null, "to": "week" }],
+    });
+    let deleted = json!({
+        "records": total(48_210), "ranges": { "active": 4, "total": 22 }, "segments": { "active": 4, "total": 326 },
+        "bytes": total(41_200_000_000), "groups": { "count": 2, "names": ["billing", "fraud"] },
+        "silent_replicas": [], "acls_kept": { "count": 1 },
+    });
+    vec![
+        (
+            at("records/send/dry_run"),
+            // no number of a program holds the root to the last digit but as it is written
+            answer(
+                "topics.records.send",
+                json!({ "expected": { "topic": { "root": u64::MAX } }, "plan": plan(json!({ "record": record })) }),
+            ),
+        ),
+        (
+            at("records/send"),
+            answer(
+                "topics.records.send",
+                json!({ "result": {
+                    "topic": topic, "range": 3, "offset": 9, "cursor": "3.7fB9~c02", "timestamp_ms": 1_798_459_471_120_i64,
+                } }),
+            ),
+        ),
+        (
+            at("policy/bind/dry_run"),
+            answer(
+                "topics.policy.bind",
+                json!({
+                    "expected": { "topic": { "root": 7, "policy": null }, "definition": null }, "plan": plan(bound),
+                    "sampled_at": "2026-12-28T12:04:31Z",
+                }),
+            ),
+        ),
+        (at("policy/bind"), answer("topics.policy.bind", json!({ "result": { "topic": topic, "policy": "week" } }))),
+        (
+            at("delete/dry_run"),
+            answer(
+                "topics.delete",
+                json!({ "expected": { "root": 7 }, "plan": plan(deleted), "views_refresh_ms": 10_000 }),
+            ),
+        ),
+        (
+            at("delete"),
+            answer(
+                "topics.delete",
+                json!({ "result": {
+                    "topic": topic, "root": 7, "ranges": 22, "segments": 326, "records": total(48_210),
+                    "bytes": total(41_200_000_000), "groups": { "count": 2 }, "views_refresh_ms": 10_000,
+                } }),
+            ),
+        ),
+    ]
 }
 
 pub fn matches(template: &str, path: &str) -> bool {
@@ -278,5 +366,11 @@ pub fn matches(template: &str, path: &str) -> bool {
 /// The live view's first event: the topics of the listing's example.
 pub fn snapshot() -> Value {
     let topics = examples().into_iter().find(|(path, _)| path == "/api/v1/topics").unwrap().1["topics"].clone();
-    json!({ "system": { "run_queue": 0, "process_count": 812 }, "topics": topics, "available": true })
+    json!({ "system": { "run_queue": 0, "process_count": 812 }, "topics": topics, "available": true, "serving": serving(&[]) })
+}
+
+/// What the node says of itself when the checks `failing` fail. The first two stop reads too.
+pub fn serving(failing: &[&str]) -> Value {
+    let reads = !failing.iter().any(|check| ["broker", "metadata_read"].contains(check));
+    json!({ "reads": reads, "writes": failing.is_empty(), "failing": failing })
 }

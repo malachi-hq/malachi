@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use fake_node::{FakeNode, Reply, TOKEN};
 use malachi_client::api;
-use malachi_client::failure::Failure;
+use malachi_client::failure::{Failure, NotDone};
 use malachi_client::http::{BadAddress, Node, Origin, Plaintext, Session};
 use malachi_client::live::{self, Live, Status};
 use malachi_client::scan::{self, Row, Scan};
-use malachi_client::wire::{Covered as _, Request as _};
+use malachi_client::wire::{Covered as _, Mutation, Request as _};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -68,7 +68,7 @@ fn a_node_is_named_by_its_origin_and_never_reached_in_the_clear_by_accident() {
 }
 
 #[tokio::test]
-async fn a_code_buys_a_session_that_only_reads_and_ends_with_a_logout() {
+async fn a_code_buys_a_session_that_ends_with_a_logout() {
     let node = FakeNode::start();
     let session = signed_in(&node).await;
     let me = session.read(&api::GetMe).await.unwrap();
@@ -104,6 +104,136 @@ async fn a_node_without_authentication_is_read_without_a_login() {
     session.read(&api::GetMe).await.unwrap();
     session.logout().await.unwrap();
     assert!(node.seen().iter().all(|seen| seen.method == "GET" && !seen.headers.contains_key("authorization")));
+}
+
+const SEND: &str = "/api/v1/topics/orders/records/send";
+
+fn send() -> api::SendRecord {
+    let value = api::Bytes::typed("a\n\tb", false).unwrap();
+    let headers = vec![api::Header { name: value.clone(), value: api::Bytes::typed("AP8=", true).unwrap() }];
+    let body = api::SendRecordDryRunRequest { key: None, value, headers: Some(headers) };
+    api::SendRecord { topic: "orders".to_owned(), body }
+}
+
+/// Previews and makes `change`. Answers the body of each of the two requests, and what came of it.
+async fn changed<M: Mutation>(node: &FakeNode, change: M) -> (Value, Value, Result<M::Done, NotDone>) {
+    let session = signed_in(node).await;
+    let preview = session.preview(change).await.unwrap();
+    let done = session.apply(preview).await;
+    let seen = node.seen();
+    let [.., dry, apply] = seen.as_slice() else { panic!("{seen:?}") };
+    assert_eq!((dry.method.as_str(), &dry.path), ("POST", &format!("{}/dry_run", apply.path)));
+    let body = |body: &str| serde_json::from_str(body).unwrap();
+    (body(&dry.body), body(&apply.body), done)
+}
+
+#[tokio::test]
+async fn a_change_is_sent_as_it_was_previewed_and_with_what_the_node_expects() {
+    let node = FakeNode::start();
+    let (dry, apply, done) = changed(&node, send()).await;
+    let text = |data: &str| json!({ "encoding": "utf8", "data": data });
+    let record = json!({
+        "key": null, "value": text("a\n\tb"),
+        "headers": [{ "name": text("a\n\tb"), "value": { "encoding": "base64", "data": "AP8=" } }],
+    });
+    assert_eq!(dry, record);
+    let mut expected = record;
+    expected["expected"] = json!({ "topic": { "root": u64::MAX } });
+    assert_eq!(apply, expected);
+    assert!(node.seen_at(SEND)[0].body.contains("18446744073709551615"), "to the last digit");
+    assert_eq!(done.unwrap().result.cursor.raw(), "3.7fB9~c02");
+
+    let policy = api::BindTopicPolicyDryRunRequest { policy: None };
+    let bind = api::BindTopicPolicy { topic: "orders".to_owned(), body: policy };
+    let (dry, apply, done) = changed(&node, bind).await;
+    assert_eq!(dry, json!({ "policy": null }), "that is what unbinds");
+    assert_eq!(apply["policy"], Value::Null);
+    assert!(apply["expected"].is_object() && done.is_ok());
+
+    let (dry, apply, done) = changed(&node, api::DeleteTopic { topic: "orders".to_owned() }).await;
+    assert_eq!((dry, apply), (json!({}), json!({ "expected": { "root": 7 } })));
+    assert_eq!(done.unwrap().result.segments, 326);
+}
+
+#[tokio::test]
+async fn a_change_is_sent_once_and_what_is_not_known_is_never_called_a_refusal() {
+    let unknown = json!({ "type": "errors.http.unavailable", "status": 503, "reason": "outcome_unknown" });
+    let page = |status| Reply::file("text/html", b"<h1>no</h1>".to_vec()).with_status(status);
+    let refusal = Reply::refusal;
+    let cases = [
+        ("unknown", Reply::json(503, &unknown)),
+        ("unknown", page(502)),
+        ("unknown", page(504)),
+        ("unknown", Reply::file("application/json", b"{}".to_vec())),
+        ("unknown", Reply::file("application/json", b"{".to_vec()).cut()),
+        ("stale", refusal(409, "errors.mutations.state_changed")),
+        ("refused", page(413)),
+        ("refused", refusal(503, "errors.http.unavailable")),
+        ("refused", refusal(429, "errors.http.rate_limited")),
+    ];
+    for (wanted, reply) in cases {
+        let node = FakeNode::start();
+        node.always(SEND, reply.clone());
+        let (_, _, done) = changed(&node, send()).await;
+        let came = match done.unwrap_err() {
+            NotDone::Unknown(_) => "unknown",
+            NotDone::Stale(_) => "stale",
+            NotDone::Refused(_) => "refused",
+        };
+        assert_eq!(came, wanted, "{reply:?}");
+        assert_eq!(node.seen_at(SEND).len(), 1, "{reply:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_not_sent_once_the_session_is_over_and_not_cut_off_when_it_ends() {
+    let node = FakeNode::start();
+    let session = signed_in(&node).await;
+    let preview = session.preview(send()).await.unwrap();
+    node.always(SEND, Reply::json(200, &sent()).late(Duration::from_millis(300)));
+    let (applying, other) = (session.clone(), preview.clone());
+    let applying = tokio::spawn(async move { applying.apply(preview).await });
+    while node.seen_at(SEND).is_empty() {
+        assert!(!applying.is_finished(), "it never arrived");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    session.logout().await.unwrap();
+    assert!(applying.await.unwrap().is_ok(), "it is told how it ended all the same");
+    assert_eq!(session.apply(other).await, Err(NotDone::Refused(Failure::Ended)));
+    assert_eq!(session.preview(send()).await, Err(Failure::Ended));
+    assert_eq!(node.seen_at(SEND).len(), 1);
+
+    // a change refused for its login ends the session as a read does
+    let node = FakeNode::start();
+    let session = signed_in(&node).await;
+    let preview = session.preview(send()).await.unwrap();
+    node.always(SEND, Reply::refusal(401, "errors.auth.unauthenticated"));
+    assert!(matches!(session.apply(preview).await, Err(NotDone::Refused(_))));
+    assert_eq!(session.over().await.unwrap().status, 401);
+}
+
+#[tokio::test]
+async fn a_change_that_never_left_is_not_unknown() {
+    let node = FakeNode::start();
+    let preview = signed_in(&node).await.preview(send()).await.unwrap();
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = Origin::new(&format!("http://{}", nobody.local_addr().unwrap()), Plaintext::ThisMachine).unwrap();
+    drop(nobody);
+    let session = Node::new(origin, "test").unwrap().without_login();
+    let done = session.apply(preview).await;
+    assert!(matches!(done, Err(NotDone::Refused(Failure::Unreachable(_)))), "{done:?}");
+}
+
+fn sent() -> Value {
+    fake_node::changes("orders").into_iter().find(|(path, _)| path == SEND).unwrap().1
+}
+
+#[test]
+fn there_are_three_changes_and_no_more() {
+    let generated = include_str!("../src/generated/api.rs");
+    let changes: Vec<_> = generated.lines().filter(|line| line.starts_with("impl Mutation for ")).collect();
+    let named = ["SendRecord", "BindTopicPolicy", "DeleteTopic"].map(|name| format!("impl Mutation for {name} {{"));
+    assert_eq!(changes, named);
 }
 
 #[tokio::test]
@@ -404,6 +534,39 @@ fn a_node_that_could_not_read_its_topics_has_not_said_there_are_none() {
     assert!(live.loaded && live.available && live.topics.is_empty());
     live.apply(event("error", json!({ "type": "errors.http.unavailable" })), now);
     assert!(!live.available);
+}
+
+#[test]
+fn a_node_is_down_only_while_its_stream_is_open_and_it_says_so() {
+    let event = |name: &str, data: Value| {
+        use malachi_client::wire::Event as _;
+        live::Change::Event(api::OpenStreamEvent::parse(name, &data.to_string()).unwrap().unwrap())
+    };
+    let with = |mut data: Value, failing: &[&str]| {
+        data["serving"] = fake_node::serving(failing);
+        data
+    };
+    let nothing = || overview(&json!([]), &json!([]));
+    let error = || json!({ "type": "errors.http.unavailable" });
+    let now = std::time::Instant::now();
+    let mut live = Live::default();
+    live.apply(live::Change::Status(Status::Live), now);
+    live.apply(event("snapshot", json!({ "system": {}, "topics": [], "available": true, "serving": null })), now);
+    assert!(live.serving.is_none() && live.down().is_none());
+    for (change, down) in [
+        (event("overview", with(nothing(), &[])), None),
+        (event("error", error()), None),
+        (event("error", with(error(), &["broker", "control_plane"])), Some("broker")),
+        // what it does not say again still stands
+        (event("error", error()), Some("broker")),
+        (event("overview", nothing()), Some("broker")),
+        (event("overview", with(nothing(), &["active_segments"])), Some("active_segments")),
+    ] {
+        live.apply(change, now);
+        assert_eq!(live.down().map(|(_, check)| check.word()), down);
+    }
+    live.apply(live::Change::Status(Status::Reconnecting), now);
+    assert!(live.down().is_none());
 }
 
 fn data(cursors: &[&str]) -> Value {

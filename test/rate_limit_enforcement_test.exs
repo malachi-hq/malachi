@@ -13,6 +13,7 @@ defmodule Malachi.RateLimitEnforcementTest do
 
   alias Malachi.Auth
   alias Malachi.Metrics
+  alias Malachi.PublishQuota
   alias Malachi.Test.RouterTopology
   alias Malachi.Test.StreamTCP
   alias Malachi.Test.TCPHelper
@@ -318,6 +319,47 @@ defmodule Malachi.RateLimitEnforcementTest do
         assert blocked_count(:publish_blocked) == before + 1
         assert :ok = produce(socket, topic, ["a", "b"])
       end)
+    end
+  end
+
+  describe "the same quota, spent outside a connection" do
+    test "what one path spends the other no longer has, and a refusal says how long to wait" do
+      limit_publish(3)
+
+      within_one_window(@window_ms, fn ->
+        {user, socket} = connect_as_new_user()
+        topic = new_topic()
+        assert :ok = create_topic(socket, topic)
+        before = blocked_count(:publish_blocked)
+        spent = snapshot(user, :publish)
+
+        assert :ok = produce(socket, topic, ["a"])
+        assert :ok = PublishQuota.charge(user, 2, 10)
+        assert_refused(produce(socket, topic, ["b"]), spent, user, :publish)
+        assert {:error, {:rate_limited, wait}} = PublishQuota.charge(user, 1, 10)
+        assert wait in 1..@window_ms
+        assert blocked_count(:publish_blocked) == before + 2
+        assert :ok = PublishQuota.charge(new_user(), 3, 10)
+      end)
+    end
+
+    test "whether one could ever fit is told without spending or counting anything" do
+      user = new_user()
+      assert PublishQuota.fits(1_000, 1_000_000) == :ok
+      limit_publish(2)
+      limit_publish_bytes(100)
+      before = {blocked_count(:publish_blocked), blocked_count(:publish_bytes_blocked)}
+
+      assert PublishQuota.fits(2, 100) == :ok
+      assert PublishQuota.fits(3, 1) == {:error, :quota_too_small}
+      assert PublishQuota.fits(1, 101) == {:error, :quota_too_small}
+      assert {blocked_count(:publish_blocked), blocked_count(:publish_bytes_blocked)} == before
+      within_one_window(@window_ms, fn -> assert PublishQuota.charge(user, 1, 1) == :ok end)
+
+      prior = Application.get_env(:malachi, :rate_limit_enabled)
+      Application.put_env(:malachi, :rate_limit_enabled, false)
+      on_exit(fn -> restore(:rate_limit_enabled, prior) end)
+      assert PublishQuota.fits(3, 101) == :ok
     end
   end
 

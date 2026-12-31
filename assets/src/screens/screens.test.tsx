@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -255,6 +255,73 @@ describe("Topics", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/topics"));
     expect(router.state.location.search).toBe("?q=o");
+  });
+
+  test("each row does what the topic's sheet does, and pressing it never opens the row", async () => {
+    let policiesRead = 0;
+    server.events.on("request:start", ({ request }) => {
+      if (new URL(request.url).pathname === "/api/v1/policies") policiesRead += 1;
+    });
+    const { router } = open("/topics");
+    const list = await table("Topics");
+    const row = within(within(list).getByRole("row", { name: /orders/ }));
+    expect(row.getByRole("link", { name: "See the records of orders" })).toHaveAttribute(
+      "href",
+      "/records?topic=orders",
+    );
+    expect(within(list).queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
+    expect(within(list).getByRole("columnheader", { name: "Actions" })).not.toHaveAttribute("aria-sort");
+    expect(policiesRead).toBe(0);
+    for (const name of ["Send a record to orders", "Bind orders to a policy", "Delete the topic orders"]) {
+      await userEvent.click(row.getByRole("button", { name }));
+      const dialog = await screen.findByRole(/Delete/.test(name) ? "alertdialog" : "dialog", { name });
+      // a click inside the dialog reaches the row through the tree of components, and is none of the row's
+      await userEvent.click(within(dialog).getByRole("heading", { name }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(router.state.location.pathname).toBe("/topics");
+    }
+    expect(policiesRead).toBe(1);
+    server.events.removeAllListeners();
+  });
+
+  test("what is typed for a topic stays when a refresh takes its row away", async () => {
+    open("/topics");
+    const row = within(within(await table("Topics")).getByRole("row", { name: /orders/ }));
+    await userEvent.click(row.getByRole("button", { name: "Send a record to orders" }));
+    const dialog = await screen.findByRole("dialog", { name: "Send a record to orders" });
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "Value" }), "typed");
+
+    server.use(
+      answers("/api/v1/topics", {
+        ...example("/api/v1/topics"),
+        topics: topics.filter(({ name }) => name !== "orders"),
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh", hidden: true }));
+    await waitFor(() => expect(screen.queryByRole("row", { name: /orders/, hidden: true })).not.toBeInTheDocument());
+    expect(within(dialog).getByRole("textbox", { name: "Value" })).toHaveValue("typed");
+  });
+
+  test("a row's actions stay in place for who may not use them, saying what is missing", async () => {
+    server.use(answers("/api/v1/me", viewer));
+    open("/topics");
+    const row = within(within(await table("Topics")).getByRole("row", { name: /orders/ }));
+    for (const [name, role] of [
+      ["Send a record to orders", "editor"],
+      ["See the records of orders", "editor"],
+      ["Bind orders to a policy", "editor"],
+      ["Delete the topic orders", "admin"],
+    ] as const)
+      expect(row.getByRole("button", { name })).toHaveAccessibleDescription(`Requires the ${role} role`);
+  });
+
+  test("an API token that reads records is offered them alone", async () => {
+    server.use(answers("/api/v1/me", account({ read_only: true })));
+    open("/topics");
+    const row = within(within(await table("Topics")).getByRole("row", { name: /orders/ }));
+    expect(row.getByRole("link", { name: "See the records of orders" })).toBeInTheDocument();
+    expect(row.queryByRole("button")).not.toBeInTheDocument();
   });
 
   test("a change the console does not make yet says whose it is", async () => {
@@ -764,7 +831,10 @@ describe("Access", () => {
     await userEvent.click(screen.getByRole("tab", { name: "Grants" }));
     expect(within(await table("Grants")).getByRole("row", { name: /billing/ })).toHaveTextContent("orders");
     await userEvent.click(screen.getByRole("tab", { name: "Sessions" }));
-    expect(await table("Sessions")).toHaveTextContent("192.0.2.10");
+    const sessions = await table("Sessions");
+    expect(sessions).toHaveTextContent("192.0.2.10");
+    expect(within(sessions).getByRole("columnheader", { name: /Opened by/ })).toBeInTheDocument();
+    expect(within(sessions).getByRole("cell", { name: "terminal" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: "Lockouts" }));
     expect(await table("Lockouts")).toHaveTextContent("15 min");
   });

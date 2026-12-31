@@ -5,6 +5,8 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
@@ -24,6 +26,37 @@ pub struct Clicks(
 impl Command for Clicks {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
         f.write_str(if self.0 { "\x1b[?1000h\x1b[?1006h" } else { "\x1b[?1006l\x1b[?1000l" })
+    }
+}
+
+/// Has the terminal put a text on its clipboard (OSC 52), which reaches the operator's own machine even over SSH.
+///
+/// The terminal does not say whether it did: some do not know the code, and some are set to ignore it. The text goes
+/// encoded, so nothing in it is a code of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToClipboard(String);
+
+impl ToClipboard {
+    /// The most bytes of text that are sent. Encoded and with the code around them they are 100,000, and terminals
+    /// drop what is longer.
+    pub const LONGEST: usize = 74_994;
+
+    /// `text` on its way to the clipboard, or nothing when it is longer than [`ToClipboard::LONGEST`].
+    #[must_use]
+    pub fn new(text: String) -> Option<Self> {
+        (text.len() <= Self::LONGEST).then_some(Self(text))
+    }
+
+    /// What is copied.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Command for ToClipboard {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        write!(f, "\x1b]52;c;{}\x07", STANDARD.encode(&self.0))
     }
 }
 
@@ -220,7 +253,25 @@ mod tests {
         assert_eq!(out.to, b"\x1b[2J\x1b[32m");
     }
 
+    #[test]
+    fn a_copy_is_as_long_as_terminals_take_and_no_longer() {
+        let mut sent = String::new();
+        ToClipboard::new("x".repeat(ToClipboard::LONGEST)).unwrap().write_ansi(&mut sent).unwrap();
+        assert_eq!(sent.len(), 100_000);
+        assert_eq!(ToClipboard::new("x".repeat(ToClipboard::LONGEST + 1)), None);
+    }
+
     proptest! {
+        #[test]
+        fn what_is_copied_is_whole_and_never_a_code_of_its_own(text in any::<String>(), colored in any::<bool>()) {
+            let mut sent = String::new();
+            ToClipboard::new(text.clone()).unwrap().write_ansi(&mut sent).unwrap();
+            let sent = through(colored, &[sent.as_bytes()]);
+            let encoded = sent.strip_prefix("\x1b]52;c;").and_then(|rest| rest.strip_suffix('\x07')).unwrap();
+            prop_assert!(!encoded.chars().any(char::is_control));
+            prop_assert_eq!(STANDARD.decode(encoded).unwrap(), text.into_bytes());
+        }
+
         #[test]
         fn where_what_is_drawn_is_cut_changes_nothing(cut in 0_usize..40) {
             let sent = b"\x1b[1;31mred\x1b[0m\x1b[3;4H\x1b[48;5;200mx\x1b[7m";

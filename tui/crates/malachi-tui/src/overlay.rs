@@ -3,6 +3,7 @@
 use malachi_client::text::SafeText;
 use malachi_tui_core::Command;
 
+use crate::change::Dialog;
 use crate::line::Line;
 use crate::page::Go;
 
@@ -18,6 +19,8 @@ pub(crate) enum Modal {
     Filter { line: Line },
     /// The name of the file a value goes to.
     Save { line: Line, topic: String, cursor: String },
+    /// A change to a topic.
+    Change(Box<Dialog>),
 }
 
 /// What there is to pick from.

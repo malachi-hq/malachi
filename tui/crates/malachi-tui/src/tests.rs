@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::app::{Effect, End, Message};
 use crate::page::Place;
 use crate::prefs::{Choice, Prefs};
-use crate::stage::fake_node::{FakeNode, Reply};
+use crate::stage::fake_node::{FakeNode, Reply, changes};
 use crate::stage::{Stage, example};
 use crate::store::{Question, SERIES};
 
@@ -186,6 +186,9 @@ fn a_search_and_the_records_it_finds() {
     stage.keys("]");
     assert!(stage.text().contains("JSON [Text] Hex"), "{}", stage.text());
     assert!(stage.node.seen().iter().all(|seen| !seen.path.contains("/records/")), "what is held is not read again");
+    stage.keys("y");
+    shows!("copied", stage);
+    stage.wait(9);
     stage.keys("w");
     shows!("save", stage);
     stage.press([Key::Enter]);
@@ -518,9 +521,17 @@ fn with(node: &FakeNode, path: &str, change: impl FnOnce(&mut Value)) {
     node.always(&path, Reply::json(200, &answer));
 }
 
+#[test]
+fn a_session_says_that_a_terminal_opened_it() {
+    let mut stage = console(NARROW);
+    stage.keys("9]]");
+    let text = stage.text();
+    assert!(text.contains("Opened by") && text.contains(" terminal "), "{text}");
+}
+
 /// The live view of a cluster without a topic.
 fn no_topics() -> Value {
-    json!({ "system": { "run_queue": 0, "process_count": 1 }, "topics": [], "available": true })
+    json!({ "system": { "run_queue": 0, "process_count": 1 }, "topics": [], "available": true, "serving": null })
 }
 
 /// The words of the catalogue as they show in a narrow panel: as much of them as is sure to be on one line.
@@ -717,6 +728,80 @@ fn a_filter_is_cleared_by_going_back() {
     assert!(stage.text().contains("audit"));
 }
 
+/// The live view of a node that fails the checks `failing`.
+fn failing(failing: &[&str]) -> Value {
+    let mut snapshot = crate::stage::fake_node::snapshot();
+    snapshot["serving"] = crate::stage::fake_node::serving(failing);
+    snapshot
+}
+
+#[test]
+fn an_open_stream_is_live_only_while_the_node_takes_reads_and_writes() {
+    let mut stage = console(NARROW);
+    let header = |stage: &mut Stage| stage.text().lines().next().unwrap().to_owned();
+    let mut unknown = crate::stage::fake_node::snapshot();
+    unknown["serving"] = Value::Null;
+    stage.told(unknown);
+    assert!(header(&mut stage).contains("◌ connecting"), "{}", header(&mut stage));
+
+    stage.told(failing(&["control_plane", "replica_floor"]));
+    assert!(header(&mut stage).contains("✗ down"), "{}", header(&mut stage));
+    shows!("down", stage);
+    for check in ["broker", "metadata_read", "control_plane", "replica_floor", "active_segments"] {
+        stage.told(failing(&[check]));
+        let reads =
+            if ["broker", "metadata_read"].contains(&check) { "Down, reads and writes: " } else { "Down, writes: " };
+        let why = format!("{reads}{}", Catalog::of(Locale::EnUs).text(&format!("live.check.{check}")));
+        assert!(stage.text().contains(&why), "{why}\n{}", stage.text());
+        for locale in [Locale::EnUs, Locale::PtBr] {
+            let whole =
+                Catalog::of(locale).text(if reads.contains("reads") { "live.down_both" } else { "live.down_writes" });
+            let whole = whole.replace("%{reason}", Catalog::of(locale).text(&format!("live.check.{check}")));
+            assert!(whole.chars().count() <= 78, "does not fit in a narrow terminal: {whole}");
+        }
+    }
+    // a filter being typed keeps its line
+    stage.keys("2/pay");
+    assert!(!stage.text().contains("Down, "), "{}", stage.text());
+    stage.press([Key::Esc]);
+
+    stage.live();
+    assert!(header(&mut stage).contains("● live"), "{}", header(&mut stage));
+    assert!(!stage.text().contains("Down, "), "{}", stage.text());
+}
+
+#[test]
+fn only_the_shape_of_a_node_that_serves_moves_and_on_the_second() {
+    use malachi_client::live::{Change, Status};
+    use ratatui::style::Modifier;
+
+    // what is dim in the header, second by second
+    let beats = |stage: &mut Stage| -> Vec<String> {
+        let mut dim = || {
+            stage.wait(1);
+            let buffer = stage.terminal.backend().buffer();
+            let cells = (0..buffer.area.width).map(|x| &buffer[(x, 0)]);
+            cells.filter(|cell| cell.modifier.contains(Modifier::DIM)).map(|cell| cell.symbol().to_owned()).collect()
+        };
+        vec![dim(), dim(), dim()]
+    };
+    let mut stage = console(NARROW);
+    stage.live();
+    let mut seen = beats(&mut stage);
+    assert_eq!(seen[0], seen[2]);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen, ["", "●"]);
+
+    stage.told(failing(&["broker"]));
+    assert_eq!(beats(&mut stage), ["", "", ""]);
+    for status in [Status::Paused, Status::Reconnecting, Status::Connecting, Status::Disconnected] {
+        stage.live();
+        stage.hear(Message::Live(Change::Status(status)));
+        assert_eq!(beats(&mut stage), ["", "", ""], "{status:?}");
+    }
+}
+
 #[test]
 fn the_header_says_how_the_live_view_is() {
     use malachi_client::live::{Change, Status};
@@ -783,6 +868,70 @@ fn a_value_that_is_not_text_shows_as_bytes() {
     stage.press([Key::Backspace; 3]);
     stage.send(Event::Paste("dat".to_owned()));
     assert!(stage.text().contains("audit-4-1a00.dat"), "{}", stage.text());
+}
+
+/// What the last key sent to the clipboard, if it did, and what was said of it.
+fn copies(stage: &mut Stage) -> (Option<String>, String) {
+    stage.done.clear();
+    stage.keys("y");
+    let sent = stage.done.iter().find_map(|effect| match effect {
+        Effect::Copy(copied) => Some(copied.text().to_owned()),
+        _ => None,
+    });
+    (sent, stage.text().lines().last().unwrap().trim().to_owned())
+}
+
+#[test]
+fn what_is_in_focus_of_a_record_is_copied_whole_in_the_form_shown() {
+    let mut stage = console(NARROW);
+    stage.keys("6");
+    stage.press([Key::Enter]);
+    assert_eq!(copies(&mut stage).0, None, "a list has nothing in focus to copy");
+    stage.press([Key::BackTab, Key::Enter]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent.as_deref(), Some("order-10"));
+    assert!(said.contains("Sent the key to the terminal's clipboard, 8 B. A terminal may ignore it."), "{said}");
+    stage.press([Key::Tab]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent.as_deref(), Some("{\n  \"id\": 10,\n  \"total\": 99.90,\n  \"currency\": \"BRL\"\n}"));
+    assert!(said.ends_with("Not there? w saves it."), "{said}");
+    stage.keys("]");
+    assert_eq!(copies(&mut stage).0.as_deref(), Some("{\"id\":10,\"total\":99.90,\"currency\":\"BRL\"}"));
+    stage.press([Key::Tab]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent.as_deref(), Some("4bf92f35"));
+    assert!(said.contains("Sent the header"), "{said}");
+
+    // what a terminal would obey is copied as it is, and shown as it never is
+    stage.press([Key::Esc, Key::Down, Key::Enter, Key::Tab]);
+    assert_eq!(copies(&mut stage).0.as_deref(), Some("\u{1b}[31mnot red\u{7}"));
+}
+
+#[test]
+fn what_is_too_large_or_is_not_there_is_not_copied() {
+    let text = |data: &str| json!({ "encoding": "utf8", "data": data });
+    let mut large = record(3, "3.7fB9", &text(&"k".repeat(75_000)), &text(&"v".repeat(74_994)));
+    large["headers"][0]["value"]["data"] = "".into();
+    let node = node();
+    let ending = found("exhausted").pop().unwrap();
+    let data = ("e.2", "data", json!({ "records": [large] }));
+    node.always("/api/v1/records", Reply::events(&[data, ending]));
+    let mut stage = open(node, Some("admin"), NARROW);
+    stage.keys("6");
+    stage.press([Key::Enter, Key::BackTab, Key::Enter]);
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent, None);
+    assert!(said.contains("The key is too large to copy, 75 KB."), "{said}");
+    stage.press([Key::Tab]);
+    assert_eq!(copies(&mut stage).0.map(|sent| sent.len()), Some(74_994));
+    // the same bytes take more room as a dump
+    stage.keys("]");
+    let (sent, said) = copies(&mut stage);
+    assert_eq!(sent, None);
+    assert!(said.contains("The value is too large to copy") && said.contains("w saves it"), "{said}");
+    stage.press([Key::Tab]);
+    assert_eq!(copies(&mut stage).0, None, "an empty header would only clear the clipboard");
+    assert!(!stage.console.can(Command::Copy));
 }
 
 #[test]
@@ -975,6 +1124,468 @@ fn a_search_stops_when_it_is_told_to_or_left_and_nothing_of_it_comes_after() {
     assert_eq!(stops(&stage), 2);
 }
 
+/// The console on the topic `orders`, with what the node was sent since.
+fn on_topic(size: (u16, u16)) -> Stage {
+    let node = node();
+    for (path, answer) in changes("orders") {
+        node.always(&path, Reply::json(200, &answer));
+    }
+    let mut stage = open(node, Some("admin"), size);
+    stage.keys("2/orders\n");
+    stage
+}
+
+const SEND: &str = "/api/v1/topics/orders/records/send";
+const DELETE: &str = "/api/v1/topics/orders/delete";
+const BIND: &str = "/api/v1/topics/orders/policy/bind";
+
+fn dry(path: &str) -> String {
+    format!("{path}/dry_run")
+}
+
+fn posts(stage: &Stage) -> Vec<String> {
+    stage
+        .node
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.method == "POST" && seen.path != "/cli/token")
+        .map(|seen| seen.path)
+        .collect()
+}
+
+fn sent_body(stage: &Stage, path: &str) -> Value {
+    serde_json::from_str(&stage.node.seen_at(path).last().unwrap().body).unwrap()
+}
+
+/// Has the dialog say what the form does, from anywhere in it.
+fn preview(stage: &mut Stage) {
+    stage.click("Preview");
+}
+
+/// To the button after the one in focus, and presses it.
+fn press_next(stage: &mut Stage) {
+    stage.press([Key::Tab, Key::Enter]);
+}
+
+#[test]
+fn a_record_is_written_previewed_sent_and_opened() {
+    let mut stage = on_topic(NARROW);
+    shows!("topic-actions", stage);
+    stage.keys("n");
+    stage.keys("order-10");
+    // to the value, past how it is written
+    stage.press([Key::Enter, Key::Enter]);
+    stage.send(Event::Paste("{\r  \"id\": 10,\r\t\"total\": 99.90\r}".to_owned()));
+    stage.press([Key::Tab, Key::Enter]);
+    stage.keys("trace-id");
+    stage.press([Key::Tab]);
+    stage.keys("4bf92f3577b34da6");
+    shows!("send-form", stage);
+    assert_eq!(posts(&stage), [""; 0], "nothing is asked of the node while it is written");
+    preview(&mut stage);
+    shows!("send-preview", stage);
+    assert_eq!(posts(&stage), [dry(SEND)], "and the preview stores nothing");
+    let text = |data: &str| json!({ "encoding": "utf8", "data": data });
+    let record = json!({
+        "key": text("order-10"), "value": text("{\n  \"id\": 10,\n\t\"total\": 99.90\n}"),
+        "headers": [{ "name": text("trace-id"), "value": text("4bf92f3577b34da6") }],
+    });
+    assert_eq!(sent_body(&stage, &dry(SEND)), record);
+    press_next(&mut stage);
+    shows!("send-done", stage);
+    let mut expected = record;
+    expected["expected"] = json!({ "topic": { "root": u64::MAX } });
+    assert_eq!(sent_body(&stage, SEND), expected);
+
+    stage.node.always("/api/v1/topics/orders/records/3.7fB9~c02", {
+        let mut read = example("/api/v1/topics/{topic}/records/{cursor}");
+        read["cursor"] = "3.7fB9~c02".into();
+        Reply::json(200, &read)
+    });
+    press_next(&mut stage);
+    let Place::Record { record, .. } = &stage.console.nav.screen().place else { panic!("{}", stage.text()) };
+    assert_eq!(record.cursor.raw(), "3.7fB9~c02");
+    stage.press([Key::Esc]);
+    assert_eq!(stage.console.nav.screen().place, Place::Section(Section::Topics), "back to where it was sent from");
+    assert_eq!(stage.node.seen_at(SEND).len(), 1);
+}
+
+#[test]
+fn a_record_without_a_key_or_in_base64_is_what_it_says_and_what_is_not_base64_is_not_sent() {
+    let mut stage = on_topic(NARROW);
+    stage.keys("n");
+    stage.click("No key");
+    assert!(!stage.text().contains("Key      _"));
+    // the second is that of the value
+    stage.press([Key::Tab, Key::Right, Key::Tab]);
+    stage.keys("AP8");
+    preview(&mut stage);
+    shows!("send-wrong", stage);
+    assert_eq!(posts(&stage), [""; 0]);
+    stage.keys("=");
+    assert!(!stage.text().contains("not Base64"));
+    // a header without a name, and one nothing was typed on
+    stage.press([Key::Tab, Key::Enter, Key::Tab]);
+    stage.keys("v");
+    preview(&mut stage);
+    assert!(stage.text().contains("A header needs a name."), "{}", stage.text());
+    stage.press([Key::Tab, Key::Backspace, Key::BackTab]);
+    preview(&mut stage);
+    let value = json!({ "encoding": "base64", "data": "AP8=" });
+    assert_eq!(sent_body(&stage, &dry(SEND)), json!({ "key": null, "value": value, "headers": [] }));
+    // back to it, and what was typed is still there; the plan is not
+    stage.click("Edit");
+    assert!(stage.text().contains("AP8=") && !stage.text().contains("Goes to"), "{}", stage.text());
+    // an empty header goes with a backspace
+    stage.click("+ Add a header");
+    stage.press([Key::Backspace, Key::Backspace]);
+    assert!(stage.text().contains("+ Add a header"));
+    assert_eq!(posts(&stage), [dry(SEND)]);
+}
+
+#[test]
+fn a_long_value_shows_the_part_that_is_being_written() {
+    let mut stage = on_topic((60, 16));
+    stage.keys("n");
+    stage.press([Key::Tab, Key::Tab]);
+    stage.keys("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11 the last");
+    let shown = stage.text();
+    assert!(shown.contains("11 the last") && shown.contains("[Cancel]"), "{shown}");
+    stage.press([Key::Up; 10]);
+    let shown = stage.text();
+    assert!(!shown.contains("the last"), "{shown}");
+    stage.press([Key::Up]);
+    assert!(stage.text().contains("[Text]"), "above the first line is the field before");
+    stage.press([Key::Down, Key::Down]);
+    stage.send(Event::Paste("x".repeat(70_000)));
+    stage.resize(80, 24);
+    assert!(stage.text().contains("Not all of what was pasted fits here"), "{}", stage.text());
+}
+
+#[test]
+fn a_topic_is_deleted_once_its_name_is_typed() {
+    let mut stage = on_topic(NARROW);
+    stage.press([Key::Enter]);
+    stage.keys("d");
+    shows!("delete", stage);
+    assert_eq!(posts(&stage), [dry(DELETE)]);
+    stage.keys("order");
+    press_next(&mut stage);
+    assert!(stage.console.nav.modal().is_none(), "the first button after the name is the way out");
+    stage.keys("d");
+    stage.keys("order");
+    let to_delete = || [Key::Tab, Key::Tab, Key::Enter];
+    stage.press(to_delete());
+    assert_eq!(stage.node.seen_at(DELETE), [], "not with half a name");
+    // it is back at the name, for the rest of it
+    stage.keys("s");
+    stage.press(to_delete());
+    assert_eq!(sent_body(&stage, DELETE), json!({ "expected": { "root": 7 } }));
+    shows!("deleted", stage);
+    stage.press([Key::Enter]);
+    assert_eq!(stage.console.nav.screen().place, Place::Section(Section::Topics), "there is no such topic to be in");
+    assert_eq!(stage.node.seen_at(DELETE).len(), 1);
+}
+
+#[test]
+fn a_policy_is_chosen_from_those_there_are() {
+    let mut stage = on_topic(NARROW);
+    stage.keys("b");
+    shows!("bind", stage);
+    stage.press([Key::Up]);
+    preview(&mut stage);
+    assert_eq!(sent_body(&stage, &dry(BIND)), json!({ "policy": null }));
+    stage.click("Edit");
+    stage.press([Key::Down]);
+    preview(&mut stage);
+    shows!("bind-preview", stage);
+    let chosen = sent_body(&stage, &dry(BIND))["policy"].clone();
+    assert!(chosen.is_string(), "{chosen}");
+    stage.keys("orders");
+    stage.press([Key::Tab, Key::Tab, Key::Tab, Key::Enter]);
+    assert_eq!(sent_body(&stage, BIND)["policy"], chosen);
+    assert!(stage.text().contains("applied"), "{}", stage.text());
+    // with nothing to choose from there is nothing to bind
+    stage.press([Key::Enter]);
+    let mut stage = on_topic(NARROW);
+    stage.node.always("/api/v1/policies", Reply::refusal(404, "errors.http.not_found"));
+    stage.keys("b");
+    preview(&mut stage);
+    assert_eq!(posts(&stage), [""; 0]);
+}
+
+type Edit<'a> = &'a dyn Fn(&mut Value);
+
+#[test]
+fn what_a_plan_cannot_count_is_said_and_asks_for_the_name() {
+    let plan = |path: &str, change: &dyn Fn(&mut Value)| {
+        let mut plan = changes("orders").into_iter().find(|(known, _)| *known == dry(path)).unwrap().1;
+        change(&mut plan["plan"]);
+        Reply::json(200, &plan)
+    };
+    let floor = |count: i64| json!({ "count": count, "relation": "gte" });
+    let nothing = json!({ "count": 0, "relation": "eq" });
+    let cases: [(&str, Edit<'_>, bool, &[&str]); 5] = [
+        ("b", &|plan| plan["estimate"] = "unavailable".into(), true, &["could not be counted"]),
+        ("b", &|plan| (plan["records"], plan["segments_expiring"]) = (floor(0), json!(0)), true, &["at least 0"]),
+        (
+            "b",
+            &|plan| (plan["records"], plan["segments_expiring"]) = (nothing.clone(), json!(0)),
+            false,
+            &["0 records"],
+        ),
+        (
+            "b",
+            &|plan| {
+                (plan["records"], plan["segments_expiring"]) = (nothing.clone(), json!(0));
+                (plan["changes"], plan["topics"], plan["records_kept"]) = (json!([]), Value::Null, Value::Null);
+            },
+            false,
+            &["Nothing changes"],
+        ),
+        (
+            "d",
+            &|plan| {
+                (plan["records"], plan["bytes"]) = (Value::Null, floor(1000));
+                plan["silent_replicas"] = json!(["malachi@node-3"]);
+                plan["groups"] = json!({ "count": 9, "names": ["a", "b", "c", "d", "e", "f"] });
+            },
+            true,
+            &["could not be counted", "1 KB+", "malachi@node-3", "a, b, c, d, e, …"],
+        ),
+    ];
+    for (key, edit, asks_name, said) in cases {
+        let mut stage = on_topic(WIDE);
+        let path = if key == "b" { BIND } else { DELETE };
+        stage.node.always(&dry(path), plan(path, edit));
+        stage.keys(key);
+        if key == "b" {
+            preview(&mut stage);
+        }
+        let shown = stage.text();
+        assert_eq!(shown.contains("Type orders to confirm"), asks_name, "{shown}");
+        for said in said {
+            assert!(shown.contains(said), "{said}\n{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_topic_with_a_long_name_is_still_confirmed_by_it() {
+    let mut stage = on_topic((60, 16));
+    let name = "a-topic-with-quite-a-long-name.of-a-team.production";
+    let dialog = crate::change::Dialog::delete(name.to_owned());
+    stage.console.nav.push(crate::overlay::Modal::Change(Box::new(dialog)));
+    let session = stage.session.clone();
+    for (path, answer) in changes(name) {
+        stage.node.always(&path, Reply::json(200, &answer));
+    }
+    let delete = malachi_client::api::DeleteTopic { topic: name.to_owned() };
+    let done = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let planned = done.block_on(crate::change::Asked::Delete(delete).preview(&session));
+    stage.hear(Message::Planned(0, planned));
+    stage.keys(name);
+    let shown = stage.text();
+    assert!(shown.contains("to confirm") && shown.contains("[Cancel]") && shown.contains("production"), "{shown}");
+    stage.press([Key::Tab, Key::Tab]);
+    assert!(stage.text().contains("[Delete]"));
+}
+
+#[test]
+fn how_a_change_ends_is_told_as_it_is() {
+    let changes = json!([{ "path": ["topic", "root"], "expected": 7, "actual": 9 }]);
+    let moved = json!({ "type": "errors.mutations.state_changed", "status": 409, "changes": changes });
+    for (name, reply) in [
+        ("send-unknown", Reply::file("text/html", Vec::new()).with_status(504)),
+        ("send-stale", Reply::json(409, &moved)),
+        ("send-refused", Reply::refusal(429, "errors.http.rate_limited")),
+    ] {
+        let mut stage = on_topic(NARROW);
+        stage.node.always(SEND, reply);
+        stage.keys("norder-10");
+        preview(&mut stage);
+        press_next(&mut stage);
+        shows!(name, stage);
+        assert_eq!(stage.node.seen_at(SEND).len(), 1, "{name}");
+        match name {
+            "send-unknown" => {
+                press_next(&mut stage);
+                let shown = stage.text();
+                assert!(shown.contains("6 Records") && shown.contains("order-10"), "{shown}");
+                assert_eq!(stage.node.seen_at("/api/v1/records"), [], "looking is for the operator to ask for");
+            }
+            "send-stale" => {
+                press_next(&mut stage);
+                assert_eq!(stage.node.seen_at(&dry(SEND)).len(), 2);
+                assert!(stage.text().contains("Goes to"));
+            }
+            _ => {
+                stage.click("Edit");
+                assert!(stage.text().contains("order-10"), "what was typed is not lost");
+            }
+        }
+        assert_eq!(stage.node.seen_at(SEND).len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn what_a_change_changed_is_read_again_once_the_samples_of_before_it_are_gone() {
+    let mut stage = on_topic(NARROW);
+    stage.keys("d");
+    stage.keys("orders");
+    stage.press([Key::Tab, Key::Tab]);
+    let reads = |stage: &Stage| stage.node.seen_at("/api/v1/topics").len();
+    let before = reads(&stage);
+    stage.press([Key::Enter]);
+    assert_eq!(stage.node.seen_at(DELETE).len(), 1);
+    stage.wait(2);
+    assert_eq!(reads(&stage), before + 1);
+    stage.wait(1);
+    assert_eq!(reads(&stage), before + 2);
+    stage.wait(3);
+    assert_eq!(reads(&stage), before + 2, "once, and then as often as ever");
+}
+
+#[test]
+fn the_end_of_the_session_waits_for_an_outcome_to_be_read() {
+    let mut stage = on_topic(NARROW);
+    stage.node.always(SEND, Reply::json(200, &json!({})).cut());
+    stage.keys("n");
+    stage.hear(Message::Over(None));
+    assert_eq!(stage.console.over, Some(End::Session(None)), "a form has nothing to be told");
+
+    let mut stage = on_topic(NARROW);
+    stage.node.always(SEND, Reply::json(200, &json!({})).cut());
+    stage.keys("norder-10");
+    preview(&mut stage);
+    press_next(&mut stage);
+    // the node that went away with the answer took the session with it
+    stage.hear(Message::Over(None));
+    assert_eq!(stage.console.over, None);
+    assert!(stage.text().contains("may have been stored"), "{}", stage.text());
+    stage.press([Key::Esc]);
+    assert_eq!(stage.console.over, Some(End::Session(None)));
+}
+
+#[test]
+fn a_topic_that_may_be_gone_and_one_that_changed_are_told_apart() {
+    let moved = |path: Value, reason: &str| {
+        let changes = json!([{ "path": path, "expected": 7, "actual": null }]);
+        let kind = "errors.mutations.state_changed";
+        Reply::json(409, &json!({ "type": kind, "status": 409, "changes": changes, "reason": reason }))
+    };
+    for (key, path, reply, said) in [
+        ("d", DELETE, Reply::json(200, &json!({})).cut(), "The change may have been applied"),
+        ("d", DELETE, moved(json!([]), "changed"), "was 7, now nothing"),
+        ("d", DELETE, moved(json!(["root"]), "changed_and_restored"), "was 7, now nothing"),
+        ("b", BIND, Reply::json(500, &json!({})), "The change may have been applied"),
+        ("b", BIND, moved(json!(["something", "new"]), "changed"), "something new: was 7, now nothing"),
+    ] {
+        let mut stage = on_topic(WIDE);
+        stage.node.always(path, reply);
+        stage.keys(key);
+        if key == "b" {
+            preview(&mut stage);
+        }
+        stage.keys("orders");
+        let steps = if key == "b" { 3 } else { 2 };
+        stage.press(std::iter::repeat_n(Key::Tab, steps).chain([Key::Enter]));
+        let shown = stage.text();
+        assert!(shown.contains(said) && !shown.contains("Look in Records"), "{said}\n{shown}");
+        assert_eq!(stage.node.seen_at(path).len(), 1, "{said}");
+    }
+}
+
+#[test]
+fn policies_that_cannot_be_read_and_a_record_that_never_expires_are_said() {
+    let mut stage = on_topic(NARROW);
+    let topic = "orders".to_owned();
+    let dialog = crate::change::Dialog::bind(topic, None);
+    stage.console.nav.push(crate::overlay::Modal::Change(Box::new(dialog)));
+    assert!(stage.text().contains("Policies"), "{}", stage.text());
+    preview(&mut stage);
+    assert_eq!(posts(&stage), [""; 0], "there is nothing to choose from yet");
+    stage.press([Key::Esc]);
+    let (_, mut plan) = changes("orders").into_iter().find(|(path, _)| *path == dry(SEND)).unwrap();
+    plan["plan"]["record"]["ttl_ms"] = Value::Null;
+    plan["plan"]["record"]["headers"] = 0.into();
+    stage.node.always(&dry(SEND), Reply::json(200, &plan));
+    stage.keys("n");
+    preview(&mut stage);
+    assert!(stage.text().contains("Headers  0"), "{}", stage.text());
+}
+
+#[test]
+fn nobody_leaves_a_change_on_its_way_without_being_told() {
+    let mut stage = on_topic(NARROW);
+    stage.keys("norder-10");
+    preview(&mut stage);
+    stage.press([Key::Tab]);
+    let Some(Effect::Make(run, planned)) = stage.only(Event::Key(Key::Enter)).pop() else { panic!("it is not sent") };
+    // there is nothing to press while it is on its way, and nothing to click
+    for key in [Key::Esc, Key::Enter, Key::Tab, Key::Char('q')] {
+        assert_eq!(stage.only(Event::Key(key)), []);
+        assert!(stage.console.nav.modal().is_some());
+    }
+    // the session ends meanwhile: how the change did is still to be seen
+    stage.hear(Message::Over(None));
+    assert_eq!(stage.console.over, None);
+    stage.press([Key::Ctrl('c')]);
+    assert_eq!(stage.console.over, None);
+    shows!("send-leaving", stage);
+    let done = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let done = done.block_on(planned.apply(&stage.session));
+    // an answer of another dialog is not of this one
+    stage.hear(Message::Made(run + 1, done.clone()));
+    assert!(stage.text().contains("Sending"));
+    stage.hear(Message::Made(run, done));
+    assert!(stage.text().contains("Sent to range 3"));
+    stage.press([Key::Enter]);
+    assert_eq!(stage.console.over, Some(End::Session(None)));
+
+    let mut stage = on_topic(NARROW);
+    stage.keys("n");
+    preview(&mut stage);
+    stage.press([Key::Tab]);
+    assert_eq!(stage.only(Event::Key(Key::Enter)).len(), 1);
+    stage.press([Key::Ctrl('c'), Key::Ctrl('c')]);
+    assert_eq!(stage.console.over, Some(End::Quit));
+}
+
+#[test]
+fn a_role_is_offered_only_what_it_may_do() {
+    for (role, offered) in
+        [(Some("viewer"), [false; 4]), (Some("editor"), [true, true, true, false]), (Some("admin"), [true; 4])]
+    {
+        let mut stage = open(node(), role, NARROW);
+        stage.keys("2");
+        let can = [Command::Send, Command::Records, Command::Bind, Command::Delete].map(|one| stage.console.can(one));
+        assert_eq!(can, offered, "{role:?}");
+        stage.keys(":delete the topic");
+        assert_eq!(stage.text().contains("Delete the topic"), offered[3], "{role:?}");
+        stage.press([Key::Esc]);
+        stage.keys("d");
+        assert_eq!(stage.console.nav.modal().is_some(), offered[3], "{role:?}");
+    }
+    // an API token reads, whoever it is of
+    let mut stage = open(node(), Some("admin"), NARROW);
+    stage.console.me.read_only = true;
+    stage.keys("2n");
+    assert!(stage.console.nav.modal().is_none());
+    // and where there is no topic in hand there is nothing to do to one
+    let mut stage = console(NARROW);
+    stage.keys("5nbdv");
+    assert!(stage.console.nav.modal().is_none());
+}
+
+#[test]
+fn the_records_of_a_topic_are_one_key_away() {
+    let mut stage = on_topic(NARROW);
+    stage.keys("v");
+    assert!(stage.text().contains("6 Records") && stage.text().contains("Topic orders"), "{}", stage.text());
+    assert_eq!(stage.node.seen_at("/api/v1/records"), []);
+}
+
 fn event() -> impl Strategy<Value = Event<Message>> {
     let special = prop::sample::select(vec![
         Key::Enter,
@@ -992,7 +1603,7 @@ fn event() -> impl Strategy<Value = Event<Message>> {
         Key::Backspace,
         Key::Delete,
     ]);
-    let typed = prop::sample::select("1234567890/rp[]jkgGsSmtxw:? aé".chars().collect::<Vec<_>>());
+    let typed = prop::sample::select("1234567890/rp[]jkgGsSmtxywnvbd:? aé".chars().collect::<Vec<_>>());
     prop_oneof![
         6 => typed.prop_map(|key| Event::Key(Key::Char(key))),
         5 => special.prop_map(Event::Key),
@@ -1016,6 +1627,34 @@ proptest! {
         for event in events {
             stage.send(event);
             stage.draw();
+            if stage.console.is_over() {
+                break;
+            }
+        }
+    }
+
+    // Keys and clicks as they come, over a dialog that is open: whatever they are, the node is only sent what it was
+    // asked about right before, and each preview is good for one change.
+    #[test]
+    fn no_change_is_made_that_was_not_previewed_and_confirmed(
+        opens in prop::sample::select(vec!["n", "b", "d"]),
+        events in prop::collection::vec(event(), 1..80),
+    ) {
+        let mut stage = on_topic(NARROW);
+        stage.keys(opens);
+        for event in events {
+            let confirms = matches!(event, Event::Key(Key::Enter | Key::Char(' ')) | Event::Click { .. });
+            let before = posts(&stage).len();
+            stage.send(event);
+            stage.draw();
+            let seen = posts(&stage);
+            let new = seen.get(before..).unwrap_or_default();
+            // one thing done sends at most one request
+            prop_assert!(new.len() <= 1);
+            if let Some(made) = new.first().filter(|path| !path.ends_with("/dry_run")) {
+                prop_assert!(confirms);
+                prop_assert_eq!(before.checked_sub(1).and_then(|last| seen.get(last)), Some(&dry(made)));
+            }
             if stage.console.is_over() {
                 break;
             }

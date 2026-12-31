@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { MutationDialog } from "../components/malachi/mutation/mutation-dialog";
 import { MutationButton } from "../components/malachi/mutation-button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -224,40 +225,55 @@ export function DeletePolicy({ policy }: { policy: string }) {
 }
 
 /** Binds a topic to a policy, or back to the global values. */
-export function BindPolicy({ topic, current }: { topic: string; current: string | null }) {
+export function BindPolicyDialog({
+  topic,
+  current,
+  onClose,
+}: {
+  topic: string;
+  current: string | null;
+  onClose: () => void;
+}) {
   const { t } = useI18n();
-  const id = useId();
-  const policies = useRead("/api/v1/policies", { every: 30_000 }).data?.policies ?? [];
-  const [choice, setChoice] = useState<string>("");
+  const [choice, setChoice] = useState(current ?? "");
   const policy = choice === "" ? null : choice;
+  const what = t("policy.bind_what", { topic });
   return (
-    <MutationButton
-      needs="editor"
-      title={t("policy.bind_what", { topic })}
-      onOpen={() => setChoice(current ?? "")}
+    <MutationDialog
+      open
+      onOpenChange={onClose}
+      title={what}
       ready={policy !== current}
       change={{
         path: "/api/v1/topics/{topic}/policy/bind",
         params: { topic },
         body: { policy },
-        label: t("policy.bind_what", { topic }),
+        label: what,
         invalidates: policyKeys,
       }}
-      form={
-        <div className="grid gap-1.5">
-          <Label htmlFor={id}>{t("policy.label")}</Label>
-          <NativeSelect id={id} className="w-full" value={choice} onChange={(event) => setChoice(event.target.value)}>
-            <NativeSelectOption value="">{t("policy.unbind")}</NativeSelectOption>
-            {policies.map(({ name }) => (
-              <NativeSelectOption key={name} value={name}>
-                {name}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-        </div>
-      }
-    >
-      {t("policy.bind")}
-    </MutationButton>
+      form={<PolicyChoice value={choice} onChange={setChoice} />}
+    />
+  );
+}
+
+// Drawn only once the dialog opens, so a list of topics does not read the policies for each of its rows.
+function PolicyChoice({ value, onChange }: { value: string; onChange: (policy: string) => void }) {
+  const { t } = useI18n();
+  const id = useId();
+  const policies = useRead("/api/v1/policies", { every: 30_000 }).data?.policies ?? [];
+  // The one in force stays chosen while the policies are still being read.
+  const names = policies.map(({ name }) => name);
+  return (
+    <div className="grid gap-1.5">
+      <Label htmlFor={id}>{t("policy.label")}</Label>
+      <NativeSelect id={id} className="w-full" value={value} onChange={(event) => onChange(event.target.value)}>
+        <NativeSelectOption value="">{t("policy.unbind")}</NativeSelectOption>
+        {(value === "" || names.includes(value) ? names : [value, ...names]).map((name) => (
+          <NativeSelectOption key={name} value={name}>
+            {name}
+          </NativeSelectOption>
+        ))}
+      </NativeSelect>
+    </div>
   );
 }

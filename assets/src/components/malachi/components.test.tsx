@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ApiError, UnreachableError } from "../../lib/api";
 import { setPreference } from "../../lib/preferences";
 import type { ListingQuery } from "../../lib/queries";
@@ -52,6 +52,8 @@ function Count() {
   const { count } = usePage();
   return <p>count {count ? `${count.shown}/${count.total}` : "none"}</p>;
 }
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("the state of a screen's part", () => {
   const refetch = vi.fn();
@@ -211,6 +213,30 @@ describe("a table", () => {
     expect(press).toHaveBeenCalledOnce();
     expect(router.state.location.pathname).toBe("/");
     await userEvent.click(screen.getByText("5"));
+    expect(router.state.location.pathname).toBe("/x/b10");
+  });
+
+  test("neither a dialog that a cell opened nor a selection of text opens the row", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
+    const copies: Column<Row> = {
+      id: "copy",
+      header: "Copy",
+      value: () => null,
+      cell: ({ name }) => <CopyButton text={name} label={`Copy ${name}`} />,
+    };
+    const { router } = show(table({ columns: [...columns, copies], rowHref: ({ name }: Row) => `/x/${name}` }));
+    await user.click(screen.getByRole("button", { name: "Copy a" }));
+    const dialog = await screen.findByRole("dialog", { name: "Copy a" });
+    await user.click(within(dialog).getByRole("heading"));
+    expect(router.state.location.pathname).toBe("/");
+    await user.click(within(dialog).getAllByRole("button", { name: "Close" })[0] as HTMLElement);
+
+    const selection = vi.spyOn(window, "getSelection").mockReturnValue({ toString: () => "5" } as Selection);
+    fireEvent.click(screen.getByText("5"));
+    expect(router.state.location.pathname).toBe("/");
+    selection.mockRestore();
+    fireEvent.click(screen.getByText("5"));
     expect(router.state.location.pathname).toBe("/x/b10");
   });
 
@@ -397,8 +423,31 @@ describe("parts", () => {
     const user = userEvent.setup();
     vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
     show(<CopyButton text="the text" label="Copy it" />);
+    const button = screen.getByRole("button", { name: "Copy it" });
+    await user.click(button);
+    const dialog = await screen.findByRole("dialog", { name: "Copy it" });
+    expect(dialog).toHaveAccessibleDescription(/did not let the console copy/);
+    const field = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "The text to copy" });
+    await waitFor(() => expect(field).toHaveFocus());
+    expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe("the text");
+    expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Try again" }));
+    expect(dialog).toBeInTheDocument();
+    await user.click(within(dialog).getAllByRole("button", { name: "Close" })[0] as HTMLElement);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(button).toHaveFocus();
+  });
+
+  test("a copy refused once and then allowed closes what was shown, and says it copied", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("denied"));
+    show(<CopyButton text={() => "written late"} label="Copy it" />);
     await user.click(screen.getByRole("button", { name: "Copy it" }));
-    expect(await screen.findByText("the text")).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await navigator.clipboard.readText()).toBe("written late");
+    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
   });
 
   test("a page names itself for the tab, the breadcrumb and a screen reader", () => {

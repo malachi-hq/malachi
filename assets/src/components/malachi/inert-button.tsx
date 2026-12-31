@@ -10,7 +10,7 @@ export function InertButton({
   reason,
   children,
   ...props
-}: { reason: string; children: ReactNode } & Pick<ComponentProps<typeof Button>, "variant" | "size">) {
+}: { reason: string; children: ReactNode } & Pick<ComponentProps<typeof Button>, "variant" | "size" | "aria-label">) {
   return (
     <Tooltip>
       <TooltipTrigger render={<Button {...props} aria-disabled="true" aria-description={reason} />}>

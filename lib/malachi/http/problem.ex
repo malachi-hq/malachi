@@ -39,7 +39,7 @@ defmodule Malachi.HTTP.Problem do
     "errors.auth.unavailable" => 503,
     # A terminal's login (`Malachi.Console.CliLogin`).
     "errors.auth.cli_code_invalid" => 401,
-    "errors.auth.read_only_session" => 403,
+    "errors.auth.terminal_cannot_approve" => 403,
     "errors.http.invalid_request" => 400,
     "errors.http.not_found" => 404,
     "errors.http.method_not_allowed" => 405,
@@ -83,6 +83,13 @@ defmodule Malachi.HTTP.Problem do
     "errors.records.audit_unavailable" => 503,
     "errors.records.unavailable" => 503,
     "errors.records.read_failed" => 503,
+    # A record sent from the console (`Malachi.Console.Mutations.SendRecord`).
+    "errors.records.produce_forbidden" => 403,
+    "errors.records.backlog_full" => 409,
+    "errors.records.quota_too_small" => 413,
+    "errors.records.publish_rate_limited" => 429,
+    "errors.records.not_stored" => 503,
+    "errors.records.send_unknown" => 503,
     "errors.http.unavailable" => 503,
     # The console's mutation contract (`Malachi.Console.Mutation`).
     "errors.auth.read_only_token" => 403,
@@ -176,7 +183,7 @@ defmodule Malachi.HTTP.Problem do
   defp classify(:api_token_expired), do: {"errors.auth.token_expired", %{}}
   defp classify(:principal_unavailable), do: {"errors.auth.unavailable", %{}}
   defp classify(:cli_code_invalid), do: {"errors.auth.cli_code_invalid", %{}}
-  defp classify(:read_only_session), do: {"errors.auth.read_only_session", %{}}
+  defp classify(:terminal_cannot_approve), do: {"errors.auth.terminal_cannot_approve", %{}}
 
   defp classify({:missing_role, required, actual}),
     do: {"errors.auth.missing_role", %{"required_role" => role_string(required), "role" => role_string(actual)}}
@@ -341,6 +348,18 @@ defmodule Malachi.HTTP.Problem do
               :read_failed
             ],
        do: {"errors.records.#{reason}", %{}}
+
+  # A record sent from the console. `not_stored` is certain, and the same request may pass later; `send_unknown` is not.
+  defp classify({:send, {:rate_limited, retry_after_ms}}),
+    do: {"errors.records.publish_rate_limited", %{"retry_after_ms" => retry_after_ms}}
+
+  defp classify({:send, {:unknown, cause}}),
+    do: {"errors.records.send_unknown", %{"reason" => "outcome_unknown", "cause" => Atom.to_string(cause)}}
+
+  defp classify({:send, reason}) when reason in [:produce_forbidden, :backlog_full, :quota_too_small],
+    do: {"errors.records.#{reason}", %{}}
+
+  defp classify({:send, reason}), do: {"errors.records.not_stored", %{"reason" => Atom.to_string(reason)}}
 
   # unavailable for a reason the response can name, such as the nodes that did not answer
   defp classify({:unavailable, members}) when is_map(members), do: {"errors.http.unavailable", members}

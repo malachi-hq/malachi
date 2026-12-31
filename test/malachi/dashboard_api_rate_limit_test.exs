@@ -151,7 +151,7 @@ defmodule Malachi.DashboardApiRateLimitTest do
 
       assert Enum.any?(
                AuditLog.get_events_by_type(:dashboard_api_rate_limited, 50),
-               &(&1.username == @admin and &1.metadata.session == digest)
+               &(&1.username == @admin and match?(%{session: ^digest, via: :login}, &1.metadata))
              )
     end
 

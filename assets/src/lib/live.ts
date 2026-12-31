@@ -1,4 +1,12 @@
-import type { StreamGap, StreamOverview, StreamSnapshot, SystemSeries, Topic } from "../generated/api";
+import type {
+  Serving,
+  StreamError,
+  StreamGap,
+  StreamOverview,
+  StreamSnapshot,
+  SystemSeries,
+  Topic,
+} from "../generated/api";
 import { ApiError } from "./api";
 import { readEvents, retryAfter, type ServerEvent } from "./events";
 import { createStore } from "./store";
@@ -14,6 +22,8 @@ export type Live = {
   loaded: boolean;
   /** False while the node cannot read its own overview: what is shown is the last it could. */
   available: boolean;
+  /** Whether the node takes reads and writes, once it has told. */
+  serving: Serving | null;
   /** The last stretch of events missed, until the next clean connection. */
   gap: StreamGap | null;
   updatedAt: number | null;
@@ -25,23 +35,35 @@ const initial: Live = {
   topics: [],
   loaded: false,
   available: true,
+  serving: null,
   gap: null,
   updatedAt: null,
 };
 
 export const live = createStore<Live>(initial);
 
+/**
+ * What the indicator says. Only an open stream tells how the node is: `live` when it takes reads and writes, `down`
+ * when it does not take both. Without one it is how the stream is, and until the node has told, it is connecting.
+ */
+export function standing({ status, serving }: Live): LiveStatus | "down" {
+  if (status !== "live") return status;
+  if (serving === null) return "connecting";
+  return serving.failing.length === 0 ? "live" : "down";
+}
+
 /** The overview after one event of the stream. */
 export function applyEvent(state: Live, { event, data }: ServerEvent, now: number): Live {
   switch (event) {
     case "snapshot": {
-      const { system, topics, available } = data as StreamSnapshot;
+      const { system, topics, available, serving } = data as StreamSnapshot;
       // a node that cannot read its overview and names no topic has not said there are none
       const loaded = available || topics.length > 0;
-      return { ...state, system, topics: sorted(topics), available, loaded, updatedAt: now };
+      // a node of a release before this one says nothing of it, as while a cluster is upgraded
+      return { ...state, system, topics: sorted(topics), available, loaded, serving: serving ?? null, updatedAt: now };
     }
     case "overview": {
-      const { system, topics } = data as StreamOverview;
+      const { system, topics, serving } = data as StreamOverview;
       const gone = new Set([...topics.removed, ...topics.changed.map((topic) => topic.name)]);
       const kept = state.topics.filter((topic) => !gone.has(topic.name));
       return {
@@ -50,13 +72,14 @@ export function applyEvent(state: Live, { event, data }: ServerEvent, now: numbe
         topics: sorted([...kept, ...topics.changed]),
         available: true,
         loaded: true,
+        serving: serving ?? state.serving,
         updatedAt: now,
       };
     }
     case "gap":
       return { ...state, gap: data as StreamGap };
     case "error":
-      return { ...state, available: false };
+      return { ...state, available: false, serving: (data as StreamError).serving ?? state.serving };
     default:
       return state;
   }

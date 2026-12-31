@@ -21,6 +21,9 @@ defmodule Mix.Tasks.Malachi.Acl do
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
     * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
 
+  During a rolling upgrade, point `grant` and `revoke` at a node already on this release: one still on the release
+  before refuses them, with an rpc error, and changes nothing.
+
   The target node must be **named** (a release, or `iex --name ... -S mix`); an unnamed `mix run` node is not
   reachable.
   """
@@ -30,6 +33,8 @@ defmodule Mix.Tasks.Malachi.Acl do
   alias Malachi.CLI.Rpc
 
   @switches [node: :string, cookie: :string]
+
+  @actor "mix malachi.acl"
 
   @impl Mix.Task
   def run(argv) do
@@ -84,7 +89,7 @@ defmodule Mix.Tasks.Malachi.Acl do
   # Parses the operation string locally (atom-safe), then runs the Auth ACL call through the seam.
   defp acl_command(call, fun, username, operation, pattern, message) do
     case Malachi.Auth.parse_acl_operation(operation) do
-      {:ok, op} -> finish(call.(Malachi.Auth, fun, [username, op, pattern]), message)
+      {:ok, op} -> finish(call.(Malachi.Auth, fun, [username, op, pattern, @actor]), message)
       :error -> {:error, "invalid operation (allowed: produce, consume)"}
     end
   end

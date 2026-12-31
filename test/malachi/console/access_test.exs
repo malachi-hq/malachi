@@ -238,7 +238,7 @@ defmodule Malachi.Console.AccessTest do
       assert {:ok, _subject} = Access.resolve(ctx.secret, @ip, "")
       digest = Access.session_digest(ctx.secret)
 
-      assert {:error, :api_rate_limit_exceeded, retry_after_ms, ^digest, username} =
+      assert {:error, :api_rate_limit_exceeded, retry_after_ms, ^digest, username, nil} =
                Access.admit(ctx.secret, :viewer, ctx.request)
 
       assert retry_after_ms > 0 and username == ctx.username
@@ -306,7 +306,7 @@ defmodule Malachi.Console.AccessTest do
       digest = Access.session_digest(ctx.secret)
       Malachi.RateLimiter.reset_bucket(digest, :api_token)
       assert Access.resolve(ctx.secret, @ip, "") == {:error, :principal_unavailable}
-      assert {:error, :api_rate_limit_exceeded, _ms, ^digest, nil} = Access.admit(ctx.secret, :viewer, ctx.request)
+      assert {:error, :api_rate_limit_exceeded, _ms, ^digest, nil, nil} = Access.admit(ctx.secret, :viewer, ctx.request)
 
       assert Access.recheck(subject, :viewer, ctx.origin) == {:error, :principal_unavailable}
 

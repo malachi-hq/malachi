@@ -1,19 +1,17 @@
-import { LayersIcon, SearchIcon } from "lucide-react";
+import { LayersIcon } from "lucide-react";
+import { type ComponentProps, useCallback } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { Answer } from "../components/malachi/answer";
 import { type Column, DataTable, ListPanel } from "../components/malachi/data-table";
 import { DetailSheet } from "../components/malachi/detail-sheet";
-import { MutationButton } from "../components/malachi/mutation-button";
 import { EmptyState } from "../components/malachi/notices";
 import { Page } from "../components/malachi/page";
 import { Facts, MetricStrip } from "../components/malachi/panel";
 import { StateBadge } from "../components/malachi/state";
 import { UrlTabs } from "../components/malachi/url-tabs";
-import { buttonVariants } from "../components/ui/button";
 import type { Reads, TopicListing, TopicPolicy } from "../generated/api";
 import { formatBytes, formatInt, formatTotal } from "../lib/format";
 import { type Translator, useI18n } from "../lib/i18n";
-import { useMe } from "../lib/me";
 import { type ListingQuery, useListing, useRead, useRows } from "../lib/queries";
 import { to } from "../sections";
 import {
@@ -28,7 +26,8 @@ import {
   topicColumns,
   useColumns,
 } from "./columns";
-import { BindPolicy, DefinePolicy, DeletePolicy } from "./policy-forms";
+import { DefinePolicy, DeletePolicy } from "./policy-forms";
+import { TopicActions, useTopicDialog } from "./topic-actions";
 
 const everyMs = 10_000;
 
@@ -53,8 +52,9 @@ export function TopicsScreen() {
 function TopicList({ query, open }: { query: ListingQuery<TopicListing>; open: string | undefined }) {
   const { t } = useI18n();
   const { search } = useLocation();
-  const columns = useColumns(topicColumns);
   const { data } = query;
+  const [dialog, act] = useTopicDialog(data?.rows ?? []);
+  const columns = useColumns(useCallback((i18n: Translator) => topicColumnsWithActions(i18n, act), [act]));
   // What the pages not read yet hold is not in these sums, and the figure says so.
   const sum = (part: (topic: TopicListing) => number | bigint) =>
     data ? data.rows.reduce((total, topic) => total + BigInt(part(topic)), 0n) : null;
@@ -89,9 +89,24 @@ function TopicList({ query, open }: { query: ListingQuery<TopicListing>; open: s
         isSelected={({ name }) => name === open}
         empty={<EmptyState icon={LayersIcon} title={t("topics.empty")} description={t("topics.empty_hint")} />}
       />
+      {dialog}
     </>
   );
 }
+
+const topicColumnsWithActions = (
+  i18n: Translator,
+  onAct: ComponentProps<typeof TopicActions>["onAct"],
+): Column<TopicListing>[] => [
+  ...topicColumns(i18n),
+  {
+    id: "actions",
+    header: i18n.t("common.actions"),
+    value: () => null,
+    buttons: true,
+    cell: (topic) => <TopicActions inRow topic={topic} onAct={onAct} />,
+  },
+];
 
 function Policies() {
   const { t } = useI18n();
@@ -118,13 +133,13 @@ const policyColumnsWithActions = (i18n: Translator) => [
     id: "actions",
     header: i18n.t("common.actions"),
     value: () => null,
+    buttons: true,
     cell: ({ name }: { name: string }) => <DeletePolicy policy={name} />,
   },
 ];
 
 function TopicSheet({ name, query }: { name: string; query: ListingQuery<TopicListing> }) {
   const { t } = useI18n();
-  const me = useMe();
   const navigate = useNavigate();
   const { search } = useLocation();
   const close = () => {
@@ -133,6 +148,8 @@ function TopicSheet({ name, query }: { name: string; query: ListingQuery<TopicLi
     navigate({ pathname: to("topics"), search: kept.toString() });
   };
   const found = (rows: TopicListing[]) => rows.find((topic) => topic.name === name);
+  const listed = query.data?.rows ?? [];
+  const [dialog, act] = useTopicDialog(listed);
   return (
     <DetailSheet
       title={name}
@@ -140,33 +157,8 @@ function TopicSheet({ name, query }: { name: string; query: ListingQuery<TopicLi
       onClose={close}
       footer={
         <>
-          {me.capabilities.includes("inspect_records") ? (
-            <Link
-              to={to("records", {}, { topic: name })}
-              className={buttonVariants({ size: "sm", variant: "outline" })}
-            >
-              <SearchIcon aria-hidden="true" />
-              {t("nav.records")}
-            </Link>
-          ) : null}
-          <BindPolicy topic={name} current={found(query.data?.rows ?? [])?.policy ?? null} />
-          <MutationButton
-            needs="admin"
-            variant="destructive"
-            title={t("topic.delete_what", { topic: name })}
-            change={{
-              path: "/api/v1/topics/{topic}/delete",
-              params: { topic: name },
-              body: {},
-              label: t("topic.delete_what", { topic: name }),
-              invalidates: [
-                ["listing", "/api/v1/topics"],
-                ["listing", "/api/v1/groups"],
-              ],
-            }}
-          >
-            {t("topic.delete")}
-          </MutationButton>
+          <TopicActions topic={found(listed) ?? { name, policy: null }} onAct={act} />
+          {dialog}
         </>
       }
     >

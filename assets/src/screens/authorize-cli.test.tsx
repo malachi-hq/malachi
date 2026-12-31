@@ -31,7 +31,8 @@ describe("a terminal's login", () => {
     open(address({ port: "49152" }));
     expect(await screen.findByText("ana")).toBeInTheDocument();
     expect(screen.getByText("malachi@10.0.0.1")).toBeInTheDocument();
-    expect(screen.getByText(/It will be able to read what you can read/)).toBeInTheDocument();
+    expect(screen.getByText(/It will be able to read and change everything you can/)).toBeInTheDocument();
+    expect(screen.getByText(/Approve only a terminal you opened yourself/)).toBeInTheDocument();
     expect(sent).toEqual([]);
     expect(leaveFor).not.toHaveBeenCalled();
   });

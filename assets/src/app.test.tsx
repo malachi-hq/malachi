@@ -127,14 +127,48 @@ describe("the shell", () => {
     expect(await screen.findByRole("link", { name: "Back to Overview" })).toHaveAttribute("href", "/");
   });
 
+  /** The node's live view, once it told which checks fail, or null before it did. */
+  const told = (failing: string[] | null) => {
+    const reads = !failing?.some((check) => ["broker", "metadata_read"].includes(check));
+    const serving = failing && { reads, writes: failing.length === 0, failing };
+    streams("/api/v1/stream", [
+      { event: "snapshot", id: "e.1", data: { system: {}, topics: [], available: true, serving } },
+    ]);
+  };
+
   test("the live view shows its state, and pauses and resumes", async () => {
-    streams("/api/v1/stream", [{ event: "snapshot", id: "e.1", data: { system: {}, topics: [], available: false } }]);
+    told([]);
     open("/settings");
-    expect(await screen.findByTitle("The node cannot read its own overview right now.")).toHaveTextContent("Live");
+    const shape = (await screen.findByText("Live")).firstElementChild;
+    expect(shape).toHaveClass("live-pulse", "bg-state-active");
     await userEvent.click(screen.getByRole("button", { name: "Pause the live view" }));
     expect(screen.getByText("Paused")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Resume the live view" }));
     expect(await screen.findByText("Live")).toBeInTheDocument();
+  });
+
+  test("a node that has not told is connecting", async () => {
+    told(null);
+    open("/settings");
+    const chip = await screen.findByText("Connecting");
+    await waitFor(() => expect(live.get()).toMatchObject({ status: "live", loaded: true }));
+    expect(chip).toHaveTextContent("Connecting");
+    expect(chip.firstElementChild).not.toHaveClass("live-pulse");
+  });
+
+  test.each([
+    [["control_plane"], "Down, writes: this node cannot reach a quorum of part of the control plane."],
+    [["replica_floor"], "Down, writes: too few nodes are alive to open a segment."],
+    [["active_segments"], "Down, writes: a segment this node leads cannot take a write."],
+    [["broker", "control_plane"], "Down, reads and writes: the broker of this node does not answer."],
+    [["metadata_read"], "Down, reads and writes: this node has not read all its metadata yet."],
+  ])("a node that fails %s is down, says why and stands still", async (failing, reason) => {
+    told(failing);
+    open("/settings");
+    const chip = await screen.findByTitle(reason);
+    expect(chip).toHaveTextContent(/^Down$/);
+    expect(chip.firstElementChild).toHaveClass("bg-state-damaged");
+    expect(chip.firstElementChild).not.toHaveClass("live-pulse");
   });
 
   test("the sidebar folds, and stays folded", async () => {

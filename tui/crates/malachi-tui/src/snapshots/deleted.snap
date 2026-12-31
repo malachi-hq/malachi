@@ -1,0 +1,27 @@
+---
+source: crates/malachi-tui/src/tests.rs
+---
+ malachi  prod-1  2 Topics › orders                         ● live  ana (admin)
+ [Overview]  Ranges   Segments   Consumers   Policy
+┌ orders ──────────────────────────────────────────────────────────────────────┐
+│ State               ● active                                                 │
+│ Policy              standard                                                 │
+│ Keyspace            4,294,967,296                                            │
+│ Range┌ Delete the topic orders ───────────────────────────────────────┐      │
+│ Segme│ ● Delete the topic orders: applied                             │      │
+│ Segme│                                                                │      │
+│ Seale│                                                        [Close] │      │
+│ In to└────────────────────────────────────────────────────────────────┘      │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+ tab field  enter choose  esc close
+ read 0 s ago                                                2/3 nodes answered

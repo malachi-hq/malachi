@@ -28,6 +28,8 @@ defmodule Malachi.Console.AccessView do
       "node" => session.node,
       "username" => Text.printable(session.username),
       "ip" => session.ip,
+      # a node of a release before this one does not say, and had no terminals to sign in
+      "via" => session |> Map.get(:via, :login) |> Atom.to_string(),
       "ip_binding" => not session.ip_binding_disabled,
       "created_at" => iso8601(session.created_at, :second),
       "last_activity" => iso8601(session.last_activity, :second),

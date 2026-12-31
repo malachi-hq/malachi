@@ -26,6 +26,20 @@ pub enum Failure {
     Ended,
 }
 
+/// Why a change is not known to have been made.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum NotDone {
+    /// Nothing was changed.
+    #[error("nothing was changed: {0}")]
+    Refused(Failure),
+    /// Nothing was changed: what the preview was computed against moved since.
+    #[error("the state moved since the preview")]
+    Stale(Box<Problem>),
+    /// It may have been made. Asking for it again could make it twice.
+    #[error("nobody knows whether it was made: {0}")]
+    Unknown(Failure),
+}
+
 /// A failure in the reader's language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {

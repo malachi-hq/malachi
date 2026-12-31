@@ -9,9 +9,10 @@ import type { MutationPath, MutationPlan } from "./mutations";
  * - `credential`: a dialog and Apply, sent at once, since a closed tab must never leave an attacker's session alive;
  * - `consequence`: a dialog listing what it does, and a few seconds to undo; it asks for the name to be typed when
  *   it discards records, or when what it discards could not be counted (an unknown impact is never read as none);
- * - `irreversible`: an alert dialog, the name typed, and no undo.
+ * - `irreversible`: an alert dialog, the name typed, and no undo;
+ * - `send`: a dialog and Send, at once and with no undo, since what is stored cannot be unsent.
  */
-export type Tier = "light" | "credential" | "consequence" | "irreversible";
+export type Tier = "light" | "credential" | "consequence" | "irreversible" | "send";
 
 /** One thing the change does, as the plan says it, for the dialog to put in words. */
 export type Consequence =
@@ -98,6 +99,9 @@ export function confirmationFor(path: MutationPath, plan: MutationPlan<MutationP
         consequences: [{ kind: "bound_topics", count: bound }, ...result.consequences],
       };
     }
+
+    case "topics.records.send":
+      return { tier: "send", undo: false, consequences: [] };
 
     case "topics.delete": {
       const { records, ranges, bytes, groups, acls_kept, silent_replicas } = plan.plan;

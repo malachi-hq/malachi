@@ -236,6 +236,39 @@ defmodule Malachi.AuthTest do
       assert log =~ "noproc"
     end
 
+    test "what is done to an account or its grants is audited, refused or not, and never with a password" do
+      auditor = "auditor_#{System.unique_integer([:positive])}"
+      username = "audited_#{System.unique_integer([:positive])}"
+      ghost = username <> "_ghost"
+      :ok = Malachi.Auth.add_user(username, "first-secret", [:produce], :viewer, auditor)
+      {:error, :user_exists} = Malachi.Auth.add_user(username, "other-secret", [], nil, auditor)
+      :ok = Malachi.Auth.change_password(username, "second-secret", auditor)
+      {:error, :user_not_found} = Malachi.Auth.change_password(ghost, "third-secret", auditor)
+      :ok = Malachi.Auth.grant_acl(username, :consume, "orders.*", auditor)
+      :ok = Malachi.Auth.revoke_acl(username, :consume, "orders.*", auditor)
+      # what is not even a request is refused before anything could happen
+      {:error, :invalid_acl} = Malachi.Auth.grant_acl(username, :admin, "orders", auditor)
+      {:error, :invalid_request} = Malachi.Auth.change_password(username, nil, auditor)
+      Malachi.AuditLog.flush()
+      events = Malachi.AuditLog.get_events_by_user(auditor)
+
+      told =
+        for event <- events, do: {event.event_type, event.action, event.status, Map.delete(event.metadata, :result)}
+
+      assert Enum.sort(told) ==
+               Enum.sort([
+                 {:user_created, "add_user", :success, %{target: username, permissions: [:produce], role: :viewer}},
+                 {:user_created, "add_user", :failure, %{target: username, permissions: [], role: nil}},
+                 {:password_changed, "change_password", :success, %{target: username}},
+                 {:password_changed, "change_password", :failure, %{target: ghost}},
+                 {:acl_granted, "grant_acl", :success, %{target: username, operation: :consume, resource: "orders.*"}},
+                 {:acl_revoked, "revoke_acl", :success, %{target: username, operation: :consume, resource: "orders.*"}}
+               ])
+
+      refute inspect(events, limit: :infinity) =~ "secret"
+      :ok = Malachi.Auth.remove_user(username, auditor)
+    end
+
     test "every role change is audited with its actor and outcome" do
       username = "role_user_#{System.unique_integer([:positive])}"
       :ok = Malachi.Auth.add_user(username, "pass", [])

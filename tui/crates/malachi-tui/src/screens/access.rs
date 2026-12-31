@@ -77,10 +77,11 @@ fn sessions(ctx: &Ctx<'_>) -> Panel {
     let columns = ctx.columns([
         ("access.user", false, 0),
         ("access.address", false, 0),
-        ("node.label", false, 1),
-        ("access.started", false, 3),
+        ("node.label", false, 2),
+        ("access.via", false, 1),
+        ("access.started", false, 4),
         ("access.last_request", false, 0),
-        ("access.expires", false, 2),
+        ("access.expires", false, 3),
     ]);
     let empty = ctx.nothing("access.no_sessions", None);
     ctx.list(ctx.t("access.sessions"), &Question::Sessions, columns, empty, |sessions: &[Session]| {
@@ -90,6 +91,7 @@ fn sessions(ctx: &Ctx<'_>) -> Panel {
                 ctx.known(session.username.as_ref(), shown),
                 shown(&session.ip),
                 shown(&session.node),
+                Cell::text(ctx.t(&format!("access.via.{}", session.via.word()))),
                 ctx.time(&session.created_at),
                 ctx.time(&session.last_activity),
                 ctx.time(&session.expires_at),

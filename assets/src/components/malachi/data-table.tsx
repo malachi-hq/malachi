@@ -16,6 +16,7 @@ import { formatInt, formatTotal } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import { usePreferences } from "../../lib/preferences";
 import type { ListingQuery } from "../../lib/queries";
+import { isRowClick } from "../../lib/row-click";
 import { Button } from "../ui/button";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "../ui/dropdown-menu";
 import { Input } from "../ui/input";
@@ -43,6 +44,8 @@ export type Column<Row> = {
   wrap?: boolean;
   /** Its few values are offered as filters. */
   facet?: boolean;
+  /** Buttons: nothing to sort by, and a row tall enough to press them in. */
+  buttons?: boolean;
 };
 
 /** Orders two cells: numbers by size, words by letter, and what is not known always last. */
@@ -80,6 +83,7 @@ export function DataTable<Row extends object>({
 }) {
   const navigate = useNavigate();
   const { density } = usePreferences();
+  const pressed = columns.some(({ buttons }) => buttons);
   const [sorting, setSorting] = useState<SortingState>(defaultSort ? [defaultSort] : []);
   const definitions = useMemo<ColumnDef<Features, Row>[]>(
     () =>
@@ -112,7 +116,7 @@ export function DataTable<Row extends object>({
     count: sorted.length,
     enabled: virtual,
     getScrollElement: () => scroller.current,
-    estimateSize: () => rowHeights[density],
+    estimateSize: () => (pressed ? rowHeights.comfortable : rowHeights[density]),
     overscan: 10,
   });
   const items = virtualizer.getVirtualItems();
@@ -135,21 +139,25 @@ export function DataTable<Row extends object>({
               return (
                 <TableHead
                   key={column.id}
-                  aria-sort={direction}
+                  {...(column.buttons ? {} : { "aria-sort": direction })}
                   className={cn("sticky top-0 z-10 h-9 bg-card px-3 text-xs", column.numeric && "text-right")}
                 >
-                  <button
-                    type="button"
-                    onClick={() => toggleSort(column.id)}
-                    className={cn(
-                      "inline-flex min-h-6 items-center gap-1 rounded-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50",
-                      column.numeric && "flex-row-reverse",
-                      direction !== "none" && "text-foreground",
-                    )}
-                  >
-                    {column.header}
-                    <Arrow aria-hidden="true" className={cn("size-3", direction === "none" && "invisible")} />
-                  </button>
+                  {column.buttons ? (
+                    <span className="font-medium text-muted-foreground">{column.header}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => toggleSort(column.id)}
+                      className={cn(
+                        "inline-flex min-h-6 items-center gap-1 rounded-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50",
+                        column.numeric && "flex-row-reverse",
+                        direction !== "none" && "text-foreground",
+                      )}
+                    >
+                      {column.header}
+                      <Arrow aria-hidden="true" className={cn("size-3", direction === "none" && "invisible")} />
+                    </button>
+                  )}
                 </TableHead>
               );
             })}
@@ -167,10 +175,9 @@ export function DataTable<Row extends object>({
                 aria-rowindex={index + 2}
                 aria-selected={selected || undefined}
                 data-state={selected ? "selected" : undefined}
-                className={cn("h-(--row-height)", href && "cursor-pointer")}
+                className={cn(pressed ? "h-10" : "h-(--row-height)", href && "cursor-pointer")}
                 onClick={(event) => {
-                  // the link, the chips and the buttons inside the row act for themselves
-                  if (href && !(event.target as Element).closest("a, button")) navigate(href);
+                  if (href && isRowClick(event)) navigate(href);
                 }}
               >
                 {columns.map((column, position) => {

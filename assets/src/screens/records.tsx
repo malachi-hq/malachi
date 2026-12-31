@@ -20,6 +20,7 @@ import { useI18n } from "../lib/i18n";
 import { preview } from "../lib/payload";
 import { usePreferences } from "../lib/preferences";
 import { useRead } from "../lib/queries";
+import { isRowClick } from "../lib/row-click";
 import { createScan, type Scan, type ScanQuery, type ScanRow } from "../lib/scan";
 import { useStore } from "../lib/store";
 import { to } from "../sections";
@@ -335,7 +336,13 @@ const RecordRow = memo(function RecordRow({
 }) {
   const { t } = useI18n();
   return (
-    <TableRow data-state={selected ? "selected" : undefined}>
+    <TableRow
+      data-state={selected ? "selected" : undefined}
+      className="cursor-pointer"
+      onClick={(event) => {
+        if (isRowClick(event)) onOpen(record);
+      }}
+    >
       <TableCell className="max-w-56 px-3">
         <button
           type="button"
