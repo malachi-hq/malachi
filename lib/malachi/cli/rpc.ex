@@ -131,7 +131,20 @@ defmodule Malachi.CLI.Rpc do
     end
   end
 
-  @doc "Formats an RPC transport failure for display."
+  @doc """
+  Formats an RPC transport failure for display. A function the node does not have, as on a release before the one
+  that added it, is named without the arguments of the call, which can hold a password.
+
+      iex> Malachi.CLI.Rpc.rpc_error({:EXIT, {:undef, [{Malachi.Auth, :change_password, ["alice", "secret"], []}]}})
+      "rpc failed: the node has no Malachi.Auth.change_password/2; is it on another release?"
+
+      iex> Malachi.CLI.Rpc.rpc_error(:nodedown)
+      "rpc failed: :nodedown"
+  """
   @spec rpc_error(term()) :: String.t()
+  def rpc_error({:EXIT, {:undef, [{module, fun, args, _location} | _rest]}}) when is_list(args) do
+    "rpc failed: the node has no #{inspect(module)}.#{fun}/#{length(args)}; is it on another release?"
+  end
+
   def rpc_error(reason), do: "rpc failed: #{inspect(reason)}"
 end
