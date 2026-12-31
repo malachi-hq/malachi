@@ -1351,6 +1351,9 @@ Two more members recur, and the client renders both (#230):
   while nobody does. A response from a sample carries `sampled_at`, and `stale: true` when a newer read
   failed and an older sample is all there is. The storage policy of one topic and the view a record search
   opens with are asked of the broker each time.
+  One route is apart: the record a cursor names is found in the metadata read from the vnode that owns the topic, as
+  a send finds its route, because the record may be younger than any sample. It is one read per record someone opens,
+  and the sample answers when the vnode does not.
 
 | # | Endpoint | Unblocks | Note |
 |---|---|---|---|
@@ -1604,9 +1607,6 @@ Required corrections to the current stream:
 - Deltas, not a whole snapshot every second. **Delivered (#230)**: an `overview` event names the system
   series that changed, the topics that changed or appeared (in full) and the topics that went away; a
   tick that changed nothing sends nothing.
-  One route is apart: the record a cursor names is found in the metadata read from the vnode that owns the topic, as
-  a send finds its route, because the record may be younger than any sample. It is one read per record someone opens,
-  and the sample answers when the vnode does not.
 - **Before the stream is established, a refusal keeps its HTTP status**: a missing or invalid
   token is a 401 and a missing permission a 403, both `application/problem+json`, because the
   client reads the stream through `fetch` with a Bearer header (section 11), which sees the status
