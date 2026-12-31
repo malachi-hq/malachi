@@ -278,9 +278,9 @@ defmodule Malachi.DashboardSecurityTest do
   end
 
   # Every test here sets `:enable_tls` to the opposite of the cookie policy, and that opposition is the
-  # assertion: the flag used to be read from `:enable_tls`, which describes the broker listener on 4040,
-  # while the cookie is issued on 4041, which has no TLS path at all. Pinning them against each other is
-  # what proves the broker's setting no longer participates.
+  # assertion: `:enable_tls` describes the broker listener on 4040, while the cookie is issued on 4041, which
+  # MALACHI_DASHBOARD_TLS=false keeps in plain HTTP. Pinning them against each other is what proves the broker's
+  # setting has no say of its own.
   describe "session cookie Secure flag" do
     test "is set when the dashboard is configured for it, with the broker's TLS off" do
       response = with_cookie_policy(true, false, &login_response/0)

@@ -110,6 +110,14 @@ defmodule Malachi.Console.TLSTest do
       HttpClient.close(socket)
     end
 
+    test "gets Secure cookies and is told to stay on HTTPS" do
+      socket = tls!(start!())
+      {:ok, csrf} = HttpClient.request(socket, "GET", "/csrf")
+      assert HttpClient.header(csrf, "strict-transport-security") == "max-age=31536000"
+      assert HttpClient.header(csrf, "set-cookie") =~ "; Secure"
+      HttpClient.close(socket)
+    end
+
     test "that offers HTTP/2 gets HTTP/1.1, which the header deadline relies on" do
       options = [verify: :verify_none, alpn_advertised_protocols: ["h2", "http/1.1"]]
       {:ok, socket} = HttpClient.connect_tls(start!(), options)
@@ -304,7 +312,9 @@ defmodule Malachi.Console.TLSTest do
     end
 
     test "says at start that it serves HTTPS, and warns when it was told not to" do
-      assert capture_log(&start!/0) =~ "serving at https://localhost:"
+      log = capture_log(&start!/0)
+      assert log =~ "serving at https://localhost:"
+      assert log =~ "this port serves HTTPS"
 
       put(dashboard_tls: false)
       log = capture_log(&start!/0)

@@ -110,9 +110,9 @@ defmodule Malachi.Console.Endpoint do
         :persistent_term.put({__MODULE__, name}, bound)
         Logger.info(I18n.t(:console_started, scheme: scheme(), port: bound))
         warn_on_plain_http()
-        # The two states need different advice, not one sentence with a boolean in it: one names the variable
-        # to set, the other the assumption being made.
-        Logger.info(I18n.t(if(SessionCookie.secure?(), do: :dashboard_cookie_secure, else: :dashboard_cookie_plain)))
+        # Each state needs its own advice, not one sentence with a boolean in it: one names the variable to set,
+        # another the assumption being made.
+        Logger.info(I18n.t(cookie_policy()))
         warn_on_weak_csp()
         {:ok, pid}
 
@@ -123,6 +123,14 @@ defmodule Malachi.Console.Endpoint do
   end
 
   def start_link(port), do: start_link({port, []})
+
+  defp cookie_policy do
+    cond do
+      Scheme.tls?() -> :dashboard_cookie_secure_https
+      SessionCookie.secure?() -> :dashboard_cookie_secure
+      true -> :dashboard_cookie_plain
+    end
+  end
 
   # The node's own switch says its clients need TLS, and this port was taken out of it.
   defp warn_on_plain_http do

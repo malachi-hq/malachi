@@ -181,6 +181,10 @@ defmodule Malachi.I18n do
         "Console session cookie is not marked Secure. This listener serves plain HTTP; set " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true when a TLS-terminating proxy sits in front of it"
     },
+    dashboard_cookie_secure_https: %{
+      "pt_BR" => "Cookie de sessão do console marcado como Secure, e HSTS conforme configurado: esta porta serve HTTPS",
+      "en_US" => "Console session cookie is marked Secure, and HSTS is sent as configured: this port serves HTTPS"
+    },
     dashboard_cookie_secure: %{
       "pt_BR" =>
         "Cookie de sessão do console marcado como Secure. Isso pressupõe um proxy terminando TLS na " <>

@@ -511,11 +511,9 @@ config :malachi,
   dashboard_api_rate_window_ms: parse_int.("MALACHI_DASHBOARD_API_RATE_WINDOW_MS", 60_000),
   api_token_rate_limit: parse_int.("MALACHI_API_TOKEN_RATE_LIMIT", 300),
   api_token_rate_window_ms: parse_int.("MALACHI_API_TOKEN_RATE_WINDOW_MS", 60_000),
-  # Whether the session cookie is marked Secure. Off by default because `Malachi.Console.Endpoint`
-  # has no TLS path, so the transport it actually serves is plain HTTP, and a browser
-  # refuses to store a Secure cookie from a non-trustworthy origin. Turn it on when a TLS-terminating proxy
-  # sits in front, which is the only shape where the console is reached over HTTPS. This deliberately does
-  # not read `enable_tls`: that switch describes the broker listener on another port.
+  # Says that a proxy which terminates TLS stands in front of a console served in plain HTTP: the session cookie is
+  # then marked Secure and HSTS is sent, as they are by themselves when the console serves HTTPS
+  # (Malachi.HTTP.Scheme.https?/0). Never set it otherwise: a browser refuses to store a Secure cookie over HTTP.
   dashboard_secure_cookie: System.get_env("MALACHI_DASHBOARD_SECURE_COOKIE") == "true",
   # CORS configuration
   dashboard_cors_enabled: System.get_env("MALACHI_DASHBOARD_CORS_ENABLED") == "true",
@@ -538,11 +536,8 @@ config :malachi,
        nil -> true
      end),
   hsts_max_age: parse_int.("MALACHI_HSTS_MAX_AGE", 31_536_000),
-  hsts_include_subdomains:
-    (case System.get_env("MALACHI_HSTS_INCLUDE_SUBDOMAINS") do
-       "false" -> false
-       _ -> true
-     end),
+  # Off by default: it would commit every subdomain of the node's name to HTTPS, which is not the node's to decide.
+  hsts_include_subdomains: System.get_env("MALACHI_HSTS_INCLUDE_SUBDOMAINS") == "true",
   # Audit logging configuration
   audit_log_output:
     (case System.get_env("MALACHI_AUDIT_LOG_OUTPUT") do

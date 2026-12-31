@@ -7,7 +7,7 @@ defmodule Malachi.HTTP.SecurityHeadersListTest do
 
   doctest SecurityHeaders
 
-  @keys [:dashboard_cors_enabled, :dashboard_cors_origins, :dashboard_csp, :enable_tls, :hsts_enabled]
+  @keys [:dashboard_cors_enabled, :dashboard_cors_origins, :dashboard_csp, :dashboard_tls, :hsts_enabled]
 
   setup do
     originals = Map.new(@keys, &{&1, Application.fetch_env(:malachi, &1)})
@@ -69,11 +69,11 @@ defmodule Malachi.HTTP.SecurityHeadersListTest do
       assert SecurityHeaders.csp_override() == nil
     end
 
-    test "carries HSTS only when TLS and HSTS are both on" do
-      Application.put_env(:malachi, :enable_tls, false)
+    test "carries HSTS only when the console serves HTTPS and HSTS is on" do
+      Application.put_env(:malachi, :dashboard_tls, false)
       refute List.keymember?(SecurityHeaders.headers("/"), "strict-transport-security", 0)
 
-      Application.put_env(:malachi, :enable_tls, true)
+      Application.put_env(:malachi, :dashboard_tls, true)
       Application.put_env(:malachi, :hsts_enabled, true)
       assert List.keymember?(SecurityHeaders.headers("/"), "strict-transport-security", 0)
     end

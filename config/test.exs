@@ -55,7 +55,7 @@ config :malachi,
   tls_versions: [:"tlsv1.3", :"tlsv1.2"],
   tls_verify: "verify_none",
   tls_fail_if_no_peer_cert: false,
-  hsts_include_subdomains: true,
+  hsts_include_subdomains: false,
   # Enable dashboard authentication for security tests
   dashboard_auth_enabled: true,
   # Enable rate limiting for security tests

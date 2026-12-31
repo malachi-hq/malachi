@@ -13,6 +13,8 @@ defmodule Malachi.HTTP.SecurityHeaders do
   - CORS (Cross-Origin Resource Sharing)
   """
 
+  alias Malachi.HTTP.Scheme
+
   # The console's own JavaScript only issues fetch calls, so it needs none of these
   # browser features. Denying every one of them keeps an injected script from reaching the camera, the
   # credential API or geolocation on the console's origin. Deprecated names (interest-cohort) are left
@@ -120,16 +122,16 @@ defmodule Malachi.HTTP.SecurityHeaders do
   @doc """
   Builds HTTP Strict Transport Security header.
 
-  Only included when TLS is enabled. Instructs browsers to only connect via HTTPS
-  for the specified duration (default: 1 year).
+  Only included when the browser arrives over HTTPS (`Malachi.HTTP.Scheme.https?/0`), since browsers ignore it
+  otherwise. It tells them to use nothing else for the given time (a year by default), on **every port of the host
+  name**, and `includeSubDomains`, off by default, extends that to names the node knows nothing about.
   """
   def build_hsts_header do
-    tls_enabled = Application.get_env(:malachi, :enable_tls, false)
     hsts_enabled = Application.get_env(:malachi, :hsts_enabled, true)
 
-    if tls_enabled and hsts_enabled do
+    if Scheme.https?() and hsts_enabled do
       max_age = Application.get_env(:malachi, :hsts_max_age, 31_536_000)
-      include_subdomains = Application.get_env(:malachi, :hsts_include_subdomains, true)
+      include_subdomains = Application.get_env(:malachi, :hsts_include_subdomains, false)
 
       hsts_value =
         if include_subdomains do
