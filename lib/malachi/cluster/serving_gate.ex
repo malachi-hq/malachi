@@ -3,7 +3,8 @@ defmodule Malachi.Cluster.ServingGate do
   The point of the boot a node joining a running control plane waits at, until it is a member of it.
 
   A node that starts every control-plane store it ever ran (a restart) passes at once, and so does a node
-  alone: the boot goes on as it always did. A **joiner**, a node with peers that lacks a member of one of the
+  alone: the boot goes on as it always did. A member that holds nothing yet (`:forming`) is no such start: its
+  group may never have elected a leader, so the node waits, as a joiner does, until a leader writes to it. A **joiner**, a node with peers that lacks a member of one of the
   stores every clustered node runs (users, lockouts, ACLs, storage policies, cluster flags, and when clustered
   the ring and either the unsharded metadata or the lease), does not serve until a member has added it
   (`Malachi.Cluster.ControlPlaneGrowth`). A node restarted between two admissions is one too, so it never forms
@@ -74,6 +75,7 @@ defmodule Malachi.Cluster.ServingGate do
 
   @doc """
   Whether this node must wait at the gate: it has peers and lacks a voter of a store every clustered node runs.
+  A voter whose log is still empty (`:forming`) does not count: no leader ever wrote to it.
   A member that runs and has not reported its role yet (`ra`'s `unknown`, right after a restart) counts as one,
   so a restart passes at once.
   """
@@ -86,8 +88,7 @@ defmodule Malachi.Cluster.ServingGate do
   @doc """
   Waits until this node may serve (see the moduledoc), and answers `:ok` at once when it is not a joiner.
 
-  Options: `:role` (`(name -> :voter | :promotable | :non_voter | :unknown | :unregistered)`, this node's role
-  in a store), `:probe` (as on `Malachi.Cluster.ControlPlaneGrowth.probe/4`), `:start` (`(machine, name,
+  Options: `:role` (`(name -> role)`, this node's role in a store, `local_role/1`), `:probe` (as on `Malachi.Cluster.ControlPlaneGrowth.probe/4`), `:start` (`(machine, name,
   nodes, verdict) -> term`, how a store is formed or joined, `Malachi.Cluster.RaCluster.start/4`), `:nudge`
   (`([node] -> any)`), `:on_target` (`(-> any)`, called once while waiting, when this node registers every store
   formed later in the boot that its control plane runs; nothing by default), `:poll_ms` (default 1000) and
@@ -125,7 +126,7 @@ defmodule Malachi.Cluster.ServingGate do
     if waiting == [] do
       :ok
     else
-      state = state |> log_waiting(waiting, verdicts, nodes) |> nudge(waiting, verdicts, opts)
+      state = state |> log_waiting(waiting, verdicts, nodes, role) |> nudge(waiting, verdicts, opts)
       Process.sleep(Keyword.get(opts, :poll_ms, @poll_ms))
       wait(cluster, nodes, opts, state)
     end
@@ -138,7 +139,7 @@ defmodule Malachi.Cluster.ServingGate do
   defp target(state, cluster, role, opts) do
     registered? =
       Enum.all?(ControlPlaneGrowth.stores(cluster), fn {name, _machine, late?} ->
-        not late? or role.(name) != :unregistered or alternative_here?(cluster, name, role)
+        not late? or role.(name) not in [:unregistered, :forming] or alternative_here?(cluster, name, role)
       end)
 
     if registered? do
@@ -191,9 +192,14 @@ defmodule Malachi.Cluster.ServingGate do
     end
   end
 
-  defp log_waiting(state, waiting, verdicts, nodes) do
+  defp log_waiting(state, waiting, verdicts, nodes, role) do
     Enum.reduce(waiting, state, fn {name, _machine, _late?}, state ->
-      key = {name, waiting_reason(Map.fetch!(verdicts, name), ControlPlaneGrowth.former(nodes))}
+      reason =
+        if role.(name) == :forming,
+          do: :leader,
+          else: waiting_reason(Map.fetch!(verdicts, name), ControlPlaneGrowth.former(nodes))
+
+      key = {name, reason}
 
       if MapSet.member?(state.logged, key) do
         state
@@ -213,6 +219,9 @@ defmodule Malachi.Cluster.ServingGate do
 
   defp warn_waiting({name, {:former, former}}, :none),
     do: Logger.warning(I18n.t(:control_plane_awaiting_former, store: inspect(name), former: inspect(former)))
+
+  defp warn_waiting({name, :leader}, _verdict),
+    do: Logger.warning(I18n.t(:control_plane_awaiting_leader, store: inspect(name)))
 
   defp warn_waiting({name, :formation}, _verdict),
     do: Logger.warning(I18n.t(:control_plane_awaiting_formation, store: inspect(name)))
@@ -245,12 +254,15 @@ defmodule Malachi.Cluster.ServingGate do
 
   @doc """
   This node's role in the store `name`, from `ra`'s local view: `:unregistered` when it never started a member
-  of it, otherwise what its member believes (`:unknown` while it starts or when it is stopped).
+  of it, `:forming` for a voter whose log holds nothing, not even what a leader writes when it is elected,
+  otherwise what its member believes (`:unknown` while it starts or when it is stopped).
   """
-  @spec local_role(atom()) :: :voter | :promotable | :non_voter | :unknown | :unregistered
+  @spec local_role(atom()) :: :voter | :forming | :promotable | :non_voter | :unknown | :unregistered
   def local_role(name) do
     if registered?(name) do
       case :ra.key_metrics({name, node()}) do
+        # `ra` publishes the role of a member only after it read its log, so a restarted one is never taken for new.
+        %{membership: :voter, last_index: 0} -> :forming
         %{membership: membership} when membership in [:voter, :promotable, :non_voter] -> membership
         _starting_or_stopped -> :unknown
       end

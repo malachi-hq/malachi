@@ -41,6 +41,71 @@ defmodule Malachi.BrokerServerRaTest do
     start_supervised!({ReplicationServer, directory: directory}, id: {:repl, System.unique_integer([:positive])})
   end
 
+  describe "a metadata group without a leader at boot" do
+    # A member that never called an election, as a formation interrupted before it leaves one.
+    setup do
+      cluster = :"bs_leaderless_#{System.unique_integer([:positive])}"
+      server_id = {cluster, node()}
+      machine = {:module, Malachi.Cluster.MetadataMachine, %{}}
+      :ok = :ra.start_server(:default, cluster, server_id, machine, [server_id])
+      previous = Application.fetch_env(:malachi, :log_ring_boot_timeout_ms)
+
+      on_exit(fn ->
+        MetadataServer.delete(server_id)
+
+        case previous do
+          {:ok, value} -> Application.put_env(:malachi, :log_ring_boot_timeout_ms, value)
+          :error -> Application.delete_env(:malachi, :log_ring_boot_timeout_ms)
+        end
+      end)
+
+      %{cluster: cluster, server_id: server_id, opts: [brokers: [start_replication()], metadata_cluster: cluster]}
+    end
+
+    test "is waited for: the broker starts once the leader is elected, past the timeout of one read", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 60_000)
+      test_pid = self()
+
+      starter =
+        Task.async(fn ->
+          send(test_pid, {:started, BrokerServer.start_link("unused", ctx.opts)})
+          receive do: (:stop -> :ok)
+        end)
+
+      refute_receive {:started, _answer}, 6_000
+      :ok = :ra.trigger_election(ctx.server_id)
+      assert_receive {:started, {:ok, broker}}, 15_000
+      assert {:ok, _root} = BrokerServer.create_topic(broker, "waited", 1)
+
+      GenServer.stop(broker)
+      send(starter.pid, :stop)
+      Task.await(starter)
+    end
+
+    test "stops the broker after the ring's boot timeout, saying which store it waited for and why", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 100)
+      Process.flag(:trap_exit, true)
+
+      log =
+        capture_log(fn ->
+          assert {:error, {:metadata_unavailable, reason}} = BrokerServer.start_link("unused", ctx.opts)
+          assert reason != nil
+        end)
+
+      assert log =~ "the metadata store #{inspect(ctx.cluster)} did not answer within 100ms"
+    end
+
+    test "says that it awaited a member, when none could be started here", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 100)
+      Process.flag(:trap_exit, true)
+      opts = [brokers: ctx.opts[:brokers], metadata_cluster: :bs_never_formed, metadata_nodes: [node(), :zz@nowhere]]
+
+      capture_log(fn ->
+        assert BrokerServer.start_link("unused", opts) == {:error, {:metadata_unavailable, {:awaiting, :silent}}}
+      end)
+    end
+  end
+
   test "a commit the log took is not lost to a read from before the group's opening and another topic's delete" do
     {:ok, server} = MetadataServer.start(:"bs_epoch_#{System.unique_integer([:positive])}")
     on_exit(fn -> MetadataServer.delete(server) end)

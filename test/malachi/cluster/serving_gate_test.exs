@@ -7,6 +7,7 @@ defmodule Malachi.Cluster.ServingGateTest do
   alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ServingGate
+  alias Malachi.Test.PollingHelper
 
   @early ControlPlaneGrowth.names(nil)
   # what a node of the unsharded control plane `:meta` runs, and of a sharded one
@@ -66,6 +67,53 @@ defmodule Malachi.Cluster.ServingGateTest do
 
       {_agent, role} = roles(Map.put(voters(@early), Malachi.LogAcls, :promotable))
       assert ServingGate.joiner?(:meta, [node(), @peer], role: role)
+    end
+  end
+
+  describe "a member no leader ever wrote to" do
+    test "holds the node, unlike one that is still starting" do
+      for name <- @unsharded do
+        {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
+        assert ServingGate.joiner?(:meta, [node(), @peer], role: role)
+        refute ServingGate.joiner?(:meta, [node()], role: role)
+      end
+    end
+
+    test "is waited for until it holds something, said once, and is no replica target meanwhile" do
+      test_pid = self()
+
+      stores =
+        Map.merge(voters(@early), %{Malachi.LogRing => :forming, :meta => :forming, Malachi.LogUsers => :forming})
+
+      {agent, role} = roles(stores)
+      {:ok, passes} = Agent.start_link(fn -> 0 end)
+
+      start = fn _machine, name, _nodes, {:registered, [@peer]} ->
+        pass = Agent.get_and_update(passes, &{&1, &1 + 1})
+        send(test_pid, {:start, name, pass})
+        if pass >= 9, do: Agent.update(agent, &Map.put(&1, name, :voter))
+        {:ok, {name, node()}}
+      end
+
+      on_target = fn -> send(test_pid, {:target, role.(Malachi.LogRing), role.(:meta)}) end
+
+      log =
+        capture_log(fn ->
+          assert ServingGate.await(:meta, [node(), @peer],
+                   role: role,
+                   probe: probe(@unsharded),
+                   start: start,
+                   nudge: fn _members -> :ok end,
+                   on_target: on_target,
+                   poll_ms: 1
+                 ) == :ok
+        end)
+
+      for name <- [Malachi.LogUsers, Malachi.LogRing, :meta],
+          do: assert(length(String.split(log, "store #{inspect(name)} never received anything")) == 2)
+
+      refute_received {:target, :forming, _meta}
+      refute_received {:target, _ring, :forming}
     end
   end
 
@@ -321,6 +369,23 @@ defmodule Malachi.Cluster.ServingGateTest do
     test "a store never started here is unregistered, and one running here is a voter" do
       assert ServingGate.local_role(:never_started_here) == :unregistered
       assert ServingGate.local_role(Malachi.LogUsers) == :voter
+    end
+
+    test "a voter is forming until its group elects a leader, and a restarted one never is" do
+      name = :"gate_forming_#{System.unique_integer([:positive])}"
+      server_id = {name, node()}
+      machine = {:module, Malachi.Cluster.RingMachine, %{}}
+      :ok = :ra.start_server(:default, name, server_id, machine, [server_id])
+      on_exit(fn -> RaCluster.delete(name) end)
+
+      PollingHelper.wait_until!(fn -> ServingGate.local_role(name) == :forming end)
+      :ok = :ra.trigger_election(server_id)
+      PollingHelper.wait_until!(fn -> ServingGate.local_role(name) == :voter end)
+
+      :ok = :ra.stop_server(:default, server_id)
+      :ok = :ra.restart_server(:default, server_id)
+      seen = for _ <- 1..200, uniq: true, do: ServingGate.local_role(name)
+      assert seen -- [:unknown, :voter] == []
     end
 
     test "a store started here that does not run has an unknown role" do

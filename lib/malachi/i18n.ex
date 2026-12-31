@@ -532,6 +532,23 @@ defmodule Malachi.I18n do
         "this node does not form the control-plane store %{store} while some configured node does not answer " <>
           "(silence never forms); it does not serve until then"
     },
+    control_plane_awaiting_leader: %{
+      "pt_BR" =>
+        "o membro deste nó no store %{store} do control plane nunca recebeu nada de um líder: o grupo ainda não " <>
+          "elegeu nenhum; ele não serve até lá",
+      "en_US" =>
+        "this node's member of the control-plane store %{store} never received anything from a leader: the group has " <>
+          "not elected one yet; it does not serve until then"
+    },
+    boot_metadata_unavailable: %{
+      "pt_BR" =>
+        "o store de metadados %{store} não respondeu em %{timeout}ms (%{reason}): o broker não inicia sem ele. Suba os " <>
+          "demais nós configurados, ou veja a primeira formação de um cluster em docs/guides/operations.md",
+      "en_US" =>
+        "the metadata store %{store} did not answer within %{timeout}ms (%{reason}): the broker does not start " <>
+          "without it. Start the other configured nodes, or see the first formation of a cluster in " <>
+          "docs/guides/operations.md"
+    },
     control_plane_awaiting_former: %{
       "pt_BR" =>
         "este nó aguarda que %{former}, o primeiro nó da lista configurada, forme o store %{store} do control plane; " <>
