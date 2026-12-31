@@ -16,6 +16,7 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
   @moduletag :multinode
   @moduletag timeout: 600_000
 
+  alias Malachi.Auth.AclMachine
   alias Malachi.Auth.UserServer
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ControlPlaneGrowth
@@ -223,6 +224,45 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
 
     for node <- all,
         do: PollingHelper.wait_until!(fn -> values(node, range_id) == expected_values(5) end, timeout: 30_000)
+  end
+
+  # A member of `name` on each of `on`, over `nodes`, as `:ra.start_cluster` leaves them when the node forming the
+  # store goes down before it calls the election: `ra` runs in the node's own directory, and is stopped again.
+  defp leave_members(name, machine, members, on, nodes) do
+    ids = for node <- nodes, do: {name, node}
+
+    for member <- members, member.node in on do
+      {:ok, _apps} = :erpc.call(member.node, Application, :ensure_all_started, [:ra])
+      {:ok, _pid} = :erpc.call(member.node, :ra, :start_in, [String.to_charlist(member.ra_dir)])
+      server = [:default, name, {name, member.node}, {:module, machine, %{}}, ids]
+      :ok = :erpc.call(member.node, :ra, :start_server, server)
+      :ok = :erpc.call(member.node, Application, :stop, [:ra])
+    end
+  end
+
+  # What a formation interrupted on its first boot used to leave for good: one node with a member that has no
+  # quorum, and the others waiting for that member to add them. Sharded, so the lease is formed here and the
+  # unsharded metadata, which no node registers, must not be.
+  test "a new cluster whose first formation left one lone member of a store finishes it and serves" do
+    members = for prefix <- ["lone_a", "lone_b", "lone_c"], do: member(prefix)
+    [former, holder | _] = all = members |> Enum.map(& &1.node) |> Enum.sort()
+    for m <- members, do: prepare(m, overrides(all) ++ [log_vnodes: 2])
+    leave_members(Malachi.LogAcls, AclMachine, members, [holder], all)
+
+    booting = for node <- all, do: Task.async(fn -> BootedPeer.start_app(node, 300_000) end)
+    for task <- booting, do: assert({:ok, _apps} = Task.await(task, 180_000))
+
+    for name <- [Malachi.LogAcls, Malachi.LogUsers, Malachi.LogRing, Malachi.LogLease],
+        do: PollingHelper.wait_until!(fn -> voters?(former, name, all) end, timeout: 60_000)
+
+    # Nothing was formed that this control plane does not run.
+    for node <- all, do: refute(registered?(node, cluster(node)))
+
+    # Everything formed, the watch over the formation is over.
+    PollingHelper.wait_until!(
+      fn -> :erpc.call(former, Process, :whereis, [Malachi.Cluster.GroupRecoveryWorker]) == nil end,
+      timeout: 60_000
+    )
   end
 
   test "the order reversed: the single node restarted with the list first serves alone, and adds each node later" do

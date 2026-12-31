@@ -59,7 +59,8 @@ defmodule Malachi.Cluster.VnodeMember do
           | {:error, term()}
 
   @typedoc "What `start_local_member/7` is asked to do: see its doc."
-  @type start_mode :: :resume_only | :resume_or_create | :replace_uncounted | :stop_uncounted | :delete_uncounted
+  @type start_mode ::
+          :resume_only | :resume_or_create | :create_voter | :replace_uncounted | :stop_uncounted | :delete_uncounted
 
   @typedoc """
   How long a step may still act under the lease its run started with: `{:ok, remaining_ms}`, or
@@ -785,6 +786,9 @@ defmodule Malachi.Cluster.VnodeMember do
 
     * `:resume_only`: resumes the registered server; `{:error, :unregistered}` when there is none.
     * `:resume_or_create`: the same, but with none registered, creates it as promotable under `new_uid`.
+    * `:create_voter`: with none registered, creates it as a **voter** under `new_uid`; a registered one is left
+      untouched and answered as `{:other, uid, liveness}`. Only for a group proven never to have accepted a command
+      (`Malachi.Cluster.GroupRecovery`): in any other, an empty voter is what `repair_member/4` avoids.
     * `:replace_uncounted`: deletes the server registered under `expected_uid` (stopping it first when it
       runs, bounded by `timeout`) and creates it as promotable under `new_uid`. One that believes itself
       promotable, or whose role is not known yet, is left untouched. The caller has confirmed, in a
@@ -861,7 +865,6 @@ defmodule Malachi.Cluster.VnodeMember do
   end
 
   @removal_modes [:stop_uncounted, :delete_uncounted]
-  @uncounted_modes [:replace_uncounted | @removal_modes]
 
   defp start_locked(mode, {name, _node} = server_id, expected_uid, new_uid, server_ids, timeout, ra) do
     uid_of = Keyword.get(ra, :uid_of, &:ra_directory.uid_of(@system, &1))
@@ -882,7 +885,7 @@ defmodule Malachi.Cluster.VnodeMember do
       ^expected_uid when mode == :delete_uncounted ->
         delete_stopped(server_id, expected_uid, timeout, ra)
 
-      uid when mode not in @uncounted_modes and (expected_uid == nil or uid == expected_uid) ->
+      uid when mode in [:resume_only, :resume_or_create] and (expected_uid == nil or uid == expected_uid) ->
         resume_registered(server_id, uid, ra)
 
       uid ->
@@ -927,8 +930,10 @@ defmodule Malachi.Cluster.VnodeMember do
 
   defp create_unregistered(:resume_only, _server_id, _new_uid, _server_ids, _ra), do: {:error, :unregistered}
 
-  defp create_unregistered(_mode, server_id, new_uid, server_ids, ra) do
-    case create(server_id, new_uid, server_ids, ra) do
+  defp create_unregistered(mode, server_id, new_uid, server_ids, ra) do
+    membership = if mode == :create_voter, do: :voter, else: :promotable
+
+    case create(server_id, new_uid, server_ids, membership, ra) do
       :ok -> {:created, new_uid}
       {:error, reason} -> if registered_meanwhile?(reason), do: registered_as(server_id, ra), else: {:error, reason}
     end
@@ -939,7 +944,7 @@ defmodule Malachi.Cluster.VnodeMember do
 
     with :replaceable <- replaceable(liveness(server_id, ra)),
          :ok <- force_delete.(@system, server_id, timeout),
-         :ok <- create(server_id, new_uid, server_ids, ra) do
+         :ok <- create(server_id, new_uid, server_ids, :promotable, ra) do
       {:created, new_uid}
     else
       {:keep, running} -> {:other, old_uid, running}
@@ -962,10 +967,10 @@ defmodule Malachi.Cluster.VnodeMember do
     end
   end
 
-  defp create({name, _node} = server_id, uid, server_ids, ra) do
+  defp create({name, _node} = server_id, uid, server_ids, membership, ra) do
     start_server = Keyword.get(ra, :start_server, &:ra.start_server/5)
     machine = {:module, Keyword.get(ra, :machine, MetadataMachine), %{}}
-    start_server.(@system, name, %{id: server_id, uid: uid, membership: :promotable}, machine, server_ids)
+    start_server.(@system, name, %{id: server_id, uid: uid, membership: membership}, machine, server_ids)
   end
 
   # A start that lost a race with another one for the same name: answer what is registered now.

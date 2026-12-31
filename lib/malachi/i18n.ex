@@ -556,6 +556,52 @@ defmodule Malachi.I18n do
         "the control-plane store %{store} is not formed: node %{node} did not answer the list of nodes it is " <>
           "configured with (unreachable, or on a release that does not answer it)"
     },
+    control_plane_group_completed: %{
+      "pt_BR" =>
+        "o store %{store} do control plane estava com a primeira formação parada e sem nenhum dado: ela foi " <>
+          "completada (membros criados em %{nodes})",
+      "en_US" =>
+        "the first formation of the control-plane store %{store} had stopped halfway, with nothing written to it: " <>
+          "it was completed (members created on %{nodes})"
+    },
+    control_plane_group_held: %{
+      "pt_BR" =>
+        "o store %{store} do control plane não tem quórum e tem dados em %{nodes}; faltam os membros de %{missing}. " <>
+          "Nada é alterado: veja a primeira formação de um cluster em docs/guides/operations.md",
+      "en_US" =>
+        "the control-plane store %{store} has no quorum and holds data on %{nodes}; the members of %{missing} are " <>
+          "gone. Nothing is changed: see the first formation of a cluster in docs/guides/operations.md"
+    },
+    control_plane_group_segments: %{
+      "pt_BR" =>
+        "o store %{store} do control plane nunca elegeu um líder (membros em %{nodes}, nenhum em %{missing}), mas há " <>
+          "diretórios de segmento em algum nó, então ele não é completado: veja a primeira formação de um cluster " <>
+          "em docs/guides/operations.md",
+      "en_US" =>
+        "the control-plane store %{store} never elected a leader (members on %{nodes}, none on %{missing}), but some " <>
+          "node holds segment directories, so it is not completed: see the first formation of a cluster in " <>
+          "docs/guides/operations.md"
+    },
+    control_plane_group_unread: %{
+      "pt_BR" =>
+        "o store %{store} do control plane está sem líder e não é completado, porque um membro ou um diretório de " <>
+          "dados não pôde ser lido: %{reason}",
+      "en_US" =>
+        "the control-plane store %{store} has no leader and is not completed, because a member or a data directory " <>
+          "could not be read: %{reason}"
+    },
+    control_plane_group_differs: %{
+      "pt_BR" =>
+        "o store %{store} do control plane está sem líder e não é completado, porque seus membros contam outros nós " <>
+          "que não os configurados: %{nodes}",
+      "en_US" =>
+        "the control-plane store %{store} has no leader and is not completed, because its members count other nodes " <>
+          "than the configured ones: %{nodes}"
+    },
+    control_plane_group_not_completed: %{
+      "pt_BR" => "a formação do store %{store} do control plane não pôde ser completada: %{reason}",
+      "en_US" => "the formation of the control-plane store %{store} could not be completed: %{reason}"
+    },
     control_plane_formation_silent: %{
       "pt_BR" => "o nó %{node} não respondeu à sonda do control plane: %{reason}",
       "en_US" => "node %{node} did not answer the control-plane probe: %{reason}"

@@ -32,6 +32,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.ClusterFlagsServer
   alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.DistGuard
+  alias Malachi.Cluster.GroupRecoveryWorker
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.LeaseHolder
@@ -161,6 +162,7 @@ defmodule Malachi.Application do
     # What a node needs before it serves, and to be added to a running cluster: the replicated stores, each with a
     # reconciler for a staggered boot (on a store's leader, the same reconciler adds the configured nodes the
     # store lacks). They must precede Auth (which seeds default users on init).
+    # completes a store whose first formation stopped halfway: before the gate, which may be waiting for it
     always =
       cluster_children() ++
         [
@@ -180,6 +182,7 @@ defmodule Malachi.Application do
           # what the control plane's admissions share, before the reconcilers that admit
           ControlPlaneGrowth
         ] ++
+        GroupRecoveryWorker.children(cluster, nodes) ++
         lockout_store_children(nodes, verdicts) ++
         acl_store_children(nodes, verdicts) ++
         policy_store_children(nodes, verdicts) ++
@@ -372,7 +375,9 @@ defmodule Malachi.Application do
   @spec ensure_seed_identity(atom(), Path.t(), keyword()) :: term()
   def ensure_seed_identity(cluster, dir, opts \\ []), do: DataDirGuard.check_seed(cluster, dir, opts)
 
-  defp log_data_dir do
+  @doc "The directory this node keeps its segments in (`MALACHI_LOG_DATA_DIR`)."
+  @spec log_data_dir() :: Path.t()
+  def log_data_dir do
     Application.get_env(:malachi, :log_data_dir, Path.join(System.tmp_dir!(), "malachi_log"))
   end
 
