@@ -1429,6 +1429,27 @@ fn how_a_change_ends_is_told_as_it_is() {
 }
 
 #[test]
+fn the_end_of_the_session_waits_for_an_outcome_to_be_read() {
+    let mut stage = on_topic(NARROW);
+    stage.node.always(SEND, Reply::json(200, &json!({})).cut());
+    stage.keys("n");
+    stage.hear(Message::Over(None));
+    assert_eq!(stage.console.over, Some(End::Session(None)), "a form has nothing to be told");
+
+    let mut stage = on_topic(NARROW);
+    stage.node.always(SEND, Reply::json(200, &json!({})).cut());
+    stage.keys("norder-10");
+    preview(&mut stage);
+    press_next(&mut stage);
+    // the node that went away with the answer took the session with it
+    stage.hear(Message::Over(None));
+    assert_eq!(stage.console.over, None);
+    assert!(stage.text().contains("may have been stored"), "{}", stage.text());
+    stage.press([Key::Esc]);
+    assert_eq!(stage.console.over, Some(End::Session(None)));
+}
+
+#[test]
 fn a_topic_that_may_be_gone_and_one_that_changed_are_told_apart() {
     let moved = |path: Value, reason: &str| {
         let changes = json!([{ "path": path, "expected": 7, "actual": null }]);

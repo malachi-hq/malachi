@@ -713,8 +713,8 @@ impl Console {
             }
             Message::Over(problem) => {
                 let end = Some(End::Session(problem));
-                // the session is over, and the change that was sent is not: how it ends is still told
-                if self.dialog().is_some_and(|dialog| dialog.is_making()) {
+                // the session is over, and what came of a change that was sent is still to be read
+                if self.dialog().is_some_and(|dialog| dialog.holds_the_end()) {
                     self.ending = end;
                 } else {
                     self.over = end;

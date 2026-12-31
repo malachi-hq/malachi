@@ -250,6 +250,12 @@ impl Dialog {
         matches!(self.step, Step::Making { .. })
     }
 
+    /// Whether the end of the session waits for it to be closed: a change is on its way, or how it ended is on the
+    /// screen, which may be that nobody knows.
+    pub(crate) fn holds_the_end(&self) -> bool {
+        !matches!(self.step, Step::Filling(_) | Step::Asking | Step::Planned { .. })
+    }
+
     /// What hears the keys now, in the order `tab` goes through it.
     pub(crate) fn slots(&self) -> Vec<Slot> {
         let mut slots = Vec::new();
