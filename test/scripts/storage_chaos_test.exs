@@ -271,9 +271,9 @@ defmodule StorageChaosTest do
 
       assert %{"evidence_dir" => evidence} = result(ctx)
       # the drill's own captures first, then each checker window's log, kept by `finish`
-      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair", "03-checker-logs"]
+      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair", "03-node-logs", "04-checker-logs"]
 
-      assert File.ls!(Path.join(evidence, "03-checker-logs")) |> Enum.sort() == [
+      assert File.ls!(Path.join(evidence, "04-checker-logs")) |> Enum.sort() == [
                "checker-phase1.log",
                "checker-phase2.log",
                "checker-phase3.log"
@@ -292,7 +292,15 @@ defmodule StorageChaosTest do
       assert {_output, 1} = run_drill(ctx, [{"STUB_REPAIR", "never"}, {"STUB_COPIES", "content"}])
 
       assert %{"evidence_dir" => evidence} = result(ctx)
-      assert File.ls!(evidence) |> Enum.sort() == ["01-repair", "02-repair", "03-invariant-4", "04-checker-logs"]
+
+      assert File.ls!(evidence) |> Enum.sort() == [
+               "01-repair",
+               "02-repair",
+               "03-invariant-4",
+               "04-node-logs",
+               "05-checker-logs"
+             ]
+
       assert File.read!(Path.join([evidence, "01-repair", "copies.txt"])) =~ "COPIES verdict=behind"
       assert File.read!(Path.join([evidence, "03-invariant-4", "copies.txt"])) =~ "COPIES verdict=content"
 

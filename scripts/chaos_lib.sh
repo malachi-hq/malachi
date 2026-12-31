@@ -132,11 +132,14 @@ start_cluster() {
 # Ends a run that cannot go on, recording $1 as its failure. A drill that named its certification in
 # CHAOS_CERTIFICATION goes through `finish`, so its result is still written (a nightly job then publishes that
 # the run failed rather than nothing) and the images it built are removed; any other drill prints the node
-# postmortem `finish` would have printed, and stops: a cluster that never converged says why in its logs.
+# postmortem and keeps the evidence `finish` would have, and stops: a cluster that never converged says why in
+# its logs.
 abort_run() {
   fail "$1"
   [ -n "${CHAOS_CERTIFICATION:-}" ] && finish "$CHAOS_CERTIFICATION"
   node_postmortem
+  capture_failed_cluster
+  keep_evidence
   exit 1
 }
 
@@ -251,6 +254,14 @@ capture_logs() {
   # The image the container ran, so a drill that runs two builds can tell which one wrote each log.
   echo "$seq $(image_of "$1" 2>/dev/null)" >> "$WORK/logs/images.txt"
   docker logs "$1" >"$WORK/logs/$seq-$1.log" 2>&1 || echo "could not read the log of $1"
+}
+
+# Saves the whole log of every node of a failed run. The postmortem prints only the end of each and the lines that
+# look like errors, and what went wrong can be neither: a formation that stopped halfway shows in the first lines of
+# a node that has restarted since. Only for a cluster this run started, as the postmortem.
+capture_failed_cluster() {
+  [ "$OWN_CLUSTER" = "1" ] || return 0
+  for n in 1 2 3; do capture_logs "malachi-cluster-$n" "the run failed"; done
 }
 
 # Replaces compose service $1 (malachiN) with whatever the compose files now say for it, image and environment
@@ -669,7 +680,7 @@ skip_run() {
 }
 
 # Copies what only the scratch dir holds out of it before the EXIT trap removes it: the logs `capture_logs`
-# saved, which belong to containers that no longer exist, and each checker window's log. Never the rest of
+# saved, of containers that no longer exist or are about to be removed, and each checker window's log. Never the rest of
 # WORK: `dist` holds this run's cookie and certificates. A failed run names the evidence in its result
 # (`EVIDENCE_KEPT`); a passing one kept with CHAOS_KEEP_EVIDENCE=always leaves it for the upload only, so the
 # published record of a pass stays as it was.
@@ -701,7 +712,10 @@ keep_evidence() {
 # failure, dumps each node's recent logs first: `down` removes the containers, and losing the
 # postmortem to the teardown cost a diagnosis round once.
 finish() {
-  if [ "$FAILED" != "0" ]; then node_postmortem; fi
+  if [ "$FAILED" != "0" ]; then
+    node_postmortem
+    capture_failed_cluster
+  fi
   if [ "$FAILED" != "0" ] || [ "${CHAOS_KEEP_EVIDENCE:-}" = always ]; then
     keep_evidence
   fi
