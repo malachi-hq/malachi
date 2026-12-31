@@ -46,15 +46,19 @@ defmodule Malachi.Test.SecretCases do
   def env(%{value: value, file: file}, var, dir) do
     path = Path.join(dir, "secret")
 
+    make(file, path)
+
     file_env =
       case file do
         :absent -> []
         :blank -> [{var <> "_FILE", ""}]
-        :missing -> [{var <> "_FILE", path}]
-        :directory -> File.mkdir_p!(path) && [{var <> "_FILE", path}]
-        contents -> File.write!(path, contents) && [{var <> "_FILE", path}]
+        _file -> [{var <> "_FILE", path}]
       end
 
     if(value, do: [{var, value}], else: []) ++ file_env
   end
+
+  defp make(:directory, path), do: File.mkdir_p!(path)
+  defp make(contents, path) when is_binary(contents), do: File.write!(path, contents)
+  defp make(_none, _path), do: :ok
 end
