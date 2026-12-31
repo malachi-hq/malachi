@@ -2,6 +2,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
+  import Malachi.Test.TeardownHelper
 
   alias Malachi.Cluster.Advertised
   alias Malachi.Cluster.Capabilities
@@ -767,7 +768,7 @@ defmodule Malachi.Cluster.MembershipServerTest do
 
     test "a server without a name keeps no table, and the reads answer as if nothing were known" do
       {:ok, pid} = MembershipServer.start_link([peers: []] ++ @timings)
-      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+      on_exit(fn -> stop_quietly(pid) end)
 
       never_named = :"msr_never_#{System.unique_integer([:positive])}"
       assert MembershipServer.alive_nodes_local(never_named) == []
