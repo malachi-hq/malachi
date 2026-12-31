@@ -21,6 +21,7 @@ defmodule Malachi.Console.TLSTransport do
   alias Malachi.Console.ConnectionCap
   alias Malachi.HTTP.Limits
   alias Malachi.I18n
+  alias Malachi.IPAddress
   alias Malachi.LogThrottle
   alias ThousandIsland.Transports.SSL
 
@@ -46,7 +47,7 @@ defmodule Malachi.Console.TLSTransport do
   def warn_on_plain_http({:error, {:tls_alert, {:unexpected_message, description}}}, {:ok, {address, _port}}) do
     if plain_http?(description) and not loopback?(address) and
          LogThrottle.claim?(plain_http_warning_key(), @warning_interval_ms) do
-      Logger.warning(I18n.t(:console_plain_http_refused, address: to_string(:inet.ntoa(address))))
+      Logger.warning(I18n.t(:console_plain_http_refused, address: IPAddress.format(address)))
     end
   end
 
