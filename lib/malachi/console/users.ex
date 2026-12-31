@@ -46,7 +46,7 @@ defmodule Malachi.Console.Users do
   def call(conn, method, path, subject) do
     with :ok <- RequestGuard.check(conn, subject),
          {:ok, body, conn} <- RequestBody.read_json(conn) do
-      respond(conn, write(method, path, body, Access.actor(subject)))
+      respond(conn, write(method, path, body, Access.caller(subject)))
     else
       {:error, reason, %Plug.Conn{} = conn} -> Response.problem(conn, reason)
       {:error, reason} -> Response.problem(conn, reason)
@@ -57,7 +57,7 @@ defmodule Malachi.Console.Users do
   defp respond(conn, {:error, reason}), do: Response.problem(conn, reason)
 
   @doc "Applies a write: `method` on the segments after `/users`, with the decoded `body`, as `actor`."
-  @spec write(String.t(), [String.t()], term(), String.t()) :: result()
+  @spec write(String.t(), [String.t()], term(), Auth.actor()) :: result()
   def write("POST", [], body, actor), do: create(body, actor)
   def write("DELETE", [username], _body, actor), do: username |> Auth.remove_user(actor) |> done()
 

@@ -10,6 +10,7 @@ defmodule Malachi.Console.ApiSendRecordTest do
   alias Malachi.Auth
   alias Malachi.BrokerServer
   alias Malachi.Cluster.PolicyStore
+  alias Malachi.Console.Access
   alias Malachi.Console.Mutations.SendRecord
   alias Malachi.Metadata
   alias Malachi.Test.AccessHelper
@@ -253,6 +254,7 @@ defmodule Malachi.Console.ApiSendRecordTest do
   describe "a topic that cannot take it" do
     test "is a refusal with nothing stored, or an outcome nobody knows", ctx do
       body = %{"value" => utf8("v"), "expected" => expected(ctx)}
+      session = Access.session_digest(ctx.editor)
 
       for {reply, status, type, reason} <- [
             {:overloaded, 503, "errors.records.not_stored", "overloaded"},
@@ -269,7 +271,8 @@ defmodule Malachi.Console.ApiSendRecordTest do
 
         AuditLog.flush()
         {_request, [failed], _more?} = AuditLog.linked(audit_id, 10)
-        assert %{event_type: :mutation_failed, metadata: %{reason: ^type, outcome_unknown: unknown}} = failed
+        assert %{event_type: :mutation_failed, metadata: %{reason: ^type, outcome_unknown: unknown} = metadata} = failed
+        assert %{session: ^session, via: :login} = metadata
         assert unknown == (reason == "outcome_unknown")
       end
 
@@ -315,6 +318,7 @@ defmodule Malachi.Console.ApiSendRecordTest do
         assert {_request, [%{event_type: :record_sent, metadata: outcome}], _more?} = AuditLog.linked(audit_id, 10)
         assert %{target: topic, range: range, offset: 0} = outcome
         assert {topic, range} == {ctx.topic, ctx.root}
+        assert {outcome.session, outcome.via} == {Access.session_digest(ctx.editor), :login}
         size = byte_size(@canary)
         request = AuditLog.get_event(audit_id).metadata
         assert %{key_bytes: ^size, value_bytes: ^size, headers: 1, target: ^topic, range: ^range} = request

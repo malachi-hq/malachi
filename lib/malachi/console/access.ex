@@ -68,7 +68,8 @@ defmodule Malachi.Console.Access do
   That bounds a session and not an administrator, who can create an account and sign in as it.
 
   What a request is recorded with says which session made it, by its digest, and `via` whether it was a terminal's,
-  on every route.
+  on every route. So does the entry of a change it made to an account or a permission, of a record it sent, and of
+  records it read. The entry of any other change holds the `audit_id` of the request.
 
   ## Rate limits
 
@@ -131,7 +132,8 @@ defmodule Malachi.Console.Access do
           | {:error, :session_expired | :session_hijack_attempt | :invalid_session | :principal_unavailable}
           | {:error, :invalid_api_token | :api_token_expired}
           | {:error, :rate_limit_exceeded, non_neg_integer()}
-          | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t() | nil}
+          | {:error, :api_rate_limit_exceeded, non_neg_integer(), String.t(), String.t() | nil,
+             SessionManager.via() | nil}
 
   @capabilities %{
     viewer: [:read_cluster],
@@ -403,6 +405,10 @@ defmodule Malachi.Console.Access do
   def actor(%{username: username}) when is_binary(username), do: username
   def actor(_anonymous), do: "dashboard"
 
+  @doc "Who makes a change to an account, for its audit entry: `actor/1`, and `credential/1` of the same subject."
+  @spec caller(subject()) :: Auth.actor()
+  def caller(subject), do: {actor(subject), credential(subject)}
+
   @doc """
   The subject as it is now, if one admitted at `level` still would be, for work that outlives its request
   (`Malachi.Console.StreamAccess`, `Malachi.Console.Records`). The credential is resolved again, a session with the
@@ -538,18 +544,15 @@ defmodule Malachi.Console.Access do
   defp record({:error, :terminal_cannot_approve} = refusal, _request, _token), do: refusal
   defp record({:error, :authentication_required} = refusal, _request, _token), do: refusal
 
-  defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username} = refusal, request, token) do
+  defp record({:error, :api_rate_limit_exceeded, retry_after_ms, digest, username, via} = refusal, request, token) do
     # Counted and audited apart from login throttling, so a busy console never reads as a brute force
     # attempt, and recorded under the credential's digest (never the credential) with the user it belongs to,
     # when the registry could be read to tell.
     action = api_bucket(token)
     Metrics.increment_rate_limit_blocked(action)
-    key = if action == :api_token, do: :token_digest, else: :session
-
-    audit(:dashboard_api_rate_limited, username, request, :rate_limited, %{
-      key => digest,
-      retry_after_ms: retry_after_ms
-    })
+    credential = if action == :api_token, do: %{token_digest: digest}, else: %{session: digest, via: via}
+    metadata = Map.put(credential, :retry_after_ms, retry_after_ms)
+    audit(:dashboard_api_rate_limited, username, request, :rate_limited, metadata)
 
     refusal
   end
@@ -599,8 +602,8 @@ defmodule Malachi.Console.Access do
   # lock its address out of logging in, nor stop hearing the 503 that says what is wrong.
   defp resolve_api_token(token, client_ip) do
     case token |> ApiToken.hash() |> api_token_subject() do
-      {:ok, subject} -> within_budget(token, subject.username, fn -> {:ok, subject} end)
-      {:error, :principal_unavailable} = error -> within_budget(token, nil, fn -> error end)
+      {:ok, subject} -> within_budget(token, subject.username, nil, fn -> {:ok, subject} end)
+      {:error, :principal_unavailable} = error -> within_budget(token, nil, nil, fn -> error end)
       {:error, reason} -> with :ok <- check_login_bucket(client_ip), do: {:error, reason}
     end
   end
@@ -648,16 +651,16 @@ defmodule Malachi.Console.Access do
   defp admit({:error, reason}, _token), do: {:error, reason}
 
   defp admit({:ok, %{username: username, via: via}}, token),
-    do: within_budget(token, username, fn -> principal(username, session_digest(token), via) end)
+    do: within_budget(token, username, via, fn -> principal(username, session_digest(token), via) end)
 
   # Spends one unit of the credential's own bucket, then answers with `admitted`.
-  defp within_budget(token, username, admitted) do
+  defp within_budget(token, username, via, admitted) do
     case check_api_bucket(token) do
       :ok ->
         admitted.()
 
       {:error, :rate_limit_exceeded, retry_after_ms} ->
-        {:error, :api_rate_limit_exceeded, retry_after_ms, session_digest(token), username}
+        {:error, :api_rate_limit_exceeded, retry_after_ms, session_digest(token), username, via}
     end
   end
 

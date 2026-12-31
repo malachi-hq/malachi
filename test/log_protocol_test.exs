@@ -209,6 +209,28 @@ defmodule Malachi.LogProtocolTest do
       assert {:error, _reason} = try_auth(username, "Old-Pass-123")
     end
 
+    test "every change of an account is audited under the admin who made it over the wire" do
+      username = "wireaudit_#{System.unique_integer([:positive])}"
+      on_exit(fn -> Malachi.Auth.remove_user(username) end)
+
+      with_session("admin", "admin123", fn socket ->
+        for {code, _payload} <- [
+              create_user(socket, username, "Wire-Pass-123", ["consume"]),
+              change_password(socket, username, "Wire-Pass-456"),
+              grant_acl(socket, username, "produce", "orders.*"),
+              revoke_acl(socket, username, "produce", "orders.*")
+            ],
+            do: assert(ok?(code))
+
+        _ = :sys.get_state(Malachi.AuditLog)
+
+        for event <- [:user_created, :password_changed, :acl_granted, :acl_revoked] do
+          entry = event |> Malachi.AuditLog.get_events_by_type() |> Enum.find(&(&1.metadata[:target] == username))
+          assert %{username: "admin", status: :success} = entry
+        end
+      end)
+    end
+
     test "a user created, or a password changed, without a username or a password is malformed_request" do
       with_session("admin", "admin123", fn admin ->
         auth = Process.whereis(Malachi.Auth)

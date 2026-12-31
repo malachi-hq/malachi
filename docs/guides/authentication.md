@@ -293,11 +293,13 @@ and the node gives it a session of its own in exchange for a code (the authoriza
 - An API token cannot approve a login.
 
 So approve only a terminal you opened yourself. If you approved another's, revoke its session in Access > Sessions,
-where `Opened by` says which are terminals', and read in the audit log what it did: every entry of a request made with a
-session carries the session's digest and `via`, on every route. Revoking ends the session and undoes nothing. A terminal
-of an administrator can create accounts, change passwords and grant permissions like the administrator, and whoever
-made an account with it can sign in with that account, and approve a terminal from there. So that a terminal approves
-no other one limits a session that leaked, and does not contain an administrator's.
+where `Opened by` says which are terminals', and read in the audit log what it did. The session's digest and `via` are
+in the entry of every request made with it, on every route, and in the entry of each account or permission it changed,
+of each record it sent and of what it read of a topic. The entry of any other change has the `audit_id` of its request.
+Revoking ends the session and undoes nothing. A terminal of an administrator can create accounts, change passwords and
+grant permissions like the administrator, and whoever made an account with it can sign in with that account, and approve
+a terminal from there. So that a terminal approves no other one limits a session that leaked, and does not contain an
+administrator's.
 
 It is audited as `cli_login_approved`, `cli_login_success` and `cli_login_failure`, with the digests of both sessions
 and both addresses, never the code. The routes are `POST /cli/authorize` and `POST /cli/token`; the second one spends

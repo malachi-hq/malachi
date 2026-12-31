@@ -8,6 +8,7 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.AuditLog
   alias Malachi.Auth.AclStore
   alias Malachi.BrokerServer
+  alias Malachi.Console.Access
   alias Malachi.Console.Endpoint
   alias Malachi.Console.Sampler
   alias Malachi.DataPlaneRouter
@@ -471,8 +472,13 @@ defmodule Malachi.Console.ApiRecordsTest do
     entries =
       AuditLog.get_events_by_type(:records_inspected, 50) ++ AuditLog.get_events_by_type(:records_inspection_ended, 50)
 
-    assert Enum.any?(entries, &(&1.event_type == :records_inspected and &1.metadata.topic == topic))
-    assert Enum.any?(entries, &(&1.event_type == :records_inspection_ended and &1.metadata.topic == topic))
+    session = Access.session_digest(ctx.token)
+
+    for type <- [:records_inspected, :records_inspection_ended] do
+      assert %{metadata: %{session: ^session, via: :login}} =
+               Enum.find(entries, &(&1.event_type == type and &1.metadata.topic == topic))
+    end
+
     refute inspect(entries) =~ "a-secret-key"
   end
 
@@ -625,11 +631,12 @@ defmodule Malachi.Console.ApiRecordsTest do
       %{"cursor" => cursor} = first_record(ctx.token, topic)
 
       assert %{status: 200} = get(ctx.token, record_path(topic, cursor) <> "/value")
+      session = Access.session_digest(ctx.token)
       AuditLog.flush()
 
       assert Enum.any?(
                AuditLog.get_events_by_type(:records_inspected, 50),
-               &(&1.metadata.topic == topic and &1.metadata.mode == "record_value")
+               &match?(%{topic: ^topic, mode: "record_value", session: ^session, via: :login}, &1.metadata)
              )
 
       pid = Process.whereis(Malachi.AuditLog)

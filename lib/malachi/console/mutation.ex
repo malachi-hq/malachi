@@ -397,12 +397,16 @@ defmodule Malachi.Console.Mutation do
     {_status, type, members} = Problem.from_error(reason)
     unknown? = unknown? or members["reason"] == "outcome_unknown"
 
-    AuditLog.log_event(:mutation_failed, %{username: context.actor, ip: context.ip}, action(context), :failure, %{
-      audit_id: audit_id,
-      mutation: context.module.name(),
-      reason: type,
-      outcome_unknown: unknown?
-    })
+    metadata =
+      Map.merge(context.credential, %{
+        audit_id: audit_id,
+        mutation: context.module.name(),
+        reason: type,
+        outcome_unknown: unknown?
+      })
+
+    who = %{username: context.actor, ip: context.ip}
+    AuditLog.log_event(:mutation_failed, who, action(context), :failure, metadata)
 
     extra = if unknown? and not Map.has_key?(members, "reason"), do: %{"reason" => "outcome_unknown"}, else: %{}
     Response.problem(conn, reason, Map.put(extra, "audit_id", audit_id))

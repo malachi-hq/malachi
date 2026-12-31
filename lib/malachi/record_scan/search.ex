@@ -56,12 +56,14 @@ defmodule Malachi.RecordScan.Search do
   @claim_ms 5_000
 
   @typedoc """
-  What the console tells a search about the request: the user, and `check`, which answers whether they may
-  still read the topic (`:page`, before each page, or `:session`, the session and the role as well).
+  What the console tells a search about the request: the user, `credential`, what the audit entries say of the session
+  or token they came with, and `check`, which answers whether they may still read the topic (`:page`, before each page,
+  or `:session`, the session and the role as well).
   """
   @type request :: %{
-          username: String.t(),
-          check: (:page | :session -> :ok | :revoked | {:error, :unavailable})
+          required(:username) => String.t(),
+          optional(:credential) => map(),
+          required(:check) => (:page | :session -> :ok | :revoked | {:error, :unavailable})
         }
 
   @doc """
@@ -178,12 +180,13 @@ defmodule Malachi.RecordScan.Search do
   end
 
   defp audit_open(state) do
-    metadata = %{
-      topic: state.query.topic,
-      mode: mode(state),
-      range: state.query.range,
-      key_filter: key_kind(state.query.key)
-    }
+    metadata =
+      Map.merge(credential(state), %{
+        topic: state.query.topic,
+        mode: mode(state),
+        range: state.query.range,
+        key_filter: key_kind(state.query.key)
+      })
 
     case AdminCall.audit_durably(:records_inspected, state.request.username, "records_search", :ok, metadata) do
       {:ok, _event_id} ->
@@ -194,6 +197,8 @@ defmodule Malachi.RecordScan.Search do
         error
     end
   end
+
+  defp credential(state), do: Map.get(state.request, :credential, %{})
 
   defp mode(state) do
     case {state.query.resume, state.query.seek} do
@@ -467,13 +472,13 @@ defmodule Malachi.RecordScan.Search do
       %{username: state.request.username},
       "records_search",
       :success,
-      %{
+      Map.merge(credential(state), %{
         topic: state.query.topic,
         reason: reason,
         matching: state.matching,
         scanned: state.scanned,
         consumed_bytes: state.charged
-      }
+      })
     )
 
     close(state)

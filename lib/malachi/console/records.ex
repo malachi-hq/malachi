@@ -77,7 +77,7 @@ defmodule Malachi.Console.Records do
          {:ok, range, offset} <- records_error(Lookup.resolve(topic, cursor, ranges)),
          args = %{topic: topic, cursor: cursor, ranges: ranges, segments: segments, username: subject.username},
          {:ok, lookup} <- records_error(Lookup.start(args, range, inline_limit(form))),
-         :ok <- audit_record(lookup, subject.username, topic, range, form),
+         :ok <- audit_record(lookup, subject, topic, range, form),
          {:ok, item} <- records_error(Lookup.read(lookup, offset)) do
       answer(conn, form, item, range)
     end
@@ -92,10 +92,11 @@ defmodule Malachi.Console.Records do
   defp records_error({:error, reason}), do: {:error, {:records, reason}}
   defp records_error(ok), do: ok
 
-  defp audit_record(lookup, username, topic, %{id: {_topic, seq}}, form) do
-    metadata = %{topic: topic, mode: "record_#{form}", range: seq, key_filter: "none"}
+  defp audit_record(lookup, subject, topic, %{id: {_topic, seq}}, form) do
+    read = %{topic: topic, mode: "record_#{form}", range: seq, key_filter: "none"}
+    metadata = Map.merge(Access.credential(subject), read)
 
-    case AdminCall.audit_durably(:records_inspected, username, "record_read", :ok, metadata) do
+    case AdminCall.audit_durably(:records_inspected, subject.username, "record_read", :ok, metadata) do
       {:ok, _event_id} ->
         :ok
 
@@ -150,7 +151,7 @@ defmodule Malachi.Console.Records do
           %{username: subject.username, ip: origin.ip},
           "records_search",
           :failure,
-          %{reason: :missing_consume, topic: topic}
+          Map.merge(Access.credential(subject), %{reason: :missing_consume, topic: topic})
         )
 
         {:error, {:records, :forbidden}}
@@ -186,7 +187,11 @@ defmodule Malachi.Console.Records do
   end
 
   defp open(query, ranges, segments, subject, origin) do
-    request = %{username: subject.username, check: &check(&1, subject, query.topic, origin)}
+    request = %{
+      username: subject.username,
+      credential: Access.credential(subject),
+      check: &check(&1, subject, query.topic, origin)
+    }
 
     case Search.open(%{query: query, ranges: ranges, segments: segments, request: request}) do
       {:ok, state} -> {:ok, state}

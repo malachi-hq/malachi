@@ -42,6 +42,7 @@ defmodule Malachi.Console.Mutations.SendRecord do
   alias Malachi.AuditLog
   alias Malachi.Auth.Authorization
   alias Malachi.Cluster.Policy
+  alias Malachi.Console.Access
   alias Malachi.Console.Mutations.PolicyEffects
   alias Malachi.CrashReport
   alias Malachi.I18n
@@ -64,7 +65,7 @@ defmodule Malachi.Console.Mutations.SendRecord do
          {:ok, key} <- optional_bytes(Map.get(body, "key"), "key"),
          {:ok, value} <- bytes(Map.get(body, "value"), "value"),
          {:ok, headers} <- headers(Map.get(body, "headers", [])) do
-      {:ok, %{topic: topic, record: %Record{key: key, value: value, headers: headers}, username: nil}}
+      {:ok, %{topic: topic, record: %Record{key: key, value: value, headers: headers}, username: nil, credential: %{}}}
     else
       [_unknown | _rest] -> {:error, :invalid_request}
       {:error, _reason} = error -> error
@@ -114,7 +115,7 @@ defmodule Malachi.Console.Mutations.SendRecord do
   defp invalid(name), do: {:error, {:records, {:invalid_parameter, name}}}
 
   @impl true
-  def with_caller(request, subject), do: %{request | username: subject.username}
+  def with_caller(request, subject), do: %{request | username: subject.username, credential: Access.credential(subject)}
 
   @impl true
   def authorize(%{topic: topic}, %{authenticated: true, username: username} = subject) when is_binary(username) do
@@ -174,7 +175,7 @@ defmodule Malachi.Console.Mutations.SendRecord do
   end
 
   @impl true
-  def apply(%{topic: topic, record: record, username: username}, plan, actor, audit_id) do
+  def apply(%{topic: topic, record: record, username: username} = request, plan, actor, audit_id) do
     guarded(:apply, {:error, {:send, {:unknown, :crashed}}}, fn ->
       # the console's clock, as a producer's is the producer's
       record = %{record | timestamp: System.system_time(:millisecond)}
@@ -182,7 +183,7 @@ defmodule Malachi.Console.Mutations.SendRecord do
       with {:ok, %{range: range, offset: offset}} <-
              username |> TopicSend.send(topic, plan.command, record) |> refusal(topic) do
         {_topic, seq} = range.id
-        stored = %{target: topic, range: seq, offset: offset, audit_id: audit_id}
+        stored = Map.merge(request.credential, %{target: topic, range: seq, offset: offset, audit_id: audit_id})
         AuditLog.log_event(:record_sent, %{username: actor}, "send_record", :success, stored)
 
         {:ok,

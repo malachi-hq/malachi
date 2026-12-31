@@ -336,6 +336,8 @@ defmodule Malachi.Console.CliLoginTest do
 
       assert by.(:mutation_dry_run, "policies.define").metadata.session == digest
       assert by.(:dashboard_access, "POST_/users").metadata.session == digest
+      # and what it did to the account, not only that it asked
+      assert %{target: "cli_made", session: ^digest} = by.(:user_created, "add_user").metadata
       refusal = by.(:dashboard_auth_failure, "cli/authorize")
       assert refusal.metadata.session == digest
       assert to_string(refusal.metadata.reason) == "terminal_cannot_approve"

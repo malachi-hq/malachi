@@ -22,10 +22,17 @@ defmodule Malachi.Console.Admission do
     request = %{ip: origin.ip, user_agent: origin.user_agent, method: conn.method, path: conn.request_path}
 
     case Access.admit(token, Access.required_role(route_method(conn), conn.request_path), request) do
-      {:ok, subject} -> {:ok, subject, put_private(conn, :malachi_console_origin, origin)}
-      {:error, :api_rate_limit_exceeded, retry_after_ms, _digest, _user} -> {:error, {:rate_limited, retry_after_ms}}
-      {:error, :rate_limit_exceeded, retry_after_ms} -> {:error, {:rate_limited, retry_after_ms}}
-      {:error, reason} -> {:error, reason}
+      {:ok, subject} ->
+        {:ok, subject, put_private(conn, :malachi_console_origin, origin)}
+
+      {:error, :api_rate_limit_exceeded, retry_after_ms, _digest, _user, _via} ->
+        {:error, {:rate_limited, retry_after_ms}}
+
+      {:error, :rate_limit_exceeded, retry_after_ms} ->
+        {:error, {:rate_limited, retry_after_ms}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
