@@ -311,7 +311,8 @@ defmodule Malachi.Console.CliLoginTest do
       web = AccessHelper.account!("cli_changer", [], :admin)
       terminal = terminal!(web)
       digest = Access.session_digest(terminal)
-      %{json: %{"sessions" => sessions}} = AccessHelper.call("GET", "/api/v1/sessions", web)
+      # the oldest come first, and other tests leave theirs: the default page may end before these two
+      %{json: %{"sessions" => sessions}} = AccessHelper.call("GET", "/api/v1/sessions?page_size=1000", web)
       assert %{"via" => "terminal"} = Enum.find(sessions, &(&1["session"] == digest))
       assert %{"via" => "login"} = Enum.find(sessions, &(&1["session"] == Access.session_digest(web)))
 
