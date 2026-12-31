@@ -7,6 +7,9 @@ defmodule Malachi.Cluster.RaClusterTest do
   """
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
+  alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.Ring
@@ -179,12 +182,27 @@ defmodule Malachi.Cluster.RaClusterTest do
     end
 
     test "an answer other than awaited is returned at once" do
-      opts = scripted([{:error, :cluster_not_formed}], 1)
+      opts = scripted([{:error, :system_not_started}], 1)
 
       assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
-               {:error, :cluster_not_formed}
+               {:error, :system_not_started}
 
       refute_received {:slept, _ms}
+    end
+
+    test "a formation ra undid, or a member whose directory its cleanup already deleted, is asked again" do
+      opts = scripted([{:error, :cluster_not_formed}, {:error, :enoent}, {:ok, {:meta, node()}}], 1)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 1_000] ++ opts) ==
+               {:ok, {:meta, node()}}
+
+      assert_received {:slept, 7}
+      assert_received {:slept, 7}
+
+      opts = scripted(List.duplicate({:error, :cluster_not_formed}, 10), 40)
+
+      assert RaCluster.start_awaited(RingMachine, :meta, [node()], [timeout_ms: 100] ++ opts) ==
+               {:error, :cluster_not_formed}
     end
 
     # At a first formation, the member a peer's group counts here may be the one its `start_cluster` is creating:
@@ -239,8 +257,54 @@ defmodule Malachi.Cluster.RaClusterTest do
 
     test "a formation decided earlier is probed again, and a peer gone silent since does not form" do
       name = fresh_name()
-      assert RaCluster.start(RingMachine, name, [node(), :peer@nowhere], :none) == {:awaiting, :silent}
+      # A peer that sorts after this node, which is then the former and probes before it forms.
+      assert RaCluster.start(RingMachine, name, [node(), :zz@nowhere], :none) == {:awaiting, :silent}
       refute registered?(name)
+    end
+
+    test "a node that is not the former waits for it, without probing" do
+      name = fresh_name()
+      assert RaCluster.start(RingMachine, name, [node(), :a@nowhere], :none) == {:awaiting, {name, :a@nowhere}}
+      refute registered?(name)
+    end
+
+    test "the former does not form without agreement on the list, and says which node differs" do
+      name = fresh_name()
+
+      for {answer, expected} <- [
+            {{:differs, %{zz@nowhere: [:zz@nowhere]}}, "[:zz@nowhere]"},
+            {{:unknown, [:zz@nowhere]}, "zz@nowhere"}
+          ] do
+        log =
+          capture_log(fn ->
+            assert RaCluster.start(RingMachine, name, [node()], :none, agreement: fn _nodes -> answer end) ==
+                     {:awaiting, :silent}
+          end)
+
+        assert log =~ expected
+      end
+
+      refute registered?(name)
+    end
+
+    test "a formation of the same store already running here is awaited, not run twice" do
+      name = fresh_name()
+      test_pid = self()
+
+      holder =
+        Task.async(fn ->
+          ControlPlaneGrowth.forming(name, fn ->
+            send(test_pid, :held)
+            receive do: (:done -> :released)
+          end)
+        end)
+
+      assert_receive :held
+      assert RaCluster.start(RingMachine, name, [node()], :none) == {:awaiting, {name, node()}}
+      refute registered?(name)
+
+      send(holder.pid, :done)
+      assert Task.await(holder) == :released
     end
 
     test "a formation every node still agrees on forms" do

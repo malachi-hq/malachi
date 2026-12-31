@@ -532,6 +532,30 @@ defmodule Malachi.I18n do
         "this node does not form the control-plane store %{store} while some configured node does not answer " <>
           "(silence never forms); it does not serve until then"
     },
+    control_plane_awaiting_former: %{
+      "pt_BR" =>
+        "este nó aguarda que %{former}, o primeiro nó da lista configurada, forme o store %{store} do control plane; " <>
+          "ele não serve até lá",
+      "en_US" =>
+        "this node waits for %{former}, the first node of the configured list, to form the control-plane store " <>
+          "%{store}; it does not serve until then"
+    },
+    control_plane_lists_differ: %{
+      "pt_BR" =>
+        "o store %{store} do control plane não é formado: o nó %{node} está configurado com outra lista de nós, " <>
+          "%{nodes}; use a mesma MALACHI_LOG_NODES em todos os nós",
+      "en_US" =>
+        "the control-plane store %{store} is not formed: node %{node} is configured with another list of nodes, " <>
+          "%{nodes}; use the same MALACHI_LOG_NODES on every node"
+    },
+    control_plane_list_unknown: %{
+      "pt_BR" =>
+        "o store %{store} do control plane não é formado: o nó %{node} não informou a lista de nós com que está " <>
+          "configurado (inacessível, ou numa versão que não a informa)",
+      "en_US" =>
+        "the control-plane store %{store} is not formed: node %{node} did not answer the list of nodes it is " <>
+          "configured with (unreachable, or on a release that does not answer it)"
+    },
     control_plane_formation_silent: %{
       "pt_BR" => "o nó %{node} não respondeu à sonda do control plane: %{reason}",
       "en_US" => "node %{node} did not answer the control-plane probe: %{reason}"

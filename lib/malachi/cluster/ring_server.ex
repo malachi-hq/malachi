@@ -39,13 +39,14 @@ defmodule Malachi.Cluster.RingServer do
   @doc """
   Starts the ring's Raft cluster named `cluster_name` across `nodes`, returning a `server_id`
   addressing a real member. Resume-first, so a node that already hosted this cluster comes back with
-  its history rather than as an empty member; a node with peers that never ran it asks them first, and forms
-  it only when none registers it (`Malachi.Cluster.RaCluster.start/4` with `:probe`).
+  its history rather than as an empty member; a node with peers that never ran it asks them first, and it is
+  formed only when none registers it, by one of them (`Malachi.Cluster.RaCluster.start/5` with `:probe`, which
+  takes `opts`).
   """
-  @spec start(cluster_name(), [node()]) ::
+  @spec start(cluster_name(), [node()], keyword()) ::
           {:ok, server_id()} | {:awaiting, server_id() | :silent} | {:error, term()}
-  def start(cluster_name, nodes \\ [node()]) do
-    RaCluster.start(RingMachine, cluster_name, nodes, :probe)
+  def start(cluster_name, nodes \\ [node()], opts \\ []) do
+    RaCluster.start(RingMachine, cluster_name, nodes, :probe, opts)
   end
 
   @doc """

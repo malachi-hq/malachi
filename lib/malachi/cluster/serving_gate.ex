@@ -19,8 +19,8 @@ defmodule Malachi.Cluster.ServingGate do
   boot's own path then forms. Of the unsharded metadata and the lease, a control plane runs one
   (`Malachi.Cluster.ControlPlaneGrowth.alternative/2`): the other is not waited for once the one is registered,
   here or on a peer. While some configured node does not answer, a store none registers is waited
-  for: silence never forms. Each pass asks the stores still missing of every node at once, forms the ones
-  every node answered for and none registers, and asks every member to reconcile at once
+  for: silence never forms. Each pass asks the stores still missing of every node at once, forms, on the former
+  (`Malachi.Cluster.ControlPlaneGrowth.former/1`), the ones every node answered for and none registers, and asks every member to reconcile at once
   (`Malachi.Cluster.ControlPlaneGrowth.nudge/2`), so an admission does not wait for the members' next tick. It
   logs once per store what it waits for.
 
@@ -43,26 +43,33 @@ defmodule Malachi.Cluster.ServingGate do
   @nudge_ms 10_000
 
   @doc """
-  The probe's verdict on each store a node with peers never started, asked once of every configured node at
-  the start of the boot, for the stores started before the gate. `%{}` for a node alone, or one that started
-  every store before: nothing to decide. Seams: `:probe` (the probe `Malachi.Cluster.ControlPlaneGrowth.probe/4` passes on) and
+  What the stores started before the gate are started with on a node with peers (`Malachi.Cluster.RaCluster.start/4`):
+  `:registered` for one this node registers, and the probe's verdict on each it never started, asked once of every
+  configured node at the start of the boot. `%{}` for a node alone: nothing to decide. Seams: `:probe` (the probe `Malachi.Cluster.ControlPlaneGrowth.probe/4` passes on) and
   `:registered?` (`(name -> boolean)`).
   """
-  @spec boot_verdicts(atom() | nil, [node()], keyword()) :: %{atom() => ControlPlaneGrowth.verdict()}
+  @spec boot_verdicts(atom() | nil, [node()], keyword()) :: %{atom() => RaCluster.verdict()}
   def boot_verdicts(cluster, nodes, opts \\ []) do
     peers = peers(nodes)
     registered? = Keyword.get(opts, :registered?, &registered?/1)
-    missing = for {name, _machine, false} <- ControlPlaneGrowth.stores(cluster), not registered?.(name), do: name
+    early = for {name, _machine, false} <- ControlPlaneGrowth.stores(cluster), do: name
 
-    if peers == [] or missing == [] do
+    if peers == [] do
       %{}
     else
-      {verdicts, failed} =
-        ControlPlaneGrowth.probe(missing, peers, ControlPlaneGrowth.ask_timeout_ms(), Keyword.get(opts, :probe))
-
-      _ = VnodeRegistrations.warn_failures(failed, %{}, :control_plane_formation_silent)
-      verdicts
+      {registered, missing} = Enum.split_with(early, registered?)
+      Map.merge(Map.new(registered, &{&1, :registered}), missing_verdicts(missing, peers, opts))
     end
+  end
+
+  defp missing_verdicts([], _peers, _opts), do: %{}
+
+  defp missing_verdicts(missing, peers, opts) do
+    {verdicts, failed} =
+      ControlPlaneGrowth.probe(missing, peers, ControlPlaneGrowth.ask_timeout_ms(), Keyword.get(opts, :probe))
+
+    _ = VnodeRegistrations.warn_failures(failed, %{}, :control_plane_formation_silent)
+    verdicts
   end
 
   @doc """
@@ -118,7 +125,7 @@ defmodule Malachi.Cluster.ServingGate do
     if waiting == [] do
       :ok
     else
-      state = state |> log_waiting(waiting, verdicts) |> nudge(waiting, verdicts, opts)
+      state = state |> log_waiting(waiting, verdicts, nodes) |> nudge(waiting, verdicts, opts)
       Process.sleep(Keyword.get(opts, :poll_ms, @poll_ms))
       wait(cluster, nodes, opts, state)
     end
@@ -184,9 +191,9 @@ defmodule Malachi.Cluster.ServingGate do
     end
   end
 
-  defp log_waiting(state, waiting, verdicts) do
+  defp log_waiting(state, waiting, verdicts, nodes) do
     Enum.reduce(waiting, state, fn {name, _machine, _late?}, state ->
-      key = {name, waiting_reason(Map.fetch!(verdicts, name))}
+      key = {name, waiting_reason(Map.fetch!(verdicts, name), ControlPlaneGrowth.former(nodes))}
 
       if MapSet.member?(state.logged, key) do
         state
@@ -197,11 +204,15 @@ defmodule Malachi.Cluster.ServingGate do
     end)
   end
 
-  defp waiting_reason({:registered, [_member | _]}), do: :admission
-  defp waiting_reason(_silent_or_none), do: :formation
+  defp waiting_reason({:registered, [_member | _]}, _former), do: :admission
+  defp waiting_reason(:none, former) when former != node(), do: {:former, former}
+  defp waiting_reason(_silent_or_none, _former), do: :formation
 
   defp warn_waiting({name, :admission}, {:registered, [member | _]}),
     do: Logger.warning(I18n.t(:control_plane_awaiting_admission, store: inspect(name), member: inspect(member)))
+
+  defp warn_waiting({name, {:former, former}}, :none),
+    do: Logger.warning(I18n.t(:control_plane_awaiting_former, store: inspect(name), former: inspect(former)))
 
   defp warn_waiting({name, :formation}, _verdict),
     do: Logger.warning(I18n.t(:control_plane_awaiting_formation, store: inspect(name)))

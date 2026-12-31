@@ -114,6 +114,26 @@ defmodule Malachi.Cluster.ServingGateTest do
       assert log =~ "starts serving"
     end
 
+    test "says that it waits for the former when no node registers a store and another node forms it" do
+      for {former, expected} <- [{:a@h, "waits for :a@h"}, {:zz@h, "silence never forms"}] do
+        {agent, role} = roles(Map.delete(voters(@unsharded), Malachi.LogUsers))
+
+        start = fn _machine, name, _nodes, :none ->
+          Process.put(:tries, Process.get(:tries, 0) + 1)
+          if rem(Process.get(:tries), 3) == 0, do: Agent.update(agent, &Map.put(&1, name, :voter))
+        end
+
+        none = fn _node, names -> {:ok, Map.new(names, &{&1, :undefined})} end
+
+        log =
+          capture_log(fn ->
+            assert ServingGate.await(:meta, [node(), former], role: role, probe: none, start: start, poll_ms: 1) == :ok
+          end)
+
+        assert length(String.split(log, expected)) == 2
+      end
+    end
+
     test "becomes a replica target once, when it registers the ring and the metadata, and not before" do
       test_pid = self()
       {agent, role} = roles(voters(@early))
@@ -272,23 +292,25 @@ defmodule Malachi.Cluster.ServingGateTest do
       assert ServingGate.boot_verdicts(:meta, [node()], probe: fn _, _ -> flunk("probed") end) == %{}
     end
 
-    test "nothing to ask when every early store was started here" do
-      assert ServingGate.boot_verdicts(nil, [node(), @peer], probe: fn _, _ -> flunk("probed") end) == %{}
+    test "nothing to ask when every early store was started here: each is only resumed" do
+      assert ServingGate.boot_verdicts(nil, [node(), @peer], probe: fn _, _ -> flunk("probed") end) ==
+               Map.new(ControlPlaneGrowth.names(nil), &{&1, :registered})
     end
 
     test "asks the early stores this node never started, once, and logs the nodes that did not answer" do
       registered? = &(&1 != Malachi.LogUsers and &1 != Malachi.LogAcls)
+      resumed = Map.new(ControlPlaneGrowth.names(nil) -- [Malachi.LogUsers, Malachi.LogAcls], &{&1, :registered})
 
       assert ServingGate.boot_verdicts(:meta, [node(), @peer],
                probe: probe([Malachi.LogUsers]),
                registered?: registered?
              ) ==
-               %{Malachi.LogUsers => {:registered, [@peer]}, Malachi.LogAcls => :none}
+               Map.merge(resumed, %{Malachi.LogUsers => {:registered, [@peer]}, Malachi.LogAcls => :none})
 
       log =
         capture_log(fn ->
           assert ServingGate.boot_verdicts(:meta, [node(), @peer], probe: probe([], true), registered?: registered?) ==
-                   %{Malachi.LogUsers => {:silent, [@peer]}, Malachi.LogAcls => {:silent, [@peer]}}
+                   Map.merge(resumed, %{Malachi.LogUsers => {:silent, [@peer]}, Malachi.LogAcls => {:silent, [@peer]}})
         end)
 
       assert log =~ "b@h"

@@ -44,6 +44,57 @@ defmodule Malachi.Cluster.ControlPlaneGrowthTest do
     end
   end
 
+  describe "former/1" do
+    property "one node of the list, the same whatever order each node writes it in" do
+      check all(configured <- StreamData.nonempty(node_list())) do
+        former = Growth.former(configured)
+        assert former in configured
+        assert Growth.former(Enum.shuffle(configured ++ configured)) == former
+      end
+    end
+  end
+
+  describe "agreement/2" do
+    defp answering(answers) do
+      fn peers, Malachi.Application, :configured_nodes, [], timeout when is_integer(timeout) ->
+        Enum.map(peers, &Map.fetch!(answers, &1))
+      end
+    end
+
+    test "every node with the same nodes, in any order and however often repeated, agrees" do
+      list = [node(), :b@h, :c@h]
+      answers = %{b@h: {:ok, Enum.reverse(list)}, c@h: {:ok, list ++ list}}
+      assert Growth.agreement(list, multicall: answering(answers)) == :ok
+      assert Growth.agreement([node()]) == :ok
+    end
+
+    test "a node with another list is named with it, before one that did not answer" do
+      answers = %{b@h: {:ok, [:b@h]}, c@h: {:error, {:erpc, :noconnection}}}
+      assert Growth.agreement([node(), :b@h, :c@h], multicall: answering(answers)) == {:differs, %{b@h: [:b@h]}}
+    end
+
+    test "silence, a release that cannot answer, and an answer that is not a list are all unknown" do
+      undef = {:error, {:exception, :undef, [{Malachi.Application, :configured_nodes, [], []}]}}
+      answers = %{b@h: undef, c@h: {:error, {:erpc, :timeout}}, d@h: {:ok, []}}
+
+      assert Growth.agreement([node(), :d@h, :c@h, :b@h], multicall: answering(answers)) ==
+               {:unknown, [:b@h, :c@h, :d@h]}
+    end
+  end
+
+  describe "warn_disagreement/2" do
+    test "says each node and its list once, and again when the list changes" do
+      name = :"disagree_#{System.unique_integer([:positive])}"
+      warn = fn disagreement -> capture_log(fn -> Growth.warn_disagreement(name, disagreement) end) end
+
+      assert warn.({:differs, %{b@h: [:b@h]}}) =~ ":b@h"
+      assert warn.({:differs, %{b@h: [:b@h]}}) == ""
+      assert warn.({:differs, %{b@h: [:b@h, :c@h]}}) =~ "[:b@h, :c@h]"
+      assert warn.({:unknown, [:c@h]}) =~ ":c@h"
+      assert warn.({:unknown, [:c@h]}) == ""
+    end
+  end
+
   describe "missing_members/3" do
     property "the configured nodes the group lacks: disjoint from it, without self, sorted, unique" do
       check all(configured <- node_list(), members <- node_list(), self <- nodes()) do

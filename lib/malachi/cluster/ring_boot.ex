@@ -59,11 +59,14 @@ defmodule Malachi.Cluster.RingBoot do
   A definite answer (a recorded ring, or an affirmation that none exists) returns immediately; only
   `{:error, _}` is retried, and the **last** error is what comes back on timeout.
 
+  Also how the broker waits for the unsharded metadata's leader at boot, so what is read is the caller's.
+
   Options: `:timeout_ms` (default `#{@default_timeout_ms}`), `:retry_interval_ms`
   (default `#{@default_retry_interval_ms}`), and the `:sleep` / `:elapsed_ms` seams tests use to keep
   the clock out of it.
   """
-  @spec read_until((-> read()), keyword()) :: read()
+  @spec read_until((-> {:ok, answer} | {:error, term()}), keyword()) :: {:ok, answer} | {:error, term()}
+        when answer: term()
   def read_until(read_topology, opts \\ []) do
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
     interval_ms = Keyword.get(opts, :retry_interval_ms, @default_retry_interval_ms)
