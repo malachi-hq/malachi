@@ -5,7 +5,7 @@ defmodule Malachi.TCPAcceptorPool do
   On start it opens one throwaway listen socket to validate the transport/TLS options, failing fast
   if they are wrong: closes it, then starts one acceptor per online scheduler, each opening its own
   listen socket on the shared port (`reuseport`). Plain TCP or TLS is chosen from `:enable_tls`; the
-  TLS options (cert/key files, protocol versions, ciphers, peer verification) are read from config.
+  TLS options are `Malachi.TLS.ServerOptions.listener/0` with the verification of client certificates added.
 
   Port 0 asks the operating system for a free port, which is what the test environment does so that two
   test runs on one host never fight for a fixed one. The throwaway socket is where the port is actually
@@ -20,6 +20,7 @@ defmodule Malachi.TCPAcceptorPool do
   use Supervisor
   require Logger
   alias Malachi.I18n
+  alias Malachi.TLS.ServerOptions
 
   @doc """
   Starts the acceptor pool listening on `port`, registered under the module name. `{port, name: name}`
@@ -133,41 +134,14 @@ defmodule Malachi.TCPAcceptorPool do
     with {:ok, {_address, port}} <- :ssl.sockname(socket), do: {:ok, port}
   end
 
+  # What the console's listener shares, and what is this protocol's alone: a client may be asked for a certificate.
   defp get_tls_options do
-    certfile = Application.get_env(:malachi, :tls_certfile, "priv/cert/server.crt")
-    keyfile = Application.get_env(:malachi, :tls_keyfile, "priv/cert/server.key")
-    cacertfile = Application.get_env(:malachi, :tls_cacertfile)
-    versions = Application.get_env(:malachi, :tls_versions, [:"tlsv1.3", :"tlsv1.2"])
-
-    tls_opts = [
-      certfile: certfile,
-      keyfile: keyfile,
-      versions: versions,
-      ciphers: :ssl.cipher_suites(:default, :"tlsv1.3") ++ :ssl.cipher_suites(:default, :"tlsv1.2"),
-      secure_renegotiate: true,
-      # TLS 1.2 only, as 1.3 has no renegotiation: a client that wants new keys opens a new connection
-      client_renegotiation: false,
-      reuse_sessions: true,
-      honor_cipher_order: true
-    ]
-
-    tls_opts =
-      if cacertfile do
-        tls_opts ++ [cacertfile: cacertfile]
-      else
-        tls_opts
-      end
-
-    # Configure verify mode
-    verify_mode =
-      case Application.get_env(:malachi, :tls_verify, "verify_none") do
-        "verify_peer" -> :verify_peer
-        :verify_peer -> :verify_peer
-        _ -> :verify_none
-      end
+    verify =
+      if Application.get_env(:malachi, :tls_verify, "verify_none") in ["verify_peer", :verify_peer],
+        do: :verify_peer,
+        else: :verify_none
 
     fail_if_no_peer_cert = Application.get_env(:malachi, :tls_fail_if_no_peer_cert, false)
-
-    tls_opts ++ [verify: verify_mode, fail_if_no_peer_cert: fail_if_no_peer_cert, depth: 2]
+    ServerOptions.listener() ++ [verify: verify, fail_if_no_peer_cert: fail_if_no_peer_cert, depth: 2]
   end
 end
