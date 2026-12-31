@@ -75,6 +75,9 @@ x-malachi-node: &malachi-node
   restart: on-failure
   security_opt:
     - no-new-privileges:true
+  # The node runs as a user of its own and binds ports above 1024, so it needs no Linux capability.
+  cap_drop:
+    - ALL
   # The same hardening the single-node stack has had, and the one it was missing: this is the stack
   # shaped like a real deployment, so it is the one where a writable root filesystem matters most.
   # The per-node volume mounted at /app/data is the single writable persistent path; /tmp is a

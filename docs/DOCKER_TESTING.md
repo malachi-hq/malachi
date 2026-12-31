@@ -168,6 +168,7 @@ docker run --rm hectorcardoso/malachi:latest bin/malachi eval ':erlang.system_in
 
 ```bash
 docker run -d --name test-malachi \
+  --cap-drop ALL \
   -p 4040:4040 -p 4041:4041 \
   -e MALACHI_ADMIN_PASS="your_admin_password" \
   -e MALACHI_PRODUCER_PASS="your_producer_password" \

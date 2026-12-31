@@ -23,6 +23,7 @@ control plane is replicated by quorum (Raft, via `ra`).
 
 ```bash
 docker run -d --name malachi \
+  --cap-drop ALL \
   -p 127.0.0.1:4040:4040 -p 127.0.0.1:4041:4041 \
   -e MALACHI_ADMIN_PASS="a-long-local-only-password" \
   -e MALACHI_REQUIRE_TLS=false \
@@ -60,6 +61,7 @@ optional:
 
 ```bash
 docker run -d --name malachi \
+  --cap-drop ALL \
   -p 4040:4040 -p 4041:4041 \
   -v /etc/malachi/certs:/certs:ro \
   -e MALACHI_TLS_CERTFILE=/certs/server.pem \
@@ -102,6 +104,7 @@ that is the operation an upgrade performs.
 
 ```bash
 docker run -d --name malachi \
+  --cap-drop ALL \
   -p 127.0.0.1:4040:4040 -p 127.0.0.1:4041:4041 \
   -v malachi-data:/app/data \
   -e MALACHI_LOG_DATA_DIR=/app/data/log \

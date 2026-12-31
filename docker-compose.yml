@@ -68,6 +68,9 @@ services:
       - MALACHI_SERVICE_NAME=malachi
     security_opt:
       - no-new-privileges:true
+    # The node runs as a user of its own and binds ports above 1024, so it needs no Linux capability.
+    cap_drop:
+      - ALL
     # The root filesystem stays read-only; the named volume below is the single writable persistent path,
     # which a durable broker requires. /tmp and the log dir are writable tmpfs and do not survive a restart.
     read_only: true

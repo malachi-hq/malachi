@@ -32,6 +32,7 @@ docker pull hectorcardoso/malachi:latest
 
 ```bash
 docker run \
+  --cap-drop ALL \
   --name malachi \
   -p 127.0.0.1:4040:4040 \
   -p 127.0.0.1:4041:4041 \
@@ -116,6 +117,7 @@ start rather than delete them; see *Recovering a single node* in the operations 
 
 ```bash
 docker run \
+  --cap-drop ALL \
   --name malachi \
   --hostname malachi \
   -p 127.0.0.1:4040:4040 \
@@ -138,6 +140,7 @@ Kubernetes manifest use these same paths.
 
 ```bash
 docker run \
+  --cap-drop ALL \
   --name malachi \
   -p 4040:4040 \
   -p 127.0.0.1:4041:4041 \

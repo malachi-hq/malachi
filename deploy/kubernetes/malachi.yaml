@@ -235,6 +235,13 @@ spec:
         # placement falls back to no-spread (surfaced as domain violations in the metrics).
         - name: zone-init
           image: bitnami/kubectl:1.30
+          # Neither container needs a Linux capability, nor a path of the image to write: what a pod writes is under
+          # the mounts below.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           command:
             - /bin/sh
             - -c
@@ -244,12 +251,23 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # kubectl keeps a cache under HOME, and a failure here is not fatal: without a HOME it can write, the
+            # zone could be left empty and nothing would say so.
+            - name: HOME
+              value: /tmp
           volumeMounts:
             - name: shared
               mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: malachi
           image: hectorcardoso/malachi:latest # <-- replace with your image
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           # Fold the injected zone into MALACHI_LOG_ATTRIBUTES, then exec the release.
           command:
             - /bin/sh
@@ -379,12 +397,19 @@ spec:
               mountPath: /app/data
             - name: shared
               mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
             - name: dist-tls
               mountPath: /etc/malachi/dist
               readOnly: true
       volumes:
         - name: shared
           emptyDir: {}
+        # In memory, so nothing a node writes to /tmp reaches the host's disk.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
         - name: dist-tls
           secret:
             secretName: malachi-dist-tls

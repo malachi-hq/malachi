@@ -179,6 +179,7 @@ health/readiness probes wired up.
 docker pull hectorcardoso/malachi:latest
 
 docker run \
+  --cap-drop ALL \
   --name malachi \
   -p 127.0.0.1:4040:4040 \
   -p 127.0.0.1:4041:4041 \
@@ -460,6 +461,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_ADMIN_PASS="your_admin_password" \
   -e MALACHI_DEFAULT_USERS="user1:pass1:produce,consume;user2:pass2:admin" \
   hectorcardoso/malachi:latest
@@ -485,6 +487,7 @@ Permissions: `admin`, `produce`, `consume`
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -p 4040:4040 \
   -v $(pwd)/priv/cert:/certs \
   -e MALACHI_ADMIN_PASS="your_secure_password" \
@@ -609,6 +612,7 @@ You **MUST** configure credentials when deploying to production:
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_DEFAULT_USERS="admin:your_strong_password:admin" \
   hectorcardoso/malachi:latest
 ```
@@ -703,6 +707,7 @@ For development environments only:
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_DASHBOARD_AUTH_ENABLED=false \
   hectorcardoso/malachi:latest
 ```
@@ -741,6 +746,7 @@ For web applications accessing metrics:
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_DASHBOARD_CORS_ENABLED=true \
   -e MALACHI_DASHBOARD_CORS_ORIGINS="https://app.example.com,https://admin.example.com" \
   hectorcardoso/malachi:latest
