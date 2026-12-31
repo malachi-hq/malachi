@@ -4,7 +4,10 @@ defmodule Malachi.Cluster.ServingGate do
 
   A node that starts every control-plane store it ever ran (a restart) passes at once, and so does a node
   alone: the boot goes on as it always did. A member that holds nothing yet (`:forming`) is no such start: its
-  group may never have elected a leader, so the node waits, as a joiner does, until a leader writes to it. A **joiner**, a node with peers that lacks a member of one of the
+  group may never have elected a leader, so the node waits, as a joiner does, until a leader writes to it. Only a
+  node that never served waits for that: one that did (its ring member was written to, or it holds segment
+  directories) starts as it always did, since what it serves does not depend on a store that never had a
+  leader, and holding it would stop an upgrade at its first node. A **joiner**, a node with peers that lacks a member of one of the
   stores every clustered node runs (users, lockouts, ACLs, storage policies, cluster flags, and when clustered
   the ring and either the unsharded metadata or the lease), does not serve until a member has added it
   (`Malachi.Cluster.ControlPlaneGrowth`). A node restarted between two admissions is one too, so it never forms
@@ -38,8 +41,10 @@ defmodule Malachi.Cluster.ServingGate do
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.I18n
+  alias Malachi.Storage.DataDirGuard
 
   @system :default
+  @log_ring Malachi.LogRing
   @poll_ms 1_000
   @nudge_ms 10_000
 
@@ -75,14 +80,39 @@ defmodule Malachi.Cluster.ServingGate do
 
   @doc """
   Whether this node must wait at the gate: it has peers and lacks a voter of a store every clustered node runs.
-  A voter whose log is still empty (`:forming`) does not count: no leader ever wrote to it.
+  A voter whose log is still empty (`:forming`) does not count, since no leader ever wrote to it, unless this node
+  has served before (see the moduledoc).
   A member that runs and has not reported its role yet (`ra`'s `unknown`, right after a restart) counts as one,
   so a restart passes at once.
   """
   @spec joiner?(atom() | nil, [node()], keyword()) :: boolean()
   def joiner?(cluster, nodes, opts \\ []) do
+    peers(nodes) != [] and pending(cluster, gate_role(opts), &passes?/1) != []
+  end
+
+  # This node's role in a store as the gate counts it: a store started before the gate that no leader ever wrote to
+  # does not hold a node that has served. Asked again on every read, since a ring member just resumed reports its
+  # role only once it has read its log.
+  defp gate_role(opts) do
     role = Keyword.get(opts, :role, &local_role/1)
-    peers(nodes) != [] and pending(cluster, role, &passes?/1) != []
+    served? = Keyword.get(opts, :served?, &served?/0)
+    early = ControlPlaneGrowth.names(nil)
+
+    fn name ->
+      case role.(name) do
+        :forming -> if name in early and served?.(), do: :voter, else: :forming
+        role -> role
+      end
+    end
+  end
+
+  # The ring is formed only by a node past this gate, so a member of it that holds something says the cluster was
+  # formed. It is started after the gate, so it is resumed to be read.
+  defp served? do
+    ring = {@log_ring, node()}
+
+    DataDirGuard.holds_segments?(Malachi.Application.log_data_dir()) == true or
+      (registered?(@log_ring) and RaCluster.resume(ring) == :ok and local_role(@log_ring) == :voter)
   end
 
   @doc """
@@ -91,8 +121,8 @@ defmodule Malachi.Cluster.ServingGate do
   Options: `:role` (`(name -> role)`, this node's role in a store, `local_role/1`), `:probe` (as on `Malachi.Cluster.ControlPlaneGrowth.probe/4`), `:start` (`(machine, name,
   nodes, verdict) -> term`, how a store is formed or joined, `Malachi.Cluster.RaCluster.start/4`), `:nudge`
   (`([node] -> any)`), `:on_target` (`(-> any)`, called once while waiting, when this node registers every store
-  formed later in the boot that its control plane runs; nothing by default), `:poll_ms` (default 1000) and
-  `:nudge_ms` (default 10000).
+  formed later in the boot that its control plane runs; nothing by default), `:served?` (`(-> boolean)`, whether this
+  node has served before), `:poll_ms` (default 1000) and `:nudge_ms` (default 10000).
   """
   @spec await(atom() | nil, [node()], keyword()) :: :ok
   def await(cluster, nodes, opts \\ []) do
@@ -105,7 +135,7 @@ defmodule Malachi.Cluster.ServingGate do
   end
 
   defp wait(cluster, nodes, opts, state) do
-    role = Keyword.get(opts, :role, &local_role/1)
+    role = gate_role(opts)
     state = target(state, cluster, role, opts)
 
     pending = pending(cluster, role, &(&1 == :voter))
@@ -181,7 +211,7 @@ defmodule Malachi.Cluster.ServingGate do
   defp settled?({_name, _machine, true}, :none, _nodes, _opts), do: true
 
   defp settled?({name, machine, _late?}, verdict, nodes, opts) do
-    role = Keyword.get(opts, :role, &local_role/1)
+    role = gate_role(opts)
 
     if match?({:silent, _}, verdict) do
       false

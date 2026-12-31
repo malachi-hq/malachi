@@ -89,10 +89,34 @@ defmodule Malachi.BrokerServerRaTest do
       log =
         capture_log(fn ->
           assert {:error, {:metadata_unavailable, reason}} = BrokerServer.start_link("unused", ctx.opts)
-          assert reason != nil
+          send(self(), {:reason, reason})
         end)
 
-      assert log =~ "the metadata store #{inspect(ctx.cluster)} did not answer within 100ms"
+      assert_received {:reason, reason}
+      assert reason != nil
+      assert log =~ "the metadata store #{inspect(ctx.cluster)} did not answer within 100ms (#{inspect(reason)})"
+    end
+
+    # The member goes away halfway through, so the wait for a member starts late: it gets what is left, no more.
+    test "one deadline covers the wait for a leader and the wait for a member", ctx do
+      Application.put_env(:malachi, :log_ring_boot_timeout_ms, 4_000)
+      Process.flag(:trap_exit, true)
+      opts = Keyword.put(ctx.opts, :metadata_nodes, [node(), :zz@nowhere])
+      started = System.monotonic_time(:millisecond)
+
+      capture_log(fn ->
+        broker =
+          Task.async(fn ->
+            Process.flag(:trap_exit, true)
+            BrokerServer.start_link("unused", opts)
+          end)
+
+        Process.sleep(2_000)
+        :ok = :ra.force_delete_server(:default, ctx.server_id)
+        assert {:error, {:metadata_unavailable, {:awaiting, _member}}} = Task.await(broker, 20_000)
+      end)
+
+      assert System.monotonic_time(:millisecond) - started < 5_500
     end
 
     test "says that it awaited a member, when none could be started here", ctx do

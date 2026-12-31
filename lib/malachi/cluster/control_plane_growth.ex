@@ -288,21 +288,28 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
   end
 
   @doc """
-  Says why the former does not form `name`, from what `agreement/2` answered: once per node and per list it is
-  configured with, until this node restarts.
+  Says why the former does not form `name` over `configured`, its own list, from what `agreement/2` answered: once
+  per node and per list it is configured with, until this node restarts. Both lists are named, since either may be
+  the wrong one.
   """
-  @spec warn_disagreement(atom(), {:differs, %{node() => [node()]}} | {:unknown, [node()]}) :: :ok
-  def warn_disagreement(name, {:differs, lists}) do
+  @spec warn_disagreement(atom(), [node()], {:differs, %{node() => [node()]}} | {:unknown, [node()]}) :: :ok
+  def warn_disagreement(name, configured, {:differs, lists}) do
     for {peer, nodes} <- lists, remember(name, peer, {:differs, nodes}) do
       Logger.warning(
-        I18n.t(:control_plane_lists_differ, store: inspect(name), node: inspect(peer), nodes: inspect(nodes))
+        I18n.t(:control_plane_lists_differ,
+          store: inspect(name),
+          node: inspect(peer),
+          nodes: inspect(nodes),
+          self: inspect(node()),
+          configured: inspect(configured)
+        )
       )
     end
 
     :ok
   end
 
-  def warn_disagreement(name, {:unknown, peers}) do
+  def warn_disagreement(name, _configured, {:unknown, peers}) do
     for peer <- peers, remember(name, peer, :list_unknown) do
       Logger.warning(I18n.t(:control_plane_list_unknown, store: inspect(name), node: inspect(peer)))
     end

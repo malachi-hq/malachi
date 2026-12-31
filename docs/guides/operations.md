@@ -1076,7 +1076,7 @@ same data, and refuses to start (exit status 78, one `REFUSING TO START` line) i
   would mix over the same `ra` directory and the sweep could delete the first one's segments, even on a
   member that holds none of them. Adoption does not apply. Set `MALACHI_LOG_CLUSTER` back, or form the
   new cluster with another `MALACHI_LOG_DATA_DIR` and another `MALACHI_RA_DATA_DIR`. A directory written
-  before the marker existed gets one on its next start that passes, so a rename made at the same time
+  before the marker existed gets one on stops for good, until the node's next start. When a store stays without a leader and it cannot act, it says why, once: that passes, so a rename made at the same time
   as that upgrade is not caught by this check (the other checks still apply).
 - **Segments nobody knows.** The log directory already holds segment directories, and the control plane
   that would describe them is about to be formed instead of resumed: the ring store was never started
@@ -1150,9 +1150,13 @@ answered, none already runs the store, and all of them were given the same list,
 
 - **a node that does not answer holds the formation.** Nobody else takes over from the first node either: a
   node that cannot see it cannot tell whether it already formed something. Start the missing node;
-- **a different list on one node holds it too**, and the first node logs which node lists what. Correct
-  `MALACHI_LOG_NODES` there and restart that node. The same line names a node that could not be asked, such
-  as one on a release that does not answer this question: a new cluster is formed on one release;
+- **a list that differs from the first node's holds it too**, and the first node logs both lists, its own and
+  the other node's. Compare them: the wrong one may be either. Correct `MALACHI_LOG_NODES` where it is wrong and
+  restart that node. Another line names a node that could not be asked, such as one on a release that does not
+  answer this question: a new cluster is formed on one release;
+- **a node that lists only itself, or has no `MALACHI_LOG_NODES`, is not detected.** It asks nobody: it forms
+  every store alone and serves as a cluster of one. The others then log that they wait to be admitted by it, and
+  nothing about lists. When a new node waits for an admission that does not come, check that node's list;
 - **if the first node goes down when only some stores are formed**, the others wait for it, and a node that was
   already past the first stores stops after `MALACHI_LOG_RING_BOOT_TIMEOUT_MS` (60 seconds by default) and
   has to be started again, which a supervisor does until the first node is back.
@@ -1162,28 +1166,44 @@ leader. While the stores form, the first node looks at each of them every five s
 group: it creates the members that lack and asks for the election (`the first formation of the control-plane
 store ... had stopped halfway, with nothing written to it: it was completed`). It does that only with proof that
 the store never held anything: every configured node answered, the log of every member was read whole and holds
-no command, and no node holds segment directories. It never deletes a member. Once every store has a leader this
-stops for good, until the node's next start. When it cannot act it says why, once:
+no command, and no node holds segment directories. A store that owns no segments (users, lockouts, ACLs, storage
+policies, cluster flags) and has a member on every node lacks only the election, so it gets one even when there
+are segments. It never deletes a member. Once every store has a leader this stops for good, until the node's next start. When it cannot act it says why, once:
 
 | log line | what it means | what to do |
 |---|---|---|
-| `... has no quorum and holds data on ...` | a member holds commands, and the members that would give it a quorum are gone | Bring back the nodes named with their `MALACHI_RA_DATA_DIR`. If those directories are lost for good, what the member holds cannot be served again by this cluster: form a new one under another `MALACHI_LOG_CLUSTER`, `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR`, and keep the old directories |
-| `... never elected a leader ..., but some node holds segment directories` | the store is empty, yet the cluster worked before: something else was lost | Look for the `ra` directory or the node name that changed. If the segments are not wanted, empty `MALACHI_LOG_DATA_DIR` on the nodes that hold them and restart |
+| `... has no quorum and holds data on ...` | a member holds commands, and its group lacks the members that would give it a quorum | Bring back the nodes the line says it needs, with their `MALACHI_RA_DATA_DIR`. If they are not in `MALACHI_LOG_NODES`, the list changed: put them back in it on every node. If those directories are lost for good, what the member holds cannot be served again by this cluster: form a new one under another `MALACHI_LOG_CLUSTER`, `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR`, and keep the old directories |
+| `... never elected a leader ..., but ... hold segment directories` | the store is empty and the cluster holds records; the line names the nodes that hold them | **Do not delete the segments.** See below the table |
+| `... because these nodes do not answer` | the nodes named are down, unreachable, or on a release without this check | Start them, or finish the upgrade |
+| `... do not vote yet` | the only members left were still being added to a group that is not among the configured nodes | Bring back the nodes that ran the store, with their `MALACHI_RA_DATA_DIR` |
 | `... could not be read` | a member or a data directory did not answer or failed to be read | The reason names the node. `:enoent` on a member that is registered means its directory is gone: on a cluster that never served, stop that node, empty its `MALACHI_RA_DATA_DIR` and start it again |
 | `... its members count other nodes than the configured ones` | the store was formed over another list | Give every node the list the store was formed with |
 
-A node whose member of a store never heard from a leader does not serve yet (`this node's member of the
-control-plane store ... never received anything from a leader`), and the broker waits for the metadata's leader
-for up to `MALACHI_LOG_RING_BOOT_TIMEOUT_MS`, then stops naming the store and the reason. On Kubernetes, a
+When the line about segment directories appears, what it means depends on the store it names:
+
+- **users, lockouts, ACLs, storage policies or cluster flags** (`Malachi.LogUsers`, `Malachi.LogLockouts`,
+  `Malachi.LogAcls`, `Malachi.LogPolicies`, `Malachi.LogClusterFlags`): that store never worked, and the records
+  do not depend on it: the segments are live data. A node that has a member of the store goes on serving without
+  it; one that has none (the line names them after `none on`) waits to be added, and nothing adds it by itself.
+  Keep every directory as it is and open an issue with the line;
+- **the ring (`Malachi.LogRing`), the metadata (the name in `MALACHI_LOG_CLUSTER`) or the lease
+  (`Malachi.LogLease`)**: the control plane that knew these segments is not the one starting. Look for the `ra`
+  directory or the node name that changed, and bring it back. If it is lost for good, form a new cluster under
+  another `MALACHI_LOG_CLUSTER`, `MALACHI_LOG_DATA_DIR` and `MALACHI_RA_DATA_DIR`, and keep the old directories.
+
+On its first start, a node whose member of a store never heard from a leader does not serve yet (`this node's member
+of the control-plane store ... never received anything from a leader`). A node that has served before is not held
+for the users, the lockouts, the ACLs, the storage policies or the cluster flags. The broker waits for the
+metadata's leader for up to `MALACHI_LOG_RING_BOOT_TIMEOUT_MS`, then stops naming the store and the reason. On Kubernetes, a
 liveness probe that gives up sooner restarts the pod before that line is logged; read the previous container's
 log (`kubectl logs --previous`), where the waiting lines are.
 
 Two limits:
 
 - if every node that held a store's data lost its disk, and the only member left never received any of it, the
-  group is completed empty: no node that was asked holds anything to protect. Segments on any node prevent it.
-  `MALACHI_ADOPT_ORPHANED_LOG_DIR=true` does not lift that: with a store that never elected a leader, empty the
-  directory rather than adopt it;
+  group is completed empty: no node that was asked holds anything to protect. Segments on any node prevent it,
+  except for a store that owns none and has a member on every node. `MALACHI_ADOPT_ORPHANED_LOG_DIR=true` does not lift
+  that: it adopts the directory for the boot's own checks, not for this one;
 - the vnodes of a sharded control plane are not covered. One whose formation, at first boot or in a split, was
   cut short can stay without a leader, and the lease holder logs that it is registered and not formed.
 

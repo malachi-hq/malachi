@@ -85,9 +85,12 @@ defmodule Malachi.Cluster.ControlPlaneGrowthTest do
   describe "warn_disagreement/2" do
     test "says each node and its list once, and again when the list changes" do
       name = :"disagree_#{System.unique_integer([:positive])}"
-      warn = fn disagreement -> capture_log(fn -> Growth.warn_disagreement(name, disagreement) end) end
+      warn = fn disagreement -> capture_log(fn -> Growth.warn_disagreement(name, [:a@h, :b@h], disagreement) end) end
 
-      assert warn.({:differs, %{b@h: [:b@h]}}) =~ ":b@h"
+      # Both lists, since the wrong one may be this node's.
+      assert warn.({:differs, %{b@h: [:b@h]}}) =~
+               "node :b@h is configured with the nodes [:b@h], and this one (#{inspect(node())}) with [:a@h, :b@h]"
+
       assert warn.({:differs, %{b@h: [:b@h]}}) == ""
       assert warn.({:differs, %{b@h: [:b@h, :c@h]}}) =~ "[:b@h, :c@h]"
       assert warn.({:unknown, [:c@h]}) =~ ":c@h"

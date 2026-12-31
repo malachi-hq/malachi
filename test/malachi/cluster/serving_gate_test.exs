@@ -74,9 +74,40 @@ defmodule Malachi.Cluster.ServingGateTest do
     test "holds the node, unlike one that is still starting" do
       for name <- @unsharded do
         {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
-        assert ServingGate.joiner?(:meta, [node(), @peer], role: role)
-        refute ServingGate.joiner?(:meta, [node()], role: role)
+        assert ServingGate.joiner?(:meta, [node(), @peer], role: role, served?: fn -> false end)
+        refute ServingGate.joiner?(:meta, [node()], role: role, served?: fn -> false end)
       end
+    end
+
+    test "does not hold a node that has served, which starts as it did before, except for the ring and the metadata" do
+      for name <- @early do
+        {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
+        opts = [role: role, served?: fn -> true end, probe: fn _, _ -> flunk("probed") end]
+        refute ServingGate.joiner?(:meta, [node(), @peer], opts)
+        assert ServingGate.await(:meta, [node(), @peer], opts) == :ok
+      end
+
+      for name <- [Malachi.LogRing, :meta] do
+        {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
+        assert ServingGate.joiner?(:meta, [node(), @peer], role: role, served?: fn -> true end)
+      end
+    end
+
+    test "is passed once this node is found to have served, even after it began to wait" do
+      {_agent, role} = roles(Map.put(voters(@unsharded), Malachi.LogAcls, :forming))
+      {:ok, asked} = Agent.start_link(fn -> 0 end)
+      served? = fn -> Agent.get_and_update(asked, &{&1 > 4, &1 + 1}) end
+
+      capture_log(fn ->
+        assert ServingGate.await(:meta, [node(), @peer],
+                 role: role,
+                 served?: served?,
+                 probe: probe(@unsharded),
+                 start: fn _machine, name, _nodes, _verdict -> {:ok, {name, node()}} end,
+                 nudge: fn _members -> :ok end,
+                 poll_ms: 1
+               ) == :ok
+      end)
     end
 
     test "is waited for until it holds something, said once, and is no replica target meanwhile" do
@@ -105,6 +136,7 @@ defmodule Malachi.Cluster.ServingGateTest do
                    start: start,
                    nudge: fn _members -> :ok end,
                    on_target: on_target,
+                   served?: fn -> false end,
                    poll_ms: 1
                  ) == :ok
         end)

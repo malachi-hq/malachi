@@ -18,6 +18,7 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
   alias Malachi.Cluster.RingMachine
   alias Malachi.Cluster.RingServer
   alias Malachi.Cluster.RingTopology
+  alias Malachi.Cluster.ServingGate
   alias Malachi.Cluster.VnodeMember
   alias Malachi.Test.RaPeers
   alias Malachi.Test.TmpDir
@@ -94,7 +95,8 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
           {:new, false, other},
           {:elected, true, other},
           {:elected, false, other},
-          {:new, true, former}
+          {:new, true, former},
+          {:elected, false, former}
         ] do
       name = :"#{ctx.name}_#{kind}_#{running?}_#{keep == former}"
 
@@ -192,8 +194,82 @@ defmodule Malachi.Cluster.GroupRecoveryMultinodeTest do
     create(other, ctx.name, ctx.nodes)
     File.mkdir_p!(Path.join(data_dir(ctx.dir, third), "events-r0-s0"))
 
-    assert run(former, ctx.name, ctx.nodes) == {:refuse, :segments, [other], [former, third]}
+    assert run(former, ctx.name, ctx.nodes) == {:refuse, {:segments, [third]}, [other], [former, third]}
     assert uids(ctx.nodes, ctx.name)[former] == :undefined
+  end
+
+  # What a release that went on without such a store leaves: the cluster has served, so there are segments.
+  test "members that all exist over segments are led when the store owns none, and refused when it does", ctx do
+    [former, _second, third] = ctx.nodes
+    File.mkdir_p!(Path.join(data_dir(ctx.dir, third), "events-r0-s0"))
+
+    for name <- [Malachi.LogClusterFlags, Malachi.LogRing], node <- ctx.nodes, do: create(node, name, ctx.nodes)
+    registered = uids(ctx.nodes, Malachi.LogClusterFlags)
+
+    assert run(former, Malachi.LogClusterFlags, ctx.nodes) == {:completed, []}
+    assert RaPeers.eventually(fn -> led?(Malachi.LogClusterFlags, ctx.nodes) end)
+    assert uids(ctx.nodes, Malachi.LogClusterFlags) == registered
+
+    assert run(former, Malachi.LogRing, ctx.nodes) == {:refuse, {:segments, [third]}, ctx.nodes, []}
+    refute led?(Malachi.LogRing, ctx.nodes)
+  end
+
+  test "the gate does not hold a node that has served for a store that was never led", ctx do
+    [node, other | _] = ctx.nodes
+    early = ControlPlaneGrowth.names(nil)
+    held? = fn -> :erpc.call(node, ServingGate, :joiner?, [nil, ctx.nodes]) end
+
+    for name <- early, member <- ctx.nodes, do: create(member, name, ctx.nodes)
+    assert RaPeers.eventually(fn -> :erpc.call(node, ServingGate, :local_role, [hd(early)]) == :forming end)
+    assert held?.()
+
+    # A ring member nobody ever wrote to says nothing.
+    for member <- ctx.nodes, do: create(member, Malachi.LogRing, ctx.nodes)
+    assert held?.()
+
+    # One that was led does, stopped as it is at that point of the boot.
+    :ok = :ra.trigger_election({Malachi.LogRing, other})
+    assert RaPeers.eventually(fn -> :erpc.call(node, ServingGate, :local_role, [Malachi.LogRing]) == :voter end)
+    :ok = :ra.stop_server(:default, {Malachi.LogRing, node})
+    assert RaPeers.eventually(fn -> not held?.() end)
+
+    # So does a segment directory, without any ring.
+    without_ring = Enum.at(ctx.nodes, 2)
+    :ok = :ra.force_delete_server(:default, {Malachi.LogRing, without_ring})
+    assert :erpc.call(without_ring, ServingGate, :joiner?, [nil, ctx.nodes])
+    File.mkdir_p!(Path.join(data_dir(ctx.dir, without_ring), "events-r0-s0"))
+    refute :erpc.call(without_ring, ServingGate, :joiner?, [nil, ctx.nodes])
+  end
+
+  test "a member that cannot be created stops the completion, saying which", ctx do
+    [former, other | _] = ctx.nodes
+    create(other, ctx.name, ctx.nodes)
+    args = [__MODULE__, ctx.name, ctx.nodes]
+
+    assert {:error, {:not_created, ^former, {:error, {:machine_not_allowed, __MODULE__}}}} =
+             :erpc.call(former, GroupRecovery, :run_alone, args, 60_000)
+
+    refute led?(ctx.name, ctx.nodes)
+  end
+
+  # Two members of four are no quorum, and only one of them holds an election: the vote is called on that one.
+  test "the election is called on the member whose log goes furthest", ctx do
+    fourth = RaPeers.start(nil)
+
+    on_exit(fn ->
+      RaPeers.stop(fourth)
+      File.rm_rf!(fourth.data_dir)
+    end)
+
+    [former, behind, ahead, _last] = nodes = Enum.sort([fourth.node | ctx.nodes])
+    for node <- nodes, do: configure(node, nodes, ctx.dir)
+
+    lone_member(ctx.name, nodes, ahead, false)
+    create(behind, ctx.name, nodes)
+
+    assert {:completed, [_, _]} = run(former, ctx.name, nodes)
+    assert RaPeers.eventually(fn -> led?(ctx.name, nodes) end)
+    assert {:ok, _members, {_name, ^ahead}} = :ra.members({ctx.name, former})
   end
 
   test "a group with a leader is left alone, whichever node it is on", ctx do

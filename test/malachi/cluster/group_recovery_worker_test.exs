@@ -104,7 +104,9 @@ defmodule Malachi.Cluster.GroupRecoveryWorkerTest do
     test "a state that lasts, once, from the second pass that sees it" do
       for {answer, text} <- [
             {{:refuse, :held, [:b@h], [:c@h]}, "holds data on [:b@h]"},
-            {{:refuse, :segments, [:b@h], [:c@h]}, "some node holds segment directories"},
+            {{:refuse, {:segments, [:c@h]}, [:b@h], [:c@h]}, "[:c@h] hold segment directories"},
+            {{:wait, {:silent, [:c@h]}}, "do not answer: [:c@h]"},
+            {{:wait, {:not_voter, [:b@h]}}, "the members on [:b@h] do not vote yet"},
             {{:wait, {:unread, %{b@h: {:member, :enoent}}}}, ":enoent"},
             {{:wait, {:group_differs, %{b@h: [:b@h]}}}, "count other nodes"},
             {{:error, {:not_created, :c@h, :nodedown}}, "could not be completed"}
@@ -115,7 +117,7 @@ defmodule Malachi.Cluster.GroupRecoveryWorkerTest do
     end
 
     test "nothing about a state that passes by itself, nor one seen only now and then" do
-      for answer <- [:busy, {:wait, :leader}, {:wait, :electing}, {:wait, {:silent, [:b@h]}}, {:wait, :unregistered}] do
+      for answer <- [:busy, {:wait, :leader}, {:wait, :electing}, {:wait, :unregistered}] do
         refute said(3, fn _pass -> answer end) =~ "Malachi.LogUsers"
       end
 

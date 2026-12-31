@@ -7,7 +7,8 @@ defmodule Malachi.Cluster.GroupRecoveryWorker do
   It starts before the serving gate (`Malachi.Cluster.ServingGate`), since a node held there is one of the nodes
   that need it, and **stops for good** once every store this control plane runs has a leader and something
   committed: from then on each group finds its leader by itself. A cluster that is already formed therefore runs it
-  for one pass, which reads only this node.
+  for one pass, which reads only this node for the stores the control plane runs, and asks every node once about
+  the one it does not run (the unsharded metadata or the lease).
 
   A state that recovery leaves alone and that nothing else will change is logged once, and only when two passes in
   a row see it, so a restart whose nodes are still electing a leader says nothing.
@@ -107,8 +108,16 @@ defmodule Malachi.Cluster.GroupRecoveryWorker do
   defp warning(name, {:refuse, :held, holders, missing}),
     do: {:control_plane_group_held, store: inspect(name), nodes: inspect(holders), missing: inspect(missing)}
 
-  defp warning(name, {:refuse, :segments, holders, missing}),
-    do: {:control_plane_group_segments, store: inspect(name), nodes: inspect(holders), missing: inspect(missing)}
+  defp warning(name, {:refuse, {:segments, nodes}, holders, missing}) do
+    {:control_plane_group_segments,
+     store: inspect(name), nodes: inspect(holders), missing: inspect(missing), segments: inspect(nodes)}
+  end
+
+  defp warning(name, {:wait, {:silent, nodes}}),
+    do: {:control_plane_group_silent, store: inspect(name), nodes: inspect(nodes)}
+
+  defp warning(name, {:wait, {:not_voter, nodes}}),
+    do: {:control_plane_group_not_voter, store: inspect(name), nodes: inspect(nodes)}
 
   defp warning(name, {:wait, {:unread, unread}}),
     do: {:control_plane_group_unread, store: inspect(name), reason: inspect(unread)}

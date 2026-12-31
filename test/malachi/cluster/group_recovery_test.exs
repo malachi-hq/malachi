@@ -152,34 +152,82 @@ defmodule Malachi.Cluster.GroupRecoveryTest do
     test "refuses to complete a group while any node holds segments, registered or not" do
       for holder <- @nodes do
         answers = Map.new(@nodes, &{&1, facts(if(&1 == :b@h, do: member()), &1 == holder)})
-        assert GroupRecovery.decide(@nodes, answers, false) == {:refuse, :segments, [:b@h], [:a@h, :c@h]}
+        assert GroupRecovery.decide(@nodes, answers, false) == {:refuse, {:segments, [holder]}, [:b@h], [:a@h, :c@h]}
       end
     end
 
-    property "completes only a group every member of which was proven empty, with no node silent and no segments" do
-      content = StreamData.member_of([:empty, :held, {:unknown, :timeout}])
-      group = StreamData.member_of([@nodes, [:a@h], [:a@h, :b@h]])
-      membership = StreamData.member_of([:voter, :promotable, :unknown])
-      position = StreamData.member_of([{0, 0}, {1, 1}, {3, 7}])
+    test "one member that is not as the others is enough to leave two alone" do
+      for {bad, answer} <- [
+            {%{membership: :promotable}, {:wait, {:not_voter, [:b@h]}}},
+            {%{group: [:a@h, :b@h]}, {:wait, {:group_differs, %{b@h: [:a@h, :b@h]}}}},
+            {%{content: {:unknown, :timeout}}, {:wait, {:unread, %{b@h: {:member, :timeout}}}}}
+          ] do
+        answers = %{a@h: facts(member()), b@h: facts(member(bad)), c@h: none()}
+        assert GroupRecovery.decide(@nodes, answers, false) == answer
+      end
+    end
 
-      answer =
-        StreamData.one_of([
-          StreamData.constant(:silent),
-          StreamData.constant(none()),
-          StreamData.fixed_map(%{
-            segments?: StreamData.member_of([false, true, :unknown]),
-            member: StreamData.fixed_map(%{content: content, group: group, membership: membership, position: position})
-          })
+    test "a store that owns no segment is completed over segments once every node has its member, and only then" do
+      whole = Map.new(@nodes, &{&1, facts(member(), &1 == :c@h)})
+      assert GroupRecovery.decide(@nodes, whole, false, false) == :complete
+      assert GroupRecovery.decide(@nodes, whole, false, true) == {:refuse, {:segments, [:c@h]}, @nodes, []}
+      assert GroupRecovery.decide(@nodes, whole, false) == {:refuse, {:segments, [:c@h]}, @nodes, []}
+
+      for holders <- [[:a@h], [:a@h, :b@h]] do
+        answers = Map.new(@nodes, &{&1, facts(if(&1 in holders, do: member()), &1 == :c@h)})
+
+        assert GroupRecovery.decide(@nodes, answers, false, false) ==
+                 {:refuse, {:segments, [:c@h]}, holders, @nodes -- holders}
+      end
+    end
+
+    test "names the members a group with data needs back, not the nodes a changed list brought" do
+      held = facts(member(%{content: :held, position: {2, 9}}))
+      answers = %{a@h: held, d@h: none(), e@h: none()}
+
+      assert GroupRecovery.decide([:a@h, :d@h, :e@h], answers, false) == {:refuse, :held, [:a@h], [:b@h, :c@h]}
+    end
+
+    # The nodes of @nodes whose bit `n` sets.
+    defp subset(n), do: for({node, bit} <- Enum.with_index(@nodes), Bitwise.band(n, Bitwise.bsl(1, bit)) != 0, do: node)
+
+    # A group that is completed: some members, all of them proven empty, and none able to call an election when
+    # they are a quorum.
+    defp completable do
+      gen all(
+            holders <- StreamData.member_of(for(n <- 1..7, do: subset(n))),
+            position <- StreamData.member_of([{0, 0}, {1, 1}, {3, 7}])
+          ) do
+        position = if length(holders) > 1, do: {0, 0}, else: position
+        Map.new(@nodes, &{&1, if(&1 in holders, do: facts(member(%{position: position})), else: none())})
+      end
+    end
+
+    # The same answers with one thing wrong on one node.
+    defp spoil(answers, node, :silent), do: Map.put(answers, node, :silent)
+    defp spoil(answers, node, {:segments, seen}), do: put_in(answers, [node, :segments?], seen)
+
+    defp spoil(answers, node, wrong),
+      do: put_in(answers, [node, :member], Map.merge(answers[node].member || member(), wrong))
+
+    property "completes a group proven empty, and never one with a single thing wrong on a single node" do
+      wrong =
+        StreamData.member_of([
+          :silent,
+          {:segments, true},
+          {:segments, :unknown},
+          %{content: :held},
+          %{content: {:unknown, :timeout}},
+          %{group: [:a@h]},
+          %{group: [:a@h, :b@h]},
+          %{membership: :promotable},
+          %{membership: :unknown}
         ])
 
-      check all(answers <- StreamData.fixed_map(Map.new(@nodes, &{&1, answer})), leader? <- StreamData.boolean()) do
-        if GroupRecovery.decide(@nodes, answers, leader?) == :complete do
-          refute leader?
-          members = for {_node, %{member: %{} = member}} <- answers, do: member
-          assert members != []
-          assert Enum.all?(members, &(&1.content == :empty and &1.group == @nodes and &1.membership == :voter))
-          assert Enum.all?(answers, fn {_node, answer} -> answer != :silent and answer.segments? == false end)
-        end
+      check all(answers <- completable(), node <- StreamData.member_of(@nodes), wrong <- wrong) do
+        assert GroupRecovery.decide(@nodes, answers, false) == :complete
+        assert GroupRecovery.decide(@nodes, answers, true) == {:wait, :leader}
+        assert GroupRecovery.decide(@nodes, spoil(answers, node, wrong), false) != :complete
       end
     end
   end
@@ -214,6 +262,25 @@ defmodule Malachi.Cluster.GroupRecoveryTest do
 
       assert here == node()
       assert index > 0
+    end
+
+    test "settled needs both a known leader and something committed", ctx do
+      {:ok, id} = RaCluster.start(RingMachine, ctx.name, [node()])
+      on_exit(fn -> RaCluster.delete(ctx.name) end)
+      PollingHelper.wait_until!(fn -> GroupRecovery.settled?(ctx.name) end)
+
+      # Something committed, by a leader no longer known.
+      :ra_leaderboard.clear(ctx.name)
+      assert :ra.key_metrics(id).commit_index > 0
+      refute GroupRecovery.settled?(ctx.name)
+
+      # A leader said to be known, of a group that committed nothing.
+      new = :"#{ctx.name}_new"
+      new_id = {new, node()}
+      :ok = :ra.start_server(:default, new, new_id, {:module, RingMachine, %{}}, [new_id])
+      on_exit(fn -> :ra.force_delete_server(:default, new_id) end)
+      :ra_leaderboard.record(new, new_id, [new_id])
+      refute GroupRecovery.settled?(new)
     end
 
     test "a member whose directory is gone is registered and unreadable", ctx do
@@ -277,7 +344,7 @@ defmodule Malachi.Cluster.GroupRecoveryTest do
     test "segments in this node's data directory refuse it", ctx do
       create(ctx.name, [node()])
       File.mkdir_p!(Path.join(ctx.dir, "events-r0-s0"))
-      assert GroupRecovery.run(RingMachine, ctx.name, [node()]) == {:refuse, :segments, [node()], []}
+      assert GroupRecovery.run(RingMachine, ctx.name, [node()]) == {:refuse, {:segments, [node()]}, [node()], []}
       refute GroupRecovery.settled?(ctx.name)
     end
   end

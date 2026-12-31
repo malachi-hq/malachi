@@ -178,15 +178,15 @@ defmodule Malachi.Cluster.RaCluster do
 
     case formed do
       :busy -> {:awaiting, {cluster_name, node()}}
-      {disagreement, _nodes} when disagreement in [:differs, :unknown] -> disagreed(cluster_name, formed)
+      {disagreement, _nodes} when disagreement in [:differs, :unknown] -> disagreed(cluster_name, nodes, formed)
       {:await, _member} -> join_or_await(machine, cluster_name, formed, opts)
       :silent -> {:awaiting, :silent}
       answer -> answer
     end
   end
 
-  defp disagreed(cluster_name, disagreement) do
-    :ok = ControlPlaneGrowth.warn_disagreement(cluster_name, disagreement)
+  defp disagreed(cluster_name, nodes, disagreement) do
+    :ok = ControlPlaneGrowth.warn_disagreement(cluster_name, nodes, disagreement)
     {:awaiting, :silent}
   end
 

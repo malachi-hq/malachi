@@ -23,7 +23,11 @@ defmodule Malachi.Cluster.GroupRecovery do
     * every configured node answered, and every member that exists is a voter that counts exactly those nodes;
     * the log of every member was read whole and holds nothing but the entries leaders write for themselves
       (`noop`), with no snapshot and no checkpoint, so no command was ever accepted by any of them;
-    * no node holds a segment directory, which would say the cluster had worked before.
+    * no node holds a segment directory, which would say the cluster had worked before. One case is completed
+      even so: a store that owns no segment (the ones `Malachi.Cluster.ControlPlaneGrowth.stores/1` starts before
+      the serving gate) with a member on every node lacks only its election, which creates and deletes nothing.
+      A cluster can serve for long with such a store. The ring, the metadata and the lease never take that way:
+      led while empty, they would disown the segments.
 
   A group that never accepted a command has nothing an empty voter could make it forget. Anything that cannot be
   read, or that says otherwise, leaves every member as it is, and **nothing is ever deleted**: a member with data
@@ -82,7 +86,9 @@ defmodule Malachi.Cluster.GroupRecovery do
           | {:group_differs, %{node() => [node()]}}
 
   @type decision ::
-          :complete | {:wait, waiting()} | {:refuse, :held | :segments, holders :: [node()], missing :: [node()]}
+          :complete
+          | {:wait, waiting()}
+          | {:refuse, :held | {:segments, [node()]}, holders :: [node()], missing :: [node()]}
 
   ## The proof
 
@@ -94,13 +100,8 @@ defmodule Malachi.Cluster.GroupRecovery do
   @spec member_facts(atom(), keyword()) :: facts()
   def member_facts(name, opts \\ []) do
     member = if RaResume.registered?(@system, {name, node()}), do: read_member(name)
-    %{segments?: segments?(Keyword.get_lazy(opts, :dir, &Malachi.Application.log_data_dir/0)), member: member}
-  end
-
-  defp segments?(dir) do
-    DataDirGuard.segment_dirs(dir) != []
-  rescue
-    _unreadable -> :unknown
+    dir = Keyword.get_lazy(opts, :dir, &Malachi.Application.log_data_dir/0)
+    %{segments?: DataDirGuard.holds_segments?(dir), member: member}
   end
 
   defp read_member(name) do
@@ -180,18 +181,21 @@ defmodule Malachi.Cluster.GroupRecovery do
 
   @doc """
   What to do with the group of a store, from what each configured node answered (`answers`, `:silent` for one that
-  did not) and whether a leader answered a read that needs its quorum:
+  did not), whether a leader answered a read that needs its quorum, and whether the store owns segments
+  (`owns_segments?`, see the moduledoc):
 
     * `:complete`: the proof holds (see the moduledoc) and nobody can elect a leader without help;
     * `{:refuse, why, holders, missing}`: it never will be led, and completing it could lose something. `:held`: a
-      member holds commands and its group has no quorum of members left; `:segments`: the members hold nothing, but
-      some node holds segments. An operator decides;
+      member holds commands and its group has no quorum of members left, `missing` being the nodes that group
+      counts and that hold no member; `{:segments, nodes}`: the members hold nothing, but these nodes hold segments.
+      An operator decides;
     * `{:wait, why}`: anything else. A store no node registers waits too: forming it is not this module's work.
   """
-  @spec decide([node()], %{node() => facts() | :silent}, boolean()) :: decision()
-  def decide(_nodes, _answers, true = _leader?), do: {:wait, :leader}
+  @spec decide([node()], %{node() => facts() | :silent}, boolean(), boolean()) :: decision()
+  def decide(nodes, answers, leader?, owns_segments? \\ true)
+  def decide(_nodes, _answers, true, _owns_segments?), do: {:wait, :leader}
 
-  def decide(nodes, answers, false) do
+  def decide(nodes, answers, false, owns_segments?) do
     nodes = nodes |> Enum.uniq() |> Enum.sort()
     silent = for node <- nodes, Map.get(answers, node, :silent) == :silent, do: node
     members = for {node, %{member: %{} = member}} <- answers, into: %{}, do: {node, member}
@@ -199,11 +203,11 @@ defmodule Malachi.Cluster.GroupRecovery do
     cond do
       members == %{} -> {:wait, :unregistered}
       silent != [] -> {:wait, {:silent, silent}}
-      true -> decide_answered(nodes, answers, members)
+      true -> decide_answered(nodes, answers, members, owns_segments?)
     end
   end
 
-  defp decide_answered(nodes, answers, members) do
+  defp decide_answered(nodes, answers, members, owns_segments?) do
     holders = members |> Map.keys() |> Enum.sort()
     unread = unread(answers)
     not_voters = for node <- holders, members[node].membership != :voter, do: node
@@ -217,7 +221,7 @@ defmodule Malachi.Cluster.GroupRecovery do
         {:wait, :electing}
 
       Enum.any?(members, fn {_node, member} -> member.content == :held end) ->
-        {:refuse, :held, holders, nodes -- holders}
+        {:refuse, :held, holders, counted(members) -- holders}
 
       not_voters != [] ->
         {:wait, {:not_voter, not_voters}}
@@ -225,13 +229,23 @@ defmodule Malachi.Cluster.GroupRecovery do
       differs != %{} ->
         {:wait, {:group_differs, differs}}
 
-      Enum.any?(answers, fn {_node, facts} -> facts.segments? end) ->
-        {:refuse, :segments, holders, nodes -- holders}
-
       true ->
-        :complete
+        decide_empty(nodes, answers, holders, owns_segments?)
     end
   end
+
+  # Every member proven empty: what is left to rule out is a cluster that worked before.
+  defp decide_empty(nodes, answers, holders, owns_segments?) do
+    segments = for {node, %{segments?: true}} <- answers, do: node
+
+    if segments != [] and (owns_segments? or holders != nodes),
+      do: {:refuse, {:segments, Enum.sort(segments)}, holders, nodes -- holders},
+      else: :complete
+  end
+
+  # The nodes the groups themselves count, not the configured ones: after a change of the list they differ.
+  defp counted(members),
+    do: members |> Enum.flat_map(fn {_node, member} -> member.group end) |> Enum.uniq() |> Enum.sort()
 
   defp unread(answers) do
     for {node, facts} <- answers, reason = unread_reason(facts), into: %{}, do: {node, reason}
@@ -256,11 +270,15 @@ defmodule Malachi.Cluster.GroupRecovery do
   reads again.
   """
   @spec run(module(), atom(), [node()]) ::
-          {:completed, [node()]} | {:error, term()} | {:wait, waiting()} | {:refuse, atom(), [node()], [node()]}
+          {:completed, [node()]}
+          | {:error, term()}
+          | {:wait, waiting()}
+          | {:refuse, :held | {:segments, [node()]}, [node()], [node()]}
   def run(machine, name, nodes) do
     answers = ask(name, nodes)
+    owns_segments? = name not in ControlPlaneGrowth.names(nil)
 
-    case decide(nodes, answers, leader?(name, answers)) do
+    case decide(nodes, answers, leader?(name, answers), owns_segments?) do
       :complete -> complete(machine, name, nodes, answers)
       left_alone -> left_alone
     end

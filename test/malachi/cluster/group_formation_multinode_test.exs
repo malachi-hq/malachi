@@ -93,4 +93,25 @@ defmodule Malachi.Cluster.GroupFormationMultinodeTest do
     assert :erpc.call(former, RaCluster, :start, [RingMachine, ctx.name, ctx.nodes, :probe]) ==
              {:ok, {ctx.name, former}}
   end
+
+  describe "the ring read at boot" do
+    setup %{nodes: nodes} do
+      on_exit(fn -> for node <- nodes, do: :ra.force_delete_server(:default, {Malachi.LogRing, node}) end)
+    end
+
+    defp boot_topology(node, nodes),
+      do: :erpc.call(node, Malachi.Application, :boot_topology, [:formation_boot, nodes], 90_000)
+
+    test "a start that could not form the store is tried again", %{nodes: [former, other | _] = nodes} do
+      :ok = configure(other, [former, other])
+      boot = Task.async(fn -> boot_topology(former, nodes) end)
+
+      refute Task.yield(boot, 3_000)
+      assert registered(nodes, Malachi.LogRing) == []
+
+      :ok = configure(other, nodes)
+      assert Task.await(boot, 60_000) == {nil, :ok}
+      assert registered(nodes, Malachi.LogRing) == nodes
+    end
+  end
 end
