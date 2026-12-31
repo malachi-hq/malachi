@@ -1500,6 +1500,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
   use ExUnit.Case, async: false
 
   import Malachi.Test.RingFixtures, only: [topology: 2]
+  import Malachi.Test.TeardownHelper
 
   alias Malachi.Application, as: App
   alias Malachi.Cluster.HashRing
@@ -1527,7 +1528,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   defp start_membership(opts \\ []) do
     {:ok, pid} = MembershipServer.start_link([name: @membership, self_ref: {@membership, node()}] ++ opts)
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> stop_quietly(pid) end)
     pid
   end
 
@@ -1564,7 +1565,7 @@ defmodule Malachi.ApplicationLivePlacementTest do
 
   test "a membership too busy to answer in time is an error, never an empty placement" do
     {:ok, pid} = DeafServer.start_link(name: @membership)
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> stop_quietly(pid) end)
 
     assert App.current_vnodes() == :error
     # the caller survives the timeout instead of being taken down with the call
