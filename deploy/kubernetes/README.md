@@ -38,7 +38,9 @@ Segment replicas should span distinct failure domains (zones). Two pieces make t
 
 1. Build and push the image, and point the StatefulSet `image:` at it (the default is a placeholder).
 2. Set your namespace in the `ClusterRoleBinding` `subjects[0].namespace`.
-3. Replace the `Secret` values (or create it out-of-band):
+3. Fill in the three Secrets: `malachi-secrets`, `malachi-tls` and `malachi-dist-tls`. Either replace their values in
+   `malachi.yaml`, or create them apart, as below. **Delete from `malachi.yaml` each Secret you create apart**, or that
+   cert-manager writes: `kubectl apply` would put the placeholders of the manifest over it, and the pods would not start.
 
    ```sh
    # All four seed users need a non-default password, or the prod config validator refuses to boot.
@@ -50,7 +52,9 @@ Segment replicas should span distinct failure domains (zones). Two pieces make t
      --from-literal=app-pass="$(openssl rand -hex 16)"
    ```
 
-   The pods read them from files mounted at `/etc/malachi/secrets`, so none is in the environment of a process.
+   The pods read them from files mounted at `/etc/malachi/secrets`, so none is in the environment of a process. The
+   working copy of the cookie goes to `/tmp`, an `emptyDir` in memory. Leave `MALACHI_COOKIE_DIR` unset; on the data
+   volume the next pod would refuse to start.
 
    A clustered node refuses to start on the placeholder cookie of the manifest, or on any cookie shorter than
    20 bytes.

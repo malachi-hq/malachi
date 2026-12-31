@@ -16,6 +16,11 @@
 # in the shell the first time. The nodes read it, the other users' and the cookie from files, so no secret is in the
 # environment of a container or in `docker inspect`.
 #
+# Volumes an earlier release made keep their accounts and passwords. Before the first cluster_secrets_setup over them,
+# export the passwords in use in MALACHI_ADMIN_PASS, MALACHI_PRODUCER_PASS, MALACHI_CONSUMER_PASS and MALACHI_APP_PASS,
+# or the files hold random ones that no account has. The defaults were malachi-local-only-admin, -producer, -consumer
+# and -app.
+#
 # Then: the dashboard on 4041 (node 1), traces at http://localhost:16686, metrics at
 # http://localhost:9090. Restart the whole thing and the data is still there.
 
@@ -68,8 +73,10 @@ x-malachi-node: &malachi-node
     # MALACHI_REQUIRE_TLS=true AND certificates: setting MALACHI_TLS_CERTFILE and MALACHI_TLS_KEYFILE
     # alone leaves this false and the broker still serving plaintext, which is the failure that looks
     # like success. Overridable from the environment for that reason, rather than hardcoded here where
-    # it could only be changed by editing the file. Note this covers the client protocol only; Erlang
-    # distribution between the three nodes has its own switch (MALACHI_DIST_TLS).
+    # it could only be changed by editing the file. It covers the client protocol and the
+    # console's port (4041), which then answers HTTPS alone: deploy/prometheus/cluster.yml needs `scheme: https` with a
+    # `tls_config` too, or MALACHI_DASHBOARD_TLS=false here keeps that port in plain HTTP. Erlang distribution between
+    # the three nodes has its own switch (MALACHI_DIST_TLS).
     MALACHI_REQUIRE_TLS: "${MALACHI_REQUIRE_TLS:-false}"
     # Every node traces into the same Jaeger, so a produce that fans out to the other two shows up as
     # one trace spanning all three rather than as three unrelated ones.

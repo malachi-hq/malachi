@@ -102,7 +102,7 @@ your own: see [the terminal interface](guides/terminal-ui.md#over-https).
 | `MALACHI_TCP_PORT` | `4040` | TCP server port for clients |
 | `MALACHI_DASHBOARD_PORT` | `4041` | HTTP port: web console, health and metrics |
 | `MALACHI_LOCALE` | `en_US` | Language (`en_US`, `pt_BR`) |
-| `MALACHI_ENABLE_TLS` | `false` | Enable TLS on both ports, the broker's and the console's. |
+| `MALACHI_REQUIRE_TLS` | `true` | TLS on both ports, the broker's and the console's. `false` serves plaintext. The image runs the production release, which ignores `MALACHI_ENABLE_TLS`. |
 | `MALACHI_DASHBOARD_TLS` | *(follows the node's TLS)* | `false` keeps plain HTTP on the HTTP port of a node with TLS, for a proxy that ends TLS in front of it. |
 | `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Say that a proxy in front serves the console over HTTPS; see the note on proxies below. |
 | `MALACHI_ADMIN_PASS` | *(generated)* | Admin password; if unset, a random one is generated and logged on first boot. Without a persistent ra volume, this happens again on every restart. See Users and credentials. |
@@ -270,6 +270,11 @@ admin's is in `admin-pass`. It keeps the files that are already there, so the ac
 `MALACHI_ADMIN_PASS` before the first call to choose the password. Every setup makes new certificates: keep the shell
 that set them up for the cluster's `docker compose` commands, or set up again and recreate all three nodes together
 (`up -d --force-recreate`).
+
+Volumes made by an earlier release keep their accounts and passwords, so the random ones of the first
+`cluster_secrets_setup` would not log in. Before that first call, export the passwords in use in `MALACHI_ADMIN_PASS`,
+`MALACHI_PRODUCER_PASS`, `MALACHI_CONSUMER_PASS` and `MALACHI_APP_PASS`. If you never set them, they are the old defaults:
+`malachi-local-only-admin`, `-producer`, `-consumer` and `-app`. Change them afterwards: they are public.
 
 Three brokers forming one replicated control plane at replication factor 3, each on its own named
 volume, plus the same Jaeger and Prometheus. Restart the whole thing and the data is still there,

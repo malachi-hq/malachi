@@ -129,13 +129,24 @@ release that reads them, and go back to variables before a rollback to one that 
 
 However it is given, the cookie is no argument of any process and leaves the environment of the node. The release writes
 it to `home-<node name>/.erlang.cookie`, of mode 0600, in `MALACHI_COOKIE_DIR` (by default `malachi-cookie-<uid>` in the
-temporary directory), where the VM and `bin/malachi rpc`, `remote` and `stop` read it.
+temporary directory), where the VM reads it.
 
-- **Outside a container set `MALACHI_COOKIE_DIR`** to a directory only the node's account can write. In a shared `/tmp`
-  another account of the machine can create that path first, and the node then refuses to start.
+`bin/malachi rpc`, `remote`, `stop`, `restart` and `pid` need the cookie too, and do not take it from that file: run them
+with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node. In a container they have it already. Only for a
+single node that drew its own cookie do they find it alone, in `COOKIE-<node name>` in the same directory.
+
+- **Outside a container set `MALACHI_COOKIE_DIR`** to a directory of the node's account with mode 0700 exactly, or to a
+  path that account can create. The node refuses any other mode, 0755 included. In a shared `/tmp` another account of the
+  machine can create that path first, and the node then refuses to start.
 - **With a read-only root filesystem** give the node a writable `/tmp`, or point `MALACHI_COOKIE_DIR` at a writable path.
+- **In Kubernetes leave `MALACHI_COOKIE_DIR` unset** and mount an in-memory `emptyDir` at `/tmp`, as the
+  [example](../../deploy/kubernetes/README.md) does. What lasts is the Secret the cookie comes from; this directory holds
+  a working copy, written again at every start. If you do set it, point it at another in-memory `emptyDir`, never at the
+  data volume: with an `fsGroup`, Kubernetes opens the directory to the group when the next pod mounts the volume, and
+  that pod refuses to start.
 - **The file stays on disk** after the node stops. Where `/tmp` is in memory it goes with the container.
-- **To change the cookie**, change it where you set it and start the node again; the nodes of a cluster change together.
+- **To change the cookie**, stop the node, change the cookie where you set it, then start the node; the nodes of a cluster
+  change together. In that order: with the new cookie `bin/malachi stop` cannot reach a node that runs on the old one.
 - **In daemon mode with `heart`**, use `RELEASE_COOKIE_FILE`. `heart` starts the node again from the environment of the
   node, which no longer has `RELEASE_COOKIE`.
 
@@ -358,8 +369,8 @@ parameters, events and answers are in `docs/design/operator-interfaces.md`, sect
   and why the search ended. Neither names a key or a record. The audit file is 1 MB by default
   (`MALACHI_AUDIT_LOG_MAX_SIZE_MB`) and its oldest lines go first: size it for how much reading you keep.
 - **The key is in the URL.** A search by key sends it as a query parameter, so a proxy in front of the
-  console may log it. Plain HTTP only for now, like the rest of the console: put a TLS-terminating proxy in
-  front, and keep its access log in mind.
+  console may log it. Over HTTPS when the node has TLS, like the rest of the console; with a proxy in front, keep
+  its access log in mind.
 - **What a search costs, and its limits.** Searches read on the node that serves each range, outside the
   broker's loop but through the process that appends to it, so they are rationed per node: one read at a
   time, then a pause four times as long as the read took (at most 5 s), within

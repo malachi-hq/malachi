@@ -454,7 +454,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_DIST_TLS_OPTFILE` | _(unset)_ | The `ssl_dist` options file TLS distribution reads ([example](rel/dist_tls.conf.example)) |
 | `MALACHI_DIST_INTERFACE` | _(unset)_ | IPv4 address epmd and the distribution port bind to (loopback stays open for epmd) |
 | `MALACHI_DIST_BUF_BUSY_LIMIT_KB` | 1024 | How much the VM buffers for one peer before it suspends a sender, in KB (1024 to 1048576). A node can hold this much per peer that stops reading in its buffers alone; see [the operations guide](docs/guides/operations.md#the-distribution-buffer) |
-| `MALACHI_COOKIE_DIR` | `${TMPDIR:-/tmp}/malachi-cookie-<uid>` | The private directory the VM reads the cookie from, for the node and for `rpc`, `remote` and `stop`. Outside a container set it to a directory only the node's account can write. A single node also keeps there the cookie it drew on its first start (`COOKIE-<node name>`); delete that file to draw a new one |
+| `MALACHI_COOKIE_DIR` | `${TMPDIR:-/tmp}/malachi-cookie-<uid>` | The private directory of the file the VM reads the cookie from. Outside a container set it to a directory of the node's account with mode 0700 exactly, or to a path that account can create. A single node also keeps there the cookie it drew on its first start (`COOKIE-<node name>`); delete that file to draw a new one |
 | `MALACHI_CLUSTER_KUBERNETES_SELECTOR` | _(unset)_ | k8s pod selector, e.g. `app=malachi` (kubernetes strategy) |
 | `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME` | _(unset)_ | k8s node basename, e.g. `malachi` (kubernetes strategy) |
 | `MALACHI_MAX_FRAME_SIZE` | 16777216 | Max request frame bytes (also `:max_frame_size` app env) |
@@ -489,13 +489,16 @@ Docker and Kubernetes mount them, named by the same variable with `_FILE` after 
 docker run \
   --cap-drop ALL \
   -v /etc/malachi/secrets:/run/secrets:ro \
+  -v /etc/malachi/certs:/certs:ro \
+  -e MALACHI_TLS_CERTFILE=/certs/server.pem \
+  -e MALACHI_TLS_KEYFILE=/certs/server-key.pem \
   -e MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass \
   hectorcardoso/malachi:latest
 ```
 
 The line breaks at the end of the file are left out. The node refuses to start when both forms of a secret have a value,
 and when the file is missing, cannot be read or is empty. In the image the node runs as uid 1000, which has to be able to
-read it.
+read it, the certificate and its key.
 
 ## 🔒 TLS/SSL Encryption
 
@@ -608,8 +611,9 @@ A refused node exits with status 78 and one line saying what to set; under syste
 keeps it from restarting into the same refusal.
 
 The cookie is never an argument of a process. The release writes it to a file of mode 0600 under `MALACHI_COOKIE_DIR`,
-where the VM reads it, and takes it out of the environment of the node. The file stays when the node stops. To change the
-cookie, change it where you set it (`RELEASE_COOKIE` or `RELEASE_COOKIE_FILE`) and start the node again.
+where the VM reads it, and takes it out of the environment of the node. The file stays when the node stops. Run
+`bin/malachi rpc`, `remote` and `stop` with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node. To change the
+cookie, stop the node, change it where you set it, then start the node.
 
 A single node needs none of this: without `RELEASE_COOKIE` it draws a random cookie on its first start and keeps it
 where `bin/malachi rpc`, `remote` and `stop` read it (`MALACHI_COOKIE_DIR`, one file per node name); delete that file

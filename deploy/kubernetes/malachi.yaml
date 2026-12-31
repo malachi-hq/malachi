@@ -6,8 +6,9 @@
 # fixed-size CP cluster); libcluster (epmd strategy) just keeps the peers connected over Erlang
 # distribution. See ./README.md for the rationale and step-by-step deploy.
 #
-# Before applying: set your namespace in the ClusterRoleBinding, replace the values of the three Secrets, and point
-# the container image at your build.
+# Before applying: set your namespace in the ClusterRoleBinding, replace the values of the three Secrets (or
+# delete from this file each one you create apart, or applying it puts the placeholders over yours), and point the
+# container image at your build.
 ---
 apiVersion: v1
 kind: ServiceAccount

@@ -195,14 +195,17 @@ users' passwords go to files the nodes read, under `tmp/secrets/durable/files`, 
 Both stacks are local examples in the same sense as the quick start above, and for the same reasons:
 the single-node one carries placeholder credentials that anyone can read in the repository, they set
 `MALACHI_REQUIRE_TLS=false`, and Jaeger and Prometheus have no authentication at all. Every port they
-publish is therefore bound to `127.0.0.1`. Override the credentials through the environment before
-either one goes anywhere:
+publish is therefore bound to `127.0.0.1`. Override the credentials of the single-node one through the environment
+before it goes anywhere:
 
 ```bash
 MALACHI_ADMIN_PASS="$(openssl rand -base64 32)" \
 MALACHI_PRODUCER_PASS="$(openssl rand -base64 32)" \
   docker compose up -d
 ```
+
+The cluster reads its passwords from the files, random ones unless the same variables are set before the first
+`cluster_secrets_setup`; it ignores them at `docker compose up`.
 
 Tracing is off by default in every other setup, and deliberately: the sampler drops every span, so
 the instrumentation on the produce path costs a function call that declines to record. Turn it on
