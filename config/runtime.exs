@@ -165,7 +165,7 @@ config :malachi,
   cluster_topology: %{
     strategy: cluster_strategy,
     gossip_port: parse_int.("MALACHI_CLUSTER_GOSSIP_PORT", 45_892),
-    gossip_secret: System.get_env("MALACHI_CLUSTER_GOSSIP_SECRET"),
+    gossip_secret: Malachi.Config.secret!("MALACHI_CLUSTER_GOSSIP_SECRET"),
     gossip_multicast_addr: System.get_env("MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR"),
     kubernetes_selector: System.get_env("MALACHI_CLUSTER_KUBERNETES_SELECTOR"),
     kubernetes_node_basename: System.get_env("MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME"),
@@ -560,14 +560,16 @@ config :malachi,
 # BREAKING CHANGE: Production requires explicit password configuration
 # Default passwords removed for security
 
-default_users_env = System.get_env("MALACHI_DEFAULT_USERS")
+# Each of these secrets can come from a file instead, named by the same variable with _FILE at the end
+# (Malachi.Config.fetch_secret/3).
+default_users_env = Malachi.Config.secret!("MALACHI_DEFAULT_USERS")
 disable_default_users = System.get_env("MALACHI_DISABLE_DEFAULT_USERS") == "true"
 
-# Per-user passwords from individual env vars (work in any environment, including prod).
-admin_pass = System.get_env("MALACHI_ADMIN_PASS")
-producer_pass = System.get_env("MALACHI_PRODUCER_PASS")
-consumer_pass = System.get_env("MALACHI_CONSUMER_PASS")
-app_pass = System.get_env("MALACHI_APP_PASS")
+# Per-user passwords, one variable each (work in any environment, including prod).
+admin_pass = Malachi.Config.secret!("MALACHI_ADMIN_PASS")
+producer_pass = Malachi.Config.secret!("MALACHI_PRODUCER_PASS")
+consumer_pass = Malachi.Config.secret!("MALACHI_CONSUMER_PASS")
+app_pass = Malachi.Config.secret!("MALACHI_APP_PASS")
 # The standard users whose password is set explicitly (a nil password is skipped). Producer/consumer/app
 # are optional; the admin is *generated* (see `generate_admin` below) when it has no explicit password.
 explicit_standard_users =

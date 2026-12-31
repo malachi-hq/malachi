@@ -473,6 +473,56 @@ defmodule Malachi.Config do
   end
 
   @doc """
+  A secret given by the environment variable `var` or, instead, by the file that `<var>_FILE` names, which is how
+  Docker and Kubernetes hand secrets over and keeps the value out of the environment of the process. `{:ok, nil}`
+  when neither is set.
+
+  Strict, because a secret that silently falls back to something else is a node running on a credential nobody
+  chose: both forms set, a file that cannot be read and a file with nothing in it are each an error, which names
+  the variable and the path and never the value. The line breaks a file ends with are not part of the secret.
+
+  A blank `<var>_FILE` counts as unset, since a compose file passes one for a variable nobody set. With
+  `<var>_FILE` given, a blank `var` does too; alone, it is returned as it is and judged where it is used.
+
+  `rel/env.sh.eex` holds `RELEASE_COOKIE` to the same rules, before the VM starts.
+
+  `getenv` and `read` are the environment and the file system, for a test to replace.
+  """
+  @spec fetch_secret(String.t(), (String.t() -> String.t() | nil), (Path.t() -> {:ok, binary()} | {:error, term()})) ::
+          {:ok, String.t() | nil} | {:error, String.t()}
+  def fetch_secret(var, getenv \\ &System.get_env/1, read \\ &File.read/1) do
+    file_var = var <> "_FILE"
+    value = getenv.(var)
+
+    case {getenv.(file_var), value} do
+      {blank, _value} when blank in [nil, ""] -> {:ok, value}
+      {path, blank} when blank in [nil, ""] -> read_secret(file_var, path, read)
+      {_path, _value} -> {:error, "both #{var} and #{file_var} are set: keep one of them"}
+    end
+  end
+
+  defp read_secret(file_var, path, read) do
+    with {:ok, contents} <- read.(path),
+         secret = String.replace(contents, ~r/(\r?\n)+\z/, ""),
+         false <- String.trim(secret) == "" do
+      {:ok, secret}
+    else
+      true -> {:error, "the file #{file_var} names (#{path}) is empty"}
+      {:error, reason} -> {:error, "the file #{file_var} names (#{path}) cannot be read: #{:file.format_error(reason)}"}
+    end
+  end
+
+  @doc "`fetch_secret/3` for the boot: the secret, or `nil`, and an error stops the node."
+  @spec secret!(String.t(), (String.t() -> String.t() | nil), (Path.t() -> {:ok, binary()} | {:error, term()})) ::
+          String.t() | nil
+  def secret!(var, getenv \\ &System.get_env/1, read \\ &File.read/1) do
+    case fetch_secret(var, getenv, read) do
+      {:ok, secret} -> secret
+      {:error, message} -> raise message
+    end
+  end
+
+  @doc """
   The cluster's identity as `GET /api/v1/me` reports it, from `MALACHI_CLUSTER_DISPLAY_NAME`,
   `MALACHI_CLUSTER_COLOR` and `MALACHI_CLUSTER_ICON`. Each is `nil` when absent or blank. The color is a
   `#RRGGBB` hex value and the icon a short slug the console maps to an icon (`^[a-z0-9-]{1,32}$`);

@@ -62,6 +62,26 @@ defmodule KubernetesManifestTest do
     refute doc(docs, "Service", "malachi") =~ ~r/port: 4041/
   end
 
+  test "every secret is read from the mounted Secret, and none is in the environment", %{docs: docs, text: text} do
+    keys = Regex.scan(~r/^  ([a-z-]+): "/m, doc(docs, "Secret", "malachi-secrets"), capture: :all_but_first)
+    assert List.flatten(keys) == ~w(release-cookie admin-pass producer-pass consumer-pass app-pass)
+
+    for [key] <- keys do
+      var =
+        if key == "release-cookie",
+          do: "RELEASE_COOKIE",
+          else: "MALACHI_" <> (key |> String.upcase() |> String.replace("-", "_"))
+
+      assert text =~ ~r|- name: #{var}_FILE\n\s+value: /etc/malachi/secrets/#{key}$|m
+      refute text =~ ~r/- name: #{var}$/m
+    end
+
+    refute text =~ "secretKeyRef"
+    assert text =~ ~r|- name: secrets\n\s+mountPath: /etc/malachi/secrets\n\s+readOnly: true|
+    # readable by the pod's group and by nobody else
+    assert text =~ ~r/- name: secrets\n\s+secret:\n\s+secretName: malachi-secrets\n\s+defaultMode: 0440/
+  end
+
   test "the cookie placeholder is one a clustered node refuses", %{docs: docs} do
     [_, cookie] = Regex.run(~r/release-cookie: "([^"]*)"/, doc(docs, "Secret", "malachi-secrets"))
     assert cookie in DistGuard.denylist()

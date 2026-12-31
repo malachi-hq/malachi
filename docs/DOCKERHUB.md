@@ -174,16 +174,19 @@ throughput, authentication, replication and the integrity scrub.
 For three nodes at replication factor 3 on durable volumes, with the same two:
 
 ```bash
-. scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"   # a cookie and TLS certificates for this cluster
+. scripts/cluster_dist_lib.sh   # in bash
+cluster_dist_setup "$PWD/tmp/dist/durable"          # a cookie and TLS certificates for this cluster
+cluster_secrets_setup "$PWD/tmp/secrets/durable"    # the cookie and the users' passwords, in files
 docker compose -f docker-compose.cluster-durable.yml up -d
 deploy/prometheus/create-token.sh --cluster   # once, in the same shell
 ```
 
-The nodes refuse a committed cookie and plaintext distribution between them, so the setup line exports a random
-cookie and writes the certificates the compose file mounts; every call makes new ones, for all three nodes at once.
+The nodes refuse a committed cookie and plaintext distribution between them, so the setup makes a random cookie and
+the certificates the compose file mounts, new ones on every call, for all three nodes at once. The cookie and the
+users' passwords go to files the nodes read, under `tmp/secrets/durable/files`, and the ones already there are kept.
 
 Both stacks are local examples in the same sense as the quick start above, and for the same reasons:
-they carry placeholder credentials that anyone can read in the repository, they set
+the single-node one carries placeholder credentials that anyone can read in the repository, they set
 `MALACHI_REQUIRE_TLS=false`, and Jaeger and Prometheus have no authentication at all. Every port they
 publish is therefore bound to `127.0.0.1`. Override the credentials through the environment before
 either one goes anywhere:

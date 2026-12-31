@@ -24,7 +24,8 @@ defmodule Mix.Tasks.Malachi.Reshard do
 
     * `--to`: the target vnode count (required; must exceed the current count)
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
-    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
+    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE` or the file `$RELEASE_COOKIE_FILE` names, else
+      `~/.erlang.cookie`)
 
   The target node must be **named** and running a **sharded** control plane (`MALACHI_LOG_VNODES` > 1 with
   a clustered log); otherwise there is no ring to grow.

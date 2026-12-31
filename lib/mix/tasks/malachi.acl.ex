@@ -19,7 +19,8 @@ defmodule Mix.Tasks.Malachi.Acl do
   Options:
 
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
-    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
+    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE` or the file `$RELEASE_COOKIE_FILE` names, else
+      `~/.erlang.cookie`)
 
   During a rolling upgrade, point `grant` and `revoke` at a node already on this release: one still on the release
   before refuses them, with an rpc error, and changes nothing.

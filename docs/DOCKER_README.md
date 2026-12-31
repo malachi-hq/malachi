@@ -248,15 +248,20 @@ overwriting the file.
 ### Durable cluster, observable
 
 ```bash
-. scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"   # a cookie and TLS certificates for this cluster
+. scripts/cluster_dist_lib.sh   # in bash
+cluster_dist_setup "$PWD/tmp/dist/durable"          # a cookie and TLS certificates for this cluster
+cluster_secrets_setup "$PWD/tmp/secrets/durable"    # the cookie and the users' passwords, in files
 docker compose -f docker-compose.cluster-durable.yml up -d
 deploy/prometheus/create-token.sh --cluster   # once, in the same shell
 ```
 
-The nodes refuse a committed cookie and plaintext distribution (#385), so `cluster_dist_setup` exports a random
-`MALACHI_COOKIE` and writes the distribution certificates the compose file mounts at `/dist`. Every call makes a
-new cookie and new certificates: keep the shell that set them up for the cluster's `docker compose` commands, or
-set up again and recreate all three nodes together (`up -d --force-recreate`).
+The nodes refuse a committed cookie and plaintext distribution, so `cluster_dist_setup` makes a random cookie and
+the distribution certificates the compose file mounts at `/dist`. `cluster_secrets_setup` writes the cookie and a
+password for each user to `tmp/secrets/durable/files`, which the nodes read through the `_FILE` variables: the
+admin's is in `admin-pass`. It keeps the files that are already there, so the accounts of the volumes stay valid; set
+`MALACHI_ADMIN_PASS` before the first call to choose the password. Every setup makes new certificates: keep the shell
+that set them up for the cluster's `docker compose` commands, or set up again and recreate all three nodes together
+(`up -d --force-recreate`).
 
 Three brokers forming one replicated control plane at replication factor 3, each on its own named
 volume, plus the same Jaeger and Prometheus. Restart the whole thing and the data is still there,
@@ -277,8 +282,8 @@ complete. One API token serves the three, since tokens are replicated with the u
 share one job: `job` is `malachi` on each and `node` tells them apart. Releases that scraped with sessions had
 one job per node (`malachi1` to `malachi3`), so a saved query that selects by `job` there selects by `node` now.
 
-Both stacks ship with placeholder credentials in a public file, with `MALACHI_REQUIRE_TLS=false`, and
-with Jaeger and Prometheus carrying no authentication of their own. Every port they publish is bound
+The single-node stack ships with placeholder credentials in a public file, and both set `MALACHI_REQUIRE_TLS=false`
+and run Jaeger and Prometheus with no authentication of their own. Every port they publish is bound
 to `127.0.0.1` because of that combination rather than in spite of it: on `0.0.0.0` these files would
 hand anyone who can route to the host a plaintext broker whose password is on GitHub, plus every trace
 it has recorded.

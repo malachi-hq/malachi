@@ -9,6 +9,7 @@ defmodule ReleaseEnvTest do
 
   alias Malachi.Cluster.DistBuffer
   alias Malachi.Cluster.DistGuard
+  alias Malachi.Test.SecretCases
 
   @moduletag :tmp_dir
   @moduletag :linux
@@ -18,7 +19,7 @@ defmodule ReleaseEnvTest do
 
   # Every variable the hook reads, unset unless a case sets it, so the shell running the suite changes nothing.
   @vars ~w(MALACHI_DIST_TLS MALACHI_DIST_TLS_OPTFILE MALACHI_DIST_INTERFACE MALACHI_CLUSTER_STRATEGY MALACHI_LOG_NODES
-           RELEASE_COOKIE MALACHI_COOKIE_DIR ELIXIR_ERL_OPTIONS ERL_EPMD_ADDRESS RELEASE_ROOT RELEASE_COMMAND TMPDIR
+           RELEASE_COOKIE RELEASE_COOKIE_FILE MALACHI_COOKIE_DIR ELIXIR_ERL_OPTIONS ERL_EPMD_ADDRESS RELEASE_ROOT RELEASE_COMMAND TMPDIR
            RELEASE_NODE RELEASE_NAME MALACHI_DIST_BUF_BUSY_LIMIT_KB HOME IEX_HOME)
 
   setup %{tmp_dir: dir} do
@@ -309,6 +310,48 @@ defmodule ReleaseEnvTest do
         assert out =~ "RELEASE_COOKIE has a character other than printable ASCII"
         refute out =~ bad
       end
+    end
+  end
+
+  describe "the cookie from the variable or from a file, the rules of every other secret" do
+    # Through env(1): a port drops a variable whose value is empty, so System.cmd/3 cannot pass one.
+    defp source_blanks(ctx, pairs) do
+      script = ~S|. "$0"; cat "$HOME/.erlang.cookie"|
+      base = [{"RELEASE_ROOT", ctx.root}, {"MALACHI_COOKIE_DIR", ctx.cookies}, {"RELEASE_COMMAND", "start"}]
+      vars = for {k, v} <- base ++ pairs, do: "#{k}=#{v}"
+      unset = Enum.flat_map(@vars -- ["TMPDIR"], &["-u", &1])
+      System.cmd("env", unset ++ vars ++ ["sh", "-c", script, ctx.envsh], stderr_to_stdout: true)
+    end
+
+    for %{name: name} <- SecretCases.all() do
+      test "#{name}", ctx do
+        secret_case = SecretCases.named(unquote(name))
+
+        case {secret_case.expect, source_blanks(ctx, SecretCases.env(secret_case, "RELEASE_COOKIE", ctx.root))} do
+          # a single node draws one of its own
+          {{:ok, nil}, {out, 0}} ->
+            assert out =~ ~r/\A[0-9a-f]{64}\z/
+
+          {{:ok, secret}, {out, 0}} ->
+            assert out == secret
+
+          {{:error, part}, {out, 78}} ->
+            assert out =~ part
+            assert out =~ "RELEASE_COOKIE_FILE"
+            refute out =~ "c0ffee"
+        end
+      end
+    end
+
+    test "a clustered node judges the one in the file as it judges the variable's", ctx do
+      file = Path.join(ctx.root, "cookie")
+      env = [MALACHI_CLUSTER_STRATEGY: "epmd", MALACHI_DIST_TLS: "false", RELEASE_COOKIE_FILE: file]
+      File.write!(file, @cookie <> "\n")
+      assert {%{"COOKIE" => @cookie, "VAR" => ""}, _out, 0} = source(ctx, "start", env)
+
+      File.write!(file, "short\n")
+      {_exported, out, 78} = source(ctx, "start", env)
+      assert out =~ "shorter than 20 bytes"
     end
   end
 

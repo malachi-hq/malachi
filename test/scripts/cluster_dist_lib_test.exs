@@ -8,7 +8,12 @@ defmodule ClusterDistLibTest do
   @moduletag :tmp_dir
 
   @root Path.expand("../..", __DIR__)
-  @need_vars ~w(MALACHI_COOKIE MALACHI_DIST_TLS MALACHI_DIST_DIR)
+  # What each compose file takes from the run. The release image reads its cookie from a file, the benchmark image from
+  # its environment.
+  @need_vars %{
+    "docker-compose.cluster.yml" => ~w(MALACHI_COOKIE MALACHI_DIST_TLS MALACHI_DIST_DIR),
+    "docker-compose.cluster-durable.yml" => ~w(MALACHI_SECRETS_DIR MALACHI_DIST_TLS MALACHI_DIST_DIR)
+  }
 
   # Sources the lib from the repository root, runs cluster_dist_setup on `dir`, and prints what it exported.
   defp setup_in(dir, env \\ []) do
@@ -135,15 +140,94 @@ defmodule ClusterDistLibTest do
     end
   end
 
+  describe "cluster_secrets_setup" do
+    # Both setups in one shell, as an operator runs them, and what is left: {vars, output, status}.
+    defp secrets_in(tmp, env \\ []) do
+      script = ~S"""
+      . scripts/cluster_dist_lib.sh
+      DIST_TLS=0 cluster_dist_setup "$1/dist" && cluster_secrets_setup "$1/secrets" || exit $?
+      printf 'COOKIE=%s\nSECRETS=%s\n' "$MALACHI_COOKIE" "$MALACHI_SECRETS_DIR"
+      """
+
+      {out, status} = System.cmd("bash", ["-c", script, "bash", tmp], cd: @root, env: env, stderr_to_stdout: true)
+      vars = for [_, k, v] <- Regex.scan(~r/^([A-Z]+)=(.*)$/m, out), into: %{}, do: {k, v}
+      {vars, out, status}
+    end
+
+    defp secret(tmp, name), do: tmp |> Path.join("secrets/files/#{name}") |> File.read!()
+
+    test "writes the cookie and a random password for each user, behind a directory of this user's own", %{tmp_dir: tmp} do
+      {vars, _out, 0} = secrets_in(tmp)
+      files = Path.join(tmp, "secrets/files")
+      assert vars["SECRETS"] == files
+      assert Enum.sort(File.ls!(files)) == ~w(admin-pass app-pass consumer-pass cookie producer-pass)
+      assert secret(tmp, "cookie") == vars["COOKIE"] <> "\n"
+
+      passwords = for user <- ~w(admin producer consumer app), do: secret(tmp, "#{user}-pass")
+      assert Enum.all?(passwords, &(&1 =~ ~r/\A[0-9a-f]{32}\n\z/))
+      assert Enum.uniq(passwords) == passwords
+
+      assert mode(Path.join(tmp, "secrets")) == 0o700
+      # the node reads them as uid 1000, through a mount that starts here
+      assert mode(files) == 0o755
+      for file <- File.ls!(files), do: assert(mode(Path.join(files, file)) == 0o644)
+    end
+
+    test "a password given is the one written", %{tmp_dir: tmp} do
+      {_vars, out, 0} = secrets_in(tmp, [{"MALACHI_ADMIN_PASS", "given for the admin"}])
+      assert secret(tmp, "admin-pass") == "given for the admin\n"
+      refute out =~ "given for the admin"
+    end
+
+    test "a second setup keeps every file, and the cookie in the environment follows its file", %{tmp_dir: tmp} do
+      {%{"COOKIE" => cookie}, _out, 0} = secrets_in(tmp)
+      files = Path.join(tmp, "secrets/files")
+      before = for file <- File.ls!(files), do: {file, File.read!(Path.join(files, file))}
+
+      {%{"COOKIE" => ^cookie}, _out, 0} = secrets_in(tmp, [{"MALACHI_ADMIN_PASS", "another"}])
+      assert before == for(file <- File.ls!(files), do: {file, File.read!(Path.join(files, file))})
+    end
+
+    test "without cluster_dist_setup, or a directory, it refuses" do
+      script = ~S|. scripts/cluster_dist_lib.sh; cluster_secrets_setup "$0"|
+      env = [{"MALACHI_COOKIE", nil}]
+      {out, 1} = System.cmd("bash", ["-c", script, "/nowhere"], cd: @root, env: env, stderr_to_stdout: true)
+      assert out =~ "run cluster_dist_setup first"
+      {out, 1} = System.cmd("bash", ["-c", script, ""], cd: @root, env: env, stderr_to_stdout: true)
+      assert out =~ "no directory given"
+    end
+  end
+
   describe "the compose files" do
     for file <- ~w(docker-compose.cluster.yml docker-compose.cluster-durable.yml) do
       test "#{file} takes the cookie and the transport from the run, and mounts the certificates on every node" do
         text = File.read!(Path.join(@root, unquote(file)))
 
-        for var <- @need_vars, do: assert(text =~ "${#{var}:?", "#{unquote(file)} does not require #{var}")
+        for var <- @need_vars[unquote(file)],
+            do: assert(text =~ "${#{var}:?", "#{unquote(file)} does not require #{var}")
 
         mounts = Regex.scan(~r|"\$\{MALACHI_DIST_DIR:\?[^}]*\}:/dist:ro"|, text)
         assert length(mounts) == 3, "#{unquote(file)} mounts /dist on #{length(mounts)} nodes, not 3"
+      end
+    end
+
+    for file <- ~w(docker-compose.cluster-durable.yml docker-compose.pentest.yml) do
+      test "#{file} gives its nodes every secret in a file, and none in a variable" do
+        text = File.read!(Path.join(@root, unquote(file)))
+
+        [_, node_env] =
+          Regex.run(~r/environment: &malachi-env\n(.*?)^  restart:|^x-node-env: &node-env\n(.*?)^x-node:/ms, text)
+          |> Enum.reject(&(&1 == ""))
+
+        for {var, name} <- [
+              {"RELEASE_COOKIE", "cookie"}
+              | for(u <- ~w(admin producer consumer app), do: {"MALACHI_#{String.upcase(u)}_PASS", u <> "-pass"})
+            ] do
+          assert node_env =~ ~r|^ +#{var}_FILE: /run/secrets/#{name}$|m
+          refute node_env =~ ~r|^ +#{var}:|m
+        end
+
+        assert length(Regex.scan(~r|"\$\{MALACHI_SECRETS_DIR:\?[^}]*\}:/run/secrets:ro"|, text)) == 3
       end
     end
 

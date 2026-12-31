@@ -27,11 +27,30 @@ defmodule Malachi.CLI.RpcTransportTest do
     end
   end
 
+  describe "cookie/2" do
+    test "the one given wins, then the environment's, from the variable or its file, then none" do
+      assert Rpc.cookie("given", fn _var -> flunk("the environment is not asked") end) == {:ok, "given"}
+      assert Rpc.cookie(nil, &%{"RELEASE_COOKIE" => "variable"}[&1]) == {:ok, "variable"}
+      assert Rpc.cookie(nil, fn _var -> nil end) == {:ok, nil}
+    end
+
+    @tag :tmp_dir
+    test "a file is read, and one that cannot be stops the task with its path", %{tmp_dir: dir} do
+      path = Path.join(dir, "cookie")
+      env = %{"RELEASE_COOKIE_FILE" => path}
+      assert {:error, message} = Rpc.cookie(nil, &env[&1])
+      assert message =~ path
+      File.write!(path, "from-a-file\n")
+      assert Rpc.cookie(nil, &env[&1]) == {:ok, "from-a-file"}
+    end
+  end
+
   describe "connection_usage/0" do
     test "names the node, the cookie from the environment rather than a flag, and how to reach a TLS node" do
       usage = Rpc.connection_usage()
       assert usage =~ "--node (or $MALACHI_NODE, default malachi@127.0.0.1)"
       assert usage =~ "the cookie in $RELEASE_COOKIE"
+      assert usage =~ "the file $RELEASE_COOKIE_FILE names"
       assert usage =~ "a flag shows in ps and in the shell history"
       assert usage =~ "MALACHI_DIST_TLS=true ELIXIR_ERL_OPTIONS="
       refute String.ends_with?(usage, "\n")

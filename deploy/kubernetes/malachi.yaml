@@ -311,11 +311,10 @@ spec:
             #     Service below is only for the first contact. A node with peers refuses to start without it.
             - name: MALACHI_ADVERTISED_HOST
               value: $(POD_NAME).malachi-headless.$(POD_NAMESPACE).svc.cluster.local
-            - name: RELEASE_COOKIE
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: release-cookie
+            # Read from the mounted Secret, as the passwords below are, so none of them is in the environment of a
+            # process or in the pod's description.
+            - name: RELEASE_COOKIE_FILE
+              value: /etc/malachi/secrets/release-cookie
             - name: ERL_AFLAGS
               value: "-kernel inet_dist_listen_min 9100 inet_dist_listen_max 9100"
             # epmd and the distribution port listen on the pod IP alone (rel/env.sh.eex), the address the pod's
@@ -354,26 +353,14 @@ spec:
             - name: MALACHI_LOG_PLACEMENT_POLICY
               value: soft # 'hard' fails a produce that cannot span 2 zones
             # --- Auth: every seed user needs a non-default password (the prod validator raises otherwise) ---
-            - name: MALACHI_ADMIN_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: admin-pass
-            - name: MALACHI_PRODUCER_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: producer-pass
-            - name: MALACHI_CONSUMER_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: consumer-pass
-            - name: MALACHI_APP_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: app-pass
+            - name: MALACHI_ADMIN_PASS_FILE
+              value: /etc/malachi/secrets/admin-pass
+            - name: MALACHI_PRODUCER_PASS_FILE
+              value: /etc/malachi/secrets/producer-pass
+            - name: MALACHI_CONSUMER_PASS_FILE
+              value: /etc/malachi/secrets/consumer-pass
+            - name: MALACHI_APP_PASS_FILE
+              value: /etc/malachi/secrets/app-pass
           readinessProbe:
             httpGet:
               path: /ready
@@ -399,6 +386,9 @@ spec:
               mountPath: /shared
             - name: tmp
               mountPath: /tmp
+            - name: secrets
+              mountPath: /etc/malachi/secrets
+              readOnly: true
             - name: dist-tls
               mountPath: /etc/malachi/dist
               readOnly: true
@@ -410,6 +400,10 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 64Mi
+        - name: secrets
+          secret:
+            secretName: malachi-secrets
+            defaultMode: 0440
         - name: dist-tls
           secret:
             secretName: malachi-dist-tls
