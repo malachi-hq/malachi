@@ -190,10 +190,12 @@ EXPOSE 4040 4041
 # package and its CVEs just for a liveness probe. -q silences output, -O /dev/null discards the body, and a
 # non-2xx response or a refused connection makes wget exit non-zero, which marks the container unhealthy.
 # 127.0.0.1 rather than localhost: inside the container localhost resolves to ::1 first, and the endpoint
-# listens on IPv4 only, so probing localhost is refused while the node serves fine (#282).
+# listens on IPv4 only, so probing localhost is refused while the node serves fine.
+# HTTP first, then HTTPS, which is what the port serves on a node with TLS (MALACHI_DASHBOARD_TLS). The certificate
+# names the host clients use and not 127.0.0.1, so it is not checked: the probe sends nothing, to this container only.
 # scripts/docker-image-health-check.sh holds CI to this probe.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:4041/health || exit 1
+  CMD wget -q -O /dev/null http://127.0.0.1:4041/health || wget -q --no-check-certificate -O /dev/null https://127.0.0.1:4041/health || exit 1
 
 # Security hardening recommendations:
 #   docker run --security-opt=no-new-privileges:true \

@@ -9,12 +9,32 @@ defmodule Malachi.Test.HttpClient do
   responses on one socket, or two pipelined requests in one write, observable.
   """
 
+  @typedoc "A connection, plain or over TLS."
+  @type socket :: :gen_tcp.socket() | :ssl.sslsocket()
+
   @type response :: %{status: non_neg_integer(), headers: [{String.t(), String.t()}], body: binary()}
 
   @doc "Connects to `port` on loopback."
   @spec connect(:inet.port_number()) :: {:ok, :gen_tcp.socket()} | {:error, term()}
   # nodelay, so a test that sends one byte at a time puts each byte on the wire when it says so.
   def connect(port), do: :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false, nodelay: true], 1_000)
+
+  @doc """
+  Connects to `port` on loopback over TLS, for the name `localhost`. `options` are the client's, `:ssl`'s own: by
+  default it verifies nothing.
+  """
+  @spec connect_tls(:inet.port_number(), keyword()) :: {:ok, :ssl.sslsocket()} | {:error, term()}
+  def connect_tls(port, options \\ [verify: :verify_none]) do
+    defaults = [:binary, active: false, nodelay: true, server_name_indication: ~c"localhost"]
+    :ssl.connect({127, 0, 0, 1}, port, defaults ++ options, 2_000)
+  end
+
+  @doc "Closes the connection."
+  @spec close(socket()) :: :ok
+  def close(socket), do: transport(socket).close(socket)
+
+  defp transport(socket) when is_port(socket), do: :gen_tcp
+  defp transport(_tls_socket), do: :ssl
 
   @doc """
   The bytes of a request: `method path HTTP/1.1`, a `Host` header unless one is given, the given
@@ -31,15 +51,15 @@ defmodule Malachi.Test.HttpClient do
   end
 
   @doc "Writes raw bytes."
-  @spec send_raw(:gen_tcp.socket(), iodata()) :: :ok | {:error, term()}
-  def send_raw(socket, bytes), do: :gen_tcp.send(socket, bytes)
+  @spec send_raw(socket(), iodata()) :: :ok | {:error, term()}
+  def send_raw(socket, bytes), do: transport(socket).send(socket, bytes)
 
   @doc """
   Reads one response. `buffer` holds bytes already read past the previous response; the result carries
   the bytes read past this one. A `HEAD` request's response has no body whatever its `Content-Length`,
   so the caller says which method it sent.
   """
-  @spec recv(:gen_tcp.socket(), binary(), keyword()) :: {:ok, response(), binary()} | {:error, term()}
+  @spec recv(socket(), binary(), keyword()) :: {:ok, response(), binary()} | {:error, term()}
   def recv(socket, buffer \\ "", opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 2_000)
     method = Keyword.get(opts, :method, "GET")
@@ -53,7 +73,7 @@ defmodule Malachi.Test.HttpClient do
   end
 
   @doc "Sends one request and reads its response, on a socket with nothing buffered."
-  @spec request(:gen_tcp.socket(), String.t(), String.t(), [{String.t(), String.t()}]) ::
+  @spec request(socket(), String.t(), String.t(), [{String.t(), String.t()}]) ::
           {:ok, response()} | {:error, term()}
   def request(socket, method, path, headers \\ []) do
     :ok = send_raw(socket, encode(method, path, headers))
@@ -70,7 +90,7 @@ defmodule Malachi.Test.HttpClient do
   def get(port, path, headers \\ []) do
     {:ok, socket} = connect(port)
     {:ok, response} = request(socket, "GET", path, headers)
-    :gen_tcp.close(socket)
+    close(socket)
     response
   end
 
@@ -84,9 +104,9 @@ defmodule Malachi.Test.HttpClient do
   end
 
   @doc "Whether the peer closed the socket within `timeout` ms, with no further bytes."
-  @spec closed?(:gen_tcp.socket(), non_neg_integer()) :: boolean()
+  @spec closed?(socket(), non_neg_integer()) :: boolean()
   def closed?(socket, timeout \\ 1_000) do
-    case :gen_tcp.recv(socket, 0, timeout) do
+    case transport(socket).recv(socket, 0, timeout) do
       {:error, :closed} -> true
       _ -> false
     end
@@ -98,7 +118,7 @@ defmodule Malachi.Test.HttpClient do
         {:ok, head, rest}
 
       [_incomplete] ->
-        case :gen_tcp.recv(socket, 0, timeout) do
+        case transport(socket).recv(socket, 0, timeout) do
           {:ok, more} -> read_until(socket, buffer <> more, delimiter, timeout)
           {:error, reason} -> {:error, {reason, buffer}}
         end
@@ -111,7 +131,7 @@ defmodule Malachi.Test.HttpClient do
   end
 
   defp read_exactly(socket, buffer, length, timeout) do
-    case :gen_tcp.recv(socket, 0, timeout) do
+    case transport(socket).recv(socket, 0, timeout) do
       {:ok, more} -> read_exactly(socket, buffer <> more, length, timeout)
       {:error, reason} -> {:error, {reason, buffer}}
     end

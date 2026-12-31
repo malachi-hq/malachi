@@ -4,6 +4,12 @@ defmodule Malachi.Console.Endpoint do
   its API, the browser and script logins, the probes, the metrics and the user routes. Bandit with a plain
   Plug pipeline (`Malachi.Console.Router`), on `:dashboard_port` (`MALACHI_DASHBOARD_PORT`, 4041).
 
+  It serves HTTPS on a node that serves its clients over TLS, with the same certificate, versions and ciphers
+  (`Malachi.TLS.ServerOptions`), and plain HTTP otherwise. `MALACHI_DASHBOARD_TLS=false` keeps it in plain HTTP on
+  such a node, which every start warns about. It never asks a client for a certificate, whatever the client protocol
+  does: a browser, a probe and a scraper have none to show. See `Malachi.Console.TLSTransport` for what happens
+  around a handshake.
+
   The serving contract is section 10.6 of `docs/design/operator-interfaces.md`: the bundle is never
   committed (`priv/static/console/` holds only a `.gitignore`), the image build puts it there, a release
   built without it answers 503 where the application would be instead of failing the boot, and every asset
@@ -61,9 +67,11 @@ defmodule Malachi.Console.Endpoint do
   alias Malachi.Config
   alias Malachi.Console.Assets
   alias Malachi.HTTP.Limits
+  alias Malachi.HTTP.Scheme
   alias Malachi.HTTP.SecurityHeaders
   alias Malachi.HTTP.SessionCookie
   alias Malachi.I18n
+  alias Malachi.TLS.ServerOptions
 
   @default_num_acceptors 10
   @default_max_connections 1_024
@@ -72,6 +80,9 @@ defmodule Malachi.Console.Endpoint do
   # another, so this counts once for each: all of them have to fit in the stop grace an orchestrator gives, with the
   # drain before it and the lease release after it. Streams end by themselves (`Malachi.Console.Stream`).
   @shutdown_timeout_ms 2_000
+
+  # How long the TLS processes of a connection may be idle before they give their memory back.
+  @tls_hibernate_after_ms 5_000
 
   @doc false
   def child_spec(arg) do
@@ -97,7 +108,8 @@ defmodule Malachi.Console.Endpoint do
       {:ok, pid} ->
         {:ok, {_address, bound}} = ThousandIsland.listener_info(pid)
         :persistent_term.put({__MODULE__, name}, bound)
-        Logger.info(I18n.t(:console_started, port: bound))
+        Logger.info(I18n.t(:console_started, scheme: scheme(), port: bound))
+        warn_on_plain_http()
         # The two states need different advice, not one sentence with a boolean in it: one names the variable
         # to set, the other the assumption being made.
         Logger.info(I18n.t(if(SessionCookie.secure?(), do: :dashboard_cookie_secure, else: :dashboard_cookie_plain)))
@@ -111,6 +123,12 @@ defmodule Malachi.Console.Endpoint do
   end
 
   def start_link(port), do: start_link({port, []})
+
+  # The node's own switch says its clients need TLS, and this port was taken out of it.
+  defp warn_on_plain_http do
+    if Application.get_env(:malachi, :enable_tls, false) and not Scheme.tls?(),
+      do: Logger.warning(I18n.t(:console_tls_off))
+  end
 
   # An operator may loosen the policy, and that is their call, but it lets injected script run.
   defp warn_on_weak_csp do
@@ -128,8 +146,7 @@ defmodule Malachi.Console.Endpoint do
   def port(name \\ __MODULE__), do: :persistent_term.get({__MODULE__, name}, nil)
 
   @doc """
-  Every option handed to Bandit, built in one place. The scheme is plain HTTP: TLS for the console is
-  #70, and when it lands it is a change to this function.
+  Every option handed to Bandit, built in one place, for HTTPS or plain HTTP as `Malachi.HTTP.Scheme.tls?/0` says.
   """
   @spec bandit_options(:inet.port_number(), Assets.t()) :: keyword()
   def bandit_options(port, manifest) do
@@ -141,7 +158,7 @@ defmodule Malachi.Console.Endpoint do
       plug:
         {Malachi.Console.Router,
          %{manifest: Assets.publish(manifest), max_header_bytes: headers.total, console: console?()}},
-      scheme: :http,
+      scheme: scheme(),
       port: port,
       startup_log: false,
       http_1_options: [
@@ -150,19 +167,41 @@ defmodule Malachi.Console.Endpoint do
         max_header_count: headers.count
       ],
       http_options: [compress: false, log_protocol_errors: false],
-      # HTTP/2 over cleartext is never offered by a browser, and HeaderDeadline relies on a request
-      # running in its connection's process, which is true of HTTP/1 only. TLS (#70) revisits this.
+      # Not offered over TLS either: HeaderDeadline relies on a request running in its connection's process,
+      # which is true of HTTP/1 only.
       http_2_options: [enabled: false],
-      thousand_island_options: [
-        handler_module: Malachi.Console.HeaderDeadline,
-        num_acceptors: acceptors,
-        shutdown_timeout: @shutdown_timeout_ms,
-        num_connections: div(max_connections + acceptors - 1, acceptors),
-        # Twice the deadline, so the header deadline (HeaderDeadline) always fires first and the two
-        # never race. Bandit applies it to the request line and header reads only, not to a body.
-        read_timeout: 2 * Limits.recv_timeout_ms()
-      ]
+      thousand_island_options:
+        [
+          handler_module: Malachi.Console.HeaderDeadline,
+          num_acceptors: acceptors,
+          shutdown_timeout: @shutdown_timeout_ms,
+          num_connections: div(max_connections + acceptors - 1, acceptors),
+          # Twice the deadline, so the header deadline (HeaderDeadline) always fires first and the two
+          # never race. Bandit applies it to the request line and header reads only, not to a body.
+          read_timeout: 2 * Limits.recv_timeout_ms(),
+          transport_options: transport_options()
+        ] ++ tls_transport()
     ]
+  end
+
+  defp scheme, do: if(Scheme.tls?(), do: :https, else: :http)
+
+  # What the listening socket is opened with, in one place.
+  defp transport_options do
+    if Scheme.tls?() do
+      # `log_level` keeps Erlang from writing a line for every handshake it refuses, which anybody can cause;
+      # `hibernate_after` keeps an idle dashboard or stream from holding the memory of its last record.
+      ServerOptions.listener() ++
+        [verify: :verify_none, log_level: :warning, hibernate_after: @tls_hibernate_after_ms]
+    else
+      []
+    end
+  end
+
+  defp tls_transport do
+    if Scheme.tls?(),
+      do: [transport_module: Malachi.Console.TLSTransport, handshake_timeout: Limits.recv_timeout_ms()],
+      else: []
   end
 
   defp positive_setting(key, default) do

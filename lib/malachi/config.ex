@@ -523,6 +523,38 @@ defmodule Malachi.Config do
   end
 
   @doc """
+  Whether the console's port serves HTTPS: `value` is `MALACHI_DASHBOARD_TLS`, `enable_tls` whether the node serves
+  its clients over TLS. Absent or blank follows the node, since both ports use the same certificate, and `false` is
+  the way out, for a node whose console a proxy on the same machine serves.
+
+      iex> Malachi.Config.dashboard_tls(nil, true)
+      true
+
+      iex> Malachi.Config.dashboard_tls("", false)
+      false
+
+      iex> Malachi.Config.dashboard_tls("false", true)
+      false
+
+  Asking for it on a node without TLS stops the boot, as there is no certificate to serve, and so does any other
+  value: a misspelt `false` would otherwise leave the port as it was, and a misspelt `true` would leave it in the
+  clear.
+
+      iex> Malachi.Config.dashboard_tls("no", true)
+      ** (RuntimeError) invalid MALACHI_DASHBOARD_TLS "no" (expected true or false)
+  """
+  @spec dashboard_tls(String.t() | nil, boolean()) :: boolean()
+  def dashboard_tls(value, enable_tls) when value in [nil, ""], do: enable_tls
+  def dashboard_tls("false", _enable_tls), do: false
+  def dashboard_tls("true", true), do: true
+
+  def dashboard_tls("true", false),
+    do: raise("MALACHI_DASHBOARD_TLS=true needs the node's own TLS, which is off: there is no certificate to serve")
+
+  def dashboard_tls(other, _enable_tls),
+    do: raise("invalid MALACHI_DASHBOARD_TLS #{inspect(other)} (expected true or false)")
+
+  @doc """
   The cluster's identity as `GET /api/v1/me` reports it, from `MALACHI_CLUSTER_DISPLAY_NAME`,
   `MALACHI_CLUSTER_COLOR` and `MALACHI_CLUSTER_ICON`. Each is `nil` when absent or blank. The color is a
   `#RRGGBB` hex value and the icon a short slug the console maps to an icon (`^[a-z0-9-]{1,32}$`);

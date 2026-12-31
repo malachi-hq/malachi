@@ -38,6 +38,14 @@ defmodule Malachi.Console.ConnectionCap do
     end
   end
 
+  @doc """
+  `admit/1` for what a socket answers when asked for its peer. One that cannot be read has already gone, which the
+  connection finds out by itself.
+  """
+  @spec admit_peer({:ok, {:inet.ip_address() | term(), term()}} | {:error, term()}) :: :ok | :refused
+  def admit_peer({:ok, {address, _port}}) when is_tuple(address), do: admit(address)
+  def admit_peer(_gone), do: :ok
+
   @doc "Stops counting the calling connection."
   @spec release() :: :ok
   def release, do: Slots.give_back(@pool)

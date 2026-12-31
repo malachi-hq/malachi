@@ -6,8 +6,8 @@
 # fixed-size CP cluster); libcluster (epmd strategy) just keeps the peers connected over Erlang
 # distribution. See ./README.md for the rationale and step-by-step deploy.
 #
-# Before applying: set your namespace in the ClusterRoleBinding, replace the Secret values, and point the
-# container image at your build.
+# Before applying: set your namespace in the ClusterRoleBinding, replace the values of the three Secrets, and point
+# the container image at your build.
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -82,6 +82,21 @@ stringData:
       {server, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {fail_if_no_peer_cert, true}, {versions, ['tlsv1.3']}]},
       {client, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {versions, ['tlsv1.3']}]}
     ].
+---
+# The certificate the client protocol (4040) and the console (4041) serve with (mounted at /etc/malachi/tls). REPLACE
+# with one of yours, or have cert-manager write this Secret. It has to name every host a client dials: the pods in
+# the headless service, which is where a routing client is sent, the two Services, and the host of your ingress. For
+# example (namespace "default"):
+#   kubectl create secret tls malachi-tls --cert=server.crt --key=server.key
+# A node reads it at start: after renewing it, restart the pods.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: malachi-tls
+type: kubernetes.io/tls
+stringData:
+  tls.crt: "REPLACE_WITH_SERVER_CERT_PEM"
+  tls.key: "REPLACE_WITH_SERVER_KEY_PEM"
 ---
 # Headless service: stable per-pod DNS (malachi-0.malachi-headless.<ns>.svc.cluster.local) for Erlang
 # distribution and the ra peer set. publishNotReadyAddresses lets peers resolve each other DURING cluster
@@ -176,7 +191,7 @@ spec:
     app: malachi
   sessionAffinity: ClientIP
   ports:
-    - name: http
+    - name: https
       port: 4041
       targetPort: 4041
 ---
@@ -325,6 +340,12 @@ spec:
                   fieldPath: status.podIP
             - name: MALACHI_DIST_INTERFACE
               value: $(POD_IP)
+            # --- Client TLS: the client protocol (4040) and the console (4041) serve with this certificate, from the
+            #     malachi-tls Secret. The node refuses to start without one. ---
+            - name: MALACHI_TLS_CERTFILE
+              value: /etc/malachi/tls/tls.crt
+            - name: MALACHI_TLS_KEYFILE
+              value: /etc/malachi/tls/tls.key
             # --- Inter-node TLS: run Erlang distribution (ra + replication) over mutual TLS instead of
             #     plaintext. Certs + the options file come from the malachi-dist-tls Secret below. ---
             - name: MALACHI_DIST_TLS
@@ -361,16 +382,19 @@ spec:
               value: /etc/malachi/secrets/consumer-pass
             - name: MALACHI_APP_PASS_FILE
               value: /etc/malachi/secrets/app-pass
+          # The console serves HTTPS, and the kubelet does not check the certificate of a probe.
           readinessProbe:
             httpGet:
               path: /ready
               port: 4041
+              scheme: HTTPS
             initialDelaySeconds: 10
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 4041
+              scheme: HTTPS
             initialDelaySeconds: 20
             periodSeconds: 10
           resources:
@@ -389,6 +413,9 @@ spec:
             - name: secrets
               mountPath: /etc/malachi/secrets
               readOnly: true
+            - name: tls
+              mountPath: /etc/malachi/tls
+              readOnly: true
             - name: dist-tls
               mountPath: /etc/malachi/dist
               readOnly: true
@@ -403,6 +430,10 @@ spec:
         - name: secrets
           secret:
             secretName: malachi-secrets
+            defaultMode: 0440
+        - name: tls
+          secret:
+            secretName: malachi-tls
             defaultMode: 0440
         - name: dist-tls
           secret:

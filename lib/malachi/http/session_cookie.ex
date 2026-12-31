@@ -13,6 +13,7 @@ defmodule Malachi.HTTP.SessionCookie do
   """
 
   alias Malachi.I18n
+  alias Malachi.LogThrottle
 
   require Logger
 
@@ -63,21 +64,9 @@ defmodule Malachi.HTTP.SessionCookie do
     :ok
   end
 
-  # True when the interval since the last such warning has passed, and marks now as the last. Two refusals
-  # racing may both win once; the bound is on the rate, not an exact count. :persistent_term is written at most
-  # once an interval, so its global cost on update stays negligible.
   defp claim_csrf_warning do
-    now = System.monotonic_time(:millisecond)
     interval = Application.get_env(:malachi, :dashboard_csrf_warning_interval_ms, 60_000)
-
-    case :persistent_term.get(csrf_warning_key(), nil) do
-      last when is_integer(last) and now - last < interval ->
-        false
-
-      _never_or_stale ->
-        :persistent_term.put(csrf_warning_key(), now)
-        true
-    end
+    LogThrottle.claim?(csrf_warning_key(), interval)
   end
 
   @doc false

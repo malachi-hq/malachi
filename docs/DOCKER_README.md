@@ -204,8 +204,8 @@ volumes:
   malachi-data:
 ```
 
-The image ships its own `HEALTHCHECK` (probing `http://127.0.0.1:4041/health`), so the service needs no
-`healthcheck:` block. To change only its timings, give `interval`, `timeout`, `retries` or `start_period`
+The image ships its own `HEALTHCHECK` (probing `/health` on `127.0.0.1:4041`, over HTTP and then HTTPS), so the
+service needs no `healthcheck:` block. To change only its timings, give `interval`, `timeout`, `retries` or `start_period`
 without a `test`, and Docker keeps the image's probe.
 
 > These compose defaults are fine for test and development; tune them conservatively for production.

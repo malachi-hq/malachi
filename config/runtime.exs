@@ -126,6 +126,8 @@ config :malachi,
   max_auth_frame_size: parse_int.("MALACHI_MAX_AUTH_FRAME_SIZE", 65_536),
   enable_tls: enable_tls,
   require_tls: require_tls,
+  # The console's port follows the node's TLS, with the same certificate (Malachi.Config.dashboard_tls/2).
+  dashboard_tls: Malachi.Config.dashboard_tls(System.get_env("MALACHI_DASHBOARD_TLS"), enable_tls),
   tls_certfile: System.get_env("MALACHI_TLS_CERTFILE"),
   tls_keyfile: System.get_env("MALACHI_TLS_KEYFILE"),
   tls_cacertfile: System.get_env("MALACHI_TLS_CACERTFILE"),

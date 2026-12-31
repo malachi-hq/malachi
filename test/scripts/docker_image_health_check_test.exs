@@ -12,7 +12,7 @@ defmodule DockerImageHealthCheckTest do
   @moduletag :linux
 
   @script Path.expand("../../scripts/docker-image-health-check.sh", __DIR__)
-  @probe ~s(["CMD-SHELL","wget -q -O /dev/null http://127.0.0.1:4041/health || exit 1"])
+  @probe ~s(["CMD-SHELL","wget -q -O /dev/null http://127.0.0.1:4041/health || wget -q --no-check-certificate -O /dev/null https://127.0.0.1:4041/health || exit 1"])
   # start period, interval and timeout in nanoseconds, then the probe: the image's real timings.
   @image_healthcheck "30000000000 30000000000 10000000000 #{@probe}"
   @refused "connect to [::1]:4041: Connection refused"

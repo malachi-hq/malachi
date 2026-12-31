@@ -144,8 +144,8 @@ Current assessments:
   **CVE-2026-124747** (BusyBox `wget`, heap overflow when it resumes an FTP download): **fixed** in the
   `linux/amd64` image, which requires busybox 1.38.0-r13 or newer. The `linux/arm64` image, and images published
   before the fix, carry both flaws but are **not affected**: they run busybox `wget` only in the Docker
-  `HEALTHCHECK`, against the fixed literal URL `http://127.0.0.1:4041/health`, so no attacker-controlled URL
-  reaches it and it never speaks FTP.
+  `HEALTHCHECK`, against the fixed literal URLs `http://127.0.0.1:4041/health` and
+  `https://127.0.0.1:4041/health`, so no attacker-controlled URL reaches it and it never speaks FTP.
 - **CVE-2026-38753** (BusyBox `awk`) and **CVE-2026-38755** (BusyBox `ash`): **fixed** in the `linux/amd64`
   image, **open** in the `linux/arm64` image.
 
