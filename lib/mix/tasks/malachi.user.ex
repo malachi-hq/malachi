@@ -24,7 +24,8 @@ defmodule Mix.Tasks.Malachi.User do
   Options:
 
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
-    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
+    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE` or the file `$RELEASE_COOKIE_FILE` names, else
+      `~/.erlang.cookie`)
     * `--perms`: comma-separated wire permissions for `create` (admin|produce|consume; default
       produce,consume; `--perms ""` for none)
     * `--role`: the console role for `create` (viewer|editor|admin, nested; see

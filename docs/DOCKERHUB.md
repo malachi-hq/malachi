@@ -23,6 +23,7 @@ control plane is replicated by quorum (Raft, via `ra`).
 
 ```bash
 docker run -d --name malachi \
+  --cap-drop ALL \
   -p 127.0.0.1:4040:4040 -p 127.0.0.1:4041:4041 \
   -e MALACHI_ADMIN_PASS="a-long-local-only-password" \
   -e MALACHI_REQUIRE_TLS=false \
@@ -60,21 +61,27 @@ optional:
 
 ```bash
 docker run -d --name malachi \
+  --cap-drop ALL \
   -p 4040:4040 -p 4041:4041 \
   -v /etc/malachi/certs:/certs:ro \
+  -v /etc/malachi/secrets:/run/secrets:ro \
   -e MALACHI_TLS_CERTFILE=/certs/server.pem \
   -e MALACHI_TLS_KEYFILE=/certs/server-key.pem \
   -e MALACHI_ADVERTISED_HOST=broker.example.com \
-  -e MALACHI_ADMIN_PASS="$(openssl rand -base64 32)" \
+  -e MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass \
   hectorcardoso/malachi:latest
 ```
+
+Both ports then serve TLS with that certificate: the console is at `https://broker.example.com:4041`, and plain HTTP is
+refused there. The password comes from a file, so `docker inspect` does not show it. The node runs as uid 1000, which has
+to be able to read the three files.
 
 ## Ports
 
 | Port | What |
 |------|------|
 | `4040` | Binary wire protocol: produce, consume, stream |
-| `4041` | Web console (`MALACHI_CONSOLE_ENABLED=false` turns it off), `/health`, `/ready` and Prometheus `/metrics` |
+| `4041` | Web console (`MALACHI_CONSOLE_ENABLED=false` turns it off), `/health`, `/ready` and Prometheus `/metrics`. HTTPS when the node has TLS |
 
 ## Tags
 
@@ -102,6 +109,7 @@ that is the operation an upgrade performs.
 
 ```bash
 docker run -d --name malachi \
+  --cap-drop ALL \
   -p 127.0.0.1:4040:4040 -p 127.0.0.1:4041:4041 \
   -v malachi-data:/app/data \
   -e MALACHI_LOG_DATA_DIR=/app/data/log \
@@ -131,8 +139,10 @@ worth knowing before the first run:
 | `MALACHI_TCP_PORT` | `4040` | Wire protocol port |
 | `MALACHI_DASHBOARD_PORT` | `4041` | HTTP port: web console, health and metrics |
 | `MALACHI_ADMIN_PASS` | none | Admin password. Required; weak and default values are refused |
+| `MALACHI_ADMIN_PASS_FILE` | none | A file to read it from instead. Every secret has this form |
 | `MALACHI_REQUIRE_TLS` | `true` in prod | Set `false` only for a local container |
-| `MALACHI_TLS_CERTFILE` / `MALACHI_TLS_KEYFILE` | none | Certificate and key, required when TLS is on |
+| `MALACHI_TLS_CERTFILE` / `MALACHI_TLS_KEYFILE` | none | Certificate and key of both ports, required when TLS is on |
+| `MALACHI_DASHBOARD_TLS` | follows TLS | `false` keeps plain HTTP on 4041, for a proxy that ends TLS in front of it |
 | `MALACHI_LOG_DATA_DIR` | under `/tmp` | Where log segments live |
 | `MALACHI_RA_DATA_DIR` | under `/tmp` | Where the replicated control plane lives |
 | `MALACHI_TRACING_ENABLED` | `false` | Turn OpenTelemetry sampling on |
@@ -171,25 +181,33 @@ throughput, authentication, replication and the integrity scrub.
 For three nodes at replication factor 3 on durable volumes, with the same two:
 
 ```bash
-. scripts/cluster_dist_lib.sh && cluster_dist_setup "$PWD/tmp/dist/durable"   # a cookie and TLS certificates for this cluster
+. scripts/cluster_dist_lib.sh   # in bash
+cluster_dist_setup "$PWD/tmp/dist/durable"          # a cookie and TLS certificates for this cluster
+cluster_secrets_setup "$PWD/tmp/secrets/durable"    # the cookie and the users' passwords, in files
 docker compose -f docker-compose.cluster-durable.yml up -d
 deploy/prometheus/create-token.sh --cluster   # once, in the same shell
 ```
 
-The nodes refuse a committed cookie and plaintext distribution between them, so the setup line exports a random
-cookie and writes the certificates the compose file mounts; every call makes new ones, for all three nodes at once.
+The nodes refuse a committed cookie and plaintext distribution between them, so the setup makes a random cookie and
+the certificates the compose file mounts, new ones on every call, for all three nodes at once. The cookie and the
+users' passwords go to files the nodes read, under `tmp/secrets/durable/files`, and the ones already there are kept.
 
 Both stacks are local examples in the same sense as the quick start above, and for the same reasons:
-they carry placeholder credentials that anyone can read in the repository, they set
+the single-node one carries placeholder credentials that anyone can read in the repository, they set
 `MALACHI_REQUIRE_TLS=false`, and Jaeger and Prometheus have no authentication at all. Every port they
-publish is therefore bound to `127.0.0.1`. Override the credentials through the environment before
-either one goes anywhere:
+publish is therefore bound to `127.0.0.1`. Override the credentials of the single-node one through the environment
+before it goes anywhere:
 
 ```bash
 MALACHI_ADMIN_PASS="$(openssl rand -base64 32)" \
 MALACHI_PRODUCER_PASS="$(openssl rand -base64 32)" \
+MALACHI_CONSUMER_PASS="$(openssl rand -base64 32)" \
+MALACHI_APP_PASS="$(openssl rand -base64 32)" \
   docker compose up -d
 ```
+
+The cluster reads its passwords from the files, random ones unless the same variables are set before the first
+`cluster_secrets_setup`; it ignores them at `docker compose up`.
 
 Tracing is off by default in every other setup, and deliberately: the sampler drops every span, so
 the instrumentation on the produce path costs a function call that declines to record. Turn it on
@@ -222,6 +240,8 @@ stacks.
 livenessProbe:  { httpGet: { path: /health, port: 4041 } }
 readinessProbe: { httpGet: { path: /ready,  port: 4041 } }
 ```
+
+With TLS on, add `scheme: HTTPS` to each `httpGet`.
 
 Note that `/metrics` is authenticated and is not a health probe.
 

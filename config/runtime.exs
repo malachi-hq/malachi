@@ -126,6 +126,8 @@ config :malachi,
   max_auth_frame_size: parse_int.("MALACHI_MAX_AUTH_FRAME_SIZE", 65_536),
   enable_tls: enable_tls,
   require_tls: require_tls,
+  # The console's port follows the node's TLS, with the same certificate (Malachi.Config.dashboard_tls/2).
+  dashboard_tls: Malachi.Config.dashboard_tls(System.get_env("MALACHI_DASHBOARD_TLS"), enable_tls),
   tls_certfile: System.get_env("MALACHI_TLS_CERTFILE"),
   tls_keyfile: System.get_env("MALACHI_TLS_KEYFILE"),
   tls_cacertfile: System.get_env("MALACHI_TLS_CACERTFILE"),
@@ -165,7 +167,7 @@ config :malachi,
   cluster_topology: %{
     strategy: cluster_strategy,
     gossip_port: parse_int.("MALACHI_CLUSTER_GOSSIP_PORT", 45_892),
-    gossip_secret: System.get_env("MALACHI_CLUSTER_GOSSIP_SECRET"),
+    gossip_secret: Malachi.Config.secret!("MALACHI_CLUSTER_GOSSIP_SECRET"),
     gossip_multicast_addr: System.get_env("MALACHI_CLUSTER_GOSSIP_MULTICAST_ADDR"),
     kubernetes_selector: System.get_env("MALACHI_CLUSTER_KUBERNETES_SELECTOR"),
     kubernetes_node_basename: System.get_env("MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME"),
@@ -509,11 +511,9 @@ config :malachi,
   dashboard_api_rate_window_ms: parse_int.("MALACHI_DASHBOARD_API_RATE_WINDOW_MS", 60_000),
   api_token_rate_limit: parse_int.("MALACHI_API_TOKEN_RATE_LIMIT", 300),
   api_token_rate_window_ms: parse_int.("MALACHI_API_TOKEN_RATE_WINDOW_MS", 60_000),
-  # Whether the session cookie is marked Secure. Off by default because `Malachi.Console.Endpoint`
-  # has no TLS path, so the transport it actually serves is plain HTTP, and a browser
-  # refuses to store a Secure cookie from a non-trustworthy origin. Turn it on when a TLS-terminating proxy
-  # sits in front, which is the only shape where the console is reached over HTTPS. This deliberately does
-  # not read `enable_tls`: that switch describes the broker listener on another port.
+  # Says that a proxy which terminates TLS stands in front of a console served in plain HTTP: the session cookie is
+  # then marked Secure and HSTS is sent, as they are by themselves when the console serves HTTPS
+  # (Malachi.HTTP.Scheme.https?/0). Never set it otherwise: a browser refuses to store a Secure cookie over HTTP.
   dashboard_secure_cookie: System.get_env("MALACHI_DASHBOARD_SECURE_COOKIE") == "true",
   # CORS configuration
   dashboard_cors_enabled: System.get_env("MALACHI_DASHBOARD_CORS_ENABLED") == "true",
@@ -536,11 +536,8 @@ config :malachi,
        nil -> true
      end),
   hsts_max_age: parse_int.("MALACHI_HSTS_MAX_AGE", 31_536_000),
-  hsts_include_subdomains:
-    (case System.get_env("MALACHI_HSTS_INCLUDE_SUBDOMAINS") do
-       "false" -> false
-       _ -> true
-     end),
+  # Off by default: it would commit every subdomain of the node's name to HTTPS, which is not the node's to decide.
+  hsts_include_subdomains: System.get_env("MALACHI_HSTS_INCLUDE_SUBDOMAINS") == "true",
   # Audit logging configuration
   audit_log_output:
     (case System.get_env("MALACHI_AUDIT_LOG_OUTPUT") do
@@ -560,14 +557,16 @@ config :malachi,
 # BREAKING CHANGE: Production requires explicit password configuration
 # Default passwords removed for security
 
-default_users_env = System.get_env("MALACHI_DEFAULT_USERS")
+# Each of these secrets can come from a file instead, named by the same variable with _FILE at the end
+# (Malachi.Config.fetch_secret/3).
+default_users_env = Malachi.Config.secret!("MALACHI_DEFAULT_USERS")
 disable_default_users = System.get_env("MALACHI_DISABLE_DEFAULT_USERS") == "true"
 
-# Per-user passwords from individual env vars (work in any environment, including prod).
-admin_pass = System.get_env("MALACHI_ADMIN_PASS")
-producer_pass = System.get_env("MALACHI_PRODUCER_PASS")
-consumer_pass = System.get_env("MALACHI_CONSUMER_PASS")
-app_pass = System.get_env("MALACHI_APP_PASS")
+# Per-user passwords, one variable each (work in any environment, including prod).
+admin_pass = Malachi.Config.secret!("MALACHI_ADMIN_PASS")
+producer_pass = Malachi.Config.secret!("MALACHI_PRODUCER_PASS")
+consumer_pass = Malachi.Config.secret!("MALACHI_CONSUMER_PASS")
+app_pass = Malachi.Config.secret!("MALACHI_APP_PASS")
 # The standard users whose password is set explicitly (a nil password is skipped). Producer/consumer/app
 # are optional; the admin is *generated* (see `generate_admin` below) when it has no explicit password.
 explicit_standard_users =

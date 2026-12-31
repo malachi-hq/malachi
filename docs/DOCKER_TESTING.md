@@ -117,9 +117,9 @@ scripts/docker-image-health-check.sh <container>
 ```
 
 Run against a started container, it asserts that the image's own `HEALTHCHECK` turns the container
-healthy. The image probes `http://127.0.0.1:4041/health`; it used to probe `localhost`, which resolves
-to `::1` first inside the container while the dashboard listens on IPv4 only, so a node that served
-fine reported itself unhealthy (#282). Compose files that override the probe hid that, so the check
+healthy. The image probes `/health` on `127.0.0.1:4041`, over HTTP and then HTTPS, so one probe serves a node with
+TLS and one without. It used to probe `localhost`, which resolves to `::1` first inside the container while the
+dashboard listens on IPv4 only, so a node that served fine reported itself unhealthy. Compose files that override the probe hid that, so the check
 first refuses a container whose probe is not the image's (an override, or `--no-healthcheck`), and an
 image with no `HEALTHCHECK` at all.
 
@@ -168,6 +168,7 @@ docker run --rm hectorcardoso/malachi:latest bin/malachi eval ':erlang.system_in
 
 ```bash
 docker run -d --name test-malachi \
+  --cap-drop ALL \
   -p 4040:4040 -p 4041:4041 \
   -e MALACHI_ADMIN_PASS="your_admin_password" \
   -e MALACHI_PRODUCER_PASS="your_producer_password" \

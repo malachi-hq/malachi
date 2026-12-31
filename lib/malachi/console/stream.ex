@@ -159,10 +159,10 @@ defmodule Malachi.Console.Stream do
         {:DOWN, monitor, :process, _hub, _reason} when monitor == state.monitor ->
           resubscribe(conn, state)
 
-        {:tcp_closed, client} when client == state.client ->
+        {closed, client} when closed in [:tcp_closed, :ssl_closed] and client == state.client ->
           {:error, :closed}
 
-        {:tcp_error, client, reason} when client == state.client ->
+        {error, client, reason} when error in [:tcp_error, :ssl_error] and client == state.client ->
           {:error, reason}
 
         # The endpoint is stopping: end the response now, or the node would wait for this stream. The message goes back
@@ -172,7 +172,7 @@ defmodule Malachi.Console.Stream do
           :stopping
 
         # A stream takes nothing from its client. Not asking for more leaves the rest unread in the socket.
-        {:tcp, client, _data} when client == state.client ->
+        {data, client, _data} when data in [:tcp, :ssl] and client == state.client ->
           {:ok, conn, state.last}
       after
         # Waking for an access check sends a heartbeat too: one early comment costs less than keeping two clocks.

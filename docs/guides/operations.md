@@ -40,9 +40,11 @@ routes scripts use (`/topic`, `/rate_limits`, `/users`, `/policies`).
   the storage policy of one topic (`/api/v1/topics/<topic>/policy`), a lookup that waits up to 5 seconds for each
   answer, and opening a record search.
 - **A port it cannot open stops the boot.** A node nobody can ask for its health would pass for a dead one.
-- **Plain HTTP only.** Put it behind a TLS-terminating proxy when it is reached from anywhere but the host, and set
-  `MALACHI_DASHBOARD_SECURE_COOKIE=true` there. The console works at the root of a host name, not under a path
-  prefix. Browsers open six connections to one origin over HTTP/1.1, and every visible tab holds one for its live
+- **HTTPS when the node has TLS**, which production requires, with the same certificate, protocol versions and ciphers
+  as 4040. The certificate has to name the host a browser dials. The port never asks for a client certificate, and it
+  closes a plain HTTP connection: one from another machine is logged, at most once a minute. Probes, scrapers and
+  proxies in front all have to speak HTTPS to it. See [TLS on the HTTP port](#tls-on-the-http-port).
+- **At the root of a host name**, not under a path prefix. Browsers open six connections to one origin over HTTP/1.1, and every visible tab holds one for its live
   stream; a hidden tab gives its own back.
 - **Sessions live on the node that opened them**, so a load balancer in front of several nodes has to keep a browser
   on one of them, by its address or by a cookie of its own; otherwise requests that land on another node answer `401`. An
@@ -92,6 +94,65 @@ routes scripts use (`/topic`, `/rate_limits`, `/users`, `/policies`).
   It lists one node's streams, so ask every node for the whole cluster's. The same streams are counted by
   `malachi_producer_streams_open` and `malachi_producer_streams_total{event}`.
 
+### TLS on the HTTP port
+
+The port follows the node (`MALACHI_ENABLE_TLS`, or `MALACHI_REQUIRE_TLS` in production). What changes that:
+
+| your deployment | set |
+|---|---|
+| browsers reach the node itself | nothing |
+| a proxy in front speaks HTTPS to the node | nothing |
+| a proxy in front ends TLS and speaks plain HTTP to the node | `MALACHI_DASHBOARD_TLS=false` and `MALACHI_DASHBOARD_SECURE_COOKIE=true` |
+| nothing in front, and plain HTTP all the same | `MALACHI_DASHBOARD_TLS=false`: passwords and sessions cross the network in the clear |
+
+`MALACHI_DASHBOARD_TLS=false` warns on every boot of a node with TLS. `true` on a node without TLS, or any other value,
+stops the boot.
+
+- **HSTS lasts.** Over HTTPS, or with `MALACHI_DASHBOARD_SECURE_COOKIE=true`, every answer carries
+  `Strict-Transport-Security`. For a year (`MALACHI_HSTS_MAX_AGE`) a browser that saw it uses HTTPS alone for **every port
+  of that host name**, and nothing served over plain HTTP undoes it. Before you turn the console's TLS off, serve
+  `MALACHI_HSTS_MAX_AGE=0` over HTTPS until the browsers have been back. Subdomains are left out unless
+  `MALACHI_HSTS_INCLUDE_SUBDOMAINS=true`.
+- **Renewing the certificate** takes a restart of the node, one node at a time.
+- **Turning it on in a running cluster.** No node calls another's HTTP port, so nodes with and without TLS on it live
+  together. Start each upgraded node with `MALACHI_DASHBOARD_TLS=false`, which leaves the port as it was. When all are
+  upgraded, take the variable out of one node at a time and move its probes, scrape job and proxy to HTTPS with it.
+
+## Secrets and the cluster cookie
+
+Every secret can come from a file instead of a variable: add `_FILE` to its name, as in
+`MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass` or `RELEASE_COOKIE_FILE`. A variable shows in `docker inspect` and in
+the environment of the node's process; the file shows in neither. The node refuses to start when both forms have a value
+and when the file is missing, cannot be read or is empty. The README has the
+[list of them](../../README.md#secrets-from-files). In a rolling upgrade, move to files only when every node runs a
+release that reads them, and go back to variables before a rollback to one that does not.
+
+However it is given, the cookie is no argument of any process and leaves the environment of the node. The release writes
+it to `home-<node name>/.erlang.cookie`, of mode 0600, in `MALACHI_COOKIE_DIR` (by default `malachi-cookie-<uid>` in the
+temporary directory), where the VM reads it.
+
+`bin/malachi rpc`, `remote`, `stop`, `restart` and `pid` need the cookie too, and do not take it from that file: run them
+with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node, and the same `MALACHI_DIST_TLS` and
+`MALACHI_DIST_TLS_OPTFILE` when its distribution runs over TLS, or they fail with `:noconnection`. In a container they
+have them already. Only for a single node that drew its own cookie do they find it alone, in `COOKIE-<node name>` in the
+same directory.
+
+- **Outside a container set `MALACHI_COOKIE_DIR`** to a directory of the node's account with mode 0700 exactly, or to a
+  path that account can create. The node refuses any other mode, 0755 included. In a shared `/tmp` another account of the
+  machine can create that path first, and the node then refuses to start.
+- **With a read-only root filesystem** give the node a writable `/tmp`, or point `MALACHI_COOKIE_DIR` at a writable path.
+- **In Kubernetes leave `MALACHI_COOKIE_DIR` unset** and mount an in-memory `emptyDir` at `/tmp`, as the
+  [example](../../deploy/kubernetes/README.md) does. What lasts is the Secret the cookie comes from; this directory holds
+  a working copy, written again at every start. If you do set it, name a path the node can create inside
+  another in-memory `emptyDir`: `/cookie/malachi` for one mounted at `/cookie`. The mount point itself belongs to root,
+  and the node refuses it. Never use the data volume: with an `fsGroup`, Kubernetes opens the directory to the group when
+  the next pod mounts the volume, and that pod refuses to start.
+- **The file stays on disk** after the node stops. Where `/tmp` is in memory it goes with the container.
+- **To change the cookie**, stop the node, change the cookie where you set it, then start the node; the nodes of a cluster
+  change together. In that order: with the new cookie `bin/malachi stop` cannot reach a node that runs on the old one.
+- **In daemon mode with `heart`**, use `RELEASE_COOKIE_FILE`. `heart` starts the node again from the environment of the
+  node, which no longer has `RELEASE_COOKIE`.
+
 ## Health checks
 
 Two endpoints, and the difference matters for orchestrators:
@@ -100,6 +161,9 @@ Two endpoints, and the difference matters for orchestrators:
 GET /health   the process is up
 GET /ready    it is ready to serve
 ```
+
+On a node with TLS both are HTTPS: a Kubernetes probe takes `scheme: HTTPS`, and does not check the certificate. The
+image's own health check tries both.
 
 Use `/health` for a liveness probe and `/ready` for readiness. Wiring readiness to `/health` means traffic
 arrives before the node can serve it.
@@ -111,6 +175,14 @@ format**, every series namespaced `malachi_`:
 
 ```bash
 curl -H 'Accept: text/plain' http://localhost:4041/metrics
+```
+
+With TLS on the node that address is `https`, and the scrape job says so:
+
+```yaml
+scheme: https
+tls_config:
+  ca_file: /etc/prometheus/malachi-ca.crt   # when the certificate comes from a CA of your own
 ```
 
 Without that header the same endpoint returns JSON. Either way it needs a
@@ -300,8 +372,8 @@ parameters, events and answers are in `docs/design/operator-interfaces.md`, sect
   and why the search ended. Neither names a key or a record. The audit file is 1 MB by default
   (`MALACHI_AUDIT_LOG_MAX_SIZE_MB`) and its oldest lines go first: size it for how much reading you keep.
 - **The key is in the URL.** A search by key sends it as a query parameter, so a proxy in front of the
-  console may log it. Plain HTTP only for now, like the rest of the console: put a TLS-terminating proxy in
-  front, and keep its access log in mind.
+  console may log it. Over HTTPS when the node has TLS, like the rest of the console; with a proxy in front, keep
+  its access log in mind.
 - **What a search costs, and its limits.** Searches read on the node that serves each range, outside the
   broker's loop but through the process that appends to it, so they are rationed per node: one read at a
   time, then a pause four times as long as the read took (at most 5 s), within
@@ -1534,6 +1606,9 @@ The checks that catch the common mistakes:
       `test.exs`.
 - [ ] **`MALACHI_REQUIRE_TLS` not set to `false`.** It defaults to true in production, so the check is
       that nobody disabled it while debugging certificates.
+- [ ] **`MALACHI_DASHBOARD_TLS` not set to `false`**, unless a proxy that ends TLS is in front of the console.
+- [ ] **Secrets in files** (`MALACHI_ADMIN_PASS_FILE` and the others), and **no Linux capability** left to the container
+      (`--cap-drop ALL`): the node needs none.
 - [ ] **Port 4041 not publicly reachable**, and every operator account holding the least console role it
       needs (`viewer` to read). See [console roles](authentication.md#console-roles).
 - [ ] **`MALACHI_LOG_REPLICATION_FACTOR` at least 3** if you want to survive a node loss. With 2, quorum

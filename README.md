@@ -169,10 +169,6 @@ For a full multi-node deploy, [`deploy/kubernetes/`](deploy/kubernetes/README.md
 CP cluster as a StatefulSet with stable Raft identities, zone-aware placement (`min_domains`), and the
 health/readiness probes wired up.
 
-For a cluster that costs nothing and is torn down after every run, [`deploy/terraform/oci-always-free/`](deploy/terraform/oci-always-free/README.md)
-builds three nodes on Oracle Cloud's Always Free tier, runs the TLS smoke and a node restart under load, prints a report,
-and destroys the cluster. It measures correctness, not throughput: nothing from that rig is a benchmark.
-
 ## 🚀 Quick Start with Docker
 
 **Multi-Architecture Support**: Works on AMD64 (Intel/AMD) and ARM64 (Apple Silicon, AWS Graviton)
@@ -183,6 +179,7 @@ and destroys the cluster. It measures correctness, not throughput: nothing from 
 docker pull hectorcardoso/malachi:latest
 
 docker run \
+  --cap-drop ALL \
   --name malachi \
   -p 127.0.0.1:4040:4040 \
   -p 127.0.0.1:4041:4041 \
@@ -242,7 +239,7 @@ Malachi ships with security hardening on by default:
 - **Connection Controls** - Per-IP and global connection limits to prevent DoS
 - **Input Validation** - Topic name allowlist (path-traversal safe), a configurable frame-size cap, and malformed-frame handling at the connection boundary
 - **Streaming Backpressure** - credit-window flow control on push subscriptions (a slow consumer applies backpressure instead of overflowing)
-- **Web Console Security** - CSP, HSTS, CORS, X-Frame-Options, authentication required by default
+- **Web Console Security** - TLS with the node's certificate, CSP, HSTS, CORS, X-Frame-Options, authentication required by default
 - **Audit Logging** - JSON-formatted security event logging with automatic rotation
 - **Account Lockout** - Progressive lockout after failed authentication attempts
 - **Atom Exhaustion Prevention** - BEAM atom table monitoring with configurable thresholds
@@ -256,7 +253,7 @@ For complete configuration, see [SECURITY.md](SECURITY.md) and the [Security Har
 | Port | Description |
 |------|-------------|
 | 4040 | TCP log protocol (binary) |
-| 4041 | HTTP: the web console and its API, health checks and metrics (see [Operations](docs/guides/operations.md#the-http-endpoint)) |
+| 4041 | HTTP, or HTTPS when the node has TLS: the web console and its API, health checks and metrics (see [Operations](docs/guides/operations.md#the-http-endpoint)) |
 
 ## 📈 Observability
 
@@ -273,6 +270,8 @@ Example k8s probes:
 livenessProbe:  { httpGet: { path: /health, port: 4041 } }
 readinessProbe: { httpGet: { path: /ready,  port: 4041 } }
 ```
+
+On a node with TLS the port serves HTTPS, so the probes say `scheme: HTTPS` inside `httpGet`.
 
 ### Prometheus metrics
 
@@ -304,6 +303,9 @@ scrape_configs:
     authorization: { credentials_file: /etc/prometheus/malachi.token }
     static_configs: [{ targets: ["malachi-host:4041"] }]
 ```
+
+On a node with TLS that is `scheme: https`, with `tls_config: { ca_file: /etc/prometheus/malachi-ca.pem }` when its
+certificate comes from a CA of your own.
 
 ### Telemetry events
 
@@ -380,6 +382,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_CONSUME_LARGE_FRAME_BYTES` | 268435456 | Memory a node gives to reading and opening the frames above 1 MiB for its consumers; at least 4 times `MALACHI_MAX_INFLATED_BATCH_BYTES`, which the default follows |
 | `MALACHI_GROUP_SESSION_MS` | 30000 | How long a group member may go without a heartbeat or a commit before it is evicted, within a third of the session more (at most 10 s); a positive count below 2^32 |
 | `MALACHI_DASHBOARD_PORT` | 4041 | HTTP port: the web console and its API, health checks and metrics |
+| `MALACHI_DASHBOARD_TLS` | _(follows the node's TLS)_ | `false` keeps plain HTTP on that port of a node with TLS, with a warning on every boot; see [Web Console Security](#web-console-security) |
 | `MALACHI_CONSOLE_ENABLED` | true | `false` serves no console pages, no `/api/v1` and no browser login; the rest of the HTTP port stays |
 | `MALACHI_CONSOLE_SAMPLE_MS` | 1000 | How old a sample of costly state the console API reads may be before it is taken again |
 | `MALACHI_CONSOLE_MAX_CONN_PER_IP` | 128 | Connections one address may hold on the HTTP port (an IPv6 client counts by its /64) |
@@ -395,6 +398,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_PRODUCER_PASS` | producer123 | Producer password |
 | `MALACHI_CONSUMER_PASS` | consumer123 | Consumer password |
 | `MALACHI_APP_PASS` | app123 | App password |
+| `MALACHI_ADMIN_PASS_FILE`, and `_FILE` after any other secret | _(unset)_ | The file to read the secret from, see [Secrets from files](#secrets-from-files) |
 | `MALACHI_SESSION_TIMEOUT_SEC` | 3600 | Session timeout (1h) |
 | `MALACHI_ISOLATED_NODE_CUTOFF_MS` | 0 (off) | After this long without the cluster's majority, a node refuses logins and closes its clients' connections until the majority is back; see [Authentication](docs/guides/authentication.md#a-node-cut-off-from-the-cluster) |
 | `MALACHI_ENABLE_TLS` | false | Enable TLS encryption |
@@ -450,7 +454,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 | `MALACHI_DIST_TLS_OPTFILE` | _(unset)_ | The `ssl_dist` options file TLS distribution reads ([example](rel/dist_tls.conf.example)) |
 | `MALACHI_DIST_INTERFACE` | _(unset)_ | IPv4 address epmd and the distribution port bind to (loopback stays open for epmd) |
 | `MALACHI_DIST_BUF_BUSY_LIMIT_KB` | 1024 | How much the VM buffers for one peer before it suspends a sender, in KB (1024 to 1048576). A node can hold this much per peer that stops reading in its buffers alone; see [the operations guide](docs/guides/operations.md#the-distribution-buffer) |
-| `MALACHI_COOKIE_DIR` | `${TMPDIR:-/tmp}/malachi-cookie-<uid>` | Where a single node keeps its cookie (`COOKIE-<node name>`), drawn on its first start and kept after, for `rpc`, `remote` and `stop`; delete the file to draw a new one |
+| `MALACHI_COOKIE_DIR` | `${TMPDIR:-/tmp}/malachi-cookie-<uid>` | The private directory of the file the VM reads the cookie from. Outside a container set it to a directory of the node's account with mode 0700 exactly, or to a path that account can create. A single node also keeps there the cookie it drew on its first start (`COOKIE-<node name>`); delete that file to draw a new one |
 | `MALACHI_CLUSTER_KUBERNETES_SELECTOR` | _(unset)_ | k8s pod selector, e.g. `app=malachi` (kubernetes strategy) |
 | `MALACHI_CLUSTER_KUBERNETES_NODE_BASENAME` | _(unset)_ | k8s node basename, e.g. `malachi` (kubernetes strategy) |
 | `MALACHI_MAX_FRAME_SIZE` | 16777216 | Max request frame bytes (also `:max_frame_size` app env) |
@@ -464,6 +468,7 @@ No default credentials ship. If you have not set `MALACHI_ADMIN_PASS`, Malachi *
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_ADMIN_PASS="your_admin_password" \
   -e MALACHI_DEFAULT_USERS="user1:pass1:produce,consume;user2:pass2:admin" \
   hectorcardoso/malachi:latest
@@ -472,6 +477,28 @@ docker run \
 Format: `username:password:permission1,permission2;...`
 
 Permissions: `admin`, `produce`, `consume`
+
+### Secrets from files
+
+A variable shows in `docker inspect` and in the environment of the process. Each secret can come from a file instead, as
+Docker and Kubernetes mount them, named by the same variable with `_FILE` after it: `MALACHI_ADMIN_PASS_FILE`,
+`MALACHI_PRODUCER_PASS_FILE`, `MALACHI_CONSUMER_PASS_FILE`, `MALACHI_APP_PASS_FILE`, `MALACHI_DEFAULT_USERS_FILE`,
+`MALACHI_CLUSTER_GOSSIP_SECRET_FILE` and `RELEASE_COOKIE_FILE`.
+
+```bash
+docker run \
+  --cap-drop ALL \
+  -v /etc/malachi/secrets:/run/secrets:ro \
+  -v /etc/malachi/certs:/certs:ro \
+  -e MALACHI_TLS_CERTFILE=/certs/server.pem \
+  -e MALACHI_TLS_KEYFILE=/certs/server-key.pem \
+  -e MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass \
+  hectorcardoso/malachi:latest
+```
+
+The line breaks at the end of the file are left out. The node refuses to start when both forms of a secret have a value,
+and when the file is missing, cannot be read or is empty. In the image the node runs as uid 1000, which has to be able to
+read it, the certificate and its key.
 
 ## 🔒 TLS/SSL Encryption
 
@@ -489,6 +516,7 @@ Permissions: `admin`, `produce`, `consume`
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -p 4040:4040 \
   -v $(pwd)/priv/cert:/certs \
   -e MALACHI_ADMIN_PASS="your_secure_password" \
@@ -580,8 +608,13 @@ refusals happen before the node listens. Reading the options file whole and comp
 `MALACHI_TLS_CACERTFILE` happen once the VM runs, after its distribution port has opened, and refuse the node then.
 
 A refused node exits with status 78 and one line saying what to set; under systemd, `RestartPreventExitStatus=78`
-keeps it from restarting into the same refusal. The cookie still reaches the VM as a process argument, so it shows
-in `ps` on the host.
+keeps it from restarting into the same refusal.
+
+The cookie is never an argument of a process. The release writes it to a file of mode 0600 under `MALACHI_COOKIE_DIR`,
+where the VM reads it, and takes it out of the environment of the node. The file stays when the node stops. Run
+`bin/malachi rpc`, `remote` and `stop` with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node, and the same
+`MALACHI_DIST_TLS` and `MALACHI_DIST_TLS_OPTFILE` when its distribution runs over TLS. To change the
+cookie, stop the node, change it where you set it, then start the node.
 
 A single node needs none of this: without `RELEASE_COOKIE` it draws a random cookie on its first start and keeps it
 where `bin/malachi rpc`, `remote` and `stop` read it (`MALACHI_COOKIE_DIR`, one file per node name); delete that file
@@ -594,18 +627,31 @@ distribution too: run them with `MALACHI_DIST_TLS=true` and
 `ELIXIR_ERL_OPTIONS="-proto_dist inet_tls -ssl_dist_optfile <options file>"`.
 
 **Upgrading a plaintext cluster.** A node without TLS cannot join a TLS cluster, nor the reverse, so the move takes
-a full stop and start: set the same `RELEASE_COOKIE`, `MALACHI_DIST_TLS=true` and options file on every node, stop
-them all, and start them all. `MALACHI_DIST_TLS=false` keeps a cluster on plaintext meanwhile.
+a full stop and start: stop every node, set the same `RELEASE_COOKIE`, `MALACHI_DIST_TLS=true` and options file on each,
+and start them all. In that order, since `bin/malachi stop` reaches a node only with the settings it runs on. `MALACHI_DIST_TLS=false` keeps a cluster on plaintext meanwhile.
 
 **Changing a refused cookie.** A cluster running on a cookie this release refuses (the Kubernetes example's
 placeholder, a value from this repository, or one under 20 bytes) has to change it on every node at once, since
-nodes on different cookies cannot talk: set the new `RELEASE_COOKIE` everywhere, stop them all, and start them all.
+nodes on different cookies cannot talk: stop them all, set the new `RELEASE_COOKIE` everywhere, and start them all.
+Stop them before you install this release, whose `bin/malachi stop` refuses the old cookie too, or stop them with a
+signal, as `systemctl stop`, `docker stop` and the deletion of a pod do.
 That holds whether the cluster moves to TLS at the same time or stays on plaintext with `MALACHI_DIST_TLS=false`.
+
+<a id="web-console-security"></a>
 
 ## 🔐 Web Console Security
 
 The web console and its API (port 4041) require authentication in production: without a session only the page
 itself loads, which holds no data. Set `MALACHI_DASHBOARD_AUTH_ENABLED=false` only for local development.
+
+With TLS on the node, which production requires, the port serves HTTPS with the node's certificate, marks the session
+cookie `Secure` and sends HSTS. It never asks a browser for a certificate, and it closes a plain HTTP connection. The
+examples below are of a node on your own machine without TLS; with it they say `https`, and `curl` takes `--cacert` for a
+CA of your own.
+
+Two settings are for a proxy that ends TLS in front of the node. `MALACHI_DASHBOARD_TLS=false` keeps plain HTTP on the
+port of a node with TLS, and warns on every boot. `MALACHI_DASHBOARD_SECURE_COOKIE=true` says the browser reaches that
+proxy over HTTPS, which the node cannot see.
 
 ### Required Configuration
 
@@ -613,6 +659,7 @@ You **MUST** configure credentials when deploying to production:
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_DEFAULT_USERS="admin:your_strong_password:admin" \
   hectorcardoso/malachi:latest
 ```
@@ -693,13 +740,15 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:4041/api/v1/me
 | `MALACHI_API_TOKEN_RATE_WINDOW_MS` | `60000` | API token rate limit window (1 minute) |
 | `MALACHI_DASHBOARD_CORS_ENABLED` | `false` | Enable CORS for `/metrics` |
 | `MALACHI_DASHBOARD_CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
-| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Mark the session cookie `Secure`. Set it only behind a TLS-terminating proxy: the HTTP port itself serves plain HTTP, and a browser refuses to store a `Secure` cookie from a plain-HTTP origin, which makes login fail with no error. |
+| `MALACHI_DASHBOARD_TLS` | _(follows the node's TLS)_ | `false` keeps plain HTTP on the port of a node with TLS. `true` on a node without TLS stops the boot |
+| `MALACHI_DASHBOARD_SECURE_COOKIE` | `false` | Say that a proxy in front serves the console over HTTPS: the session cookie is marked `Secure` and HSTS is sent although the port serves plain HTTP. Not needed when the port has TLS. A browser that reaches the port over plain HTTP refuses to store such a cookie, and its login fails |
 | `MALACHI_DASHBOARD_CSP` | (strict default, see [CSP](#content-security-policy-csp)) | Replaces the Content-Security-Policy of the HTTP port. Unset or blank keeps the default; a policy with `'unsafe-inline'`, `'unsafe-eval'` or `'unsafe-hashes'` is honored but warned about at boot |
 | `MALACHI_DASHBOARD_MAX_HEADER_COUNT` | `50` | Max header lines in one request; past it the node answers 431 |
 | `MALACHI_DASHBOARD_MAX_HEADER_LINE_SIZE` | `10000` | Max bytes in one request or header line; past it the node answers 414 or 431. At most 1048576; a larger value falls back to the default with a warning |
 | `MALACHI_DASHBOARD_MAX_HEADER_SIZE` | `32768` | Max bytes across all header names and values; past it the node answers 431. The three header limits are read when the node starts, and zero or a negative value falls back to its default with a warning |
-| `MALACHI_HSTS_ENABLED` | `true` | Enable HTTP Strict Transport Security |
-| `MALACHI_HSTS_MAX_AGE` | `31536000` | HSTS max-age (1 year) |
+| `MALACHI_HSTS_ENABLED` | `true` | Send HTTP Strict Transport Security where the console is reached over HTTPS |
+| `MALACHI_HSTS_MAX_AGE` | `31536000` | HSTS max-age (1 year). A browser that saw it uses HTTPS alone for every port of that host name until then; serve `0` over HTTPS before turning TLS off |
+| `MALACHI_HSTS_INCLUDE_SUBDOMAINS` | `false` | `true` extends HSTS to every subdomain of the console's host name |
 
 ### Disabling Authentication (NOT RECOMMENDED)
 
@@ -707,6 +756,7 @@ For development environments only:
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_DASHBOARD_AUTH_ENABLED=false \
   hectorcardoso/malachi:latest
 ```
@@ -737,7 +787,7 @@ All HTTP responses include comprehensive security headers:
 - **X-XSS-Protection**: Legacy XSS protection
 - **Referrer-Policy**: Controls referrer information
 - **Permissions-Policy**: Denies every powerful browser feature (camera, microphone, geolocation, USB, payment and the rest), none of which the console uses
-- **Strict-Transport-Security (HSTS)**: Enforces HTTPS (when TLS enabled)
+- **Strict-Transport-Security (HSTS)**: Enforces HTTPS, where the console is reached over it
 
 ### CORS Configuration
 
@@ -745,6 +795,7 @@ For web applications accessing metrics:
 
 ```bash
 docker run \
+  --cap-drop ALL \
   -e MALACHI_DASHBOARD_CORS_ENABLED=true \
   -e MALACHI_DASHBOARD_CORS_ORIGINS="https://app.example.com,https://admin.example.com" \
   hectorcardoso/malachi:latest
@@ -860,7 +911,9 @@ Malachi.AuditLog.get_stats()
 - [ ] **Enable TLS encryption** (`MALACHI_ENABLE_TLS=true`)
 - [ ] **Use strong passwords** (min 16 characters, mix of letters/numbers/symbols)
 - [ ] **Configure HTTP authentication** (never disable in production)
-- [ ] **Enable HSTS** when using TLS (`MALACHI_HSTS_ENABLED=true`)
+- [ ] **Leave TLS on for the console** (`MALACHI_DASHBOARD_TLS` unset), or put a proxy that ends TLS in front of it
+- [ ] **Give secrets in files** ([Secrets from files](#secrets-from-files)), not in variables
+- [ ] **Drop the Linux capabilities** of the container (`--cap-drop ALL`)
 - [ ] **Restrict CORS origins** (whitelist specific domains)
 - [ ] **Enable audit logging** (`MALACHI_AUDIT_LOG_OUTPUT=both`)
 - [ ] **Monitor audit logs** for suspicious activity

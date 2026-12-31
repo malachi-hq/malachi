@@ -5,10 +5,20 @@ defmodule Malachi.TLSEnforcementTest do
   # different seed order (a flaky, order-dependent failure).
   use ExUnit.Case, async: false
 
+  alias Malachi.HTTP.Scheme
   alias Malachi.HTTP.SecurityHeaders
+  alias Malachi.HTTP.SessionCookie
 
   # Every :malachi TLS/HSTS key these tests read or write; snapshotted and restored around each test.
-  @tls_keys [:enable_tls, :require_tls, :hsts_enabled, :hsts_include_subdomains]
+  @tls_keys [
+    :enable_tls,
+    :require_tls,
+    :dashboard_tls,
+    :dashboard_secure_cookie,
+    :hsts_enabled,
+    :hsts_max_age,
+    :hsts_include_subdomains
+  ]
 
   setup do
     original = Map.new(@tls_keys, fn key -> {key, Application.fetch_env(:malachi, key)} end)
@@ -51,9 +61,11 @@ defmodule Malachi.TLSEnforcementTest do
       assert fail == false
     end
 
-    test "HSTS include_subdomains defaults to true" do
-      include = Application.get_env(:malachi, :hsts_include_subdomains, true)
-      assert include == true
+    test "HSTS leaves the subdomains out by default" do
+      Application.put_env(:malachi, :dashboard_tls, true)
+      assert [{_header, "max-age=31536000"}] = SecurityHeaders.build_hsts_header()
+      Application.delete_env(:malachi, :hsts_include_subdomains)
+      assert [{_header, "max-age=31536000"}] = SecurityHeaders.build_hsts_header()
     end
   end
 
@@ -74,7 +86,7 @@ defmodule Malachi.TLSEnforcementTest do
 
   describe "HSTS header configuration" do
     test "HSTS header includes includeSubDomains when configured" do
-      Application.put_env(:malachi, :enable_tls, true)
+      Application.put_env(:malachi, :dashboard_tls, true)
       Application.put_env(:malachi, :hsts_enabled, true)
       Application.put_env(:malachi, :hsts_include_subdomains, true)
 
@@ -84,7 +96,7 @@ defmodule Malachi.TLSEnforcementTest do
     end
 
     test "HSTS header excludes includeSubDomains when disabled" do
-      Application.put_env(:malachi, :enable_tls, true)
+      Application.put_env(:malachi, :dashboard_tls, true)
       Application.put_env(:malachi, :hsts_enabled, true)
       Application.put_env(:malachi, :hsts_include_subdomains, false)
 
@@ -93,11 +105,36 @@ defmodule Malachi.TLSEnforcementTest do
       refute String.contains?(value, "includeSubDomains")
     end
 
-    test "HSTS header not sent when TLS disabled" do
-      Application.put_env(:malachi, :enable_tls, false)
+    # The cookie's Secure and HSTS answer the same question, in each of its four cases, and the broker's own switch
+    # answers neither.
+    for {tls, proxy, https} <- [
+          {false, false, false},
+          {false, true, true},
+          {true, false, true},
+          {true, true, true}
+        ] do
+      test "console TLS #{tls}, proxy #{proxy}: HTTPS is #{https}" do
+        Application.put_env(:malachi, :enable_tls, not unquote(https))
+        Application.put_env(:malachi, :dashboard_tls, unquote(tls))
+        Application.put_env(:malachi, :dashboard_secure_cookie, unquote(proxy))
 
-      headers = SecurityHeaders.build_hsts_header()
-      assert headers == []
+        assert Scheme.https?() == unquote(https)
+        assert SecurityHeaders.build_hsts_header() != [] == unquote(https)
+        assert String.contains?(SessionCookie.set("t"), "; Secure") == unquote(https)
+        assert String.contains?(SessionCookie.clear(), "; Secure") == unquote(https)
+      end
+    end
+
+    test "a max age of zero is sent, which is how a browser is told to forget" do
+      Application.put_env(:malachi, :dashboard_tls, true)
+      Application.put_env(:malachi, :hsts_max_age, 0)
+      assert SecurityHeaders.build_hsts_header() == [{"strict-transport-security", "max-age=0"}]
+    end
+
+    test "HSTS can be turned off over HTTPS" do
+      Application.put_env(:malachi, :dashboard_tls, true)
+      Application.put_env(:malachi, :hsts_enabled, false)
+      assert SecurityHeaders.build_hsts_header() == []
     end
   end
 

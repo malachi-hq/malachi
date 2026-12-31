@@ -385,6 +385,8 @@ defmodule Malachi.Console.EndpointTest do
 
       assert Assets.published(key) == :absent
       assert opts[:scheme] == :http
+      assert opts[:thousand_island_options][:transport_options] == []
+      refute Keyword.has_key?(opts[:thousand_island_options], :transport_module)
       assert opts[:startup_log] == false
       assert opts[:http_options] == [compress: false, log_protocol_errors: false]
     end

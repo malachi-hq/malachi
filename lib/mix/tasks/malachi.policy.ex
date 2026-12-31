@@ -48,7 +48,8 @@ defmodule Mix.Tasks.Malachi.Policy do
   Options:
 
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
-    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
+    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE` or the file `$RELEASE_COOKIE_FILE` names, else
+      `~/.erlang.cookie`)
 
   The target node must be **named** (a release, or `iex --name ... -S mix`).
   """

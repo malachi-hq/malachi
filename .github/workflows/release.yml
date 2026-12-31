@@ -7,8 +7,7 @@ name: Release & Publish
 # holds the rule; a release sets the version in mix.exs, commits the bump to main, tags it and builds the image
 # from the tag. The image of main itself is docker-build.yml's, tagged `main` and `sha-<sha>`, never a version.
 #
-# main takes changes only through a reviewed pull request, and the daily OCI run executes whatever main holds, so
-# no workflow token may write to it. The bump is the one exception, and it is pushed with a short-lived token of
+# main takes changes only through a reviewed pull request, so no workflow token may write to it. The bump is the one exception, and it is pushed with a short-lived token of
 # the malachi-release GitHub App, the only actor the branch protection lets skip the pull request. The App's key
 # lives in the `release` environment, whose deployment branches are main alone: a workflow running for a pull
 # request cannot read it. That is why this runs on a push to main and not on the pull request's closed event,

@@ -6,7 +6,8 @@
 # fixed-size CP cluster); libcluster (epmd strategy) just keeps the peers connected over Erlang
 # distribution. See ./README.md for the rationale and step-by-step deploy.
 #
-# Before applying: set your namespace in the ClusterRoleBinding, replace the Secret values, and point the
+# Before applying: set your namespace in the ClusterRoleBinding, replace the values of the three Secrets (or
+# delete from this file each one you create apart, or applying it puts the placeholders over yours), and point the
 # container image at your build.
 ---
 apiVersion: v1
@@ -82,6 +83,21 @@ stringData:
       {server, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {fail_if_no_peer_cert, true}, {versions, ['tlsv1.3']}]},
       {client, [{certfile, "/etc/malachi/dist/node.crt"}, {keyfile, "/etc/malachi/dist/node.key"}, {cacertfile, "/etc/malachi/dist/ca.crt"}, {verify, verify_peer}, {versions, ['tlsv1.3']}]}
     ].
+---
+# The certificate the client protocol (4040) and the console (4041) serve with (mounted at /etc/malachi/tls). REPLACE
+# with one of yours, or have cert-manager write this Secret. It has to name every host a client dials: the pods in
+# the headless service, which is where a routing client is sent, the two Services, and the host of your ingress. For
+# example (namespace "default"):
+#   kubectl create secret tls malachi-tls --cert=server.crt --key=server.key
+# A node reads it at start: after renewing it, restart the pods.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: malachi-tls
+type: kubernetes.io/tls
+stringData:
+  tls.crt: "REPLACE_WITH_SERVER_CERT_PEM"
+  tls.key: "REPLACE_WITH_SERVER_KEY_PEM"
 ---
 # Headless service: stable per-pod DNS (malachi-0.malachi-headless.<ns>.svc.cluster.local) for Erlang
 # distribution and the ra peer set. publishNotReadyAddresses lets peers resolve each other DURING cluster
@@ -176,7 +192,7 @@ spec:
     app: malachi
   sessionAffinity: ClientIP
   ports:
-    - name: http
+    - name: https
       port: 4041
       targetPort: 4041
 ---
@@ -235,6 +251,13 @@ spec:
         # placement falls back to no-spread (surfaced as domain violations in the metrics).
         - name: zone-init
           image: bitnami/kubectl:1.30
+          # Neither container needs a Linux capability, nor a path of the image to write: what a pod writes is under
+          # the mounts below.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           command:
             - /bin/sh
             - -c
@@ -244,12 +267,23 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # kubectl keeps a cache under HOME, and a failure here is not fatal: without a HOME it can write, the
+            # zone could be left empty and nothing would say so.
+            - name: HOME
+              value: /tmp
           volumeMounts:
             - name: shared
               mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: malachi
           image: hectorcardoso/malachi:latest # <-- replace with your image
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           # Fold the injected zone into MALACHI_LOG_ATTRIBUTES, then exec the release.
           command:
             - /bin/sh
@@ -293,11 +327,10 @@ spec:
             #     Service below is only for the first contact. A node with peers refuses to start without it.
             - name: MALACHI_ADVERTISED_HOST
               value: $(POD_NAME).malachi-headless.$(POD_NAMESPACE).svc.cluster.local
-            - name: RELEASE_COOKIE
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: release-cookie
+            # Read from the mounted Secret, as the passwords below are, so none of them is in the environment of a
+            # process or in the pod's description.
+            - name: RELEASE_COOKIE_FILE
+              value: /etc/malachi/secrets/release-cookie
             - name: ERL_AFLAGS
               value: "-kernel inet_dist_listen_min 9100 inet_dist_listen_max 9100"
             # epmd and the distribution port listen on the pod IP alone (rel/env.sh.eex), the address the pod's
@@ -308,6 +341,12 @@ spec:
                   fieldPath: status.podIP
             - name: MALACHI_DIST_INTERFACE
               value: $(POD_IP)
+            # --- Client TLS: the client protocol (4040) and the console (4041) serve with this certificate, from the
+            #     malachi-tls Secret. The node refuses to start without one. ---
+            - name: MALACHI_TLS_CERTFILE
+              value: /etc/malachi/tls/tls.crt
+            - name: MALACHI_TLS_KEYFILE
+              value: /etc/malachi/tls/tls.key
             # --- Inter-node TLS: run Erlang distribution (ra + replication) over mutual TLS instead of
             #     plaintext. Certs + the options file come from the malachi-dist-tls Secret below. ---
             - name: MALACHI_DIST_TLS
@@ -336,36 +375,27 @@ spec:
             - name: MALACHI_LOG_PLACEMENT_POLICY
               value: soft # 'hard' fails a produce that cannot span 2 zones
             # --- Auth: every seed user needs a non-default password (the prod validator raises otherwise) ---
-            - name: MALACHI_ADMIN_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: admin-pass
-            - name: MALACHI_PRODUCER_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: producer-pass
-            - name: MALACHI_CONSUMER_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: consumer-pass
-            - name: MALACHI_APP_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: malachi-secrets
-                  key: app-pass
+            - name: MALACHI_ADMIN_PASS_FILE
+              value: /etc/malachi/secrets/admin-pass
+            - name: MALACHI_PRODUCER_PASS_FILE
+              value: /etc/malachi/secrets/producer-pass
+            - name: MALACHI_CONSUMER_PASS_FILE
+              value: /etc/malachi/secrets/consumer-pass
+            - name: MALACHI_APP_PASS_FILE
+              value: /etc/malachi/secrets/app-pass
+          # The console serves HTTPS, and the kubelet does not check the certificate of a probe.
           readinessProbe:
             httpGet:
               path: /ready
               port: 4041
+              scheme: HTTPS
             initialDelaySeconds: 10
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 4041
+              scheme: HTTPS
             initialDelaySeconds: 20
             periodSeconds: 10
           resources:
@@ -379,12 +409,33 @@ spec:
               mountPath: /app/data
             - name: shared
               mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
+            - name: secrets
+              mountPath: /etc/malachi/secrets
+              readOnly: true
+            - name: tls
+              mountPath: /etc/malachi/tls
+              readOnly: true
             - name: dist-tls
               mountPath: /etc/malachi/dist
               readOnly: true
       volumes:
         - name: shared
           emptyDir: {}
+        # In memory, so nothing a node writes to /tmp reaches the host's disk.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: secrets
+          secret:
+            secretName: malachi-secrets
+            defaultMode: 0440
+        - name: tls
+          secret:
+            secretName: malachi-tls
+            defaultMode: 0440
         - name: dist-tls
           secret:
             secretName: malachi-dist-tls

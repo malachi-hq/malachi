@@ -7,8 +7,19 @@
 # EMPTY every time a container restarts. That is the right trade for measuring and the wrong one for
 # anything you want to keep, which is why this is a separate file rather than a flag on that one.
 #
+#   . scripts/cluster_dist_lib.sh   # in bash
+#   cluster_dist_setup "$PWD/tmp/dist/durable" && cluster_secrets_setup "$PWD/tmp/secrets/durable"
 #   docker compose -f docker-compose.cluster-durable.yml up -d
 #   deploy/prometheus/create-token.sh --cluster   # once, so Prometheus may scrape the nodes
+#
+# The admin's password is then in tmp/secrets/durable/files/admin-pass, a random one unless MALACHI_ADMIN_PASS was set
+# in the shell the first time. The nodes read it, the other users' and the cookie from files, so no secret is in the
+# environment of a container or in `docker inspect`.
+#
+# Volumes an earlier release made keep their accounts and passwords. Before the first cluster_secrets_setup over them,
+# export the passwords in use in MALACHI_ADMIN_PASS, MALACHI_PRODUCER_PASS, MALACHI_CONSUMER_PASS and MALACHI_APP_PASS,
+# or the files hold random ones that no account has. The defaults were malachi-local-only-admin, -producer, -consumer
+# and -app.
 #
 # Then: the dashboard on 4041 (node 1), traces at http://localhost:16686, metrics at
 # http://localhost:9090. Restart the whole thing and the data is still there.
@@ -22,12 +33,12 @@ x-malachi-node: &malachi-node
     # Erlang distribution: an Elixir release derives its node name from RELEASE_NODE plus the
     # container hostname, so these three come up as malachi@malachi1..3, which is exactly what
     # MALACHI_LOG_NODES names below. The image ships no cookie, and a clustered node refuses a committed
-    # one, so the cookie and the TLS distribution certificates come from scripts/cluster_dist_lib.sh, a fresh
-    # pair per setup (#385); DIST_TLS=0 there sets the explicit plaintext opt-out instead.
+    # one, so the cookie and the TLS distribution certificates come from scripts/cluster_dist_lib.sh;
+    # DIST_TLS=0 there sets the explicit plaintext opt-out instead.
     RELEASE_DISTRIBUTION: sname
     RELEASE_NODE: malachi
-    RELEASE_COOKIE: "${MALACHI_COOKIE:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}"
-    MALACHI_DIST_TLS: "${MALACHI_DIST_TLS:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}"
+    RELEASE_COOKIE_FILE: /run/secrets/cookie
+    MALACHI_DIST_TLS: "${MALACHI_DIST_TLS:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}"
     MALACHI_DIST_TLS_OPTFILE: /dist/dist_tls.conf
     # No value: it reaches the node only when the shell sets it, and the release's default applies otherwise.
     MALACHI_DIST_BUF_BUSY_LIMIT_KB:
@@ -53,17 +64,19 @@ x-malachi-node: &malachi-node
     # the Kubernetes manifest.
     MALACHI_RA_DATA_DIR: /app/data/ra
     MALACHI_LOG_DATA_DIR: /app/data/log
-    MALACHI_ADMIN_PASS: ${MALACHI_ADMIN_PASS:-malachi-local-only-admin}
-    MALACHI_PRODUCER_PASS: ${MALACHI_PRODUCER_PASS:-malachi-local-only-producer}
-    MALACHI_CONSUMER_PASS: ${MALACHI_CONSUMER_PASS:-malachi-local-only-consumer}
-    MALACHI_APP_PASS: ${MALACHI_APP_PASS:-malachi-local-only-app}
+    MALACHI_ADMIN_PASS_FILE: /run/secrets/admin-pass
+    MALACHI_PRODUCER_PASS_FILE: /run/secrets/producer-pass
+    MALACHI_CONSUMER_PASS_FILE: /run/secrets/consumer-pass
+    MALACHI_APP_PASS_FILE: /run/secrets/app-pass
     # The image runs the prod release, and prod requires TLS unless told otherwise. Plaintext is right
     # for a stack on your own machine and wrong for anything else, so turning it back on takes
     # MALACHI_REQUIRE_TLS=true AND certificates: setting MALACHI_TLS_CERTFILE and MALACHI_TLS_KEYFILE
     # alone leaves this false and the broker still serving plaintext, which is the failure that looks
     # like success. Overridable from the environment for that reason, rather than hardcoded here where
-    # it could only be changed by editing the file. Note this covers the client protocol only; Erlang
-    # distribution between the three nodes has its own switch (MALACHI_DIST_TLS).
+    # it could only be changed by editing the file. It covers the client protocol and the
+    # console's port (4041), which then answers HTTPS alone: deploy/prometheus/cluster.yml needs `scheme: https` with a
+    # `tls_config` too, or MALACHI_DASHBOARD_TLS=false here keeps that port in plain HTTP. Erlang distribution between
+    # the three nodes has its own switch (MALACHI_DIST_TLS).
     MALACHI_REQUIRE_TLS: "${MALACHI_REQUIRE_TLS:-false}"
     # Every node traces into the same Jaeger, so a produce that fans out to the other two shows up as
     # one trace spanning all three rather than as three unrelated ones.
@@ -75,6 +88,9 @@ x-malachi-node: &malachi-node
   restart: on-failure
   security_opt:
     - no-new-privileges:true
+  # The node runs as a user of its own and binds ports above 1024, so it needs no Linux capability.
+  cap_drop:
+    - ALL
   # The same hardening the single-node stack has had, and the one it was missing: this is the stack
   # shaped like a real deployment, so it is the one where a writable root filesystem matters most.
   # The per-node volume mounted at /app/data is the single writable persistent path; /tmp is a
@@ -104,14 +120,15 @@ services:
     # are interchangeable to a client ON the compose network, which is the sense the cluster cares
     # about: a write through any of them is quorum-replicated across all three. Publish the other two
     # if you want to drive them from outside.
-    # Loopback, for the same reason as the single-node stack: placeholder credentials from a public
-    # file, TLS off, and unauthenticated Jaeger and Prometheus beside it.
+    # Loopback, for the same reason as the single-node stack: TLS off, and unauthenticated Jaeger and
+    # Prometheus beside it.
     ports:
       - "127.0.0.1:4040:4040"
       - "127.0.0.1:4041:4041"
     volumes:
       - malachi-durable-1:/app/data
-      - "${MALACHI_DIST_DIR:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}:/dist:ro"
+      - "${MALACHI_DIST_DIR:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}:/dist:ro"
+      - "${MALACHI_SECRETS_DIR:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}:/run/secrets:ro"
 
   malachi2:
     <<: *malachi-node
@@ -123,7 +140,8 @@ services:
       MALACHI_ADVERTISED_HOST: malachi2
     volumes:
       - malachi-durable-2:/app/data
-      - "${MALACHI_DIST_DIR:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}:/dist:ro"
+      - "${MALACHI_DIST_DIR:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}:/dist:ro"
+      - "${MALACHI_SECRETS_DIR:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}:/run/secrets:ro"
 
   malachi3:
     <<: *malachi-node
@@ -135,7 +153,8 @@ services:
       MALACHI_ADVERTISED_HOST: malachi3
     volumes:
       - malachi-durable-3:/app/data
-      - "${MALACHI_DIST_DIR:?set up this run first: . scripts/cluster_dist_lib.sh && cluster_dist_setup $$PWD/tmp/dist/durable}:/dist:ro"
+      - "${MALACHI_DIST_DIR:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}:/dist:ro"
+      - "${MALACHI_SECRETS_DIR:?set up this cluster first, see the head of docker-compose.cluster-durable.yml}:/run/secrets:ro"
 
   jaeger:
     image: jaegertracing/all-in-one:1.60

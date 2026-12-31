@@ -406,8 +406,9 @@ token by the same digest, and a revocation by its owner and name; none of them h
 
 ### Send it over TLS
 
-Whoever holds a token is its reader, for as long as it lives. The HTTP port serves plain HTTP, so
-outside a private network put a proxy that terminates TLS in front of them.
+Whoever holds a token is its reader, for as long as it lives. With TLS on the node the HTTP port
+serves HTTPS; without it, or with `MALACHI_DASHBOARD_TLS=false`, put a proxy that ends TLS in front of the port outside a
+private network ([TLS on the HTTP port](operations.md#tls-on-the-http-port)).
 
 ### Upgrading to API tokens
 

@@ -871,6 +871,7 @@
   "tui.too_small": "This window is too small. It takes %{columns} columns and %{rows} rows.",
   "tui.topic": "Choose the topic",
   "tui.topic.records": "See the records of the topic",
+  "tui.untrusted": "The certificate of the node is not trusted. If its CA is your own, start malachi-tui with --ca-file and the CA's file.",
   "tui.up": "Up",
   "tui.view_next": "Next view",
   "tui.view_previous": "Previous view",

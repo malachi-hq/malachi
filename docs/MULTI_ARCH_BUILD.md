@@ -120,10 +120,10 @@ docker run --rm hectorcardoso/malachi:latest uname -m
 
 ```bash
 # Force ARM64 even on AMD64
-docker run --platform linux/arm64 hectorcardoso/malachi:latest
+docker run --platform linux/arm64 --cap-drop ALL -e MALACHI_REQUIRE_TLS=false hectorcardoso/malachi:latest
 
 # Force AMD64 even on ARM64 (with QEMU emulation)
-docker run --platform linux/amd64 hectorcardoso/malachi:latest
+docker run --platform linux/amd64 --cap-drop ALL -e MALACHI_REQUIRE_TLS=false hectorcardoso/malachi:latest
 ```
 
 ## Automation with GitHub Actions

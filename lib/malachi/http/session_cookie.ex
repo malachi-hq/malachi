@@ -3,22 +3,23 @@ defmodule Malachi.HTTP.SessionCookie do
   The `malachi_token` cookie a browser login sets: how it is written, how it is cleared, and the warnings
   about a `Secure` setting that does not match how the browser reached the node.
 
-  `; Secure` comes from the node's own setting (`:dashboard_secure_cookie`, `MALACHI_DASHBOARD_SECURE_COOKIE`)
-  and from nothing else. The HTTP listener serves plain HTTP, so it is reached over HTTPS only behind a proxy
-  that terminates TLS, and that is a fact about the deployment which only the operator can state. Reading
-  `:enable_tls`, the broker's switch for another port, would mark the cookie `Secure` over plain HTTP, which
-  browsers refuse to store.
+  The cookie is `Secure` when the browser arrives over HTTPS (`Malachi.HTTP.Scheme.https?/0`): the listener serves
+  it, or the operator said that a proxy in front does. Reading `:enable_tls`, the broker's switch for another port,
+  would mark it `Secure` over plain HTTP on a node with `MALACHI_DASHBOARD_TLS=false`, and browsers refuse to store
+  such a cookie.
 
   `X-Forwarded-Proto` is read here to report, never to decide: nothing a client sends can change the policy.
   """
 
+  alias Malachi.HTTP.Scheme
   alias Malachi.I18n
+  alias Malachi.LogThrottle
 
   require Logger
 
   @doc "Whether the cookies the node sets are marked `Secure`."
   @spec secure?() :: boolean()
-  def secure?, do: Application.get_env(:malachi, :dashboard_secure_cookie, false)
+  def secure?, do: Scheme.https?()
 
   @doc "The `Set-Cookie` value that hands the session `token` to the browser."
   @spec set(String.t()) :: String.t()
@@ -63,21 +64,9 @@ defmodule Malachi.HTTP.SessionCookie do
     :ok
   end
 
-  # True when the interval since the last such warning has passed, and marks now as the last. Two refusals
-  # racing may both win once; the bound is on the rate, not an exact count. :persistent_term is written at most
-  # once an interval, so its global cost on update stays negligible.
   defp claim_csrf_warning do
-    now = System.monotonic_time(:millisecond)
     interval = Application.get_env(:malachi, :dashboard_csrf_warning_interval_ms, 60_000)
-
-    case :persistent_term.get(csrf_warning_key(), nil) do
-      last when is_integer(last) and now - last < interval ->
-        false
-
-      _never_or_stale ->
-        :persistent_term.put(csrf_warning_key(), now)
-        true
-    end
+    LogThrottle.claim?(csrf_warning_key(), interval)
   end
 
   @doc false

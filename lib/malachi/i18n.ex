@@ -130,8 +130,8 @@ defmodule Malachi.I18n do
       "en_US" => "✅ Metrics system started"
     },
     console_started: %{
-      "pt_BR" => "Console do Malachi servindo em http://localhost:%{port}",
-      "en_US" => "Malachi console serving at http://localhost:%{port}"
+      "pt_BR" => "Console do Malachi servindo em %{scheme}://localhost:%{port}",
+      "en_US" => "Malachi console serving at %{scheme}://localhost:%{port}"
     },
     console_bundle_absent: %{
       "pt_BR" =>
@@ -153,6 +153,26 @@ defmodule Malachi.I18n do
         "The HTTP endpoint could not listen on port %{port} (%{reason}). Without it the node has no /health, " <>
           "/ready or /metrics, so the boot stops here; free the port or set MALACHI_DASHBOARD_PORT and restart"
     },
+    console_tls_off: %{
+      "pt_BR" =>
+        "O console serve HTTP puro porque MALACHI_DASHBOARD_TLS=false, embora este nó atenda os clientes por TLS: " <>
+          "senhas e sessões passam em texto claro nessa porta. Remova a variável quando sondas, coletores e proxies " <>
+          "usarem HTTPS",
+      "en_US" =>
+        "The console serves plain HTTP because of MALACHI_DASHBOARD_TLS=false, although this node serves its clients " <>
+          "over TLS: passwords and sessions cross that port in the clear. Unset it once probes, scrapers and proxies " <>
+          "use HTTPS"
+    },
+    console_plain_http_refused: %{
+      "pt_BR" =>
+        "Uma requisição HTTP pura de %{address} foi recusada na porta do console, que serve HTTPS. Mude a URL dessa " <>
+          "sonda, coletor ou proxy para https://, ou defina MALACHI_DASHBOARD_TLS=false enquanto isso. Este aviso sai " <>
+          "no máximo uma vez por minuto",
+      "en_US" =>
+        "A plain HTTP request from %{address} was refused on the console's port, which serves HTTPS. Change the URL " <>
+          "of that probe, scraper or proxy to https://, or set MALACHI_DASHBOARD_TLS=false meanwhile. This warning is " <>
+          "logged at most once a minute"
+    },
     dashboard_cookie_plain: %{
       "pt_BR" =>
         "Cookie de sessão do console sem Secure. O listener serve HTTP puro; defina " <>
@@ -160,6 +180,10 @@ defmodule Malachi.I18n do
       "en_US" =>
         "Console session cookie is not marked Secure. This listener serves plain HTTP; set " <>
           "MALACHI_DASHBOARD_SECURE_COOKIE=true when a TLS-terminating proxy sits in front of it"
+    },
+    dashboard_cookie_secure_https: %{
+      "pt_BR" => "Cookie de sessão do console marcado como Secure, e HSTS conforme configurado: esta porta serve HTTPS",
+      "en_US" => "Console session cookie is marked Secure, and HSTS is sent as configured: this port serves HTTPS"
     },
     dashboard_cookie_secure: %{
       "pt_BR" =>

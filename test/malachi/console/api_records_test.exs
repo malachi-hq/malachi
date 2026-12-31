@@ -27,6 +27,9 @@ defmodule Malachi.Console.ApiRecordsTest do
   alias Malachi.Test.HttpClient
   alias Malachi.Test.PollingHelper
 
+  # a topology another test left behind would send the read of a topic to a vnode this node does not hold
+  setup {Malachi.Test.RouterTopology, :clear}
+
   setup do
     Malachi.RateLimiter.reset_bucket("127.0.0.1", :dashboard_auth)
     # every read of the metadata is fresh, so a topic created by the test is seen at once

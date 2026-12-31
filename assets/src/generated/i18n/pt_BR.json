@@ -871,6 +871,7 @@
   "tui.too_small": "Esta janela é pequena demais. São precisas %{columns} colunas e %{rows} linhas.",
   "tui.topic": "Escolher o tópico",
   "tui.topic.records": "Ver os registros do tópico",
+  "tui.untrusted": "O certificado do nó não é confiável. Se a CA for sua, inicie o malachi-tui com --ca-file e o arquivo da CA.",
   "tui.up": "Subir",
   "tui.view_next": "Próxima visão",
   "tui.view_previous": "Visão anterior",

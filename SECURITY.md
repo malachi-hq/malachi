@@ -50,12 +50,13 @@ We currently do not offer a bug bounty program, but we publicly acknowledge secu
 ### Production Deployment
 
 ```bash
-# REQUIRED: Set strong passwords
-export MALACHI_ADMIN_PASS="$(openssl rand -base64 32)"
-export MALACHI_PRODUCER_PASS="$(openssl rand -base64 32)"
-export MALACHI_CONSUMER_PASS="$(openssl rand -base64 32)"
+# REQUIRED: Set strong passwords. From files, so that none is in the environment of the node; the same
+# names without _FILE take the value itself
+export MALACHI_ADMIN_PASS_FILE=/run/secrets/admin-pass
+export MALACHI_PRODUCER_PASS_FILE=/run/secrets/producer-pass
+export MALACHI_CONSUMER_PASS_FILE=/run/secrets/consumer-pass
 
-# REQUIRED: Configure TLS
+# REQUIRED: Configure TLS, for the client protocol and the web console alike
 export MALACHI_TLS_CERTFILE=/path/to/cert.pem
 export MALACHI_TLS_KEYFILE=/path/to/key.pem
 
@@ -127,7 +128,7 @@ export MALACHI_GC_THRESHOLD_MB=500
 
 ## Known Security Limitations
 
-- **Inter-node authentication:** A clustered node requires a cookie of its own deployment (`$RELEASE_COOKIE`) and mutual-TLS Erlang distribution that verifies its peers, and refuses to start without them; `MALACHI_DIST_TLS=false` opts out explicitly and warns on every boot. Any certificate the distribution CA signs can join the cluster, so give distribution a CA of its own and keep its key off the nodes. The cookie is visible to local users in the node's process arguments. See the README's Inter-node TLS section.
+- **Inter-node authentication:** A clustered node requires a cookie of its own deployment (`$RELEASE_COOKIE`) and mutual-TLS Erlang distribution that verifies its peers, and refuses to start without them; `MALACHI_DIST_TLS=false` opts out explicitly and warns on every boot. Any certificate the distribution CA signs can join the cluster, so give distribution a CA of its own and keep its key off the nodes. The cookie is kept out of the process arguments and of the node's environment, in a file only the node's account reads, which stays on disk when the node stops. See the README's Inter-node TLS section.
 - **User storage:** User credentials (Argon2 password hashes) are stored in the Raft (`ra`) log on disk. They persist across restarts only when `MALACHI_RA_DATA_DIR` points at a durable volume; the default is a temp directory that is lost when it does not survive a restart (a recreated container or a reboot). Set it to a persistent path and secure that directory with restricted file permissions (e.g., `chmod 700`).
 - **No at-rest encryption:** Records are protected in transit by TLS, but the on-disk log is stored in plaintext (the record CRC guards integrity, not confidentiality). Add application-level encryption if you need encryption at rest.
 
@@ -144,8 +145,8 @@ Current assessments:
   **CVE-2026-124747** (BusyBox `wget`, heap overflow when it resumes an FTP download): **fixed** in the
   `linux/amd64` image, which requires busybox 1.38.0-r13 or newer. The `linux/arm64` image, and images published
   before the fix, carry both flaws but are **not affected**: they run busybox `wget` only in the Docker
-  `HEALTHCHECK`, against the fixed literal URL `http://127.0.0.1:4041/health`, so no attacker-controlled URL
-  reaches it and it never speaks FTP.
+  `HEALTHCHECK`, against the fixed literal URLs `http://127.0.0.1:4041/health` and
+  `https://127.0.0.1:4041/health`, so no attacker-controlled URL reaches it and it never speaks FTP.
 - **CVE-2026-38753** (BusyBox `awk`) and **CVE-2026-38755** (BusyBox `ash`): **fixed** in the `linux/amd64`
   image, **open** in the `linux/arm64` image.
 

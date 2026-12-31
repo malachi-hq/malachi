@@ -1,10 +1,10 @@
 defmodule ReleaseWorkflowTest do
-  # main only takes reviewed pull requests, and the daily OCI run executes whatever main holds. The release
-  # workflow is the one writer to main outside a pull request, through the malachi-release App, and these are the
-  # properties that keep that exception narrow: the App's key is reachable only from main (environment plus push
-  # trigger), only the release job mints a token, the token holds contents alone, and the bump cannot release
-  # itself in a loop. A later edit that loses one of them fails here. Text checks, as workflow_hardening_test
-  # does, because the repository has no YAML parser among its test dependencies.
+  # main only takes reviewed pull requests. The release workflow is the one writer to main outside a pull
+  # request, through the malachi-release App, and these are the properties that keep that exception narrow: the
+  # App's key is reachable only from main (environment plus push trigger), only the release job mints a token, the
+  # token holds contents alone, and the bump cannot release itself in a loop. A later edit that loses one of them
+  # fails here. Text checks, as workflow_hardening_test does, because the repository has no YAML parser among its
+  # test dependencies.
   use ExUnit.Case, async: true
 
   alias Malachi.Test.WorkflowText
@@ -394,13 +394,6 @@ defmodule ReleaseWorkflowTest do
       [mix, _] = String.split(text, ~s(package-ecosystem: "github-actions"), parts: 2)
       assert mix =~ ~S|prefix: "chore(deps):"|
       assert mix =~ ~S|prefix-development: "chore(dev-deps):"|
-    end
-
-    test "Terraform updates do not take the deps scope, which publishes a release" do
-      text = File.read!(Path.expand("../../.github/dependabot.yml", __DIR__))
-      [_, terraform] = String.split(text, ~s(package-ecosystem: "terraform"), parts: 2)
-      assert terraform =~ ~S|prefix: "chore(terraform):"|
-      refute terraform =~ "chore(deps)"
     end
 
     test "docker-build publishes main's image as main and sha tags, never a version nor latest" do

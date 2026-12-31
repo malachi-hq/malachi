@@ -31,7 +31,8 @@ defmodule Mix.Tasks.Malachi.Flag do
     * `--list`: print the flags (no positional argument)
     * `--accept-floor`: the release to accept as the cluster's rollback floor, for `enable`
     * `--node`: the target node (default `$MALACHI_NODE` or `malachi@127.0.0.1`)
-    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE`, else `~/.erlang.cookie`)
+    * `--cookie`: the Erlang cookie (default `$RELEASE_COOKIE` or the file `$RELEASE_COOKIE_FILE` names, else
+      `~/.erlang.cookie`)
   """
   use Mix.Task
 
