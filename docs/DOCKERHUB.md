@@ -201,6 +201,8 @@ before it goes anywhere:
 ```bash
 MALACHI_ADMIN_PASS="$(openssl rand -base64 32)" \
 MALACHI_PRODUCER_PASS="$(openssl rand -base64 32)" \
+MALACHI_CONSUMER_PASS="$(openssl rand -base64 32)" \
+MALACHI_APP_PASS="$(openssl rand -base64 32)" \
   docker compose up -d
 ```
 

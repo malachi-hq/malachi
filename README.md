@@ -612,7 +612,8 @@ keeps it from restarting into the same refusal.
 
 The cookie is never an argument of a process. The release writes it to a file of mode 0600 under `MALACHI_COOKIE_DIR`,
 where the VM reads it, and takes it out of the environment of the node. The file stays when the node stops. Run
-`bin/malachi rpc`, `remote` and `stop` with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node. To change the
+`bin/malachi rpc`, `remote` and `stop` with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node, and the same
+`MALACHI_DIST_TLS` and `MALACHI_DIST_TLS_OPTFILE` when its distribution runs over TLS. To change the
 cookie, stop the node, change it where you set it, then start the node.
 
 A single node needs none of this: without `RELEASE_COOKIE` it draws a random cookie on its first start and keeps it
@@ -626,12 +627,14 @@ distribution too: run them with `MALACHI_DIST_TLS=true` and
 `ELIXIR_ERL_OPTIONS="-proto_dist inet_tls -ssl_dist_optfile <options file>"`.
 
 **Upgrading a plaintext cluster.** A node without TLS cannot join a TLS cluster, nor the reverse, so the move takes
-a full stop and start: set the same `RELEASE_COOKIE`, `MALACHI_DIST_TLS=true` and options file on every node, stop
-them all, and start them all. `MALACHI_DIST_TLS=false` keeps a cluster on plaintext meanwhile.
+a full stop and start: stop every node, set the same `RELEASE_COOKIE`, `MALACHI_DIST_TLS=true` and options file on each,
+and start them all. In that order, since `bin/malachi stop` reaches a node only with the settings it runs on. `MALACHI_DIST_TLS=false` keeps a cluster on plaintext meanwhile.
 
 **Changing a refused cookie.** A cluster running on a cookie this release refuses (the Kubernetes example's
 placeholder, a value from this repository, or one under 20 bytes) has to change it on every node at once, since
-nodes on different cookies cannot talk: set the new `RELEASE_COOKIE` everywhere, stop them all, and start them all.
+nodes on different cookies cannot talk: stop them all, set the new `RELEASE_COOKIE` everywhere, and start them all.
+Stop them before you install this release, whose `bin/malachi stop` refuses the old cookie too, or stop them with a
+signal, as `systemctl stop`, `docker stop` and the deletion of a pod do.
 That holds whether the cluster moves to TLS at the same time or stays on plaintext with `MALACHI_DIST_TLS=false`.
 
 <a id="web-console-security"></a>

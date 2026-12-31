@@ -132,8 +132,10 @@ it to `home-<node name>/.erlang.cookie`, of mode 0600, in `MALACHI_COOKIE_DIR` (
 temporary directory), where the VM reads it.
 
 `bin/malachi rpc`, `remote`, `stop`, `restart` and `pid` need the cookie too, and do not take it from that file: run them
-with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node. In a container they have it already. Only for a
-single node that drew its own cookie do they find it alone, in `COOKIE-<node name>` in the same directory.
+with the same `RELEASE_COOKIE` or `RELEASE_COOKIE_FILE` as the node, and the same `MALACHI_DIST_TLS` and
+`MALACHI_DIST_TLS_OPTFILE` when its distribution runs over TLS, or they fail with `:noconnection`. In a container they
+have them already. Only for a single node that drew its own cookie do they find it alone, in `COOKIE-<node name>` in the
+same directory.
 
 - **Outside a container set `MALACHI_COOKIE_DIR`** to a directory of the node's account with mode 0700 exactly, or to a
   path that account can create. The node refuses any other mode, 0755 included. In a shared `/tmp` another account of the
@@ -141,9 +143,10 @@ single node that drew its own cookie do they find it alone, in `COOKIE-<node nam
 - **With a read-only root filesystem** give the node a writable `/tmp`, or point `MALACHI_COOKIE_DIR` at a writable path.
 - **In Kubernetes leave `MALACHI_COOKIE_DIR` unset** and mount an in-memory `emptyDir` at `/tmp`, as the
   [example](../../deploy/kubernetes/README.md) does. What lasts is the Secret the cookie comes from; this directory holds
-  a working copy, written again at every start. If you do set it, point it at another in-memory `emptyDir`, never at the
-  data volume: with an `fsGroup`, Kubernetes opens the directory to the group when the next pod mounts the volume, and
-  that pod refuses to start.
+  a working copy, written again at every start. If you do set it, name a path the node can create inside
+  another in-memory `emptyDir`: `/cookie/malachi` for one mounted at `/cookie`. The mount point itself belongs to root,
+  and the node refuses it. Never use the data volume: with an `fsGroup`, Kubernetes opens the directory to the group when
+  the next pod mounts the volume, and that pod refuses to start.
 - **The file stays on disk** after the node stops. Where `/tmp` is in memory it goes with the container.
 - **To change the cookie**, stop the node, change the cookie where you set it, then start the node; the nodes of a cluster
   change together. In that order: with the new cookie `bin/malachi stop` cannot reach a node that runs on the old one.
