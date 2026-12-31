@@ -201,9 +201,9 @@ defmodule Malachi.Console.TLSTest do
       eventually(fn -> held() == 2 end)
 
       {:ok, third} = HttpClient.connect(port)
-      # told so in TLS (alert, record type 21) before anything was read from it, and closed
-      assert {:ok, <<21, _rest::binary>>} = :gen_tcp.recv(third, 0, 2_000)
-      assert {:error, :closed} = :gen_tcp.recv(third, 0, 2_000)
+      # told so in TLS (alerts, record type 21) before anything was read from it, and closed
+      alerts = until_closed(third)
+      assert alerts != [] and Enum.all?(alerts, &match?(<<21, _rest::binary>>, &1))
       assert held() == 2
 
       Enum.each(stalled, &HttpClient.close/1)
@@ -211,6 +211,14 @@ defmodule Malachi.Console.TLSTest do
       socket = tls!(port)
       assert {:ok, %{status: 200}} = HttpClient.request(socket, "GET", "/health")
       HttpClient.close(socket)
+    end
+
+    # What comes before the connection closes: one alert or two, together or apart.
+    defp until_closed(socket) do
+      case :gen_tcp.recv(socket, 0, 2_000) do
+        {:ok, bytes} -> [bytes | until_closed(socket)]
+        {:error, :closed} -> []
+      end
     end
 
     test "ends at the deadline a request's headers have" do
