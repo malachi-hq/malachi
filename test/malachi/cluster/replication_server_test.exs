@@ -642,29 +642,31 @@ defmodule Malachi.Cluster.ReplicationServerTest do
 
     test "answers what the sealed log holds, idempotently, and the segment refuses writes afterwards" do
       name = start_broker()
-      assert {:ok, 1} = ReplicationServer.replicate(name, @segment, [name], 0, records(["a", "b"]))
+      # A segment of its own: the log is captured from every test running at the time, and others fence theirs.
+      segment = {{"sealed_async_twice", 0}, 0}
+      assert {:ok, 1} = ReplicationServer.replicate(name, segment, [name], 0, records(["a", "b"]))
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :first)
+          :ok = ReplicationServer.seal_async(name, segment, 0, self(), :first)
           assert_receive {:seal_result, :first, {:ok, 2, _bytes}}, @fence_answer_ms
         end)
 
       # the first fence says who asked for it
-      assert log =~ "segment #{inspect(@segment)} fenced at 2 record(s), asked by #{inspect(node())} via seal_async"
-      {:ok, 2, bytes} = ReplicationServer.seal(name, @segment, 0)
+      assert log =~ "segment #{inspect(segment)} fenced at 2 record(s), asked by #{inspect(node())} via seal_async"
+      {:ok, 2, bytes} = ReplicationServer.seal(name, segment, 0)
       assert bytes > 0
 
       # The same numbers again: the resend a caller makes after an unanswered fence is harmless, and says nothing.
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          :ok = ReplicationServer.seal_async(name, @segment, 0, self(), :again)
+          :ok = ReplicationServer.seal_async(name, segment, 0, self(), :again)
           assert_receive {:seal_result, :again, {:ok, 2, ^bytes}}, @fence_answer_ms
         end)
 
-      refute log =~ "fenced at"
+      refute log =~ "segment #{inspect(segment)} fenced at"
 
-      assert {:error, {:sealed, 2}} = ReplicationServer.replicate(name, @segment, [name], 0, records(["late"]))
+      assert {:error, {:sealed, 2}} = ReplicationServer.replicate(name, segment, [name], 0, records(["late"]))
     end
 
     test "the first fence says which request closed it: a call, or a trim to a length" do
