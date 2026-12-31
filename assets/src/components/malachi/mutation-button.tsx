@@ -55,8 +55,9 @@ export function MutationTrigger({
       </Button>
     );
   }
+  // the label is over the same button of the row above, which a pointer on its way there has to reach
   return (
-    <Tooltip>
+    <Tooltip disableHoverablePopup>
       <TooltipTrigger render={<Button {...looks} onClick={onStart} />}>{face}</TooltipTrigger>
       <TooltipContent>{children}</TooltipContent>
     </Tooltip>

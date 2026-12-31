@@ -112,7 +112,7 @@ function SeeRecords({ topic, inRow }: { topic: string; inRow: boolean }) {
   const place = { to: to("records", {}, { topic }), className: buttonVariants(looks) };
   if (!inRow) return <Link {...place}>{face}</Link>;
   return (
-    <Tooltip>
+    <Tooltip disableHoverablePopup>
       <TooltipTrigger render={<Link {...place} aria-label={name} />}>{face}</TooltipTrigger>
       <TooltipContent>{name}</TooltipContent>
     </Tooltip>

@@ -82,6 +82,20 @@ test.describe("as an administrator", () => {
     });
   }
 
+  test("the label of a row's button does not cover the row above", async ({ page }) => {
+    await page.goto("/topics");
+    for (const action of ["Send a record to", "See the records of", "Delete the topic"]) {
+      const [above, below] = ["mixed", "orders"].map((name) => page.getByLabel(`${action} ${name}`, { exact: true }));
+      await below?.hover();
+      await expect(page.locator("[data-slot=tooltip-content]")).toHaveText(`${action} orders`);
+      // as a hand moves: over the label, and not from one button straight to the other
+      const box = await above?.boundingBox();
+      if (!box) throw new Error("the row above is not in view");
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 12 });
+      await above?.click({ trial: true, timeout: 3000 });
+    }
+  });
+
   test("the audit holds how much was sent and nothing of what", async ({ page }) => {
     const listed = await (await page.request.get("/api/v1/audit?mutation=topics.records.send&actor=e2e-editor")).json();
     const sent = listed.entries.find(({ kind }: { kind: string }) => kind === "apply");
