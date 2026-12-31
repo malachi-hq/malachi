@@ -1637,7 +1637,8 @@ ids. While no
   every 15 seconds, once for every tab, and beside the hub, which never waits for them. What follows from that:
   - a control plane without a quorum is told up to 25 seconds after it lost it, the other failures up to 15, and a
     recovery up to 15. A broker that stopped is told after two missed reads, about two seconds;
-  - one range that cannot take a write is enough for the node to say it does not take writes;
+  - one range that cannot take a write is enough for the node to say it does not take writes, and so is one metadata
+    vnode without a quorum, although the topics of the others still work;
   - a disk that broke and that nothing has written to yet still looks well;
   - with more than one data plane shard, only the first one's active segments are looked at.
 - A single sampler broadcasting through `:pg` or a `Registry`, replacing today's per connection
@@ -1882,7 +1883,7 @@ What was open in this document, or was decided against it, when the web console 
 | Decision | Why |
 |---|---|
 | The login is approved in the browser | An operator's host then holds no password and no API token, and whatever the console's login learns, the terminal has |
-| The terminal's session has the role of whoever approved it, and approves no other terminal | Whoever is on call over SSH has to act there and not only look. A code given away by mistake then costs all the approver may do: the page that asks says so, every audit entry names the session and that it is a terminal's, and an administrator can end it |
+| The terminal's session has the role of whoever approved it, and approves no other terminal | Whoever is on call over SSH has to act there and not only look. A code given away by mistake then costs all the approver may do: the page that asks says so, the audit entry of each request, of each account or permission it changed and of each record it sent names the session and that it is a terminal's, and an administrator can end it |
 | `p` pauses and `[` `]` change the view | `p` already pauses in the web console, and one key with two meanings across the surfaces teaches the wrong thing |
 | No `commands.json` | The commands are one table in `malachi-tui-core`, which the dispatcher, the help, the hints, the palette and the clicks read. The names come from the catalog both surfaces share. A file for both waits for the workspace, which needs it |
 | A static binary in the image and in each release | `docker exec` is how a container is reached, and a host outside one needs no runtime |

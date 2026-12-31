@@ -15,7 +15,9 @@ The console shows what a role may not do as unavailable, with the role it takes.
 and of its palette. A topic's permission is known only once it is asked for: without `produce`, the preview says so.
 
 Every change is made in two steps. The preview asks the node what would happen and changes nothing. The second step
-applies exactly what was previewed, and is refused when the topic changed in between.
+applies what was previewed, and is refused when what the preview was based on changed in between. A sent record is
+refused only when the topic was deleted, or created again under its name: it goes to the range that owns its key, with
+the lifetime the topic's policy gives, at the moment it is stored.
 
 ## Sending a record
 
@@ -24,7 +26,8 @@ message through by hand. For anything more, use [a producer](produce-and-consume
 
 - **No key** and an empty key are different things. Every record sent without a key goes to the same range,
   the one that owns the absence of a key.
-- **Text is sent as you typed it**, line breaks and tabs included.
+- **The value keeps its line breaks and tabs** when it is written as text, with every line end as a line feed. The key
+  and the headers are one line each. For exact bytes, a carriage return among them, use Base64.
 - `malachi-ttl-ms` sets a [time to live](produce-and-consume.md#messages-that-expire), as for a producer. The preview
   shows the one that will apply, the topic's policy considered.
 - The whole request fits in 64 KiB.
@@ -74,12 +77,13 @@ and why:
 |---|---|
 | The broker of the node does not answer | reads and writes |
 | The node has not read all its metadata since it started | reads and writes |
-| The node cannot reach a quorum of the control plane | writes that need it, such as opening a segment |
+| The node cannot reach a quorum of part of the control plane | writes that need it, such as opening a segment |
 | Too few nodes are alive to open a segment | the same |
 | A segment the node leads cannot take a write: its storage failed, or most of its replicas are not alive | writes to that range |
 
-One range that cannot take writes is enough for `Down`, since some of what producers send is not being stored. The other
-words are about the page's own connection: `Paused`, `Connecting`, `Reconnecting` and `Disconnected`.
+One range that cannot take writes is enough for `Down`, since some of what producers send is not being stored. So is one
+part of a [sharded control plane](../ARCHITECTURE.md) that does not answer, although the topics of the others still
+work. The other words are about the page's own connection: `Paused`, `Connecting`, `Reconnecting` and `Disconnected`.
 
 What it does not tell:
 
