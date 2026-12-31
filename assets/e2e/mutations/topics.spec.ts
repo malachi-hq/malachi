@@ -115,7 +115,8 @@ test.describe("as an administrator", () => {
     await preview(bind);
     await bind.getByRole("button", { name: "Apply" }).click();
     await expect(notice(page, "Bind e2e-listed to a policy: applied")).toBeVisible({ timeout: 15_000 });
-    await expect(row(page, "e2e-listed")).toContainText("short-lived");
+    // sooner than the list is read by itself
+    await expect(row(page, "e2e-listed")).toContainText("short-lived", { timeout: 5_000 });
 
     await row(page, "e2e-listed").getByRole("button", { name: "Delete the topic e2e-listed" }).click();
     const dialog = page.getByRole("alertdialog", { name: "Delete the topic e2e-listed" });
@@ -123,7 +124,7 @@ test.describe("as an administrator", () => {
     await dialog.getByLabel("Type e2e-listed to confirm").fill("e2e-listed");
     await dialog.getByRole("button", { name: "Apply" }).click();
     await expect(notice(page, "Delete the topic e2e-listed: applied")).toBeVisible();
-    await expect(row(page, "e2e-listed")).toHaveCount(0, { timeout: 15_000 });
+    await expect(row(page, "e2e-listed")).toHaveCount(0, { timeout: 5_000 });
     // and the click in the dialog did not open the row under it
     expect(new URL(page.url()).pathname).toBe("/topics");
   });

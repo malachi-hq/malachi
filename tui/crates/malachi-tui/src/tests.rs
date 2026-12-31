@@ -1429,6 +1429,24 @@ fn how_a_change_ends_is_told_as_it_is() {
 }
 
 #[test]
+fn what_a_change_changed_is_read_again_once_the_samples_of_before_it_are_gone() {
+    let mut stage = on_topic(NARROW);
+    stage.keys("d");
+    stage.keys("orders");
+    stage.press([Key::Tab, Key::Tab]);
+    let reads = |stage: &Stage| stage.node.seen_at("/api/v1/topics").len();
+    let before = reads(&stage);
+    stage.press([Key::Enter]);
+    assert_eq!(stage.node.seen_at(DELETE).len(), 1);
+    stage.wait(2);
+    assert_eq!(reads(&stage), before + 1);
+    stage.wait(1);
+    assert_eq!(reads(&stage), before + 2);
+    stage.wait(3);
+    assert_eq!(reads(&stage), before + 2, "once, and then as often as ever");
+}
+
+#[test]
 fn the_end_of_the_session_waits_for_an_outcome_to_be_read() {
     let mut stage = on_topic(NARROW);
     stage.node.always(SEND, Reply::json(200, &json!({})).cut());

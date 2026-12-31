@@ -71,6 +71,18 @@ export function auditActions(auditId: string | undefined, { t }: Translator) {
 // `outcome_unknown` on a problem says the change may have been applied: never "nothing was applied" then.
 const mayHaveApplied = (problem: Problem) => problem.reason === "outcome_unknown";
 
+/** How old what the node answers from may be: the broker's copy of the metadata, and the console's sample of it. */
+export const samplesTurnMs = 2_100;
+
+// The read right after a change is answered from before it, and the next one of a list may be 10 seconds away.
+function refresh(client: QueryClient, keys: QueryKey[]) {
+  const read = () => {
+    for (const key of keys) void client.invalidateQueries({ queryKey: key });
+  };
+  read();
+  if (keys.length > 0) setTimeout(read, samplesTurnMs);
+}
+
 /**
  * Sends `change` with the `expected` its dry run answered, and says how it ended in a notice whose id is `notice`.
  * A deferred commit first checks that the same account is still signed in: another tab may have signed in as
@@ -101,7 +113,7 @@ export async function commit<P extends MutationPath>(
 
   switch (outcome.kind) {
     case "done": {
-      for (const key of change.invalidates) void client.invalidateQueries({ queryKey: key });
+      refresh(client, change.invalidates);
       const auditId = (outcome.result as { audit_id?: string }).audit_id;
       const said = change.done?.(outcome.result);
       notify({

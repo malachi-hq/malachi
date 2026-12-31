@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { samplesTurnMs } from "../../../lib/mutation-flow";
 import { dropAll } from "../../../lib/pending";
 import { actorName } from "../../../screens/audit-tab";
 import { answers, example, open, server, streams } from "../../../test/api";
@@ -81,6 +82,25 @@ describe("a change, from preview to apply", () => {
     expect(screen.getByText(`Audit id ${auditId}`)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy audit id" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open in Audit" })).toBeInTheDocument();
+  });
+
+  test("what it changed is read again once the node's samples of before it are gone", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mutation("/api/v1/flags/batch_segments/pause", pauseDry);
+    const { user, dialog } = await openPause(userEvent.setup({ advanceTimers: vi.advanceTimersByTime }));
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    await user.click(await within(dialog).findByRole("button", { name: "Apply" }));
+    await screen.findByText("Pause batch_segments: applying in a few seconds");
+    let reads = 0;
+    server.events.on("request:start", ({ request }) => {
+      if (new URL(request.url).pathname === "/api/v1/flags") reads += 1;
+    });
+    vi.advanceTimersByTime(5_000);
+    await screen.findByText("Pause batch_segments: applied");
+    await waitFor(() => expect(reads).toBe(1));
+    vi.advanceTimersByTime(samplesTurnMs);
+    await waitFor(() => expect(reads).toBe(2));
+    server.events.removeAllListeners();
   });
 
   test("once the window ends the notice no longer offers an undo while the change is sent", async () => {

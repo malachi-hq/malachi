@@ -32,6 +32,9 @@ use crate::screens::{self, Ctx, Find, Kept, Part, RecordPart, Shown, topic_names
 use crate::store::{Answer, Question, Store};
 use crate::table::Held;
 
+/// How old what the node answers from may be: the broker's copy of the metadata, and the console's sample of it. The
+/// read right after a change is answered from before it.
+const SAMPLES_TURN: Duration = Duration::from_millis(2_100);
 /// Rows of what lies over the screen are of this panel, which no screen has.
 pub(crate) const OVER: usize = usize::MAX;
 /// How long what the interface says of something done stays.
@@ -188,6 +191,8 @@ pub(crate) struct Console {
     opening: Option<Question>,
     // how the console is to end once the operator has seen how a change did
     ending: Option<End>,
+    // the topic of the last change, and when what the node answers is no longer from before it
+    changed: Option<(String, Instant)>,
     pub prefs: Prefs,
     // without what only the command line asked for
     saved: Prefs,
@@ -229,6 +234,7 @@ impl Console {
             changes: 0,
             opening: None,
             ending: None,
+            changed: None,
             keymap: Keymap::default(),
             catalog: Catalog::of(Locale::resolve(prefs.locale, Some(me.locale.raw()), &around.language)),
             theme: around.theme(prefs),
@@ -683,7 +689,8 @@ impl Console {
                 dialog.made(result);
                 let topic = dialog.topic.clone();
                 // whatever came of it, what is on the screen may not be so any more
-                self.store.refresh([Question::Topics, Question::TopicPolicy(topic)].iter());
+                self.store.refresh([Question::Topics, Question::TopicPolicy(topic.clone())].iter());
+                self.changed = Some((topic, self.now() + SAMPLES_TURN));
             }
             Message::Live(change) => self.live.apply(change, self.now()),
             Message::Scan { run, change } if run == self.run => {
@@ -1274,6 +1281,9 @@ impl App for Console {
                 self.beats = self.beats.wrapping_add(1);
                 let now = self.now();
                 self.said = self.said.take().filter(|(.., at)| now.saturating_duration_since(*at) < SAID_FOR);
+                if let Some((topic, _)) = self.changed.take_if(|(_, at)| *at <= now) {
+                    self.store.refresh([Question::Topics, Question::TopicPolicy(topic)].iter());
+                }
                 // the page stays the one on the screen until the next frame, which is not drawn at once
                 self.ask(&mut effects);
                 return effects;
