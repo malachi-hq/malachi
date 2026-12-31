@@ -24,13 +24,17 @@ defmodule Malachi.TLS.ServerOptions do
       certfile: file(:tls_certfile, @default_certfile),
       keyfile: file(:tls_keyfile, @default_keyfile),
       versions: versions,
-      ciphers: :ssl.cipher_suites(:default, :"tlsv1.3") ++ :ssl.cipher_suites(:default, :"tlsv1.2"),
-      secure_renegotiate: true,
-      # TLS 1.2 only, as 1.3 has no renegotiation: a client that wants new keys opens a new connection
-      client_renegotiation: false,
-      reuse_sessions: true,
+      ciphers: Enum.flat_map(versions, &:ssl.cipher_suites(:default, &1)),
       honor_cipher_order: true
-    ] ++ ca()
+    ] ++ tls_1_2(versions) ++ ca()
+  end
+
+  # The options TLS 1.3 has no use for, and which OTP refuses to listen with when 1.3 is the only version.
+  # Renegotiation is refused: a client that wants new keys opens a new connection.
+  defp tls_1_2(versions) do
+    if :"tlsv1.2" in versions,
+      do: [secure_renegotiate: true, client_renegotiation: false, reuse_sessions: true],
+      else: []
   end
 
   defp ca do

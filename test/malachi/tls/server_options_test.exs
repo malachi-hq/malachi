@@ -29,13 +29,20 @@ defmodule Malachi.TLS.ServerOptionsTest do
     with {:ok, socket} <- :ssl.listen(0, options), do: :ssl.close(socket)
   end
 
-  for versions <- [[:"tlsv1.3", :"tlsv1.2"], [:"tlsv1.2"]] do
+  for versions <- [[:"tlsv1.3", :"tlsv1.2"], [:"tlsv1.3"], [:"tlsv1.2"]] do
     test "a listener opens with #{inspect(versions)}, and offers no other version", ctx do
       put(tls_certfile: ctx.certfile, tls_keyfile: ctx.keyfile, tls_cacertfile: nil, tls_versions: unquote(versions))
       options = ServerOptions.listener()
       assert listens?(options) == :ok
       assert options[:versions] == unquote(versions)
     end
+  end
+
+  test "refuses renegotiation wherever TLS 1.2 is offered, and does not name it where it does not exist" do
+    put(tls_versions: [:"tlsv1.3", :"tlsv1.2"])
+    assert ServerOptions.listener()[:client_renegotiation] == false
+    put(tls_versions: [:"tlsv1.3"])
+    refute Keyword.has_key?(ServerOptions.listener(), :client_renegotiation)
   end
 
   test "paths are absolute, and a file not set is the development certificate", ctx do
