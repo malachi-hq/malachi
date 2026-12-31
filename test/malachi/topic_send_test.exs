@@ -88,6 +88,43 @@ defmodule Malachi.TopicSendTest do
     assert Enum.sort(ReadBack.values(ctx.broker, "events") -- ["v"]) == Enum.sort(for n <- 1..20, do: "#{n}")
   end
 
+  describe "a range split between the look and the append" do
+    # The first read, which routes the send, is from before the split; the ones after it are answered by `later`.
+    defp stale_first(ctx, later) do
+      stale = BrokerServer.metadata(ctx.broker)
+      {:ok, _left, _right} = BrokerServer.split_range(ctx.broker, ctx.root)
+      {:ok, reads} = Agent.start_link(fn -> 0 end)
+
+      Keyword.put(ctx.opts, :read, fn _topic ->
+        if Agent.get_and_update(reads, &{&1, &1 + 1}) == 0, do: {:ok, stale}, else: later.()
+      end)
+    end
+
+    test "answers with the child that stored the record", ctx do
+      opts = stale_first(ctx, fn -> {:ok, BrokerServer.metadata(ctx.broker)} end)
+      assert {:ok, %{range: range, offset: 0}} = TopicSend.send(ctx.user, "events", 0, record(key: "k1"), opts)
+      root = ctx.root
+      assert_received {:appended, _server, ^root}
+      assert range == Metadata.get_range(BrokerServer.metadata(ctx.broker), range.id)
+      assert range.id != root
+      assert {:ok, [%{key: "k1", value: "v"}]} = BrokerServer.read(ctx.broker, range.id, 0, 10)
+    end
+
+    test "is not known when the child cannot be read, and never refused: the record is stored", ctx do
+      stale = BrokerServer.metadata(ctx.broker)
+
+      for {later, sent} <- [{fn -> {:error, :unavailable} end, 1}, {fn -> {:ok, stale} end, 2}] do
+        opts =
+          if sent == 1,
+            do: stale_first(ctx, later),
+            else: Keyword.put(ctx.opts, :read, fn _topic -> later.() end)
+
+        assert TopicSend.send(ctx.user, "events", 0, record(key: "k1"), opts) == {:unknown, :range_unread}
+        assert length(ReadBack.values(ctx.broker, "events")) == sent
+      end
+    end
+  end
+
   describe "a route that moved" do
     test "is read again, and the record stored once", ctx do
       moved = [{:error, :not_primary}, {:error, {:sealed, 7}}]
@@ -99,6 +136,14 @@ defmodule Malachi.TopicSendTest do
       moved = List.duplicate({:error, :key_outside_range}, 4)
       assert TopicSend.send(ctx.user, "events", 0, record(), answering(ctx.opts, moved)) == {:error, :route_moved}
       assert for({:refused, _} <- Process.info(self(), :messages) |> elem(1), do: 1) |> length() == 3
+      assert ReadBack.values(ctx.broker, "events") == []
+    end
+
+    test "is given up on once it is late to start, with nothing stored", ctx do
+      opts = ctx.opts |> answering([{:error, :not_primary}]) |> Keyword.put(:start_within_ms, 0)
+      assert TopicSend.send(ctx.user, "events", 0, record(), opts) == {:error, :route_moved}
+      assert_received {:refused, _reason}
+      refute_received {:appended, _server, _range}
       assert ReadBack.values(ctx.broker, "events") == []
     end
 

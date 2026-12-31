@@ -16,6 +16,9 @@ defmodule Malachi.TopicSend do
   may still be reading the state from before. A topic that was deleted, or created again under its name, is not
   written to: `root` is the one the caller was shown.
 
+  A broker that leads the child of a range split meanwhile stores the record there, although the append named the
+  parent. The answer is then the child's, whose own metadata is read for it.
+
   ## What is not known
 
   Only the reasons listed here as refusals are answered as one. Anything else (no answer in time, a node lost with the
@@ -99,7 +102,7 @@ defmodule Malachi.TopicSend do
   @doc """
   Stores `record` in `topic` for `username`, if the topic is still the one whose root is `root`. Answers the range it
   is in and its offset there. Options, for tests, which the application env `:topic_sends` gives too: `:read` (the
-  topic's metadata), `:append` and `:pause_ms`.
+  topic's metadata), `:append`, `:pause_ms` and `:start_within_ms` (how long after the send began an append may start).
   """
   @spec send(String.t(), Metadata.topic_name(), non_neg_integer(), Record.t(), keyword()) ::
           {:ok, %{range: Metadata.range_meta(), offset: non_neg_integer()}}
@@ -131,7 +134,7 @@ defmodule Malachi.TopicSend do
   defp seams(opts), do: Keyword.merge(Application.get_env(:malachi, :topic_sends, []), opts)
 
   defp checked(username, topic, root, record, opts) do
-    give_up_at = now_ms() + @start_within_ms
+    give_up_at = now_ms() + Keyword.get(opts, :start_within_ms, @start_within_ms)
 
     with {:ok, route} <- same_topic(topic, root, record, opts),
          :ok <- BacklogQuota.check(topic),
@@ -144,8 +147,8 @@ defmodule Malachi.TopicSend do
 
     case append.({DataPlaneRouter.shard_for(topic), route.node}, range.id, [record], @append_timeout_ms) do
       {:ok, placements} ->
-        {offset, _last} = Map.fetch!(placements, range.id)
-        {:ok, %{range: range, offset: offset}}
+        [{stored_in, {offset, _last}}] = Map.to_list(placements)
+        with {:ok, range} <- range_stored_in(stored_in, range, topic, opts), do: {:ok, %{range: range, offset: offset}}
 
       {:error, reason} when reason in @refusals ->
         {:error, reason}
@@ -154,6 +157,18 @@ defmodule Malachi.TopicSend do
         if moved?(reason),
           do: again(route, topic, record, attempts - 1, give_up_at, opts),
           else: {:unknown, reason_name(reason)}
+    end
+  end
+
+  # The record is stored whatever this finds, so a range that cannot be named leaves the send unknown, never refused.
+  defp range_stored_in(id, %{id: id} = range, _topic, _opts), do: {:ok, range}
+
+  defp range_stored_in(id, _parent, topic, opts) do
+    with {:ok, metadata} <- read(topic, opts),
+         %{} = range <- metadata |> Metadata.ranges_of_topic(topic) |> Enum.find(&(&1.id == id)) do
+      {:ok, range}
+    else
+      _unread_or_gone -> {:unknown, :range_unread}
     end
   end
 
@@ -182,13 +197,13 @@ defmodule Malachi.TopicSend do
   end
 
   defp route(topic, key, opts) do
-    read = Keyword.get(opts, :read, &Routing.read_topic_metadata/1)
-
-    case read.(topic) do
+    case read(topic, opts) do
       {:ok, metadata} -> metadata |> Metadata.get_topic(topic) |> route_in(metadata, key)
       {:error, _reason} -> {:error, :unavailable}
     end
   end
+
+  defp read(topic, opts), do: Keyword.get(opts, :read, &Routing.read_topic_metadata/1).(topic)
 
   defp route_in(nil, _metadata, _key), do: {:error, :no_such_topic}
 

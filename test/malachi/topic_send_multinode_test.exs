@@ -56,8 +56,9 @@ defmodule Malachi.TopicSendMultinodeTest do
     end
 
     # rolled every few records on the way, and still each once and in order
-    segments = ctx.nodes |> hd() |> metadata() |> Metadata.segments_of_range(root)
-    assert length(segments) > 1
+    # (a node that does not lead the range hears of a roll with its next read of the metadata)
+    rolled? = fn -> ctx.nodes |> hd() |> metadata() |> Metadata.segments_of_range(root) |> length() > 1 end
+    :ok = PollingHelper.wait_until!(rolled?, timeout: 10_000)
     assert values(leader(ctx)) == ["first" | for(index <- 0..8, do: "r#{index}")]
   end
 
@@ -82,7 +83,22 @@ defmodule Malachi.TopicSendMultinodeTest do
     segment = active_segment(ctx)
     {failed, healer} = StreamCluster.fail_primary(ctx, segment)
 
-    # Until the survivors see the failover a send is refused, with nothing stored, or not known.
+    # A record sent while the lost segment is still active, or while a survivor's broker may still place the next one
+    # on the failed node, is not known to be stored, and sending it again could store it twice. So the failover comes
+    # first.
+    survivors = Enum.reject(ctx.refs, fn {_name, node} -> node == failed end)
+
+    for {_name, node} <- survivors do
+      :ok =
+        PollingHelper.wait_until!(
+          fn -> Enum.sort(:sys.get_state({@broker, node}).broker.brokers) == Enum.sort(survivors) end,
+          timeout: 10_000
+        )
+    end
+
+    :ok = PollingHelper.wait_until!(fn -> leader(%{nodes: [healer]}) != failed end, timeout: 20_000)
+
+    # What is left is a refusal, with nothing stored, by a broker that has yet to read of it.
     assert {:ok, _stored} = until_stored(healer, "after", 20)
     assert leader(%{nodes: [healer]}) != failed
     :ok = PollingHelper.wait_until!(fn -> is_list(values(healer)) and "after" in values(healer) end, timeout: 20_000)
