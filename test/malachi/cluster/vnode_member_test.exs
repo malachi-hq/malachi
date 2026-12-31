@@ -840,6 +840,20 @@ defmodule Malachi.Cluster.VnodeMemberTest do
       refute_received {:start_server, _, _, _}
     end
 
+    test "create_voter: creates a voter where nothing is registered, and leaves a registered server untouched" do
+      assert local(:create_voter, nil, "NEW", local_ra(:undefined, @stopped)) == {:created, "NEW"}
+      assert_received {:start_server, %{uid: "NEW", membership: :voter}, _machine, @start_ids}
+
+      for {metrics, liveness} <- [{@stopped, :stopped}, {running(:voter), {:running, :voter}}],
+          expected <- [nil, "U1"] do
+        assert local(:create_voter, expected, "NEW", local_ra("U1", metrics)) == {:other, "U1", liveness}
+      end
+
+      refute_received {:restart, _}
+      refute_received {:force_delete, _, _}
+      refute_received {:start_server, _, _, _}
+    end
+
     test "resume_only: a server registered under the expected uid, or any for an initial member, is resumed" do
       assert local(:resume_only, "U1", nil, local_ra("U1", @stopped)) == {:resumed, "U1"}
       assert_received {:restart, @d}

@@ -44,6 +44,41 @@ defmodule PublishWorkflowsTest do
       assert jobs |> Map.keys() |> Enum.sort() == ["chaos", "commit-results", "loadtest", "publish"]
     end
 
+    test "a failed certification uploads its evidence apart from the results, which are collected by name", %{
+      results: text
+    } do
+      jobs = WorkflowText.yaml_jobs(text)
+
+      steps = fn name ->
+        {^name, job} = List.keyfind(jobs, name, 0)
+        for step <- job["steps"], do: Map.new(step)
+      end
+
+      uses = fn name, action ->
+        for %{"uses" => used} = step <- steps.(name),
+            String.starts_with?(used, action <> "@"),
+            do: Map.put(step, "with", Map.new(step["with"]))
+      end
+
+      [drill] = Enum.filter(steps.("chaos"), &((&1["run"] || "") =~ "docker-chaos-test.sh"))
+      assert Map.new(drill["env"])["CHAOS_WORK_ROOT"] == "${{ runner.temp }}/chaos"
+
+      assert [%{"with" => results}, %{"if" => "failure()", "with" => evidence}] =
+               uses.("chaos", "actions/upload-artifact")
+
+      assert results["path"] == "${{ runner.temp }}/results/*.json"
+      assert evidence["path"] == "${{ runner.temp }}/chaos/evidence/"
+      assert to_string(evidence["retention-days"]) == "14"
+
+      for job <- ["publish", "commit-results"] do
+        assert [%{"with" => %{"pattern" => "*-results*"}}] = uses.(job, "actions/download-artifact")
+      end
+
+      assert results["name"] =~ "-results"
+      refute evidence["name"] =~ "-results"
+      assert [%{"with" => %{"name" => "loadtest-results-" <> _}}] = uses.("loadtest", "actions/upload-artifact")
+    end
+
     test "a pull request sweeps the headline batch size alone, and a push to main every one", %{results: text} do
       # The comment on a pull request shows the headline peak only; main's run is the curve the site publishes
       # (#390). An empty BATCH_LADDER is the script's default ladder (test/scripts/loadtest_ceiling_test.exs).

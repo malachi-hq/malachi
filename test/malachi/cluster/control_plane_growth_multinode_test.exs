@@ -16,11 +16,15 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
   @moduletag :multinode
   @moduletag timeout: 600_000
 
+  alias Malachi.Auth.AclMachine
+  alias Malachi.Auth.UserMachine
   alias Malachi.Auth.UserServer
   alias Malachi.BrokerServer
   alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.MembershipServer
+  alias Malachi.Cluster.MetadataMachine
   alias Malachi.Cluster.MetadataServer
+  alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.RingServer
   alias Malachi.Cluster.ServingRole
   alias Malachi.Log.Record
@@ -223,6 +227,112 @@ defmodule Malachi.Cluster.ControlPlaneGrowthMultinodeTest do
 
     for node <- all,
         do: PollingHelper.wait_until!(fn -> values(node, range_id) == expected_values(5) end, timeout: 30_000)
+  end
+
+  # `ra` started in the node's own directory for `fun`, and stopped again before the application boots.
+  defp with_ra(members, fun) do
+    for member <- members do
+      {:ok, _apps} = :erpc.call(member.node, Application, :ensure_all_started, [:ra])
+      {:ok, _pid} = :erpc.call(member.node, :ra, :start_in, [String.to_charlist(member.ra_dir)])
+    end
+
+    fun.()
+    for member <- members, do: :ok = :erpc.call(member.node, Application, :stop, [:ra])
+  end
+
+  # A member of each of `stores` on each of `on`, over `nodes`, as `:ra.start_cluster` leaves them when the node
+  # forming the store goes down before it calls the election.
+  defp leave_members(stores, members, on, nodes) do
+    with_ra(Enum.filter(members, &(&1.node in on)), fn ->
+      for {name, machine} <- stores, node <- on do
+        ids = for member <- nodes, do: {name, member}
+        server = [:default, name, {name, node}, {:module, machine, %{}}, ids]
+        :ok = :erpc.call(node, :ra, :start_server, server)
+      end
+    end)
+  end
+
+  # The same, by a formation that elected a leader before it was undone: the member left holds that election.
+  defp leave_elected_member(name, machine, members, holder, nodes) do
+    for node <- nodes, other <- nodes, do: true = :erpc.call(node, Node, :connect, [other])
+
+    with_ra(members, fn ->
+      {:ok, _member} = :erpc.call(holder, RaCluster, :start, [machine, name, nodes])
+
+      PollingHelper.wait_until!(fn -> :erpc.call(holder, :ra, :key_metrics, [{name, holder}]).last_index > 0 end)
+      for node <- nodes -- [holder], do: :ok = :ra.force_delete_server(:default, {name, node})
+    end)
+  end
+
+  defp boot_together(nodes) do
+    booting = for node <- nodes, do: Task.async(fn -> BootedPeer.start_app(node, 300_000) end)
+    for task <- booting, do: assert({:ok, _apps} = Task.await(task, 180_000))
+  end
+
+  # The metadata is read by the broker, after the gate: a stopped member of it holds no node there.
+  test "a new cluster left with one lone, stopped member of the metadata finishes it and serves" do
+    members = for prefix <- ["meta_a", "meta_b", "meta_c"], do: member(prefix)
+    [former, holder | _] = all = members |> Enum.map(& &1.node) |> Enum.sort()
+    for m <- members, do: prepare(m, overrides(all))
+    leave_members([{cluster(former), MetadataMachine}], members, [holder], all)
+
+    boot_together(all)
+    PollingHelper.wait_until!(fn -> voters?(former, cluster(former), all) end, timeout: 60_000)
+    assert {:ok, _root} = :erpc.call(holder, BrokerServer, :create_topic, [Malachi.LogBroker, "after", 1])
+  end
+
+  # The users are seeded right after the gate, and the seeding gives up after a few seconds without a leader. With
+  # every store registered on every node and none ever led, only their empty logs tell the gate to wait.
+  test "a new cluster whose users store never kept a leader ends with its default users" do
+    for {prefix, leave} <- [
+          {"noelect",
+           fn members, _holder, [node | _] = all ->
+             stores = for {name, machine, _late?} <- ControlPlaneGrowth.stores(cluster(node)), do: {name, machine}
+             leave_members(List.keydelete(stores, Malachi.LogLease, 0), members, all, all)
+           end},
+          {"noops",
+           fn members, holder, all -> leave_elected_member(Malachi.LogUsers, UserMachine, members, holder, all) end}
+        ] do
+      members = for suffix <- ["a", "b", "c"], do: member("#{prefix}_#{suffix}")
+      [former, holder | _] = all = members |> Enum.map(& &1.node) |> Enum.sort()
+      for m <- members, do: prepare(m, overrides(all))
+      leave.(members, holder, all)
+
+      boot_together(all)
+
+      PollingHelper.wait_until!(
+        fn ->
+          match?({:ok, _user}, :erpc.call(former, UserServer, :get_user, [{Malachi.LogUsers, former}, "admin"]))
+        end,
+        timeout: 60_000
+      )
+
+      for node <- all, do: BootedPeer.stop_gracefully(node)
+    end
+  end
+
+  # What a formation interrupted on its first boot used to leave for good: one node with a member that has no
+  # quorum, and the others waiting for that member to add them. Sharded, so the lease is formed here and the
+  # unsharded metadata, which no node registers, must not be.
+  test "a new cluster whose first formation left one lone member of a store finishes it and serves" do
+    members = for prefix <- ["lone_a", "lone_b", "lone_c"], do: member(prefix)
+    [former, holder | _] = all = members |> Enum.map(& &1.node) |> Enum.sort()
+    for m <- members, do: prepare(m, overrides(all) ++ [log_vnodes: 2])
+    leave_members([{Malachi.LogAcls, AclMachine}], members, [holder], all)
+
+    boot_together(all)
+
+    for name <- [Malachi.LogAcls, Malachi.LogUsers, Malachi.LogRing, Malachi.LogLease],
+        do: PollingHelper.wait_until!(fn -> voters?(former, name, all) end, timeout: 60_000)
+
+    # Nothing was formed that this control plane does not run.
+    for node <- all, do: refute(registered?(node, cluster(node)))
+
+    # Everything formed, the watch over the formation is over.
+    PollingHelper.wait_until!(
+      fn -> :erpc.call(former, Process, :whereis, [Malachi.Cluster.GroupRecoveryWorker]) == nil end,
+      timeout: 60_000
+    )
   end
 
   test "the order reversed: the single node restarted with the list first serves alone, and adds each node later" do

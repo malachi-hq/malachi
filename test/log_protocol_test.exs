@@ -4,6 +4,8 @@ defmodule Malachi.LogProtocolTest do
   # through a stream, console roles, and the admin user, ACL and storage policy keys.
   use ExUnit.Case, async: false
 
+  import Malachi.Test.TeardownHelper
+
   alias Malachi.BrokerServer
   alias Malachi.Cluster.PolicyStore
   alias Malachi.Cluster.RetentionCoordinator
@@ -570,7 +572,7 @@ defmodule Malachi.LogProtocolTest do
           interval: 3_600_000
         )
 
-      on_exit(fn -> if Process.alive?(coordinator), do: GenServer.stop(coordinator) end)
+      on_exit(fn -> stop_quietly(coordinator) end)
 
       assert RetentionCoordinator.run_now(coordinator) == [{{ctx.short, 0}, :old}]
       assert_received {:expired, {{short, 0}, :old}} when short == ctx.short

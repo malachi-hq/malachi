@@ -68,13 +68,16 @@ defmodule Malachi.Test.StreamCluster do
     for node <- nodes do
       {:ok, _apps} = :erpc.call(node, :application, :ensure_all_started, [:telemetry])
       :ok = :erpc.call(node, Logger, :configure, [[level: :none]])
+      # what each node answers the one that forms the control plane (`Malachi.Cluster.ControlPlaneGrowth.agreement/2`)
+      :ok = :erpc.call(node, Application, :put_env, [:malachi, :log_nodes, nodes])
       :ok = :erpc.call(node, __MODULE__, :put_live, [refs])
       :ok = :erpc.call(node, :persistent_term, :put, [@broker_key, broker])
       :ok = :erpc.call(node, __MODULE__, :start_task_supervisor, [])
       :ok = start_replication(node)
     end
 
-    for node <- nodes do
+    # Together, as the nodes of a cluster start: one of them forms the control plane and the others wait for it.
+    start_broker = fn node ->
       broker_opts = [
         brokers: refs,
         replication_factor: Keyword.get(opts, :replication_factor, 2),
@@ -95,6 +98,8 @@ defmodule Malachi.Test.StreamCluster do
           30_000
         )
     end
+
+    nodes |> Enum.map(&Task.async(fn -> start_broker.(&1) end)) |> Task.await_many(60_000)
 
     {:ok, root} = BrokerServer.create_topic({broker, hd(nodes)}, "events", 4)
     %{nodes: nodes, peers: peers, refs: refs, root: root, control_plane: cluster}

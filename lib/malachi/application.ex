@@ -32,6 +32,7 @@ defmodule Malachi.Application do
   alias Malachi.Cluster.ClusterFlagsServer
   alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.DistGuard
+  alias Malachi.Cluster.GroupRecoveryWorker
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.HealCoordinator
   alias Malachi.Cluster.LeaseHolder
@@ -161,6 +162,7 @@ defmodule Malachi.Application do
     # What a node needs before it serves, and to be added to a running cluster: the replicated stores, each with a
     # reconciler for a staggered boot (on a store's leader, the same reconciler adds the configured nodes the
     # store lacks). They must precede Auth (which seeds default users on init).
+    # completes a store whose first formation stopped halfway: before the gate, which may be waiting for it
     always =
       cluster_children() ++
         [
@@ -180,6 +182,7 @@ defmodule Malachi.Application do
           # what the control plane's admissions share, before the reconcilers that admit
           ControlPlaneGrowth
         ] ++
+        GroupRecoveryWorker.children(cluster, nodes) ++
         lockout_store_children(nodes, verdicts) ++
         acl_store_children(nodes, verdicts) ++
         policy_store_children(nodes, verdicts) ++
@@ -372,7 +375,9 @@ defmodule Malachi.Application do
   @spec ensure_seed_identity(atom(), Path.t(), keyword()) :: term()
   def ensure_seed_identity(cluster, dir, opts \\ []), do: DataDirGuard.check_seed(cluster, dir, opts)
 
-  defp log_data_dir do
+  @doc "The directory this node keeps its segments in (`MALACHI_LOG_DATA_DIR`)."
+  @spec log_data_dir() :: Path.t()
+  def log_data_dir do
     Application.get_env(:malachi, :log_data_dir, Path.join(System.tmp_dir!(), "malachi_log"))
   end
 
@@ -724,9 +729,8 @@ defmodule Malachi.Application do
   def boot_topology(nil, _nodes, _before_seed), do: {nil, :ok}
 
   def boot_topology(cluster, nodes, before_seed) do
-    server_id = ring_member(RingServer.start(@log_ring, nodes), nodes)
     timeout_ms = Application.get_env(:malachi, :log_ring_boot_timeout_ms, 60_000)
-    read = RingBoot.read_until(fn -> RingServer.topology(server_id) end, timeout_ms: timeout_ms)
+    {server_id, read} = read_ring(nodes, timeout_ms)
 
     case RingBoot.resolve(read, env_topology(cluster, nodes)) do
       {:durable, topology} ->
@@ -741,6 +745,27 @@ defmodule Malachi.Application do
 
       {:error, reason} ->
         raise RingBoot.unreadable_message(reason, timeout_ms)
+    end
+  end
+
+  # Starts the ring store and reads it, both again until the read answers or `timeout_ms` pass: one node forms the
+  # store, so a start that found a node silent, or the store not formed yet, has to be tried again, and one deadline
+  # covers the start and the read. Read through whatever member the start answered, so a node not added yet reads
+  # through a peer at once. A lost member is only awaited here: the gate and the reconciler ask for its repair.
+  # Answers the member of the last try, which the seed is written through.
+  defp read_ring(nodes, timeout_ms) do
+    attempt = fn ->
+      server_id = ring_member(RingServer.start(@log_ring, nodes, repair: false), nodes)
+
+      case RingServer.topology(server_id) do
+        {:ok, topology} -> {:ok, {server_id, topology}}
+        {:error, reason} -> {:error, {server_id, reason}}
+      end
+    end
+
+    case RingBoot.read_until(attempt, timeout_ms: timeout_ms) do
+      {:ok, {server_id, topology}} -> {server_id, {:ok, topology}}
+      {:error, {server_id, reason}} -> {server_id, {:error, reason}}
     end
   end
 

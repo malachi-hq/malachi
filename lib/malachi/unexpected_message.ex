@@ -63,7 +63,8 @@ defmodule Malachi.UnexpectedMessage do
     :group_lag,
     :vnode_coordinator,
     :vnode_member_repair,
-    :vnode_stray_sweeper
+    :vnode_stray_sweeper,
+    :group_recovery
   ]
   @kinds [:cast, :info, :call]
 
@@ -87,6 +88,7 @@ defmodule Malachi.UnexpectedMessage do
           | :vnode_coordinator
           | :vnode_member_repair
           | :vnode_stray_sweeper
+          | :group_recovery
 
   @typedoc "How the message arrived."
   @type kind :: :cast | :info | :call

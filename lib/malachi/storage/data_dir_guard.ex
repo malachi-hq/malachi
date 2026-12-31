@@ -451,6 +451,14 @@ defmodule Malachi.Storage.DataDirGuard do
     end
   end
 
+  @doc "Whether `dir` holds segment directories (`segment_dirs/1`), `:unknown` when it cannot be read."
+  @spec holds_segments?(Path.t()) :: boolean() | :unknown
+  def holds_segments?(dir) do
+    segment_dirs(dir) != []
+  rescue
+    _unreadable -> :unknown
+  end
+
   # The member's recorded membership, asked until the deadline: a member replaying a long log answers
   # only once the replay is done, and a member that cannot come back never does. Either way past the
   # deadline the answer is :unknown, which refuses.

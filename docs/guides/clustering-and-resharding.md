@@ -39,6 +39,11 @@ MALACHI_ADVERTISED_HOST=10.0.0.1    # this node as clients reach it: required wi
 | `kubernetes` | queries the API for pods matching a selector |
 | `epmd` | a fixed list of known hosts |
 
+Give every node the same `MALACHI_LOG_NODES`. On a new cluster the node whose name sorts first forms the control
+plane, once every node answers and lists the same nodes, and the others wait for it. What each node logs
+meanwhile, and what happens when a node goes down in the middle, is in
+[The first formation of a cluster](operations.md#the-first-formation-of-a-cluster).
+
 For Kubernetes use a **StatefulSet**, not a Deployment: each pod needs a stable name so
 `MALACHI_LOG_NODES` stays meaningful across restarts.
 

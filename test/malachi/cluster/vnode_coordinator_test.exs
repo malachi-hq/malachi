@@ -135,6 +135,8 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
   """
   use ExUnit.Case, async: false
 
+  import Malachi.Test.TeardownHelper
+
   alias Malachi.Application, as: App
   alias Malachi.Cluster.MembershipServer
   alias Malachi.Cluster.MetadataMachine
@@ -169,7 +171,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
     {:ok, pid} =
       MembershipServer.start_link(name: @membership, self_ref: {@membership, node()}, topology: topology)
 
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> stop_quietly(pid) end)
     pid
   end
 
@@ -193,7 +195,7 @@ defmodule Malachi.Cluster.VnodeCoordinatorLivePlacementTest do
       )
 
     {:ok, manager} = Manager.start_link(opts)
-    on_exit(fn -> if Process.alive?(manager), do: GenServer.stop(manager) end)
+    on_exit(fn -> stop_quietly(manager) end)
     manager
   end
 

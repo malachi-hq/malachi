@@ -7,6 +7,7 @@ defmodule Malachi.Cluster.ServingGateTest do
   alias Malachi.Cluster.ControlPlaneGrowth
   alias Malachi.Cluster.RaCluster
   alias Malachi.Cluster.ServingGate
+  alias Malachi.Test.PollingHelper
 
   @early ControlPlaneGrowth.names(nil)
   # what a node of the unsharded control plane `:meta` runs, and of a sharded one
@@ -69,6 +70,85 @@ defmodule Malachi.Cluster.ServingGateTest do
     end
   end
 
+  describe "a member no leader ever wrote to" do
+    test "holds the node, unlike one that is still starting" do
+      for name <- @unsharded do
+        {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
+        assert ServingGate.joiner?(:meta, [node(), @peer], role: role, served?: fn -> false end)
+        refute ServingGate.joiner?(:meta, [node()], role: role, served?: fn -> false end)
+      end
+    end
+
+    test "does not hold a node that has served, which starts as it did before, except for the ring and the metadata" do
+      for name <- @early do
+        {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
+        opts = [role: role, served?: fn -> true end, probe: fn _, _ -> flunk("probed") end]
+        refute ServingGate.joiner?(:meta, [node(), @peer], opts)
+        assert ServingGate.await(:meta, [node(), @peer], opts) == :ok
+      end
+
+      for name <- [Malachi.LogRing, :meta] do
+        {_agent, role} = roles(Map.put(voters(@unsharded), name, :forming))
+        assert ServingGate.joiner?(:meta, [node(), @peer], role: role, served?: fn -> true end)
+      end
+    end
+
+    test "is passed once this node is found to have served, even after it began to wait" do
+      {_agent, role} = roles(Map.put(voters(@unsharded), Malachi.LogAcls, :forming))
+      {:ok, asked} = Agent.start_link(fn -> 0 end)
+      served? = fn -> Agent.get_and_update(asked, &{&1 > 4, &1 + 1}) end
+
+      capture_log(fn ->
+        assert ServingGate.await(:meta, [node(), @peer],
+                 role: role,
+                 served?: served?,
+                 probe: probe(@unsharded),
+                 start: fn _machine, name, _nodes, _verdict -> {:ok, {name, node()}} end,
+                 nudge: fn _members -> :ok end,
+                 poll_ms: 1
+               ) == :ok
+      end)
+    end
+
+    test "is waited for until it holds something, said once, and is no replica target meanwhile" do
+      test_pid = self()
+
+      stores =
+        Map.merge(voters(@early), %{Malachi.LogRing => :forming, :meta => :forming, Malachi.LogUsers => :forming})
+
+      {agent, role} = roles(stores)
+      {:ok, passes} = Agent.start_link(fn -> 0 end)
+
+      start = fn _machine, name, _nodes, {:registered, [@peer]} ->
+        pass = Agent.get_and_update(passes, &{&1, &1 + 1})
+        send(test_pid, {:start, name, pass})
+        if pass >= 9, do: Agent.update(agent, &Map.put(&1, name, :voter))
+        {:ok, {name, node()}}
+      end
+
+      on_target = fn -> send(test_pid, {:target, role.(Malachi.LogRing), role.(:meta)}) end
+
+      log =
+        capture_log(fn ->
+          assert ServingGate.await(:meta, [node(), @peer],
+                   role: role,
+                   probe: probe(@unsharded),
+                   start: start,
+                   nudge: fn _members -> :ok end,
+                   on_target: on_target,
+                   served?: fn -> false end,
+                   poll_ms: 1
+                 ) == :ok
+        end)
+
+      for name <- [Malachi.LogUsers, Malachi.LogRing, :meta],
+          do: assert(length(String.split(log, "store #{inspect(name)} never received anything")) == 2)
+
+      refute_received {:target, :forming, _meta}
+      refute_received {:target, _ring, :forming}
+    end
+  end
+
   describe "await/3" do
     test "passes at once when not a joiner, without probing" do
       {_agent, role} = roles(voters(@unsharded))
@@ -112,6 +192,26 @@ defmodule Malachi.Cluster.ServingGateTest do
       refute_received {:start, Malachi.LogLease, _}
       assert length(String.split(log, "Malachi.LogUsers")) == 2
       assert log =~ "starts serving"
+    end
+
+    test "says that it waits for the former when no node registers a store and another node forms it" do
+      for {former, expected} <- [{:a@h, "waits for :a@h"}, {:zz@h, "silence never forms"}] do
+        {agent, role} = roles(Map.delete(voters(@unsharded), Malachi.LogUsers))
+
+        start = fn _machine, name, _nodes, :none ->
+          Process.put(:tries, Process.get(:tries, 0) + 1)
+          if rem(Process.get(:tries), 3) == 0, do: Agent.update(agent, &Map.put(&1, name, :voter))
+        end
+
+        none = fn _node, names -> {:ok, Map.new(names, &{&1, :undefined})} end
+
+        log =
+          capture_log(fn ->
+            assert ServingGate.await(:meta, [node(), former], role: role, probe: none, start: start, poll_ms: 1) == :ok
+          end)
+
+        assert length(String.split(log, expected)) == 2
+      end
     end
 
     test "becomes a replica target once, when it registers the ring and the metadata, and not before" do
@@ -272,23 +372,25 @@ defmodule Malachi.Cluster.ServingGateTest do
       assert ServingGate.boot_verdicts(:meta, [node()], probe: fn _, _ -> flunk("probed") end) == %{}
     end
 
-    test "nothing to ask when every early store was started here" do
-      assert ServingGate.boot_verdicts(nil, [node(), @peer], probe: fn _, _ -> flunk("probed") end) == %{}
+    test "nothing to ask when every early store was started here: each is only resumed" do
+      assert ServingGate.boot_verdicts(nil, [node(), @peer], probe: fn _, _ -> flunk("probed") end) ==
+               Map.new(ControlPlaneGrowth.names(nil), &{&1, :registered})
     end
 
     test "asks the early stores this node never started, once, and logs the nodes that did not answer" do
       registered? = &(&1 != Malachi.LogUsers and &1 != Malachi.LogAcls)
+      resumed = Map.new(ControlPlaneGrowth.names(nil) -- [Malachi.LogUsers, Malachi.LogAcls], &{&1, :registered})
 
       assert ServingGate.boot_verdicts(:meta, [node(), @peer],
                probe: probe([Malachi.LogUsers]),
                registered?: registered?
              ) ==
-               %{Malachi.LogUsers => {:registered, [@peer]}, Malachi.LogAcls => :none}
+               Map.merge(resumed, %{Malachi.LogUsers => {:registered, [@peer]}, Malachi.LogAcls => :none})
 
       log =
         capture_log(fn ->
           assert ServingGate.boot_verdicts(:meta, [node(), @peer], probe: probe([], true), registered?: registered?) ==
-                   %{Malachi.LogUsers => {:silent, [@peer]}, Malachi.LogAcls => {:silent, [@peer]}}
+                   Map.merge(resumed, %{Malachi.LogUsers => {:silent, [@peer]}, Malachi.LogAcls => {:silent, [@peer]}})
         end)
 
       assert log =~ "b@h"
@@ -299,6 +401,23 @@ defmodule Malachi.Cluster.ServingGateTest do
     test "a store never started here is unregistered, and one running here is a voter" do
       assert ServingGate.local_role(:never_started_here) == :unregistered
       assert ServingGate.local_role(Malachi.LogUsers) == :voter
+    end
+
+    test "a voter is forming until its group elects a leader, and a restarted one never is" do
+      name = :"gate_forming_#{System.unique_integer([:positive])}"
+      server_id = {name, node()}
+      machine = {:module, Malachi.Cluster.RingMachine, %{}}
+      :ok = :ra.start_server(:default, name, server_id, machine, [server_id])
+      on_exit(fn -> RaCluster.delete(name) end)
+
+      PollingHelper.wait_until!(fn -> ServingGate.local_role(name) == :forming end)
+      :ok = :ra.trigger_election(server_id)
+      PollingHelper.wait_until!(fn -> ServingGate.local_role(name) == :voter end)
+
+      :ok = :ra.stop_server(:default, server_id)
+      :ok = :ra.restart_server(:default, server_id)
+      seen = for _ <- 1..200, uniq: true, do: ServingGate.local_role(name)
+      assert seen -- [:unknown, :voter] == []
     end
 
     test "a store started here that does not run has an unknown role" do

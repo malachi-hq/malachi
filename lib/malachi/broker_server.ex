@@ -49,6 +49,7 @@ defmodule Malachi.BrokerServer do
   alias Malachi.Cluster.ReplicatedMetadata
   alias Malachi.Cluster.ReplicationServer
   alias Malachi.Cluster.ReplicaTracker
+  alias Malachi.Cluster.RingBoot
   alias Malachi.Cluster.RingTopology
   alias Malachi.Cluster.VnodeRegistrations
   alias Malachi.Consumer.CoordinatorRouter
@@ -2889,17 +2890,10 @@ defmodule Malachi.BrokerServer do
   defp with_metadata_authority(opts, nil, _nodes, _no_vnodes, _orchestrator?, _read_timeout), do: {opts, nil, nil}
 
   defp with_metadata_authority(opts, cluster_name, nodes, _no_vnodes, _orchestrator?, read_timeout) do
-    # Its membership is the configured nodes: a node that never ran it asks them before it forms it, and again
-    # while the member is awaited, as at a first formation whose nodes start together.
-    {:ok, server_id} = MetadataServer.start_awaited(cluster_name, nodes)
+    {server_id, seed} = boot_metadata(cluster_name, nodes)
     # Consumer-group coordination follows this group's leader, so members connected to any node reach one
     # coordinator rather than each node's own.
     CoordinatorRouter.put_leader(server_id)
-    # Left at ra's default on purpose, unlike every read the reconcile makes. This one is matched on
-    # `{:ok, _}`, so bounding it would turn a control plane that is merely slow to elect at boot into a
-    # broker that refuses to start. The single cluster is also all or nothing: there is no partial view
-    # to fall back on here, which is exactly what makes waiting the right answer.
-    {:ok, seed} = MetadataServer.query(server_id, &Function.identity/1)
 
     new_opts =
       opts
@@ -2907,6 +2901,41 @@ defmodule Malachi.BrokerServer do
       |> Keyword.put(:command_fun, raft_command_fun(server_id))
 
     {new_opts, single_cluster_refresh(server_id, read_timeout), nil}
+  end
+
+  # The member of the unsharded metadata this broker goes through, and the state it starts from. Its membership is
+  # the configured nodes: a node that never ran it asks them before it forms it, and again while the member is
+  # awaited, as at a first formation whose nodes start together. A group without a leader is waited for too (one
+  # being elected, or one `Malachi.Cluster.GroupRecovery` has yet to complete): the single cluster is all or
+  # nothing, with no partial view to start on. One deadline, the ring's, covers the start and the read. Past it
+  # the broker stops saying what it waited for: exiting in `init/1` answers `{:error, reason}` to its starter.
+  defp boot_metadata(cluster_name, nodes) do
+    timeout_ms = Application.get_env(:malachi, :log_ring_boot_timeout_ms, 60_000)
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    attempt = fn ->
+      left = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      with {:ok, server_id} <- MetadataServer.start_awaited(cluster_name, nodes, timeout_ms: left),
+           {:ok, seed} <- MetadataServer.query(server_id, &Function.identity/1) do
+        {:ok, {server_id, seed}}
+      else
+        {:awaiting, _member} = awaiting -> {:error, awaiting}
+        {:error, _reason} = error -> error
+      end
+    end
+
+    case RingBoot.read_until(attempt, timeout_ms: timeout_ms) do
+      {:ok, server_and_seed} ->
+        server_and_seed
+
+      {:error, reason} ->
+        Logger.error(
+          I18n.t(:boot_metadata_unavailable, store: inspect(cluster_name), timeout: timeout_ms, reason: inspect(reason))
+        )
+
+        exit({:metadata_unavailable, reason})
+    end
   end
 
   # Builds the sharded control plane's ReplicatedDSRSM as routing-only: every vnode keeps its seed and is

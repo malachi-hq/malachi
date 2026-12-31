@@ -749,6 +749,34 @@ defmodule ChaosLibTest do
       assert output =~ "LIB TEST FAILED"
     end
 
+    test "keeps the whole log of the three nodes of a failed run, whether it finishes or aborts", ctx do
+      named = "CHAOS_CERTIFICATION='LIB TEST'; abort_run 'never converged'"
+
+      for ending <- ["fail 'something broke'; finish 'LIB TEST'", "abort_run 'never converged'", named] do
+        File.rm_rf!(Path.join(ctx.work_root, "evidence"))
+        assert {output, 1} = drive(ctx, "OWN_CLUSTER=1; #{ending}")
+        assert output =~ "saved container logs kept in"
+
+        # once each: an abort that goes through `finish` leaves the keeping to it
+        assert [kept] = Path.wildcard(Path.join([ctx.work_root, "evidence", "*", "*-node-logs"]))
+        assert length(Path.wildcard(Path.join(kept, "*.log"))) == 3
+
+        for n <- 1..3 do
+          assert File.read!(Path.join(kept, "0#{n}-malachi-cluster-#{n}.log")) =~ "log line of malachi-cluster-#{n}"
+          assert File.read!(Path.join(kept, "index.txt")) =~ "0#{n} malachi-cluster-#{n} the run failed"
+        end
+      end
+
+      # the whole log, unlike the postmortem's tail
+      assert "logs malachi-cluster-1" in docker_calls(ctx)
+    end
+
+    test "keeps no node's log when the run aborts before starting its cluster: they would be another run's", ctx do
+      assert {_output, 1} = drive(ctx, "abort_run 'the image did not build'")
+      refute File.exists?(Path.join(ctx.work_root, "evidence"))
+      refute Enum.any?(docker_calls(ctx), &String.starts_with?(&1, "logs "))
+    end
+
     test "keeps nothing on a passing run", ctx do
       script = "capture_logs malachi-cluster-1 'before'; echo x > \"$WORK/checker-p1.log\"; finish 'LIB TEST'"
       assert {output, 0} = drive(ctx, script)

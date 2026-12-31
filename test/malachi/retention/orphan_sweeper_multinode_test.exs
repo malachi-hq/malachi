@@ -8,6 +8,8 @@ defmodule Malachi.Retention.OrphanSweeperMultinodeTest do
 
   @moduletag :multinode
 
+  import Malachi.Test.TeardownHelper
+
   alias Malachi.Cluster.HashRing
   alias Malachi.Cluster.MetadataServer
   alias Malachi.Cluster.ReplicatedDSRSM
@@ -50,7 +52,7 @@ defmodule Malachi.Retention.OrphanSweeperMultinodeTest do
     directory = TmpDir.path("malachi_orphan_mn")
     on_exit(fn -> File.rm_rf!(directory) end)
     {:ok, repl} = ReplicationServer.start_link(directory: directory)
-    on_exit(fn -> if Process.alive?(repl), do: GenServer.stop(repl) end)
+    on_exit(fn -> stop_quietly(repl) end)
 
     live = directory!(directory, live_id)
     orphan = directory!(directory, {root, 2})

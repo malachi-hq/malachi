@@ -595,6 +595,24 @@ fenced gate: a measurement on Linux, on the lease holder, at 128, 512 and 2048 v
 These bounds are design choices, written down so the measurement has something to be compared against.
 Nothing measures any of them today.
 
+### One node forms the static stores
+
+The stores whose membership is the configured nodes (the users, the lockouts, the ACLs, the storage policies, the
+cluster flags, the ring, and the unsharded metadata or the lease) are formed by one node, the lowest name of
+`MALACHI_LOG_NODES` (`Malachi.Cluster.ControlPlaneGrowth.former/1`), and only when every configured node answers,
+none registers the store and all list the same nodes. `:ra.start_cluster/4` creates a member on every node and
+deletes them when no leader comes, so two nodes forming at once undid each other's members, and one that went
+down in between could leave a single member with no quorum while the others waited for it to add them.
+
+A formation cut short is completed by the same node (`Malachi.Cluster.GroupRecovery`): it reads the log of every
+member and, only when no command was ever accepted by any of them, creates the missing members as voters and calls
+the election. That is the one place where an empty voter is created in a group that exists, and what allows it is
+that the group has nothing to forget. Nothing is deleted. The process that watches for it ends once every store
+has a leader and something committed, so a formed cluster does not carry it.
+
+The transcript describes each vnode as a Raft group and says nothing of how the first groups are formed, so this
+is a choice of this project. Vnodes are formed by the lease holder and follow the rules below instead.
+
 ### The ring's placements are a seed
 
 The ring records, for each vnode, the nodes it was first formed on (`Malachi.Cluster.RingTopology`, field

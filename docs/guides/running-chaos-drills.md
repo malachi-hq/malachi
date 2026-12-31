@@ -374,11 +374,13 @@ Every check reports through `fail` rather than exiting, so a run always reaches 
 see every broken invariant in one pass instead of only the first.
 
 A failed run keeps what only its scratch directory held under `tmp/chaos/evidence/<time>-<commit>/`: the
+whole log of each of the three nodes, taken before the teardown, a cluster that never converged included, and the
 saved log of every container it replaced (`NN-node-logs`, with `index.txt` naming each step and
 `images.txt` its image) and the log of each checker window (`NN-checker-logs`). Set
 `CHAOS_KEEP_EVIDENCE=always` to keep them on a passing run too; the upgrade workflow does, and keeps the
 artifact 30 days, so a failure can be read against the passing runs before it. Never the run's cookie or
-distribution certificates.
+distribution certificates. In CI the node-fault drill uploads them as the `chaos-node-evidence` artifact, on a
+failure only and for 14 days, apart from the `chaos-results` that are published.
 
 When an outage wait goes 25 seconds (`OUTAGE_SNAPSHOT_AFTER_S`) without an ack, the upgrade drill asks every
 node, in the background, what it sees: its membership live set, each vnode's ra members, the vnodes it runs

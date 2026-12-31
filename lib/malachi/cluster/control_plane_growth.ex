@@ -15,7 +15,10 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
 
   A store this node never ran is formed only when every configured node answered and none of them registers a
   member of it (`formation/1`), the rule a vnode already follows (`Malachi.Cluster.VnodeRegistrations`).
-  Silence never forms: a node that does not answer may be the one holding the store. When another node
+  Silence never forms: a node that does not answer may be the one holding the store. And one node forms it, the
+  lowest name of the configured list (`former/1`), once every configured node answers the same list
+  (`agreement/2`): nodes that start together all find it registered nowhere, and two of them forming it at once
+  refuse each other. When another node
   registers it, this node is a joiner: it waits, never creating a server of its own, until a member adds it.
   A node the group already counts that lost its server (its `ra` directory was wiped and the operator adopted
   the start) never starts one of its own either: an empty server that believes itself a voter would vote a
@@ -235,6 +238,95 @@ defmodule Malachi.Cluster.ControlPlaneGrowth do
     case flags |> Enum.uniq() |> Enum.reject(&(Capabilities.supported_by_all([:joiner], &1, reads) == :ok)) do
       [] -> :admit
       unsupported -> {:refuse, {:unsupported, Enum.sort(unsupported)}}
+    end
+  end
+
+  ## Who forms
+
+  @doc """
+  The one node of `configured` that forms a store none of them registers: the lowest name, which every node works
+  out alone from the same list, whatever order it is written in.
+
+  ## Examples
+
+      iex> Malachi.Cluster.ControlPlaneGrowth.former([:c@h, :a@h, :b@h, :a@h])
+      :a@h
+  """
+  @spec former([node(), ...]) :: node()
+  def former([_ | _] = configured), do: Enum.min(configured)
+
+  @typedoc """
+  Whether the configured nodes agree on the list (`agreement/2`): these nodes answered another one, or none
+  answered another and these did not answer.
+  """
+  @type agreement :: :ok | {:differs, %{node() => [node()]}} | {:unknown, [node(), ...]}
+
+  @doc """
+  Whether every node of `configured` is configured with the same nodes, asked of all of them at once, each bounded.
+  The former is worked out from the list, so nodes with different lists may each believe itself the former; only
+  `:ok` lets one form. A node on a release that cannot answer is one that did not.
+
+  `:multicall` is the seam (`(nodes, module, function, args, timeout) -> :erpc.multicall/5's answer`).
+  """
+  @spec agreement([node()], keyword()) :: agreement()
+  def agreement(configured, opts \\ []) do
+    multicall = Keyword.get(opts, :multicall, &:erpc.multicall/5)
+    peers = configured |> Enum.uniq() |> List.delete(node()) |> Enum.sort()
+    wanted = Enum.sort(Enum.uniq(configured))
+
+    answers = Enum.zip(peers, multicall.(peers, Malachi.Application, :configured_nodes, [], @ask_timeout_ms))
+    unknown = for {peer, answer} <- answers, not match?({:ok, [_ | _]}, answer), do: peer
+
+    differs =
+      for {peer, {:ok, [_ | _] = nodes}} <- answers, Enum.sort(Enum.uniq(nodes)) != wanted, into: %{}, do: {peer, nodes}
+
+    cond do
+      differs != %{} -> {:differs, differs}
+      unknown != [] -> {:unknown, unknown}
+      true -> :ok
+    end
+  end
+
+  @doc """
+  Says why the former does not form `name` over `configured`, its own list, from what `agreement/2` answered: once
+  per node and per list it is configured with, until this node restarts. Both lists are named, since either may be
+  the wrong one.
+  """
+  @spec warn_disagreement(atom(), [node()], {:differs, %{node() => [node()]}} | {:unknown, [node()]}) :: :ok
+  def warn_disagreement(name, configured, {:differs, lists}) do
+    for {peer, nodes} <- lists, remember(name, peer, {:differs, nodes}) do
+      Logger.warning(
+        I18n.t(:control_plane_lists_differ,
+          store: inspect(name),
+          node: inspect(peer),
+          nodes: inspect(nodes),
+          self: inspect(node()),
+          configured: inspect(configured)
+        )
+      )
+    end
+
+    :ok
+  end
+
+  def warn_disagreement(name, _configured, {:unknown, peers}) do
+    for peer <- peers, remember(name, peer, :list_unknown) do
+      Logger.warning(I18n.t(:control_plane_list_unknown, store: inspect(name), node: inspect(peer)))
+    end
+
+    :ok
+  end
+
+  @doc """
+  Runs `fun` while this node holds the formation of `name`, or answers `:busy` at once when another process here
+  holds it: the formation of a store and the recovery of one that stopped halfway are the same node's work
+  (`former/1`), so a lock on this node alone keeps them apart.
+  """
+  @spec forming(atom(), (-> result)) :: result | :busy when result: term()
+  def forming(name, fun) do
+    case :global.trans({{__MODULE__, :forming, name}, self()}, fn -> {:held, fun.()} end, [node()], 0) do
+      {:held, result} -> result
+      :aborted -> :busy
     end
   end
 
