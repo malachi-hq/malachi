@@ -226,4 +226,59 @@ defmodule Malachi.Cluster.GroupRecoveryTest do
       assert %{member: %{content: {:unknown, {:error, :enoent}}}} = GroupRecovery.member_facts(ctx.name, dir: ctx.dir)
     end
   end
+
+  describe "run/3 and run_alone/3, on this node" do
+    setup do
+      name = :"group_run_#{System.unique_integer([:positive])}"
+      previous = Application.fetch_env(:malachi, :log_data_dir)
+      dir = TmpDir.path("group_recovery_run")
+      File.mkdir_p!(dir)
+      Application.put_env(:malachi, :log_data_dir, dir)
+
+      on_exit(fn ->
+        File.rm_rf!(dir)
+        _ = :ra.force_delete_server(:default, {name, node()})
+
+        case previous do
+          {:ok, value} -> Application.put_env(:malachi, :log_data_dir, value)
+          :error -> Application.delete_env(:malachi, :log_data_dir)
+        end
+      end)
+
+      %{name: name, dir: dir}
+    end
+
+    # A member as `:ra.start_cluster` creates it, before any election.
+    defp create(name, nodes) do
+      ids = for node <- nodes, do: {name, node}
+      :ok = :ra.start_server(:default, name, {name, node()}, {:module, RingMachine, %{}}, ids)
+    end
+
+    test "a store never started is not formed", ctx do
+      assert GroupRecovery.run_alone(RingMachine, ctx.name, [node()]) == {:wait, :unregistered}
+      assert :ra_directory.uid_of(:default, ctx.name) == :undefined
+    end
+
+    test "a member that never called an election gets one, once, and is settled after it", ctx do
+      create(ctx.name, [node()])
+      assert GroupRecovery.run_alone(RingMachine, ctx.name, [node()]) == {:completed, []}
+      PollingHelper.wait_until!(fn -> GroupRecovery.settled?(ctx.name) end)
+      assert GroupRecovery.run_alone(RingMachine, ctx.name, [node()]) == :settled
+      assert GroupRecovery.run(RingMachine, ctx.name, [node()]) == {:wait, :leader}
+    end
+
+    test "a node that cannot be reached holds the completion, and nothing is created", ctx do
+      nodes = [node(), :zz_unreachable@nowhere]
+      create(ctx.name, nodes)
+      assert GroupRecovery.run(RingMachine, ctx.name, nodes) == {:wait, {:silent, [:zz_unreachable@nowhere]}}
+      refute GroupRecovery.settled?(ctx.name)
+    end
+
+    test "segments in this node's data directory refuse it", ctx do
+      create(ctx.name, [node()])
+      File.mkdir_p!(Path.join(ctx.dir, "events-r0-s0"))
+      assert GroupRecovery.run(RingMachine, ctx.name, [node()]) == {:refuse, :segments, [node()], []}
+      refute GroupRecovery.settled?(ctx.name)
+    end
+  end
 end
