@@ -20,7 +20,8 @@ defmodule ReleaseEnvTest do
   # Every variable the hook reads, unset unless a case sets it, so the shell running the suite changes nothing.
   @vars ~w(MALACHI_DIST_TLS MALACHI_DIST_TLS_OPTFILE MALACHI_DIST_INTERFACE MALACHI_CLUSTER_STRATEGY MALACHI_LOG_NODES
            RELEASE_COOKIE RELEASE_COOKIE_FILE MALACHI_COOKIE_DIR ELIXIR_ERL_OPTIONS ERL_EPMD_ADDRESS RELEASE_ROOT RELEASE_COMMAND TMPDIR
-           RELEASE_NODE RELEASE_NAME MALACHI_DIST_BUF_BUSY_LIMIT_KB HOME IEX_HOME)
+           RELEASE_NODE RELEASE_NAME MALACHI_DIST_BUF_BUSY_LIMIT_KB HOME IEX_HOME
+           malachi_erl_options_given malachi_erl_options_built)
 
   setup %{tmp_dir: dir} do
     envsh = Path.join(dir, "env.sh")
@@ -363,6 +364,48 @@ defmodule ReleaseEnvTest do
       {%{"OPTS" => opts, "COOKIE" => @cookie}, _out, 0} = source(ctx, "start", @tls ++ [MALACHI_DIST_TLS_OPTFILE: conf])
       assert opts =~ "-proto_dist inet_tls -ssl_dist_optfile #{conf}"
       assert File.ls!(ctx.cookies) == ["home-malachi"]
+    end
+
+    # heart runs the launcher again from the environment of the node, which the hook has already added to.
+    test "started again from its own environment, as heart does, gets the same VM options", ctx do
+      cookie = Path.join(ctx.root, "cookie")
+      File.write!(cookie, @cookie)
+
+      env =
+        Map.merge(Map.new(@vars, &{&1, nil}), %{
+          "MALACHI_COOKIE_DIR" => ctx.cookies,
+          "RELEASE_ROOT" => ctx.root,
+          "HOME" => ctx.user_home,
+          "RELEASE_COMMAND" => "daemon",
+          "RELEASE_COOKIE_FILE" => cookie,
+          "MALACHI_CLUSTER_STRATEGY" => "epmd",
+          "MALACHI_DIST_TLS" => "true",
+          "MALACHI_DIST_TLS_OPTFILE" => verified_conf(ctx),
+          "MALACHI_DIST_INTERFACE" => "10.0.0.5"
+        })
+
+      # each boot is a child of the one before; `change` is what somebody does to the environment between two of them
+      boots = fn given, change ->
+        boot = ~S|. "$0"; echo "OPTS=$ELIXIR_ERL_OPTIONS"; |
+        script = boot <> change <> ~S| sh -c '| <> boot <> ~S| sh -c "$1" "$0"' "$0" '| <> boot <> "'"
+        env = Map.put(env, "ELIXIR_ERL_OPTIONS", given)
+        {out, 0} = System.cmd("sh", ["-c", script, ctx.envsh], env: env, stderr_to_stdout: true)
+        for "OPTS=" <> opts <- String.split(out, "\n"), do: opts
+      end
+
+      for given <- [nil, "", "-heart +S 2"] do
+        assert [first, first, first] = boots.(given, "")
+        assert first =~ (given || "")
+
+        for flag <- ["-ssl_dist_optfile", "inet_dist_use_interface", "+zdbbl"],
+            do: assert(length(String.split(first, flag)) == 2)
+      end
+
+      # what somebody else set since is theirs, and is kept
+      assert [_first, second, second] = boots.("+P 262144", "export ELIXIR_ERL_OPTIONS=+S\\ 4;")
+      assert second =~ "+S 4"
+      refute second =~ "+P 262144"
+      assert length(String.split(second, "-ssl_dist_optfile")) == 2
     end
 
     test "more than one MALACHI_LOG_NODES makes a node clustered, one does not", ctx do
