@@ -10,7 +10,11 @@ defmodule DroppedCapabilitiesTest do
   # The compose files a deployment starts from, and the one the pentest attacks. The benchmark and drill files
   # are not copied by operators.
   @compose ["docker-compose.yml", "docker-compose.cluster-durable.yml", "docker-compose.pentest.yml"]
-  @guides ["README.md", "docs/DOCKER_README.md", "docs/DOCKERHUB.md", "docs/DOCKER_TESTING.md"]
+  # Every page but the posts of the blog and the changelog, which keep what was published.
+  @guides ["*.md", "docs/**/*.md", "deploy/**/*.md"]
+          |> Enum.flat_map(&Path.wildcard(Path.join(@root, &1)))
+          |> Enum.map(&Path.relative_to(&1, @root))
+          |> Enum.reject(&(&1 == "CHANGELOG.md"))
 
   defp read(path), do: @root |> Path.join(path) |> File.read!()
 
@@ -43,10 +47,13 @@ defmodule DroppedCapabilitiesTest do
   test "every documented command that starts a node drops them" do
     commands =
       for guide <- @guides,
-          [command] <- Regex.scan(~r/^docker run (?:[^\n]*\\\n)+[^\n]*$/m, read(guide)),
+          [command] <- Regex.scan(~r/^[ \t]*docker run (?:[^\n]*\\\n)*[^\n]*$/m, read(guide)),
+          # with a command after the image, the container runs that instead of a node
+          command =~ ~r{hectorcardoso/malachi(?::\S+)?\s*\z},
           do: {guide, command}
 
-    assert length(commands) >= 10
+    assert length(commands) >= 15
+    assert "docs/MULTI_ARCH_BUILD.md" in Enum.map(commands, &elem(&1, 0))
 
     for {guide, command} <- commands do
       assert command =~ "--cap-drop ALL", "#{guide} starts a node with Docker's default capabilities:\n#{command}"
