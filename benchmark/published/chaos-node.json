@@ -1,10 +1,10 @@
 {
   "meta": {
-    "timestamp": "2027-01-01T02:04:55Z",
+    "timestamp": "2027-01-01T15:38:35Z",
     "command": "scripts/docker-chaos-test.sh",
-    "git_ref": "6718c00",
-    "git_ref_date": "2026-12-31T23:00:15-03:00",
-    "malachi_version": "0.29.3",
+    "git_ref": "4902e21",
+    "git_ref_date": "2027-01-01T12:33:44-03:00",
+    "malachi_version": "0.30.0",
     "hardware": {
       "cpu": "x86_64",
       "cores": 4,
@@ -21,8 +21,8 @@
     "d: rolling restart"
   ],
   "invariants": {
-    "acked_writes": 2203,
-    "post_chaos_records_per_s": 17567
+    "acked_writes": 2955,
+    "post_chaos_records_per_s": 21997
   },
   "failures": [],
   "evidence_dir": null,
