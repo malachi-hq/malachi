@@ -1,0 +1,51 @@
+{
+  "meta": {
+    "timestamp": "2027-01-01T12:31:38Z",
+    "command": "scripts/docker-format-chaos.sh",
+    "git_ref": "e5a1167b",
+    "git_ref_date": "2027-01-01T03:12:40Z",
+    "malachi_version": "0.30.0",
+    "hardware": {
+      "cpu": "x86_64",
+      "cores": 4,
+      "os": "Linux 7.0.0-1024-azure"
+    }
+  },
+  "certification": "BATCH FORMAT ACTIVATION CERTIFICATION",
+  "verdict": "passed",
+  "replication_factor": 3,
+  "events": [
+    "p1: rolling every node from v0.29.3 to this tree (pin 13)",
+    "p1: finalizing: the pin removed node by node",
+    "p1: switching batch_format on under traffic",
+    "p2: rolling every node from this tree to the next build (pin 21)",
+    "p2: rolling every node back to this tree",
+    "p3: node 3 started on v0.25.0 and then on v0.29.3 over batches must refuse its data directory",
+    "p3: node 3 started on v0.25.0 over an empty volume must be refused by the cluster flag",
+    "p3: a new node, malachi4, started on v0.25.0 and then on v0.29.3 must not get into the cluster"
+  ],
+  "invariants": {
+    "acked_writes": 90678,
+    "post_chaos_records_per_s": 17500
+  },
+  "failures": [],
+  "evidence_dir": null,
+  "details": {
+    "reader_ref": "v0.29.3",
+    "reader_version": "0.29.3",
+    "reader_machine_version": 13,
+    "blind_ref": "v0.25.0",
+    "blind_version": "0.25.0",
+    "machine_version": 21,
+    "next_machine_version": 22,
+    "acked_writes_by_phase": {
+      "phase1": 36449,
+      "phase2": 18224,
+      "phase3": 36005
+    },
+    "batch_segments": "41 active, 804 sealed",
+    "batch_format": true,
+    "verbatim_replication": false
+  },
+  "skip_reason": null
+}
