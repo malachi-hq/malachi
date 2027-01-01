@@ -3,6 +3,152 @@
 Every release of Malachi, newest first. The release workflow writes each section from
 `scripts/release-notes.sh --changes-only` in the commit that bumps the version.
 
+## v0.30.0 (2027-01-01)
+
+### Highlights
+
+A single-node or RF 1 deployment whose active segment rots no longer stops taking writes: the segment is sealed above every offset it assigned, producers move to a new segment, and consumers read both sides of the damage with a skip that says what was lost.
+
+(#481)
+
+Malachi has a web console. Open port 4041 and sign in to see the cluster's topics, ranges, segments, consumer groups, records, signals and access, live, in English or Portuguese, in light or dark. It ships in the Docker image and needs no other system.
+
+(#506)
+
+### Upgrading
+
+Nothing to do to upgrade. Once every node runs this release and you do not intend to roll back, `mix malachi.flag enable verbatim_replication` makes replicas take the primary's encoded bytes instead of encoding each batch again. It cannot be switched off afterwards, and a node put back on an older build then refuses to start. List every broker in `MALACHI_LOG_NODES` first.
+
+(#477)
+
+The fields `consumer_groups`, `retention.max_pin_age_ms`, `retention.max_pin_bytes` and `backlog_max_bytes` need control plane machine version 14: they are refused until every node runs this release and the version pin is lifted. Nothing changes for a policy that does not set them.
+
+Deleting a topic (`Malachi.Topics.delete/2`, which no wire key, CLI or route calls) needs version 14 too, and is refused until then.
+
+Upgrade the clients that read policies before setting `consumer_groups`: a client from an earlier release cannot decode a `list_policies` answer that carries it.
+
+(#475)
+
+The single-copy seal needs every member on machine version 15. Until a rolling upgrade finalizes it, an RF 1 range with a rotted active tail stays blocked as before. Alert on `malachi_segments_sealed_with_loss_total`: it counts data the cluster could not keep.
+
+(#481)
+
+- **`GET /api/v1/ring/vnodes` no longer returns `nodes`** on each vnode, deprecated since v0.29.2. The same list
+  is in `seed_nodes`: the nodes the vnode was first formed on, not the ones that host it now. For the current
+  members, read `GET /api/v1/cluster`: a node reports a member of the vnode when its `machine_versions` has an
+  entry with `machine` equal to `metadata` and `member` equal to the vnode's name. This is each node's own view:
+  a stopped member, or one removed while its node was unreachable, can still be listed, and one not resumed since
+  its node restarted is missing. `null` means the node was not asked or did not answer, so what it hosts is
+  unknown. That route asks every alive node on each call, so read it when you need the answer rather than in a
+  tight loop. The `nodes` of a pending split in `GET /api/v1/cluster` is unchanged.
+
+(#486)
+
+API tokens are stored at machine version 16: creating one is refused until every node runs this release and `MALACHI_RA_MACHINE_VERSION`, if set, is lifted.
+
+The compose stacks no longer run the `metrics-token` login sidecar. After `docker compose up -d`, run `deploy/prometheus/create-token.sh` once (`--cluster` for `docker-compose.cluster-durable.yml`, in the shell that ran `cluster_dist_setup`). It gives Prometheus its credential and removes the old sidecar's container. In the cluster stack the scrape `job` label becomes `malachi` on the three nodes instead of `malachi1` to `malachi3`: select by `node` in saved queries.
+
+(#487)
+
+Sealing a blocked range needs control-plane machine version 18, so it is refused until every node runs this release and the upgrade is finalized. A segment whose primary is fenced while too few replicas answer is still sealed by the heal pass when the primary proves that no acknowledged record is lost. A primary restarted since the segment opened, or a segment opened before the upgrade was finalized, cannot prove it, and that segment now stays blocked, and listed as `fenced`, until a replica returns or an administrator seals it.
+
+Until the upgrade is finalized, a produce that loses the race to open a segment may fail with `segment_exists` until the node refreshes its metadata, about a second later. Retry it.
+
+(#498)
+
+An event stream (`/stream`, `/api/v1/stream`) opened with a session now ends within 10 seconds of that session expiring or being revoked, or of its user losing the role. It used to run until the client disconnected. A client that follows a stream for longer than `MALACHI_SESSION_TIMEOUT_SEC` should log in again when it ends, or use an API token.
+
+Removing a user now closes their open wire connections. An administrator who removes their own account over the wire reads the answer, and then loses the connection. During a rolling upgrade, point `mix malachi.user delete` at a node already on this release: an older one refuses it and deletes nothing.
+
+(#499)
+
+`MALACHI_SEGMENT_FORMAT` is gone. A node that finds it set to `batch` refuses to start; `record` is ignored. A cluster that ran with `batch` sets it back to `record` on every node and lets the active batch segments roll before upgrading, then switches the format on with `mix malachi.flag enable batch_format --accept-floor 0.30.0`.
+
+The batch format stays off until an operator switches it on. Doing so makes 0.30.0 the oldest release that can run on the cluster's data, for good: see The batch storage format in the operations guide.
+
+(#500)
+
+- Deleting a topic through `/api/v1` needs control-plane machine version 20. Until the rolling upgrade is finalized the route answers `409 errors.cluster.upgrade_pending`.
+- The session entries of the audit log (`session_created`, `session_expired`, `session_revoked`, `session_hijack_attempt`) carry `session`, a digest, instead of `token_prefix`. Change any query or alert that reads the old field. Entries already written keep it.
+
+(#501)
+
+Finish the rolling upgrade before relying on message TTL. While some nodes still run the older release, they deliver expired messages, and until the control plane reaches machine version 21 (`MALACHI_RA_MACHINE_VERSION` removed on every node), setting `default_ttl_ms` is refused and expired segments wait for the other retention rules. Finalizing gives up rolling back below this release.
+
+The header names `malachi-ttl-ms` and `malachi-expires-at-ms` are now reserved: an append whose `malachi-ttl-ms` is not a number of milliseconds is refused, and stored messages that already carry a readable `malachi-expires-at-ms` are treated as expiring then. Keep the brokers' clocks synchronized.
+
+A client of its own that takes an empty page as the end of a range must compare the page's `next` with where it asked from: an empty page that moved is not the end.
+
+(#507)
+
+- **Port 4042 and `MALACHI_CONSOLE_PORT` are gone.** Everything over HTTP is on 4041 (`MALACHI_DASHBOARD_PORT`).
+- **Review who reaches port 4041.** It now also serves `/api/v1`, whose routes change the cluster. With `MALACHI_DASHBOARD_AUTH_ENABLED=false`, anyone who reaches it is an admin.
+- **`GET /stream` is gone.** Use `GET /api/v1/stream`, whose events have another shape.
+- **Logging out is `POST /logout`**, with `Content-Type: application/json`; `GET /logout` is gone.
+- **Writes under `/users` need `Content-Type: application/json`**, a `DELETE` with no body included, or they answer 415.
+- **`MALACHI_CONSOLE_ENABLED=false` also turns off the browser login** (`/login`, `/csrf`) and `/api/v1`. `/token`, health and metrics stay.
+- **One address may hold 128 connections to the HTTP port** (`MALACHI_CONSOLE_MAX_CONN_PER_IP`). Behind a proxy, name it in `MALACHI_CONSOLE_PROXY_ADDRESSES`.
+- **`malachi_domain_violations` may change.** It counts by the attribute each topic's storage policy spreads over, or else the cluster's, and by distinct brokers when neither is set. With `MALACHI_LOG_MIN_DOMAINS` set and no `spread_by`, it used to stay at 0.
+- **The default Content-Security-Policy starts from `default-src 'none'`.**
+- **Behind a load balancer, keep a browser on one node**: sessions live on the node that opened them.
+- **Kubernetes example:** 4041 moves from the Service `malachi` to `malachi-console`, and the NetworkPolicy admits only the `monitoring` namespace and pods labelled `malachi-console-client: "true"`.
+- **A release you build yourself** needs `make console` (Node 22.18 or later) before `mix release` to carry the console. Without it the node runs, and the console's pages answer 503.
+
+(#506)
+
+- `open_consume` and `fetch_range` have new keys (39 and 40) and a new page. Update consumers together with the cluster: a consumer of an older release cannot read from a node of this one, nor the other way around. Producers, groups and stored positions are not affected.
+- A client must acknowledge every page as it reads it. One that waits for its window to fill can stall when the next stored batch does not fit in the credit left.
+- Batches are only sent as stored from segments in the batch format, which the `batch_format` cluster flag turns on.
+
+(#510)
+
+**The console port follows the node's TLS.** On a node with TLS, which production requires, 4041 now serves HTTPS and closes plain HTTP connections. For a rolling upgrade:
+
+1. Start each upgraded node with `MALACHI_DASHBOARD_TLS=false`: nothing changes on 4041.
+2. When every node runs the new version, take the variable out of one node at a time and move its probes (`scheme: HTTPS`), scrape job and proxy to HTTPS with it.
+3. HSTS then takes effect: for a year, a browser that saw it uses HTTPS alone for every port of that host name. Before turning the console's TLS off again, serve `MALACHI_HSTS_MAX_AGE=0` over HTTPS. HSTS no longer includes subdomains unless `MALACHI_HSTS_INCLUDE_SUBDOMAINS=true`.
+4. Behind a proxy, two cases change. A node with TLS whose console stays on plain HTTP, without `MALACHI_DASHBOARD_SECURE_COOKIE`, no longer sends HSTS. A node without TLS that sets that variable now does.
+
+**The cluster cookie is written to a private file** instead of being a process argument, so a clustered node needs a writable `/tmp` or `MALACHI_COOKIE_DIR`. Outside a container set `MALACHI_COOKIE_DIR` to a directory only the node's account can write.
+
+**Secrets can come from files** (`MALACHI_ADMIN_PASS_FILE`, `RELEASE_COOKIE_FILE` and so on). Move to them only when every node runs the new version, and go back to the variables before a rollback. In daemon mode with `heart`, use `RELEASE_COOKIE_FILE`.
+
+**Kubernetes.** The example needs a new Secret, `malachi-tls`, with the certificate both ports serve, and mounts the others as files. The Oracle Cloud example was removed from the repository.
+
+(#519)
+
+### Features
+
+- replicate opaque batches (#477)
+- consumer-aware retention (#475)
+- record inspection API (#479)
+- seal and roll a single-copy segment with a rotted tail (#481)
+- ring vnodes drop nodes field (#486)
+- read only api tokens (#487)
+- consumer group lag (#488)
+- api mutation contract (#495)
+- blocked range manual recovery (#498)
+- api revoke session clear lockout (#499)
+- storage format activation (#500)
+- api delete topic (#501)
+- grow single node into cluster (#505)
+- per message ttl (#507)
+- web console on a single http port (#506)
+- console mutation screens (#509)
+- serve stored batches (#510)
+- terminal ui (#511)
+- operate topics from interfaces (#516)
+- close pentest known weaknesses (#519)
+
+### Fixes
+
+- sharded metadata writes after cold restart (#474)
+- control plane formation deadlock (#521)
+
+### Performance
+
+- dist buffer busy limit (#476)
+
 ## v0.29.3 (2026-12-18)
 
 ### Fixes
