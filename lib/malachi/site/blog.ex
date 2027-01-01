@@ -280,24 +280,11 @@ defmodule Malachi.Site.Blog do
         {_, failed} -> Mix.raise("the blog cannot be staged:\n" <> Enum.map_join(failed, "\n", &elem(&1, 1)))
       end
 
-    authors =
-      case Authors.read(root) do
-        {:ok, authors} -> authors
-        {:error, message} -> Mix.raise("the blog cannot be staged:\n" <> message)
-      end
+    authors = staged!(Authors.read(root))
 
-    privacy =
-      case newsletter && Newsletter.privacy(root) do
-        nil -> nil
-        {:ok, rendered} -> rendered
-        {:error, message} -> Mix.raise("the blog cannot be staged:\n" <> message)
-      end
+    privacy = if newsletter, do: staged!(Newsletter.privacy(root))
 
-    player =
-      case player(root, posts) do
-        {:ok, player} -> player
-        {:error, message} -> Mix.raise("the blog cannot be staged:\n" <> message)
-      end
+    player = staged!(player(root, posts))
 
     blog = Path.join(doc, "blog")
     File.rm_rf!(blog)
@@ -318,6 +305,9 @@ defmodule Malachi.Site.Blog do
     if privacy, do: write.("blog/privacy.html", privacy_page(privacy, meta, theme))
     :ok
   end
+
+  defp staged!({:ok, value}), do: value
+  defp staged!({:error, message}), do: Mix.raise("the blog cannot be staged:\n" <> message)
 
   # The video player's script, read only when a post shows a video.
   defp player(root, posts) do
@@ -1019,18 +1009,21 @@ defmodule Malachi.Site.Blog do
         true -> ["doc/#{rel} does not carry the theme switch exactly once"]
       end
 
-    wanted = if html =~ "<video ", do: 1, else: 0
-
-    videos =
-      if player != nil and Enum.count(inline, fn {_attrs, body} -> body == player end) != wanted,
-        do: ["doc/#{rel} carries the video player other than once per page that shows a video"],
-        else: []
-
     unclosed = if opened > length(elements), do: ["doc/#{rel} has a script element that is never closed"], else: []
     handlers = if html =~ @event_handler, do: ["doc/#{rel} has an event handler attribute (on...=)"], else: []
     urls = if html =~ @javascript_url, do: ["doc/#{rel} has a javascript: URL"], else: []
 
-    others ++ switch ++ videos ++ unclosed ++ handlers ++ urls
+    others ++ switch ++ player_errors(rel, html, inline, player) ++ unclosed ++ handlers ++ urls
+  end
+
+  defp player_errors(_rel, _html, _inline, nil), do: []
+
+  defp player_errors(rel, html, inline, player) do
+    wanted = if html =~ "<video ", do: 1, else: 0
+
+    if Enum.count(inline, fn {_attrs, body} -> body == player end) == wanted,
+      do: [],
+      else: ["doc/#{rel} carries the video player other than once per page that shows a video"]
   end
 
   defp json_ld?(attrs), do: attrs =~ ~r/\btype\s*=\s*"application\/ld\+json"/i
