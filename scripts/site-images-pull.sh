@@ -3,13 +3,14 @@
 #
 #   scripts/site-images-pull.sh [--check-only]
 #
-# The images are the blog's PNGs, charts and illustrations (site/blog/**/*.png), and the kit's
-# (site/kit/**/*.png). They live in Git LFS, whose free quota counts every download, a fork's pushes included,
+# The images are the blog's PNGs, charts and illustrations (site/blog/**/*.png), its
+# videos (site/blog/**/*.mp4), and the kit's PNGs (site/kit/**/*.png). They live in Git LFS, whose free quota counts every download, a fork's pushes included,
 # and blocks the account once it is spent. So nothing is downloaded before every image tracked in those folders
 # is checked from its pointer:
 #
 #   * it is a Git LFS pointer, not the image itself committed outside LFS;
-#   * the size the pointer declares is within budget: 150 KB for a blog image, 300 KB for a kit image.
+#   * the size the pointer declares is within budget: 150 KB for a blog image, 3 MB for a blog
+#     video, 300 KB for a kit image.
 #
 # Each pointer is read from the index, which holds the pointer whether or not the checkout replaced the file
 # with its image (`git lfs install` does), so the check gives the same answer in CI and on a contributor's
@@ -21,6 +22,7 @@
 set -uo pipefail
 
 blog_max=$((150 * 1024))
+video_max=$((3 * 1024 * 1024))
 kit_max=$((300 * 1024))
 pointer_head='version https://git-lfs.github.com/spec/'
 
@@ -44,6 +46,7 @@ while IFS= read -r file; do
   count=$((count + 1))
   case "$file" in
     site/kit/*) max=$kit_max ;;
+    *.mp4) max=$video_max ;;
     *) max=$blog_max ;;
   esac
   if [ "$(git cat-file blob ":$file" | head -c ${#pointer_head})" != "$pointer_head" ]; then
@@ -59,10 +62,10 @@ while IFS= read -r file; do
     echo "site-images-pull: $file is $((size / 1024)) KB; the budget is $((max / 1024)) KB" >&2
     failed=1
   fi
-done < <(git ls-files -- ':(glob)site/blog/**/*.png' ':(glob)site/kit/**/*.png')
+done < <(git ls-files -- ':(glob)site/blog/**/*.png' ':(glob)site/blog/**/*.mp4' ':(glob)site/kit/**/*.png')
 
 [ "$failed" -eq 0 ] || exit 1
 echo "site-images-pull: $count image(s) within budget"
 [ "$check_only" -eq 1 ] && exit 0
 [ "$count" -eq 0 ] && exit 0
-git lfs pull --include='site/blog/**/*.png,site/kit/**/*.png' || exit 1
+git lfs pull --include='site/blog/**/*.png,site/blog/**/*.mp4,site/kit/**/*.png' || exit 1

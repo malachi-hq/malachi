@@ -9,6 +9,10 @@ defmodule Malachi.Site.Markdown do
   link, and an image that is not https or relative. Inline HTML in a paragraph is text, so it is shown as
   written and escaped. Every text and every attribute value is escaped.
 
+  An image whose file is a relative `.mp4` is a video: it plays in the page, muted and in a loop, with the browser's
+  controls to pause it, and its poster is the PNG of the same name beside it, which is counted among the images.
+  The feed and dev.to show the poster linked to the file instead (`video_as_image/1`).
+
   A fenced block whose info string is `malachi-chart` is a chart (`Malachi.Site.Chart`) and is drawn inline as
   SVG. Two marks of an unfinished post are counted, never rendered: an HTML comment whose text starts with
   `narrative` (where the maintainer writes) and a fenced block whose info string is `malachi-seed` (the
@@ -32,12 +36,13 @@ defmodule Malachi.Site.Markdown do
 
   @typedoc """
   What rendering a post gives: its HTML, its charts, every image it shows (its `src` as written and its `alt`
-  text, in order), and how many `<!-- narrative -->` placeholders and `malachi-seed` blocks it still holds.
+  text, in order; a video's is its poster), the `src` of every video, and how many `<!-- narrative -->` placeholders and `malachi-seed` blocks it still holds.
   """
   @type result :: %{
           html: String.t(),
           charts: [chart()],
           images: [%{src: String.t(), alt: String.t()}],
+          videos: [String.t()],
           narratives: non_neg_integer(),
           seeds: non_neg_integer()
         }
@@ -47,7 +52,7 @@ defmodule Malachi.Site.Markdown do
   def render(markdown) do
     case EarmarkParser.as_ast(markdown) do
       {:ok, ast, []} ->
-        {html, acc} = nodes(ast, %{charts: [], images: [], narratives: 0, seeds: 0, errors: []})
+        {html, acc} = nodes(ast, %{charts: [], images: [], videos: [], narratives: 0, seeds: 0, errors: []})
 
         case acc.errors do
           [] ->
@@ -56,6 +61,7 @@ defmodule Malachi.Site.Markdown do
                html: html,
                charts: Enum.reverse(acc.charts),
                images: Enum.reverse(acc.images),
+               videos: Enum.reverse(acc.videos),
                narratives: acc.narratives,
                seeds: acc.seeds
              }}
@@ -126,7 +132,12 @@ defmodule Malachi.Site.Markdown do
     # before it is escaped once, as every other attribute is.
     alt = unescape(attr(attrs, "alt") || "")
 
+    video? = String.ends_with?(src, ".mp4")
+
     case link_error(src, ["https"]) do
+      nil when video? ->
+        video(src, alt, acc)
+
       nil ->
         {~s(<img src="#{escape(src)}" alt="#{escape(alt)}"#{title(attrs)} loading="lazy" decoding="async">),
          %{acc | images: [%{src: src, alt: alt} | acc.images]}}
@@ -175,6 +186,33 @@ defmodule Malachi.Site.Markdown do
   defp node({"h1", _, _, _}, acc), do: {"", error(acc, "a post's headings start at ##: the title is its #")}
 
   defp node({tag, _, _, _}, acc), do: {"", error(acc, "<#{tag}> is not allowed in a post")}
+
+  @doc "The path of a video's poster: the PNG of the same name beside it."
+  @spec poster(String.t()) :: String.t()
+  def poster(video), do: Path.rootname(video) <> ".png"
+
+  @doc "A post's HTML with each video replaced by its poster, linked to the video's file."
+  @spec video_as_image(String.t()) :: String.t()
+  def video_as_image(html) do
+    Regex.replace(
+      ~r{<video src="([^"]*)" poster="([^"]*)" aria-label="([^"]*)"[^>]*></video>},
+      html,
+      ~S(<a href="\1"><img src="\2" alt="\3"></a>)
+    )
+  end
+
+  # `muted` and `playsinline` are what browsers ask of a video that starts by itself.
+  defp video(src, alt, acc) do
+    if URI.parse(src).scheme do
+      {"", error(acc, "the video #{inspect(src)} is not beside the post: a video is a relative .mp4")}
+    else
+      html =
+        ~s(<video src="#{escape(src)}" poster="#{escape(poster(src))}" aria-label="#{escape(alt)}") <>
+          ~s( autoplay loop muted playsinline controls preload="metadata"></video>)
+
+      {html, %{acc | images: [%{src: poster(src), alt: alt} | acc.images], videos: [src | acc.videos]}}
+    end
+  end
 
   defp chart(json, acc) do
     case Chart.parse(json) do

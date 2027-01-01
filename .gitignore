@@ -97,6 +97,7 @@ lefthook-local.yml
 !site/ui_kits/website/llms.txt
 *.pdf
 *.mp4
+!site/blog/**/*.mp4
 
 # Concuerror checkout and escript (built on demand by scripts/concuerror-setup.sh, not a dep)
 /.concuerror/

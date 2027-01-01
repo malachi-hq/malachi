@@ -7,7 +7,7 @@ defmodule Malachi.Release.Devto do
 
   dev.to does not draw inline SVG and does not know this site's relative links, so the Markdown is adapted:
   each `malachi-chart` block becomes its PNG on the site (the image `mix malachi.release.post --images`
-  rendered), and each relative link or image becomes an absolute one, resolved from the post's own URL.
+  rendered), each video becomes its poster linked to the file, and each relative link or image becomes an absolute one, resolved from the post's own URL.
 
   A post that still holds a `<!-- narrative -->` placeholder or a `malachi-seed` block is refused, as the site
   check refuses it: nothing unfinished leaves the repository.
@@ -15,9 +15,11 @@ defmodule Malachi.Release.Devto do
 
   alias Malachi.Site.Blog
   alias Malachi.Site.Chart
+  alias Malachi.Site.Markdown
 
   @chart_block ~r/^```malachi-chart[ \t]*\n(.*?)\n```[ \t]*$/ms
   @link ~r/(!?\[[^\]]*\]\()([^)\s]+)((?:\s+"[^"]*")?\))/
+  @video ~r/!\[([^\]]*)\]\(([^)\s]+\.mp4)\)/
   @fence ~r/^(```|~~~)/m
 
   @doc """
@@ -97,7 +99,14 @@ defmodule Malachi.Release.Devto do
     end
   end
 
+  # A video's link holds an image, which @link does not match as a whole, so videos are written absolute here and
+  # @link then finds nothing relative in them.
   defp absolute(text, url) do
+    text =
+      Regex.replace(@video, text, fn _whole, alt, video ->
+        "[![#{alt}](#{resolve(Markdown.poster(video), url)})](#{resolve(video, url)})"
+      end)
+
     Regex.replace(@link, text, fn _whole, open, target, close ->
       open <> resolve(target, url) <> close
     end)

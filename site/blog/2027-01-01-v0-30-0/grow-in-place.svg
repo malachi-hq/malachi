@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="One node becomes a cluster, in place">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#00d9ff"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8b96c4"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff6b81"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffb454"/></marker></defs>
+<rect width="1200" height="675" fill="#0a0e27"/>
+<g font-family="'Helvetica Neue', Helvetica, Arial, system-ui, sans-serif">
+<text x="60" y="78" font-size="36" font-weight="600" fill="#ffffff" text-anchor="start">One node becomes a cluster, in place</text>
+<text x="60" y="118" font-size="22" font-weight="400" fill="#8b96c4" text-anchor="start">Node A already holds data. Nodes B and C start with empty disks.</text>
+<rect x="60" y="170" width="340" height="430" rx="14" fill="#121a3d" stroke="#8b96c4" stroke-width="2"/>
+<text x="84" y="212" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">1. Start the new nodes</text>
+<circle cx="230" cy="290" r="42" fill="#0a0e27" stroke="#3ddc97" stroke-width="3"/>
+<text x="230" y="298" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">A</text>
+<text x="230" y="360" font-size="17" font-weight="600" fill="#3ddc97" text-anchor="middle">serving</text>
+<circle cx="150" cy="430" r="42" fill="#0a0e27" stroke="#ffb454" stroke-width="3"/>
+<text x="150" y="438" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">B</text>
+<text x="150" y="500" font-size="17" font-weight="600" fill="#ffb454" text-anchor="middle">waiting</text>
+<circle cx="310" cy="430" r="42" fill="#0a0e27" stroke="#ffb454" stroke-width="3"/>
+<text x="310" y="438" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">C</text>
+<text x="310" y="500" font-size="17" font-weight="600" fill="#ffb454" text-anchor="middle">waiting</text>
+<text x="84" y="554" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">B and C have the full list.</text>
+<text x="84" y="580" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">They wait to be admitted.</text>
+<line x1="403" y1="385" x2="427" y2="385" stroke="#00d9ff" stroke-width="2" marker-end="url(#a)"/>
+<rect x="430" y="170" width="340" height="430" rx="14" fill="#121a3d" stroke="#00d9ff" stroke-width="2"/>
+<text x="454" y="212" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">2. Restart A with the list</text>
+<circle cx="600" cy="290" r="42" fill="#0a0e27" stroke="#3ddc97" stroke-width="3"/>
+<text x="600" y="298" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">A</text>
+<text x="600" y="360" font-size="17" font-weight="600" fill="#3ddc97" text-anchor="middle">voter</text>
+<circle cx="520" cy="430" r="42" fill="#0a0e27" stroke="#00d9ff" stroke-width="3"/>
+<text x="520" y="438" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">B</text>
+<text x="520" y="500" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="middle">catching up</text>
+<circle cx="680" cy="430" r="42" fill="#0a0e27" stroke="#00d9ff" stroke-width="3"/>
+<text x="680" y="438" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">C</text>
+<text x="680" y="500" font-size="17" font-weight="600" fill="#00d9ff" text-anchor="middle">catching up</text>
+<text x="454" y="554" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">A admits B and C, which copy</text>
+<text x="454" y="580" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">its state without a vote yet.</text>
+<line x1="773" y1="385" x2="797" y2="385" stroke="#00d9ff" stroke-width="2" marker-end="url(#a)"/>
+<rect x="800" y="170" width="340" height="430" rx="14" fill="#121a3d" stroke="#3ddc97" stroke-width="2"/>
+<text x="824" y="212" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">3. One cluster of three</text>
+<circle cx="970" cy="290" r="42" fill="#0a0e27" stroke="#3ddc97" stroke-width="3"/>
+<text x="970" y="298" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">A</text>
+<text x="970" y="360" font-size="17" font-weight="600" fill="#3ddc97" text-anchor="middle">voter</text>
+<circle cx="890" cy="430" r="42" fill="#0a0e27" stroke="#3ddc97" stroke-width="3"/>
+<text x="890" y="438" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">B</text>
+<text x="890" y="500" font-size="17" font-weight="600" fill="#3ddc97" text-anchor="middle">voter</text>
+<circle cx="1050" cy="430" r="42" fill="#0a0e27" stroke="#3ddc97" stroke-width="3"/>
+<text x="1050" y="438" font-size="24" font-weight="600" fill="#ffffff" text-anchor="middle">C</text>
+<text x="1050" y="500" font-size="17" font-weight="600" fill="#3ddc97" text-anchor="middle">voter</text>
+<text x="824" y="554" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">B and C vote and serve. Copies</text>
+<text x="824" y="580" font-size="18" font-weight="400" fill="#8b96c4" text-anchor="start">of the data follow, in passes.</text>
+</g>
+</svg>

@@ -71,7 +71,16 @@ defmodule SiteImagesPullTest do
     add!(ctx, "site/kit/social-preview.png", pointer(300 * 1024))
     assert {out, 0} = run(ctx)
     assert out =~ "2 image(s) within budget"
-    assert lfs_calls(ctx) == ["pull --include=site/blog/**/*.png,site/kit/**/*.png"]
+    assert lfs_calls(ctx) == ["pull --include=site/blog/**/*.png,site/blog/**/*.mp4,site/kit/**/*.png"]
+  end
+
+  test "a blog video has a budget of its own", ctx do
+    add!(ctx, "site/blog/2026-11-16-v1/tour.mp4", pointer(3 * 1024 * 1024))
+    assert {"site-images-pull: 1 image(s) within budget\n", 0} = run(ctx, ["--check-only"])
+
+    add!(ctx, "site/blog/2026-11-16-v1/long.mp4", pointer(3 * 1024 * 1024 + 1))
+    assert {out, 1} = run(ctx, ["--check-only"])
+    assert out =~ "long.mp4 is 3072 KB; the budget is 3072 KB"
   end
 
   test "reads each pointer from the index, so an image the checkout already replaced still passes", ctx do
@@ -80,7 +89,7 @@ defmodule SiteImagesPullTest do
     File.write!(Path.join(ctx.repo, "site/blog/2026-11-16-v1/rate-0123abcd.png"), <<137, "PNG", 0::size(64)>>)
     assert {out, 0} = run(ctx)
     assert out =~ "1 image(s) within budget"
-    assert lfs_calls(ctx) == ["pull --include=site/blog/**/*.png,site/kit/**/*.png"]
+    assert lfs_calls(ctx) == ["pull --include=site/blog/**/*.png,site/blog/**/*.mp4,site/kit/**/*.png"]
   end
 
   test "--check-only checks and fetches nothing, as on a fork's pull request", ctx do

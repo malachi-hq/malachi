@@ -109,6 +109,22 @@ defmodule Malachi.Site.MarkdownTest do
     assert {:error, _} = Markdown.render("![a](javascript:x) ![b](ok.png)\n")
   end
 
+  test "a relative .mp4 is a video with its poster among the images; one on another site is refused" do
+    assert {:ok, rendered} = Markdown.render(~s|![A "tour" & more](p/tour.mp4)\n|)
+
+    assert rendered.html =~
+             ~s(<video src="p/tour.mp4" poster="p/tour.png" aria-label="A &quot;tour&quot; &amp; more" autoplay loop muted playsinline controls preload="metadata"></video>)
+
+    assert rendered.videos == ["p/tour.mp4"]
+    assert rendered.images == [%{src: "p/tour.png", alt: ~s(A "tour" & more)}]
+
+    assert Markdown.video_as_image(rendered.html) =~
+             ~s(<a href="p/tour.mp4"><img src="p/tour.png" alt="A &quot;tour&quot; &amp; more"></a>)
+
+    assert {:error, [message]} = Markdown.render("![x](https://a.test/tour.mp4)\n")
+    assert message =~ "a video is a relative .mp4"
+  end
+
   test "an image's alt text is escaped once, quotes, ampersands and brackets included, and loads lazily" do
     {:ok, rendered} = Markdown.render(~s|![a producer's "x" & <y> &amp;lt;](p.png "t's & u")\n|)
 
